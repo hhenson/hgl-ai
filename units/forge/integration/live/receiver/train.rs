@@ -276,3 +276,71 @@ async fn a_train_stopped_under_both_source_locks_commits_neither_ref() {
     }
     r.assert_unrecorded(&mark);
 }
+
+#[tokio::test]
+async fn a_ready_after_the_train_compares_both_versions_of_the_change() {
+    let forge = Forge::start().await;
+    let r = Repo::unmarked(&forge, "cross", false).await;
+    let main = r.commit("owner", &[&r.base]);
+
+    write(&r.work().join("landed"), "version one\n", 0o600);
+    r.ok(r.git("writer").args(["add", "landed"]));
+    let first_tree = r.ok(r.git("writer").arg("write-tree"));
+    let first = r.ok(r.git("writer").args([
+        "commit-tree",
+        &first_tree,
+        "-p",
+        &r.base,
+        "-m",
+        "version one",
+    ]));
+    let author_merge = merge(&r, &first_tree, &first, &main, 1);
+    let train_tip = merge(&r, &first_tree, &main, &first, 1);
+
+    write(&r.work().join("later"), "version two\n", 0o600);
+    r.ok(r.git("writer").args(["add", "later"]));
+    let second_tree = r.ok(r.git("writer").arg("write-tree"));
+    let second = r.ok(r.git("writer").args([
+        "commit-tree",
+        &second_tree,
+        "-p",
+        &author_merge,
+        "-m",
+        "version two",
+    ]));
+    let bases = r.ok(r
+        .git("writer")
+        .args(["merge-base", "--all", &train_tip, &second]));
+    let mut expected = [main.as_str(), first.as_str()];
+    expected.sort_unstable();
+    let mut actual: Vec<_> = bases.lines().collect();
+    actual.sort_unstable();
+    assert_eq!(actual, expected);
+
+    r.ok(&mut r.push_many(
+        "writer",
+        "owner",
+        &[
+            &format!("{train_tip}:refs/heads/train"),
+            &format!("{second}:refs/heads/version-two"),
+        ],
+    ));
+    let token = forge
+        .tokens
+        .iter()
+        .find(|t| t.0 == "owner")
+        .unwrap()
+        .1
+        .clone();
+    let files = hgl_ai_forge::integration_compare_files(
+        format!("http://{}/api/v1", forge.at),
+        "owner",
+        &r.name,
+        token,
+        &train_tip,
+        &second,
+    )
+    .await
+    .unwrap();
+    assert_eq!(files, ["landed", "later"]);
+}

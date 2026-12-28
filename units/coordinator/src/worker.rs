@@ -56,6 +56,8 @@ pub struct Binding {
     pub account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 #[derive(Default, Debug, Deserialize)]
@@ -167,6 +169,7 @@ pub struct Row {
 pub struct Offer {
     pub model: String,
     pub accounts: Vec<String>,
+    pub effort: Option<String>,
 }
 
 #[derive(Default, Debug, Deserialize)]
@@ -283,7 +286,7 @@ struct Candidate {
 /// An account that the pick passes over.
 struct Passed {
     // What it would have been, if all that stands against it can end.
-    binding: Option<Binding>,
+    binding: Option<Box<Binding>>,
     why: Refusal,
 }
 
@@ -612,6 +615,7 @@ impl Pool<'_> {
                     host: host.clone(),
                     account: None,
                     model: None,
+                    effort: None,
                 },
                 aside: Vec::new(),
                 continuity: 0,
@@ -645,7 +649,8 @@ impl Pool<'_> {
                     if let Some(old) = last {
                         if request == Request::Bind
                             && (old.account.as_ref() != Some(login)
-                                || old.model.as_ref() != Some(model))
+                                || old.model.as_ref() != Some(model)
+                                || old.effort != offer.effort)
                         {
                             return Err(Refusal::plain("worker already bound elsewhere").into());
                         }
@@ -688,6 +693,7 @@ impl Pool<'_> {
                     let binding = Binding {
                         host: host.clone(),
                         model: Some(model.clone()),
+                        effort: offer.effort.clone(),
                         account: Some(login.clone()),
                         number: if request == Request::Bind {
                             last.map_or(number, |b| b.number)
@@ -719,7 +725,7 @@ impl Pool<'_> {
                         if !holders.is_empty() {
                             why = why.told(|why| format!("{why} (held for {holders})"));
                         }
-                        let binding = Some(binding);
+                        let binding = Some(Box::new(binding));
                         return Err(Passed { binding, why });
                     }
                     Ok(Candidate {
@@ -891,7 +897,7 @@ impl Pool<'_> {
                 }
                 // What ends on an account that the stage does not take is no help.
                 for p in passed.iter_mut() {
-                    let Some(b) = p.binding.clone() else {
+                    let Some(b) = p.binding.as_deref().cloned() else {
                         continue;
                     };
                     let b = kept(b);
@@ -971,6 +977,32 @@ impl Pool<'_> {
         host: Option<&str>,
     ) -> Result<Recommendation, Refusal> {
         self.recommend_filtered(w, class, request, host, |options, _| options)
+    }
+
+    pub(crate) fn recommend_admission(
+        &self,
+        w: &Worker,
+        class: Complexity,
+        refused: impl Fn(&Binding) -> bool,
+    ) -> Result<Recommendation, Refusal> {
+        self.recommend_filtered(w, class, Request::Bind, None, |mut options, passed| {
+            options.retain(|binding| {
+                if !refused(binding) {
+                    return true;
+                }
+                let model = binding.model.as_deref().unwrap_or_default();
+                let account = binding.account.as_deref().unwrap_or_default();
+                let effort = binding
+                    .effort
+                    .as_ref()
+                    .map_or_else(String::new, |effort| format!(" at effort {effort}"));
+                passed.push(
+                    Refusal::plain(format!("bridge refused {model}{effort} on {account}")).into(),
+                );
+                false
+            });
+            options
+        })
     }
 
     fn recommend_filtered(
@@ -1075,7 +1107,7 @@ impl Pool<'_> {
                 let why = crate::standing::no_answer(&b.host);
                 Passed {
                     why: why.told(|why| format!("{login}: {why}")),
-                    binding: Some(b),
+                    binding: Some(Box::new(b)),
                 }
             }));
         } else {
@@ -1154,7 +1186,7 @@ impl Pool<'_> {
         // An author that comes back helps only if the reviews can follow it.
         if start {
             for p in &mut passed {
-                if let Some(binding) = &p.binding
+                if let Some(binding) = p.binding.as_deref()
                     && let Err(why) = self.can_start(active, w, class, binding)
                 {
                     p.why = cause::all([p.why.clone(), why]).expect("two refusals");
@@ -1632,6 +1664,7 @@ impl Pool<'_> {
                             host: account.host.clone(),
                             account: Some(login.clone()),
                             model: Some(offer.model.clone()),
+                            effort: offer.effort.clone(),
                         });
                     }
                 }

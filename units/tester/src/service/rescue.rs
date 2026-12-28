@@ -86,7 +86,9 @@ impl Worker {
             // Confirm ownership against a fresh read before stopping local work.
             if d.name.starts_with(PREFIX)
                 && self.former(&d.value)
-                && (d.value["closed"] == true || d.value["gone"] == true)
+                && (d.value["closed"] == true
+                    || d.value["gone"] == true
+                    || self.left_behind(&d.value))
                 && let Some(id) = d.value["id"].as_str()
                 && d.name == key(id)
             {

@@ -79,7 +79,8 @@ impl Record {
         landed_id(&self.ask.repo, self.ask.pr, &self.staged.merge)
     }
 
-    pub(super) fn landed(&self) -> Result<Draft> {
+    /// The event of this landing: the same for the same saved attempt.
+    pub fn landed(&self) -> Result<Draft> {
         if let Some(over) = &self.over {
             return self.stated(json!({
                 "units":over.units,
@@ -170,7 +171,7 @@ impl Record {
 mod tests {
     use super::*;
     use crate::{
-        journal::{GateUnit, LandAsk, Proved, Staged, State},
+        journal::{GateUnit, LandAsk, Proved, Staged, State, override_nonce},
         review_facts::{Carry, Proof},
         review_judge::{Judgement, Taken},
     };
@@ -190,7 +191,8 @@ mod tests {
             under_way: true,
         };
         let id = "0123456789abcdef".repeat(2);
-        let record = Record {
+        let forced = override_nonce(&ask.request);
+        let mut record = Record {
             nonce: id.clone(),
             train: None,
             ask,
@@ -216,11 +218,17 @@ mod tests {
                 outcome: Outcome::Waived { tier: 1 },
             },
         };
-        for why in ["no answer", &"a long reason ".repeat(60)] {
+        let long = "a long reason ".repeat(60);
+        // An override's attempt has a nonce of its own form.
+        for (nonce, why) in [&id, &forced]
+            .into_iter()
+            .flat_map(|nonce| [(nonce, "no answer"), (nonce, &*long)])
+        {
+            record.nonce.clone_from(nonce);
             let said = record.stuck(why, &id).to_string();
             assert!(said.len() <= crate::standing::LINE, "{said}");
             assert!(said.starts_with(&why[..9]), "{said}");
-            let end = format!("--was {id} --receiver {id} --reason TEXT");
+            let end = format!("--attempt {nonce} --was {id} --receiver {id} --reason TEXT");
             assert!(said.ends_with(&end), "{said}");
             // The command shows it whole too.
             assert_eq!(crate::overrides::refusal_reason(Some(&said)), said);

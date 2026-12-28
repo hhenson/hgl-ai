@@ -404,7 +404,7 @@ impl LaunchOptions {
         let is_agy = role == Role::Seat && program.file_name() == Some(OsStr::new("seat-agy"));
         let agy_run = is_agy && is_seat_run(args);
         let session_index = match (profile, writable) {
-            (Profile::Reviewer, [_]) => 0,
+            (Profile::Reviewer | Profile::Seat, [_]) => 0,
             _ => 1,
         };
         let writable = writable
@@ -1445,14 +1445,15 @@ fn check_login_file(adaptor: &str, name: &str) {
     let selected = |expected| {
         assert_eq!(reads(Profile::Reviewer, sole), expected);
         assert_eq!(reads(Profile::Reviewer, both), expected);
+        assert_eq!(reads(Profile::Seat, sole), expected);
+        assert_eq!(reads(Profile::Seat, both), expected);
         assert_eq!(reads(Profile::Implementor, both), expected);
     };
     selected(Some(credential.clone()));
     assert_eq!(reads(Profile::Implementor, sole), None);
-    assert_eq!(
-        reads(Profile::Reviewer, &[mine.clone(), tree.clone()]),
-        None
-    );
+    for profile in [Profile::Reviewer, Profile::Seat] {
+        assert_eq!(reads(profile, &[mine.clone(), tree.clone()]), None);
+    }
     assert_eq!(reads(Profile::Reviewer, &[tree]), None);
     if adaptor == "seat-codex" {
         assert_eq!(login_file(&mine, &program, &["usage".into()]), None);
@@ -1503,6 +1504,8 @@ fn seatbelt_grants_only_the_login_file_and_keeps_review_checkouts_read_only() {
         check_seatbelt(program, name, Profile::Reviewer, true);
         check_seatbelt(program, name, Profile::Implementor, true);
     }
+    check_seatbelt("seat-example", ".credentials.json", Profile::Seat, false);
+    check_seatbelt("seat-codex", "auth.json", Profile::Seat, false);
 }
 
 #[cfg(all(test, target_os = "macos"))]

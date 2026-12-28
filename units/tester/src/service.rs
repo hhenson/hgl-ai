@@ -413,6 +413,7 @@ use crate::{
     plan,
 };
 mod admission;
+mod automatic;
 mod cancel;
 mod closing;
 mod gone;
@@ -633,6 +634,8 @@ pub struct Worker {
     queues: KeyLocks,
     ending: KeyLocks,
     intake: Arc<tokio::sync::Mutex<Intake>>,
+    // The saved runs of all testers.
+    history: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     // Serialize closure and watch cleanup. A blocking removal or startup
     // takeover can outlive its caller, so shutdown also waits on this lock.
     root_cleanup: Arc<tokio::sync::Mutex<()>>,
@@ -690,6 +693,7 @@ impl Worker {
             ending: Default::default(),
             line: Arc::new(tokio::sync::watch::Sender::new(line::Line::new(slots))),
             intake: Default::default(),
+            history: Default::default(),
             root_cleanup: Default::default(),
             cleanups: Default::default(),
             discovery: Default::default(),
@@ -737,7 +741,8 @@ impl Worker {
         if let Err(e) = self.lane.live.others() {
             tracing::warn!(%e, "could not remove the lock files of ended runs");
         }
-        let mut rows = records(h.as_ref()).await?;
+        let saved = self.history(h.as_ref()).await?;
+        let mut rows: Vec<_> = saved.values().map(|d| d.value.clone()).collect();
         let mut intake = Intake::starting();
         let known: BTreeSet<_> = rows
             .iter()
@@ -770,7 +775,7 @@ impl Worker {
                     if let Err(e) = self.retire_return(id) {
                         tracing::warn!(%id, %e, "could not retire former queue return");
                     }
-                    if task(r).is_some() {
+                    if task(r).is_some() || self.left_behind(r) {
                         self.schedule_cleanup(&h, id);
                     }
                 }
@@ -1807,10 +1812,7 @@ impl Worker {
         let prune = task(&r).is_none() && r["status"] == "pass" && r["taking"] == true;
         announce(self, h, r).await?;
         if prune {
-            let logs = self.lane.cfg.root.join("logs");
-            if std::fs::write(logs.join(id).join("published"), b"").is_ok() {
-                lane::prune_logs(&self.lane.cfg.root, 100);
-            }
+            let _ = lane::age_out(&self.lane.cfg.root, id);
         }
         Ok(())
     }
@@ -1819,6 +1821,21 @@ impl Worker {
             && r["claims"]
                 .as_array()
                 .is_some_and(|rows| rows.iter().any(|row| self.owns(row)))
+    }
+
+    /// A run outside a task that another host took over and passed. Its result is sent,
+    /// so what an earlier attempt left here is no longer evidence.
+    fn superseded(&self, r: &Value) -> bool {
+        self.former(r) && task(r).is_none() && r["published"] == true && r["status"] == "pass"
+    }
+
+    /// Whether this host still runs such a run, or has output of it that cannot age out.
+    fn left_behind(&self, r: &Value) -> bool {
+        self.superseded(r)
+            && field(r, "id").is_ok_and(|id| {
+                self.active.lock().unwrap().contains_key(id)
+                    || lane::unmarked(&self.lane.cfg.root, id)
+            })
     }
 
     // Keep one retry loop per run across watch reconnects. A failed removal
@@ -1881,6 +1898,21 @@ impl Worker {
             let name = t.to_string();
             self.remove_local(t, vec![id.into()]).await?;
             self.intake.lock().await.forget(&name, id);
+        } else if self.left_behind(r) {
+            let id = field(r, "id")?.to_owned();
+            self.stop_local(&id).await;
+            let held = self.root_cleanup.clone().lock_owned().await;
+            ensure!(!self.lane.launcher.fenced(), RECOVERY);
+            let root = self.lane.cfg.root.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let _held = held;
+                // The job can have ended before it made any output.
+                if lane::unmarked(&root, &id) {
+                    lane::age_out(&root, &id)?;
+                }
+                Ok(())
+            })
+            .await??;
         }
         Ok(())
     }
@@ -2097,23 +2129,27 @@ impl Worker {
                 if !claims && b["purpose"] != "ready" {
                     return Ok(());
                 }
-                let id = next_id(m, field(b, "id")?);
+                let build = field(b, "id")?;
+                let mut id = next_id(m, build);
                 let mut r = plan::event(h, &self.lane.cfg.host, &id, m, b).map_err(refusal)?;
                 // No later try would make room for a result.
                 let (_, asker) = Self::check_submission(&r).map_err(refusal)?;
-                if let Some(asker) = &asker
-                    && self.check_asked(h, &r, asker).await?
-                {
+                let placed = match &asker {
+                    Some(asker) => self.check_asked(h, &r, asker).await?,
+                    None => false,
+                };
+                if placed {
                     r["host"] = r["builder"].clone();
-                    self.queue_checked(h, &r, &id, true).await?;
-                    return Ok(());
-                }
-                if !claims {
+                } else if !claims {
                     return Ok(());
                 }
                 // `unskip` gives the event once, so a lost answer is no refusal.
                 retry_unreachable(h, &id, || self.note_gate(h, &r)).await?;
-                if h.host().is_some()
+                // An event that is published again has a later time. Its run keeps the first.
+                id = retry_unreachable(h, &id, || self.bind(h, m, build)).await?;
+                r["id"] = id.clone().into();
+                if !placed
+                    && h.host().is_some()
                     && let Some(saved) = self.existing_or_peer_claim(h, &key(&id), b).await?
                     && !self.owns(&saved.value)
                 {

@@ -8,7 +8,7 @@
       "description": "Added (#6065). Only after proving the whole atomic rules push, publish one event per member in order. Each nonfinal event carries this group from the saved decision. Omit on the final member, singles, brought merges, overrides, owner and followed landings. Absence grants no deferral, even if merge_commit differs from resulting_main. Preserve the repo/PR/merge event IDs. Use the same saved plan on restart, set-aside recovery and renewal. Verify the full chain, task bindings and original EVT bound before publication. Replay identical bodies or stop on conflict. Finish older decisions in their original shape.",
       "properties": {
         "created": {
-          "description": "Stream creation time from the saved landing-attempt.v2 land.evidence.hub row for EVT subject evt.forge.pr. Use the same row for every suffix. A reader must verify the EVT stream identity and coverage before deferring.",
+          "description": "Stream creation time from the saved land.evidence.hub row for EVT subject evt.forge.pr in the accepted rules mark (landing-attempt.v2 or landing-attempt.v4). Use the same saved row for every suffix and replay. A reader must verify the EVT stream identity and coverage before deferring.",
           "type": "string",
           "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
         },

@@ -15,6 +15,7 @@ mod distil;
 mod endpoint;
 mod escalate;
 mod git;
+mod git_patch;
 pub mod health;
 #[cfg(test)]
 #[path = "../tests/support/inputs.rs"]
@@ -26,6 +27,7 @@ mod limits;
 mod lines;
 mod links;
 mod merge_again;
+mod merge_loss;
 mod note_checks;
 mod note_send;
 mod open;

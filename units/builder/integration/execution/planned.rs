@@ -72,8 +72,15 @@ impl Executor for FailGit {
     fn index_tree(&self, src: &str, repo: &str) -> Result<Out, HostError> {
         self.inner.index_tree(src, repo)
     }
-    fn merge_tree(&self, src: &str, repo: &str, start: &str, head: &str) -> Result<Out, HostError> {
-        self.inner.merge_tree(src, repo, start, head)
+    fn merge_tree(
+        &self,
+        src: &str,
+        repo: &str,
+        start: &str,
+        head: &str,
+        attributes: Option<&str>,
+    ) -> Result<Out, HostError> {
+        self.inner.merge_tree(src, repo, start, head, attributes)
     }
     fn fetch_main(&self, src: &str, repo: &str, cancel: &Cancel) -> Result<(), HostError> {
         self.inner.fetch_main(src, repo, cancel)
@@ -431,10 +438,13 @@ async fn a_change_that_leaves_out_every_step_passes_and_packs_its_tests() {
 async fn a_release_cut_and_a_head_without_a_common_commit_run_the_nights_steps() {
     let mut repo = Repo::new().await;
     let every = json!([{"name":"unit"}, {"name":"links"}, {"name":"full"}]);
+    let (nightly, full) = (json!("nightly"), json!("full"));
+    let ran = |why| ["compile", "manual"].map(|name| (name, "pass", why));
     let head = repo.change(&[("releases/1.md", "cut\n")]);
     let cut = repo.gate("repository", FIRST, &head).await;
     assert_eq!(cut["test_plan"], every);
     assert_eq!(cut["compared"], repo.head());
+    assert_eq!(rows(&cut), ran(&nightly));
 
     git(&repo.origin, &["switch", "-q", "--orphan", "other"]);
     git(&repo.origin, &["checkout", "main", "--", "."]);
@@ -443,9 +453,9 @@ async fn a_release_cut_and_a_head_without_a_common_commit_run_the_nights_steps()
     let row = repo.ready(SECOND, &head).await;
     assert_eq!(row["test_plan"], every);
     assert_eq!(row["compared"], Value::Null);
-    let nightly = json!("nightly");
-    let ran = ["compile", "manual"].map(|name| (name, "pass", &nightly));
-    assert_eq!(rows(&row), ran);
+    assert_eq!(row["ready_key"], Value::Null);
+    // Not known to be a release: a full pull request, with the night's steps (hgl-ai#6240).
+    assert_eq!(rows(&row), ran(&full));
 }
 
 /// Also where main would have the name in both files only after the landing.
@@ -581,7 +591,8 @@ async fn ready_gate_and_rerun_prepare_the_base_and_skip_strict_without_one() {
 
 /// hgl-ai#5687: a failed path diff drops `compared` and runs all steps, keeping the
 /// resolved merge base for strict and fallback guards while withholding gate reuse so a
-/// subsequent gate runs its own PullRequest plan (including `on = ["pull-request"]` steps).
+/// subsequent gate runs its own PullRequest plan. All steps are those of both triggers, as
+/// a release cannot be ruled out (hgl-ai#6240).
 #[tokio::test]
 async fn a_failed_path_diff_still_runs_strict_and_fallback_with_the_resolved_base() {
     let mut repo = Repo::new().await;
@@ -623,8 +634,10 @@ async fn a_failed_path_diff_still_runs_strict_and_fallback_with_the_resolved_bas
     assert_eq!(ready["base_sha"], Value::Null);
     assert_eq!(ready["ready_key"], Value::Null);
     let pr_only = step_of(&ready, "pr-only");
-    assert_eq!(pr_only["status"], "skipped");
-    assert_eq!(pr_only["trigger_skip"], "trigger-mismatch");
+    assert_eq!(pr_only["status"], "pass", "{pr_only}");
+    assert_eq!(pr_only["trigger_skip"], Value::Null);
+    let every = json!([{"name":"unit"}, {"name":"links"}, {"name":"full"}]);
+    assert_eq!(ready["test_plan"], every);
     let dir = repo.site.worker.lane.log_dir(work(&ready)).unwrap();
     for name in ["strict", "fallback"] {
         assert_eq!(step_of(&ready, name)["status"], "pass", "{name}");
@@ -641,6 +654,7 @@ async fn a_failed_path_diff_still_runs_strict_and_fallback_with_the_resolved_bas
     assert_eq!(gate["base"], main);
     assert_eq!(gate["base_sha"], main);
     assert_eq!(step_of(&gate, "pr-only")["status"], "pass");
+    assert_eq!(gate["test_plan"], src_only());
     let dir = repo.site.worker.lane.log_dir(work(&gate)).unwrap();
     for name in ["strict", "fallback"] {
         assert_eq!(step_of(&gate, name)["status"], "pass", "{name}");
