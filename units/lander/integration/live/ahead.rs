@@ -737,6 +737,7 @@ mod train {
 
     mod live;
     mod replay;
+    mod trial;
     mod units;
 
     async fn caught_up(run: &Run) -> Result<()> {

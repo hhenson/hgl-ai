@@ -58,7 +58,8 @@ async fn a_statement_that_a_bridge_repeats_costs_two_reads() {
     assert!(answering.findings().is_empty());
 }
 
-/// The seat was cleared at 60 of an EVT that has gone since.
+/// The bridge said at 60 of an EVT that has gone since that it released the binding.
+/// Its document does not have that.
 #[tokio::test]
 async fn what_a_seat_says_after_evt_is_remade_counts_from_any_place() {
     use super::landing::restored::{remake, unmark};
@@ -68,11 +69,10 @@ async fn what_a_seat_says_after_evt_is_remade_counts_from_any_place() {
         play(&ctx, &m).await;
         play(&ctx, &receipt(&asks(&p)[0], 41, SOL, "clean")).await;
         bound_astra(&p).await;
-        let mut cleared = effort(60, "high");
-        cleared.env.id = "cleared".into();
-        cleared.body["state"] = json!("cleared");
-        cleared.body["pending"] = json!([]);
-        play(&ctx, &cleared).await;
+        let mut released = effort(60, "high");
+        released.env.id = "released".into();
+        released.body["state"] = json!("released");
+        play(&ctx, &released).await;
         // In one EVT the place tells which is the newer.
         play(&ctx, &effort(59, "high")).await;
         assert_eq!(asks(&p).len(), 1, "{place} {marked}");

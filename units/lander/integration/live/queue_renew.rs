@@ -7,7 +7,7 @@ use super::skip::shown;
 use super::unread::{rebuilt, spoil};
 use super::*;
 use futures::StreamExt;
-use hgl_ai_kit::LockRecord;
+use hgl_ai_kit::{LockRecord, hub::memory::Gate};
 use hgl_ai_lander::journal::{Record, UnreadDrop};
 use serde::Deserialize;
 use std::pin::Pin;
@@ -457,13 +457,14 @@ async fn a_renewal_of_which_any_write_fails_is_done_once() -> Result<()> {
     Ok(())
 }
 
-/// Hold the hub at `point` once `when` holds there. What asks has not ended by then.
+/// Hold the hub at `point` once `when` holds there. What asks has not ended by then, and goes
+/// on once the gate that this gives is opened.
 pub(super) async fn held_at(
     hub: &MemoryHub,
     mut ask: Pin<&mut impl Future<Output: std::fmt::Debug>>,
     point: &str,
     when: impl Fn(&MemoryHub) -> bool,
-) {
+) -> Gate {
     let mut gate = hub.gate(point);
     loop {
         tokio::select! {
@@ -472,7 +473,7 @@ pub(super) async fn held_at(
             () = gate.reached() => {}
         }
         if when(hub) {
-            return;
+            return gate;
         }
         let next = hub.gate(point);
         gate.open();

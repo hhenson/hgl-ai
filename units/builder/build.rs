@@ -40,6 +40,7 @@ fn main() -> io::Result<()> {
         "roles",
         "bridge",
         "builder",
+        "tester",
         "checks",
         "cap",
         "tree",
