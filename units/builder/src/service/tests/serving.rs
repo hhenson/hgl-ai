@@ -2306,7 +2306,7 @@ async fn a_repeat_during_an_adoption_leaves_the_build_to_one_job() {
     let busy = site.worker.slots.acquire().await.unwrap();
     let name = key(FIRST);
     site.h.doc_create(&name, site.ask(FIRST)).await.unwrap();
-    let listed = site.memory.gate(&format!("get:{name}"));
+    let listed = site.memory.gate(&format!("newest:{PREFIX}"));
     let (worker, h) = (site.worker.clone(), site.h.clone());
     let mut adoption = tokio::spawn(async move { worker.adopt(&h).await });
     listed.reached().await;

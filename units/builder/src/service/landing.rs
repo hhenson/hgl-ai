@@ -80,7 +80,7 @@ pub(super) struct Replacement {
 
 /// The replacement that `r` has saved, while no record in `rows` is that build. The
 /// pointer is written first, and another build can have taken its ID.
-fn unsubmitted<'a>(r: &'a Value, rows: &[Value]) -> Option<&'a Value> {
+fn unsubmitted<'a>(r: &'a Value, rows: &[&Value]) -> Option<&'a Value> {
     let by = r["replaced"]["by"].as_str()?;
     let next = &r["replacement"];
     let host = next["host"].as_str()?;
@@ -405,7 +405,7 @@ impl Worker {
         h: &dyn Hub,
         body: &Value,
         packages: &Value,
-        rows: &[Value],
+        rows: &[&Value],
     ) -> Result<BTreeSet<String>> {
         let mut coming = BTreeSet::new();
         for r in rows {
@@ -448,7 +448,7 @@ impl Worker {
         h: &dyn Hub,
         body: &Value,
         packages: &Value,
-        rows: &[Value],
+        rows: &[&Value],
     ) -> Result<bool> {
         let platform = format!("{}-{}", field(body, "platform")?, field(body, "arch")?);
         for row in rows {
@@ -485,7 +485,8 @@ impl Worker {
         h: &dyn Hub,
         r: &Value,
     ) -> Result<Option<Replacement>> {
-        self.replaced_among(h, r, &records(h).await?).await
+        let history = self.history(h).await?;
+        self.replaced_among(h, r, &values(&history)).await
     }
 
     /// [`Self::replaced_input`] by the records `rows`.
@@ -493,9 +494,9 @@ impl Worker {
         &self,
         h: &dyn Hub,
         r: &Value,
-        rows: &[Value],
+        rows: &[&Value],
     ) -> Result<Option<Replacement>> {
-        let find = |id: &str| rows.iter().find(|v| v["id"] == id);
+        let find = |id: &str| rows.iter().copied().find(|v| v["id"] == id);
         // `fresh` marks the build that did the work, which can be a gate that `v` reused.
         let marked = |v: &Value| {
             [v["id"].as_str(), Some(work(v))]
@@ -511,12 +512,22 @@ impl Worker {
                 && rows.iter().any(|v| {
                     v["unit"] == *unit
                         && v["version"] == *version
-                        && package_available(rows.iter(), v, r, &self.lane.cfg.host, os, arch)
+                        && package_available(
+                            rows.iter().copied(),
+                            v,
+                            r,
+                            &self.lane.cfg.host,
+                            os,
+                            arch,
+                        )
                         && self.has_package(work(v))
                 })
         };
         let mut packages = None;
-        for old in rows.iter().filter(|v| v["host"] == r["host"]) {
+        for &old in rows {
+            if old["host"] != r["host"] {
+                continue;
+            }
             let mut seen = BTreeSet::new();
             let mut last = old;
             let mut saved = None;
@@ -1029,7 +1040,8 @@ impl Worker {
             if !judged(&build.value)
                 && build.value["not_run_cause"] != "no-builder"
                 && !over
-                && !records(h).await?.iter().any(|r| {
+                && !self.history(h).await?.values().any(|doc| {
+                    let r = &doc.value;
                     r["retry_of"] == *id && r["landing"] == build.value["landing"] && judged(r)
                 })
             {
