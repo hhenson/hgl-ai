@@ -1526,6 +1526,11 @@ async fn publish(
             .doc_update(&key, json!(intent), revision)
             .await
             .map_err(|_| hub_away())?;
+        // The forge has no conditional edit: no hub round trip between this read and
+        // the write.
+        if let Some(held) = held.as_deref_mut() {
+            held.writing().await?;
+        }
         let current = ready.current(&intent, number).await?;
         if current["body"] != pull["body"]
             || current["base"]["sha"] != base
@@ -1535,9 +1540,10 @@ async fn publish(
                 "the pull request changed before updating its description",
             ));
         }
-        ready
-            .write_closing(number, &body, held.as_deref_mut())
-            .await?;
+        ready.write_closing(number, &body).await?;
+        if let Some(held) = held.as_deref_mut() {
+            held.written().await?;
+        }
         pull = ready.current(&intent, number).await?;
         if pull["body"] != body || pull["base"]["sha"] != base || pull["head"]["sha"] != head {
             return Err(retry(

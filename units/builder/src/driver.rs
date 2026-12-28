@@ -23,6 +23,7 @@ pub(crate) mod peaks;
 mod reserve;
 mod schedule;
 mod step;
+mod weights;
 use step::StepContext;
 
 pub use crate::selection::Trigger;

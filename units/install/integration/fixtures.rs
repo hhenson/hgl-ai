@@ -341,6 +341,17 @@ fn first_profile_keeps_credentials_out_of_worker_roots() -> Result<()> {
     write(&paths.unit("bridge"), "edited")?;
     assert!(check_app(&p.home, &paths.managed, "bridge", true).is_err());
     write(&paths.unit("bridge"), &unit)?;
+    // A CPU weight is the operator's to give, and nothing else is.
+    let own = paths.unit("bridge").with_extension("service.d");
+    DirBuilder::new().mode(0o700).create(&own)?;
+    let weight = own.join("weight.conf");
+    write(&weight, "[Service]\nCPUWeight=200\n")?;
+    check_app(&p.home, &paths.managed, "bridge", false)?;
+    Plan::build(&p, &paths, &server, &layout)?;
+    write(&weight, "[Service]\nCPUWeight=200\nNice=5\n")?;
+    assert!(check_app(&p.home, &paths.managed, "bridge", false).is_err());
+    assert!(Plan::build(&p, &paths, &server, &layout).is_err());
+    fs::remove_dir_all(own)?;
     assert!(unit.contains("ConditionFileIsExecutable=%h/.local/share/hgl-v3/bin/bridge"));
     assert!(unit.contains("HGL_AI_HOST_FILE=%h/.local/share/hgl-v3/bridge/host.toml"));
     let settings = fs::read_to_string(base.join("bridge/host.toml"))?;

@@ -123,6 +123,7 @@ pub async fn run_apart(
         job: j,
         trees: &trees,
         dir: cwd,
+        start: None,
         scope: None,
         tests: None,
         debug: None,

@@ -3517,6 +3517,34 @@ impl Trees {
         Ok(tree?.trim().to_string())
     }
 
+    /// The commit that the merge in the checkout would become with the files as they are now.
+    /// No branch has it. None: no merge waits.
+    pub(crate) fn waiting_merge(&self, dir: &Path) -> Result<Option<String>> {
+        let src = &self.checkout;
+        let _lock = WorkLock::take(dir, LOCK_WAIT)?;
+        let Some(git_dir) = self.git.checkout_git_dir(src)? else {
+            return Err(TreeError::Invalid("the tree has no checkout".into()));
+        };
+        let Some(heads) = merge_heads(&git_dir)? else {
+            return Ok(None);
+        };
+        let tree = self.work_tree(src, &git_dir, &read_work(dir)?.behind)?;
+        let mut a = args(&[
+            "commit-tree",
+            &tree,
+            "-m",
+            "A merge that waits",
+            "-p",
+            "HEAD",
+        ]);
+        for theirs in heads {
+            a.extend(["-p".to_string(), theirs]);
+        }
+        let commit = self.git.run(src, a)?.trim().to_string();
+        crate::check_head(&commit)?;
+        Ok(Some(commit))
+    }
+
     /// The role's merge that waits for its commit: its base and what is left to settle.
     pub(crate) fn merging(&self, dir: &Path) -> Result<Option<(String, Vec<Conflict>)>> {
         let src = &self.checkout;

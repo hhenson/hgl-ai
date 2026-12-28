@@ -45,6 +45,8 @@ pub struct Builder {
     pub step_wait_report_gib: Option<u32>,
     #[serde(rename = "step_wait_report_cores", skip_serializing)]
     pub _legacy_step_wait_report_cores: Option<u32>,
+    pub build_cpu_weight: Option<u32>,
+    pub gate_cpu_weight: Option<u32>,
 }
 #[cfg(unix)]
 pub fn expand(s: &str) -> std::io::Result<PathBuf> {

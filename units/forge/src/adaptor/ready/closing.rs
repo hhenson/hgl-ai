@@ -1,5 +1,5 @@
 //! Closing directives in the author's Ready text and the corresponding PR edit.
-use super::{Cause, Held, Intent, Ready, Refusal, Result, Stop, To, retry, shown, unread};
+use super::{Cause, Intent, Ready, Refusal, Result, Stop, To, retry, shown, unread};
 use crate::{MAX_JSON, http::Method};
 use hgl_ai_kit::Hub;
 use serde::{Deserialize, Serialize};
@@ -174,29 +174,18 @@ impl Ready<'_> {
         Ok(Some(format!("{block}\n\n")))
     }
 
-    pub(super) async fn write_closing(
-        &self,
-        number: u64,
-        body: &str,
-        mut held: Option<&mut Held<'_>>,
-    ) -> Result<()> {
+    pub(super) async fn write_closing(&self, number: u64, body: &str) -> Result<()> {
         let path = format!("{}/pulls/{number}", self.api()?);
         let payload = json!({"body":body});
-        if let Some(held) = held.as_deref_mut() {
-            held.writing().await?;
-        }
-        let result = super::super::landings::write(
+        super::super::landings::write(
             self.repo,
             Method::Patch,
             &path,
             &payload,
             "the pull request description",
         )
-        .await;
-        if let Some(held) = held {
-            held.written().await?;
-        }
-        result.map_err(retry)
+        .await
+        .map_err(retry)
     }
 }
 

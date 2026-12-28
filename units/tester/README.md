@@ -601,7 +601,7 @@ count the ordinary slots alone, and `running` has the runs of both. Until
 `jobs_by_step` overrides the recipe's `jobs` (or legacy `min_jobs`).
 Otherwise `step_jobs` defaults to 8, limited by the step's memory budget.
 Each is a ceiling clamped to the execution host when its size is known.
-The operating system shares processors.
+The operating system shares processors, by [one weight for all steps](#the-processor-share-of-the-steps).
 To replace a host's overrides while it runs, use
 
     hgl-ai rules set tester.jobs_by_step.HOST '{"test":12,"lint":1}' --reason TEXT
@@ -619,6 +619,36 @@ as soon as memory is free. Both pools count running reservations under
 the pool lock. A custom selection from a gate build remains ordinary.
 `test status` shows the first waiting step, the memory requested and
 available, or the earlier request holding it up.
+
+## The processor share of the steps
+
+`cpu_weight` in `[tester]` of the host file (1 to 10000, default 100) is the weight of the
+steps where processors are contended (hgl-ai#6635). It is a share and no limit: tests still
+slow a build that wants the same processors, and get those that nobody else wants. Nothing is
+counted, reserved or queued by it.
+
+- On Linux all steps are below one slice, `app-hgl_ai_tester_<records>.slice`, or inside the
+  slice that the tester itself is in (`HGL_AI_SLICE`). The slice has that CPU weight, so ten
+  steps weigh as much as one. A weight counts only against what is beside it in the same
+  parent: against the builder's slice, with systemd's default of 100, where both are
+  directly in `app.slice`. If the tester is in a slice of its own, that one's weight
+  decides there, and `cpu_weight` only against what else is inside.
+  Each step keeps its own scope in there, with its memory limit and its cleanup.
+- If the name of the slice that the tester is in is too long for one below it, the steps stay
+  in that slice, the setting has no effect, and `health` warns.
+- The running service gives the slice a changed weight, which holds at once for the steps that
+  run. It reads the file at least each `rules_retry_seconds`. The weight is a runtime
+  property (`systemctl --user set-property --runtime`): the slice keeps it through a restart
+  of the tester.
+- macOS has no groups with a weight, nor has a Linux host where cap makes no scopes. There
+  each step gets a nice value from the setting when it starts: 0 for 100 or more, 3 for 50,
+  10 for 10, 19 for 1. A tester that has a higher one itself passes that on, as only root may
+  go below. It counts for each process, so many steps still weigh more than one, and a
+  change holds for the steps that start after it.
+- On Windows the setting has no effect.
+
+The check `steps' CPU weight` of `health` shows what is in force. Where the weight cannot be
+set it warns, the steps run all the same, and the tester tries again.
 
 ## The memory that a step reserves
 
@@ -784,7 +814,9 @@ program was built with (hgl-ai#4083) and reads no contract directory. A
 `resources`, `sdk` and [`scratch`](#the-place-of-the-scratch) are optional. `artifact_wait_seconds` (1 to 3600,
 default 300) is how long the builder may take to answer one read of an
 artifact or a recipe, and `artifact_tries` (1 to 100, default 3) how often
-one read is asked for before the run ends without a result. While the hub
+one read is asked for, each time with a new ID, before the run ends without a
+result. No answer in that time and a refusal of any kind count alike, and the
+run tells the last reason. While the hub
 is full or away a read waits for it. `progress_wait_seconds` (0 to 600, default 5) is
 how long an ended run waits for its last progress events.
 `step_artifacts_mib` (0 to 1048576, default 256, 0 for no limit) is what the
@@ -801,7 +833,7 @@ than a tester takes. The refusal then names the file, its size and this limit.
 `step_env` (default `["RUSTUP_HOME"]`) names the variables that a step takes over from the
 tester's own environment, and `rustup_home` (an absolute path, default none) is the
 `RUSTUP_HOME` of a step where the tester has none set, or one without `toolchains`.
-The running service reads these settings, `peer_grace_seconds` and `peers`, again before each use, so a
+The running service reads these settings, [`cpu_weight`](#the-processor-share-of-the-steps), `peer_grace_seconds` and `peers`, again before each use, so a
 change needs no restart. A run keeps the `step_artifacts_mib` and the `failed_`
 figures that it started with. A value out of range, or a file that does not load, keeps the last
 good ones; a tester that starts has none, so a bad value, a `step_env` that names

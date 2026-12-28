@@ -150,3 +150,36 @@ async fn a_lost_create_reply_keeps_the_closing_block_known() {
         "{body}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_edit_by_somebody_before_any_read_is_kept() {
+    let mut nth = 1;
+    loop {
+        let (bus, _) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge::default()));
+        let ingress = start(&bus, &state);
+        assert_eq!(apply(&ingress, &ready_note(&ingress)).await, Handled::Done);
+        state.lock().unwrap().change = Some(("pulls/40", nth, |f| {
+            let pull = f.pulls.last_mut().unwrap();
+            let body = pull["body"].as_str().unwrap();
+            pull["body"] = json!(format!("{body}\n\nSomebody's words."));
+        }));
+        let mut ready = ready_note(&ingress);
+        ready.env.id = "closing-ready".into();
+        ready.body["text"] = json!("Closes #41");
+        if apply(&ingress, &ready).await != Handled::Done {
+            assert_eq!(apply(&ingress, &ready).await, Handled::Done, "read {nth}");
+        }
+        let state = state.lock().unwrap();
+        assert_eq!(state.written, ["PATCH pulls/40"], "read {nth}");
+        if state.change.is_some() {
+            break;
+        }
+        let body = state.pulls.last().unwrap()["body"].as_str().unwrap();
+        assert!(body.starts_with("Closes #12\nAlso settles #41\n\n<!-- forge-task-"));
+        assert!(body.ends_with("-->\n\nSomebody's words."), "read {nth}");
+        nth += 1;
+    }
+    // At least the first read, the one before the write and the one after it.
+    assert!(nth > 3, "{nth}");
+}

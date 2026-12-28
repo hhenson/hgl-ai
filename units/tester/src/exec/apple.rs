@@ -62,8 +62,8 @@ fn selected() -> std::io::Result<Vec<u8>> {
     Ok(if status.success() { out } else { Vec::new() })
 }
 
-/// The startup probes share a deadline for reading stdout and reaping each
-/// helper. Keep the group leader until the pipe closes so its ID stays ours.
+/// A short helper of the service has one deadline for reading its stdout and for
+/// reaping it. Keep the group leader until the pipe closes so its ID stays ours.
 pub(crate) fn bounded_output(
     cmd: &mut Command,
     bytes: u64,
@@ -73,7 +73,7 @@ pub(crate) fn bounded_output(
     cmd.stdin(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
-    let mut child = cmd.stdout(Stdio::piped()).spawn()?;
+    let mut child = super::launch::start_child(cmd.stdout(Stdio::piped()))?;
     collect(&mut child, bytes, deadline)
 }
 

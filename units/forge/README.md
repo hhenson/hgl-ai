@@ -169,7 +169,7 @@ A Ready without directives leaves the description alone. The worker receives a
 refusal for unknown issues and references to another repository.
 A new pull request is created with these lines. On an existing one the adaptor edits
 the description. Forgejo has no conditional edit, so a change that somebody makes
-between the last read and that write is lost.
+between the read just before that write and the write itself is lost.
 
 **A refusal** says its cause and what to do, in the log and in the health check
 `ready`, which shows the newest ones, one for each task. A task's refusal goes once a

@@ -703,7 +703,7 @@ impl Local {
             .launcher
             .start("step", &paths(&roots), &paths(&readable))?;
         launch.step_temp(Path::new(&ws.tmp))?;
-        launch.registration = step.slice.clone();
+        launch.admitted(step.slice.clone());
         let cmd = cmd(&mut launch)?;
         let run = if self.platform == Platform::Macos {
             launch.run_whole(&cmd, spec, log, cancel)
