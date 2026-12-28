@@ -13,6 +13,10 @@ pub struct Builder {
     pub concurrency: u32,
     /// Live override. Without it, use at least one place even on a serial lane.
     pub slots: Option<u32>,
+    /// Extra places for short runs alone, used when every ordinary one is taken. 0: none.
+    pub short_slots: Option<u32>,
+    /// The longest usual time, in minutes, of a run that may take one.
+    pub short_minutes: Option<u32>,
     pub step_pool_gib: Option<u32>,
     pub step_reserve_gib: Option<u32>,
     pub step_backfill_seconds: Option<u32>,
