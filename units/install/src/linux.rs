@@ -212,7 +212,8 @@ impl crate::plan::Manager for Host<'_> {
                 "--all",
                 path.file_name().unwrap().to_str().unwrap(),
                 "-p",
-                "LoadState,FragmentPath,DropInPaths,ActiveState,MainPID,UnitFileState,Id",
+                "LoadState,FragmentPath,DropInPaths,NeedDaemonReload,ActiveState,MainPID,\
+                 UnitFileState,Id",
             ])?;
             let (running, busy) = manager(&state, &path, role == HUB, installed)?;
             if role == HUB {
@@ -353,10 +354,26 @@ pub(crate) fn manager(
             .ok_or_else(|| anyhow!("user manager missing {key}"))
     };
     ensure!(
-        get("Id")? == expected.file_name().unwrap().to_str().unwrap()
-            && get("DropInPaths")?.is_empty(),
-        "unexpected unit alias or overrides"
+        get("Id")? == expected.file_name().unwrap().to_str().unwrap(),
+        "unexpected unit alias"
     );
+    let loaded = get("DropInPaths")?;
+    if !loaded.is_empty() {
+        // Their names have no space.
+        let own = crate::weight::drop_ins(expected)?;
+        ensure!(
+            loaded
+                .split(' ')
+                .all(|path| own.iter().any(|p| p.as_os_str() == path)),
+            "unexpected unit overrides"
+        );
+        // Else the service may have more than its files say now.
+        ensure!(
+            get("NeedDaemonReload")? == "no",
+            "{} changed since the user manager read it: run systemctl --user daemon-reload",
+            get("Id")?
+        );
+    }
     if get("LoadState")? == "not-found" {
         ensure!(
             !installed
@@ -464,6 +481,43 @@ mod tests {
             .is_err()
         );
         assert!(manager(&state.replace("MainPID=0", "MainPID=42"), path, true, false).is_err());
+    }
+
+    #[test]
+    fn a_service_may_have_a_cpu_weight_and_no_other_override() {
+        use crate::weight::tests::{WEIGHT, put, weighted};
+        let (_dir, unit, file) = weighted(WEIGHT);
+        let show = |paths: &str| {
+            format!(
+                "Id=hgl-v3-nats.service\nLoadState=loaded\nFragmentPath={}\nDropInPaths={paths}\n\
+                 NeedDaemonReload=no\nActiveState=inactive\nUnitFileState=enabled\nMainPID=0",
+                unit.display()
+            )
+        };
+        let own = file.to_str().unwrap();
+        let state = |text: &str| manager(text, &unit, true, true);
+        assert_eq!(state(&show("")).unwrap(), (None, false));
+        assert_eq!(state(&show(own)).unwrap(), (None, false));
+        // The other checks still hold.
+        for (from, to) in [
+            ("Id=hgl-v3-nats", "Id=other"),
+            ("FragmentPath=", "FragmentPath=/other"),
+            ("ActiveState=inactive", "ActiveState=activating"),
+            ("NeedDaemonReload=no", "NeedDaemonReload=yes"),
+        ] {
+            assert!(state(&show(own).replace(from, to)).is_err(), "{to}");
+        }
+        // One of another place, alone and beside the good one.
+        let other = "/etc/systemd/user/service.d/weight.conf";
+        assert!(state(&show(other)).is_err());
+        assert!(state(&show(&format!("{own} {other}"))).is_err());
+
+        let second = file.with_file_name("second.conf");
+        put(&second, "[Service]\nNice=5\n");
+        assert!(state(&show(&format!("{own} {}", second.display()))).is_err());
+        fs::remove_file(second).unwrap();
+        put(&file, &format!("{WEIGHT}Nice=5\n"));
+        assert!(state(&show(own)).is_err());
     }
 
     #[test]
