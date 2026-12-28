@@ -49,6 +49,7 @@ fn attach_bounded(
     let mut left = limit;
     let checkout = checkout.and_then(CheckoutPaths::new);
 
+    let diagnostics = [&body["errors"], &body["tests"]["failures"]];
     let logs: Vec<_> = body["steps"]
         .as_array()
         .into_iter()
@@ -61,18 +62,26 @@ fn attach_bounded(
                 .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
             let row = json!({"step": step, "text": ""});
             let overhead = serde_json::to_vec(&row).expect("row is JSON").len();
-            let minimum = wire_bytes(tail.chars().next_back()?);
-            Some((step, tail, overhead, minimum))
+            let messages: Vec<_> = diagnostics
+                .into_iter()
+                .flat_map(|rows| rows.as_array().into_iter().flatten())
+                .filter(|row| row["step"].as_str() == Some(step))
+                .filter_map(|row| row["message"].as_str())
+                .filter(|message| !message.is_empty())
+                .map(|message| diagnostic(message, checkout.as_ref()))
+                .collect();
+            let tail_minimum = wire_bytes(tail.chars().next_back()?);
+            let minimum = messages
+                .iter()
+                .filter_map(|message| message.chars().next())
+                .map(|c| wire_bytes(c) + 2) // diagnostic newline
+                .fold(tail_minimum, usize::min);
+            Some((step, tail, overhead, minimum, messages))
         })
         .collect();
-    let diagnostics = || {
-        [&body["errors"], &body["tests"]["failures"]]
-            .into_iter()
-            .flat_map(|rows| rows.as_array().into_iter().flatten())
-    };
     let count = logs.len();
     let mut excerpts = Vec::new();
-    for (index, (step, tail, overhead, minimum)) in logs.iter().enumerate() {
+    for (index, (step, tail, overhead, minimum, messages)) in logs.iter().enumerate() {
         let remaining = count - index;
         let overhead = overhead + usize::from(!excerpts.is_empty());
         let minimum = overhead + minimum;
@@ -81,10 +90,9 @@ fn attach_bounded(
         }
         let share = left / remaining;
 
-        // Keep enough wire room for later rows to carry at least the last
-        // character of their tails. Rows that fit can borrow unused space.
+        // Reserve the cheapest eligible text for later rows that fit.
         let mut reserved = 0;
-        for (_, _, later_overhead, later_minimum) in &logs[index + 1..] {
+        for (_, _, later_overhead, later_minimum, _) in &logs[index + 1..] {
             let cost = later_overhead + later_minimum + 1; // comma between rows
             if cost <= room - minimum - reserved {
                 reserved += cost;
@@ -96,15 +104,10 @@ fn attach_bounded(
             wire: wire_share - overhead,
         };
         let mut text = String::new();
-        for message in diagnostics()
-            .filter(|row| row["step"].as_str() == Some(*step))
-            .filter_map(|row| row["message"].as_str())
-            .filter(|message| !message.is_empty())
-        {
+        for message in messages {
             if budget.bytes < 2 || budget.wire < 3 {
                 break;
             }
-            let message = diagnostic(message, checkout.as_ref());
             budget.bytes -= 1;
             budget.wire -= 2;
             let end = message
@@ -189,10 +192,17 @@ pub struct CheckoutPaths<'a> {
     prefix: Regex,
 }
 
-static PARENT_COMPONENT: LazyLock<Regex> = LazyLock::new(|| {
-    let separator = if cfg!(windows) { r"[\\/]" } else { "/" };
-    Regex::new(&format!(r#"{separator}\.\.(?:{separator}|$|[\s:'"\])])"#))
-        .expect("parent path component")
+static ABSOLUTE_PARENT_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    let (root, separator) = if cfg!(windows) {
+        (r"(?:[A-Za-z]:[\\/]|[\\/]{2})", r"[\\/]")
+    } else {
+        ("/", "/")
+    };
+    // Spaces may be part of the filename, including in rustfmt headers.
+    Regex::new(&format!(
+        r#"(?i)(?:^|[\s="'`(\[:,;<>{{|&@!]){root}(?:[^"'\r\n<>]*{separator})?\.\.(?:{separator}|$|[\s:'"\])])"#
+    ))
+    .expect("absolute path with a parent component")
 });
 
 impl<'a> CheckoutPaths<'a> {
@@ -221,7 +231,7 @@ impl<'a> CheckoutPaths<'a> {
     /// usual masks. Use only after checking original multiline and decoded
     /// credential masks. Ambiguous paths are masked without filesystem lookup.
     pub fn repository_line(&self, line: &str) -> Option<String> {
-        let ambiguous = PARENT_COMPONENT.is_match(line);
+        let ambiguous = ABSOLUTE_PARENT_PATH.is_match(line);
         let prefix = &self.prefix;
         let checkout = self.checkout;
         if !ambiguous && !prefix.is_match(line) {
@@ -459,6 +469,31 @@ mod tests {
                 Some("[redacted]\n")
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_parent_paths_are_preserved() {
+        let checkout = CheckoutPaths::new("/srv/work/tree").unwrap();
+        let line = r#"+ const TEXT: &str = include_str!("fixtures/../shared.txt");"#;
+        assert_eq!(checkout.repository_line(line), None);
+    }
+
+    #[test]
+    fn short_diagnostic_fits_without_the_more_expensive_tail() {
+        let mut body = failed_note();
+        body["errors"][0]["message"] = "x".into();
+        body["padding"] = "".into();
+        let base = serde_json::to_vec(&body).unwrap().len();
+        let row = serde_json::to_vec(&json!([{"step": "format", "text": "x\n"}])).unwrap();
+        let field = r#","failure_logs":"#.len();
+        body["padding"] = "x"
+            .repeat(MAX_MESSAGE_BYTES - ENVELOPE_BYTES - base - field - row.len())
+            .into();
+        attach_bounded(&mut body, None, DEFAULT_TEXT_BYTES, |step| {
+            (step == "format").then(|| vec![0])
+        });
+        assert_eq!(body["failure_logs"][0]["text"], "x\n");
     }
 
     #[test]
