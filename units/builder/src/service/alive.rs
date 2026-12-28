@@ -81,6 +81,8 @@ pub(super) struct Signs {
     pub owner: i64,
     /// Recomputed at startup and on recipe activation, reused on every beat.
     repositories: Option<BTreeSet<String>>,
+    /// Only the latest activation may finish updating the inventory.
+    scan: u64,
     /// The last sign was withdrawn. What still runs here goes on.
     withdrawn: bool,
     /// The interval that was in force for that sign. It may not last for a longer one.
@@ -420,18 +422,32 @@ impl Worker {
         self.beats_while_ending(h, &mut changes, true).await;
     }
 
-    /// Serialize scans with sign writes so an earlier activation cannot
-    /// overwrite a newer list. Before admission the first beat publishes it.
-    pub(super) async fn refresh_repositories(&self, h: &dyn Hub) -> Result<()> {
-        let lane = self.lane.clone();
+    /// A beat or withdrawal never waits for the file system. While scanning
+    /// the installed set is unknown. Before admission the first beat publishes it.
+    pub(super) async fn refresh_repositories(
+        &self,
+        h: &dyn Hub,
+        scan: impl Future<Output = Result<BTreeSet<String>>>,
+    ) {
+        let generation = {
+            let mut signs = self.signs.lock().await;
+            signs.repositories = None;
+            signs.scan += 1;
+            signs.scan
+        };
+        let result = scan.await;
         let mut signs = self.signs.lock().await;
-        signs.repositories = None;
-        match tokio::task::spawn_blocking(move || lane.buildable_repositories()).await? {
+        if signs.scan != generation {
+            return;
+        }
+        match result {
             Ok(repos) => signs.repositories = Some(repos),
             Err(error) => tracing::warn!(%error, "cannot list installed build recipes"),
         }
         drop(signs);
-        self.beat(h).await
+        if let Err(error) = self.beat(h).await {
+            tracing::warn!(%error, "cannot give a sign of life");
+        }
     }
 
     pub(super) async fn beat(&self, h: &dyn Hub) -> Result<()> {

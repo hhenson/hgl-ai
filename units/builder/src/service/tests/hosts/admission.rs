@@ -381,6 +381,83 @@ async fn the_sign_tracks_installed_recipes_at_start_and_activation() {
     let ov = serde_json::from_value(ask.body.clone()).unwrap();
     worker.way(site.h.clone(), &ask, &ov).await.unwrap();
     assert_eq!(reported().await, json!([home]));
+
+    fs::write(cfg.installed_recipes("demo").join("demo"), [0xff]).unwrap();
+    worker.share_placements(h, None).await.unwrap();
+    assert_eq!(reported().await, Value::Null);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_inventory_scan_allows_beats_newer_scans_and_withdrawal() {
+    let (memory, clock) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    let h = site.h.as_ref();
+    let worker = &site.worker;
+    let key = format!("doc.builder.sign.{LINUX}");
+    let read = async || h.doc_get(&key).await.unwrap().unwrap();
+    worker.admit();
+    worker.beat(h).await.unwrap();
+    let initial = read().await;
+    let (started, scanning) = tokio::sync::oneshot::channel();
+    let (resume, released) = tokio::sync::oneshot::channel();
+    let slow = worker.refresh_repositories(h, async {
+        started.send(()).unwrap();
+        released.await.unwrap();
+        Ok(BTreeSet::from(["old".to_owned()]))
+    });
+    let during = async {
+        scanning.await.unwrap();
+        assert!(worker.signs.try_lock().is_ok());
+        clock.advance(chrono::Duration::seconds(1));
+        worker.beat(h).await.unwrap();
+        assert_ne!(read().await.revision, initial.revision);
+        worker.share_placements(h, None).await.unwrap();
+        assert_eq!(
+            read().await.value["buildable_repositories"],
+            json!(["demo"])
+        );
+        worker.withdraw(h).await.unwrap();
+        let withdrawn = read().await;
+        assert_eq!(withdrawn.value["holds_secs"], 0);
+        resume.send(()).unwrap();
+        withdrawn.revision
+    };
+    let ((), withdrawn) = tokio::join!(slow, during);
+    assert_eq!(read().await.revision, withdrawn);
+    worker.admit();
+    worker.beat(h).await.unwrap();
+    assert_eq!(
+        read().await.value["buildable_repositories"],
+        json!(["demo"])
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_sign_write_still_shares_the_recipe_and_the_next_beat_repairs_the_sign() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    let head = "a".repeat(40);
+    fs::write(snapshot(&site, &head).join("demo"), RECIPE).unwrap();
+    let worker = site.worker.with_admin(Arc::new(Activation));
+    worker.admit();
+    let key = format!("doc.builder.sign.{LINUX}");
+    let h = site.h.as_ref();
+    let before = h.doc_get(&key).await.unwrap().unwrap().revision;
+    let fault = faulty::Faulty::at(&site.h, "put", &key, faulty::Fault::Away, 1);
+    let mut ask = placement::gate();
+    ask.env.host = Some(LINUX.into());
+    ask.body = json!({"way":"recipe","item":{"id":"demo","host":LINUX},"reason":"refresh"});
+    let ov = serde_json::from_value(ask.body.clone()).unwrap();
+    worker.way(fault.clone(), &ask, &ov).await.unwrap();
+    assert_eq!(h.doc_get(&key).await.unwrap().unwrap().revision, before);
+    let placement = format!("doc.builder.placement.{head}.demo");
+    assert_eq!(
+        h.doc_get(&placement).await.unwrap().unwrap().value["recipe"],
+        RECIPE
+    );
+    worker.beat(fault.as_ref()).await.unwrap();
+    let sign = h.doc_get(&key).await.unwrap().unwrap();
+    assert_eq!(sign.value["buildable_repositories"], json!(["demo"]));
 }
 
 #[tokio::test(start_paused = true)]

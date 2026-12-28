@@ -119,7 +119,11 @@ impl Worker {
     }
 
     pub(super) async fn share_placements(&self, h: &dyn Hub, only: Option<&str>) -> Result<()> {
-        self.refresh_repositories(h).await?;
+        let lane = self.lane.clone();
+        self.refresh_repositories(h, async move {
+            tokio::task::spawn_blocking(move || lane.buildable_repositories()).await?
+        })
+        .await;
         let root = self.lane.cfg.root.join("placement");
         if !root.is_dir() {
             return Ok(());
