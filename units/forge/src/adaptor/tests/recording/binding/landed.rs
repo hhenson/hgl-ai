@@ -1436,15 +1436,90 @@ async fn another_landing_close_does_not_confirm_a_failed_settlement() {
         f.write_answers = vec![Some(403)];
     });
     rig.hear(event(Some(12))).await;
+    // Another landing has #41 as its own task: it closes it and leaves no comment there.
+    let hub = rig.ingress.hub.as_ref();
+    let repo = rig.ingress.repos.values().next().unwrap();
+    let writer = rig.forge(|f| f.actor);
+    let closes = &rig.ingress.landings.closes;
+    let claimed = closes.claim(hub, repo, writer, 41, "another", None).await;
+    assert!(claimed.unwrap().is_some());
     rig.forge(|f| {
-        let actor = f.actor;
-        let rows = f.extra_timeline.get_mut(&41).unwrap().as_array_mut().unwrap();
-        rows.push(json!({"id":101,"type":"comment","body":"<!-- forge-settled-other -->","user":{"id":actor}}));
-        rows.push(json!({"id":102,"type":"close","user":{"id":actor}}));
+        let rows = f
+            .extra_timeline
+            .get_mut(&41)
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        let id = 100 + rows.len();
+        rows.push(json!({"id":id,"type":"close","user":{"id":writer}}));
     });
+    // Somebody opened it again, so the other has its close and this one is still to come.
+    assert!(
+        closes
+            .claim(hub, repo, writer, 41, "another", None)
+            .await
+            .unwrap()
+            .is_none()
+    );
     rig.restart().await;
     rig.forge(|f| {
         assert_eq!(f.extra_issues[&41]["state"], "closed");
         assert_eq!(f.extra_comments[&41].as_array().unwrap().len(), 1);
     });
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_task_that_was_reopened_before_its_close_was_saved_stays_open() {
+    let landed = format!(
+        "doc.forge.landed.{}",
+        crate::fact::digest(&("demo", 40, MERGE))
+    );
+    let task = format!("doc.forge.landing-task.{}", crate::fact::digest(&landed));
+    // With other issues to settle its result has a record of its own.
+    for (text, record, writes) in [("Ready.", landed, 1), ("Also settles #41", task, 0)] {
+        let mut rig = Rig::bound().await;
+        ready_extras(&rig, text).await;
+        rig.bus.cut(&record, writes);
+        rig.hear(event(Some(12))).await;
+        assert!(rig.trouble().contains("the hub could not"), "{text}");
+        assert_eq!(rig.states(), ["closed", "closed"], "{text}");
+        rig.forge(|f| f.issue["state"] = json!("open"));
+        rig.restart().await;
+        assert_eq!(rig.trouble(), QUIET, "{text}");
+        assert_eq!(rig.states(), ["closed", "open"], "{text}");
+        let written = rig.written();
+        assert_eq!(written.iter().filter(|w| *w == ISSUE).count(), 1, "{text}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_close_belongs_to_the_last_claim_before_it() {
+    let rig = Rig::bound().await;
+    let hub = rig.ingress.hub.as_ref();
+    let repo = rig.ingress.repos.values().next().unwrap();
+    let writer = rig.forge(|f| f.actor);
+    let closes = &rig.ingress.landings.closes;
+    let row = |id: u64, kind: &str, user: u64, at: &str| json!({"id":id,"type":kind,"user":{"id":user},"created_at":at});
+    let show = |rows: Value| rig.forge(|f| f.extra_timeline.insert(41, rows));
+    let closed = async |by: &str, seen| {
+        let claimed = closes.claim(hub, repo, writer, 41, by, seen).await;
+        claimed.unwrap().is_none()
+    };
+    let early = row(1, "close", writer, "2026-01-01T00:00:00Z");
+    show(json!([early]));
+    assert!(!closed("first", None).await, "a close from before");
+    let other = row(2, "close", writer + 1, "2026-01-02T00:00:00Z");
+    show(json!([early, other]));
+    assert!(!closed("first", None).await, "a close by a person");
+    // The second read only the recent records, and there was none.
+    let since = "2026-01-04T00:00:00Z".parse().unwrap();
+    assert!(!closed("second", Some((0, since))).await);
+    let late = row(4, "close", writer, "2026-01-05T00:00:00Z");
+    show(json!([early, other, late]));
+    assert!(closed("second", None).await);
+    let own = row(3, "close", writer, "2026-01-03T00:00:00Z");
+    show(json!([early, other, own, late]));
+    assert!(closed("first", None).await);
+    show(json!([early, other, late]));
+    assert!(!closed("first", None).await, "the close of the second");
 }

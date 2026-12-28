@@ -543,6 +543,26 @@ async fn attempt(
             .max(ingress.writes.figures.now().0.skew_s);
         saved.record.skew_s = Some(effective_skew);
         target.skew = chrono::Duration::seconds(effective_skew.into());
+        // It is held until the forge has answered.
+        let _claimed = match asked.op {
+            Op::Close { number, .. } if saved.record.commented => {
+                let closes = &ingress.landings.closes;
+                let by = asked.document();
+                let claimed = closes
+                    .claim(
+                        hub,
+                        repo,
+                        target.writer,
+                        number,
+                        &by,
+                        Some((plan.after, target.before(target.begun))),
+                    )
+                    .await;
+                let claimed = claimed.map_err(Stop::Again)?;
+                Some(claimed.ok_or_else(|| again("the forge shows the close only now"))?)
+            }
+            _ => None,
+        };
         let earlier = saved.record.sent.take();
         *dispatched = None;
         saved.record.sent = Some(Sent {

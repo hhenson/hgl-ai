@@ -531,6 +531,10 @@ the task waits for a new Ready.
   A repeat finds the comment by its marker and the author, and closes only what is
   open. Once all is done nothing is closed again, so what a person opens later stays
   open.
+- The forge's record of a close names the writer alone. So each operation that closes an
+  issue, a landing or a `close_issue`, first claims it in `doc.forge.closes.*`, with its
+  place in the issue's timeline. After a stop that shows whose close it was: a landing
+  does not close again what it closed and a person opened since.
 - At the start, before the scan of the open items, it reads the landings that EVT got
   since the last one that it saved or the last start, whichever is later
   (`doc.forge.landings` has the place), and closes them. Else the

@@ -20,13 +20,9 @@ pub(super) fn lines(text: &str, issue: u64) -> Option<Vec<String>> {
     let mut fence = None;
     let mut comment = false;
     for line in text.lines() {
-        if comment {
-            comment = !line.contains("-->");
-            continue;
-        }
         let trimmed = line.trim();
         let first = trimmed.as_bytes().first().copied();
-        if let Some(mark @ (b'`' | b'~')) = first {
+        if !comment && let Some(mark @ (b'`' | b'~')) = first {
             let len = trimmed.bytes().take_while(|&byte| byte == mark).count();
             if len >= 3 {
                 if fence.is_none() {
@@ -42,7 +38,7 @@ pub(super) fn lines(text: &str, issue: u64) -> Option<Vec<String>> {
         if fence.is_some() {
             continue;
         }
-        if line.contains("<!--") {
+        if comment || line.contains("<!--") {
             let mut rest = line;
             while let Some((_, tail)) = rest.split_once(if comment { "-->" } else { "<!--" }) {
                 comment = !comment;

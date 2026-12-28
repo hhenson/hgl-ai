@@ -103,7 +103,7 @@ fn is_label(row: &Value, label: &str, added: bool) -> bool {
 
 impl Target<'_> {
     // A little before, whatever the clocks say.
-    fn before(&self, at: Time) -> Time {
+    pub(super) fn before(&self, at: Time) -> Time {
         at - self.skew
     }
 

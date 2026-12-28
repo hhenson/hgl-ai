@@ -6,6 +6,7 @@
 //! nothing is closed again, so what a person opens later stays open.
 use super::{
     ForgejoForge, Ingress,
+    closes::Closes,
     due::{Due, Job, Trouble},
     figures::Source,
     missed::Missed,
@@ -187,6 +188,7 @@ pub(super) struct Landings {
     due: Due,
     /// A try and an unskip of one landing take turns, by its key.
     turns: ready::Turns,
+    pub(super) closes: Closes,
     open: Mutex<BTreeMap<String, Landed>>,
     /// The last settled landing of each issue, by repository and number.
     last: Mutex<BTreeMap<(String, u64), Last>>,
@@ -199,6 +201,7 @@ impl Landings {
             figures: Source::new(figures, file, |cfg| cfg.landed.valid()),
             due: Due::new("a landed pull request is not closed"),
             turns: ready::Turns::default(),
+            closes: Closes::default(),
             open: Mutex::default(),
             last: Mutex::default(),
             missed: Missed::new(SUBJECT, THROUGH, "a landing among them may not be closed"),
@@ -367,7 +370,16 @@ async fn unskip(ingress: &Ingress, hub: &dyn Hub, given: Landed) -> Handled {
         };
         landed.issue = issue;
     }
-    let closed = close(hub, repo, writer, &ingress.main_branch, &landed, None).await;
+    let closed = close(
+        hub,
+        &ingress.landings.closes,
+        repo,
+        writer,
+        &ingress.main_branch,
+        &landed,
+        None,
+    )
+    .await;
     copy(ingress, &landed);
     match closed {
         Ok(task) => landed.found(&ingress.landings, task),
@@ -531,7 +543,16 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
             landed.left_open = true;
         } else {
             let main = &ingress.main_branch;
-            let closed = close(hub, repo, writer, main, &landed, held.as_mut()).await;
+            let closed = close(
+                hub,
+                &ingress.landings.closes,
+                repo,
+                writer,
+                main,
+                &landed,
+                held.as_mut(),
+            )
+            .await;
             copy(ingress, &landed);
             match closed {
                 Ok(task) => landed.found(&ingress.landings, task),
@@ -634,6 +655,7 @@ enum Task {
 /// With `held` a skip that comes first stops each write that is still to come.
 async fn close(
     hub: &dyn Hub,
+    closes: &Closes,
     repo: &ForgejoForge,
     writer: u64,
     main: &str,
@@ -667,8 +689,16 @@ async fn close(
     if let Some(settlement) = &settlement {
         keeps_open = settlement.keep_open;
         for &issue in &settlement.issues {
-            if let Err(why) =
-                settle_extra(hub, repo, writer, landed, issue, held.as_deref_mut()).await
+            if let Err(why) = settle_extra(
+                hub,
+                closes,
+                repo,
+                writer,
+                landed,
+                issue,
+                held.as_deref_mut(),
+            )
+            .await
             {
                 extra_failure.get_or_insert(why);
             }
@@ -679,12 +709,12 @@ async fn close(
         if let Some(doc) = hub.doc_get(&key).await.map_err(|_| HUB)? {
             serde_json::from_value(doc.value).map_err(|_| HUB)?
         } else {
-            let task = close_task(repo, landed, keeps_open, held).await?;
+            let task = close_task(hub, closes, repo, writer, landed, keeps_open, held).await?;
             hub.doc_create(&key, json!(task)).await.map_err(|_| HUB)?;
             task
         }
     } else {
-        close_task(repo, landed, keeps_open, held).await?
+        close_task(hub, closes, repo, writer, landed, keeps_open, held).await?
     };
     match extra_failure {
         Some(why) => Err(why),
@@ -693,7 +723,10 @@ async fn close(
 }
 
 async fn close_task(
+    hub: &dyn Hub,
+    closes: &Closes,
     repo: &ForgejoForge,
+    writer: u64,
     landed: &Landed,
     keeps_open: bool,
     held: Option<&mut ready::Held<'_>>,
@@ -721,11 +754,15 @@ async fn close_task(
         if keeps_open {
             return Ok(Task::Left);
         }
-        let closes = risk::closes(repo, landed.pr, issue).await;
-        if !closes.map_err(|_| "the issue's record of the pull request could not be read")? {
+        let named = risk::closes(repo, landed.pr, issue).await;
+        if !named.map_err(|_| "the issue's record of the pull request could not be read")? {
             return Ok(Task::Left);
         }
-        shut(repo, &path, &format!("issue #{issue}"), held).await?;
+        let by = landed.key();
+        // None: this landing closed it, and somebody opened it again.
+        if let Some(_turn) = closes.claim(hub, repo, writer, issue, &by, None).await? {
+            shut(repo, &path, &format!("issue #{issue}"), held).await?;
+        }
     }
     Ok(Task::Closed)
 }
@@ -734,6 +771,7 @@ async fn close_task(
 /// issue that someone has since reopened to be closed again.
 async fn settle_extra(
     hub: &dyn Hub,
+    closes: &Closes,
     repo: &ForgejoForge,
     writer: u64,
     landed: &Landed,
@@ -742,8 +780,7 @@ async fn settle_extra(
 ) -> Result<(), String> {
     let mark = digest(&(&landed.repo, landed.pr, &landed.merge, issue));
     let key = format!("doc.forge.landing-issue.{mark}");
-    let saved = hub.doc_get(&key).await.map_err(|_| HUB)?;
-    if saved.as_ref().is_some_and(|doc| doc.value == true) {
+    if hub.doc_get(&key).await.map_err(|_| HUB)?.is_some() {
         return Ok(());
     }
     let api = repo.repo_api(&repo.repo).map_err(|err| err.to_string())?;
@@ -755,26 +792,19 @@ async fn settle_extra(
     let Some(row) = row.filter(|row| row["number"] == issue && row["pull_request"].is_null())
     else {
         tracing::warn!(pr=%landed.name(), issue, "the Ready's target is no longer an issue in this repository");
-        return finish_extra(hub, &key, saved.map(|doc| doc.revision)).await;
+        return finish_extra(hub, &key).await;
     };
     if !is_open(&row).ok_or_else(|| format!("issue #{issue} has no readable state"))? {
-        return finish_extra(hub, &key, saved.map(|doc| doc.revision)).await;
+        return finish_extra(hub, &key).await;
     }
 
-    let marker = format!("<!-- forge-settled-{mark} -->");
-    let revision = if let Some(doc) = saved {
-        // Earlier records used a bare close baseline. They carry no proof
-        // that our comment preceded the close.
-        if let Some(comment) = doc.value["comment"].as_u64()
-            && let Some(after) = doc.value["after"].as_u64()
-            && closed_after_comment(repo, &path, writer, comment.max(after)).await?
-        {
-            return finish_extra(hub, &key, Some(doc.revision)).await;
-        }
-        Some(doc.revision)
-    } else {
-        None
+    let Some(_turn) = closes
+        .claim(hub, repo, writer, issue, &landed.key(), None)
+        .await?
+    else {
+        return finish_extra(hub, &key).await;
     };
+    let marker = format!("<!-- forge-settled-{mark} -->");
     let text = format!(
         "Settled by pull request #{} in merge {}.",
         landed.pr, landed.merge
@@ -789,81 +819,12 @@ async fn settle_extra(
         held.as_deref_mut(),
     )
     .await?;
-    let comments = repo
-        .list("issue settlement comments", &format!("{path}/comments"))
-        .await
-        .map_err(|_| format!("the settlement comment of issue #{issue} could not be read"))?;
-    let comment = comments
-        .iter()
-        .find(|row| {
-            row["user"]["id"] == writer
-                && row["body"]
-                    .as_str()
-                    .is_some_and(|body| body.trim_end().ends_with(&marker))
-        })
-        .and_then(|row| row["id"].as_u64())
-        .ok_or_else(|| {
-            format!("the forge has not confirmed the settlement comment of issue #{issue}")
-        })?;
-    let after = repo
-        .timeline(&path)
-        .await
-        .map_err(|_| "the settlement timeline could not be read")?
-        .iter()
-        .filter_map(|row| row["id"].as_u64())
-        .max()
-        .unwrap_or(0);
-    let checkpoint = json!({"comment":comment,"after":after});
-    let revision = match revision {
-        Some(revision) => hub.doc_update(&key, checkpoint, revision).await,
-        None => hub.doc_create(&key, checkpoint).await,
-    }
-    .map_err(|_| HUB)?;
     shut(repo, &path, &format!("issue #{issue}"), held).await?;
-    finish_extra(hub, &key, Some(revision)).await
+    finish_extra(hub, &key).await
 }
 
-/// Attribute a close only while this operation's comment is the latest
-/// settlement comment from the writer. Timeline rows share comment IDs.
-async fn closed_after_comment(
-    repo: &ForgejoForge,
-    path: &str,
-    writer: u64,
-    after: u64,
-) -> Result<bool, String> {
-    let mut rows = repo
-        .timeline(path)
-        .await
-        .map_err(|_| "the settlement timeline could not be read")?;
-    rows.sort_by_key(|row| row["id"].as_u64());
-    for row in rows {
-        if row["user"]["id"] != writer || row["id"].as_u64().is_none_or(|id| id <= after) {
-            continue;
-        }
-        if row["body"].as_str().is_some_and(|body| {
-            body.lines()
-                .last()
-                .is_some_and(|line| line.starts_with("<!-- forge-settled-"))
-        }) {
-            return Ok(false);
-        }
-        if row["type"] == "close" {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-async fn finish_extra(
-    hub: &dyn Hub,
-    key: &str,
-    revision: Option<hgl_ai_kit::Revision>,
-) -> Result<(), String> {
-    match revision {
-        Some(revision) => hub.doc_update(key, json!(true), revision).await,
-        None => hub.doc_create(key, json!(true)).await,
-    }
-    .map_err(|_| HUB)?;
+async fn finish_extra(hub: &dyn Hub, key: &str) -> Result<(), String> {
+    hub.doc_create(key, json!(true)).await.map_err(|_| HUB)?;
     Ok(())
 }
 

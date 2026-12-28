@@ -23,6 +23,10 @@ async fn ready_updates_the_generated_closing_block() {
             "Closes #12",
         ),
         ("Ready.\n\n```text\nCloses #404\n```", "Closes #12"),
+        (
+            "<!-- first\n--> <!-- second\nCloses #404\n```\n-->\nCloses #41",
+            "Closes #12\nAlso settles #41",
+        ),
     ] {
         let (bus, _) = MemoryHub::scripted();
         let state = Arc::new(StdMutex::new(Forge::default()));

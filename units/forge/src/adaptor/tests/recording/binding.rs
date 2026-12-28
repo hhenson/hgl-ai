@@ -311,13 +311,15 @@ impl Forge {
             };
             row["state"] = json!("closed");
             row["closed_at"] = json!(DATE);
-            if matches!(number, 41 | 43) {
-                let rows = self
-                    .extra_timeline
-                    .entry(number)
-                    .or_insert_with(|| json!([]))
-                    .as_array_mut()
-                    .unwrap();
+            if number != 40 {
+                let rows = match number {
+                    12 => &mut self.issue_timeline,
+                    _ => self
+                        .extra_timeline
+                        .entry(number)
+                        .or_insert_with(|| json!([])),
+                };
+                let rows = rows.as_array_mut().unwrap();
                 rows.push(
                     json!({"id": 100 + rows.len(), "type":"close", "user":{"id":self.actor}}),
                 );
