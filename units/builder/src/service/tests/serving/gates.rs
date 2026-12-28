@@ -1,5 +1,5 @@
 use super::*;
-use crate::lane::scripted::MAIN;
+use crate::lane::scripted::{MAIN, RESTAGED_TIP, Train};
 
 async fn submit(site: &Site, id: &str, unit: &str) {
     site.worker
@@ -84,9 +84,7 @@ async fn train() -> Site {
     site.script
         .kit
         .store(false, std::sync::atomic::Ordering::Relaxed);
-    site.script
-        .train
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    *site.script.train.lock().unwrap() = Train::Two;
     site
 }
 
@@ -103,6 +101,88 @@ async fn a_train_refuses_an_unrelated_unit() {
     assert_eq!(row["status"], "not-run", "{row}");
     assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
     site.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ordinary_ready_pass_still_answers_the_gate_before_checkout() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.submit(FIRST).await;
+    let ready = site.ended(FIRST).await;
+    site.worker.drained().await;
+    assert!(ready["ready_key"].is_string(), "{ready}");
+    submit(&site, SECOND, "demo").await;
+    let gate = site.ended(SECOND).await;
+    site.worker.drained().await;
+    assert_eq!(gate["reused"]["from"], FIRST, "{gate}");
+    assert_eq!(site.script.tree.lock().unwrap().makes.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_saved_ready_pass_at_a_batch_tip_answers_neither_gate_route() {
+    let site = train().await;
+    *site.script.train.lock().unwrap() = Train::Single;
+    site.submit(FIRST).await;
+    let ready = site.ended(FIRST).await;
+    site.worker.drained().await;
+    assert_eq!(ready["status"], "pass", "{ready}");
+    assert!(ready["ready_key"].is_null(), "{ready}");
+    for (id, pr, expected) in [(SECOND, 13, "not-run"), (THIRD, 12, "pass")] {
+        let mut asked = gate(&site, id, "demo")["asked"].take();
+        asked["request"]["body"]["issue"] = json!(pr);
+        asked["request"]["env"]["about"]["issue"] = json!(pr);
+        site.script.tree.lock().unwrap().checkout["key"] = format!("host-a=hgl-ai={pr}").into();
+        let row = site.worker.initial(site.h.as_ref(), id, asked);
+        site.worker.submit(site.h.clone(), row).await.unwrap();
+        let gate = site.ended(id).await;
+        site.worker.drained().await;
+        assert_eq!(gate["status"], expected, "{gate}");
+        assert!(gate["reused"].is_null(), "{gate}");
+        if pr == 12 {
+            assert_ne!(gate["work_key"], ready["work_key"]);
+        } else {
+            assert_eq!(gate["not_run_cause"], "invalid-request", "{gate}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_incorrect_earlier_merge_refuses_even_the_last_target() {
+    let site = train().await;
+    *site.script.train.lock().unwrap() = Train::WrongFirstTree;
+    submit(&site, FIRST, "second").await;
+    let row = site.ended(FIRST).await;
+    assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
+    site.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_revert_keeps_the_earlier_target_even_when_only_second_remains() {
+    let site = train().await;
+    *site.script.train.lock().unwrap() = Train::Revert;
+    submit(&site, FIRST, "demo").await;
+    let row = site.ended(FIRST).await;
+    assert_eq!(row["status"], "pass", "{row}");
+    site.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_train_tip_with_the_same_tree_cannot_take_the_first_pass() {
+    let site = train().await;
+    submit(&site, FIRST, "demo").await;
+    let first = site.ended(FIRST).await;
+    site.worker.drained().await;
+    assert_eq!(first["status"], "pass", "{first}");
+    *site.script.train.lock().unwrap() = Train::Restaged;
+    let mut asked = gate(&site, SECOND, "demo")["asked"].take();
+    asked["request"]["body"]["head"] = RESTAGED_TIP.into();
+    let row = site.worker.initial(site.h.as_ref(), SECOND, asked);
+    site.worker.submit(site.h.clone(), row).await.unwrap();
+    let second = site.ended(SECOND).await;
+    site.worker.drained().await;
+    assert_eq!(second["status"], "pass", "{second}");
+    assert_eq!(first["tree"], second["tree"]);
+    assert_ne!(first["work_key"], second["work_key"]);
+    assert!(second["reused"].is_null(), "{second}");
 }
 
 #[tokio::test(start_paused = true)]

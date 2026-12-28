@@ -980,10 +980,9 @@ recipe adds the base to the work and admission identity. Without a
 base, a fallback may read a ref that moves while it runs, so the job
 shares and replays no result. Its Ready result answers a gate only when
 the Ready job had a prepared base, and only for that exact base
-(#5687). Ready keys carry a policy version (`ready.v4`), so passes from
-before that policy answer no gate (#2913); unmarked recipes keep their
-existing keys, while older marked Ready jobs had no prepared base and
-therefore stored no Ready key.
+(#5687). A Ready build of a branch at a Batch tip in this repository
+stores no Ready key. Its gate must prove the chain and routing PR first.
+Keys from before this check (`ready.v5` is current) answer no gate.
 
 ## The steps of a whole repository
 

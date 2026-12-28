@@ -4,7 +4,33 @@ use super::{Lane, WrongTarget};
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeSet;
 
+const BATCH: &str = "Batch: merge #";
+
 impl Lane {
+    fn train_commit(&self, src: &str, at: &str) -> Result<String> {
+        self.git(
+            src,
+            &[
+                "--no-replace-objects",
+                "show",
+                "--no-patch",
+                "--no-notes",
+                "--no-show-signature",
+                "--format=%T%x00%P%x00%s",
+                at,
+                "--",
+            ],
+        )
+    }
+
+    /// A Ready job may build a branch at a Batch tip. Its pass cannot
+    /// answer a gate before the member chain and routing PR are checked.
+    pub(in crate::lane) fn batch_tip(&self, src: &str, at: &str) -> Result<bool> {
+        let text = self.train_commit(src, at)?;
+        let subject = text.splitn(3, '\0').nth(2).context("missing subject")?;
+        Ok(subject.starts_with(BATCH))
+    }
+
     pub(super) fn train_targets(
         &self,
         src: &str,
@@ -17,25 +43,11 @@ impl Lane {
             base,
             tip,
             pr,
-            |at| {
-                self.git(
-                    src,
-                    &[
-                        "--no-replace-objects",
-                        "show",
-                        "--no-patch",
-                        "--no-notes",
-                        "--no-show-signature",
-                        "--format=%T%x00%P%x00%s",
-                        at,
-                        "--",
-                    ],
-                )
-            },
+            |at| self.train_commit(src, at),
             |parent, head, tree| {
                 let merged = self
                     .exec
-                    .batch_tree(src, crate::unit::HOME, parent, head)
+                    .merge_tree(src, crate::unit::HOME, parent, head, Some(parent))
                     .map_err(|e| anyhow::anyhow!("{e:?}"))?;
                 ensure!(
                     merged.ok && merged.stdout.trim() == tree,
@@ -78,13 +90,13 @@ fn chain(
         let tree = fields.next().context("missing tree")?;
         let parents = fields.next().context("missing parents")?;
         let subject = fields.next().context("missing subject")?;
-        if prs.is_empty() && !subject.starts_with("Batch: merge #") {
+        if prs.is_empty() && !subject.starts_with(BATCH) {
             return Ok(None);
         }
         let invalid = || WrongTarget("invalid train member".into());
         let (parent, head) = parents.split_once(' ').ok_or_else(invalid)?;
         let pr = subject
-            .strip_prefix("Batch: merge #")
+            .strip_prefix(BATCH)
             .and_then(|line| line.split_once(" at "))
             .and_then(|(n, _)| n.parse::<u64>().ok())
             .ok_or_else(invalid)?;

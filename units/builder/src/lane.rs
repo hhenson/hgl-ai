@@ -45,7 +45,7 @@ use std::{
 };
 
 /// The Ready reuse policy a stored `ready_key` was written under.
-const READY_POLICY: &str = "ready.v4";
+const READY_POLICY: &str = "ready.v5";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Settings {
@@ -1421,6 +1421,7 @@ impl Lane {
             whole.bind_proof(&mut inputs, meta.base_sha.as_deref(), id);
         }
         let ready_key = if purpose == "ready"
+            && (repo != crate::unit::HOME || !self.batch_tip(&ws.src, head)?)
             && compare::ready_reusable(&recipe, &ws)
             && whole.as_ref().is_none_or(|w| w.compared.is_some())
             && self

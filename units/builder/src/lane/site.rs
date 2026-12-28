@@ -347,7 +347,10 @@ impl Lane {
             if request["tree"]["units/second/change"] == "after" {
                 return Ok((Some(0), json!({"areas":["units/second"],"findings":[]})));
             }
-            assert_eq!(request["tree"][script.changed_path()], "after");
+            assert!(
+                request["tree"][script.changed_path()] == "after"
+                    || request["base"][script.changed_path()] == "before"
+            );
             if request["tree"]["kit/change"] == "after" {
                 return Ok((Some(0), json!({"areas":["kit"],"findings":[]})));
             }
