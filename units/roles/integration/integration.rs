@@ -2160,6 +2160,31 @@ esac
     let parent = fs::metadata(&f.src).unwrap();
     let git_dir = f.src.join(".git");
     let held = git_dir.join("HGL_AI_RUSTFMT_ORIGINAL");
+    #[cfg(target_os = "macos")]
+    {
+        use sha2::{Digest, Sha256};
+
+        let archive_dir = work.with_file_name("tmp");
+        let entries = journal["archived"].as_object_mut().unwrap();
+        for path in &formatted {
+            let name = format!("orig.{:x}", Sha256::digest(path.as_bytes()));
+            assert_eq!(entries[&name]["path"].as_str(), Some(path.as_str()));
+            assert_eq!(
+                fs::read_to_string(archive_dir.join(name)).unwrap(),
+                unformatted
+            );
+        }
+        // An affected worker could stop with both the saved name and its holding link.
+        for (path, suffix) in [("changed-1.rs", ""), ("changed-0.rs", ".1")] {
+            let name = format!("orig.{:x}", Sha256::digest(path.as_bytes()));
+            let legacy = format!("orig.HGL_AI_RUSTFMT_ORIGINAL{suffix}");
+            fs::rename(archive_dir.join(&name), archive_dir.join(&legacy)).unwrap();
+            let entry = entries.remove(&name).unwrap();
+            entries.insert(legacy, entry);
+        }
+        fs::hard_link(archive_dir.join("orig.HGL_AI_RUSTFMT_ORIGINAL.1"), &held).unwrap();
+    }
+    #[cfg(not(target_os = "macos"))]
     fs::write(&held, unformatted).unwrap();
     journal["formatting"] = json!({
         "path": b"changed-0.rs",
@@ -2172,6 +2197,16 @@ esac
     f.pushed(&f.turn(&next));
     assert!(read(&work).get("formatting").is_none());
     assert!(!held.exists());
+    #[cfg(target_os = "macos")]
+    for name in [
+        "orig.HGL_AI_RUSTFMT_ORIGINAL",
+        "orig.HGL_AI_RUSTFMT_ORIGINAL.1",
+    ] {
+        assert_eq!(
+            fs::read_to_string(work.with_file_name("tmp").join(name)).unwrap(),
+            unformatted
+        );
+    }
     let kept = fs::read_dir(&git_dir)
         .unwrap()
         .map(|entry| entry.unwrap())
@@ -2180,9 +2215,14 @@ esac
                 .file_name()
                 .to_string_lossy()
                 .starts_with("hgl-ai-rustfmt-original-")
-        })
-        .unwrap();
-    assert_eq!(fs::read_to_string(kept.path()).unwrap(), unformatted);
+        });
+    #[cfg(target_os = "macos")]
+    assert!(kept.is_none());
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(
+        fs::read_to_string(kept.unwrap().path()).unwrap(),
+        unformatted
+    );
     assert_eq!(committed("changed-0.rs").trim(), "fn example() {}");
     let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
     assert!(prompt.contains("rustfmt skipped broken.rs"), "{prompt}");
