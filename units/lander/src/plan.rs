@@ -602,6 +602,8 @@ impl Gate<'_> {
                 None
             };
             let matches = |b: &&Value| owned != Some(false) && b["id"] == id;
+            // Completion and handoff compete for the same revision before publication.
+            // A peer may report either service's saved not-run (README, #6385).
             if let Some(b) = self
                 .statements("builder", "evt.builder.not_run")
                 .find(matches)
@@ -1569,6 +1571,92 @@ mod tests {
         Ok(())
     }
 
+    fn staged_ask() -> Result<(LandAsk, Staged)> {
+        let ask: LandAsk = serde_json::from_value(json!({"repo":"demo","pr":34,"issue":12,
+            "head":"a".repeat(40),"asked_at":"20261218T000000Z","request":"land-1",
+            "revision":1}))?;
+        let staged = Staged {
+            pr: 34,
+            main: "b".repeat(40),
+            head: ask.head.clone(),
+            tree: "c".repeat(40),
+            merge: "d".repeat(40),
+        };
+        Ok((ask, staged))
+    }
+
+    fn empty_tree_gate<'a>(ask: &'a LandAsk, staged: &'a Staged, asked: &'a Asked) -> Gate<'a> {
+        Gate {
+            ask,
+            staged,
+            unit: "tree",
+            test_recipe: 1,
+            change: None,
+            originals: &[],
+            after: 0,
+            asked,
+            past: None,
+            recorded: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_peer_can_report_not_run_for_an_absent_host() -> Result<()> {
+        let (ask, staged) = staged_ask()?;
+        for what in ["build", "tests"] {
+            let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+            for unit in ["builder", "tester"] {
+                memory.unit(unit, unit, true);
+            }
+            let hub = memory.connect("lander");
+            let asked = Asked::new();
+            let mut gate = empty_tree_gate(&ask, &staged, &asked);
+            let platform = "linux-x86_64";
+            let mut build = gate.request(&staged.main, platform, "")?.body;
+            let id = build["id"].as_str().unwrap().to_owned();
+            build["host"] = json!("build-a");
+            let builder = memory.connect("builder.build-a");
+            if what == "build" {
+                build["status"] = json!("not-run");
+                build["reason"] = json!("host fault");
+            } else {
+                build["status"] = json!("pass");
+            }
+            builder
+                .doc_create(&format!("{BUILD}.{id}"), build.clone())
+                .await?;
+            let mut events = Vec::new();
+            let (peer, kind, row) = if what == "build" {
+                ("builder.build-b", "evt.builder.not_run", build)
+            } else {
+                let sent = builder
+                    .publish(Draft::new("evt.builder.built", build))
+                    .await?;
+                events.push(hub.read_at(&sent.place).await?.unwrap());
+                let run = "20261218-000000-cccccc";
+                let row = json!({"id":run,"build":id,"host":"test-a",
+                    "status":"not-run","reason":"host fault"});
+                memory
+                    .connect("tester.test-b")
+                    .doc_create(&format!("{RUN}.{run}"), row.clone())
+                    .await?;
+                ("tester.test-b", "evt.tester.not_run", row)
+            };
+            let sent = memory.connect(peer).publish(Draft::new(kind, row)).await?;
+            events.push(hub.read_at(&sent.place).await?.unwrap());
+            let originals = events.iter().collect::<Vec<_>>();
+            gate.originals = &originals;
+            let error = gate.state(&hub, platform).await.err().unwrap();
+            assert!(ends_ask(&error));
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("{what} not run: host fault"))
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn reused_work_falls_with_the_work_it_came_from() -> Result<()> {
         const ORIGIN: &str = "20261218-000000-aaaaaa";
@@ -1587,29 +1675,9 @@ mod tests {
             for unit in ["builder", "tester"] {
                 hub.unit(unit, unit, hosts);
             }
-            let ask: LandAsk = serde_json::from_value(json!({"repo":"demo","pr":34,"issue":12,
-                "head":"a".repeat(40),"asked_at":"20261218T000000Z","request":"land-1",
-                "revision":1}))?;
-            let staged = Staged {
-                pr: 34,
-                main: "b".repeat(40),
-                head: ask.head.clone(),
-                tree: "c".repeat(40),
-                merge: "d".repeat(40),
-            };
+            let (ask, staged) = staged_ask()?;
             let asked = Asked::new();
-            let mut gate = Gate {
-                ask: &ask,
-                staged: &staged,
-                unit: "tree",
-                test_recipe: 1,
-                change: None,
-                originals: &[],
-                after: 0,
-                asked: &asked,
-                past: None,
-                recorded: None,
-            };
+            let mut gate = empty_tree_gate(&ask, &staged, &asked);
             let State::Open(first) = gate.state(&hub.connect("lander"), "linux-x86_64").await?
             else {
                 panic!("no request");

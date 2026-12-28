@@ -117,6 +117,67 @@ impl Redirects {
         Ok(out)
     }
 
+    /// Remove exact pin rules from older account configuration. Git's own
+    /// writer leaves other values of a multivalued key and all other keys alone.
+    fn reconcile(&self, sys: &dyn System, home: &Path, managed: &Path) -> Result<()> {
+        let cmd = git(home)?;
+        let out = sys.run(
+            &cmd.clone()
+                .args([
+                    "config",
+                    "--includes",
+                    "--show-origin",
+                    "-z",
+                    "--get-regexp",
+                    r"^url\..*\.insteadof$",
+                ])
+                .bounded_output(1 << 16),
+        )?;
+        ensure!(
+            matches!(out.code, Some(0 | 1)) && !out.stdout_invalid,
+            "Git does not show its URL rewrites"
+        );
+        let mut fields = out.stdout.split_terminator('\0');
+        let mut remove = std::collections::BTreeSet::new();
+        while let Some(origin) = fields.next() {
+            let entry = fields.next().context("Git did not show a URL rewrite")?;
+            let Some((key, value)) = entry.split_once('\n') else {
+                continue;
+            };
+            if !self.entries().any(|(source, _)| source == value) {
+                continue;
+            }
+            let file = origin.strip_prefix("file:").context("unknown Git origin")?;
+            let path = Path::new(file).canonicalize()?;
+            if path == managed {
+                continue;
+            }
+            ensure!(
+                path.starts_with(home),
+                "remove the existing submodule URL rewrite from {} and try again",
+                path.display()
+            );
+            remove.insert((path, key, value));
+        }
+        for (path, key, value) in remove {
+            let file = path.to_str().context("a path is not UTF-8")?;
+            ensure!(
+                sys.run(&cmd.clone().args([
+                    "config",
+                    "--file",
+                    file,
+                    "--fixed-value",
+                    "--unset-all",
+                    key,
+                    value,
+                ]))?
+                .ok(),
+                "could not replace the existing submodule URL rewrite in {file}"
+            );
+        }
+        Ok(())
+    }
+
     fn check(&self, sys: &dyn System, home: &Path, host: &str, fix: &str) -> Vec<Check> {
         self.entries()
             .map(|(source, target)| {
@@ -158,12 +219,12 @@ fn without_redirects(text: &str) -> (&str, &str) {
 
 fn staged(host: &Host) -> Option<Redirects> {
     let template = host.tables.get("tree")?.get("clone_url")?.as_str()?;
-    // Apply these HTTPS mirror redirects only to an HTTP(S) clone template.
-    (template.starts_with("https://") || template.starts_with("http://"))
+    template
+        .contains("{repo}")
         .then(|| Redirects::new(template))
 }
 
-/// Stage the redirects in the same include as a remote account's forge login.
+/// Stage a separate include so rotation of the forge login keeps the redirects.
 pub(crate) fn stage_redirects(sys: &dyn System, host: &Host) -> Result<()> {
     let Some(redirects) = staged(host) else {
         return Ok(());
@@ -172,7 +233,7 @@ pub(crate) fn stage_redirects(sys: &dyn System, host: &Host) -> Result<()> {
 }
 
 fn keep_staged_redirects(sys: &dyn System, home: &Path, redirects: &Redirects) -> Result<()> {
-    let path = home.join(".config/hgl-v3/forge-read.gitconfig");
+    let path = home.join(".config/hgl-v3/submodule-redirects.gitconfig");
     let old = if path.try_exists()? {
         crate::client::secret(home, &path)?
     } else {
@@ -199,13 +260,25 @@ fn keep_staged_redirects(sys: &dyn System, home: &Path, redirects: &Redirects) -
             "Git could not include {name}"
         );
     }
-    Ok(())
+    redirects.reconcile(sys, home, &path)
 }
 
 pub(crate) fn staged_checks(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
-    staged(host).map_or_else(Vec::new, |redirects| {
-        redirects.check(sys, &host.home, &s.host, "stage this account again")
-    })
+    let fix = "stage this account again with a forge clone template";
+    if let Some(redirects) = staged(host) {
+        return redirects.check(sys, &host.home, &s.host, fix);
+    }
+    if ["roles", "builder", "tester"]
+        .iter()
+        .any(|unit| s.program.contains_key(*unit))
+    {
+        return vec![routing_failure(&s.host, "no clone template in [tree]", fix)];
+    }
+    Vec::new()
+}
+
+fn routing_failure(host: &str, why: &str, fix: &str) -> Check {
+    Check::fail(format!("{host} submodule redirects"), why, fix)
 }
 
 /// The user and the token of a login file for this forge, and of no other file.
@@ -319,10 +392,12 @@ pub fn keep(sys: &dyn System, home: &Path, path: &Path, login: &Login) -> Result
         .as_deref()
         .or(previous.as_deref())
         .context("no worker login to keep")?;
-    let text = if login.owner.is_empty() {
-        current.to_owned()
-    } else {
-        Redirects::landing(&login.api, &login.owner)?.render(current)?
+    let redirects = (!login.owner.is_empty())
+        .then(|| Redirects::landing(&login.api, &login.owner))
+        .transpose()?;
+    let text = match &redirects {
+        Some(redirects) => redirects.render(current)?,
+        None => current.to_owned(),
     };
     if previous.as_deref() != Some(text.as_str()) {
         keep_secret(home, path, &text, true)?;
@@ -341,6 +416,9 @@ pub fn keep(sys: &dyn System, home: &Path, path: &Path, login: &Login) -> Result
             "Git of the v3 user does not read {name}"
         );
         report!("Git of the v3 user reads it");
+    }
+    if let Some(redirects) = redirects {
+        redirects.reconcile(sys, home, path)?;
     }
     Ok(())
 }
@@ -366,20 +444,17 @@ pub fn checks(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
         }
         Err(e) => vec![Check::fail(LOGIN, format!("{e:#}"), again)],
     };
-    let cfg = crate::doctor::adaptor(host).ok();
-    if let Some(owner) = cfg
-        .as_ref()
-        .and_then(|t| t.get("owner"))
-        .and_then(|v| v.as_str())
-    {
-        match Redirects::landing(&worker.api, owner) {
-            Ok(redirects) => rows.extend(redirects.check(sys, &host.home, &s.host, again)),
-            Err(e) => rows.push(Check::fail(
-                "submodule redirects",
-                format!("{}: {e:#}", s.host),
-                again,
-            )),
-        }
+    let redirects = crate::doctor::adaptor(host).and_then(|cfg| {
+        let owner = cfg
+            .get("owner")
+            .and_then(|v| v.as_str())
+            .filter(|owner| !owner.is_empty())
+            .context("staged forge settings have no owner")?;
+        Redirects::landing(&worker.api, owner)
+    });
+    match redirects {
+        Ok(redirects) => rows.extend(redirects.check(sys, &host.home, &s.host, again)),
+        Err(e) => rows.push(routing_failure(&s.host, &format!("{e:#}"), again)),
     }
     rows
 }
@@ -485,6 +560,9 @@ mod tests {
             assert!(!line.contains("tok"), "a secret on a command line");
             assert!(line.starts_with("git config "));
             assert!(cmd.env.iter().any(|(key, _)| key == "HOME"));
+            if line.ends_with(r"^url\..*\.insteadof$") {
+                return Ok(Output::failure(1, ""));
+            }
             if let Some(path) = line.split(" --add include.path ").nth(1) {
                 if !self.deaf.get() {
                     let site = "http.https://f/forge/.extraheader";

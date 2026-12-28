@@ -129,44 +129,75 @@ mod fixtures {
     }
 
     #[test]
-    fn each_fetching_account_uses_the_forge_for_both_pins() {
-        for label in ["worker-seat", "worker-build"] {
-            let dir = OwnedDir::new(label).unwrap();
-            let home = dir.path().canonicalize().unwrap();
-            fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
-            let path = home.join(".config/hgl-v3/forge-read.gitconfig");
-            let header = "[http \"https://forge.invalid/\"]\n\textraHeader = X-Test: fixture\n";
-            keep_secret(&home, &path, header, false).unwrap();
-            let redirects = Redirects::new("https://forge.invalid/prefix/mirror/{repo}.git");
-            let check = || redirects.check(&RealSystem, &home, label, "stage again");
-
-            keep_staged_redirects(&RealSystem, &home, &redirects).unwrap();
-            let first = fs::read_to_string(&path).unwrap();
-            assert!(first.starts_with(header));
-            assert!(check().iter().all(|row| row.level == Level::Ok));
-            keep_staged_redirects(&RealSystem, &home, &redirects).unwrap();
-            assert_eq!(fs::read_to_string(&path).unwrap(), first);
-
-            let unrelated = "https://github.com/hhenson/hgraph.git";
-            let out = RealSystem
-                .run(
-                    &super::git(&home)
-                        .unwrap()
-                        .args(["ls-remote", "--get-url", "--", unrelated]),
-                )
-                .unwrap();
-            assert!(out.ok());
-            assert_eq!(out.stdout.trim(), unrelated);
-
-            let core = "https://github.com/hhenson/hgl_core.git";
-            let line = format!("\tinsteadOf = {core}\n");
-            fs::write(&path, first.replace(&line, "")).unwrap();
-            let rows = check();
-            assert_eq!(rows[0].level, Level::Ok);
-            assert_eq!(rows[1].level, Level::Fail);
-            assert!(rows[1].name.contains(label));
-            assert!(rows[1].name.contains(core));
+    fn upgrading_and_rotating_remote_credentials_keeps_one_redirect_per_pin() {
+        let dir = OwnedDir::new("worker-upgrade").unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = home.join(".config/hgl-v3/forge-read.gitconfig");
+        let header = "[http \"https://forge.invalid/\"]\n\textraHeader = X-Test: fixture\n";
+        keep_secret(&home, &path, header, false).unwrap();
+        let redirects = Redirects::new("https://forge.invalid/prefix/mirror/{repo}.git");
+        let git = |args: &[&str]| {
+            RealSystem
+                .run(&super::git(&home).unwrap().args(args.iter().copied()))
+                .unwrap()
+        };
+        assert!(
+            git(&[
+                "config",
+                "--global",
+                "--add",
+                "include.path",
+                path.to_str().unwrap()
+            ])
+            .ok()
+        );
+        let unrelated = "https://unrelated.invalid/other.git";
+        for (source, destination) in redirects.entries() {
+            for key in [
+                format!("url.{destination}.insteadOf"),
+                "url.https://old.invalid/pin.git.insteadOf".into(),
+            ] {
+                assert!(git(&["config", "--global", "--add", &key, source]).ok());
+            }
         }
+        let other_key = "url.https://old.invalid/pin.git.insteadOf";
+        assert!(git(&["config", "--global", "--add", other_key, unrelated]).ok());
+
+        for _ in 0..2 {
+            keep_staged_redirects(&RealSystem, &home, &redirects).unwrap();
+            let all = git(&[
+                "config",
+                "--includes",
+                "--get-regexp",
+                r"^url\..*\.insteadof$",
+            ]);
+            assert!(all.ok());
+            for (source, _) in redirects.entries() {
+                assert_eq!(
+                    all.stdout
+                        .lines()
+                        .filter(|line| line.ends_with(source))
+                        .count(),
+                    1
+                );
+            }
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), header);
+        // The credential writer replaces the file wholesale.
+        keep_secret(&home, &path, &header.replace("fixture", "rotated"), true).unwrap();
+        assert!(
+            redirects
+                .check(&RealSystem, &home, "worker", "stage again")
+                .iter()
+                .all(|row| row.level == Level::Ok)
+        );
+        assert_eq!(
+            git(&["ls-remote", "--get-url", "--", unrelated])
+                .stdout
+                .trim(),
+            "https://old.invalid/pin.git"
+        );
     }
 
     #[test]
