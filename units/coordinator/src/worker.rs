@@ -992,9 +992,10 @@ impl Pool<'_> {
                 }
                 let model = binding.model.as_deref().unwrap_or_default();
                 let account = binding.account.as_deref().unwrap_or_default();
-                let effort = binding.effort.as_ref().map_or_else(String::new, |effort| {
-                    format!(" at effort {effort}")
-                });
+                let effort = binding
+                    .effort
+                    .as_ref()
+                    .map_or_else(String::new, |effort| format!(" at effort {effort}"));
                 passed.push(
                     Refusal::plain(format!("bridge refused {model}{effort} on {account}")).into(),
                 );

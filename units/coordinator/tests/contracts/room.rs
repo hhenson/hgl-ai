@@ -1370,11 +1370,13 @@ async fn an_effort_offer_fits_the_bridge_and_a_refusal_tries_the_next_effort() {
     let efforts = &rules_example["mix"][0]["models"];
     let offers: Vec<_> = [0, 1]
         .into_iter()
-        .map(|i| json!({
-            "model": expected["model"],
-            "accounts": [expected["account"]],
-            "effort": efforts[i]["effort"],
-        }))
+        .map(|i| {
+            json!({
+                "model": expected["model"],
+                "accounts": [expected["account"]],
+                "effort": efforts[i]["effort"],
+            })
+        })
         .collect();
     revise(&p, "rules", "doc.rules.rules", |rules| {
         rules["mix"][0]["models"] = json!(offers);

@@ -1201,8 +1201,7 @@ impl Handling<'_> {
         let mut admission = step.admission();
         // Scoped wakes can be offered again on redelivery, even when the
         // preceding refusal ("yet to clear", for example) had no park word.
-        let record_admission = scope.is_some()
-            || journal.row.parked.is_some();
+        let record_admission = scope.is_some() || journal.row.parked.is_some();
         let automatic_offer = step.offer_revision.is_some();
         // Both labels and turn ends can arrive while the delivery is
         // skipped. Recheck the queue through the newest such trigger.
@@ -1792,7 +1791,10 @@ impl Handling<'_> {
         class: Complexity,
         s: &mut Snapshot,
         refused: &mut Vec<RefusedOffer>,
-    ) -> Result<(Result<crate::Recommendation, Refusal>, Option<crate::events::OfferRevision>)> {
+    ) -> Result<(
+        Result<crate::Recommendation, Refusal>,
+        Option<crate::events::OfferRevision>,
+    )> {
         let doc = hub.doc_get(RULES).await?.context("no rules document")?;
         let rules = serde_json::from_value::<Rules>(doc.value)?;
         self.reading
@@ -1811,7 +1813,10 @@ impl Handling<'_> {
                 host: binding.host.clone(),
                 login: binding.account.clone().unwrap_or_default(),
             };
-            (doc.revision, changes.get(&login).copied().unwrap_or_default())
+            (
+                doc.revision,
+                changes.get(&login).copied().unwrap_or_default(),
+            )
         };
         refused.retain(|offer| offer.revision == revision(&offer.binding));
         let now = hub.clock().now();
@@ -2040,9 +2045,9 @@ impl Handling<'_> {
             .filter(|r| {
                 refused.is_none_or(|m| {
                     refused_task.as_ref() == Some(&r.task)
-                        && r.unassigned.as_ref().is_some_and(|u| {
-                            u.admission == m.body["trigger"].as_u64()
-                        })
+                        && r.unassigned
+                            .as_ref()
+                            .is_some_and(|u| u.admission == m.body["trigger"].as_u64())
                 })
             })
             .filter(|r| match &r.pending {
