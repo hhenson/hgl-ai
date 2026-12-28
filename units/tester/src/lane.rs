@@ -387,7 +387,9 @@ impl<'a> Pieces<'a> {
         // Without it the hub keeps a document of who took each piece (hgl-ai#4855).
         let host = artifact_host(b)?;
         let mut tries = 0;
-        let m = loop {
+        // A silence and a refusal of any kind are one case (hgl-ai#6615): each try is a new
+        // request with its own ID, and the last one says why the read failed.
+        loop {
             let ask = || async {
                 let until = h.clock().now() + self.lane.artifact_wait();
                 let ask = Draft::new("req.builder.artifact", body.clone()).host(host);
@@ -397,27 +399,36 @@ impl<'a> Pieces<'a> {
                 true => ask().await?,
                 false => crate::service::retry_unreachable(h, id, ask).await?,
             };
-            match answer {
-                Answer::Reply(m) => break m,
-                Answer::NoAnswer { .. } => {
-                    tries += 1;
-                    let most = match self.once {
-                        true => 1,
-                        false => self.lane.figures().artifact_tries,
-                    };
-                    ensure!(
-                        tries < most,
-                        "builder did not answer (asked {tries} times, tester.artifact_tries)"
-                    );
-                    tracing::warn!(%id, %path, tries, most, "builder did not answer");
+            let why = match answer {
+                Answer::Reply(m) => {
+                    let (asked, reply) = Reply::of(&m.body).context("invalid artifact reply")?;
+                    match reply.state {
+                        State::Done => {
+                            let v = reply.value.context("missing artifact bytes")?;
+                            self.taken = Some(asked);
+                            return Ok((m.env.sender, v));
+                        }
+                        State::Refused => {
+                            let reason = reply.with_reason().reason.unwrap_or_default();
+                            let reason = crate::redact::single_line(&reason, 240);
+                            format!("artifact unavailable: {reason}")
+                        }
+                        State::Accepted => bail!("invalid artifact reply"),
+                    }
                 }
-            }
-        };
-        let (asked, reply) = Reply::of(&m.body).context("invalid artifact reply")?;
-        ensure!(reply.state == State::Done, "artifact unavailable");
-        let v = reply.value.context("missing artifact bytes")?;
-        self.taken = Some(asked);
-        Ok((m.env.sender, v))
+                Answer::NoAnswer { .. } => "builder did not answer".to_owned(),
+            };
+            tries += 1;
+            let most = match self.once {
+                true => 1,
+                false => self.lane.figures().artifact_tries,
+            };
+            ensure!(
+                tries < most,
+                "{why} (asked {tries} times, tester.artifact_tries)"
+            );
+            tracing::warn!(%id, %path, tries, most, %why, "asking for the piece again");
+        }
     }
 
     fn decode(v: &Value, offset: u64) -> Result<Part> {
@@ -2154,5 +2165,147 @@ mod piece_tests {
             () = silent => unreachable!(),
         };
         assert!(ended.contains("asked 2 times"), "{ended}");
+    }
+
+    /// What the builder does with one request for the second piece.
+    #[derive(Clone, Copy)]
+    enum Play {
+        Bytes,
+        /// No answer reaches the hub, and the tester's wait ends.
+        Lost,
+        /// This refusal replaces the answer before the tester reads it.
+        Replaced(&'static str),
+    }
+
+    /// Fetch a file of two pieces. The builder answers the first piece at once, and each
+    /// request for the second one as `plays` says. Gives the bytes and the digest of the
+    /// file if it is whole, and the requests.
+    async fn fetch_two_pieces(
+        once: bool,
+        plays: &[Play],
+    ) -> (Result<(Vec<u8>, [u8; 32])>, Vec<hgl_ai_kit::Message>) {
+        let (memory, clock) = MemoryHub::scripted();
+        let layout = include_str!("../../../contracts/builder/hub.toml");
+        memory.rights(&toml::from_str(layout).unwrap());
+        memory.unit("tester", "tester", true);
+        let builder = memory.connect(&memory.identity_of("builder", "test-a"));
+        let h = memory.connect(&memory.identity_of("tester", "test-a"));
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = json!({"host":"test-a","root":dir.path().join("tester"),
+            "artifact_wait_seconds":60,"artifact_tries":2});
+        let lane = Lane::new(serde_json::from_value(cfg).unwrap()).unwrap();
+        let build = json!({"id":BUILD,"host":"test-b",
+            "reused":{"from":"20261219-100000-abcdef","host":"test-a","how":"pass"},
+            "platform":std::env::consts::OS,"arch":std::env::consts::ARCH,
+            "steps":[{"status":"pass","artifacts":[PATH]}]});
+        let mut asks = builder.requests("builder").await.unwrap();
+        let mut asked = Vec::new();
+        let serve = async {
+            for play in [Play::Bytes].iter().chain(plays) {
+                let d = asks.next().await.unwrap().unwrap();
+                let m = d.message.clone().unwrap();
+                asked.push(m.clone());
+                if matches!(play, Play::Lost) {
+                    d.ack().await.unwrap();
+                    clock.set(m.env.until.unwrap());
+                    continue;
+                }
+                let data = STANDARD.encode(vec![b'x'; CHUNK as usize]);
+                let value = json!({"size":2 * CHUNK,"mode":0o644,"data":data});
+                let reply = Reply::value(value).body(&m.env.id);
+                builder.answer(&m, reply).await.unwrap();
+                if let Play::Replaced(why) = play {
+                    let target = m.reply_target().unwrap();
+                    let reply = Reply::refused(*why).body(&m.env.id);
+                    builder.replace_reply(&target, reply).await.unwrap();
+                }
+                d.ack().await.unwrap();
+            }
+            let _extra = asks.next().await;
+        };
+        let dest = dir.path().join("work");
+        let mut inputs = BTreeMap::new();
+        let (send, _updates) = tokio::sync::watch::channel(Value::Null);
+        let cancel = Cancel::default();
+        let pieces = Pieces {
+            once,
+            ..Pieces::of(&h, &lane, &build)
+        };
+        let fetched = tokio::select! {
+            fetched = fetch(pieces, &dest, &mut inputs, &cancel, &send) => fetched,
+            () = serve => panic!("a request too many"),
+        };
+        let target = dest.join(PATH);
+        let whole = fetched.map(|()| (fs::read(&target).unwrap(), inputs[&target]));
+        (whole, asked)
+    }
+
+    /// Each request after the first is for the second piece, has an ID of its own and still
+    /// names the first piece as taken.
+    fn check_asks(asked: &[hgl_ai_kit::Message], want: usize) {
+        assert_eq!(asked.len(), want);
+        let ids: BTreeSet<_> = asked.iter().map(|m| &m.env.id).collect();
+        assert_eq!(ids.len(), want);
+        assert!(asked[0].body.get("taken").is_none());
+        for m in asked {
+            assert_eq!(m.env.host.as_deref(), Some("test-a"));
+        }
+        for m in &asked[1..] {
+            assert_eq!(m.body["bytes"], format!("{CHUNK}-{}", CHUNK + LARGE));
+            assert_eq!(m.body["taken"], asked[0].env.id.as_str());
+        }
+    }
+
+    fn check_whole(fetched: Result<(Vec<u8>, [u8; 32])>) {
+        let (bytes, digest) = fetched.unwrap();
+        let want = vec![b'x'; 2 * CHUNK as usize];
+        assert!(bytes == want, "{} bytes", bytes.len());
+        assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(&want)));
+    }
+
+    /// hgl-ai#6615
+    #[tokio::test(start_paused = true)]
+    async fn a_piece_whose_reply_is_lost_is_asked_for_again() {
+        let (fetched, asked) = fetch_two_pieces(false, &[Play::Lost, Play::Bytes]).await;
+        check_whole(fetched);
+        check_asks(&asked, 3);
+    }
+
+    /// hgl-ai#6615
+    #[tokio::test(start_paused = true)]
+    async fn a_piece_that_was_gone_before_it_was_read_is_asked_for_again() {
+        let plays = [Play::Replaced("gone"), Play::Bytes];
+        let (fetched, asked) = fetch_two_pieces(false, &plays).await;
+        check_whole(fetched);
+        check_asks(&asked, 3);
+    }
+
+    /// hgl-ai#6615
+    #[tokio::test(start_paused = true)]
+    async fn silences_and_refusals_share_the_tries_and_the_last_reason_is_told() {
+        let late = Play::Replaced("late");
+        for (first, last, want) in [
+            (Play::Lost, late, "unavailable: late (asked 2 times"),
+            (late, Play::Lost, "did not answer (asked 2 times"),
+        ] {
+            let (fetched, asked) = fetch_two_pieces(false, &[first, last]).await;
+            let why = fetched.unwrap_err().to_string();
+            assert!(why.contains(want), "{why}");
+            check_asks(&asked, 3);
+        }
+    }
+
+    /// hgl-ai#6615
+    #[tokio::test(start_paused = true)]
+    async fn a_read_that_asks_once_ends_at_its_first_failure() {
+        for (play, want) in [
+            (Play::Lost, "builder did not answer"),
+            (Play::Replaced("gone"), "artifact unavailable: gone"),
+        ] {
+            let (fetched, asked) = fetch_two_pieces(true, &[play]).await;
+            let why = fetched.unwrap_err().to_string();
+            assert!(why.contains(want), "{why}");
+            check_asks(&asked, 2);
+        }
     }
 }
