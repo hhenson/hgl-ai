@@ -140,16 +140,6 @@ struct Key {
 
 const KEYS: [Key; 30] = [
     Key {
-        name: "seat_failure_threshold",
-        range: 1..=10_000,
-        slot: |t| &mut t.seat_failure_threshold,
-    },
-    Key {
-        name: "triage_retry_seconds",
-        range: 1..=86_400,
-        slot: |t| &mut t.triage_retry_seconds,
-    },
-    Key {
         name: "history_reads",
         range: 1..=1024,
         slot: |t| &mut t.history_reads,
@@ -294,6 +284,16 @@ const KEYS: [Key; 30] = [
         name: "ready_macos_weight",
         range: 1..=1000,
         slot: |t| &mut t.ready_macos_weight,
+    },
+    Key {
+        name: "seat_failure_threshold",
+        range: 1..=10_000,
+        slot: |t| &mut t.seat_failure_threshold,
+    },
+    Key {
+        name: "triage_retry_seconds",
+        range: 1..=86_400,
+        slot: |t| &mut t.triage_retry_seconds,
     },
 ];
 
