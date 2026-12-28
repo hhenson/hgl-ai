@@ -46,6 +46,11 @@ The kit owns delivery. The hub run document holds the frozen ask and
 result. During `unskip`, the handler queues the run through the kit's
 fenced hub. After a create conflict or lost acknowledgement, event intake
 retries transient reads on the hub clock and checks the saved ask.
+A build event starts one run. The run's ID comes from the event's ID and the
+build, so the event finds its run again also when the builder publishes it
+again after the hub's duplicate window (hgl-ai#6295). A run that an older
+tester named by the time of publication is found by the hash in its ID.
+`again` and `fresh` make a run of their own.
 The worker claims the run by ID on its own connection. Restart
 or redelivery picks up a queued run if the handoff was interrupted.
 The admission document points at the run that did the work.

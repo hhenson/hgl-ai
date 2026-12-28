@@ -1,7 +1,7 @@
 //! The kit closes the delivery hub as soon as unskip returns.
 use super::*;
 
-const BUILT: &str = "doc.tester.run.20261219-101502-3cb902";
+const BUILT: &str = "doc.tester.run.20261219-090500-3cb902";
 const NIGHTLY: &str = "doc.tester.run.20261218-170001-12e8ca";
 const PLAN: &str = "doc.tester.nightly.";
 const OVERRIDE: &str = "override.tester.v2";

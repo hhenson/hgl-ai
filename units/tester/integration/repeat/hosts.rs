@@ -9,7 +9,7 @@ const TICK: &str = "evt.scheduler.tick.v1";
 const HERE: &str = "test-a";
 const THERE: &str = "test-b";
 /// The run of `pack`'s build, by its event.
-const TESTED: &str = "doc.tester.run.20261219-101502-3cb902";
+const TESTED: &str = "doc.tester.run.20261219-090500-3cb902";
 
 struct Fleet {
     e: Examples,

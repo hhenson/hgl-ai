@@ -19,7 +19,7 @@ async fn a_conflict_at_any_write_of_a_run_loses_no_flag_outcome_or_flake_sample(
             hub: cut.clone(),
         };
         let tester = Tester::new(Contracts::open(&e.roots()).unwrap(), w.clone());
-        let name = "doc.tester.run.20261219-101502-3cb902";
+        let name = "doc.tester.run.20261219-090500-3cb902";
         cut.compete(name, writes, |r| {
             assert_ne!(r["kept"], true);
             r["kept"] = true.into();

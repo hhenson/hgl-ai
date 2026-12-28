@@ -236,13 +236,12 @@ async fn visible_after(h: &dyn Hub, name: &str, previous: Option<Revision>) -> R
         result = reads => result,
     }
 }
+fn hash(m: &Message, part: &str) -> u64 {
+    crate::lane::digest(format!("{}:{part}", m.env.id).as_bytes()) & 0xffffff
+}
 fn next_id(m: &Message, part: &str) -> String {
-    let hash = crate::lane::digest(format!("{}:{part}", m.env.id).as_bytes());
-    format!(
-        "{}-{:06x}",
-        m.env.time.format("%Y%m%d-%H%M%S"),
-        hash & 0xffffff
-    )
+    let time = m.env.time.format("%Y%m%d-%H%M%S");
+    format!("{time}-{:06x}", hash(m, part))
 }
 
 pub struct Tester {
@@ -412,6 +411,7 @@ use crate::{
     plan,
 };
 mod admission;
+mod automatic;
 mod cancel;
 mod closing;
 mod gone;
@@ -2082,22 +2082,33 @@ impl Worker {
                 if !self.claims(h, b) {
                     return Ok(());
                 }
-                let id = next_id(m, field(b, "id")?);
-                let r = plan::event(h, &self.lane.cfg.host, &id, m, b).map_err(refusal)?;
+                let build = field(b, "id")?;
+                let mut id = automatic::id(m, build).map_err(refusal)?;
+                let mut r = plan::event(h, &self.lane.cfg.host, &id, m, b).map_err(refusal)?;
                 // No later try would make room for a result.
-                let (run_id, asker) = Self::check_submission(&r).map_err(refusal)?;
+                let (_, asker) = Self::check_submission(&r).map_err(refusal)?;
                 if let Some(asker) = &asker {
                     self.check_asked(h, &r, asker).await?;
                 }
                 // `unskip` gives the event once, so a lost answer is no refusal.
                 retry_unreachable(h, &id, || self.note_gate(h, &r)).await?;
-                if h.host().is_some()
-                    && let Some(saved) = self.existing_or_peer_claim(h, &key(&id), b).await?
-                    && !self.owns(&saved.value)
-                {
+                let mut saved = match h.host() {
+                    Some(_) => self.existing_or_peer_claim(h, &key(&id), b).await?,
+                    None => None,
+                };
+                // After the wait: a peer of an older version can have claimed meanwhile.
+                if saved.is_none() {
+                    let look = || automatic::earlier(h, m, build);
+                    saved = retry_unreachable(h, &id, look).await?;
+                    if let Some(earlier) = &saved {
+                        id = field(&earlier.value, "id")?.to_owned();
+                        r["id"] = id.clone().into();
+                    }
+                }
+                if let Some(saved) = saved.filter(|d| !self.owns(&d.value)) {
                     Self::check_replay(&saved.value, &r)?;
                 } else {
-                    self.queue_checked(h, &r, run_id, true).await?;
+                    self.queue_checked(h, &r, &id, true).await?;
                 }
                 retry_unreachable(h, &id, || self.drop_replaced(h, &r)).await?;
             }

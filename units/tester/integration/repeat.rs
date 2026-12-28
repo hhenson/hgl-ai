@@ -19,6 +19,7 @@ mod rehearsals;
 mod reopened;
 mod replaced;
 mod replay;
+mod republished;
 mod requests;
 mod reserve;
 mod scratch;

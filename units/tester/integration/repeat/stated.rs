@@ -4,7 +4,7 @@ use hgl_ai_kit::Revisions;
 use tokio::{io::AsyncReadExt, net::unix::pipe};
 
 pub(super) const CHECK: &str = "artifacts/pack/tests/check";
-pub(super) const GATE_RUN: &str = "20261219-101502-3cb902";
+pub(super) const GATE_RUN: &str = "20261219-090500-3cb902";
 
 /// Packed tests that each wait for one line of the test.
 pub(super) struct Gate {
