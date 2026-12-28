@@ -354,8 +354,8 @@ mod tests {
     fn a_long_first_diagnostic_leaves_room_for_the_second_step() {
         let mut body = failed_note();
         body["errors"][0]["message"] = "x".repeat(DEFAULT_TEXT_BYTES).into();
-        attach_bounded(&mut body, None, DEFAULT_TEXT_BYTES, |_| {
-            Some(b"tail".to_vec())
+        attach_bounded(&mut body, None, DEFAULT_TEXT_BYTES, |step| {
+            matches!(step, "format" | "unit").then(|| b"tail".to_vec())
         });
         let logs = body["failure_logs"].as_array().unwrap();
         assert_eq!(logs.len(), 2);
