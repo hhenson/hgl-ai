@@ -3847,6 +3847,81 @@ fn a_command_reads_the_record_of_its_own_slice() {
     }
 }
 
+/// All author runs are below one slice, which each start gives the weight that the host file
+/// has then. A command of the builder or the tester is not. The stand-in keeps the weight
+/// from the slice itself, which other runs of this host may be in.
+#[test]
+#[cfg(target_os = "linux")]
+fn author_runs_are_in_one_slice_with_the_weight_of_the_host_file() {
+    use hgl_ai_cap::container::NONCE_ENV;
+    if !records() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let given = temp.path().join("given");
+    let script = r#"case " $* " in *" set-property "*author*) echo "$*" >>"$GIVEN"; exit 0;; esac
+next "$@""#;
+    let (_systemctl, path) = in_place_of("systemctl", script);
+    let run = |weight: &str, nonce: Option<&str>| {
+        let line = format!("author_cpu_weight = {weight}");
+        let args = ["512M", "--", "cat", "/proc/self/cgroup"];
+        let mut cmd = outermost(cap(&args));
+        cmd.env("PATH", &path)
+            .env("GIVEN", &given)
+            .env("HGL_AI_HOST_FILE", host_file(temp.path(), "host", &line))
+            .env_remove(NONCE_ENV);
+        if let Some(nonce) = nonce {
+            cmd.env(NONCE_ENV, nonce);
+        }
+        let out = cmd.output().unwrap();
+        let run = check(&args, &out);
+        assert_eq!(run["result"]["method"], "scope", "{run}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        text.contains("/app-hgl_ai_author.slice/app-hgl_ai_author-hgl_ai_cap_")
+    };
+    assert!(run("40", None) && run("60", None));
+    // A refused setting leaves the weight of the slice alone.
+    assert!(run("0", None));
+    assert!(!run("80", Some("0123456789abcdef0123456789abcdef")));
+    let set = "--user set-property --runtime app-hgl_ai_author.slice";
+    let given = std::fs::read_to_string(&given).unwrap();
+    let expected = format!("{set} CPUWeight=40\n{set} CPUWeight=60\n");
+    assert_eq!(given, expected);
+}
+
+/// macOS has no slices: an author run gets a nice value, and the commands of the builder and
+/// the tester keep theirs.
+#[test]
+#[cfg(target_os = "macos")]
+fn an_author_run_has_a_nice_value_on_macos() {
+    use hgl_ai_cap::{POOLED_ENV, SLICE_ENV, container::NONCE_ENV};
+    let script = "ps -o nice= -p $$";
+    let nice = |out: &Output| {
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.trim().parse::<i32>().ok()
+    };
+    let own = Command::new("sh").args(["-c", script]).output().unwrap();
+    let Some(own) = nice(&own) else {
+        eprintln!("skipped: ps cannot read a process here");
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("host.toml");
+    std::fs::write(&file, "[cap]\nauthor_cpu_weight = 25\n").unwrap();
+    for (nonce, expected) in [(None, own.max(6)), (Some("1"), own)] {
+        let mut cmd = cap(&["512M", "--", "sh", "-c", script]);
+        cmd.env("HGL_AI_HOST_FILE", &file)
+            .env_remove(POOLED_ENV)
+            .env_remove(SLICE_ENV)
+            .env_remove(NONCE_ENV);
+        if let Some(nonce) = nonce {
+            cmd.env(NONCE_ENV, nonce);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(nice(&out), Some(expected), "{}", err(&out));
+    }
+}
+
 /// Each way to fail before the command starts ends cap, which says which one it was.
 #[test]
 #[cfg(target_os = "linux")]
@@ -4194,7 +4269,8 @@ fn cap_health_cli_matches_health_v1_contract() {
          slice_wait = \"2s\"\n\
          socket_calls = 64\n\
          census_limit = \"45s\"\n\
-         census_retries = 4\n",
+         census_retries = 4\n\
+         author_cpu_weight = 40\n",
     )
     .unwrap();
     std::fs::write(&invalid_file, "[cap]\ntotal_gib = 0\n").unwrap();
@@ -4237,6 +4313,7 @@ fn cap_health_cli_matches_health_v1_contract() {
         "socket_calls=64",
         "census_limit=45s",
         "census_retries=4",
+        "author_cpu_weight=40",
     ] {
         assert!(detail.contains(expected), "{expected}: {detail}");
     }
