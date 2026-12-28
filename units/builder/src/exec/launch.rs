@@ -191,6 +191,8 @@ pub struct Launch {
     // Where Git's configuration is read from, if not the command's directory.
     config_dir: Option<PathBuf>,
     diagnostics: Option<PathBuf>,
+    // Keep cap's scratch alive through the final sweep.
+    temp: Option<tempfile::TempDir>,
     pub(super) registration: Option<crate::driver::SliceRegistration>,
     /// Where the launcher has its cgroups and its records.
     places: Option<(PathBuf, PathBuf)>,
@@ -336,6 +338,7 @@ impl Launcher {
             readable: readable.iter().map(|p| p.to_path_buf()).collect(),
             config_dir: None,
             diagnostics: None,
+            temp: None,
             registration: None,
             places: self.recorder.as_ref().and_then(|r| {
                 let cgroups = r.cgroups.clone()?;
@@ -802,6 +805,18 @@ fn git_config(list: &[u8], network: bool) -> Option<Vec<u8>> {
 }
 
 impl Launch {
+    pub(super) fn step_temp(&mut self, scratch: &Path) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        self.temp = Some(
+            tempfile::Builder::new()
+                .prefix(".step-runner-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir_in(scratch.canonicalize()?)?,
+        );
+        Ok(())
+    }
+
     pub fn nonce(&self) -> Option<&str> {
         self.recorded
             .as_ref()
@@ -1047,6 +1062,12 @@ impl Launch {
         if let Some(dir) = cmd.get_current_dir() {
             command.current_dir(dir);
         }
+        if let Some(temp) = &self.temp {
+            command
+                .env("TMPDIR", temp.path())
+                .env("TMP", temp.path())
+                .env("TEMP", temp.path());
+        }
         let mut gated = gate(&self.tag(&command));
         gated.stdin(Stdio::piped()).stdout(stdout);
         own_session(&mut gated);
@@ -1056,7 +1077,10 @@ impl Launch {
             use std::io::Seek as _;
             let mut report = match &self.recorded {
                 Some((held, _)) => held.cap_report()?,
-                None => tempfile::tempfile()?,
+                None => match &self.temp {
+                    Some(temp) => tempfile::tempfile_in(temp.path())?,
+                    None => tempfile::tempfile()?,
+                },
             };
             report.write_all(WAITING)?;
             gated.stderr(report.try_clone()?);

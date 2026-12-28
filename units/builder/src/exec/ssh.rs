@@ -1538,7 +1538,7 @@ pub async fn supervise(
 #[derive(Clone, PartialEq)]
 enum Orphan {
     /// Unrecorded `Ssh` (existing behavior): a remote shell PID.
-    Pid(u32),
+    Pid { pid: u32, runner_tmp: String },
     /// Recorded `Ssh` (BUILD-19): killed via guarded command.
     Recorded {
         owner: OwnerMarker,
@@ -1547,6 +1547,7 @@ enum Orphan {
         roots: Option<Vec<String>>,
         /// The shared clone whose refs it writes too. No checkout is made there.
         clone: Option<String>,
+        runner_tmp: Option<String>,
     },
 }
 
@@ -2117,7 +2118,7 @@ impl ShellExecutor {
         )
         .map_err(HostError::Failed)?;
         let roots = (what != "tree").then(|| roots.to_vec());
-        let mut tracked = self.track(owner, &nonce, roots, clone);
+        let mut tracked = self.track(owner, &nonce, roots, clone, None);
         if let Some(orphan) = &tracked.orphan {
             match self.journal.begin(orphan) {
                 Ok(entry) => tracked.entry = entry,
@@ -2147,6 +2148,7 @@ impl ShellExecutor {
         nonce: &str,
         roots: Option<Vec<String>>,
         clone: Option<&str>,
+        runner_tmp: Option<&str>,
     ) -> Tracked<'_> {
         Tracked {
             orphans: &self.orphans,
@@ -2156,6 +2158,7 @@ impl ShellExecutor {
                 nonce: nonce.into(),
                 roots,
                 clone: clone.map(Into::into),
+                runner_tmp: runner_tmp.map(Into::into),
             }),
         }
     }
@@ -2612,13 +2615,35 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
     fn kill_orphan(&self, orphan: &Orphan) -> Result<(), HostError> {
         self.reachable()?;
         match orphan {
-            Orphan::Pid(pid) => self
-                .exec_line(&self.dialect.kill_tree(*pid), SHORT)
-                .map(|_| ()),
-            Orphan::Recorded { owner, nonce, .. } => match self.owner() {
-                Some(mine) if mine > *owner => self.former_ended(*owner, nonce),
-                _ => self.kill_recorded_nonce(*owner, nonce),
-            },
+            Orphan::Pid { pid, runner_tmp } => {
+                self.exec_line(&self.dialect.kill_tree(*pid), SHORT)?;
+                self.clean_step_temp(runner_tmp)
+            }
+            Orphan::Recorded {
+                owner,
+                nonce,
+                runner_tmp,
+                ..
+            } => {
+                match self.owner() {
+                    Some(mine) if mine > *owner => self.former_ended(*owner, nonce),
+                    _ => self.kill_recorded_nonce(*owner, nonce),
+                }?;
+                if let Some(path) = runner_tmp {
+                    self.clean_step_temp(path)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn end_unrecorded_step(&self, pid: u32, runner_tmp: &str) {
+        let orphan = Orphan::Pid {
+            pid,
+            runner_tmp: runner_tmp.into(),
+        };
+        if self.kill_orphan(&orphan).is_err() {
+            self.orphans().push(orphan);
         }
     }
 
@@ -2967,11 +2992,23 @@ impl Executor for Ssh {
                 .arg("step")
                 .arg(Path::new(&ws.src).join(&step.cwd))
                 .args(step.env.iter().map(|(k, v)| format!("{k}={v}")))
+                .args(
+                    ["TMPDIR", "TMP", "TEMP"]
+                        .map(|key| format!("{key}={}", step.scratch.as_deref().unwrap_or(&ws.tmp))),
+                )
                 .args(["/bin/sh", "-c", &step.script]);
             let cap = crate::cap::CapSpec::new(step.mem_bytes)
                 .with_time(step.time)
                 .with_address_limit(step.address_limit);
-            return super::local::run_capped(&cmd, cap, log, cancel);
+            let run = || -> std::io::Result<StepRun> {
+                let mut launch = super::launch::Launcher::unrecorded().start("step", &[], &[])?;
+                launch.step_temp(Path::new(&ws.tmp))?;
+                Ok(launch.run(&cmd, cap, log, cancel))
+            };
+            return run().unwrap_or_else(|e| StepRun {
+                error: Some(format!("starting the step: {e}")),
+                ..Default::default()
+            });
         };
         let started = Instant::now();
         let mut r = StepRun::default();
@@ -2991,6 +3028,13 @@ impl Executor for Ssh {
         if let Err(e) = self.fence_windows_starts(None, until) {
             return not_set_up(e, until);
         }
+        let nonce = match super::launch::new_nonce() {
+            Ok(n) => n,
+            Err(e) => {
+                r.error = Some(format!("generating remote record nonce: {e}"));
+                return r;
+            }
+        };
         let (mut helper, mut step_roots) = (None, Vec::new());
         let recorded = if self.recorded.is_some() {
             let owner = match self.require_owner() {
@@ -3004,13 +3048,6 @@ impl Executor for Ssh {
                 Ok(h) => h,
                 Err(e) => return not_set_up(e, until),
             };
-            let nonce = match super::launch::new_nonce() {
-                Ok(n) => n,
-                Err(e) => {
-                    r.error = Some(format!("generating remote record nonce: {e}"));
-                    return r;
-                }
-            };
             step_roots = match &ws.job {
                 Some(job) => vec![job.clone()],
                 None => [&ws.src, &ws.build, &ws.tmp]
@@ -3019,7 +3056,7 @@ impl Executor for Ssh {
                     .map(|p| (*p).to_string())
                     .collect(),
             };
-            Some((owner, nonce))
+            Some((owner, nonce.as_str()))
         } else {
             None
         };
@@ -3039,8 +3076,18 @@ impl Executor for Ssh {
                 ..Default::default()
             })
         };
+        let runner_tmp = format!("{}/.step-runner-{nonce}", ws.tmp);
+        let mut tracked = recorded.as_ref().map(|(owner, nonce)| {
+            self.track(
+                *owner,
+                nonce,
+                Some(step_roots.clone()),
+                None,
+                Some(&runner_tmp),
+            )
+        });
         let launched = launch_in_time(cancel, until, step.time, |time| {
-            let payload = self.capped_step(ws, step, time);
+            let payload = self.capped_step(ws, step, time, &runner_tmp);
             let (cmdline, stdin_bytes) = match &recorded {
                 Some((owner, nonce)) => remote_owner::recorded_command(
                     self.dialect,
@@ -3075,17 +3122,27 @@ impl Executor for Ssh {
                 })
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            if let Some(tracked) = &mut tracked
+                && let Some(orphan) = &tracked.orphan
+            {
+                tracked.entry = self
+                    .journal
+                    .begin(orphan)
+                    .map_err(|e| failed(format!("noting a remote step: {e}")))?;
+            }
             let child = c.spawn().map_err(|e| failed(format!("running ssh: {e}")))?;
             let stop = move || s2.store(true, Ordering::SeqCst);
             Ok(((child, stdin_bytes, ack), stop))
         });
         let ((mut child, stdin_bytes, ack), _hook) = match launched {
             Ok(launched) => launched,
-            Err(run) => return *run,
+            Err(run) => {
+                if let Some(tracked) = &mut tracked {
+                    tracked.ended();
+                }
+                return *run;
+            }
         };
-        let mut tracked = recorded
-            .as_ref()
-            .map(|(owner, nonce)| self.track(*owner, nonce, Some(step_roots), None));
         let transport_started = Instant::now();
         if let (Some(data), Some(mut w)) = (stdin_bytes, child.stdin.take()) {
             std::thread::spawn(move || {
@@ -3178,7 +3235,10 @@ impl Executor for Ssh {
             }
             if killing.is_some() && !remote_killed {
                 if let (Some((owner, nonce)), Some(tracked)) = (&recorded, &mut tracked) {
-                    match self.kill_recorded_nonce(*owner, nonce) {
+                    match self
+                        .kill_recorded_nonce(*owner, nonce)
+                        .and_then(|()| self.clean_step_temp(&runner_tmp))
+                    {
                         Ok(()) => tracked.ended(),
                         // It stays tracked: the checkout is not freed before it is gone.
                         Err(HostError::Failed(why) | HostError::Unreachable(why)) => {
@@ -3189,10 +3249,7 @@ impl Executor for Ssh {
                 } else {
                     let p = pid.load(Ordering::SeqCst);
                     if p > 0 {
-                        if self.exec_line(&self.dialect.kill_tree(p), SHORT).is_err() {
-                            // Not reachable now: the next cleanup kills it.
-                            self.orphans().push(Orphan::Pid(p));
-                        }
+                        self.end_unrecorded_step(p, &runner_tmp);
                         remote_killed = true;
                     }
                 }
@@ -3208,11 +3265,13 @@ impl Executor for Ssh {
         if ack.is_none() && killing.is_some() && !remote_killed {
             // The pid came with the last output, after the session ended.
             let p = pid.load(Ordering::SeqCst);
-            if p > 0 && self.exec_line(&self.dialect.kill_tree(p), SHORT).is_err() {
-                self.orphans().push(Orphan::Pid(p));
+            if p > 0 {
+                self.end_unrecorded_step(p, &runner_tmp);
             }
         }
-        if let Some(tracked) = &mut tracked {
+        if killing.is_none()
+            && let Some(tracked) = &mut tracked
+        {
             tracked.answered(status);
         }
         // Ask at once whether the session dropped, before the remote can come back. A stop
@@ -3258,9 +3317,7 @@ impl Executor for Ssh {
         };
         r.wall = r.launched.map_or(Duration::ZERO, |at| at.elapsed());
         r.exit = Some(status.unwrap_or(128 + 9));
-        let start = recorded
-            .as_ref()
-            .map(|(owner, nonce)| (*owner, nonce.as_str()));
+        let start = recorded.as_ref().map(|(owner, nonce)| (*owner, *nonce));
         let startup_missing = r.launched.is_none();
         if startup_missing {
             r.stopped = stop.load(Ordering::SeqCst);
@@ -3290,7 +3347,10 @@ impl Executor for Ssh {
             }
             let p = pid.load(Ordering::SeqCst);
             if p > 0 {
-                self.orphans().push(Orphan::Pid(p));
+                self.orphans().push(Orphan::Pid {
+                    pid: p,
+                    runner_tmp: runner_tmp.clone(),
+                });
             }
         } else if let Some(why) = remote_owner::parse_fenced(status, &tail) {
             r.error = Some(format!("remote ownership lost: {why}"));

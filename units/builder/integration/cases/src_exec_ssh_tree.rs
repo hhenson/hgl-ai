@@ -140,6 +140,13 @@ fn remote_requires_healthy_commands_and_runs_checks_through_cap_in_the_given_tre
         fs::read_to_string(&log).unwrap()
     );
     assert_eq!(run.cap, Some(step.mem_bytes));
+    assert!(fs::read_dir(&ws.tmp).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".step-runner-")
+    }));
     assert_eq!(
         fs::read_to_string(dir.join("build/checked")).unwrap(),
         "units\n"

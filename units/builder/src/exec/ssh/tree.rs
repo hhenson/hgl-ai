@@ -68,7 +68,13 @@ impl ShellExecutor {
     // Leave stderr to cap. Set recipe variables only inside its child,
     // preserving the remote owner's process marker.
     /// `step` under cap, for at most `time`, in whole seconds rounded up.
-    pub(super) fn capped_step(&self, ws: &Workspace, step: &StepSpec, time: Duration) -> String {
+    pub(super) fn capped_step(
+        &self,
+        ws: &Workspace,
+        step: &StepSpec,
+        time: Duration,
+        runner_tmp: &str,
+    ) -> String {
         let q = |s: &str| Dialect::Posix.quote(s);
         // Read the source, the clone that tree keeps for it, the pinned mirrors, the SDKs
         // and the checks program, as a local step does.
@@ -90,13 +96,20 @@ impl ShellExecutor {
                 "if [ -d {dir} ]; then set -- \"$@\" --readable \"$(cd {dir} && pwd -P)\"; fi\n"
             ));
         }
+        let runner_tmp = q(runner_tmp);
+        let scratch = q(step.scratch.as_deref().unwrap_or(&ws.tmp));
         let mut command = format!(
-            "{grants}exec {} {}B --profile build --time {}s --kill-after 5s --writable {} --writable {}",
+            "{grants}runner_tmp={runner_tmp}\n\
+             mkdir -m 700 -- \"$runner_tmp\" || exit 1\n\
+             trap 'rm -rf -- \"$runner_tmp\"' EXIT\n\
+             TMPDIR=$(cd \"$runner_tmp\" && pwd -P) || exit 1\n\
+             export TMPDIR TMP=\"$TMPDIR\" TEMP=\"$TMPDIR\"\n\
+             {} {}B --profile build --time {}s --kill-after 5s --writable {} --writable {}",
             q(&self.cap),
             step.mem_bytes,
             time.as_millis().div_ceil(1000).max(1),
             q(&ws.build),
-            q(step.scratch.as_deref().unwrap_or(&ws.tmp))
+            scratch
         );
         if !step.address_limit {
             command.push_str(" --no-address-limit");
@@ -110,9 +123,23 @@ impl ShellExecutor {
             child.push(' ');
             child.push_str(&q(&format!("{key}={value}")));
         }
+        child.push_str(&format!(" TMPDIR={scratch} TMP={scratch} TEMP={scratch}"));
         child.push_str(" HGL_AI_RECORD=\"$HGL_AI_RECORD\" /bin/sh -c ");
         child.push_str(&q(&step.script));
         format!("{command} \"$@\" -- /bin/sh -c {}", q(&child))
+    }
+
+    pub(super) fn clean_step_temp(&self, path: &str) -> Result<(), HostError> {
+        let script = format!("rm -rf -- {}", Dialect::Posix.quote(path));
+        let out = self.exec(&script, super::SHORT)?;
+        if out.ok {
+            Ok(())
+        } else {
+            Err(HostError::Failed(format!(
+                "removing step runner scratch: {}",
+                out.stderr.trim()
+            )))
+        }
     }
 
     /// A command of the installed program of `unit`, at `path`. Only one of tree writes.
