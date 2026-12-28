@@ -92,6 +92,9 @@ pub struct Limits {
     /// An agent that fetches an artifact saves its report each time that this
     /// has passed.
     pub fetch_save_seconds: u64,
+    /// How often an agent asks for one piece of an artifact, each time for `ask_seconds`,
+    /// before the order is cancelled.
+    pub fetch_tries: usize,
     /// One call of the helper, such as an install: the most for each single wait of
     /// an agent but `health_seconds`.
     pub helper_seconds: u64,
@@ -142,6 +145,7 @@ impl Default for Limits {
             authorisation_seconds: 30,
             missing_round_seconds: 900,
             fetch_save_seconds: 60,
+            fetch_tries: 3,
             helper_seconds: 600,
             inspect_seconds: 150,
             inspect_every_seconds: 5,
@@ -219,6 +223,7 @@ impl Limits {
             ("signed", self.signed),
             ("restarts", self.restarts),
             ("interruptions", self.interruptions),
+            ("fetch_tries", self.fetch_tries),
         ] {
             ensure!(n > 0, "{key} must be at least 1");
         }
@@ -416,6 +421,7 @@ mod tests {
             ("warn = 'half'", "wrong type of value for warn"),
             ("attempts = 0", "attempts must be at least 1"),
             ("overrides = 0", "overrides must be at least 1"),
+            ("fetch_tries = 0", "fetch_tries must be at least 1"),
             ("restarts = -1", "wrong type of value for restarts"),
             ("signed = 100000", "more than warn 0.5"),
             ("asks = 9000000000000000000", "more than warn 0.5"),
