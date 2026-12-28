@@ -2,7 +2,7 @@
 //! archive and staging document owns its parts. Only its current manifest
 //! can lend a part to the next revision.
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Hub, HubError, Revision, hub::nats::MAX_DOC_BYTES};
+use hgl_ai_kit::{Hub, HubError, Revision, Time, hub::nats::MAX_DOC_BYTES};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -119,12 +119,21 @@ pub(crate) async fn recover<T: DeserializeOwned>(
     hub: &dyn Hub,
     key: &str,
 ) -> Result<Option<(T, Revision)>> {
+    let found = recover_dated(hub, key).await?;
+    Ok(found.map(|(record, revision, _)| (record, revision)))
+}
+
+/// The same, with the time when the record was saved.
+pub(crate) async fn recover_dated<T: DeserializeOwned>(
+    hub: &dyn Hub,
+    key: &str,
+) -> Result<Option<(T, Revision, Time)>> {
     let Some(doc) = hub.doc_get(key).await? else {
         return Ok(None);
     };
     let live = Manifest::load(doc.value)?;
     collect(hub, &prefix(key), doc.revision, &live).await?;
-    Ok(Some((live.read(hub).await?, doc.revision)))
+    Ok(Some((live.read(hub).await?, doc.revision, doc.created)))
 }
 
 // The CAS winner at R can collect unused parts staged against revisions

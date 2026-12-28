@@ -2107,7 +2107,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let (worker, task) = start(&h).await;
     let shown = watch.next().await.unwrap();
     let first = json!({"reread":"30s","kept_retry":"3600s","owner_retry":"30s","build_limit":"0s","fetch_main":"600s","remote_grace":"10s",
-        "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","absent_for":"2700s","rules_retry":"30s",
+        "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","ready_placement":false,"ready_ask":"30s","absent_for":"2700s","rules_retry":"30s",
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","artifact_copy":"60s",
         "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s"});
     assert_eq!(shown, json!({ "in_force": first }));
@@ -2124,7 +2124,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     clock.advance(chrono::Duration::seconds(30));
     let shown = watch.next().await.unwrap();
     let good = json!({"reread":"30s","kept_retry":"30s","owner_retry":"30s","build_limit":"2400s","fetch_main":"600s","remote_grace":"10s",
-        "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","absent_for":"2700s","rules_retry":"30s",
+        "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","ready_placement":false,"ready_ask":"30s","absent_for":"2700s","rules_retry":"30s",
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","artifact_copy":"60s",
         "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s"});
     assert_eq!(shown, json!({ "in_force": good }));

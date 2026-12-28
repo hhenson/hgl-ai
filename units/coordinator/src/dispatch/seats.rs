@@ -15,6 +15,9 @@ const SEEN: &str = "doc.coordinator.seat.";
 struct Seen {
     /// The EVT place of the statement.
     at: u64,
+    /// The EVT that this place is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<Origin>,
     /// The time of the statement.
     time: Time,
     says: Value,
@@ -42,32 +45,58 @@ fn key(w: &Worker) -> Result<String> {
     Ok(format!("{SEEN}{seat}"))
 }
 
-async fn seen(hub: &dyn Hub, w: &Worker) -> Result<Option<(Seen, Revision)>> {
+/// The record, with the time when it was saved.
+async fn seen(hub: &dyn Hub, w: &Worker) -> Result<Option<(Seen, Revision, Time)>> {
     Ok(match hub.doc_get(&key(w)?).await? {
-        Some(doc) => Some((serde_json::from_value(doc.value)?, doc.revision)),
+        Some(doc) => Some((
+            serde_json::from_value(doc.value)?,
+            doc.revision,
+            doc.created,
+        )),
         None => None,
     })
 }
 
+/// What a statement is worth.
+pub(super) enum Now {
+    /// It is taken up as any event is.
+    New,
+    /// It repeats one of the same EVT that was.
+    Again,
+    /// No proof can rest on it.
+    Aside,
+}
+
 /// Whether this event repeats a statement that was taken up less than so many
 /// `seconds` before it. The two events' own times count and no clock does, so
-/// a backlog of repeats is as cheap as they are when they come in time.
-pub(super) async fn repeated(hub: &dyn Hub, m: &Message, seconds: usize) -> Result<bool> {
+/// a backlog of repeats is as cheap as they are when they come in time. The first
+/// one in an EVT is taken up all the same, so that the task's row knows of that.
+pub(super) async fn says_now(
+    hub: &dyn Hub,
+    m: &Message,
+    seconds: usize,
+    today: Option<Origin>,
+) -> Result<Now> {
     if !of_now(m) {
-        return Ok(false);
+        return Ok(Now::New);
     }
     let w = match fact(m) {
         Ok(Fact::Seat(w)) => w,
         // Only a reviewer's proof can rest on it.
-        Ok(_) => return Ok(true),
+        Ok(_) => return Ok(Now::Aside),
         // It is refused as any event is.
-        Err(_) => return Ok(false),
+        Err(_) => return Ok(Now::New),
     };
-    Ok(seen(hub, &w).await?.is_some_and(|(seen, _)| {
-        // One from before the record's shows a clock that was put right.
-        let age = (m.env.time - seen.time).num_seconds();
-        (0..seconds as i64).contains(&age) && seen.says == says(m)
-    }))
+    let Some((seen, ..)) = seen(hub, &w).await? else {
+        return Ok(Now::New);
+    };
+    // One from before the record's shows a clock that was put right.
+    let age = (m.env.time - seen.time).num_seconds();
+    if !(0..seconds as i64).contains(&age) || seen.says != says(m) {
+        return Ok(Now::New);
+    }
+    let same = seen.origin.zip(today).is_some_and(|(a, b)| a.same_evt(&b));
+    Ok(if same { Now::Again } else { Now::New })
 }
 
 /// Keep this statement, now that all that it causes is done. The end of its
@@ -81,20 +110,29 @@ pub(super) async fn taken_up(hub: &dyn Hub, m: &Message) -> Result<()> {
         return Ok(());
     };
     let old = seen(hub, &w).await?;
-    // One that comes late says nothing of now.
-    if old.as_ref().is_some_and(|(old, _)| old.at >= m.place.seq) {
-        return Ok(());
+    let at = At::read(hub, m).await?;
+    if let Some((old, _, saved)) = &old {
+        let origin = match old.origin {
+            Some(origin) => Some(origin),
+            None => Origin::left(hub, old.at, Some(*saved)).await?,
+        };
+        let seq = old.at;
+        // One that comes late says nothing of now.
+        if !at.newer(&At { seq, origin }) {
+            return Ok(());
+        }
     }
     let now = Seen {
-        at: m.place.seq,
+        at: at.seq,
+        origin: at.origin,
         time: m.env.time,
         says: says(m),
     };
     let (key, now) = (key(&w)?, serde_json::to_value(now)?);
     match old {
-        Some((_, r)) if cleared => hub.doc_delete(&key, r).await?,
+        Some((_, r, _)) if cleared => hub.doc_delete(&key, r).await?,
         None if cleared => (),
-        Some((_, r)) => {
+        Some((_, r, _)) => {
             hub.doc_update(&key, now, r).await?;
         }
         None => {

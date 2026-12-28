@@ -12,6 +12,12 @@ pub(crate) const MOST_ALIVE_FOR: Duration = Duration::from_secs(3600);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Waits {
+    /// Ask the coordinator to place new Ready builds with their tests.
+    pub ready_placement: bool,
+    /// How long the coordinator has to choose the host of a Ready. The asker's own deadline
+    /// ends it earlier.
+    #[serde(with = "text")]
+    pub ready_ask: Duration,
     /// Between two reads of this table.
     #[serde(with = "text")]
     pub reread: Duration,
@@ -82,6 +88,8 @@ pub struct Waits {
 impl Default for Waits {
     fn default() -> Self {
         Self {
+            ready_placement: false,
+            ready_ask: Duration::from_secs(30),
             reread: Duration::from_secs(30),
             kept_retry: Duration::from_secs(30),
             owner_retry: Duration::from_secs(30),
@@ -115,7 +123,14 @@ impl Waits {
     fn of(table: &toml::Table) -> Result<Self, String> {
         let mut waits = Self::default();
         for (key, value) in table {
+            if key == "ready_placement" {
+                waits.ready_placement = value
+                    .as_bool()
+                    .ok_or("waits.ready_placement must be a boolean")?;
+                continue;
+            }
             let field = match key.as_str() {
+                "ready_ask" => &mut waits.ready_ask,
                 "reread" => &mut waits.reread,
                 "kept_retry" => &mut waits.kept_retry,
                 "owner_retry" => &mut waits.owner_retry,
@@ -153,6 +168,7 @@ impl Waits {
                 Err(format!("waits.{name} is not from {least}s to {most}s"))
             }
         };
+        within("ready_ask", self.ready_ask, 1, 300)?;
         within("reread", self.reread, 1, 3600)?;
         within("kept_retry", self.kept_retry, 1, 3600)?;
         within("owner_retry", self.owner_retry, 1, 3600)?;
@@ -334,6 +350,23 @@ mod tests {
     }
 
     #[test]
+    fn ready_placement_is_live_and_off_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = Live::of(file(&dir, ""));
+        assert!(!live.get().ready_placement);
+        for (value, enabled, bad) in [
+            ("true", true, false),
+            ("'yes'", true, true),
+            ("false", false, false),
+        ] {
+            file(&dir, &format!("[builder.waits]\nready_placement = {value}"));
+            live.reread();
+            assert_eq!(live.get().ready_placement, enabled);
+            assert_eq!(live.shown().refused.is_some(), bad);
+        }
+    }
+
+    #[test]
     fn a_bad_table_keeps_the_last_good_one() {
         let dir = tempfile::tempdir().unwrap();
         let live = Live::of(file(&dir, ""));
@@ -352,6 +385,10 @@ mod tests {
             (
                 "[builder.waits]\nkept_retry = '0s'\n",
                 "waits.kept_retry is not from 1s to 3600s",
+            ),
+            (
+                "[builder.waits]\nready_ask = '6m'\n",
+                "waits.ready_ask is not from 1s to 300s",
             ),
             (
                 "[builder.waits]\nfetch_main = '9s'\n",
