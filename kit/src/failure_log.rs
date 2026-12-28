@@ -192,18 +192,49 @@ pub struct CheckoutPaths<'a> {
     prefix: Regex,
 }
 
-static ABSOLUTE_PARENT_PATH: LazyLock<Regex> = LazyLock::new(|| {
-    let (root, separator) = if cfg!(windows) {
-        (r"(?:[A-Za-z]:[\\/]|[\\/]{2})", r"[\\/]")
+static ABSOLUTE_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    let root = if cfg!(windows) {
+        r"(?:[A-Za-z]:[\\/]|[\\/]{2})"
     } else {
-        ("/", "/")
+        "/"
     };
-    // Spaces may be part of the filename, including in rustfmt headers.
-    Regex::new(&format!(
-        r#"(?i)(?:^|[\s="'`(\[:,;<>{{|&@!]){root}(?:[^"'\r\n<>]*{separator})?\.\.(?:{separator}|$|[\s:'"\])])"#
-    ))
-    .expect("absolute path with a parent component")
+    Regex::new(&format!(r#"{root}[^\s"'\x60<>(),:;=\[\]{{}}|&\x1b]*"#))
+        .expect("absolute path token")
 });
+
+static QUOTED_TEXT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""([^"\r\n]*)"|'([^'\r\n]*)'"#).expect("quoted path pattern"));
+
+fn formatter_path(line: &str) -> Option<(&str, &str)> {
+    let (path, location) = line
+        .strip_prefix("Diff in ")?
+        .trim_end()
+        .strip_suffix(':')?
+        .rsplit_once(':')?;
+    (!location.is_empty() && location.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some((path, location))
+}
+
+fn absolute_parent_path(path: &str) -> bool {
+    let path = Path::new(path);
+    path.is_absolute() && path.components().any(|part| part == Component::ParentDir)
+}
+
+fn has_absolute_parent_path(line: &str) -> bool {
+    formatter_path(line).is_some_and(|(path, _)| absolute_parent_path(path))
+        || QUOTED_TEXT.captures_iter(line).any(|quoted| {
+            quoted
+                .get(1)
+                .or_else(|| quoted.get(2))
+                .is_some_and(|path| absolute_parent_path(path.as_str()))
+        })
+        || replace_path_matches(
+            line,
+            ABSOLUTE_TOKEN.find_iter(line).map(|m| m.range()),
+            |span| absolute_parent_path(&line[span.clone()]).then_some((span.end, "")),
+        )
+        .is_some()
+}
 
 impl<'a> CheckoutPaths<'a> {
     pub fn new(checkout: &'a str) -> Option<Self> {
@@ -231,7 +262,7 @@ impl<'a> CheckoutPaths<'a> {
     /// usual masks. Use only after checking original multiline and decoded
     /// credential masks. Ambiguous paths are masked without filesystem lookup.
     pub fn repository_line(&self, line: &str) -> Option<String> {
-        let ambiguous = ABSOLUTE_PARENT_PATH.is_match(line);
+        let ambiguous = has_absolute_parent_path(line);
         let prefix = &self.prefix;
         let checkout = self.checkout;
         if !ambiguous && !prefix.is_match(line) {
@@ -251,13 +282,8 @@ impl<'a> CheckoutPaths<'a> {
         }
 
         // A rustfmt header delimits the file even when the path contains spaces.
-        if let Some((path, location)) = line
-            .strip_prefix("Diff in ")
-            .and_then(|line| line.trim_end().strip_suffix(':'))
-            .and_then(|line| line.rsplit_once(':'))
+        if let Some((path, location)) = formatter_path(line)
             && let Some(path) = relative_file(path, checkout)
-            && !location.is_empty()
-            && location.bytes().all(|byte| byte.is_ascii_digit())
         {
             let result = format!("Diff in {path}:{location}:{newline}");
             return Some(if prefix.is_match(&result) {
@@ -462,6 +488,9 @@ mod tests {
         let checkout = CheckoutPaths::new("/srv/work/tree").unwrap();
         for line in [
             "file=/srv/work/other/../tree/src/lib.rs:17\n",
+            "-I/srv/work/other/../tree/src/lib.rs\n",
+            "\x1b[31m/srv/work/other/../tree/src/lib.rs\x1b[0m\n",
+            "open \"/srv/work/other dir/../tree/src/lib.rs\"\n",
             "Diff in /srv/work/other dir/../tree/src/lib.rs:17:\n",
         ] {
             assert_eq!(
@@ -475,8 +504,12 @@ mod tests {
     #[test]
     fn relative_parent_paths_are_preserved() {
         let checkout = CheckoutPaths::new("/srv/work/tree").unwrap();
-        let line = r#"+ const TEXT: &str = include_str!("fixtures/../shared.txt");"#;
-        assert_eq!(checkout.repository_line(line), None);
+        for line in [
+            r#"+ const TEXT: &str = include_str!("fixtures/../shared.txt");"#,
+            "compare /tmp/output with fixtures/../shared.txt",
+        ] {
+            assert_eq!(checkout.repository_line(line), None);
+        }
     }
 
     #[test]
