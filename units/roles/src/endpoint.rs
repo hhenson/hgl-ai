@@ -25,7 +25,7 @@ pub const TOKEN_ENV: &str = "HGL_AI_NOTE_TOKEN";
 const MAX_REQUEST: usize = MAX_NOTE_BYTES * 7 + 64 * 1024;
 const MAX_REPLY: usize = MAX_NOTE_BYTES * 7 + 128 * 1024;
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(60);
-/// For a command that waits while Git merges, or looks up a link of the deputy on the forge,
+/// For a command that waits while Git merges or checks the merges of a Ready, or looks up a link of the deputy on the forge,
 /// or for the rules that an act of the deputy would change.
 /// Once it is gone, no merge begins for it and no message is sent.
 const GIT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -190,7 +190,7 @@ impl Endpoint {
         }
         let (name, value) = operation(request.asked).ok_or(NO_REQUEST)?;
         let sent = match name.as_str() {
-            "draft" => handler.send(given::<Draft>(value)?)?,
+            "draft" => handler.send(given::<Draft>(value)?, gone).await?,
             "ask" => {
                 let words = given::<Words>(value)?;
                 crate::deputy::look(bridge, handler.job, &handler.out, words.thread()).await?;
@@ -256,7 +256,7 @@ pub async fn submit(
         }
     };
     let longest = match name {
-        "merge_again" | "ask" | "act" => GIT_TIMEOUT,
+        "draft" | "merge_again" | "ask" | "act" => GIT_TIMEOUT,
         "record" => RECORD_TIMEOUT,
         _ => EXCHANGE_TIMEOUT,
     };

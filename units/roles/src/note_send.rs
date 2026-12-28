@@ -324,6 +324,8 @@ pub struct TurnHandler<'a> {
     pub trees: &'a Trees,
     /// Where the journal is.
     pub dir: &'a std::path::Path,
+    /// The commit that an implementor's task began at.
+    pub start: Option<&'a str>,
     pub scope: Option<&'a crate::review::Scope>,
     /// The journal as the turn began.
     pub kept: &'a crate::work::WorkRecord,
@@ -385,11 +387,36 @@ impl TurnHandler<'_> {
         )
     }
 
-    pub fn send(&self, d: Draft) -> Result<Value, String> {
-        self.publish_for_task(d).map_err(|e| e.to_string())
+    /// `gone` ends when the command that asked does.
+    pub async fn send(&self, d: Draft, gone: impl Future<Output = ()>) -> Result<Value, String> {
+        let sent = self.publish_for_task(d, gone).await;
+        sent.map_err(|e| e.to_string())
     }
 
-    fn publish_for_task(&self, d: Draft) -> Result<Value> {
+    /// The Ready that `d` asks for, and its build as the checkout is now.
+    fn ready(&self, d: &Draft) -> Result<((Choice, Said), Value)> {
+        let out = self.out.borrow();
+        let waiting = crate::ask::waiting(self.job, &out, self.kept);
+        ensure!(waiting.is_empty(), crate::ask::refusal(&waiting));
+        ensure!(out.ready.is_none(), "already requested a Ready build");
+        let headline = headline(d.headline.as_deref())?;
+        let choice = Choice::new(d.unit.clone(), d.platform.clone())?;
+        let build = choice.check(self.trees)?;
+        let text = redact(&d.body);
+        Ok(((choice, Said { headline, text }), build))
+    }
+
+    /// Refuse a Ready now where the round end would refuse it for lines of main that a merge
+    /// lost (hgl-ai#6611). The round end checks again: the files can still change.
+    async fn check_loss(&self, author: &str, gone: impl Future<Output = ()>) -> Result<()> {
+        let start = self.start.context("this turn has no task's branch")?;
+        tokio::select! {
+            checked = self.trees.check_merge_loss_now(self.dir, start, author) => Ok(checked?),
+            () = gone => bail!("the command that asked is gone"),
+        }
+    }
+
+    async fn publish_for_task(&self, d: Draft, gone: impl Future<Output = ()>) -> Result<Value> {
         let j = self.job;
         if let Some(why) = j.silent() {
             anyhow::bail!(why);
@@ -411,12 +438,19 @@ impl TurnHandler<'_> {
             return self.tests_note(d);
         }
         check_target(&d, j.review.as_ref())?;
+        if d.kind == "ready" {
+            // What needs no Git is refused first.
+            let ((_, said), _) = self.ready(&d)?;
+            self.check_loss(&said.text, gone).await?;
+        }
         let b = &j.binding;
         let head = self.trees.head()?;
         let mut about = j.task();
         about["head"] = json!(head);
-        let mut out = self.out.borrow_mut();
         let deferred = d.kind == "ready";
+        // Again, since another command can have asked during the check.
+        let ready = deferred.then(|| self.ready(&d)).transpose()?;
+        let mut out = self.out.borrow_mut();
         let mut body = json!({"text":d.body});
         let mut build = Value::Null;
         if let Some(review) = &j.review {
@@ -436,15 +470,10 @@ impl TurnHandler<'_> {
             "signoff" => "evt.roles.signoff",
             "debug" | "write-tests" => bail!(no_helper(&d.kind)),
             "ready" => {
-                let waiting = crate::ask::waiting(j, &out, self.kept);
-                ensure!(waiting.is_empty(), crate::ask::refusal(&waiting));
-                ensure!(out.ready.is_none(), "already requested a Ready build");
-                let headline = headline(d.headline.as_deref())?;
-                let choice = Choice::new(d.unit, d.platform)?;
-                build = choice.check(self.trees)?;
-                body["headline"] = json!(headline);
-                let text = redact(&d.body);
-                out.ready = Some((choice, Said { headline, text }));
+                let (asked, at) = ready.context("no Ready")?;
+                build = at;
+                body["headline"] = json!(asked.1.headline);
+                out.ready = Some(asked);
                 "evt.roles.ready"
             }
             "blocked" => "evt.roles.blocked",

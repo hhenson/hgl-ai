@@ -11,9 +11,11 @@ const MOVES: &str = "cd ../../../other; echo 2 >theirs; \
 const LATER: &str = "20261219T110000Z-host-a-impl-demo-12-1-2";
 
 impl Fixture {
-    /// Main and the branch with these files in common, and the branch pushed.
+    /// Main and the branch with these files in common, and the branch pushed. The task
+    /// starts there.
     fn shared(&self, files: &[(&str, &str)]) {
         self.commit_files(files);
+        fs::write(self.root.join("task-main"), self.head()).unwrap();
         self.at(&["push", "-q", "origin", "HEAD:main", "q12-fix"]);
     }
     fn commit_files(&self, files: &[(&str, &str)]) {
@@ -543,14 +545,15 @@ impl Fixture {
 fn a_role_killed_around_a_merge_leaves_one_merge_and_all_the_work() {
     // At the start: in the merge, and at its commit after the run. At the round end: in the
     // second merge, and at its commit. A commit in the journal is the dead writer's, before
-    // and after the branch moves to it (hgl-ai#3824).
+    // and after the branch moves to it (hgl-ai#3824). The first `commit-tree` is the look of
+    // the Ready at the merge that waits.
     for (at, nth, instead, worked, owes) in [
         ("--no-commit", 1, DONE, false, 0),
-        ("commit-tree", 1, DONE, true, 1),
+        ("commit-tree", 2, DONE, true, 1),
         (MOVE, 1, NOT_DONE, true, 1),
         (MOVE, 1, DONE, true, 1),
         ("--no-commit", 2, DONE, true, 1),
-        ("commit-tree", 2, DONE, true, 1),
+        ("commit-tree", 3, DONE, true, 1),
         (MOVE, 2, NOT_DONE, true, 2),
         (MOVE, 2, DONE, true, 2),
     ] {
@@ -835,10 +838,7 @@ fn ready_refuses_a_merge_that_lost_the_tail_of_a_page() {
         1,
         r#"head -c 131072 /dev/zero >&2; exec "$real" "$@""#,
     );
-    f.model(READY);
-    let refused = f.turn(&assign());
-    assert!(find(&refused, "req.builder.run").is_none(), "{refused}");
-    let why = refused["failure"]["why"].as_str().unwrap();
+    let why = refused_in_turn(&f, &assign());
     for expected in [path, "lost 281 lines", "first lost main line 160"] {
         assert!(why.contains(expected), "{expected}: {why}");
     }
@@ -846,7 +846,7 @@ fn ready_refuses_a_merge_that_lost_the_tail_of_a_page() {
     let declaration = format!(
         "Intentional merge deletion {merge} \"{path}\": Move the reference tables out of this page."
     );
-    f.model(&format!("hgl-ai note send --kind ready --headline 'Shorten the reference page.' --body '{declaration}'"));
+    f.model(&format!("hgl-ai note send --kind ready --headline 'Shorten the reference page.' --body '{declaration}' --json >../../../ack"));
     let mut again = assign();
     again["turn_id"] = LATER.into();
     let asked = f.turn(&again);
@@ -859,6 +859,82 @@ fn ready_refuses_a_merge_that_lost_the_tail_of_a_page() {
             .unwrap()
             .contains(&declaration)
     );
+}
+
+/// What a Ready that is refused inside the turn is told. It leaves no build to ask for.
+fn refused_in_turn(f: &Fixture, req: &Value) -> String {
+    f.model(&format!("if {READY} 2>../../../refusal; then exit 1; fi"));
+    let r = f.turn(req);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert!(find(&r, "req.builder.run").is_none(), "{r}");
+    fs::read_to_string(f.root.join("refusal")).unwrap()
+}
+
+/// A page that both sides changed, so that the turn begins with a conflict in it. The text
+/// that settles it without a loss is in `whole`. Gives main.
+fn conflicting_page(f: &Fixture) -> String {
+    let tail: String = (2..=120).map(|n| format!("Page line {n:03}\n")).collect();
+    f.shared(&[("page", &format!("Base title\n{tail}"))]);
+    f.commit_files(&[("page", &format!("Branch title\n{tail}"))]);
+    f.at(&["push", "-q", "origin", "q12-fix"]);
+    fs::write(f.root.join("whole"), format!("Settled title\n{tail}")).unwrap();
+    f.land(&[("page", &format!("Main title\n{tail}"))])
+}
+
+const CUT: &str = "head -n 23 ../../../whole >page";
+
+/// hgl-ai#6611
+#[test]
+fn a_loss_in_the_merge_that_waits_is_refused_at_once_and_mended_in_that_turn() {
+    let f = Fixture::new();
+    let main = conflicting_page(&f);
+    f.model(&format!(
+        "{CUT}; if {READY} 2>../../../refusal; then exit 1; fi; \
+         cp ../../../whole page; {READY}"
+    ));
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    let refusal = fs::read_to_string(f.root.join("refusal")).unwrap();
+    for part in [
+        "Ready refused: ",
+        "page",
+        "lost 98 lines",
+        &format!("merge of main {main}"),
+        &format!("Intentional merge deletion {main} "),
+    ] {
+        assert!(refusal.contains(part), "{part}: {refusal}");
+    }
+    let build = find(&r, "req.builder.run").unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(build["body"]["head"], json!(f.head()));
+    assert_eq!((f.rev("HEAD^2"), f.merges()), (Some(main), 1));
+}
+
+#[test]
+fn a_loss_declared_while_the_merge_waits_holds_to_the_ready() {
+    let f = Fixture::new();
+    let main = conflicting_page(&f);
+    let declaration = format!("Intentional merge deletion {main} \"page\": It moved.");
+    f.model(&format!(
+        "{CUT}; hgl-ai note send --kind ready --headline Shorter. --body '{declaration}' --json >../../../ack"
+    ));
+    let asked = f.turn(&assign());
+    assert_eq!(f.rev("HEAD^2"), Some(main));
+    assert_ready_remark(&f, &asked, &declaration);
+}
+
+#[test]
+fn a_loss_made_after_the_ready_was_taken_is_refused_at_the_round_end() {
+    let f = Fixture::new();
+    let main = conflicting_page(&f);
+    f.model(&format!("cp ../../../whole page; {READY}; {CUT}"));
+    let r = f.turn(&assign());
+    assert!(find(&r, "req.builder.run").is_none(), "{r}");
+    let why = r["failure"]["why"].as_str().unwrap();
+    let merge = f.head();
+    assert_eq!(f.rev("HEAD^2"), Some(main));
+    for part in ["lost 98 lines", &format!("in merge {merge} ")] {
+        assert!(why.contains(part), "{part}: {why}");
+    }
 }
 
 /// Install a resolution tree with the same parents a real merge would have.
@@ -897,10 +973,7 @@ fn ready_counts_text_lost_to_a_binary_resolution() {
     f.at(&["fetch", "-q", "origin", "main"]);
     fs::write(f.src.join("page"), b"\0binary replacement").unwrap();
     push_resolution(&f, &branch, &main);
-    f.model(READY);
-    let refused = f.turn(&assign());
-    assert!(find(&refused, "req.builder.run").is_none(), "{refused}");
-    let why = refused["failure"]["why"].as_str().unwrap();
+    let why = refused_in_turn(&f, &assign());
     assert!(
         why.contains("lost 30 lines") && why.contains("first lost main line 1"),
         "{why}"
@@ -1089,9 +1162,7 @@ fn an_oversized_blob_does_not_hide_loss_in_the_next_file() {
     fs::write(f.src.join("a-large"), "Main title\n").unwrap();
     fs::write(f.src.join("z-page"), "Main title\n").unwrap();
     let merge = push_resolution(&f, &branch, &main);
-    f.model(READY);
-    let refused = f.turn(&assign());
-    let why = refused["failure"]["why"].as_str().unwrap();
+    let why = refused_in_turn(&f, &assign());
     assert!(
         why.contains("z-page") && why.contains("lost 29 lines"),
         "{why}"
@@ -1100,10 +1171,10 @@ fn an_oversized_blob_does_not_hide_loss_in_the_next_file() {
     let declaration =
         format!("Intentional merge deletion {merge} \"z-page\": Retire the old page.");
     f.model(&format!(
-        "hgl-ai note send --kind ready --headline 'Retire the old page.' --body '{declaration}'"
+        "hgl-ai note send --kind ready --headline 'Retire the old page.' --body '{declaration}' --json >../../../ack"
     ));
     let mut again = assign();
     again["turn_id"] = LATER.into();
     let asked = f.turn(&again);
-    assert_ready_remark(&f, &asked, "a-large\" skipped: Git output exceeds");
+    assert_ready_remark(&f, &asked, r#"a-large\" skipped: Git output exceeds"#);
 }

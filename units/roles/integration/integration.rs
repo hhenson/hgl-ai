@@ -149,6 +149,9 @@ impl Fixture {
             .unwrap();
         git.run(&src, ["push", "-q", "origin", "HEAD:main"])
             .unwrap();
+        // The task's start is a commit of the clone, as Ready's merge loss check reads it.
+        let start = git.run(&src, ["rev-parse", "HEAD"]).unwrap();
+        fs::write(root.join("task-main"), start.trim()).unwrap();
         let player = |name: &str, id: &str, example: &str| {
             let schema = format!("{id}.schema.json");
             let ok = format!("{id}.examples/ok/");

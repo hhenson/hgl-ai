@@ -5,7 +5,10 @@ use crate::{
     limits::{Limits, MERGE_LOST_LINES},
 };
 use anyhow::{Context, Result, bail, ensure};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 impl Trees {
     pub(crate) async fn check_merge_loss(
@@ -14,9 +17,42 @@ impl Trees {
         task_start: &str,
         author: &str,
     ) -> std::result::Result<Vec<String>, Loss> {
+        self.find_merge_loss(head, task_start, author, false).await
+    }
+
+    /// The check inside a turn, on the head and, where a merge waits for its commit, on the
+    /// files as they are. What cannot be checked now is left to the round end.
+    pub(crate) async fn check_merge_loss_now(
+        &self,
+        dir: &Path,
+        task_start: &str,
+        author: &str,
+    ) -> std::result::Result<(), Loss> {
+        let (trees, at) = (self.clone(), dir.to_owned());
+        let work = tokio::task::spawn_blocking(move || trees.waiting_merge(&at));
+        let made = work.await.map_err(anyhow::Error::from);
+        let waiting = made.and_then(|made| Ok(made?)).unwrap_or_else(|why| {
+            tracing::warn!("the merge that waits is checked at the round end alone: {why}");
+            None
+        });
+        let waits = waiting.is_some();
+        let head = waiting.as_deref().unwrap_or("HEAD");
+        self.find_merge_loss(head, task_start, author, waits)
+            .await?;
+        Ok(())
+    }
+
+    /// `waits`: `head` stands for a merge that has no commit yet.
+    async fn find_merge_loss(
+        &self,
+        head: &str,
+        task_start: &str,
+        author: &str,
+        waits: bool,
+    ) -> std::result::Result<Vec<String>, Loss> {
         let mut remarks = Vec::new();
         if let Err(error) = self
-            .scan_merge_loss(head, task_start, author, &mut remarks)
+            .scan_merge_loss(head, task_start, author, waits, &mut remarks)
             .await
         {
             match error.downcast::<Loss>() {
@@ -32,6 +68,7 @@ impl Trees {
         head: &str,
         task_start: &str,
         author: &str,
+        waits: bool,
         remarks: &mut Vec<String>,
     ) -> Result<()> {
         let before_task = format!("^{task_start}");
@@ -83,14 +120,19 @@ impl Trees {
             if !mainline.contains(main) {
                 continue;
             }
+            let merge = Merge {
+                commit: merge,
+                main,
+                waits: waits && *merge == head,
+            };
             if let Err(why) = self
-                .check_merge(merge, branch, main, author, limit, remarks)
+                .check_merge(merge, branch, author, limit, remarks)
                 .await
             {
                 if why.is::<Loss>() {
                     return Err(why);
                 }
-                remark(remarks, format!("merge {merge} skipped: {why}"));
+                remark(remarks, format!("{merge} skipped: {why}"));
             }
         }
         Ok(())
@@ -98,30 +140,27 @@ impl Trees {
 
     async fn check_merge(
         &self,
-        merge: &str,
+        merge: Merge<'_>,
         branch: &str,
-        main: &str,
         author: &str,
         limit: u64,
         remarks: &mut Vec<String>,
     ) -> Result<()> {
-        let resolved = self.merge_changes(main, merge).await?;
+        let main = merge.main;
+        let resolved = self.merge_changes(main, merge.commit).await?;
         if resolved.is_empty() {
             return Ok(());
         }
         let bases = self.scan(&["merge-base", "--all", branch, main]).await?;
         let mut bases = bases.lines();
         let Some(base) = bases.next().filter(|_| bases.next().is_none()) else {
-            remark(remarks, format!("merge {merge} has no unique merge base"));
+            remark(remarks, format!("{merge} has no unique merge base"));
             return Ok(());
         };
         let conflicts = match self.merge_conflicts(branch, main).await {
             Ok(paths) => paths,
             Err(why) => {
-                remark(
-                    remarks,
-                    format!("merge {merge}, conflict replay skipped: {why}"),
-                );
+                remark(remarks, format!("{merge}, conflict replay skipped: {why}"));
                 BTreeSet::new()
             }
         };
@@ -157,7 +196,7 @@ impl Trees {
             if unresolved {
                 remark(
                     remarks,
-                    format!("merge {merge}, {path_label}: file correspondence is unclear"),
+                    format!("{merge}, {path_label}: file correspondence is unclear"),
                 );
                 continue;
             }
@@ -189,10 +228,7 @@ impl Trees {
                 if why.is::<Loss>() {
                     return Err(why);
                 }
-                remark(
-                    remarks,
-                    format!("merge {merge}, {path_label} skipped: {why}"),
-                );
+                remark(remarks, format!("{merge}, {path_label} skipped: {why}"));
             }
         }
         Ok(())
@@ -201,7 +237,7 @@ impl Trees {
     async fn check_file(
         &self,
         file: FileComparison<'_>,
-        merge: &str,
+        merge: Merge<'_>,
         path_label: &str,
         author: &str,
         limit: u64,
@@ -219,7 +255,7 @@ impl Trees {
         let (Some(main_lines), Some(branch_lines)) = (main_lines, branch_lines) else {
             remark(
                 remarks,
-                format!("merge {merge}, {path_label}: a parent file is binary"),
+                format!("{merge}, {path_label}: a parent file is binary"),
             );
             return Ok(());
         };
@@ -233,13 +269,8 @@ impl Trees {
         let to_base = self.blob_edits(Some(main_blob), base_blob).await?;
         let branch_diff = self.blob_edits(base_blob, Some(branch_blob)).await?;
         let (count, first) = lost_lines(&resolved_diff, &to_base, &branch_diff);
-        let declaration = format!("Intentional merge deletion {merge} {path_label}:");
-        if count > limit
-            && !author.lines().any(|line| {
-                line.strip_prefix(&declaration)
-                    .is_some_and(|reason| !reason.trim().is_empty())
-            })
-        {
+        if count > limit && !merge.declared(path_label, author) {
+            let declaration = declaration(merge.name(), path_label);
             let first = first.context("a merge loss has no first line")?;
             let blob = self.blob(main_blob).await?;
             let sample = blob
@@ -248,7 +279,7 @@ impl Trees {
                 .unwrap_or_default();
             let sample = crate::redact::single_line(&String::from_utf8_lossy(sample), 80);
             return Err(Loss { detail: format!(
-                                "Ready refused: {path_label} lost {count} lines from main in merge {merge} (limit {limit}, first lost main line {first}). If intended, include `{declaration} REASON` in the Ready body. First lost text: {sample}"
+                                "Ready refused: {path_label} lost {count} lines from main in {merge} (limit {limit}, first lost main line {first}). If intended, include `{declaration} REASON` in the Ready body. First lost text: {sample}"
                             ) }.into());
         }
         Ok(())
@@ -416,6 +447,49 @@ pub(crate) struct Loss {
     detail: String,
 }
 
+/// A merge from main under examination.
+#[derive(Clone, Copy)]
+struct Merge<'a> {
+    commit: &'a str,
+    main: &'a str,
+    /// `commit` only stands for it: the round end makes another one.
+    waits: bool,
+}
+
+impl Merge<'_> {
+    /// What the author can call it by now.
+    fn name(&self) -> &str {
+        if self.waits { self.main } else { self.commit }
+    }
+
+    /// Whether `author` gives a reason for the deletion. A merge that waited when the Ready
+    /// was asked for is named by its main, also once it has its commit.
+    fn declared(&self, path_label: &str, author: &str) -> bool {
+        let named = [self.commit, self.main].map(|name| declaration(name, path_label));
+        author.lines().any(|line| {
+            named
+                .iter()
+                .filter_map(|declaration| line.strip_prefix(declaration.as_str()))
+                .any(|reason| !reason.trim().is_empty())
+        })
+    }
+}
+
+impl std::fmt::Display for Merge<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = if self.waits {
+            "the uncommitted merge of main"
+        } else {
+            "merge"
+        };
+        write!(f, "{what} {}", self.name())
+    }
+}
+
+fn declaration(name: &str, path_label: &str) -> String {
+    format!("Intentional merge deletion {name} {path_label}:")
+}
+
 fn conflict_paths(bytes: &[u8]) -> Result<BTreeSet<Vec<u8>>> {
     let mut fields = bytes.strip_suffix(&[0]).unwrap_or(bytes).split(|b| *b == 0);
     let tree = std::str::from_utf8(fields.next().unwrap_or_default())?.trim_end();
@@ -562,6 +636,30 @@ mod tests {
         assert!(involves(&paths, b"new"));
         assert!(!involves(&paths, b"older/contents"));
         assert!(!involves(&paths, b"unrelated"));
+    }
+
+    #[test]
+    fn a_deletion_is_declared_by_the_merge_or_its_main_and_with_a_reason() {
+        let merge = Merge {
+            commit: "c1",
+            main: "m1",
+            waits: false,
+        };
+        let waiting = Merge {
+            waits: true,
+            ..merge
+        };
+        assert_eq!((merge.name(), waiting.name()), ("c1", "m1"));
+        for (text, declared) in [
+            ("Intentional merge deletion c1 \"a\": moved", true),
+            ("First.\nIntentional merge deletion m1 \"a\": moved", true),
+            ("Intentional merge deletion m1 \"a\": ", false),
+            ("Intentional merge deletion m1 \"b\": moved", false),
+            ("Intentional merge deletion m2 \"a\": moved", false),
+        ] {
+            assert_eq!(merge.declared("\"a\"", text), declared, "{text}");
+            assert_eq!(waiting.declared("\"a\"", text), declared, "{text}");
+        }
     }
 
     #[test]
