@@ -13,6 +13,7 @@ use crate::hub::{Message, Place, key_token};
 
 mod parts;
 
+pub(crate) use parts::decode as decode_base64;
 pub use parts::{Cut, InParts, Part, Side, Whole};
 pub(crate) use parts::{encode, short_refusal, short_way};
 
