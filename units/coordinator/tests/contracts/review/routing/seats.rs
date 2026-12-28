@@ -4,9 +4,11 @@ use super::*;
 const SEAT: &str = "doc.bridge.seat.worker.review-final.demo.12";
 const SEEN: &str = "doc.coordinator.seat.worker.review-final.demo.12";
 const POOL: &str = "doc_get doc.coordinator.pool";
+/// Which EVT is today's.
+const EVT: &str = "stream_state evt.forge.pr";
 
 /// What the reviewer's bridge says of it at each beat.
-fn now(seq: u64, state: &str) -> Message {
+pub(super) fn now(seq: u64, state: &str) -> Message {
     let mut m = effort(seq, "high");
     m.env.id = format!("now-{seq}");
     m.body["state"] = json!(state);
@@ -37,7 +39,7 @@ async fn routes(ctx: &Ctx, m: &Message) -> bool {
 }
 
 #[tokio::test]
-async fn a_statement_that_a_bridge_repeats_costs_one_read() {
+async fn a_statement_that_a_bridge_repeats_costs_two_reads() {
     let (p, unit, ctx, m) = setup_route(14, false, false).await;
     let answering = p.answer_requests(&unit).await;
     play(&ctx, &m).await;
@@ -49,7 +51,8 @@ async fn a_statement_that_a_bridge_repeats_costs_one_read() {
     // Its turns' times say nothing of the task.
     again.body["activity"]["last_turn_ended_at"] = json!("20261219T085000Z");
     for m in [&again, &again, &now(42, "idle")] {
-        assert_eq!(cost(&ctx, m).await, [format!("doc_get {SEEN}")]);
+        let reads = [format!("doc_get {SEEN}"), EVT.to_owned()];
+        assert_eq!(cost(&ctx, m).await, reads);
     }
     assert_eq!(p.hub.writes().len(), writes);
     assert!(answering.findings().is_empty());
@@ -119,12 +122,21 @@ async fn a_late_statement_counts_for_nothing_after_an_older_row_is_dated() {
 }
 
 #[tokio::test]
-async fn what_a_seat_that_is_no_reviewer_does_now_costs_nothing() {
-    let (_p, _, ctx, _) = setup_route(14, false, false).await;
+async fn what_a_seat_that_is_no_reviewer_does_now_costs_one_read() {
+    let (p, _, ctx, _) = setup_route(14, false, false).await;
+    let d = service();
+    let writes = p.hub.writes().len();
     for name in ["idle", "busy", "held", "idle-deputy", "pin-idle"] {
         let m = event(&format!("bridge/evt.bridge.seat.v1.examples/ok/{name}"), 40);
-        assert_eq!(cost(&ctx, &m).await, Vec::<String>::new(), "{name}");
+        // The first one of a task looks at its row too, if there is one.
+        assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+        let (counting, calls) = counted(&ctx);
+        assert_eq!(d.handle(&counting, &m).await, Handled::Done);
+        // A control seat is of no task.
+        let reads = usize::from(name != "idle-deputy");
+        assert_eq!(*calls.lock().unwrap(), vec![EVT; reads], "{name}");
     }
+    assert_eq!(p.hub.writes().len(), writes);
     // One that is not valid is refused all the same.
     let mut bad = event("bridge/evt.bridge.seat.v1.examples/ok/idle", 41);
     bad.body["host"] = json!("host-z");

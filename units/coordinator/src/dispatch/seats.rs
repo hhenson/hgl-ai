@@ -57,25 +57,44 @@ async fn seen(hub: &dyn Hub, w: &Worker) -> Result<Option<(Seen, Revision, Time)
     })
 }
 
+/// What a statement is worth.
+pub(super) enum Now {
+    /// It is taken up as any event is.
+    New,
+    /// It repeats one of the same EVT that was.
+    Again,
+    /// No proof can rest on it.
+    Aside,
+}
+
 /// Whether this event repeats a statement that was taken up less than so many
 /// `seconds` before it. The two events' own times count and no clock does, so
-/// a backlog of repeats is as cheap as they are when they come in time.
-pub(super) async fn repeated(hub: &dyn Hub, m: &Message, seconds: usize) -> Result<bool> {
+/// a backlog of repeats is as cheap as they are when they come in time. The first
+/// one in an EVT is taken up all the same, so that the task's row knows of that.
+pub(super) async fn says_now(hub: &dyn Hub, m: &Message, seconds: usize) -> Result<Now> {
     if !of_now(m) {
-        return Ok(false);
+        return Ok(Now::New);
     }
     let w = match fact(m) {
         Ok(Fact::Seat(w)) => w,
         // Only a reviewer's proof can rest on it.
-        Ok(_) => return Ok(true),
+        Ok(_) => return Ok(Now::Aside),
         // It is refused as any event is.
-        Err(_) => return Ok(false),
+        Err(_) => return Ok(Now::New),
     };
-    Ok(seen(hub, &w).await?.is_some_and(|(seen, ..)| {
-        // One from before the record's shows a clock that was put right.
-        let age = (m.env.time - seen.time).num_seconds();
-        (0..seconds as i64).contains(&age) && seen.says == says(m)
-    }))
+    let Some((seen, ..)) = seen(hub, &w).await? else {
+        return Ok(Now::New);
+    };
+    // One from before the record's shows a clock that was put right.
+    let age = (m.env.time - seen.time).num_seconds();
+    if !(0..seconds as i64).contains(&age) || seen.says != says(m) {
+        return Ok(Now::New);
+    }
+    let today = Origin::today(hub).await?;
+    Ok(match seen.origin {
+        Some(origin) if origin.same_evt(&today) => Now::Again,
+        _ => Now::New,
+    })
 }
 
 /// Keep this statement, now that all that it causes is done. The end of its

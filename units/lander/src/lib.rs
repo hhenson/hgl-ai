@@ -1,6 +1,20 @@
 //! Landing decisions and recovery.
 use hgl_ai_kit::redact;
 
+/// An example of the contracts, by its path without `.json`.
+#[cfg(test)]
+macro_rules! fixture {
+    ($path:literal) => {
+        serde_json::from_str::<serde_json::Value>(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../contracts/",
+            $path,
+            ".json"
+        )))
+        .unwrap()
+    };
+}
+
 pub mod attempt;
 pub mod builds;
 mod closing;

@@ -271,7 +271,7 @@ pub(super) fn plan_agrees(run: &Value, build: &Value) -> Result<()> {
     Ok(())
 }
 
-fn left_out_by_path(build: &Value) -> bool {
+pub(super) fn left_out_by_path(build: &Value) -> bool {
     ["steps", "test_plan"]
         .iter()
         .flat_map(|key| rows(build, key))

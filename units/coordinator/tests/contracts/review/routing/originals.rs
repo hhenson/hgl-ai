@@ -313,6 +313,8 @@ async fn an_answer_of_a_later_evt_needs_the_history_of_its_own() {
         (60, Some("reviewer"), false, false),
         (60, Some("implementor"), false, false),
         (60, Some("migrated"), false, false),
+        (60, Some("repeated"), false, false),
+        (60, Some("aside"), false, false),
         (20, None, false, false),
     ] {
         let (p, unit, ctx, mut m) = setup_route(19, false, false).await;
@@ -321,9 +323,17 @@ async fn an_answer_of_a_later_evt_needs_the_history_of_its_own() {
         inject(&p, &mut m);
         play(&ctx, &m).await;
         assert_eq!(m.place.seq > 30, through == 60);
+        if between == Some("repeated") {
+            play(&ctx, &super::seats::now(70, "idle")).await;
+        }
         remake(&p);
         if let Some(what) = between {
-            let mut seat = effort(40, "high");
+            let mut seat = match what {
+                "repeated" => super::seats::now(40, "idle"),
+                // What an implementor does now is not taken up.
+                "aside" => event("bridge/evt.bridge.seat.v1.examples/ok/idle", 40),
+                _ => effort(40, "high"),
+            };
             seat.env.id = "between".into();
             if what == "implementor" {
                 seat.body["seat"]["role"] = json!("impl");

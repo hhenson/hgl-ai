@@ -809,12 +809,14 @@ a later main and carries no list.
 
 A bridge states what each seat does now (`idle`, `busy`, `held`, `limited` and so
 on) over and over (#4679). Of a seat that is no reviewer such an `evt.bridge.seat`
-is done at once. For a reviewer it routes the task when it says something new: a
+is done at once, with one read, by which the task's row comes to know of each EVT
+that it had an event in. For a reviewer it routes the task when it says something new: a
 state, a hold, a binding number, a host, an account or a model. The times of its
 turns are nothing new. A repeat can find that what stood in the way of a review or
 of a closing note is gone, though no event says so. So it routes too, but only
 once the last statement that was taken up is `seat_repeat_s` old, by the times of
-the two events. Any other repeat costs one read. `doc.coordinator.seat.<seat>`
+the two events. The first statement in an EVT that was made again routes as well.
+Any other repeat costs two reads. `doc.coordinator.seat.<seat>`
 holds that last statement. It is saved after the route, so one that was cut is
 taken up when it comes again. A binding that is written, cleared or released is
 always taken up, and `cleared` removes the record.

@@ -15,8 +15,8 @@ use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, future::BoxFuture};
 use hgl_ai_kit::{
     Answer, Check, Ctx, Doc, Handled, Hub, HubError, Message, Place, Reply, Revision, Running,
-    Service, State, Time, Unit,
-    hub::EVENTS,
+    Seat, Service, State, Time, Unit,
+    hub::{EVENTS, is_repo},
     settings::HubSettings,
     way::{Override, WayOutcome},
 };
@@ -24,7 +24,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 mod closing;
@@ -146,6 +149,8 @@ struct Handling<'a> {
     reading: Reading,
     // The message itself, once it is known which copy counts.
     given: Mutex<Option<Message>>,
+    // Whether it came as far as a task's row.
+    folded: AtomicBool,
 }
 
 impl<'a> Handling<'a> {
@@ -154,6 +159,7 @@ impl<'a> Handling<'a> {
             dispatch,
             reading: Reading::new(&dispatch.kept, dispatch.tuning.get()),
             given: Mutex::new(None),
+            folded: AtomicBool::new(false),
         }
     }
 
@@ -1195,6 +1201,22 @@ impl std::fmt::Display for Unreadable {
 }
 
 impl std::error::Error for Unreadable {}
+
+/// The tasks that this event names, whatever it says of them.
+fn named(m: &Message) -> BTreeSet<Task> {
+    let about = m.env.about.as_ref();
+    let about = about.and_then(|a| Some((a.repo.clone()?, a.issue?)));
+    let sent = m.env.seat_parts.as_ref().map(|p| p.seat.clone());
+    let of = Seat::deserialize(&m.body["seat"]).ok();
+    let seats = [sent, of].into_iter().flatten();
+    let seats = seats.filter_map(|seat| match seat {
+        Seat::Worker { repo, issue, .. } | Seat::Topic { repo, issue, .. } => Some((repo, issue)),
+        Seat::Control { .. } => None,
+    });
+    let all = about.into_iter().chain(seats);
+    let all = all.filter(|(repo, issue)| is_repo(repo) && *issue > 0);
+    all.map(|(repo, issue)| Task { repo, issue }).collect()
+}
 
 /// Whether a worker was bound anew, which frees its place on the account that
 /// it had. A first binding frees none.
@@ -2703,16 +2725,33 @@ impl Handling<'_> {
         Box::pin(self.handle_fact(hub, m, fact))
     }
 
-    /// Keep in the task's row, if there is one, that it had an event in this EVT.
-    async fn note_evt(&self, hub: &dyn Hub, m: &Message, task: &Task) -> Result<()> {
-        let evt = Origin::read(hub, m).await?;
-        if self.reading.row(hub, task).await?.proofs.noted(&evt) {
+    /// Keep in the row of each task that this event names, if there is one, that it
+    /// had an event in today's EVT. An event that is folded has done so.
+    async fn note_unfolded(&self, hub: &dyn Hub, m: &Message) -> Result<()> {
+        let tasks = named(m);
+        if tasks.is_empty() || self.folded.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let reads = self.tuning.get().history_reads;
-        let (mut j, rev) = Journal::load(hub, &self.reading, task, None, reads).await?;
-        if j.row.saved.is_some() && !j.row.work.ended && j.row.proofs.note(Some(evt)) {
-            j.save(hub, rev).await?;
+        let today = Origin::today(hub).await?;
+        for task in tasks {
+            if self.kept.noted(&task, &today) {
+                continue;
+            }
+            let row = match beside::<Journal>(hub, KEY).await? {
+                Some(journal) if journal.row.task == task => Some(journal.row),
+                _ => {
+                    let archive = beside::<Archive>(hub, &Row::key(&task)).await?;
+                    archive.map(|archive| archive.row)
+                }
+            };
+            if row.is_some_and(|row| !row.work.ended && !row.proofs.noted(&today)) {
+                let reads = self.tuning.get().history_reads;
+                let (mut j, rev) = Journal::load(hub, &self.reading, &task, None, reads).await?;
+                if j.row.proofs.note(Some(today)) {
+                    j.save(hub, rev).await?;
+                }
+            }
+            self.kept.note(task, &today);
         }
         Ok(())
     }
@@ -2736,18 +2775,6 @@ impl Handling<'_> {
             expected::observe(hub, m).await?;
         }
         Box::pin(self.triage(hub, m)).await?;
-        // These are not folded.
-        let aside = matches!(
-            fact,
-            Fact::StepAgain(_)
-                | Fact::BindAgain(_)
-                | Fact::Answered(_)
-                | Fact::Asked(_)
-                | Fact::HelperAsked(_)
-        );
-        if let Some(task) = fact.task().filter(|_| aside) {
-            Box::pin(self.note_evt(hub, m, task)).await?;
-        }
         if let Fact::StepAgain(task) = &fact {
             Box::pin(self.step_again(hub, task, m.place.seq)).await?;
             return Ok(Handled::Done);
@@ -2977,6 +3004,7 @@ impl Handling<'_> {
         initial: Option<crate::pull::Staged>,
         replay: bool,
     ) -> Result<Handled> {
+        self.folded.store(true, Ordering::Relaxed);
         let tuning = self.tuning.get();
         let trigger = m.place.seq;
         let load = async || {
@@ -3531,28 +3559,41 @@ impl Unit for Dispatch {
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
         self.tuning.refresh();
         let hub = ctx.hub.as_ref();
-        match seats::repeated(hub, m, self.tuning.get().seat_repeat_s).await {
-            Ok(false) => (),
-            Ok(true) => return Handled::Done,
-            Err(e) => return Handled::Stuck(e.to_string()),
-        }
         let pass = Handling::new(self);
-        let facts = match pass.read(hub, m).await {
+        let done = match seats::says_now(hub, m, self.tuning.get().seat_repeat_s).await {
+            Ok(seats::Now::New) => Box::pin(pass.take(hub, m)).await,
+            Ok(seats::Now::Again) => return Handled::Done,
+            Ok(seats::Now::Aside) => Handled::Done,
+            Err(e) => return Handled::Stuck(e.to_string()),
+        };
+        // Also of an event that is refused, or that no task's row is changed by.
+        if !matches!(done, Handled::Stuck(_))
+            && let Err(e) = Box::pin(pass.note_unfolded(hub, m)).await
+        {
+            return Handled::Stuck(e.to_string());
+        }
+        done
+    }
+}
+
+impl Handling<'_> {
+    async fn take(&self, hub: &dyn Hub, m: &Message) -> Handled {
+        let facts = match self.read(hub, m).await {
             Ok(facts) => facts,
             Err(outcome) => return outcome,
         };
         for (m, fact) in facts {
-            *pass.given.lock().unwrap() = Some(m.clone());
+            *self.given.lock().unwrap() = Some(m.clone());
             // Boxed, as each large step below it: a debug build must fit in
             // the stack of a test's thread.
-            match pass.boxed_handle_fact(hub, &m, fact).await {
+            match self.boxed_handle_fact(hub, &m, fact).await {
                 Ok(Handled::Done) => {
-                    let left = match Box::pin(left_to_owner(hub, &pass.reading, &m)).await {
+                    let left = match Box::pin(left_to_owner(hub, &self.reading, &m)).await {
                         Ok(left) => left,
                         Err(e) => return Handled::Stuck(e.to_string()),
                     };
                     if (left || moved(&m))
-                        && let Err(e) = Box::pin(pass.fill_moved(hub, m.place.seq, left)).await
+                        && let Err(e) = Box::pin(self.fill_moved(hub, m.place.seq, left)).await
                     {
                         return Handled::Stuck(e.to_string());
                     }

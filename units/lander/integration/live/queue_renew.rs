@@ -457,10 +457,10 @@ async fn a_renewal_of_which_any_write_fails_is_done_once() -> Result<()> {
     Ok(())
 }
 
-/// Hold the hub at `point` once `when` holds there. The ask has no answer by then.
-async fn held_at(
+/// Hold the hub at `point` once `when` holds there. What asks has not ended by then.
+pub(super) async fn held_at(
     hub: &MemoryHub,
-    mut ask: Pin<&mut impl Future<Output = Result<Reply>>>,
+    mut ask: Pin<&mut impl Future<Output: std::fmt::Debug>>,
     point: &str,
     when: impl Fn(&MemoryHub) -> bool,
 ) {
@@ -468,7 +468,7 @@ async fn held_at(
     loop {
         tokio::select! {
             biased;
-            reply = ask.as_mut() => panic!("answered before {point}: {reply:?}"),
+            reply = ask.as_mut() => panic!("ended before {point}: {reply:?}"),
             () = gate.reached() => {}
         }
         if when(hub) {
@@ -499,7 +499,7 @@ async fn restarted(
     Ok(next)
 }
 
-fn last_of(hub: &MemoryHub, name: &str) -> Value {
+pub(super) fn last_of(hub: &MemoryHub, name: &str) -> Value {
     let last = hub.writes().into_iter().rfind(|w| w.name == name);
     last.map_or(Value::Null, |w| w.value)
 }
