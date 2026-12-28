@@ -877,13 +877,7 @@ impl Proofs {
         }
     }
 
-    pub fn seat(
-        &mut self,
-        m: &Message,
-        at: At,
-        worker: &Worker,
-        history: Option<&crate::History>,
-    ) {
+    pub fn seat(&mut self, m: &Message, at: At, worker: &Worker, history: Option<&crate::History>) {
         // A proposed number cannot become evidence later when a bind writes.
         let v = &m.body;
         // Activity does not change a binding. A release is for one

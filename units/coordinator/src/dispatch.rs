@@ -2252,8 +2252,7 @@ impl Handling<'_> {
                 }
                 let class = j.row.work.class;
                 let before = j.row.short.is_some();
-                let Some(in_hand) =
-                    Box::pin(self.admit(hub, &mut j, (at, true), class)).await?
+                let Some(in_hand) = Box::pin(self.admit(hub, &mut j, (at, true), class)).await?
                 else {
                     tried(&j.row);
                     continue;
