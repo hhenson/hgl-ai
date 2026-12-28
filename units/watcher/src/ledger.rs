@@ -1,18 +1,23 @@
 //! The watcher's incident ledger (`doc.watcher.ledger`), moved from v2
 //! `crates/gh/src/coord/fleet_health.rs` (`Ledger`, `Fault`, `round`).
 //!
-//! Each active stall is recorded under its incident key with a fixed `event_id` before
-//! `evt.watcher.stall.v2` is published, so a crash or redelivery resends under the same
-//! id. Absent keys clear. Gate `not_run_wait` keys keep the work `ids` already named, so
-//! new work not run on the same `(repo, pr, head, main)` reopens reporting.
+//! Each active stall is recorded under its incident key. Its event is written to the
+//! `outbox`, whole and under a fixed id, before `evt.watcher.stall.v2` is published, and
+//! leaves it once the hub has it. So a crash or redelivery resends the same event under the
+//! same id, also where the condition has cleared or changed since. What is owed goes out
+//! before anything new is written, and a whole round is written before any of it goes out.
+//! A ledger too large for one document is kept in several ([`save`]). Absent keys clear.
+//! Gate `not_run_wait` keys keep the work `ids` already named, so new work not run on the
+//! same `(repo, pr, head, main)` reopens reporting.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use hgl_ai_kit::clock::{parse_stamp, utc_stamp};
-use hgl_ai_kit::{Draft, Hub, HubError, Revision};
+use hgl_ai_kit::hub::{nats::MAX_DOC_BYTES, new_id};
+use hgl_ai_kit::{About, Draft, Hub, HubError, Revision};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, to_value};
+use serde_json::{Value, json, to_value};
 
 use crate::checks::FirstSeen;
 use crate::checks::idle::IdleSnapshot;
@@ -20,6 +25,9 @@ use crate::schema;
 use crate::stall::Stall;
 
 pub const LEDGER_KEY: &str = "doc.watcher.ledger";
+const STALL: &str = "evt.watcher.stall.v2";
+/// The room for a value in one document. JetStream counts the header of a write too.
+const DOC_ROOM: usize = MAX_DOC_BYTES - 128;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ledger {
@@ -27,6 +35,9 @@ pub struct Ledger {
     pub next: u64,
     #[serde(default)]
     pub active: BTreeMap<String, Fault>,
+    /// The events whose publication is not confirmed, in the order they are owed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outbox: Vec<Pending>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub first_seen: FirstSeen,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -49,25 +60,56 @@ pub struct Fault {
     pub gate_ids: BTreeSet<String>,
 }
 
+/// One event as it was first to be published. It never changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pending {
+    /// The incident that it reports.
+    pub key: String,
+    pub event_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<About>,
+    pub body: Value,
+}
+
+impl Pending {
+    fn new(event_id: &str, stall: &Stall) -> Self {
+        Self {
+            key: stall.key.clone(),
+            event_id: event_id.to_owned(),
+            about: stall.about.clone(),
+            body: stall.body.clone(),
+        }
+    }
+
+    fn draft(&self) -> Draft {
+        let mut draft = Draft::new("evt.watcher.stall", self.body.clone())
+            .v(2)
+            .id(&self.event_id);
+        draft.about.clone_from(&self.about);
+        draft
+    }
+}
+
 impl Ledger {
     pub fn is_empty(&self) -> bool {
         self.next == 0
             && self.active.is_empty()
+            && self.outbox.is_empty()
             && self.first_seen.is_empty()
             && self.schedules.is_empty()
             && self.idle.seats.is_empty()
             && self.idle.checked_at.is_empty()
     }
 
-    /// Reconcile `self.active` against `stalls` at `now`. Returns `true` if `self.active`
-    /// or `self.next` changed.
+    /// Reconcile `self.active` against `stalls` at `now` and put each new event in
+    /// `self.outbox`. Returns `true` if any of them or `self.next` changed.
     pub fn reconcile(&mut self, stalls: &[Stall], now: DateTime<Utc>) -> bool {
         self.reconcile_scoped(stalls, now, |_| true)
     }
 
-    fn reconcile_scoped(
+    fn reconcile_scoped<'a>(
         &mut self,
-        stalls: &[Stall],
+        stalls: impl IntoIterator<Item = &'a Stall>,
         now: DateTime<Utc>,
         in_scope: impl Fn(&str) -> bool,
     ) -> bool {
@@ -85,6 +127,7 @@ impl Ledger {
                 None => {
                     let event_id = format!("stall-{since}-{}", self.next);
                     self.next += 1;
+                    self.outbox.push(Pending::new(&event_id, stall));
                     self.active.insert(
                         key.to_owned(),
                         Fault {
@@ -113,10 +156,20 @@ impl Ledger {
                     if new_gate_work || level_changed || repeat_due {
                         let event_id = format!("stall-{since}-{}", self.next);
                         self.next += 1;
+                        self.outbox.push(Pending::new(&event_id, stall));
                         fault.event_id = event_id;
                         fault.notified = false;
                         fault.level = stall.level_tag.clone();
                         fault.gate_ids.extend(stall.gate_ids.iter().cloned());
+                        changed = true;
+                    } else if !fault.notified
+                        && !self.outbox.iter().any(|p| p.event_id == fault.event_id)
+                    {
+                        // Of a ledger from before the outbox, which kept the id and no body.
+                        // The best there is: the present observation under the old id, whose
+                        // figures may differ from the lost one. Where the condition has
+                        // changed or cleared, the old event is given up.
+                        self.outbox.push(Pending::new(&fault.event_id, stall));
                         changed = true;
                     }
                 }
@@ -126,30 +179,142 @@ impl Ledger {
     }
 }
 
+/// Read the ledger, put together where [`save`] wrote it in parts.
 pub async fn load(hub: &dyn Hub) -> Result<(Ledger, Revision), HubError> {
-    let Some(doc) = hub.doc_get(LEDGER_KEY).await? else {
-        return Ok((Ledger::default(), Revision(0)));
-    };
-    let ledger: Ledger = serde_json::from_value(doc.value)
-        .map_err(|e| HubError::Invalid(format!("invalid {LEDGER_KEY}: {e}")))?;
-    Ok((ledger, doc.revision))
+    let invalid =
+        |e: &dyn std::fmt::Display| HubError::Invalid(format!("invalid {LEDGER_KEY}: {e}"));
+    loop {
+        let Some(doc) = hub.doc_get(LEDGER_KEY).await? else {
+            return Ok((Ledger::default(), Revision(0)));
+        };
+        let Some(names) = doc.value.get("parts") else {
+            let ledger = serde_json::from_value(doc.value).map_err(|e| invalid(&e))?;
+            return Ok((ledger, doc.revision));
+        };
+        let parts = Vec::<String>::deserialize(names).map_err(|e| invalid(&e))?;
+        let mut text = String::new();
+        let mut missing = None;
+        for name in &parts {
+            let part = hub.doc_get(name).await?;
+            match part.as_ref().and_then(|part| part.value["text"].as_str()) {
+                Some(piece) => text.push_str(piece),
+                None => missing = Some(name),
+            }
+        }
+        if let Some(name) = missing {
+            // A later write takes the parts away that it replaces: read that one.
+            let now = hub.doc_get(LEDGER_KEY).await?;
+            if now.is_none_or(|now| now.revision != doc.revision) {
+                continue;
+            }
+            return Err(invalid(&format!("{name} is missing")));
+        }
+        let ledger = serde_json::from_str(&text).map_err(|e| invalid(&e))?;
+        return Ok((ledger, doc.revision));
+    }
 }
 
+/// Write the ledger at `revision`. One too large for a document goes as text into parts,
+/// and the write of [`LEDGER_KEY`], which names them, is what makes them the ledger. So a
+/// write that stops half way leaves the last one whole.
+///
+/// The names of the parts are of this write alone. A part that is there before
+/// [`LEDGER_KEY`] is written is of the ledger replaced, or of a write that can no longer
+/// win: so it can go, whoever else writes.
 pub async fn save(
     hub: &dyn Hub,
     ledger: &Ledger,
     revision: Revision,
 ) -> Result<Revision, HubError> {
-    let value = to_value(ledger).expect("ledger encodes");
-    if revision == Revision(0) {
-        hub.doc_create(LEDGER_KEY, value).await
+    let old = hub.doc_keys(&format!("{LEDGER_KEY}.")).await?;
+    let text = serde_json::to_string(ledger).expect("ledger encodes");
+    let value = if text.len() <= DOC_ROOM {
+        to_value(ledger).expect("ledger encodes")
     } else {
-        hub.doc_update(LEDGER_KEY, value, revision).await
+        let id = new_id();
+        let mut parts = Vec::new();
+        // A character takes at most four bytes, also where JSON escapes it.
+        let chars: Vec<char> = text.chars().collect();
+        for (n, piece) in chars.chunks(DOC_ROOM / 4 - 16).enumerate() {
+            let name = format!("{LEDGER_KEY}.{id}.{n}");
+            let piece = String::from_iter(piece);
+            hub.doc_create(&name, json!({ "text": piece })).await?;
+            parts.push(name);
+        }
+        // `active` is no map here, so that a program from before the parts refuses this
+        // ledger. It would take one without `active` for empty and write over it.
+        json!({ "active": "in parts", "parts": parts })
+    };
+    let revision = if revision == Revision(0) {
+        hub.doc_create(LEDGER_KEY, value).await?
+    } else {
+        hub.doc_update(LEDGER_KEY, value, revision).await?
+    };
+    for name in &old {
+        if let Err(e) = delete(hub, name).await {
+            tracing::warn!("{name} is left for the next write: {e}");
+        }
+    }
+    Ok(revision)
+}
+
+/// Delete `name`, if another writer has not.
+async fn delete(hub: &dyn Hub, name: &str) -> Result<(), HubError> {
+    let Some(doc) = hub.doc_get(name).await? else {
+        return Ok(());
+    };
+    match hub.doc_delete(name, doc.revision).await {
+        Err(HubError::Conflict { .. }) => Ok(()),
+        done => done,
     }
 }
 
-/// Reconcile, persist before publish, publish every unannounced stall as
-/// `evt.watcher.stall.v2`, and mark announced.
+/// The ledger for a new round, once what an earlier round still owes is published.
+pub(crate) async fn open(hub: &dyn Hub) -> Result<(Ledger, Revision), HubError> {
+    let (mut ledger, mut revision) = load(hub).await?;
+    drain(hub, &mut ledger, &mut revision, hub.clock().now()).await?;
+    Ok((ledger, revision))
+}
+
+/// Publish every event of the outbox as `evt.watcher.stall.v2`, and take out what the hub
+/// has. An error is the first of those that stay owed.
+async fn drain(
+    hub: &dyn Hub,
+    ledger: &mut Ledger,
+    revision: &mut Revision,
+    now: DateTime<Utc>,
+) -> Result<usize, HubError> {
+    let stamp = utc_stamp(now);
+    let mut published = 0;
+    let mut first_err = None;
+    for pending in std::mem::take(&mut ledger.outbox) {
+        match hub.publish(pending.draft()).await {
+            Ok(_) => {
+                // The incident may have cleared, or have a later event, since.
+                if let Some(fault) = ledger.active.get_mut(&pending.key)
+                    && fault.event_id == pending.event_id
+                {
+                    fault.notified = true;
+                    fault.notified_at = Some(stamp.clone());
+                }
+                published += 1;
+            }
+            Err(e) => {
+                tracing::warn!(key = pending.key, "publishing evt.watcher.stall: {e}");
+                first_err.get_or_insert(e);
+                ledger.outbox.push(pending);
+            }
+        }
+    }
+    if published > 0 {
+        *revision = save(hub, ledger, *revision).await?;
+    }
+    first_err.map_or(Ok(published), Err)
+}
+
+/// Publish what is owed, then reconcile, write the whole round, and publish what is new. A
+/// stall that does not pass the contract is an error: it is not recorded, and its incident
+/// stays as it was.
 pub async fn publish_stalls(
     hub: &dyn Hub,
     ledger: &mut Ledger,
@@ -170,53 +335,19 @@ pub(crate) async fn publish_scoped(
     force_save: bool,
     in_scope: impl Fn(&str) -> bool,
 ) -> Result<usize, HubError> {
-    let reconciled = ledger.reconcile_scoped(stalls, now, in_scope);
-    if (reconciled || force_save) && !(revision == Revision(0) && ledger.is_empty()) {
+    let (valid, invalid): (Vec<&Stall>, Vec<&Stall>) = stalls
+        .iter()
+        .partition(|stall| schema::accepts(STALL, &stall.body));
+    let refused: BTreeSet<&str> = invalid.iter().map(|stall| stall.key.as_str()).collect();
+    let mut published = drain(hub, ledger, &mut revision, now).await?;
+    let changed =
+        ledger.reconcile_scoped(valid, now, |key| in_scope(key) && !refused.contains(key));
+    if (changed || force_save) && !(revision == Revision(0) && ledger.is_empty()) {
         revision = save(hub, ledger, revision).await?;
     }
-    let mut by_key: BTreeMap<&str, &Stall> = BTreeMap::new();
-    for s in stalls {
-        by_key.entry(s.key.as_str()).or_insert(s);
-    }
-    let stamp = utc_stamp(now);
-    let mut published = 0;
-    let mut first_err: Option<HubError> = None;
-    for (key, fault) in &mut ledger.active {
-        if fault.notified {
-            continue;
-        }
-        let Some(stall) = by_key.get(key.as_str()) else {
-            continue;
-        };
-        if !schema::accepts("evt.watcher.stall.v2", &stall.body) {
-            first_err.get_or_insert_with(|| {
-                HubError::Invalid(format!("{key}: invalid evt.watcher.stall.v2"))
-            });
-            continue;
-        }
-        let mut draft = Draft::new("evt.watcher.stall", stall.body.clone())
-            .v(2)
-            .id(&fault.event_id);
-        if let Some(about) = &stall.about {
-            draft = draft.about(about.clone());
-        }
-        match hub.publish(draft).await {
-            Ok(_) => {
-                fault.notified = true;
-                fault.notified_at = Some(stamp.clone());
-                published += 1;
-            }
-            Err(e) => {
-                tracing::warn!(key, "publishing evt.watcher.stall: {e}");
-                first_err.get_or_insert(e);
-            }
-        }
-    }
-    if published > 0 {
-        let _ = save(hub, ledger, revision).await?;
-    }
-    match first_err {
-        Some(e) => Err(e),
+    published += drain(hub, ledger, &mut revision, now).await?;
+    match refused.first() {
+        Some(key) => Err(HubError::Invalid(format!("{key}: invalid {STALL}"))),
         None => Ok(published),
     }
 }
