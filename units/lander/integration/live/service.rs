@@ -147,6 +147,8 @@ pub(super) enum Work {
     Once(&'static str),
     /// Accepted, and nothing after that.
     Silent,
+    /// Each build is recorded and does not end.
+    Queued,
     /// Answers for Linux alone, and says x86_64 whatever was asked for.
     LinuxAsX86,
     /// Passes by this plan of this `tests.toml`: each step, and whether its
@@ -561,6 +563,7 @@ async fn play_gate(
             .await?
             .is_some();
         let slow = match work {
+            Work::Queued => true,
             Work::LateMacOnce => m.body["platform"] == "linux",
             Work::Slow(unit)
             | Work::LateAndSlow(_, unit)
@@ -587,7 +590,7 @@ async fn play_gate(
             builder.doc_create(&key, queued).await?;
         }
         let silent = match work {
-            Work::Silent => true,
+            Work::Silent | Work::Queued => true,
             Work::Slow(_)
             | Work::LateAndSlow(..)
             | Work::SilentAndSlow(..)
