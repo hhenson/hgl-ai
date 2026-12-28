@@ -297,3 +297,35 @@ async fn another_head_interrupts_the_old_gate_and_ready_but_leaves_manual_work()
     assert_eq!(stop.value["reason"], json!(reason));
     Ok(())
 }
+
+/// Only a whole record of another asker says that a job of this train never ran.
+#[test]
+fn a_build_is_foreign_only_if_its_record_says_whose_it_is() {
+    let id = "20261218-000000-ab0001";
+    let job = crate::journal::TrainJob {
+        unit: None,
+        build: id.into(),
+        platform: "linux-x86_64".into(),
+        until: Time::UNIX_EPOCH,
+    };
+    let jobs = TrainJobs::from([("gate-1".to_owned(), job)]);
+    let request = |by: Value| json!({"id":id, "asked":{"request":{"env":{"id":by}}}});
+    let event = json!({"id":id, "asked":{"event":{"id":"landed-1"}}});
+    for (record, is) in [
+        (request(json!("another-request")), true),
+        (event.clone(), true),
+        (request(json!("gate-1")), false),
+        (request(json!("")), false),
+        (request(json!(7)), false),
+        (request(json!(null)), false),
+        (json!({"id":id}), false),
+        (json!({"asked":event["asked"]}), false),
+        (
+            json!({"id":id, "asked":{"request":{"env":{"id":"a"}}, "event":{"id":"b"}}}),
+            false,
+        ),
+    ] {
+        assert_eq!(foreign(&record, id, &jobs), is, "{record}");
+    }
+    assert!(!foreign(&event, "20261218-000000-ab0002", &jobs));
+}
