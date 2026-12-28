@@ -214,6 +214,21 @@ fn artifact_host(build: &Value) -> Result<&str> {
     }
 }
 
+pub(crate) fn check_ready_build(r: &Value, b: &Value) -> Result<()> {
+    ensure!(
+        b["status"] == "pass"
+            && b["purpose"] == "ready"
+            && b["id"] == r["build"]
+            && b["host"] == r["builder"]
+            && artifact_host(b)? == field(b, "host")?
+            && ["repo", "unit", "head", "platform", "arch"]
+                .iter()
+                .all(|k| r[k] == b[k]),
+        "different placed Ready build or artifact host"
+    );
+    Ok(())
+}
+
 /// Why nothing may be stated of the build `b`, if its work is replaced.
 pub(crate) fn replaced(b: &Value) -> Option<String> {
     let id = b["id"].as_str().unwrap_or_default();
@@ -221,6 +236,21 @@ pub(crate) fn replaced(b: &Value) -> Option<String> {
         Some(by) => format!("build replaced: {by} is in place of {id}"),
         None => format!("build replaced: {id}"),
     })
+}
+
+/// The same for `b`, which states the work of `maker`. A fence replaces that for its own
+/// ask alone (`replaced.ready_run`): what another ask made from it stands.
+pub(crate) fn source_replaced(b: &Value, maker: &Value) -> Option<String> {
+    let ask = |b: &Value| {
+        let request = &b["asked"]["request"];
+        (request["env"]["id"].clone(), request["body"]["id"].clone())
+    };
+    let link = &maker["replaced"];
+    let other = link["ready_run"].is_string() && link["override"].is_null();
+    if other && ask(b) != ask(maker) {
+        return None;
+    }
+    replaced(maker)
 }
 
 /// An artifact or a release build is of one version. An older tester did not save it.
@@ -251,6 +281,8 @@ struct Pieces<'a> {
     taken: Option<String>,
     /// Ask once only, and wait for no hub: for who goes on without the artifact.
     once: bool,
+    /// A placed Ready may only copy a verified local file.
+    local_only: bool,
     #[cfg(unix)]
     reported: BTreeSet<String>,
 }
@@ -265,6 +297,7 @@ impl<'a> Pieces<'a> {
             builder_root: lane.cfg.local_builder(),
             taken: None,
             once: false,
+            local_only: false,
             #[cfg(unix)]
             reported: BTreeSet::new(),
         }
@@ -286,6 +319,7 @@ impl<'a> Pieces<'a> {
 
     #[cfg(windows)]
     async fn range(&mut self, path: &str, offset: u64, _offer: bool) -> Result<Part> {
+        ensure!(!self.local_only, "local Ready artifacts unavailable");
         let (_, value) = self.ask(path, offset, false).await?;
         Self::decode(&value, offset)
     }
@@ -295,6 +329,22 @@ impl<'a> Pieces<'a> {
         let host = artifact_host(self.build)?;
         let here = self.lane.cfg.host.as_str();
         let local = offer && offset == 0 && host == here && self.hub.host() == Some(here);
+        if self.local_only {
+            let root = self
+                .builder_root
+                .as_ref()
+                .context("no local Ready builder root")?
+                .clone();
+            ensure!(local, "placed Ready needs a local artifact");
+            let (sender, value) = self.ask(path, 0, true).await?;
+            ensure!(
+                sender.strip_prefix("builder.") == Some(host),
+                "unconfirmed builder"
+            );
+            return Ok(Part::File(local::Source::open(
+                &root, &value, self.build, path,
+            )?));
+        }
         if offer {
             if !local {
                 self.fallback("different or unconfirmed host");
@@ -432,14 +482,13 @@ impl Progress {
 }
 
 async fn fetch(
-    h: &dyn Hub,
-    b: &Value,
+    mut pieces: Pieces<'_>,
     dest: &Path,
     inputs: &mut BTreeMap<PathBuf, [u8; 32]>,
     cancel: &Cancel,
-    lane: &Lane,
     send: &tokio::sync::watch::Sender<Value>,
 ) -> Result<()> {
+    let (lane, b) = (pieces.lane, pieces.build);
     ensure!(lane.here.runs(b), "no tester on this platform");
     let initial_files = inputs.len();
     let most = u64::from(lane.figures().build_artifacts_gib) << 30;
@@ -447,7 +496,6 @@ async fn fetch(
     let stop = Arc::new(tokio::sync::Notify::new());
     let wake = stop.clone();
     let _hook = cancel.hook(move || wake.notify_one());
-    let mut pieces = Pieces::of(h, lane, b);
     let items = b["steps"]
         .as_array()
         .context("missing inventory")?
@@ -509,6 +557,7 @@ async fn fetch(
                             bytes_left -= size;
                             break digest;
                         }
+                        Err(e) if pieces.local_only => return Err(e),
                         Err(e) => {
                             ensure!(!cancel.is_cancelled(), "ended");
                             pieces.refused(e);
@@ -893,6 +942,17 @@ impl Lane {
             }
         }
     }
+    pub(crate) fn check_placement(&self, r: &Value, b: &Value) -> Result<()> {
+        if crate::plan::placed_ready(r, b) {
+            check_ready_build(r, b)?;
+            ensure!(
+                r["host"] == b["host"] && b["host"] == self.cfg.host,
+                "placed Ready must run on its builder"
+            );
+        }
+        Ok(())
+    }
+
     pub async fn build(&self, h: &dyn Hub, id: &str) -> Result<Value> {
         check_build_id(id)?;
         let doc = h
@@ -913,6 +973,12 @@ impl Lane {
             return Ok(());
         };
         let maker = self.build(h, from).await?;
+        if b["ready_placement"].is_string() {
+            ensure!(
+                maker["host"] == b["host"] && artifact_host(&maker)? == field(b, "host")?,
+                "placed Ready reuses a remote build"
+            );
+        }
         ensure!(
             ["repo", "unit", "platform", "arch"]
                 .iter()
@@ -926,7 +992,7 @@ impl Lane {
                 || maker["version"] == b["version"],
             "build reuses the work of another version"
         );
-        match replaced(&maker) {
+        match source_replaced(b, &maker) {
             Some(why) => bail!(why),
             None => Ok(()),
         }
@@ -1145,6 +1211,7 @@ impl Lane {
         // The steps and the result follow this read, not the one before admission.
         // So what that one was held to holds for this one, before anything is fetched.
         check_version(r, &b)?;
+        self.check_placement(r, &b)?;
         crate::asker::check_build(r, &b)?;
         crate::plan::same_plan(r, &b)?;
         crate::plan::check_plan(r, &b)?;
@@ -1158,7 +1225,11 @@ impl Lane {
         let tmp = base.join("scratch");
         let out = base.join("output");
         let mut inputs = BTreeMap::new();
-        fetch(h, &b, &root, &mut inputs, cancel, self, &progress).await?;
+        let pieces = Pieces {
+            local_only: crate::plan::placed_ready(r, &b),
+            ..Pieces::of(h, self, &b)
+        };
+        fetch(pieces, &root, &mut inputs, cancel, &progress).await?;
         let pack = root.join("artifacts/pack");
         // Keep the actual pack path for notes published after scratch cleanup or restart.
         if place.is_some()
@@ -1176,7 +1247,14 @@ impl Lane {
         if let Some(source) = under_test {
             let under = pack.join("under-test");
             fs::create_dir(&under)?;
-            fetch(h, &source, &under, &mut inputs, cancel, self, &progress).await?;
+            fetch(
+                Pieces::of(h, self, &source),
+                &under,
+                &mut inputs,
+                cancel,
+                &progress,
+            )
+            .await?;
             env.push((
                 "HGL_AI_UNDER_TEST".into(),
                 under.join("artifacts").display().to_string(),
@@ -1848,6 +1926,36 @@ mod piece_tests {
         fs::set_permissions(&source, fs::Permissions::from_mode(0o751)).unwrap();
         let meta = source.metadata().unwrap();
         let offer = json!({"path":source,"mode":0o751,"size":5,"dev":meta.dev(),"ino":meta.ino()});
+        // Placed Ready transfers finish with a verified file or fail closed.
+        // A changed inode must not cause another request for the pack bytes.
+        for valid in [true, false] {
+            let mut value = offer.clone();
+            if !valid {
+                value["ino"] = 0.into();
+            }
+            let serve = async {
+                let d = asks.next().await.unwrap().unwrap();
+                let m = d.message.as_ref().unwrap();
+                assert_eq!(m.body["local"], true);
+                builder
+                    .answer(m, Reply::value(value).body(&m.env.id))
+                    .await
+                    .unwrap();
+                d.ack().await.unwrap();
+                asks.next().await
+            };
+            let mut pieces = Pieces {
+                local_only: true,
+                ..Pieces::of(&h, &lane, &build)
+            };
+            tokio::select! {
+                result = pieces.range(PATH,0,true) => {
+                    if valid { assert!(matches!(result,Ok(Part::File(_)))); }
+                    else { assert!(result.is_err()); }
+                }
+                _ = serve => panic!("unexpected remote fallback"),
+            }
+        }
         for (case, key) in ["ok", "size", "mode", "ino", "other root", "link"]
             .iter()
             .enumerate()
@@ -1905,7 +2013,7 @@ mod piece_tests {
             };
             let cancel = Cancel::default();
             tokio::select! {
-                result = fetch(&h, &build, &dest, &mut inputs, &cancel, &lane, &send) => result.unwrap(),
+                result = fetch(Pieces::of(&h, &lane, &build), &dest, &mut inputs, &cancel, &send) => result.unwrap(),
                 () = serve => panic!("unexpected piece request for {key}"),
             }
             let target = dest.join(PATH);

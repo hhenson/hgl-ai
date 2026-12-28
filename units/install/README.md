@@ -80,7 +80,7 @@ the command line.
 
    | Figure | Default | Acts on |
    | --- | --- | --- |
-   | `command_seconds` | 60, at least 10 | Any other command of `stage`, `login` and `doctor`. The probes of cap get three quarters of it. Before the first stage it is 60. |
+   | `command_seconds` | 60, at least 10 | Any other command of `stage`, `login` and `doctor`. Of a sign-in it bounds each step of the end of a failed one. The probes of cap get three quarters of it. Before the first stage it is 60. |
    | `health_seconds` | 20 | Doctor's question to a service for its health. On the hub's host alone. |
    | `start_health_seconds` | 90, 1 to 3600 | How long `install start` waits for a started service's health report when no wait is given on the command line. On the hub's host alone. |
    | `usage_age_seconds` | 300 | The oldest reading of a login's usage that doctor accepts. |
@@ -207,6 +207,8 @@ the command line.
    `--pasted`. A successful sign-in records the runtime, user and
    `login_dir` capability under `[install.logins.<account>]`. Each host
    file write also generates `[bridge.logins.<account>]` for discovery.
+   A failed sign-in shows the adaptor's reason. It shows only "login refused"
+   where the reason has a code, an address, a credential or control characters.
    A retry verifies the registered sign-in with usage. Use `--reauth`
    for an explicit new sign-in. Native logins are limited to one per
    user and runtime. AGY needs `--pasted`, and its one account selected before
