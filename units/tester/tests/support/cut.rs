@@ -3,11 +3,14 @@
 use async_trait::async_trait;
 use futures::StreamExt;
 use hgl_ai_kit::{
-    Answer, Clock, Deliveries, Doc, Draft, EventStep, Hub, HubError, Message, Place, Revision,
-    Revisions, Seat, SendReceipt, StreamState, Time, hub::Result,
+    Answer, Clock, Deliveries, Doc, Draft, Hub, HubError, Message, Place, Revision, Revisions,
+    Seat, SendReceipt, StreamState, Time, hub::Result,
 };
 use serde_json::Value;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 use tokio::sync::{Notify, oneshot};
 
 pub(crate) struct Cut {
@@ -19,6 +22,7 @@ pub(crate) struct Cut {
     watch_setup: Mutex<Option<oneshot::Receiver<()>>>,
     pub setup_pending: Notify,
     full_list: Mutex<Option<String>>,
+    pub prefix_watches: AtomicUsize,
     delayed: Mutex<Option<(String, oneshot::Sender<Value>)>>,
     readback: Mutex<Option<String>>,
     lose_update: Mutex<Option<String>>,
@@ -53,6 +57,7 @@ impl Cut {
             watch_setup: Mutex::default(),
             setup_pending: Notify::new(),
             full_list: Mutex::default(),
+            prefix_watches: AtomicUsize::new(0),
             delayed: Mutex::default(),
             readback: Mutex::default(),
             lose_update: Mutex::default(),
@@ -291,17 +296,6 @@ impl Hub for Cut {
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
         self.hub.fetch(id).await
     }
-    async fn events_tail(&self) -> Result<Place> {
-        self.hub.events_tail().await
-    }
-    async fn event_next(
-        &self,
-        filters: &[String],
-        after: &Place,
-        through: &Place,
-    ) -> Result<EventStep> {
-        self.hub.event_next(filters, after, through).await
-    }
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
         self.hub.settled(identity, durable, place).await
     }
@@ -377,6 +371,10 @@ impl Hub for Cut {
             return Err(HubError::Invalid("consumer limit reached".into()));
         }
         Ok(rows)
+    }
+    async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {
+        self.prefix_watches.fetch_add(1, Ordering::SeqCst);
+        self.hub.doc_watch_all(prefix).await
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         if self

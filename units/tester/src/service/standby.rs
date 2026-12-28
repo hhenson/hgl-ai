@@ -5,8 +5,8 @@ use crate::lane::Lane;
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
 use hgl_ai_kit::{
-    Answer, Clock, Deliveries, Doc, Draft, EventStep, Hub, Message, Place, Revision, Revisions,
-    Seat, SendReceipt, Time, hub::Result,
+    Answer, Clock, Deliveries, Doc, Draft, Hub, Message, Place, Revision, Revisions, Seat,
+    SendReceipt, Time, hub::Result,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -103,17 +103,6 @@ impl Hub for Standby {
     }
     async fn read_at(&self, place: &Place) -> Result<Option<Message>> {
         self.hub.read_at(place).await
-    }
-    async fn events_tail(&self) -> Result<Place> {
-        self.hub.events_tail().await
-    }
-    async fn event_next(
-        &self,
-        filters: &[String],
-        after: &Place,
-        through: &Place,
-    ) -> Result<EventStep> {
-        self.hub.event_next(filters, after, through).await
     }
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
         self.hub.settled(identity, durable, place).await

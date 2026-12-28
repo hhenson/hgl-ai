@@ -7,111 +7,75 @@
 //! delivery. An older tester does not read the document: one that takes a repeated
 //! publication still makes a run of its own.
 //!
-//! A run of an older tester has no document. [`Firsts`] finds its id by the order of the
-//! stream, and compares no clocks.
+//! A run of an older tester has no document. [`Runs`] knows those. No clock is compared.
 //!
 //! `again` and `fresh` are requests, and each has an id of its own.
 use super::*;
-use hgl_ai_kit::{EventStep, Place, hub::EVENTS};
+use hgl_ai_kit::Revisions;
 use sha2::{Digest, Sha256};
 
 const BUILT: &str = "evt.builder.built";
-/// How many parts of the stream are read at once.
-const READS: u64 = 16;
+/// All documents of the testers: the runs, and the mark that shows how far they are read.
+const DOCS: &str = "doc.tester.";
 
-/// The first publications that the hub held, read once and then followed. The events are
-/// read before the run keys. So a first publication is either known here, also after the
-/// hub drops it, or it was gone before the keys were read. A tester that took it had saved
-/// its run by then, as the hub keeps an event for 14 days.
+/// The runs that build events started, whichever tester saved them and however late. One
+/// watch gives them as they are written. It goes on from the last revision it gave, so only
+/// the first read is of all documents.
 #[derive(Default)]
-pub(super) struct Firsts {
-    /// The sequence up to which the events are read.
-    read: u64,
-    /// The run id that the first publication gives, under the name of the document.
+pub(super) struct Runs {
+    watch: Option<Revisions>,
+    /// The run's id, under the name of the document that binds it.
     ids: HashMap<String, String>,
-    /// The run keys, listed again when an event was gone before it was read.
-    runs: Option<Vec<String>>,
 }
 
-impl Firsts {
-    /// Read on to the end of the stream. What is known changes only once all is read.
-    async fn follow(&mut self, h: &dyn Hub) -> Result<()> {
-        let tail = h.events_tail().await?;
-        if tail.seq < self.read {
-            // The stream was made again.
-            *self = Self::default();
+impl Runs {
+    /// Read all that was written before this call.
+    pub(super) async fn catch_up(&mut self, w: &Worker, h: &dyn Hub) -> Result<()> {
+        let began = self.watch.is_some();
+        match self.read(w, h).await {
+            // The watch ended, as where the bucket was made again. A new one reads it all.
+            Err(_) if began && self.watch.is_none() => self.read(w, h).await,
+            read => read,
         }
-        let (mut at, mut lost) = (self.read, false);
-        let filters = [BUILT.to_owned()];
-        // One step passes all that is gone at the start.
-        let start = Place::new(EVENTS, at);
-        if let EventStep::Gap { last, .. } = h.event_next(&filters, &start, &tail).await? {
-            (at, lost) = (last.seq, true);
-        }
-        let size = (tail.seq - at).div_ceil(READS);
-        let mut parts = Vec::new();
-        while at < tail.seq {
-            let end = tail.seq.min(at + size);
-            parts.push(part(h, &filters, at, end));
-            at = end;
-        }
-        let mut found = Vec::new();
-        for (ids, gap) in futures::future::try_join_all(parts).await? {
-            found.extend(ids);
-            lost |= gap;
-        }
-        if lost || self.runs.is_none() {
-            self.runs = Some(h.doc_keys(PREFIX).await?);
-        }
-        for (name, id) in found {
-            self.ids.entry(name).or_insert(id);
-        }
-        self.read = tail.seq;
-        Ok(())
     }
 
-    /// The id that the first publication gives the run. An older tester that took it has
-    /// saved the run under that id, or will. So it does not matter when it does.
-    async fn id(&mut self, h: &dyn Hub, m: &Message, build: &str, bound: &str) -> Result<String> {
-        self.follow(h).await?;
-        let id = next_id(m, build);
-        // The hash is the same for each publication.
-        let hash = &id[15..];
-        for name in self.runs.iter().flatten().filter(|n| n.ends_with(hash)) {
-            if let Some(d) = h.doc_get(name).await?
-                && binding(&d.value).as_deref() == Some(bound)
-            {
-                return Ok(field(&d.value, "id")?.to_owned());
-            }
+    async fn read(&mut self, w: &Worker, h: &dyn Hub) -> Result<()> {
+        if self.watch.is_none() {
+            self.ids.clear();
+            self.watch = Some(h.doc_watch_all(DOCS).await?);
         }
-        Ok(self.ids.get(bound).cloned().unwrap_or(id))
-    }
-}
-
-/// The built events after `at` up to `end`, as [`Firsts::ids`], and whether any place there
-/// was empty.
-async fn part(
-    h: &dyn Hub,
-    filters: &[String],
-    at: u64,
-    end: u64,
-) -> Result<(Vec<(String, String)>, bool)> {
-    let (mut at, end) = (Place::new(EVENTS, at), Place::new(EVENTS, end));
-    let (mut ids, mut gap) = (Vec::new(), false);
-    loop {
-        let step = h.event_next(filters, &at, &end).await?;
-        match &step {
-            EventStep::Event(m) => {
-                if let Some(build) = m.body["id"].as_str() {
-                    ids.push((name(&m.env.id, build), next_id(m, build)));
+        // The watch gives writes in their order. Once it gives the mark, or a later write,
+        // it has given all before the mark.
+        let mark = w.mark(h).await?;
+        let watch = self.watch.as_mut().context("no watch")?;
+        let mut failed = None;
+        loop {
+            match watch.next().await {
+                Some(Ok(d)) => {
+                    if d.name.starts_with(PREFIX)
+                        && let Some(bound) = binding(&d.value)
+                    {
+                        let id = field(&d.value, "id")?;
+                        // Of several, the first: the ids begin with the time.
+                        let kept = self.ids.entry(bound).or_insert_with(|| id.to_owned());
+                        if id < kept.as_str() {
+                            *kept = id.to_owned();
+                        }
+                    }
+                    if d.revision.0 >= mark.0 {
+                        return Ok(());
+                    }
+                }
+                // One document that cannot be read does not end the watch.
+                Some(Err(e)) => failed = Some(e),
+                None => {
+                    self.watch = None;
+                    return Err(match failed {
+                        Some(e) => e.into(),
+                        None => anyhow::anyhow!("the watch of {DOCS} ended"),
+                    });
                 }
             }
-            EventStep::Gap { .. } => gap = true,
-            EventStep::Unread(_) | EventStep::Passed(_) | EventStep::End => {}
-        }
-        match step.place() {
-            Some(place) => at = place.clone(),
-            None => return Ok((ids, gap)),
         }
     }
 }
@@ -131,27 +95,47 @@ fn binding(r: &Value) -> Option<String> {
     own.then(|| Some(name(event["id"].as_str()?, event["build"].as_str()?)))?
 }
 
-/// The id of the event's run, whichever publication `m` is. The create decides between
-/// testers that read two publications at once. Made again, it changes nothing.
-pub(super) async fn bind(
-    h: &dyn Hub,
-    firsts: &tokio::sync::Mutex<Firsts>,
-    m: &Message,
-    build: &str,
-) -> Result<String> {
-    let name = name(&m.env.id, build);
-    if let Some(d) = h.doc_get(&name).await? {
-        return Ok(field(&d.value, "id")?.to_owned());
-    }
-    let id = firsts.lock().await.id(h, m, build, &name).await?;
-    let bound = json!({"id":id,"event":m.env.id,"build":build});
-    match h.doc_create(&name, bound).await {
-        Ok(_) => Ok(id),
-        Err(e @ HubError::Conflict { .. }) => {
-            let d = h.doc_get(&name).await?.ok_or(e)?;
-            Ok(field(&d.value, "id")?.to_owned())
+impl Worker {
+    /// The id of the event's run, whichever publication `m` is. The create decides between
+    /// testers that read two publications at once. Made again, it changes nothing.
+    pub(super) async fn bind(&self, h: &dyn Hub, m: &Message, build: &str) -> Result<String> {
+        let name = name(&m.env.id, build);
+        if let Some(d) = h.doc_get(&name).await? {
+            return Ok(field(&d.value, "id")?.to_owned());
         }
-        Err(e) => Err(e.into()),
+        let id = self.first_id(h, m, build, &name).await?;
+        let bound = json!({"id":id,"event":m.env.id,"build":build});
+        match h.doc_create(&name, bound).await {
+            Ok(_) => Ok(id),
+            Err(e @ HubError::Conflict { .. }) => {
+                let d = h.doc_get(&name).await?.ok_or(e)?;
+                Ok(field(&d.value, "id")?.to_owned())
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The id that the first publication gives the run. While the hub keeps that event, it
+    /// does not matter when an older tester saves the run. The event is looked up before the
+    /// runs are, so one that is gone has its run among them, if a tester took it.
+    async fn first_id(&self, h: &dyn Hub, m: &Message, build: &str, bound: &str) -> Result<String> {
+        let first = match h.fetch(&m.env.id).await {
+            Ok(first) => first,
+            // No event has the id, and this unit reads no notes.
+            Err(HubError::Denied { .. }) => None,
+            Err(e) => return Err(e.into()),
+        };
+        let mut runs = self.automatic.lock().await;
+        runs.catch_up(self, h).await?;
+        // The first copy that is kept can itself be a repeat, so a saved run goes first.
+        if let Some(id) = runs.ids.get(bound) {
+            return Ok(id.clone());
+        }
+        let same = |f: &Message| f.env.kind == m.env.kind && f.body["id"] == build;
+        Ok(next_id(
+            first.as_ref().filter(|f| same(f)).unwrap_or(m),
+            build,
+        ))
     }
 }
 
@@ -207,8 +191,7 @@ mod tests {
             self.p.clock.advance(window);
         }
         async fn bind(&self, m: &Message, build: &str) -> String {
-            let bound = bind(self.h.as_ref(), &self.w.firsts, m, build).await;
-            bound.unwrap()
+            self.w.bind(self.h.as_ref(), m, build).await.unwrap()
         }
         async fn runs(&self) -> Vec<Value> {
             records(self.h.as_ref()).await.unwrap()
@@ -301,52 +284,62 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_first_publication_that_was_read_is_known_once_it_is_gone() {
+    async fn a_run_that_an_older_tester_saves_after_its_event_is_gone_is_found() {
         let s = site();
         let (first, _) = s.publish().await;
         let build = field(&first.body, "id").unwrap();
+        let old = next_id(&first, build);
+        let r = plan::event(s.h.as_ref(), "test-a", &old, &first, &first.body).unwrap();
+        s.forget();
+        s.p.hub.remove(&first.place);
+        // This tester has read the runs, with the event gone and no run of it saved.
         let mut other = first.clone();
         other.env.id = "another-event".into();
         s.bind(&other, build).await;
-        // An older tester takes the event only now, and the run keys are already listed.
-        s.forget();
-        s.p.hub.remove(&first.place);
+        // An `unskip` gives the older tester the event that it had set aside.
+        s.h.doc_create(&key(&old), r.clone()).await.unwrap();
         let (again, _) = s.publish().await;
-        assert_eq!(s.bind(&again, build).await, next_id(&first, build));
+        s.w.handle(s.h.as_ref(), &again).await.unwrap();
+        assert_eq!(s.runs().await, [r]);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_backlog_lists_the_runs_once_and_again_only_if_an_unread_event_is_gone() {
+    async fn a_saved_run_goes_before_a_repeat_that_is_the_first_event_kept() {
+        let s = site();
+        let (first, _) = s.publish().await;
+        let build = field(&first.body, "id").unwrap();
+        let old = next_id(&first, build);
+        let r = plan::event(s.h.as_ref(), "test-a", &old, &first, &first.body).unwrap();
+        s.h.doc_create(&key(&old), r).await.unwrap();
+        s.forget();
+        s.publish().await;
+        s.forget();
+        s.p.hub.remove(&first.place);
+        let (last, _) = s.publish().await;
+        assert_eq!(s.bind(&last, build).await, old);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_backlog_opens_one_watch_and_lists_nothing() {
         let mut s = site();
         let mut backlog = Vec::new();
-        for n in 0..40 {
+        for n in 0..300 {
             s.built["env"]["id"] = format!("result-{n}").into();
             backlog.push(s.publish().await.0);
         }
         s.p.clock.advance(chrono::Duration::days(13));
+        // `Cut` refuses a read of the events one by one.
         let cut = crate::cut::Cut::new(s.h.clone());
-        let firsts = tokio::sync::Mutex::default();
-        let build = field(&backlog[0].body, "id").unwrap();
-        bind(cut.as_ref(), &firsts, &backlog[0], build)
-            .await
-            .unwrap();
         cut.exhaust_next_listing(PREFIX);
-        // An event that was read may go.
-        s.p.hub.remove(&backlog[0].place);
-        for m in &backlog[1..] {
-            let id = bind(cut.as_ref(), &firsts, m, build).await.unwrap();
+        let build = field(&backlog[0].body, "id").unwrap();
+        for m in backlog.iter().rev() {
+            let id = s.w.bind(cut.as_ref(), m, build).await.unwrap();
             assert_eq!(id, next_id(m, build));
         }
-
-        s.built["env"]["id"] = "result-gone".into();
-        s.p.hub.remove(&s.publish().await.0.place);
-        s.built["env"]["id"] = "result-new".into();
-        let new = s.publish().await.0;
-        let failed = bind(cut.as_ref(), &firsts, &new, build).await;
-        assert!(failed.is_err(), "the runs were not listed again");
-        // Nothing of the failed read is kept, so the next one is whole.
-        let id = bind(cut.as_ref(), &firsts, &new, build).await.unwrap();
-        assert_eq!(id, next_id(&new, build));
+        let watches = cut.prefix_watches.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(watches, 1);
+        let unspent = cut.doc_keys(PREFIX).await;
+        assert!(unspent.is_err(), "the runs were listed");
     }
 
     #[tokio::test(start_paused = true)]
@@ -360,14 +353,13 @@ mod tests {
         let gate =
             s.p.hub
                 .gate(&format!("create:{}", name(&first.env.id, build)));
-        let testers = [Default::default(), Default::default()];
-        let one = bind(s.h.as_ref(), &testers[0], &first, build);
-        let two = bind(s.h.as_ref(), &testers[1], &again, build);
+        let one = s.bind(&first, build);
+        let two = s.bind(&again, build);
         let (one, two, ()) = tokio::join!(one, two, async {
             gate.reached().await;
             gate.open();
         });
-        assert_eq!(one.unwrap(), two.unwrap());
+        assert_eq!(one, two);
     }
 
     #[tokio::test(start_paused = true)]
