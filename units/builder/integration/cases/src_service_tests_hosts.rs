@@ -1025,7 +1025,7 @@ mod execution {
                 let id = key(next["id"].as_str().unwrap());
                 h.doc_create(&id, next.clone()).await.unwrap();
                 // The release looks again, and finds the record.
-                let looks = memory.gate(&format!("get:{id}"));
+                let looks = memory.gate(&format!("newest:{PREFIX}"));
                 looks.reached().await;
                 looks.open();
                 assert!(worker.slots.try_activation().is_some());
