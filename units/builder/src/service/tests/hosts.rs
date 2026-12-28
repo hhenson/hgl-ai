@@ -8,6 +8,7 @@ mod absent;
 mod admission;
 mod away;
 mod election;
+mod finished;
 pub(super) use crate::examples;
 mod gone;
 mod placement;

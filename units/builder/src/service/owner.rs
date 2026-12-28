@@ -732,6 +732,7 @@ impl Worker {
                         change = late.next() => { change.context("lost queue watch")??; look = Look::ALL; }
                         change = artifacts.next() => { change.context("lost artifact watch")??; }
                         _ = worker.retry_due(h.as_ref()) => {}
+                        () = worker.landed.notified() => {}
                     }
                     // KV watches can coalesce updates. Each is a hint to
                     // reconcile all pending joins, including other tasks.
@@ -765,6 +766,7 @@ impl Worker {
                 result = fence => result,
                 result = joins => result,
                 result = worker.follow_beside(&h, beside) => result,
+                () = worker.follow_finished(h.as_ref()) => unreachable!("finished tasks are looked for for ever"),
                 () = waits => unreachable!("the waits are read for ever"),
                 () = kept => unreachable!("the kept checkouts are retried for ever"),
                 () = worker.tell_faults(h.as_ref()) => unreachable!("faults are told for ever"),

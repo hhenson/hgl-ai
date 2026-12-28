@@ -31,6 +31,8 @@ mod cancel;
 mod deadline;
 pub(crate) use alive::stand_in;
 mod fault;
+mod finished;
+pub(crate) use finished::TaskPlace;
 mod gone;
 mod handover;
 mod inventory;
@@ -110,6 +112,11 @@ fn retry_of(r: &mut Value, old: &Value) {
         r["landing"] = old["landing"].clone();
         r["retry_of"] = old.get("retry_of").unwrap_or(&old["id"]).clone();
     }
+}
+/// Whether the build `r` was asked for in a later life of its task than `life`.
+fn later_life(r: &Value, life: Option<u64>) -> bool {
+    let of = asked_body(&r["asked"])["life"].as_u64();
+    life.is_some_and(|life| of.is_some_and(|of| of > life))
 }
 fn work(r: &Value) -> &str {
     r["reused"]["from"]
@@ -436,6 +443,8 @@ pub struct Worker {
     replies: Arc<replies::Replies>,
     unsubmitted: Arc<Mutex<BTreeSet<String>>>,
     retry_landing: Arc<tokio::sync::Notify>,
+    /// An event has saved its part of a landing, whose cleanup may be due.
+    landed: Arc<tokio::sync::Notify>,
     /// A build has met a fault of main to tell.
     faults: Arc<tokio::sync::Notify>,
     cleanup: Arc<tokio::sync::Mutex<()>>,
@@ -494,6 +503,7 @@ impl Worker {
             replies: Default::default(),
             unsubmitted: Default::default(),
             retry_landing: Default::default(),
+            landed: Default::default(),
             faults: Default::default(),
             cleanup: Default::default(),
             checkouts: Default::default(),
@@ -2354,10 +2364,15 @@ impl Worker {
         }
         Ok((answers, left))
     }
-    async fn remove(&self, h: &dyn Hub, repo: &str, issue: u64) -> Result<()> {
+    /// `life`: the life of the task that ends, where the caller knows it. A build of a later
+    /// one goes on.
+    async fn remove(&self, h: &dyn Hub, repo: &str, issue: u64, life: Option<u64>) -> Result<()> {
         let rows = records(h).await?;
         let own = |r: &&Value| {
-            r["repo"] == repo && task_issue(r) == Some(issue) && r["host"] == self.lane.cfg.host
+            r["repo"] == repo
+                && task_issue(r) == Some(issue)
+                && r["host"] == self.lane.cfg.host
+                && !later_life(r, life)
         };
         for r in rows.iter().filter(own).filter(|v| pending(v)) {
             let id = field(r, "id")?;
@@ -2370,14 +2385,23 @@ impl Worker {
         }
         let place = format!("{}={repo}={issue}", self.lane.cfg.host);
         let lane = self.lane.clone();
-        self.on_checkout(move || lane.remove_ended_place(&place))
+        self.on_checkout(move || lane.remove_ended_place(&place, life))
             .await?;
-        self.drop_task_outputs(h, repo, issue).await
+        self.drop_task_outputs(h, repo, issue, life).await
     }
-    async fn drop_task_outputs(&self, h: &dyn Hub, repo: &str, issue: u64) -> Result<()> {
+    async fn drop_task_outputs(
+        &self,
+        h: &dyn Hub,
+        repo: &str,
+        issue: u64,
+        life: Option<u64>,
+    ) -> Result<()> {
         let rows = records(h).await?;
         for r in rows.iter().filter(|r| {
-            r["repo"] == repo && task_issue(r) == Some(issue) && r["host"] == self.lane.cfg.host
+            r["repo"] == repo
+                && task_issue(r) == Some(issue)
+                && r["host"] == self.lane.cfg.host
+                && !later_life(r, life)
         }) {
             let id = field(r, "id")?;
             let retained = rows

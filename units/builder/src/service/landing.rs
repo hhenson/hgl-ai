@@ -19,7 +19,7 @@ fn prefix(h: &dyn Hub) -> String {
         None => "doc.builder.landing.".into(),
     }
 }
-fn landing(h: &dyn Hub, repo: &str, issue: u64) -> String {
+pub(super) fn landing(h: &dyn Hub, repo: &str, issue: u64) -> String {
     format!("{}{repo}.{issue}", prefix(h))
 }
 
@@ -639,10 +639,13 @@ impl Worker {
         issue: u64,
         part: Value,
     ) -> Result<()> {
-        let _lock = self.cleanup.lock().await;
+        // Without `cleanup`: a removal under way holds that for as long as it takes, and
+        // the service takes no build request until this event is handled (hgl-ai#6569).
+        // The removal finds its row changed then, and is tried again.
         let name = landing(h, repo, issue);
         loop {
             let old = h.doc_get(&name).await?;
+            let had = old.as_ref().map(|r| r.value.clone());
             let mut row = old
                 .as_ref()
                 .map(|r| r.value.clone())
@@ -654,12 +657,19 @@ impl Worker {
                 .context("bad landing record")?
                 .extend(part.as_object().unwrap().clone());
             let wrote = match old {
+                Some(d) if had.as_ref() == Some(&row) => Ok(d.revision),
                 Some(d) => h.doc_update(&name, row, d.revision).await,
                 None => h.doc_create(&name, row).await,
             };
             match wrote {
                 Ok(_) => {
-                    self.attempt_remove(h, &name).await;
+                    if self.own.lock().unwrap().is_some() {
+                        // The row is saved, and `start` does the work beside the requests.
+                        self.landed.notify_one();
+                    } else {
+                        let _lock = self.cleanup.lock().await;
+                        self.attempt_remove(h, &name).await;
+                    }
                     return Ok(());
                 }
                 Err(HubError::Conflict { .. }) => continue,
@@ -716,7 +726,7 @@ impl Worker {
         Ok(())
     }
 
-    async fn attempt_remove(&self, h: &dyn Hub, name: &str) {
+    pub(super) async fn attempt_remove(&self, h: &dyn Hub, name: &str) {
         if let Err(error) = self.try_remove(h, name).await {
             tracing::warn!(%name,%error,"task cleanup needs retry");
             self.retry_landing.notify_one();
@@ -798,8 +808,18 @@ impl Worker {
             }
         }
         if row.value["salvaged"] == true {
-            self.drop_task_outputs(h, repo, issue).await?;
-        } else if let Err(e) = self.remove(h, repo, issue).await {
+            self.drop_task_outputs(h, repo, issue, row.value["life"].as_u64())
+                .await?;
+        } else if let Err(e) = self
+            .remove(h, repo, issue, row.value["life"].as_u64())
+            .await
+        {
+            if e.is::<crate::lane::LaterLife>() {
+                // The task was opened again. The place and the results are the new life's.
+                row.value["done"] = true.into();
+                h.doc_update(name, row.value, row.revision).await?;
+                return Ok(());
+            }
             if !e.is::<crate::lane::NotOnForge>() {
                 return Err(e);
             }

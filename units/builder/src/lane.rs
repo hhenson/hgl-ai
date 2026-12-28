@@ -134,6 +134,11 @@ impl Drop for Lane {
 #[error("{0}")]
 pub(crate) struct NotOnForge(String);
 
+/// Tree keeps the place: a later life of the task has it.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct LaterLife(String);
+
 struct ListedCheckout {
     key: String,
     dir: Result<String>,
@@ -255,6 +260,9 @@ pub fn digest(input: &[u8]) -> u64 {
 /// exactly as Ready does. Tree accepts 19 decimal digits, while forge issue
 /// numbers are signed 64-bit. Reuse the lowest free number on each host.
 pub(crate) const FIRST_POOL_TREE: u64 = 9_300_000_000_000_000_000;
+
+/// The option of `tree list` that leaves out the sizes.
+const NO_SIZE: &str = "--no-size";
 
 pub(crate) fn pooled(r: &Value) -> bool {
     matches!(r["purpose"].as_str(), Some("artifact" | "release"))
@@ -524,7 +532,7 @@ impl Lane {
             && !users.is_empty()
         {
             let key = format!("{}={repo}", self.cfg.host);
-            let rows = self.tree("list", &[], None)?;
+            let rows = self.listed()?;
             let rows = rows.as_array().context("invalid tree list")?;
             users.retain(|user| {
                 rows.iter().any(|row| {
@@ -566,10 +574,52 @@ impl Lane {
         ensure!(exit == Some(0), "tree {cmd}: {}", field(&result, "error")?);
         Ok(result)
     }
-    // At task end another service can have removed the place already.
-    pub(crate) fn remove_ended_place(&self, place: &str) -> Result<()> {
+    /// Tree's list, without the sizes: their walk of every checkout takes minutes on a host
+    /// with many, and nothing here reads them (hgl-ai#6569).
+    fn listed(&self) -> Result<Value> {
+        self.tree("list", &[NO_SIZE], None)
+    }
+    /// The places of tasks on this host in which no tree has a user, with their lives. One
+    /// whose life tree does not know is left out.
+    pub(crate) fn task_places(&self) -> Result<Vec<crate::service::TaskPlace>> {
+        let rows = self.listed()?;
+        let mut places = BTreeMap::new();
+        for row in rows.as_array().context("invalid tree list")? {
+            let mut parts = field(row, "key")?.split('=');
+            let (Some(host), Some(repo), Some(issue)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let Ok(issue) = issue.parse::<u64>() else {
+                continue;
+            };
+            if host != self.cfg.host || issue >= FIRST_POOL_TREE {
+                continue;
+            }
+            let life = row["life"].as_u64().filter(|_| row["user"].is_null());
+            let place = places.entry((repo.to_owned(), issue)).or_insert(life);
+            *place = place.and(life);
+        }
+        Ok(places
+            .into_iter()
+            .filter_map(|((repo, issue), life)| {
+                life.map(|life| crate::service::TaskPlace { repo, issue, life })
+            })
+            .collect())
+    }
+    /// At task end another service can have removed the place already. With `life`, only
+    /// where the place is of that life or an earlier one.
+    pub(crate) fn remove_ended_place(&self, place: &str, life: Option<u64>) -> Result<()> {
         self.settle_place(place)?;
-        let (exit, result) = self.tree_command("remove", &[place], None)?;
+        let life = life.map(|life| life.to_string());
+        let mut args = vec![place];
+        if let Some(life) = &life {
+            args.extend(["--life", life]);
+        }
+        let (exit, result) = self.tree_command("remove", &args, None)?;
+        if exit == Some(1) && result["code"] == "later-life" {
+            return Err(LaterLife(field(&result, "error")?.into()).into());
+        }
         if exit == Some(1) && result["code"] == "not-on-forge" {
             return Err(NotOnForge(field(&result, "error")?.into()).into());
         }
@@ -725,7 +775,7 @@ impl Lane {
 
     /// The builds that have a checkout on this host, by tree's own list.
     pub(crate) fn build_users(&self) -> Result<std::collections::BTreeSet<String>> {
-        let rows = self.tree("list", &[], None)?;
+        let rows = self.listed()?;
         let users = rows.as_array().context("invalid tree list")?.iter();
         Ok(users
             .filter(|row| row["host"] == self.cfg.host && row["user"]["kind"] == "build")
@@ -754,7 +804,7 @@ impl Lane {
             tracing::warn!(%id, ?error, "a lost command of tree may still take a checkout");
             return Ok(Outcome::Kept);
         }
-        let rows = self.tree("list", &[], None)?;
+        let rows = self.listed()?;
         let rows = rows.as_array().context("invalid tree list")?;
         let mut outcome = self.recover_reader(id, rows)?;
         for row in rows {
@@ -894,7 +944,7 @@ impl Lane {
 
     /// The key and directory of each checkout that tree lists for this host.
     fn checkouts(&self) -> Result<Vec<ListedCheckout>> {
-        let rows = self.tree("list", &[], None)?;
+        let rows = self.listed()?;
         let mut found = Vec::new();
         for row in rows.as_array().context("invalid tree list")? {
             if row["host"] == self.cfg.host {
@@ -991,7 +1041,7 @@ impl Lane {
                 crate::check_head(base)?;
                 base_sha = Some(base.to_owned());
                 let merge = json!({"head":head,"base":base});
-                let trees = self.tree("list", &[], None)?;
+                let trees = self.listed()?;
                 let worked = trees
                     .as_array()
                     .context("invalid tree list")?

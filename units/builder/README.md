@@ -1225,6 +1225,20 @@ Only the operator's `tree-remove` override passes `--salvage`. It records
 the path tree returns for saved work and finishes pending cleanup, keeping
 any artifacts still used by a successful build of main.
 
+The events of a task's end only save that it ended. The removal runs beside the
+requests, so no build request waits for it.
+
+Every 10 minutes the builder also looks for places that no event has ended
+here, as where it did not hear of the end (#6569). It removes one, by the same
+rules, when `doc.state.task` has the task closed for an hour or more and has folded
+an event that is not before the place's life. The place has no user, and
+`tree remove --life` keeps it if a later life has taken it since. Where this host
+did not hear of the landing, its artifact builds are those that the hub's claims
+name. A place that waits for `tree-remove` keeps waiting.
+
+The builder asks `tree list --no-size`: the walk for the sizes takes minutes on a
+host with many checkouts. A tree from before that option is asked without it.
+
 Tree refuses a removed place to a build of the life that ended. After the issue
 is opened again, the asker names the new life in `life` of `req.builder.run`,
 and the builder gives it to each `tree make` and `tree copy` for the task.
