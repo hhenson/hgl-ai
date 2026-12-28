@@ -1296,6 +1296,24 @@
             "maximum": 65536
           }
         },
+        "build_cpu_weight": {
+          "type": "object",
+          "description": "Added (hgl-ai#6637): the systemd CPU weight of an ordinary build, also of its running steps. It shares the processors only while they are contended, and admits or holds back nothing. Default 100. No effect on macOS.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10000
+          }
+        },
+        "gate_cpu_weight": {
+          "type": "object",
+          "description": "Added (hgl-ai#6637): the same for a landing gate, and for a build while a gate has joined it. Default 400.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10000
+          }
+        },
         "step_wait_report_cores": {
           "type": "object",
           "description": "Retired. Accepted for older documents.",
@@ -1374,6 +1392,44 @@
             "type": "integer",
             "minimum": 0,
             "maximum": 1024
+          }
+        },
+        "short_slots": {
+          "type": "object",
+          "description": "Added (hgl-ai#6529): the extra slots for short runs when each of `slots` is taken. Default 1. 0: none.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1024
+          }
+        },
+        "short_minutes": {
+          "type": "object",
+          "description": "Added (hgl-ai#6529): the longest usual duration, in minutes, of a run that may take an extra slot. Default 6. 0: none.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1440
+          }
+        },
+        "after_failure": {
+          "type": "object",
+          "description": "Added (hgl-ai#5714): what a run does after a step fails for good. `finish-running`, the default: its running steps finish, and a waiting step starts only if its usual passing time is at most `after_failure_minutes`. `go-on`: each step runs that can. `stop`: the run ends.",
+          "additionalProperties": {
+            "enum": [
+              "finish-running",
+              "go-on",
+              "stop"
+            ]
+          }
+        },
+        "after_failure_minutes": {
+          "type": "object",
+          "description": "Added (hgl-ai#5714): the longest usual duration, in minutes, of a step that may start under `finish-running`. Default 5. 0: no waiting step starts.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1440
           }
         },
         "step_peak_runs": {
