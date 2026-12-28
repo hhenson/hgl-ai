@@ -1,5 +1,7 @@
 //! Select trains through the normal service loop and live host settings.
+use super::super::super::queue_renew::held_at;
 use super::*;
+use std::pin::pin;
 
 pub(super) const ROSTER: &str = "doc.lander.trains";
 
@@ -540,6 +542,213 @@ async fn id_taken_retries_and_lands_without_waiting_for_or_stopping_the_foreign_
             .await?
             .is_none()
     );
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// The next lander on a train whose first request has no saved reply, and still time to
+/// come. The other job was stopped.
+async fn lost_reply() -> Result<(Run, Message, String)> {
+    let (run, _) = repository(&["src/a"], 1).await?;
+    enable(&run, 16, 4)?;
+    idle(&run).await;
+    let mut jobs = stated(&run.hub, GATE);
+    assert_eq!(jobs.len(), 2);
+    ends(&run, &jobs.pop().unwrap()).await?;
+    let first = jobs.pop().unwrap();
+    let until = run.fleet.clock.now() + seconds(900);
+    super::super::super::queue_renew::edit(&run.fleet, |raw| {
+        let answers = raw["train_answers"].as_object_mut().unwrap();
+        assert!(answers.remove(&first.env.id).is_some());
+        raw["train_jobs"][&first.env.id]["until"] = json!(until);
+        raw["train_sent"]["train_jobs"][&first.env.id]["until"] = json!(until);
+    })
+    .await?;
+    let run = run.restarted().await?;
+    caught_up(&run).await?;
+    let key = build_of(&first);
+    Ok((run, first, key))
+}
+
+/// A gate that somebody else asked for under the same ID, on another base.
+fn other(job: &Message) -> Message {
+    let mut other = job.clone();
+    other.env.id = "another-request".into();
+    other.body["base"] = json!("b".repeat(40));
+    other
+}
+
+/// The builder has this work under its ID, queued.
+async fn taken(run: &Run, job: &Message) -> Result<hgl_ai_kit::hub::Revision> {
+    let (builder, key) = (run.fleet.hub("builder"), build_of(job));
+    let mut build = job.body.clone();
+    build["host"] = json!("build-a");
+    build["status"] = json!("queued");
+    build["asked"] = json!({"request":job.to_json()});
+    let old = builder.doc_get(&key).await?.unwrap();
+    Ok(builder.doc_update(&key, build, old.revision).await?)
+}
+
+fn build_of(job: &Message) -> String {
+    format!("doc.builder.build.{}", job.body["id"].as_str().unwrap())
+}
+
+async fn ends(run: &Run, job: &Message) -> Result<()> {
+    let (builder, key) = (run.fleet.hub("builder"), build_of(job));
+    let mut doc = builder.doc_get(&key).await?.unwrap();
+    doc.value["status"] = json!("stopped");
+    builder.doc_update(&key, doc.value, doc.revision).await?;
+    Ok(())
+}
+
+async fn main_moves(run: &Run) -> Result<String> {
+    let ws = &run.fleet.rig.primary;
+    let main = with_text(ws, &run.fleet.on(MAIN).await?, "manual", "moved\n").await?;
+    let args = ["update-ref", MAIN, &main];
+    ws.run_checked(&args, None, None).await?;
+    Ok(main)
+}
+
+async fn saved_gate(run: &Run) -> Result<Value> {
+    let doc = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
+    Ok(doc.value["train_gate"].clone())
+}
+
+/// #6588: the builder said that the ID is taken, and that reply was lost.
+#[tokio::test]
+async fn a_replaced_train_drains_past_a_foreign_build_without_a_saved_reply() -> Result<()> {
+    for dropped in [false, true] {
+        let (run, first, key) = lost_reply().await?;
+        let builder = run.fleet.hub("builder");
+        let revision = taken(&run, &other(&first)).await?;
+        if dropped {
+            stack::leaves(&run, 34).await?;
+            let given_up = |hub: &MemoryHub| {
+                let last = hub.writes().into_iter().rfind(|w| w.name == ROSTER);
+                last.is_some_and(|w| w.value == json!([]))
+            };
+            run.until(given_up).await?;
+            assert!(saved_gate(&run).await?.is_null());
+            assert_eq!(gates(&run.hub).len(), 2);
+        } else {
+            let main = main_moves(&run).await?;
+            run.until(|hub| gates(hub).len() == 4).await?;
+            let gate = saved_gate(&run).await?;
+            assert_eq!(gate["members"][0]["staged"]["main"], main);
+            let jobs = stated(&run.hub, GATE).split_off(2);
+            assert!(jobs.iter().all(|m| m.body["id"] != first.body["id"]));
+            let tree = saved_tip(&run).await?.tree;
+            answer_jobs(&run, &jobs, &tree, PASS).await?;
+            run.until(landed).await?;
+            assert_eq!(landings(&run.hub), [34]);
+        }
+        assert_eq!(builder.doc_get(&key).await?.unwrap().revision, revision);
+        let mark = format!("doc.lander.cancel.{}", first.body["id"].as_str().unwrap());
+        assert!(builder.doc_get(&mark).await?.is_none());
+        assert!(stated(&run.hub, "req.builder.cancel").is_empty());
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+/// The train stays as it is, and the other work under the ID ends. That is no end of the
+/// train's own request, which is sent again and gets another ID.
+#[tokio::test]
+async fn the_end_of_a_foreign_build_refuses_nobody_and_the_request_is_sent_again() -> Result<()> {
+    for work in [Work::NotRun, Work::BuildFails] {
+        let (run, first, key) = lost_reply().await?;
+        let (builder, other) = (run.fleet.hub("builder"), other(&first));
+        taken(&run, &other).await?;
+        let tree = saved_tip(&run).await?.tree;
+        answer_jobs(&run, &[other], &tree, work).await?;
+        let revision = builder.doc_get(&key).await?.unwrap().revision;
+        let old = saved_gate(&run).await?;
+
+        assert!(!run.lander.exercise_train("demo").await?);
+        let jobs = stated(&run.hub, GATE);
+        assert_eq!(jobs.len(), 3);
+        assert_eq!(
+            (&jobs[2].env.id, &jobs[2].body),
+            (&first.env.id, &first.body)
+        );
+        run.fleet.clock.advance(seconds(RETRY));
+        assert!(!run.lander.exercise_train("demo").await?);
+        let jobs = stated(&run.hub, GATE);
+        assert_eq!(jobs.len(), 4);
+        assert_ne!(jobs[3].body["id"], first.body["id"]);
+        assert_eq!(jobs[3].body["platform"], first.body["platform"]);
+
+        assert!(stated(&run.hub, REFUSED).is_empty());
+        assert!(stated(&run.hub, "req.builder.cancel").is_empty());
+        assert_eq!(saved_gate(&run).await?, old);
+        assert_eq!(builder.doc_get(&key).await?.unwrap().revision, revision);
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+/// A record that does not say whose it is holds the old gate until it does.
+#[tokio::test]
+async fn a_replaced_train_waits_for_a_record_that_names_no_owner() -> Result<()> {
+    let (run, first, key) = lost_reply().await?;
+    let builder = run.fleet.hub("builder");
+    let mut doc = builder.doc_get(&key).await?.unwrap();
+    let asked = doc.value["asked"].take();
+    let revision = builder
+        .doc_update(&key, doc.value.clone(), doc.revision)
+        .await?;
+    let old = saved_gate(&run).await?;
+    main_moves(&run).await?;
+    let why = run.lander.exercise_train("demo").await.unwrap_err();
+    let why = format!("{why:#}");
+    assert!(why.contains("another request owns train build"), "{why}");
+    assert_eq!(saved_gate(&run).await?, old);
+
+    // It was the train's own, and still runs.
+    doc.value["asked"] = asked;
+    builder.doc_update(&key, doc.value, revision).await?;
+    assert!(!run.lander.exercise_train("demo").await?);
+    assert_eq!(saved_gate(&run).await?, old);
+    assert_eq!(gates(&run.hub).len(), 2);
+    ends(&run, &first).await?;
+    run.until(|hub| gates(hub).len() == 4).await?;
+    assert_ne!(saved_gate(&run).await?, old);
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// No record says that the request came. It can still come until its time is over, and also
+/// while the lander shuts the door on it.
+#[tokio::test]
+async fn a_replaced_train_waits_for_its_own_work_that_is_taken_late() -> Result<()> {
+    let (run, first, key) = lost_reply().await?;
+    let builder = run.fleet.hub("builder");
+    let doc = builder.doc_get(&key).await?.unwrap();
+    builder.doc_delete(&key, doc.revision).await?;
+    let old = saved_gate(&run).await?;
+    main_moves(&run).await?;
+    let mark = format!("doc.lander.cancel.{}", first.body["id"].as_str().unwrap());
+    assert!(!run.lander.exercise_train("demo").await?);
+    assert_eq!(saved_gate(&run).await?, old);
+    assert!(builder.doc_get(&mark).await?.is_none());
+
+    let run = run.restarted().await?;
+    caught_up(&run).await?;
+    {
+        let mut look = pin!(run.lander.exercise_train("demo"));
+        let point = format!("create:{mark}");
+        let door = held_at(&run.hub, look.as_mut(), &point, |_| true).await;
+        builder.doc_create(&key, doc.value).await?;
+        door.open();
+        assert!(!look.await?);
+    }
+    assert_eq!(saved_gate(&run).await?, old);
+    assert!(!run.lander.exercise_train("demo").await?);
+    assert_eq!(saved_gate(&run).await?, old);
+    assert_eq!(gates(&run.hub).len(), 2);
+    ends(&run, &first).await?;
+    run.until(|hub| gates(hub).len() == 4).await?;
+    assert_ne!(saved_gate(&run).await?, old);
     run.running.stop().await?;
     Ok(())
 }

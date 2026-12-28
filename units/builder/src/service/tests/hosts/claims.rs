@@ -147,6 +147,7 @@ async fn a_builder_that_joined_later_builds_the_claim_that_another_made_for_it()
         assert_eq!(row["status"], "pass", "{row}");
         assert_eq!(row["host"], JOINED);
         assert_eq!(row["purpose"], "artifact");
+        assert!(landing::is_build_of(&row, &claim), "{row}");
         // Its own delivery of either landing is not handled yet.
         joined
             .wait(|s| {
@@ -201,6 +202,45 @@ async fn a_claim_that_waits_too_long_for_its_builder_is_told_once() {
     clock.advance(limit + chrono::Duration::seconds(1));
     assert_eq!(a.worker.see_claims(h, &mut ages).await, [id]);
     h.doc_create(&key(id), record(id, "queued")).await.unwrap();
+    assert!(a.worker.see_claims(h, &mut ages).await.is_empty());
+    assert_eq!(a.worker.claims_check().level, Level::Ok);
+}
+
+/// The record under the ID of a claim can go again, and another build can have the ID.
+#[tokio::test(start_paused = true)]
+async fn a_claim_waits_again_once_its_build_is_gone() {
+    let (memory, clock) = fleet();
+    let a = Site::new(&memory, LINUX).await;
+    let h = a.h.as_ref();
+    let id = "20261101-000000-7a6b5c";
+    let asked = json!({"event":{"id":"landing"}});
+    let claim = json!({"host":LINUX,"asked":asked,"landing":7});
+    h.doc_create(&landing::claim_doc(id), claim).await.unwrap();
+    let mut build = record(id, "queued");
+    build["asked"] = asked;
+    build["landing"] = 7.into();
+    let made = h.doc_create(&key(id), build.clone()).await.unwrap();
+    let late = chrono::Duration::from_std(a.worker.lane.cfg.waits.get().claim_late).unwrap();
+    clock.advance(late + chrono::Duration::seconds(1));
+    let mut ages = landing::ClaimAges::default();
+    assert!(a.worker.see_claims(h, &mut ages).await.is_empty());
+    assert_eq!(a.worker.claims_check().level, Level::Ok);
+
+    h.doc_delete(&key(id), made).await.unwrap();
+    assert_eq!(a.worker.see_claims(h, &mut ages).await, [id]);
+    assert_eq!(a.worker.claims_check().level, Level::Warn);
+
+    for (field, other) in [
+        ("asked", json!({"event":{"id":"other"}})),
+        ("landing", json!(8)),
+    ] {
+        let mut foreign = build.clone();
+        foreign[field] = other;
+        owner::replace(h, &key(id), foreign).await.unwrap();
+        assert!(a.worker.see_claims(h, &mut ages).await.is_empty());
+        assert_eq!(a.worker.claims_check().level, Level::Warn, "{field}");
+    }
+    owner::replace(h, &key(id), build).await.unwrap();
     assert!(a.worker.see_claims(h, &mut ages).await.is_empty());
     assert_eq!(a.worker.claims_check().level, Level::Ok);
 }

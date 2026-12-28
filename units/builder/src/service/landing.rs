@@ -25,16 +25,33 @@ fn assigned(claim: &Doc) -> hgl_ai_kit::Time {
     serde_json::from_value(claim.value["since"].clone()).unwrap_or(claim.created)
 }
 
-/// What [`Worker::watch_claims`] keeps from one look to the next. Its copy of the claims is
-/// its own: a look that hangs with the worker's must not hold this one.
+/// Whether `build`, the record under the ID of `claim`, is the build of that claim. Another
+/// build can have the ID.
+pub(super) fn is_build_of(build: &Value, claim: &Value) -> bool {
+    ["asked", "landing"].iter().all(|k| build[*k] == claim[*k])
+}
+
+/// What [`Worker::watch_claims`] keeps from one look to the next. Its copies of the claims
+/// and the builds are its own: a look that hangs with the worker's must not hold this one.
 #[derive(Default)]
 pub(super) struct ClaimAges {
-    held: Option<hgl_ai_kit::Held>,
-    /// The claims of this host that have a build, which are never asked for again. A look
-    /// that is given up keeps what it found.
-    built: BTreeSet<String>,
+    claims: Option<hgl_ai_kit::Held>,
+    builds: Option<hgl_ai_kit::Held>,
     /// The late claims that the log has.
     told: BTreeSet<String>,
+}
+
+/// The documents under `prefix` now, by the copy in `held`, which the first call makes.
+async fn newest(
+    held: &mut Option<hgl_ai_kit::Held>,
+    h: &dyn Hub,
+    prefix: &str,
+) -> Result<hgl_ai_kit::HeldDocs> {
+    let held = match held {
+        Some(held) => held,
+        none => none.insert(h.doc_hold(prefix).await?),
+    };
+    Ok(held.newest().await?)
 }
 
 /// The election of a builder for the landed artifact `id`.
@@ -241,22 +258,20 @@ impl Worker {
         h: &dyn Hub,
         ages: &mut ClaimAges,
     ) -> Result<(usize, Vec<String>)> {
-        let held = match &mut ages.held {
-            Some(held) => held,
-            none => none.insert(h.doc_hold(CLAIMS).await?),
-        };
         let here = &self.lane.cfg.host;
+        let claims = newest(&mut ages.claims, h, CLAIMS).await?;
+        // Second, so that a claim that was just taken has its record here. Read at each look:
+        // a record can go again.
+        let builds = newest(&mut ages.builds, h, PREFIX).await?;
         let mut waiting = Vec::new();
-        for (name, claim) in held.newest().await?.iter() {
+        for (name, claim) in claims.iter() {
             if let Some(id) = name.strip_prefix(CLAIMS)
                 && claim.value["host"] == *here
-                && !ages.built.contains(id)
+                && !builds
+                    .get(&key(id))
+                    .is_some_and(|build| is_build_of(&build.value, &claim.value))
             {
-                if h.doc_get(&key(id)).await?.is_some() {
-                    ages.built.insert(id.to_owned());
-                } else {
-                    waiting.push((id.to_owned(), assigned(claim)));
-                }
+                waiting.push((id.to_owned(), assigned(claim)));
             }
         }
         let count = waiting.len();
