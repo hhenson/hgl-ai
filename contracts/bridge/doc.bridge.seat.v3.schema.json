@@ -295,10 +295,11 @@
           "life": {
             "type": "integer",
             "minimum": 1,
-            "description": "Added (hgl-ai#4465): the life of the task that this binding is of, from req.bridge.bind `life`, written with the binding and never changed: the place in EVT of the event that opened the task's issue again. Older bindings omit it. A binding of a new life can also omit it when req.bridge.bind supplies no `life`. A turn under this binding is given it (cmd.roles.turn `life`), so that tree makes the task's place again. None for a topic's binding, which no bind writes."
+            "description": "Added (hgl-ai#4465): the life of the task that this binding is of, from req.bridge.bind `life`, written with the binding and never changed: the place in EVT of the event that opened the task's issue again. Absent in the first life, on older bindings, or when req.bridge.bind gives no `life` for a later life. In that later life, `again` marks the first worker binding. A turn under this binding is given it (cmd.roles.turn `life`), so that tree makes the task's place again. None for a topic's binding, which no bind writes."
           },
           "again": {
-            "description": "Optional. The bridge writes true on the first binding of a new life when a bind asks to start a cleared worker again, even if the bind supplies no `life`. Later bindings of that life omit it."
+            "type": "boolean",
+            "description": "Added (hgl-ai#5419). True on the first binding that takes a cleared worker or topic into a new life. For a worker, req.bridge.bind supplies `again` and may omit `life`. For a topic, the bridge sets `again` when it reopens the cleared topic for a later life of its task. All other bindings omit it, including later bindings of that life."
           },
           "layers": {
             "type": "object",
