@@ -87,8 +87,8 @@ pub struct Figures {
     pub batch: u32,
     /// Maximum number of repository trains with a gate in flight.
     pub trains: u32,
-    /// How many builds a red unit train may cost on one `main` beside the gate that was red
-    /// first. 0: a person drops the member.
+    /// How many extra builds a red train may cost on one `main`. What does not fit is not sent,
+    /// and a person is told. 0: a person drops the member.
     pub red_builds: u32,
     /// How many changes a gate may stand on that are to land first. 0: each gate is on
     /// `main` alone.

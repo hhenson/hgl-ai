@@ -855,9 +855,10 @@ the same `main`, passed. For the first member that is its own build.
   decision in the dispatch document, which the lease fences. It is written before the refusal
   is stated, with the place in EVT, and a later one is never replaced by an earlier one. A new
   ask at that head is refused again with the same words, on any `main`, without a build. A
-  Ready at that head after that place allows one more try, and so does the operator's
-  `hgl-ai coordinator override step REPO#N land`. A new push needs neither. `override merge`
-  lands it past the gate.
+  Ready at that head after that place, of the author or of a topic of the same task, allows
+  one more try, and so does the operator's `hgl-ai coordinator override step REPO#N land`. The
+  same event once more in EVT is no new one. A new push needs neither. `override merge` lands
+  it past the gate.
 - **Not run is no failure.** That pair alone is asked for again after
   `figures.retry_seconds`, at the same tip, and nobody goes back. Tests that a role asked for
   itself on the same build do not count. If the builder's record names a build as the gate's

@@ -117,7 +117,8 @@ fn stated(turn: &Message) -> bool {
     crate::schema::accepts(&format!("evt.bridge.turn.v{}", turn.env.v), &turn.body)
 }
 
-/// The Ready of this change at this head.
+/// The Ready of this change at this head, from a seat that the coordinator takes one from
+/// (`units/coordinator/src/events.rs`): of the author, or of a topic of the same task.
 pub(crate) fn ready(m: &Message, t: Target<'_>) -> bool {
     bridge(m, "evt.roles.ready", &[1])
         && crate::schema::accepts("evt.roles.ready.v1", &m.body)
@@ -128,6 +129,37 @@ pub(crate) fn ready(m: &Message, t: Target<'_>) -> bool {
                 && about.pr.is_none_or(|pr| pr == t.pr)
                 && about.head.as_deref() == Some(t.head)
         })
+        && says_ready(m, t)
+}
+
+fn says_ready(m: &Message, t: Target<'_>) -> bool {
+    let role = m.env.role.as_deref();
+    let Some(parts) = &m.env.seat_parts else {
+        return role == Some("implementor");
+    };
+    let (repo, issue) = match &parts.seat {
+        Seat::Worker {
+            repo,
+            issue,
+            role: of,
+        } if matches!(
+            (of.as_str(), role),
+            ("impl", Some("implementor")) | ("pin", Some("pin-updater"))
+        ) =>
+        {
+            (repo, issue)
+        }
+        Seat::Topic { repo, issue, .. }
+            if matches!(
+                role,
+                Some("designer" | "controller" | "architect" | "triage")
+            ) =>
+        {
+            (repo, issue)
+        }
+        _ => return false,
+    };
+    repo == t.repo && *issue == t.issue
 }
 
 fn bridge(m: &Message, kind: &str, versions: &[u32]) -> bool {

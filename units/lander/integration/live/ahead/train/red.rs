@@ -232,7 +232,13 @@ impl Play {
             }
             false => {
                 let body = json!({"text":"claude: Ready again"});
+                let author = hgl_ai_kit::Seat::Worker {
+                    repo: "demo".into(),
+                    issue: pr - 22,
+                    role: "impl".into(),
+                };
                 let event = Draft::new("evt.roles.ready", body);
+                let event = event.from_parts(author, "implementor");
                 ("bridge.host-a", event)
             }
         };
