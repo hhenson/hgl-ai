@@ -133,6 +133,8 @@ if [ "$prompt" = hang ]; then
 fi
 if [ "$prompt" = wait-renew ]; then
   exec 3< "$CODEX_HOME/auth.json"
+  # The group that we lead and the marker of our processes, for the test's own look.
+  echo "$$ $HGL_AI_TURN" > "$CODEX_HOME/run.tree"
 fi
 echo '{"type":"thread.started","thread_id":"'"$id"'"}'
 echo '{"type":"turn.started"}'

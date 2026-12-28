@@ -1858,16 +1858,23 @@ mod tests {
         install(&login, first).unwrap();
         assert_eq!(state(), Renewal::Clean);
 
-        // The writer has published its marker and still holds the lock.
-        let held = lock(&login).unwrap();
-        let begun = begin_install(held.login.as_fd(), second).unwrap();
-        assert!(login.join(PENDING).is_file());
-        assert_eq!(state(), Renewal::Busy);
-        assert!(pending_at(dir.as_fd()).unwrap(), "a retry sees the marker");
-
-        // It goes without finishing.
-        drop(begun);
-        drop(held);
+        // The writer has published its marker and still holds the lock. An inspection that
+        // waited for it ends once it is released, and only then is anything asserted.
+        let (busy, marked) = std::thread::scope(|s| {
+            let held = lock(&login).unwrap();
+            let begun = begin_install(held.login.as_fd(), second).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            s.spawn(move || tx.send(state()));
+            // test-sleeps: exception: guard a hang of an inspection that waits for the lock.
+            let busy = rx.recv_timeout(std::time::Duration::from_secs(30));
+            let marked = pending_at(dir.as_fd());
+            // It goes without finishing.
+            drop(begun);
+            drop(held);
+            (busy, marked)
+        });
+        assert_eq!(busy, Ok(Renewal::Busy), "the inspection never waits");
+        assert!(marked.unwrap(), "a retry sees the marker");
         assert_eq!(state(), Renewal::Incomplete);
         retry_pending(&login).unwrap();
         assert_eq!(state(), Renewal::Clean);

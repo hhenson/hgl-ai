@@ -35,7 +35,8 @@ struct Seatbelt {
 /// Each [`Host`] shares this, and [`Host::alone`] has it to itself. A run under Landlock
 /// cannot read the environment of a process outside its domain. One of another test that is
 /// of the same control group and younger than the run could be of the run for all that the
-/// kit can tell, so the run rightly reports no verified end (#3020, #6436).
+/// kit can tell, so the run rightly reports no verified end (#3020, #6436). This keeps out
+/// the processes of this program only: see [`only_foreign_unread`] for those of others.
 static PROCESSES: RwLock<()> = RwLock::new(());
 
 struct Host {
@@ -1769,11 +1770,31 @@ fn renewing_a_login_updates_bindings_while_a_turn_runs() {
         let mut rest = String::new();
         std::io::Read::read_to_string(&mut out, &mut rest).unwrap();
         let status = confined.wait().unwrap();
-        let cleanup = unverified_cleanup(&h);
-        assert!(status.success(), "{line}{rest}{cleanup}");
         let last: Value = serde_json::from_str(rest.lines().last().unwrap()).unwrap();
         assert_eq!(last["line"], "result", "{rest}");
-        assert_eq!(last["result_ok"], true, "{rest}");
+        assert_eq!(
+            last["ended"],
+            json!({"kind": "exited", "status": 0}),
+            "{rest}"
+        );
+        // Whatever the run says of its teardown, this test is not confined and sees for itself.
+        let (tree, marker) = run_tree(&b1);
+        let left = hgl_ai_kit::adaptor::proc::members(&tree);
+        assert_eq!(left, [0i32; 0], "{line}{rest}");
+        // The one refusal that is right here: a process of another program in this control
+        // group, which the confined run could not read and this test can.
+        let cleanup = unverified_cleanup(&h);
+        if !status.success() && only_foreign_unread(&cleanup, &marker) {
+            eprintln!("the run could not read processes of other programs: {cleanup}");
+            assert_eq!(last["result_ok"], false, "{rest}");
+            assert_eq!(
+                last["error"], "a process of the run may still be running",
+                "{rest}"
+            );
+        } else {
+            assert!(status.success(), "{line}{rest}{cleanup}");
+            assert_eq!(last["result_ok"], true, "{rest}");
+        }
         assert_eq!(std::fs::read(b1.join("auth-before")).unwrap(), before_ll);
         assert_eq!(std::fs::read(b1.join("auth-after")).unwrap(), after_ll);
     }
@@ -1792,6 +1813,43 @@ fn unverified_cleanup(h: &Host) -> String {
         .filter(|l| l.contains("could not verify run cleanup"))
         .map(|l| format!("{l}\n"))
         .collect()
+}
+
+/// The process group and the marker of the run whose binding's directory is `dir`, as the
+/// stand-in wrote them.
+#[cfg(target_os = "linux")]
+fn run_tree(dir: &Path) -> (hgl_ai_kit::adaptor::proc::TreeId, String) {
+    let text = std::fs::read_to_string(dir.join("run.tree")).unwrap();
+    let (pgid, marker) = text.trim_end().split_once(' ').unwrap();
+    assert!(!marker.is_empty(), "{text}");
+    let tree = hgl_ai_kit::adaptor::proc::TreeId {
+        marker: Some(marker.to_string()),
+        pgid: Some(pgid.parse().unwrap()),
+    };
+    (tree, marker.to_string())
+}
+
+/// Whether `cleanup` ([`unverified_cleanup`]) names no survivor, only processes that the run
+/// could not read, and each of them has gone or is seen here not to carry the run's
+/// `marker`. Test programs of other units run beside this one (`ci/v3-gate.sh`), and no
+/// lock of this program keeps theirs out of the control group. One that this test cannot
+/// read either proves nothing.
+#[cfg(target_os = "linux")]
+fn only_foreign_unread(cleanup: &str, marker: &str) -> bool {
+    let unread = cleanup
+        .split_once("left=[] unread=[")
+        .and_then(|(_, rest)| rest.split_once(']'));
+    let Some((pids, _)) = unread.filter(|(pids, _)| !pids.is_empty()) else {
+        return false;
+    };
+    let carried = format!("{}={marker}", hgl_ai_kit::adaptor::proc::MARKER).into_bytes();
+    pids.split(", ").all(|pid| {
+        let pid: i32 = pid.parse().unwrap();
+        match std::fs::read(format!("/proc/{pid}/environ")) {
+            Ok(env) => !env.split(|b| *b == 0).any(|kv| kv == carried),
+            Err(e) => e.kind() != std::io::ErrorKind::PermissionDenied,
+        }
+    })
 }
 
 fn spawn_run(
@@ -1821,6 +1879,8 @@ fn spawn_run(
     .env("PATH", "/usr/bin:/bin")
     .env("HOME", &h.root)
     .envs(ENV)
+    // The log is read by its text: no colours.
+    .env("NO_COLOR", "1")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(std::fs::File::create(h.root.join(RUN_LOG)).unwrap());

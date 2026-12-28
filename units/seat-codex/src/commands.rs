@@ -1355,8 +1355,18 @@ mod tests {
         write_auth(&pending, r#"{"OPENAI_API_KEY":"fixture"}"#, 0o600);
         std::fs::write(pending.join(".auth.pending"), "deadbeef").unwrap();
         // While a live command holds the login's lock, the renewal is not incomplete.
-        let held = auth::lock(&pending).unwrap();
-        let busy = checks(Ok(cfg.clone()));
+        // The lock is released before anything is asserted, so a check that waited for it ends.
+        let busy = std::thread::scope(|s| {
+            let held = auth::lock(&pending).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let cfg = cfg.clone();
+            s.spawn(move || tx.send(checks(Ok(cfg))));
+            // test-sleeps: exception: guard a hang of a check that waits for the lock.
+            let busy = rx.recv_timeout(std::time::Duration::from_secs(30));
+            drop(held);
+            busy
+        });
+        let busy = busy.expect("health never waits for the lock");
         assert_eq!(level_of(&busy, "login codex-pending"), CheckLevel::Ok);
         assert!(
             !busy
@@ -1364,7 +1374,6 @@ mod tests {
                 .any(|c| c.name == "login codex-pending bindings"),
             "an active renewal must not warn: {busy:?}"
         );
-        drop(held);
         let got = checks(Ok(cfg.clone()));
         assert_eq!(level_of(&got, "login codex-pending"), CheckLevel::Ok);
         assert_eq!(
