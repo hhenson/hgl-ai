@@ -189,15 +189,19 @@ wakes the loop. The turn needs:
 - signed in, as the account (`account`) that each guard of
   `usage_dispatch.guards` for the login names. Without a guard the rules name no
   account, and a changed one is not seen;
-- figures collected at most `usage_age_s` ago. For a guard of the model, both its
-  times are at most `max_age_s` ago. A failed command leaves the last figures, an
-  answer that is malformed or of another login takes them away and is asked
-  again after `usage_min_s`;
+- figures collected at most `usage_age_s` ago. Both their times are also at most
+  `max_age_s` ago, which the guard of the model gives. For a model without one it
+  is that of each guard of the login with a limit of scope `all`. A failed
+  command leaves the last figures, an answer that is malformed or of another
+  login takes them away and is asked again after `usage_min_s`;
 - no spent window of all models or of this one, no exhaustion or named limit that
-  still holds, and every window of the guard below its `stop_at_pct`. An owner's
-  waiver for the task sets aside that stop and nothing else. A window whose reset
-  has passed blocks nothing. After a turn that ended on a spent allowance only a
-  reading from after it counts.
+  still holds, and every window of the guard below its `stop_at_pct`. A limit of
+  scope `all` counts for every model of the login, also in another model's guard;
+  a narrower one counts for its guard's model. An owner's waiver for the task sets
+  aside the stops for its guard's model, also the `all` stop of another guard, and
+  nothing else: a spent window still blocks. A window whose reset has passed
+  blocks nothing. After a turn that ended on a spent allowance only a reading
+  from after it counts.
 
 A seat that waits for its login is `limited` where the allowance is spent, else
 `held` with the reason and no hold id. While the first reading is out it is as it
