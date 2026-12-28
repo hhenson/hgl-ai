@@ -257,12 +257,20 @@ impl Place {
     }
 }
 
-/// Without the file on this host the lander's own read stands.
-fn settings_unchanged(settings: &str, cfg: &Config) -> Result<()> {
+fn checked_settings(settings: &str, file: &Path) -> Result<Vec<u8>> {
     use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(file)?;
+    ensure!(
+        hex::encode(Sha256::digest(&bytes)) == settings,
+        "the landing settings changed"
+    );
+    Ok(bytes)
+}
+
+/// Only the older versions can rely on the lander's own read.
+fn settings_unchanged(settings: &str, cfg: &Config) -> Result<()> {
     if let Some(file) = &cfg.landing_settings {
-        let now = hex::encode(Sha256::digest(std::fs::read(file)?));
-        ensure!(now == settings, "the landing settings changed");
+        checked_settings(settings, file)?;
     }
     Ok(())
 }
@@ -494,7 +502,7 @@ fn admit(place: &Place, cfg: &Config, all: &[Update]) -> Result<Option<hold::Req
             "the attempt binds no events"
         );
     }
-    land.verify(main)?;
+    land.verify(main, &dir, cfg.landing_settings.as_deref())?;
     let cfg = cfg.clone();
     Ok(Some(hold::Request {
         cfg,

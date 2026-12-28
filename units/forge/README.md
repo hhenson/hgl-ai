@@ -936,8 +936,14 @@ Keep v2 writes off until the receiver and every recovery reader have rolled.
 `landing-attempt.v4` names one or more PRs and the build and verdict places
 for each unit and platform. The reader checks distinct targets, ordered and
 distinct places and coverage by both event subjects on the same stream.
-The hook still refuses every v4 push pending independent verification of
-the required targets and their work.
+The hook requires the local landing settings at the stated digest. It
+replays each merge as for v2 and derives the target of both the branch
+and the merge, counting both names of a move. The targets must agree.
+The union of the owner's platform rows must match the mark exactly,
+even when a later member undoes a change. Check manifests on both sides.
+A kit change also requires every unit in both trees and the same inventory
+in the settings. Kit and contracts each require Linux x86_64 and macOS arm64.
+The hook still refuses every v4 push pending proof of the plans and results.
 
 In Git's `prepared` phase `main` and the mark are locked. The hook then takes
 the write lock of Forgejo's SQLite database through `sqlite3`, resolves each PR's

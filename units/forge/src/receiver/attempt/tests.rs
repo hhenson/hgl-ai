@@ -121,17 +121,17 @@ fn a_unit_train_carries_one_bounded_pair_of_places_per_target() {
         new: stated["tip"].as_str().unwrap().into(),
     };
     assert!(
-        land.verify(&main)
+        land.verify(&main, std::path::Path::new("demo.git"), None)
             .unwrap_err()
             .to_string()
-            .contains("not enabled")
+            .contains("local landing settings")
     );
     for (path, bad) in [
         ("/land/gate/1/platform", json!("linux-x86_64")),
         ("/land/gate/1/build", json!(4001)),
         ("/land/gate/1/build", json!(4002)),
         ("/land/gate/1/verdict", json!(4003)),
-        ("/land/gate/1/verdict", json!(4001)),
+        ("/land/gate/1/verdict", json!(4000)),
         ("/land/evidence/hub/8/after", json!(4004)),
         ("/land/evidence/hub/10/after", json!(4005)),
         ("/land/evidence/hub/8/subject", json!("evt.builder.not_run")),
