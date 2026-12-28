@@ -1103,6 +1103,22 @@ pub(crate) struct Bind<'a> {
 }
 
 impl Bind<'_> {
+    /// Rules refusals from the bridge's bind check can outlive a fenced number.
+    pub fn choice_refused(&self, reason: &str) -> bool {
+        let (Some(account), Some(model)) = (&self.binding.account, &self.binding.model) else {
+            return false;
+        };
+        let role = json!(self.worker.role);
+        let effort = self
+            .binding
+            .effort
+            .as_ref()
+            .map_or_else(String::new, |effort| format!(" at effort {effort}"));
+        reason == format!("the mix gives {role} no {model}{effort} on {account}")
+            || reason == format!("account {account} is not on {}", self.binding.host)
+            || reason == format!("model {model} has no family")
+    }
+
     pub fn of_life(self, life: Option<u64>) -> Self {
         Self { life, ..self }
     }

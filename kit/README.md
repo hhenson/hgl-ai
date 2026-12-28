@@ -138,6 +138,11 @@ before writing anything. Return `Ok(None)` to act here or `Ok(Some(host))` to na
 the owner. Only that instance checks the deadline and answers. A named request,
 `health` or `override` skips this step.
 
+`Service::addressed_only()` is for an instance that cannot do the unit's ordinary work. It
+takes only what names its host or was passed to it, `health` and `override` too, and never
+reads the shared requests. They wait at the hub for an instance that does. Such a service
+needs a per-host identity.
+
 A passed request stays with its host, with one exception: that host is away and has not
 taken its copy (hgl-ai#3122). The original stays at the hub and is looked at again each
 `Service::retry` until the copy is taken, so nobody has to ask again: an ask under the same

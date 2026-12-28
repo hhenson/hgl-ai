@@ -260,6 +260,9 @@ struct Row {
     // state under which the reservation was selected.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     refused_offers: Vec<RefusedOffer>,
+    // A rules rejection received while an earlier attempt still needs fencing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rejected_bind: Option<(String, String)>,
     // The last open bind that a step's `--over` made void (#4435).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     voided: Option<Box<step::Voided>>,
@@ -406,6 +409,7 @@ impl Row {
             stepped: None,
             refused_binds: BTreeMap::new(),
             refused_offers: Vec::new(),
+            rejected_bind: None,
             voided: None,
             one_more: Default::default(),
             unserved: Vec::new(),
@@ -1585,6 +1589,18 @@ impl Handling<'_> {
                 State::Accepted => bail!("bind not complete"),
                 State::Refused => {
                     let reason = reply.reason.unwrap_or_else(|| "bind refused".into());
+                    if retry
+                        && step.offer_revision.is_some()
+                        && bind.choice_refused(&reason)
+                        && journal
+                            .row
+                            .rejected_bind
+                            .as_ref()
+                            .is_none_or(|(id, _)| *id != bind.id)
+                    {
+                        journal.row.rejected_bind = Some((bind.id.clone(), reason.clone()));
+                        *revision = journal.save(hub, Some(*revision)).await?;
+                    }
                     let mut evidence = reconcile(
                         (hub, &self.reading),
                         &bind,
@@ -1619,6 +1635,13 @@ impl Handling<'_> {
                         ensure!(evidence != Evidence::Unknown, "waiting for binding or void");
                     }
                     if evidence != Evidence::Written {
+                        let rejected = journal
+                            .row
+                            .rejected_bind
+                            .take()
+                            .filter(|(id, _)| *id == bind.id);
+                        let choice_refused = rejected.is_some() || bind.choice_refused(&reason);
+                        let reason = rejected.map_or(reason, |(_, reason)| reason);
                         let reason = match &pick.binding.effort {
                             Some(effort) if !reason.contains(&format!("effort {effort}")) => {
                                 format!("{reason} (requested effort {effort})")
@@ -1642,8 +1665,7 @@ impl Handling<'_> {
                             journal.row.wants_room = journal.row.deferred.is_none();
                             // A fenced request or an active turn says nothing
                             // about whether the bridge takes this mix choice.
-                            if !retry
-                                && evidence == Evidence::Unknown
+                            if (choice_refused || (!retry && evidence == Evidence::Unknown))
                                 && journal.row.deferred.is_none()
                                 && let Some(revision) = step.offer_revision
                             {
@@ -1693,6 +1715,7 @@ impl Handling<'_> {
             journal.row.refused_offers.clear();
         }
         journal.row.pending = None;
+        journal.row.rejected_bind = None;
         journal.row.deferred = None;
         Ok(Handled::Done)
     }
