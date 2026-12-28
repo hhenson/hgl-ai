@@ -225,7 +225,7 @@ impl Watcher {
         let now = hub.clock().now();
         let schedule = body["schedule"].as_str().unwrap_or("");
         let due_stamp = body["due"].as_str().unwrap_or("");
-        let (mut ledger, revision) = ledger::load(hub).await?;
+        let (mut ledger, revision) = ledger::open(hub).await?;
         let mut meta_changed = false;
         if !schedule.is_empty() && !due_stamp.is_empty() {
             let prev = ledger.schedules.get(schedule).map(String::as_str);

@@ -3,8 +3,8 @@
 use std::fmt::Write as _;
 
 use anyhow::{Result, anyhow};
-use hgl_ai_kit::command::{Done, Usage, WithValue};
-use hgl_ai_kit::{Check, Hub, way};
+use hgl_ai_kit::Hub;
+use hgl_ai_kit::command::{self, Ctx, Done, Usage, WithValue};
 use serde_json::{Value, json};
 
 use crate::disk::{self, LARGEST};
@@ -27,19 +27,14 @@ pub fn parse(args: &[&str]) -> Result<Action> {
     }
 }
 
-/// `hgl-ai watcher health`: what the kit prints for a bare `health`, after the group word.
-pub fn health(checks: &[Check]) -> Result<Done> {
-    let version = env!("CARGO_PKG_VERSION");
-    let value = way::health("watcher", version, checks);
-    let mut text = format!("watcher {version}\n");
-    for check in checks {
-        writeln!(text, "{}", check.line()).expect("string write");
+/// `hgl-ai watcher health` as the kit's own `health`: `None` for any other command.
+pub fn grouped_health(args: &[String]) -> Option<Ctx> {
+    let mut ctx = command::parse_process(args, &mut std::io::empty()).ok()?;
+    if ctx.args != ["watcher", "health"] || ctx.request.is_some() {
+        return None;
     }
-    if way::any_fail(checks) {
-        let err = anyhow!("a check failed");
-        return Err(WithValue::new(err, value).text(text).into());
-    }
-    Ok(Done::new(value, text))
+    ctx.args.remove(0);
+    Some(ctx)
 }
 
 /// `hgl-ai watcher check`: run every check once and print what a tick would publish,

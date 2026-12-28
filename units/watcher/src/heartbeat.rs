@@ -89,9 +89,11 @@ fn written(next: Option<Result<Doc, HubError>>) -> Result<(), HubError> {
     }
 }
 
-/// Report or clear `scheduler_stale` alone, and publish what is still owed. Gives the time
+/// Publish what is still owed, then report or clear `scheduler_stale` alone. Gives the time
 /// at which the heartbeat passes its limit, if it is not written before.
 async fn check(hub: &dyn Hub) -> Result<Option<Time>, HubError> {
+    // What is owed needs no rules.
+    let (mut ledger, revision) = ledger::open(hub).await?;
     let Some(rules) = hub.doc_get(RULES_KEY).await? else {
         return Ok(None);
     };
@@ -100,7 +102,6 @@ async fn check(hub: &dyn Hub) -> Result<Option<Time>, HubError> {
         .limits();
     let now = hub.clock().now();
     let heartbeat = read(hub).await?;
-    let (mut ledger, revision) = ledger::load(hub).await?;
     let before = ledger.first_seen.clone();
     let stall = check_scheduler_stale(heartbeat.as_ref(), &limits, now, &mut ledger.first_seen);
     let from = match &heartbeat {
@@ -116,10 +117,6 @@ async fn check(hub: &dyn Hub) -> Result<Option<Time>, HubError> {
         .and_then(|(from, limit)| from.checked_add_signed(limit))
         .and_then(|at| at.checked_add_signed(TimeDelta::seconds(1)))
         .filter(|due| now < *due);
-    // A scheduler that never wrote one, as on a new hub, has the same limit to start in.
-    // What a tick reported meanwhile stays as it is.
-    let starting = heartbeat.is_none() && due.is_some();
-    let stall = stall.filter(|_| !starting);
     let tracked = ledger.first_seen != before;
     ledger::publish_scoped(
         hub,
@@ -128,7 +125,7 @@ async fn check(hub: &dyn Hub) -> Result<Option<Time>, HubError> {
         stall.as_slice(),
         now,
         tracked,
-        |key| !starting && key.starts_with(SCHEDULER_STALE),
+        |key| key.starts_with(SCHEDULER_STALE),
     )
     .await?;
     Ok(due)
@@ -137,22 +134,46 @@ async fn check(hub: &dyn Hub) -> Result<Option<Time>, HubError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
     use hgl_ai_kit::Clock;
-    use hgl_ai_kit::clock::utc_stamp;
+    use hgl_ai_kit::clock::{ScriptedClock, utc_stamp};
     use hgl_ai_kit::hub::memory::MemoryHub;
     use serde_json::json;
+    use tokio::sync::watch;
+
+    /// A scripted clock that tells which time is waited for.
+    struct Waits {
+        clock: ScriptedClock,
+        until: watch::Sender<Option<Time>>,
+    }
+
+    #[async_trait]
+    impl Clock for Waits {
+        fn now(&self) -> Time {
+            self.clock.now()
+        }
+
+        async fn until(&self, time: Time) {
+            self.until.send_replace(Some(time));
+            self.clock.until(time).await;
+        }
+    }
 
     /// The hub deletes a bucket and makes it again: the watch ends with an error, so it is
-    /// opened anew, and the new one reports what the old one could not see.
+    /// opened anew after the wait, and the new one reports what the old one could not see.
     #[tokio::test]
-    async fn a_watch_that_ends_is_given_up_and_a_new_one_reports() {
-        let (mem, clock) = MemoryHub::scripted();
-        let beat = || {
-            json!({
-                "instance": "host-1:42", "lease": 1, "at": utc_stamp(clock.now()),
-                "schedules": 1, "armed": 1, "overdue": 0
-            })
-        };
+    async fn a_watch_that_ends_is_opened_again_after_the_wait_and_reports() {
+        let clock = ScriptedClock::at_epoch();
+        let start = clock.now();
+        let (until, mut waited) = watch::channel(None);
+        let mem = MemoryHub::new(Arc::new(Waits {
+            clock: clock.clone(),
+            until,
+        }));
+        let beat = json!({
+            "instance": "host-1:42", "lease": 1, "at": utc_stamp(start),
+            "schedules": 1, "armed": 1, "overdue": 0
+        });
         let scheduler = mem.connect("scheduler");
         mem.connect("rules")
             .doc_create(
@@ -161,29 +182,30 @@ mod tests {
             )
             .await
             .unwrap();
-        scheduler.doc_create(HEARTBEAT_KEY, beat()).await.unwrap();
-        let hub = mem.connect("watcher");
-        let round = Mutex::new(());
+        scheduler
+            .doc_create(HEARTBEAT_KEY, beat.clone())
+            .await
+            .unwrap();
 
         let checked = mem.gate(&format!("get:{HEARTBEAT_KEY}"));
-        let (ended, ()) = tokio::join!(follow(&hub, &round), async {
-            checked.reached().await;
-            mem.remake_stream("KV_doc_scheduler");
-            checked.open();
-        });
-        let Err(_) = ended;
+        let _deadline = keep(Arc::new(mem.connect("watcher")), Arc::default());
+        checked.reached().await;
+        mem.remake_stream("KV_doc_scheduler");
+        checked.open();
+        let reopened = start + REOPEN_AFTER;
+        waited.wait_for(|t| *t == Some(reopened)).await.unwrap();
 
-        scheduler.doc_create(HEARTBEAT_KEY, beat()).await.unwrap();
+        scheduler.doc_create(HEARTBEAT_KEY, beat).await.unwrap();
+        clock.set(reopened);
+        let due = start + TimeDelta::seconds(121);
+        waited.wait_for(|t| *t == Some(due)).await.unwrap();
         let stalls = |mem: &MemoryHub| {
             let stored = mem.stored();
             let ours = stored.iter().filter(|m| m.subject == "evt.watcher.stall");
             ours.count()
         };
         assert_eq!(stalls(&mem), 0);
-        clock.advance(TimeDelta::seconds(121));
-        tokio::select! {
-            _ = follow(&hub, &round) => panic!("the new watch ended"),
-            () = mem.until(|mem| stalls(mem) == 1) => {}
-        }
+        clock.set(due);
+        mem.until(|mem| stalls(mem) == 1).await;
     }
 }

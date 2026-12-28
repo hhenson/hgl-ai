@@ -266,7 +266,7 @@ pub(crate) fn encode(bytes: &[u8]) -> String {
 }
 
 /// Read it strictly: whole groups, padding at the end alone, unused bits zero.
-fn decode(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode(text: &str) -> Option<Vec<u8>> {
     let text = text.as_bytes();
     let padding = text.iter().rev().take_while(|c| **c == b'=').count();
     if text.is_empty() || !text.len().is_multiple_of(4) || padding > 2 {

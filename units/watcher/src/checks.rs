@@ -315,7 +315,8 @@ pub(crate) const SCHEDULER_STALE: &str = "scheduler-stale:";
 /// The incident, and the first-seen key, of no heartbeat at all.
 pub(crate) const SCHEDULER_MISSING: &str = "scheduler-stale:missing";
 
-/// Check `doc.scheduler.heartbeat` for `scheduler_stale`.
+/// Check `doc.scheduler.heartbeat` for `scheduler_stale`. A scheduler that never wrote one,
+/// as on a new hub, has the same limit to start in, from when it was first missed.
 pub fn check_scheduler_stale(
     heartbeat: Option<&Value>,
     limits: &Limits,
@@ -325,6 +326,9 @@ pub fn check_scheduler_stale(
     let limit = limits.scheduler_stale?;
     let Some(hb) = heartbeat else {
         let since = track_since(first_seen, SCHEDULER_MISSING, now);
+        if now - since <= limit {
+            return None;
+        }
         let stamp = utc_stamp(since);
         let body = json!({
             "kind": "scheduler_stale",

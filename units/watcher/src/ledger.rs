@@ -4,13 +4,16 @@
 //! Each active stall is recorded under its incident key. Its event is written to the
 //! `outbox`, whole and under a fixed id, before `evt.watcher.stall.v2` is published, and
 //! leaves it once the hub has it. So a crash or redelivery resends the same event under the
-//! same id, also where the condition has cleared or changed since. Absent keys clear. Gate `not_run_wait` keys keep the work `ids` already named, so
-//! new work not run on the same `(repo, pr, head, main)` reopens reporting.
+//! same id, also where the condition has cleared or changed since. What is owed goes out
+//! before anything new is written, and [`OUTBOX_BYTES`] bounds what one write adds. Absent
+//! keys clear. Gate `not_run_wait` keys keep the work `ids` already named, so new work not
+//! run on the same `(repo, pr, head, main)` reopens reporting.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use hgl_ai_kit::clock::{parse_stamp, utc_stamp};
+use hgl_ai_kit::hub::nats::MAX_DOC_BYTES;
 use hgl_ai_kit::{About, Draft, Hub, HubError, Revision};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, to_value};
@@ -22,6 +25,9 @@ use crate::stall::Stall;
 
 pub const LEDGER_KEY: &str = "doc.watcher.ledger";
 const STALL: &str = "evt.watcher.stall.v2";
+/// The most that the events of one write take of the ledger's document, but for a single
+/// larger one. The rest of a round follows once these are published.
+pub const OUTBOX_BYTES: usize = MAX_DOC_BYTES / 4;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ledger {
@@ -75,6 +81,11 @@ impl Pending {
         }
     }
 
+    /// Its size in the ledger's document, with the comma.
+    fn size(&self) -> usize {
+        to_value(self).expect("event encodes").to_string().len() + 1
+    }
+
     fn draft(&self) -> Draft {
         let mut draft = Draft::new("evt.watcher.stall", self.body.clone())
             .v(2)
@@ -96,17 +107,31 @@ impl Ledger {
     }
 
     /// Reconcile `self.active` against `stalls` at `now` and put each new event in
-    /// `self.outbox`. Returns `true` if any of them or `self.next` changed.
+    /// `self.outbox`, up to [`OUTBOX_BYTES`]. Returns `true` if any of them or `self.next`
+    /// changed.
     pub fn reconcile(&mut self, stalls: &[Stall], now: DateTime<Utc>) -> bool {
-        self.reconcile_scoped(stalls, now, |_| true)
+        self.reconcile_scoped(stalls, now, |_| true).0
     }
 
+    /// Put `pending` in the outbox if it has room for it. An empty one always has.
+    fn owe(&mut self, pending: Pending, taken: &mut usize) -> bool {
+        let size = pending.size();
+        if !self.outbox.is_empty() && *taken + size > OUTBOX_BYTES {
+            return false;
+        }
+        *taken += size;
+        self.outbox.push(pending);
+        true
+    }
+
+    /// Whether anything changed, and whether an event found no room. The incident of such
+    /// an event stays as it was, so that the next call finds it again.
     fn reconcile_scoped<'a>(
         &mut self,
         stalls: impl IntoIterator<Item = &'a Stall>,
         now: DateTime<Utc>,
         in_scope: impl Fn(&str) -> bool,
-    ) -> bool {
+    ) -> (bool, bool) {
         let mut current: BTreeMap<&str, &Stall> = BTreeMap::new();
         for stall in stalls {
             current.entry(stall.key.as_str()).or_insert(stall);
@@ -115,13 +140,18 @@ impl Ledger {
         self.active
             .retain(|k, _| !in_scope(k) || current.contains_key(k.as_str()));
         let mut changed = self.active.len() != before;
+        let mut more = false;
+        let mut taken: usize = self.outbox.iter().map(Pending::size).sum();
         let since = utc_stamp(now);
         for (key, stall) in current {
-            match self.active.get_mut(key) {
+            let event_id = format!("stall-{since}-{}", self.next);
+            match self.active.get(key) {
                 None => {
-                    let event_id = format!("stall-{since}-{}", self.next);
+                    if !self.owe(Pending::new(&event_id, stall), &mut taken) {
+                        more = true;
+                        continue;
+                    }
                     self.next += 1;
-                    self.outbox.push(Pending::new(&event_id, stall));
                     self.active.insert(
                         key.to_owned(),
                         Fault {
@@ -148,9 +178,12 @@ impl Ledger {
                                 .is_some_and(|at| now - at >= every)
                     });
                     if new_gate_work || level_changed || repeat_due {
-                        let event_id = format!("stall-{since}-{}", self.next);
+                        if !self.owe(Pending::new(&event_id, stall), &mut taken) {
+                            more = true;
+                            continue;
+                        }
                         self.next += 1;
-                        self.outbox.push(Pending::new(&event_id, stall));
+                        let fault = self.active.get_mut(key).expect("an active incident");
                         fault.event_id = event_id;
                         fault.notified = false;
                         fault.level = stall.level_tag.clone();
@@ -159,14 +192,20 @@ impl Ledger {
                     } else if !fault.notified
                         && !self.outbox.iter().any(|p| p.event_id == fault.event_id)
                     {
-                        // Written before the outbox was: its id is owed, its body is lost.
-                        self.outbox.push(Pending::new(&fault.event_id, stall));
-                        changed = true;
+                        // Of a ledger from before the outbox, which kept the id and no body.
+                        // The unchanged condition gives the body again. One that has changed
+                        // or cleared cannot, so there the old event is given up.
+                        let pending = Pending::new(&fault.event_id, stall);
+                        if self.owe(pending, &mut taken) {
+                            changed = true;
+                        } else {
+                            more = true;
+                        }
                     }
                 }
             }
         }
-        changed
+        (changed, more)
     }
 }
 
@@ -192,43 +231,24 @@ pub async fn save(
     }
 }
 
-/// Reconcile, persist before publish, publish every event of the outbox as
-/// `evt.watcher.stall.v2`, and take out what the hub has. A stall that does not pass the
-/// contract is an error: it is not recorded, and its incident stays as it was.
-pub async fn publish_stalls(
-    hub: &dyn Hub,
-    ledger: &mut Ledger,
-    revision: Revision,
-    stalls: &[Stall],
-    now: DateTime<Utc>,
-    force_save: bool,
-) -> Result<usize, HubError> {
-    publish_scoped(hub, ledger, revision, stalls, now, force_save, |_| true).await
+/// The ledger for a new round, once what an earlier round still owes is published.
+pub(crate) async fn open(hub: &dyn Hub) -> Result<(Ledger, Revision), HubError> {
+    let (mut ledger, mut revision) = load(hub).await?;
+    drain(hub, &mut ledger, &mut revision, hub.clock().now()).await?;
+    Ok((ledger, revision))
 }
 
-pub(crate) async fn publish_scoped(
+/// Publish every event of the outbox as `evt.watcher.stall.v2`, and take out what the hub
+/// has. An error is the first of those that stay owed.
+async fn drain(
     hub: &dyn Hub,
     ledger: &mut Ledger,
-    mut revision: Revision,
-    stalls: &[Stall],
+    revision: &mut Revision,
     now: DateTime<Utc>,
-    force_save: bool,
-    in_scope: impl Fn(&str) -> bool,
 ) -> Result<usize, HubError> {
-    let (valid, invalid): (Vec<&Stall>, Vec<&Stall>) = stalls
-        .iter()
-        .partition(|stall| schema::accepts(STALL, &stall.body));
-    let refused: BTreeSet<&str> = invalid.iter().map(|stall| stall.key.as_str()).collect();
-    let mut first_err = refused
-        .first()
-        .map(|key| HubError::Invalid(format!("{key}: invalid {STALL}")));
-    let reconciled =
-        ledger.reconcile_scoped(valid, now, |key| in_scope(key) && !refused.contains(key));
-    if (reconciled || force_save) && !(revision == Revision(0) && ledger.is_empty()) {
-        revision = save(hub, ledger, revision).await?;
-    }
     let stamp = utc_stamp(now);
     let mut published = 0;
+    let mut first_err = None;
     for pending in std::mem::take(&mut ledger.outbox) {
         match hub.publish(pending.draft()).await {
             Ok(_) => {
@@ -249,10 +269,54 @@ pub(crate) async fn publish_scoped(
         }
     }
     if published > 0 {
-        let _ = save(hub, ledger, revision).await?;
+        *revision = save(hub, ledger, *revision).await?;
     }
-    match first_err {
-        Some(e) => Err(e),
+    first_err.map_or(Ok(published), Err)
+}
+
+/// Publish what is owed, then reconcile, persist before publish, and publish what is new. A
+/// stall that does not pass the contract is an error: it is not recorded, and its incident
+/// stays as it was.
+pub async fn publish_stalls(
+    hub: &dyn Hub,
+    ledger: &mut Ledger,
+    revision: Revision,
+    stalls: &[Stall],
+    now: DateTime<Utc>,
+    force_save: bool,
+) -> Result<usize, HubError> {
+    publish_scoped(hub, ledger, revision, stalls, now, force_save, |_| true).await
+}
+
+pub(crate) async fn publish_scoped(
+    hub: &dyn Hub,
+    ledger: &mut Ledger,
+    mut revision: Revision,
+    stalls: &[Stall],
+    now: DateTime<Utc>,
+    mut force_save: bool,
+    in_scope: impl Fn(&str) -> bool,
+) -> Result<usize, HubError> {
+    let (valid, invalid): (Vec<&Stall>, Vec<&Stall>) = stalls
+        .iter()
+        .partition(|stall| schema::accepts(STALL, &stall.body));
+    let refused: BTreeSet<&str> = invalid.iter().map(|stall| stall.key.as_str()).collect();
+    let mut published = drain(hub, ledger, &mut revision, now).await?;
+    loop {
+        let (changed, more) = ledger.reconcile_scoped(valid.iter().copied(), now, |key| {
+            in_scope(key) && !refused.contains(key)
+        });
+        if (changed || force_save) && !(revision == Revision(0) && ledger.is_empty()) {
+            revision = save(hub, ledger, revision).await?;
+        }
+        force_save = false;
+        published += drain(hub, ledger, &mut revision, now).await?;
+        if !more {
+            break;
+        }
+    }
+    match refused.first() {
+        Some(key) => Err(HubError::Invalid(format!("{key}: invalid {STALL}"))),
         None => Ok(published),
     }
 }

@@ -22,7 +22,8 @@ A stopped scheduler sends no tick. So the watcher keeps a deadline on
 `doc.scheduler.heartbeat`: its `at` plus `stall_limits.scheduler_stale`, armed again by
 each revision of the heartbeat or the rules (`src/heartbeat.rs`). No tick and no write of
 another unit is needed. A fresh heartbeat clears the incident at once. Where there is no
-heartbeat, the limit counts from when the watcher first missed it.
+heartbeat, the limit counts from when the watcher first missed it, also for a tick and for
+`watcher check`.
 This is a time-out inside a part and no timed job (hgl-ai#999, Q3, option a).
 
 ## The ledger
@@ -31,6 +32,15 @@ This is a time-out inside a part and no timed job (hgl-ai#999, Q3, option a).
 its id, from before it is published until the hub has it. After a crash the same event
 goes out under the same id, also where its condition has cleared or changed by then. The
 hub keeps one event for an id for a day.
+
+What is owed goes out before a round reads the rules or writes anything new. The new
+events of one write take at most a quarter of the largest document, but for a single
+larger one; the others follow in the same round.
+
+A ledger from before the outbox has the id of an unconfirmed event and not its body. While
+the condition is unchanged, the event goes out under that id. Where it has changed or
+cleared at the first round after the upgrade, the body cannot be had again: a changed
+condition is a new event, and the old id is given up.
 
 ## Ways out
 

@@ -177,11 +177,14 @@ async fn live_tick_stalls_dedup_restart_raised_limits_and_cli() {
         "watcher check must not write the ledger"
     );
 
-    // Both spellings of health read the hub and pass.
-    for args in [&["health"][..], &["watcher", "health"]] {
+    // Both spellings of health read the hub, pass and print the same.
+    let [bare, grouped] = [&["health"][..], &["watcher", "health"]].map(|args| {
         let health = command().args(args).output().unwrap();
         assert!(health.status.success(), "{health:?}");
-    }
+        String::from_utf8(health.stdout).unwrap()
+    });
+    assert!(bare.contains("ledger"), "{bare}");
+    assert_eq!(bare, grouped);
 
     let mut stalls_stream = state_hub
         .consume("watch-test", &["evt.watcher.stall".to_owned()])
