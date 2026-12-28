@@ -12,6 +12,10 @@ use std::{
 const OLD: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a.20261218-161000-2b3c4d";
 const NEW: &str = "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b.20261219-161000-2b3c4d";
 
+/// The lock in the agent's settings. A service takes few characters in its path, and the
+/// directory of a test can have others, so the note beside it is played: [`Played::note`].
+const LOCK: &str = "/played/agent.lock";
+
 /// A hub's host with one unit staged and its protected directory. Its systemd and its helper
 /// do what they are told until the run is cut off.
 struct Played {
@@ -164,6 +168,11 @@ impl Io for Played {
             _ => panic!("{verb}"),
         })
     }
+
+    fn noted(&self, path: &Path) -> bool {
+        assert_eq!(path, Path::new(&format!("{LOCK}.rolling")));
+        there(self.note())
+    }
 }
 
 #[derive(PartialEq)]
@@ -253,7 +262,8 @@ impl Played {
     /// The single service runs the program that root installed.
     fn new(name: &'static str) -> Self {
         let new = Self {
-            dir: OwnedDir::new("move").unwrap(),
+            // As in a task's directory (hgl-ai#6570).
+            dir: OwnedDir::new("repo#1-move").unwrap(),
             name,
             apps: match name {
                 ALONE => vec![ALONE, AGENT],
@@ -323,7 +333,9 @@ impl Played {
     }
     /// The agent's settings.
     fn agent(&self, more: &str) {
-        let lock = self.lock();
+        self.agent_with(LOCK, more);
+    }
+    fn agent_with(&self, lock: &str, more: &str) {
         let text = format!("[deploy.agent]\nlock={lock:?}\n{more}");
         put(self.base().join(format!("services/{AGENT}.toml")), &text);
     }
@@ -336,8 +348,9 @@ impl Played {
     fn top(&self) -> PathBuf {
         self.dir.path().canonicalize().unwrap()
     }
-    fn lock(&self) -> PathBuf {
-        self.top().join("agent.lock")
+    /// Where the agent's note of an order is here.
+    fn note(&self) -> PathBuf {
+        self.top().join("agent.lock.rolling")
     }
     fn home(&self) -> PathBuf {
         self.top().join("svc")
@@ -725,6 +738,17 @@ fn a_pair_that_was_stopped_starts_with_the_version_that_it_has() {
     assert_eq!(host.program(), ["two"]);
 }
 
+#[test]
+fn a_lock_with_a_character_that_a_service_cannot_take_is_refused() {
+    let host = Played::new(ALONE);
+    for lock in ["/repo#1/agent.lock", "/a b/agent.lock", "agent.lock"] {
+        host.agent_with(lock, "");
+        let why = host.go(Side::Slot, None).unwrap_err().to_string();
+        assert!(why.contains("that a service cannot take"), "{lock}: {why}");
+        assert!(host.all(Side::Single));
+    }
+}
+
 /// The agent can still write it, or has to end it, whatever its settings say.
 #[test]
 fn deploy_does_not_move_while_its_agent_has_an_order_for_it() {
@@ -733,7 +757,7 @@ fn deploy_does_not_move_while_its_agent_has_an_order_for_it() {
         if to == Side::Single {
             host.go(Side::Slot, None).unwrap();
         }
-        let note = host.lock().with_extension("lock.rolling");
+        let note = host.note();
         put(note.clone(), NEW);
         for units in ["", "[deploy.agent.units.deploy]\n"] {
             host.agent(units);
@@ -766,7 +790,7 @@ fn deploy_does_not_move_while_its_agent_has_an_order_for_it() {
     }
     // The order is deploy's alone, and an agent that is down reads them at its start.
     let host = Played::new("lander");
-    put(host.lock().with_extension("lock.rolling"), NEW);
+    put(host.note(), NEW);
     host.simulation.since.set("");
     host.go(Side::Slot, None).unwrap();
     assert!(host.all(Side::Slot));

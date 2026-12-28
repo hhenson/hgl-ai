@@ -304,6 +304,10 @@ pub trait Io {
     fn control(&self, args: &[&str], limit: Option<Duration>) -> Result<String>;
     /// A verb of the unit's helper, as root.
     fn helper(&self, unit: &Unit, verb: &str) -> Result<String>;
+    /// Whether deploy's agent has its note of an order at `path`.
+    fn noted(&self, path: &Path) -> bool {
+        there(path.into())
+    }
 }
 
 pub struct Real<'a>(pub &'a Path);
@@ -578,13 +582,13 @@ impl Unit {
     /// Deploy's own order is open until its agent has removed the note beside its lock, also
     /// while the helper says `installed`. Only an agent that has the unit can end it, so this
     /// comes before what `unserved` asks for.
-    fn no_order(&self, host: &Host) -> Result<()> {
+    fn no_order(&self, host: &Host, io: &impl Io) -> Result<()> {
         let Some(lock) = lock(host)?.filter(|_| self.name == ALONE) else {
             return Ok(());
         };
         let note = format!("{lock}.rolling");
         ensure!(
-            !there(note.clone().into()),
+            !io.noted(Path::new(&note)),
             "an order for {ALONE} is open: {note} is there. Leave {ALONE} in the agent's settings \
              until it has ended (hgl-ai deploy status). One that is broken: repair it, then \
              hgl-ai deploy override end"
@@ -943,7 +947,7 @@ pub fn switch(
         "a release is COMMIT.BUILD, 40 hex digits and the builder's ID of the build"
     );
     let unit = Unit::open(root, host, name)?;
-    unit.no_order(host)?;
+    unit.no_order(host, io)?;
     let limits = host.limits().pair;
     report!("{name}: {}", limits.shown());
     let home = &host.home;
@@ -1104,7 +1108,7 @@ pub fn back(root: &Path, host: &mut Host, name: &str, io: &impl Io) -> Result<()
     // Its files go last, so what is left of them is a way back that was cut off.
     let left = |app: &&str| there(unit_dir(&host.home).join(slot(app, SLOTS[0])));
     ensure!(unit.apps.iter().any(left), "{name} is no pair here");
-    unit.no_order(host)?;
+    unit.no_order(host, io)?;
     unit.unserved(host, io, "first")?;
     let now = unit.selected(io)?;
     let limits = host.limits().pair;
