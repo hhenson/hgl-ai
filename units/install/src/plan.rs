@@ -158,10 +158,10 @@ pub fn check_app(home: &Path, managed: &Managed, role: &str, staged: bool) -> Re
     let name = format!("hgl-v3-{role}.service");
     let path = units.join(&name);
     ensure!(
-        managed.read(&path)?.as_ref() == Some(&application(role))
-            && !present(&path.with_extension("service.d"))?,
+        managed.read(&path)?.as_ref() == Some(&application(role)),
         "application definition drift"
     );
+    crate::weight::drop_ins(&path)?;
     let wants = units.join("default.target.wants");
     if present(&wants)? {
         managed.dir(&wants)?;
@@ -1010,10 +1010,7 @@ impl Plan {
             if regular(&log, p.uid)? {
                 ensure!(existing.is_some(), "log collision");
             }
-            ensure!(
-                !present(&unit.with_extension("service.d"))?,
-                "unit overrides present"
-            );
+            crate::weight::drop_ins(&unit)?;
             if let Some(text) = managed.read(&unit)? {
                 ensure!(existing.is_some() && text == wanted, "unit collision");
             } else {

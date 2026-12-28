@@ -532,6 +532,12 @@ when (#3904). Its contract has the fields, the words and their order.
 account: a sign-out, the hold, the limits and the usage. The picker refuses
 where it gives anything, and the document states what ends last of it.
 
+A guard's limit of scope `all` counts for every model of its login, and one of a
+narrower scope for the guard's `model` alone (#6621). So the lowest stop of
+scope `all` holds the whole account. A model with a guard of its own keeps to
+that one's `max_age_s`, and one without takes that of the guards whose `all`
+limit it is under.
+
 A watcher (`src/accounts.rs`) writes the document beside the decisions, and only
 when it says something else. It looks when the rules, a reading, a seat's
 bindings, the pool, the list of sign-outs and spent turns or that of open binds

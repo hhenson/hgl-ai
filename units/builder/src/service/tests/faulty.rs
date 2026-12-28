@@ -188,7 +188,11 @@ impl Hub for Faulty {
             _ => Err(away("watch", name)),
         }
     }
+    /// The relay of a turn has none.
     async fn doc_hold(&self, prefix: &str) -> Result<hgl_ai_kit::Held> {
+        if self.turn {
+            return Err(HubError::Invalid(format!("hold {prefix}")));
+        }
         self.hub.doc_hold(prefix).await
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {

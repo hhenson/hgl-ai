@@ -834,7 +834,8 @@ mod tests {
              slice_wait = \"5s\"\n\
              socket_calls = 64\n\
              census_limit = \"0\"\n\
-             census_retries = 4\n",
+             census_retries = 4\n\
+             author_cpu_weight = 40\n",
         )
         .unwrap();
         let valid = check_settings(Some(&file));
@@ -853,6 +854,7 @@ mod tests {
             "socket_calls=64",
             "census_limit=0",
             "census_retries=4",
+            "author_cpu_weight=40",
         ] {
             assert!(d.contains(expected), "missing {expected} in {d}");
         }
@@ -869,6 +871,7 @@ mod tests {
             ("socket_calls = 0", ""),
             ("census_limit = \"secret-census\"", "secret-census"),
             ("census_retries = -1", ""),
+            ("author_cpu_weight = 10001", "10001"),
         ] {
             std::fs::write(&file, format!("[cap]\n{bad}\n")).unwrap();
             let check = check_settings(Some(&file));

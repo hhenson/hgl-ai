@@ -3,6 +3,7 @@ fn other(s: &str) -> Error {
     anyhow::anyhow!("{s}")
 }
 use rustix::fs::{Mode, OFlags, mkdirat, openat};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -32,6 +33,20 @@ pub(super) fn directory(path: &Path, create: bool) -> Result<File> {
     Ok(dir)
 }
 
+/// Open the entry `name` of `parent` to read it: never through a link, and without a wait
+/// where it is a pipe. The caller checks what it is and whose.
+pub(super) fn open_at(parent: &File, name: &OsStr) -> rustix::io::Result<File> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    openat(parent, name, flags, Mode::empty()).map(File::from)
+}
+
+/// All of `file`, or `None` if it has more than `limit` bytes.
+pub(super) fn read_bounded(file: File, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= limit).then_some(bytes))
+}
+
 pub(super) fn read_private(file: File, limit: u64) -> Result<Vec<u8>> {
     let invalid = || other("invalid private stack file (expected mode 0600)");
     let m = file.metadata().map_err(|_| invalid())?;
@@ -43,14 +58,8 @@ pub(super) fn read_private(file: File, limit: u64) -> Result<Vec<u8>> {
     {
         return Err(invalid());
     }
-    let mut bytes = Vec::new();
-    file.take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| invalid())?;
-    if bytes.is_empty() || bytes.len() as u64 > limit {
-        return Err(invalid());
-    }
-    Ok(bytes)
+    let bytes = read_bounded(file, limit).map_err(|_| invalid())?;
+    bytes.filter(|b| !b.is_empty()).ok_or_else(invalid)
 }
 
 pub(super) fn child_dir(parent: &File, name: &str, create: bool) -> Result<File> {
@@ -79,14 +88,8 @@ pub(super) fn child_dir(parent: &File, name: &str, create: bool) -> Result<File>
 }
 
 pub(super) fn read_at(parent: &File, name: &str, limit: u64) -> Result<Vec<u8>> {
-    let file = openat(
-        parent,
-        name,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    )
-    .map_err(|_| other("missing stack CLI file"))?;
-    read_private(file.into(), limit)
+    let file = open_at(parent, name.as_ref()).map_err(|_| other("missing stack CLI file"))?;
+    read_private(file, limit)
 }
 
 // Closing the last local descriptor is insufficient if a simultaneous

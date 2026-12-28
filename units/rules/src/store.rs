@@ -168,8 +168,15 @@ pub(crate) fn receipt(id: &str) -> String {
     format!("doc.rules.request.{:x}", Sha256::digest(id.as_bytes()))
 }
 
-fn changed(rev: Revision) -> Value {
-    json!({"state":"changed","revision":rev})
+// The warnings are for the asker alone. The journal has no copy, so they cost an edit
+// none of its room, and whoever finishes a plan works out the same ones.
+fn answer(state: &str, rev: Revision, document: &Value, keys: &Value) -> Value {
+    let mut result = json!({"state":state,"revision":rev});
+    let warnings = validate::warnings(document, keys);
+    if !warnings.is_empty() {
+        result["warnings"] = json!(warnings);
+    }
+    result
 }
 
 fn decision_line(event: &Value, verb: &str, revision: Revision) -> String {
@@ -187,7 +194,7 @@ fn decision_line(event: &Value, verb: &str, revision: Revision) -> String {
 
 // After any stop the journal still names the same base and complete result.
 // Another helper can have finished the plan and advanced the journal.
-async fn finish(h: &dyn Hub, claim: Revision, plan: Plan) -> Result<Option<Revision>> {
+async fn finish(h: &dyn Hub, claim: Revision, plan: Plan) -> Result<Option<Value>> {
     let old = h.doc_get(RULES).await?;
     let current = old.as_ref().map_or(Revision(0), |d| d.revision);
     let revision = if current == plan.base {
@@ -231,16 +238,19 @@ async fn finish(h: &dyn Hub, claim: Revision, plan: Plan) -> Result<Option<Revis
         h.publish(Draft::new("evt.rules.changed", event.clone()).id(id))
             .await?;
     }
+    let mut result = json!({"state":"changed","revision":revision});
+    // An expiry or a recovery has no asker to warn.
     if let Some(id) = event["request"].as_str() {
+        result = answer("changed", revision, &plan.document, &event["keys"]);
         once(
             h,
             &receipt(id),
-            json!({"fingerprint":plan.fingerprint,"result":changed(revision)}),
+            json!({"fingerprint":plan.fingerprint,"result":result}),
         )
         .await?;
     }
     release(h, claim, revision).await?;
-    Ok(Some(revision))
+    Ok(Some(result))
 }
 
 async fn release(h: &dyn Hub, claim: Revision, revision: Revision) -> Result<()> {
@@ -527,7 +537,7 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
             && !legacy
             && plan.document == old
         {
-            let result = json!({"state":"unchanged","revision":base});
+            let result = answer("unchanged", base, &plan.document, &plan.event["keys"]);
             if let Some(reply) = remember(
                 h,
                 journal.as_ref(),
@@ -564,8 +574,8 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
         let Some(claim) = cas(h, JOURNAL, entry, journal.as_ref()).await? else {
             continue;
         };
-        if let Some(rev) = finish(h, claim, plan).await? {
-            return Ok(Reply::value(changed(rev)));
+        if let Some(result) = finish(h, claim, plan).await? {
+            return Ok(Reply::value(result));
         }
     }
     Err(Contended.into())

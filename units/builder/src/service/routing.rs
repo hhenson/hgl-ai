@@ -279,7 +279,8 @@ impl Worker {
         let Some(required) = packages[platform].as_object() else {
             return Ok(false);
         };
-        let rows = records(h).await?;
+        let history = self.history(h).await?;
+        let rows = values(&history);
         Ok(required.iter().all(|(unit, version)| {
             let version = version.as_str();
             version.is_some_and(|version| self.package(&rows, r, unit, version).is_some())
@@ -477,7 +478,8 @@ impl Worker {
         // Only a choice among several candidates needs the saved load
         // and slot history. In particular, named validation is local.
         if rows.len() > 1 || b["unit"] == "release" {
-            let saved = records(h).await?;
+            let history = self.history(h).await?;
+            let saved = values(&history);
             let none = BTreeSet::new();
             // A release is packed where its inputs are. Do not start one that
             // must fail while the only builder with all of them is away.
@@ -548,15 +550,15 @@ impl Worker {
                 let Some(row) = rows.iter_mut().find(|row| r["host"] == row.label) else {
                     continue;
                 };
-                if pending(&r) {
+                if pending(r) {
                     row.busy = row.busy.saturating_add(1);
                 }
                 if r["gone"] != true
-                    && (pending(&r) || judged(&r))
+                    && (pending(r) || judged(r))
                     && let (Some(repo), Some(head)) = (r["repo"].as_str(), r["head"].as_str())
                 {
                     row.change_slots
-                        .push(ChangeSlot::of(repo, task_issue(&r).unwrap_or(0), head));
+                        .push(ChangeSlot::of(repo, task_issue(r).unwrap_or(0), head));
                 }
             }
             if rows.len() > 1 {
@@ -624,7 +626,7 @@ impl Worker {
         &self,
         b: &Value,
         rows: &mut Vec<BuilderRecord>,
-        saved: &[Value],
+        saved: &[&Value],
         packages: &Value,
         coming: &BTreeSet<String>,
         affinity: bool,
@@ -653,7 +655,7 @@ impl Worker {
                 }
                 if required
                     .is_none_or(|m| v["version"].is_string() && m.get(unit) == Some(&v["version"]))
-                    && package_available(saved.iter(), v, b, &row.label, os, arch)
+                    && package_available(saved.iter().copied(), v, b, &row.label, os, arch)
                     && (if row.label == self.lane.cfg.host {
                         self.has_package(work(v))
                     } else {
