@@ -1027,3 +1027,77 @@ fn ready_checks_only_resolutions_shorter_than_both_parents() {
     let asked = f.turn(&assign());
     assert!(find(&asked, "req.builder.run").is_some(), "{asked}");
 }
+
+#[test]
+fn ready_remarks_when_main_may_have_renamed_a_shortened_file() {
+    let f = Fixture::new();
+    let lines = |last| {
+        (2..=last)
+            .map(|n| format!("Page line {n:03}\n"))
+            .collect::<String>()
+    };
+    f.shared(&[("page", &format!("Base title\n{}", lines(200)))]);
+    f.commit_files(&[("page", &format!("Branch title\n{}", lines(200)))]);
+    let branch = f.head();
+    let other = f.root.join("other");
+    f.git
+        .run(&f.root, ["clone", "-q", "forge.git", "other"])
+        .unwrap();
+    fs::remove_file(other.join("page")).unwrap();
+    fs::write(other.join("moved"), format!("Base title\n{}", lines(80))).unwrap();
+    f.git.run(&other, ["add", "--all"]).unwrap();
+    f.git
+        .run(&other, ["commit", "-qm", "rename and shorten on main"])
+        .unwrap();
+    f.git
+        .run(&other, ["push", "-q", "origin", "HEAD:main"])
+        .unwrap();
+    f.at(&["fetch", "-q", "origin", "main"]);
+    let main = f.at(&["rev-parse", "FETCH_HEAD"]);
+    fs::remove_file(f.src.join("page")).unwrap();
+    fs::write(f.src.join("moved"), format!("Base title\n{}", lines(40))).unwrap();
+    push_resolution(&f, &branch, main.trim());
+    f.model(READY);
+    assert_ready_remark(&f, &f.turn(&assign()), "file correspondence is unclear");
+}
+
+#[test]
+fn an_oversized_blob_does_not_hide_loss_in_the_next_file() {
+    let f = Fixture::new();
+    let large = "x".repeat(8 * 1024 * 1024);
+    let tail: String = (2..=30).map(|n| format!("Page line {n:03}\n")).collect();
+    f.shared(&[
+        ("a-large", &format!("Base title\n{large}\n")),
+        ("z-page", &format!("Base title\n{tail}")),
+    ]);
+    f.commit_files(&[
+        ("a-large", &format!("Branch title\n{large}\n")),
+        ("z-page", &format!("Branch title\n{tail}")),
+    ]);
+    let branch = f.head();
+    let main = f.land(&[
+        ("a-large", &format!("Main title\n{large}\n")),
+        ("z-page", &format!("Main title\n{tail}")),
+    ]);
+    f.at(&["fetch", "-q", "origin", "main"]);
+    fs::write(f.src.join("a-large"), "Main title\n").unwrap();
+    fs::write(f.src.join("z-page"), "Main title\n").unwrap();
+    let merge = push_resolution(&f, &branch, &main);
+    f.model(READY);
+    let refused = f.turn(&assign());
+    let why = refused["failure"]["why"].as_str().unwrap();
+    assert!(
+        why.contains("z-page") && why.contains("lost 29 lines"),
+        "{why}"
+    );
+
+    let declaration =
+        format!("Intentional merge deletion {merge} \"z-page\": Retire the old page.");
+    f.model(&format!(
+        "hgl-ai note send --kind ready --headline 'Retire the old page.' --body '{declaration}'"
+    ));
+    let mut again = assign();
+    again["turn_id"] = LATER.into();
+    let asked = f.turn(&again);
+    assert_ready_remark(&f, &asked, "a-large\" skipped: Git output exceeds");
+}

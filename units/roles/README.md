@@ -330,8 +330,9 @@ declaration from the refusal into the Ready body and give the reason. Use one
 `Intentional merge deletion MERGE "PATH": REASON` line per file and merge.
 
 Ready records a remark when the check cannot determine loss, for example when
-there are multiple merge bases or a file may have been renamed without a
-match. A pin turn that finds definite excess loss reports the pushed head to
+there are multiple merge bases, a file may have been renamed without a
+match, or a Git comparison exceeds 8 MiB of output. A skipped comparison
+leaves independent files and merges eligible for checking. A pin turn that finds definite excess loss reports the pushed head to
 the controller so an implementor can inspect it and submit Ready.
 
 The role reads `platforms` of `units/UNIT/unit.toml` as data and runs

@@ -1379,8 +1379,10 @@ async fn pin_turn(
                 let mut about = j.task();
                 about["head"] = end["head"].clone();
                 let text = format!(
-                    "[{}] Pins pushed and Ready blocked. Assign an implementor to inspect the merge and submit Ready with an explanation if the deletion is intended. {}",
+                    "[{}] Pins pushed at {} on {} and Ready blocked. Assign an implementor to inspect the merge and submit Ready with an explanation if the deletion is intended. {}",
                     j.role,
+                    end["head"].as_str().unwrap_or_default(),
+                    ck.file.branch.as_deref().unwrap_or_default(),
                     single_line(&why.to_string(), 1024)
                 );
                 result["outcome"] = "blocked".into();

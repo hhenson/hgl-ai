@@ -83,135 +83,193 @@ impl Trees {
             if !mainline.contains(main) {
                 continue;
             }
-            let resolved = self.merge_changes(main, merge).await?;
-            if resolved.is_empty() {
-                continue;
+            if let Err(why) = self
+                .check_merge(merge, branch, main, author, limit, remarks)
+                .await
+            {
+                if why.is::<Loss>() {
+                    return Err(why);
+                }
+                remark(remarks, format!("merge {merge} skipped: {why}"));
             }
-            let bases = self.scan(&["merge-base", "--all", branch, main]).await?;
-            let mut bases = bases.lines();
-            let Some(base) = bases.next().filter(|_| bases.next().is_none()) else {
-                remark(remarks, format!("merge {merge} has no unique merge base"));
+        }
+        Ok(())
+    }
+
+    async fn check_merge(
+        &self,
+        merge: &str,
+        branch: &str,
+        main: &str,
+        author: &str,
+        limit: u64,
+        remarks: &mut Vec<String>,
+    ) -> Result<()> {
+        let resolved = self.merge_changes(main, merge).await?;
+        if resolved.is_empty() {
+            return Ok(());
+        }
+        let bases = self.scan(&["merge-base", "--all", branch, main]).await?;
+        let mut bases = bases.lines();
+        let Some(base) = bases.next().filter(|_| bases.next().is_none()) else {
+            remark(remarks, format!("merge {merge} has no unique merge base"));
+            return Ok(());
+        };
+        let conflicts = match self.merge_conflicts(branch, main).await {
+            Ok(paths) => paths,
+            Err(why) => {
+                remark(
+                    remarks,
+                    format!("merge {merge}, conflict replay skipped: {why}"),
+                );
+                BTreeSet::new()
+            }
+        };
+        let on_main = self.merge_changes(base, main).await?;
+        let on_branch = self.merge_changes(base, branch).await?;
+        let branch_added = on_branch
+            .values()
+            .any(|change| change.before.is_none() && change.after.is_some());
+        let resolved_added = resolved
+            .values()
+            .any(|change| change.before.is_none() && change.after.is_some());
+        let main_removed = on_main.iter().any(|(path, change)| {
+            change.path.is_none() && (on_branch.contains_key(path) || involves(&conflicts, path))
+        });
+        // Follow each base path to main and each main path to the resolution.
+        let main_paths: BTreeMap<_, _> = on_main
+            .iter()
+            .filter_map(|(old, change)| change.path.as_ref().map(|p| (p, old)))
+            .collect();
+        for (path, change) in &resolved {
+            let old = main_paths.get(path).copied().unwrap_or(path);
+            let branch_edit = on_branch.get(old);
+            let main_edit = on_main
+                .get(old)
+                .filter(|edit| edit.path.as_ref() == Some(path));
+            let Some(main_blob) = &change.before else {
                 continue;
             };
-            let conflicts = self.merge_conflicts(branch, main).await?;
-            let on_main = self.merge_changes(base, main).await?;
-            let on_branch = self.merge_changes(base, branch).await?;
-            let branch_added = on_branch
-                .values()
-                .any(|change| change.before.is_none() && change.after.is_some());
-            let resolved_added = resolved
-                .values()
-                .any(|change| change.before.is_none() && change.after.is_some());
-            let main_added = on_main
-                .values()
-                .any(|change| change.before.is_none() && change.after.is_some());
-            // Follow each base path to main and each main path to the resolution.
-            let main_paths: BTreeMap<_, _> = on_main
-                .iter()
-                .filter_map(|(old, change)| change.path.as_ref().map(|p| (p, old)))
-                .collect();
-            for (path, change) in &resolved {
-                let old = main_paths.get(path).copied().unwrap_or(path);
-                let branch_edit = on_branch.get(old);
-                let main_edit = on_main
-                    .get(old)
-                    .filter(|edit| edit.path.as_ref() == Some(path));
-                if !(main_edit.is_some() && branch_edit.is_some()
-                    || involves(&conflicts, path)
-                    || involves(&conflicts, old)
-                    || change
-                        .path
-                        .as_ref()
-                        .is_some_and(|p| involves(&conflicts, p)))
-                {
-                    continue;
+            let path_label = path_label(path);
+            let unresolved = change.path.is_none() && resolved_added
+                || branch_edit.is_some_and(|edit| edit.path.is_none()) && branch_added
+                || main_edit.is_some_and(|edit| edit.before.is_none()) && main_removed;
+            if unresolved {
+                remark(
+                    remarks,
+                    format!("merge {merge}, {path_label}: file correspondence is unclear"),
+                );
+                continue;
+            }
+            if !(main_edit.is_some() && branch_edit.is_some()
+                || involves(&conflicts, path)
+                || involves(&conflicts, old)
+                || change
+                    .path
+                    .as_ref()
+                    .is_some_and(|p| involves(&conflicts, p)))
+            {
+                continue;
+            }
+            let base_blob = main_edit.map_or(Some(main_blob), |edit| edit.before.as_ref());
+            let branch_blob = branch_edit.map_or(base_blob, |edit| edit.after.as_ref());
+            let Some(branch_blob) = branch_blob else {
+                continue;
+            };
+            let file = FileComparison {
+                main: main_blob,
+                branch: branch_blob,
+                base: base_blob,
+                resolution: change.after.as_ref(),
+            };
+            if let Err(why) = self
+                .check_file(file, merge, &path_label, author, limit, remarks)
+                .await
+            {
+                if why.is::<Loss>() {
+                    return Err(why);
                 }
-                let Some(main_blob) = &change.before else {
-                    continue;
-                };
-                let path_label = path_label(path);
-                let unresolved = change.path.is_none() && resolved_added
-                    || branch_edit.is_some_and(|edit| edit.path.is_none()) && branch_added
-                    || main_edit.is_some_and(|edit| edit.before.is_none())
-                        && main_added
-                        && on_main.values().any(|edit| edit.path.is_none());
-                if unresolved {
-                    remark(
-                        remarks,
-                        format!("merge {merge}, {path_label}: file correspondence is unclear"),
-                    );
-                    continue;
-                }
-                let base_blob = main_edit.map_or(Some(main_blob), |edit| edit.before.as_ref());
-                let branch_blob = branch_edit.map_or(base_blob, |edit| edit.after.as_ref());
-                let Some(branch_blob) = branch_blob else {
-                    continue;
-                };
-                let main_lines = self.text_lines(Some(main_blob)).await?;
-                let branch_lines = self.text_lines(Some(branch_blob)).await?;
-                let resolved_lines = self.text_lines(change.after.as_ref()).await?;
-                let (Some(main_lines), Some(branch_lines)) = (main_lines, branch_lines) else {
-                    remark(
-                        remarks,
-                        format!("merge {merge}, {path_label}: a parent file is binary"),
-                    );
-                    continue;
-                };
-                if resolved_lines.unwrap_or(0) >= main_lines.min(branch_lines) {
-                    continue;
-                }
-                let resolved_diff = self
-                    .blob_edits(Some(main_blob), change.after.as_ref())
-                    .await?;
-                if resolved_diff.iter().all(|edit| edit.old_len == 0) {
-                    continue;
-                }
-                let to_base = self.blob_edits(Some(main_blob), base_blob).await?;
-                let branch_diff = self.blob_edits(base_blob, Some(branch_blob)).await?;
-                let (count, first) = lost_lines(&resolved_diff, &to_base, &branch_diff);
-                let declaration = format!("Intentional merge deletion {merge} {path_label}:");
-                if count > limit
-                    && !author.lines().any(|line| {
-                        line.strip_prefix(&declaration)
-                            .is_some_and(|reason| !reason.trim().is_empty())
-                    })
-                {
-                    let first = first.context("a merge loss has no first line")?;
-                    let blob = self.blob(main_blob).await?;
-                    let sample = blob
-                        .split(|b| *b == b'\n')
-                        .nth(first as usize - 1)
-                        .unwrap_or_default();
-                    let sample = crate::redact::single_line(&String::from_utf8_lossy(sample), 80);
-                    return Err(Loss { detail: format!(
+                remark(
+                    remarks,
+                    format!("merge {merge}, {path_label} skipped: {why}"),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn check_file(
+        &self,
+        file: FileComparison<'_>,
+        merge: &str,
+        path_label: &str,
+        author: &str,
+        limit: u64,
+        remarks: &mut Vec<String>,
+    ) -> Result<()> {
+        let FileComparison {
+            main: main_blob,
+            branch: branch_blob,
+            base: base_blob,
+            resolution,
+        } = file;
+        let main_lines = self.text_lines(Some(main_blob)).await?;
+        let branch_lines = self.text_lines(Some(branch_blob)).await?;
+        let resolved_lines = self.text_lines(resolution).await?;
+        let (Some(main_lines), Some(branch_lines)) = (main_lines, branch_lines) else {
+            remark(
+                remarks,
+                format!("merge {merge}, {path_label}: a parent file is binary"),
+            );
+            return Ok(());
+        };
+        if resolved_lines.unwrap_or(0) >= main_lines.min(branch_lines) {
+            return Ok(());
+        }
+        let resolved_diff = self.blob_edits(Some(main_blob), resolution).await?;
+        if resolved_diff.iter().all(|edit| edit.old_len == 0) {
+            return Ok(());
+        }
+        let to_base = self.blob_edits(Some(main_blob), base_blob).await?;
+        let branch_diff = self.blob_edits(base_blob, Some(branch_blob)).await?;
+        let (count, first) = lost_lines(&resolved_diff, &to_base, &branch_diff);
+        let declaration = format!("Intentional merge deletion {merge} {path_label}:");
+        if count > limit
+            && !author.lines().any(|line| {
+                line.strip_prefix(&declaration)
+                    .is_some_and(|reason| !reason.trim().is_empty())
+            })
+        {
+            let first = first.context("a merge loss has no first line")?;
+            let blob = self.blob(main_blob).await?;
+            let sample = blob
+                .split(|b| *b == b'\n')
+                .nth(first as usize - 1)
+                .unwrap_or_default();
+            let sample = crate::redact::single_line(&String::from_utf8_lossy(sample), 80);
+            return Err(Loss { detail: format!(
                                 "Ready refused: {path_label} lost {count} lines from main in merge {merge} (limit {limit}, first lost main line {first}). If intended, include `{declaration} REASON` in the Ready body. First lost text: {sample}"
                             ) }.into());
-                }
-            }
         }
         Ok(())
     }
 
     async fn merge_changes(&self, from: &str, to: &str) -> Result<BTreeMap<Vec<u8>, Change>> {
         let out = self
-            .git
-            .stoppable_bytes(
-                &self.checkout,
-                [
-                    "--no-replace-objects",
-                    "diff-tree",
-                    "-r",
-                    "--raw",
-                    "--no-abbrev",
-                    "--find-renames",
-                    "-l1000",
-                    "--ignore-submodules=none",
-                    "-z",
-                    from,
-                    to,
-                    "--",
-                ],
-            )
+            .scan_bytes([
+                "--no-replace-objects",
+                "diff-tree",
+                "-r",
+                "--raw",
+                "--no-abbrev",
+                "--find-renames",
+                "-l1000",
+                "--ignore-submodules=none",
+                "-z",
+                from,
+                to,
+                "--",
+            ])
             .await?;
         let mut fields = crate::nul_paths(&out);
         let mut changes = BTreeMap::new();
@@ -247,8 +305,34 @@ impl Trees {
     async fn scan(&self, args: &[&str]) -> Result<String> {
         let mut argv = vec!["--no-replace-objects"];
         argv.extend_from_slice(args);
-        let bytes = self.git.stoppable_bytes(&self.checkout, argv).await?;
+        let bytes = self.scan_bytes(argv).await?;
         Ok(String::from_utf8(bytes)?)
+    }
+
+    async fn scan_output<'a>(
+        &self,
+        args: impl IntoIterator<Item = &'a str>,
+    ) -> Result<std::process::Output> {
+        const MAX_OUTPUT: usize = 8 * 1024 * 1024;
+        let out = self
+            .git
+            .stoppable_output(&self.checkout, args, None, Some(MAX_OUTPUT as u64 + 1))
+            .await?;
+        ensure!(
+            out.stdout.len() <= MAX_OUTPUT,
+            "Git output exceeds the {MAX_OUTPUT}-byte check limit"
+        );
+        Ok(out)
+    }
+
+    async fn scan_bytes<'a>(&self, args: impl IntoIterator<Item = &'a str>) -> Result<Vec<u8>> {
+        let out = self.scan_output(args).await?;
+        ensure!(
+            out.status.success(),
+            "Git comparison failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(out.stdout)
     }
 
     async fn merge_conflicts(&self, branch: &str, main: &str) -> Result<BTreeSet<Vec<u8>>> {
@@ -262,10 +346,7 @@ impl Trees {
             branch,
             main,
         ];
-        let out = self
-            .git
-            .stoppable_output(&self.checkout, args, None, None)
-            .await?;
+        let out = self.scan_output(args).await?;
         ensure!(
             matches!(out.status.code(), Some(0 | 1)),
             "cannot replay merge {branch} with main {main}: {}",
@@ -275,10 +356,7 @@ impl Trees {
     }
 
     async fn blob(&self, id: &str) -> Result<Vec<u8>> {
-        Ok(self
-            .git
-            .stoppable_bytes(&self.checkout, ["cat-file", "blob", id])
-            .await?)
+        self.scan_bytes(["cat-file", "blob", id]).await
     }
 
     async fn text_lines(&self, blob: Option<&String>) -> Result<Option<u64>> {
@@ -312,7 +390,7 @@ impl Trees {
                 to,
                 "--",
             ];
-            let patch = self.git.stoppable_bytes(&self.checkout, args).await?;
+            let patch = self.scan_bytes(args).await?;
             if !patch
                 .split(|b| *b == b'\n')
                 .any(|line| line.starts_with(b"Binary files "))
@@ -386,6 +464,13 @@ fn remark(remarks: &mut Vec<String>, text: String) {
         4 => remarks.push("Further merge loss remarks omitted.".into()),
         _ => {}
     }
+}
+
+struct FileComparison<'a> {
+    main: &'a String,
+    branch: &'a String,
+    base: Option<&'a String>,
+    resolution: Option<&'a String>,
 }
 
 struct Change {
