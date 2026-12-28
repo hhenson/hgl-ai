@@ -492,6 +492,23 @@ refusal names it too. For a run that waits for another one that is the other's.
   latest of these changes nothing, also when `unskip` gives it late (hgl-ai#4642).
 - `override skip MESSAGE` sets aside a message that the tester cannot get past.
 
+## Retrying failed programs in a packed step
+
+A packed runner can set `env = { HGL_AI_RETRY_PROGRAMS = "1" }` on
+its step in `tests.toml`. For a full attempt it runs all selected programs
+and emits one `hgl-test-program ["crate:program",false]` line per program
+that finished. The Boolean reports whether the program passed. Use unique,
+stable identifiers with up to 128 ASCII letters, digits, underscores,
+colons, dots or hyphens. End the log with `hgl-test-programs-complete N`,
+where `N` counts the selected programs, and exit nonzero for a failure.
+
+On an automatic retry the step receives the same command and settings
+with `HGL_AI_RETRY_PROGRAM_IDS` set to a JSON array of the failed
+identifiers. Run only that selection and return a nonzero exit as soon as
+one fails. A passing retry must report every selected program passing and
+end with their count. If the first report is incomplete, or the retry
+cannot establish a pass, the first failure remains available.
+
 ## Jobs for a test step
 
 Each host starts with `concurrency` slots (at least one). Set

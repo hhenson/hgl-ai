@@ -1000,6 +1000,79 @@ fn retry_republishes_the_running_step_with_one_attempt_budget() {
 }
 
 #[test]
+fn cargo_retry_dispatches_the_failed_target_and_keeps_the_result() {
+    use crate::driver::test_retry::{MODE, TARGETS};
+
+    let first = concat!(
+        r#"{"reason":"compiler-artifact","package_id":"path+file:///work#core@1.0.0","target":{"kind":["test"],"name":"lists"},"executable":"target/lists"}"#,
+        "\n",
+        r#"{"reason":"build-finished","success":true}"#,
+        "\nRunning tests/lists.rs (target/lists)\ntest result: FAILED.\n",
+        "error: test failed, to rerun pass `-p core --test lists`\n",
+    );
+    for second in [0, 101] {
+        let mut build = Build::new(&[("suite", &[])]);
+        build.recipe.steps[0].env.insert(MODE.into(), "1".into());
+        build.recipe.steps[0].parser = crate::recipe::ParserKind::Cargo;
+        let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+            let targets = step.env.iter().find(|(key, _)| key == TARGETS);
+            let exit = if log.with_file_name("suite@first.log").exists() {
+                assert_eq!(targets.map(|(_, v)| v.as_str()), Some("core:lists"));
+                second
+            } else {
+                assert!(targets.is_none());
+                std::fs::write(log, first).unwrap();
+                101
+            };
+            StepRun {
+                exit: Some(exit),
+                ..Default::default()
+            }
+        });
+        let run = build.run::<1>(&exec, &Cancel::default(), |_| {});
+        let row = &run.summary.steps[0];
+        assert_eq!(row.exit, Some(second));
+        assert_eq!(row.flaky, second == 0);
+        assert!(row.first_attempt.is_some());
+    }
+}
+
+#[test]
+fn compiler_gate_does_not_start_workspace_tests_after_a_list_failure() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for trigger in [
+        Trigger::PullRequest {
+            base: None,
+            full: true,
+        },
+        Trigger::ReleaseTag,
+        Trigger::Nightly,
+    ] {
+        let mut build = Build::from_recipe(super::compiler_recipe());
+        build.opts.gate = true;
+        build.opts.trigger = trigger;
+        let checked = AtomicBool::new(false);
+        let exec = Script(
+            |step: &StepSpec, _: &Path, _: &Cancel| match step.name.as_str() {
+                "check-lists" => {
+                    checked.store(true, Ordering::SeqCst);
+                    StepRun {
+                        exit: Some(1),
+                        ..Default::default()
+                    }
+                }
+                "test" | "test-full" => panic!("workspace tests started after a list failure"),
+                _ => pass(),
+            },
+        );
+        let done = build.run::<1>(&exec, &Cancel::default(), |_| {});
+        assert!(checked.load(Ordering::SeqCst));
+        assert_eq!(done.summary.status, BuildStatus::Fail);
+    }
+}
+
+#[test]
 fn gate_retries_before_fail_fast_and_keeps_both_logs() {
     use hgl_ai_proto::build::{VerdictValue, VerdictWord};
     use std::sync::atomic::{AtomicUsize, Ordering};

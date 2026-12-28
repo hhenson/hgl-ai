@@ -110,13 +110,16 @@ patterns = { error = ['^Diff in (?P<file>.+?):(?P<line>\d+):'] }
 # first steps. A checkout from before the command has none.
 [[step]]
 name = "check-lists"
-on = ["main", "pull-request", "workflow-dispatch"]
-run = '''
+run.default = '''
 set -e
 if [ ! -f crates/hgl_build_tool/src/list_checks.rs ]; then echo 'check-lists: this checkout has none'; exit 0; fi
 cargo run --locked -p hgl_build_tool -- check-lists --no-pins -- --message-format=json
 '''
-platforms = ["linux"]
+run.windows = '''
+if (!(Test-Path crates/hgl_build_tool/src/list_checks.rs)) { exit 0 }
+cargo run --locked -p hgl_build_tool -- check-lists --no-pins -- --message-format=json
+exit $LASTEXITCODE
+'''
 parallel_safe = true
 memory_per_job_mib = 448
 job_budget_mib = 5376
@@ -217,16 +220,41 @@ name = "test"
 on = ["main", "pull-request", "workflow-dispatch"]
 # The compiler's own crates at opt-level 1: each test checks all of core, and the whole run
 # takes 158 s instead of 774 s for 74 s more of building (its issue #3220).
-run.windows = "cargo test --workspace --no-fail-fast --locked --config profile.dev.opt-level=1 --message-format=json"
+env = { HGL_AI_RETRY_CARGO_TESTS = "1" }
+needs = ["step:check-lists"]
+run.windows = '''
+if ($env:HGL_AI_RETRY_CARGO_TARGETS) {
+    foreach ($target in ($env:HGL_AI_RETRY_CARGO_TARGETS -split ' ')) {
+        $package, $test = $target -split ':', 2
+        cargo test -p $package --test $test --no-fail-fast --locked --config profile.dev.opt-level=1 --message-format=json
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+    exit 0
+}
+cargo test --workspace --no-fail-fast --locked --config profile.dev.opt-level=1 --message-format=json
+exit $LASTEXITCODE
+'''
 run.default = '''
 set -e
 set -- --no-fail-fast --locked --config profile.dev.opt-level=1 --message-format=json
+if [ -n "${HGL_AI_RETRY_CARGO_TARGETS:-}" ]; then
+    for target in $HGL_AI_RETRY_CARGO_TARGETS; do
+        cargo test -p "${target%:*}" --test "${target#*:}" "$@"
+    done
+    exit 0
+fi
 if [ -f scripts/run-test-programs ]; then exec python3 scripts/run-test-programs "$@"; fi
 exec cargo test --workspace "$@"
 '''
 run.macos = '''
 set -e
 set -- --no-fail-fast --locked --config profile.dev.opt-level=1 --config "profile.dev.package.'*'.opt-level=3" --message-format=json
+if [ -n "${HGL_AI_RETRY_CARGO_TARGETS:-}" ]; then
+    for target in $HGL_AI_RETRY_CARGO_TARGETS; do
+        cargo test -p "${target%:*}" --test "${target#*:}" "$@"
+    done
+    exit 0
+fi
 if [ -f scripts/run-test-programs ]; then exec python3 scripts/run-test-programs "$@"; fi
 exec cargo test --workspace "$@"
 '''
@@ -243,13 +271,32 @@ parser = "cargo"
 [[step]]
 name = "test-full"
 on = ["nightly", "release"]
-run.windows = "cargo test --workspace --no-fail-fast --all-features --locked --message-format=json"
+env = { HGL_AI_RETRY_CARGO_TESTS = "1" }
+needs = ["step:check-lists"]
+run.windows = '''
+if ($env:HGL_AI_RETRY_CARGO_TARGETS) {
+    foreach ($target in ($env:HGL_AI_RETRY_CARGO_TARGETS -split ' ')) {
+        $package, $test = $target -split ':', 2
+        cargo test -p $package --test $test --no-fail-fast --all-features --locked --message-format=json
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+    exit 0
+}
+cargo test --workspace --no-fail-fast --all-features --locked --message-format=json
+exit $LASTEXITCODE
+'''
 run.default = '''
 set -e
 export CARGO_PROFILE_DEV_OPT_LEVEL="${CARGO_PROFILE_DEV_OPT_LEVEL:-1}"
 set --
 if [ -f crates/hgl_cli/tests/hgraph/gate.txt ]; then set -- --features nightly; fi
 set -- --no-fail-fast --locked "$@" --message-format=json
+if [ -n "${HGL_AI_RETRY_CARGO_TARGETS:-}" ]; then
+    for target in $HGL_AI_RETRY_CARGO_TARGETS; do
+        cargo test -p "${target%:*}" --test "${target#*:}" "$@"
+    done
+    exit 0
+fi
 if [ -f scripts/run-test-programs ]; then exec python3 scripts/run-test-programs "$@"; fi
 exec cargo test --workspace "$@"
 '''
@@ -259,6 +306,12 @@ export CARGO_PROFILE_DEV_OPT_LEVEL="${CARGO_PROFILE_DEV_OPT_LEVEL:-1}"
 set --
 if [ -f crates/hgl_cli/tests/hgraph/gate.txt ]; then set -- --features nightly; fi
 set -- --no-fail-fast --locked "$@" --config "profile.dev.package.'*'.opt-level=3" --message-format=json
+if [ -n "${HGL_AI_RETRY_CARGO_TARGETS:-}" ]; then
+    for target in $HGL_AI_RETRY_CARGO_TARGETS; do
+        cargo test -p "${target%:*}" --test "${target#*:}" "$@"
+    done
+    exit 0
+fi
 if [ -f scripts/run-test-programs ]; then exec python3 scripts/run-test-programs "$@"; fi
 exec cargo test --workspace "$@"
 '''
