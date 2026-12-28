@@ -295,7 +295,7 @@ struct Candidate {
 /// An account that the pick passes over.
 struct Passed {
     // What it would have been, if all that stands against it can end.
-    binding: Option<Binding>,
+    binding: Option<Box<Binding>>,
     why: Refusal,
 }
 
@@ -737,7 +737,7 @@ impl Pool<'_> {
                         if !holders.is_empty() {
                             why = why.told(|why| format!("{why} (held for {holders})"));
                         }
-                        let binding = Some(binding);
+                        let binding = Some(Box::new(binding));
                         return Err(Passed { binding, why });
                     }
                     Ok(Candidate {
@@ -915,7 +915,7 @@ impl Pool<'_> {
                 }
                 // What ends on an account that the stage does not take is no help.
                 for p in passed.iter_mut() {
-                    let Some(b) = p.binding.clone() else {
+                    let Some(b) = p.binding.as_deref().cloned() else {
                         continue;
                     };
                     match fit(b) {
@@ -1098,7 +1098,7 @@ impl Pool<'_> {
                 let why = crate::standing::no_answer(&b.host);
                 Passed {
                     why: why.told(|why| format!("{login}: {why}")),
-                    binding: Some(b),
+                    binding: Some(Box::new(b)),
                 }
             }));
         } else {
