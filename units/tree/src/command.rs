@@ -2483,8 +2483,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn list_filters_across_v3_and_legacy_and_skips_unmatched_measurement() {
+    /// An empty work root and its trees. The root goes with the first value.
+    fn list_fixture() -> (tempfile::TempDir, PathBuf, Trees) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let work = root.join("work");
@@ -2498,6 +2498,12 @@ mod tests {
             &remote,
             Git::default(),
         );
+        (temp, work, trees)
+    }
+
+    #[test]
+    fn list_filters_across_v3_and_legacy_and_skips_unmatched_measurement() {
+        let (_temp, work, trees) = list_fixture();
 
         let old = "20261220T000000Z";
         let fresh = "20261225T113000Z";
@@ -2832,19 +2838,7 @@ mod tests {
 
     #[test]
     fn list_samples_clock_after_collection_and_place_lock_release() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let work = root.join("work");
-        let remote = Remote {
-            clone_url: format!("{}/{{repo}}.git", root.display()),
-            branch_prefix: String::new(),
-        };
-        let trees = Trees::with(
-            Layout::new(work.clone()).unwrap(),
-            "host-a",
-            &remote,
-            Git::default(),
-        );
+        let (_temp, work, trees) = list_fixture();
         let stamp = "20261225T120000Z";
         let now = parse_stamp(stamp).unwrap();
         let dir = work.join(".tasks/alpha#1/alpha#1");
@@ -2942,19 +2936,7 @@ mod tests {
 
     #[test]
     fn list_no_size_measures_nothing_and_drops_a_vanished_tree() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let work = root.join("work");
-        let remote = Remote {
-            clone_url: format!("{}/{{repo}}.git", root.display()),
-            branch_prefix: String::new(),
-        };
-        let trees = Trees::with(
-            Layout::new(work.clone()).unwrap(),
-            "host-a",
-            &remote,
-            Git::default(),
-        );
+        let (_temp, work, trees) = list_fixture();
         let stamp = "20261225T110000Z";
         let now = parse_stamp("20261225T120000Z").unwrap();
         write_legacy_tree(&work, "w1", "alpha", 10, false, stamp);

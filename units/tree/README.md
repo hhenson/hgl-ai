@@ -31,10 +31,11 @@ escaped table (`KEY`, `KIND`, `REPO`, `BRANCH`, `USER`, `SIZE`, `PATH`) or
 JSON row has `size_bytes` and `build_bytes`, the size of the tree's own `build`
 directory (`null` if absent or a link), and for a task's trees `life`, the
 place's current life (absent where unknown, or for a main or legacy tree). Both
-sizes are measured after the place lock is released. The walk reads every file of
-each tree, so on a host with many it takes minutes. `--no-size` leaves out the walk
-and both fields, for a caller that reads only keys, paths and users (hgl-ai#6569);
-the table then has `-` under `SIZE`.
+sizes are measured after the place lock is released. The walk lists every
+directory of each tree and reads the metadata of each entry for its length, so on a
+host with many trees it takes minutes. `--no-size` leaves out the walk and both
+fields, for a caller that reads only keys, paths and users (hgl-ai#6569); the table
+then has `-` under `SIZE`.
 
 Under the work root, `.tasks/<repo>#N` holds the primary tree and its
 `-test`, `-debug` and `-gate` siblings. Each directory has `src`, `build`
