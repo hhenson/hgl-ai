@@ -123,6 +123,54 @@ fn reasons(p: &Player, rule: &str) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn fold_live_keeps_initial_limits_across_refresh() {
+    // Each kind of evidence arrives once during the refresh and once after it.
+    for review_first in [true, false] {
+        let file = Arc::new(HostFile::new(&format!("fold-limits-{review_first}")));
+        file.set("round_evidence_bytes = 900\nescalation_bytes = 900");
+        let (p, unit, ctx, m) = contract(19).await;
+        let answering = p.answer_requests(&unit).await;
+        let d = Arc::new(file.start(reads()));
+        assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+
+        let (review_at, edits_at) = if review_first { (41, 42) } else { (42, 41) };
+        let mut review = receipt(&asks(&p)[0], review_at, NEON, "clean");
+        review.body["evidence"] = json!("x".repeat(500));
+        let mut edits = word(&requests(&p)[0], edits_at, true);
+        edits.body["text"] = json!("y".repeat(500));
+        let (first, next) = if review_first {
+            (&review, &edits)
+        } else {
+            (&edits, &review)
+        };
+        let live = d.clone();
+        let host = file.clone();
+        let loading = during(
+            &ctx,
+            |key, value| key == "doc.coordinator.pool" && value.is_null(),
+            Box::pin(async move {
+                host.set("round_evidence_bytes = 64\nescalation_bytes = 64");
+                live.tuning.refresh();
+            }),
+        );
+        assert_eq!(d.handle(&loading, first).await, Handled::Done);
+        assert_eq!(d.tuning.get().round_evidence_bytes, 64);
+        assert_eq!(d.handle(&ctx, next).await, Handled::Done);
+
+        let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
+        let row = &pool.unwrap().value["row"];
+        let evidence = &row["proofs"]["seen"][review.env.id.as_str()]["evidence"];
+        let objection = &row["routing"]["read"]["objection"]["text"];
+        let lengths = (
+            evidence.as_str().unwrap().len(),
+            objection.as_str().unwrap().len(),
+        );
+        assert_eq!(lengths, if review_first { (500, 64) } else { (64, 500) });
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn one_request_goes_out_and_the_last_review_follows_the_read() {
     for order in ["read-first", "review-first", "end-before-done"] {
         let (mut p, unit, ctx, m) = contract(19).await;

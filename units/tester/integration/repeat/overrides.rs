@@ -89,41 +89,28 @@ async fn replay_end(loss: Option<LostRead>) {
 
 #[tokio::test]
 async fn end_is_refused_once_the_run_has_a_result() {
-    let e = Examples::new();
-    let manifest = UnitToml::load(&e.manifest()).unwrap();
-    let mut p = Player::new(&e.roots()).unwrap();
-    p.limit_reads(&manifest);
-    let dir = tempfile::tempdir().unwrap();
-    let h = p.connect("tester");
-    let (built, server) = pack(&p).await;
-    let (w, mut service) = start(&p, &e, dir.path()).await;
-    deliver_build(&mut p, &mut service, &built).await;
-    w.drained().await;
-    let verdict = events(&p, "evt.tester.verdict")[0].body.clone();
+    let mut t = passed_build().await;
+    let verdict = events(&t.p, "evt.tester.verdict")[0].body.clone();
     assert_eq!(verdict["status"], "pass");
     let run = format!("doc.tester.run.{}", verdict["id"].as_str().unwrap());
-    let before = h.doc_get(&run).await.unwrap().unwrap();
-    let mut ov = fixture(&p, "override.tester.v2", "end.json");
+    let before = t.h.doc_get(&run).await.unwrap().unwrap();
+    let mut ov = fixture(&t.p, "override.tester.v2", "end.json");
     ov["body"]["item"]["id"] = verdict["id"].clone();
-    let reply = ask(&mut p, &mut service, "override.tester.v2", &ov).await;
+    let reply = ask(&mut t.p, &mut t.service, "override.tester.v2", &ov).await;
     let why = reply.reason.clone().unwrap();
     assert!(
         why.starts_with("run already has a result: `hgl-ai test override fresh"),
         "{why}"
     );
     assert_eq!(
-        ask(&mut p, &mut service, "override.tester.v2", &ov).await,
+        ask(&mut t.p, &mut t.service, "override.tester.v2", &ov).await,
         reply.repeated()
     );
-    let after = h.doc_get(&run).await.unwrap().unwrap();
+    let after = t.h.doc_get(&run).await.unwrap().unwrap();
     assert_eq!(after.value, before.value);
     assert_eq!(after.revision, before.revision);
-    assert!(events(&p, "evt.tester.not_run").is_empty());
-    service.stop().await.unwrap();
-    w.shutdown().await;
-    server.abort();
-    let errors = p.check_published(&manifest);
-    assert!(errors.is_empty(), "{errors:?}");
+    assert!(events(&t.p, "evt.tester.not_run").is_empty());
+    t.stop().await;
 }
 
 #[tokio::test]

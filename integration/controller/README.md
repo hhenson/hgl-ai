@@ -1,7 +1,7 @@
-# Integration test of a controller's turn
+# Integration tests of control-seat turns
 
-`sh integration/controller/run.sh` builds six programs and runs one turn of the
-controller through them (hgl-ai#3676, the design is hgl-ai#3654). It needs cargo, git,
+`sh integration/controller/run.sh` builds six programs and rehearses controller and
+triage turns through them (hgl-ai#3676, hgl-ai#6451). It needs cargo, git,
 nats-server and systemd-run on `PATH`, and Linux 6.12 with a user's systemd, as cap does.
 It starts its own hub and needs no credential.
 
@@ -11,7 +11,7 @@ it yet: that needs a change outside `integration/`.
 **Real:** the hub with the rights of `contracts/` and of each `unit.toml`; bridge, roles,
 cap, state and rules; the front `hgl-ai`, with the command tree where install has it.
 
-**Played:** the coordinator's decision and its `note.escalate`, the forge's event that
+**Played:** the coordinator's decision and its `note.escalate` and `note.triage`, the forge's event that
 opens the issue, the operator's first rules, and the seat adaptor. The adaptor's run is
 the script `tests/controller/seat-claude.sh`. It judges nothing: it keeps what each
 command gave, and the test reads that once the turn has ended.
@@ -35,5 +35,10 @@ hgl-ai#3676 asks for. State shows a task as `CODING` while a control seat has a 
 it, the controller's included, so the row has no reason until the turn ends, and the
 task's own lines never have it (hgl-ai#5125).
 
-It waits on events. `CONTROLLER_GUARD` (default 300) is the number of seconds after which
+The triage case sends the coordinator's `note.triage` to the control seat. Roles
+fetches `main` from a local fixture repository and launches the adaptor in cap.
+The adaptor reads its login file through the link in its session and sends its count.
+The test checks the bytes it read and the bridge's clean turn-end event.
+
+Both cases wait on events. `CONTROLLER_GUARD` (default 300) is the number of seconds after which
 a hung run is stopped. A failed run prints the services' logs.

@@ -2008,7 +2008,7 @@ fn codex_reads_only_the_login_linked_from_the_selected_session() {
 set -e
 cat task/source
 echo ok > login/sessions/mine/state
-if [ "$PROFILE" = reviewer ]; then
+if [ "$PROFILE" != implementor ]; then
     if (echo forbidden > task/source) 2>/dev/null; then exit 11; fi
     if (echo forbidden > task/out) 2>/dev/null; then exit 12; fi
 else
@@ -2039,6 +2039,8 @@ done
             ("implementor", &["--writable", "task"][..]),
             ("reviewer", &[]),
             ("reviewer", &["--writable", "test"]),
+            ("seat", &[]),
+            ("seat", &["--writable", "test"]),
         ] {
             let args = [
                 &["1G", "--profile", profile],

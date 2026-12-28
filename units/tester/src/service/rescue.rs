@@ -86,7 +86,9 @@ impl Worker {
             // Confirm ownership against a fresh read before stopping local work.
             if d.name.starts_with(PREFIX)
                 && self.former(&d.value)
-                && (d.value["closed"] == true || d.value["gone"] == true)
+                && (d.value["closed"] == true
+                    || d.value["gone"] == true
+                    || self.left_behind(&d.value))
                 && let Some(id) = d.value["id"].as_str()
                 && d.name == key(id)
             {
@@ -94,7 +96,9 @@ impl Worker {
             } else if !own {
                 self.stop_displaced(h, &d.name).await?;
             }
-            let resumed = Self::resumable(&d.value);
+            // A peer can create the first queued claim on the builder's
+            // host. Its owner need not have received the built event yet.
+            let resumed = Self::resumable(&d.value) || Self::first_ready(&d.value);
             if !open(&d.name, &d.value) || (own && !resumed) {
                 waiting.remove(&d.name);
             } else if (waiting.insert(d.name.clone()) || own)
@@ -107,6 +111,10 @@ impl Worker {
 
     fn resumable(r: &Value) -> bool {
         r["status"] != "running" && (r["claims"].is_array() || r["purpose"] == "nightly")
+    }
+
+    fn first_ready(r: &Value) -> bool {
+        r["status"] == "queued" && r["host"] == r["builder"] && plan::ready_release(r)
     }
 
     fn local_job(&self, name: &str) -> Option<Cancel> {
@@ -156,14 +164,16 @@ impl Worker {
         crate::asker::check_build(r, &build)?;
         ensure!(host == r["builder"], "different placed Ready tester");
         let task = task(r).context("Ready without a task")?;
-        let ended = r["closed"] == true
-            || r["replaced"].is_object()
-            || closing::is_closed(h, &task).await?
-            || cancel::reason(h, r).await?.is_some()
-            || in_force::why(h, r, &Value::Null).await?.is_some();
         let Some(now) = self.expired(h, d, host).await? else {
             return Ok(true);
         };
+        let intake = self.intake.lock().await;
+        let ended = r["closed"] == true
+            || r["replaced"].is_object()
+            || cancel::reason(h, r).await?.is_some()
+            || in_force::why(h, r, &Value::Null).await?.is_some()
+            || self.claim_ready(h, r).await?.is_some()
+            || !closing::stays_open(h, &task).await?;
         let mut next = r.clone();
         line::clear(&mut next);
         next.as_object_mut().unwrap().remove("fetching");
@@ -174,7 +184,9 @@ impl Worker {
             next["ready_rebuild"] = true.into();
         }
         next["ended_at"] = utc_stamp(now).into();
-        match h.doc_update(&d.name, next.clone(), d.revision).await {
+        let written = h.doc_update(&d.name, next.clone(), d.revision).await;
+        drop(intake);
+        match written {
             Ok(_) => announce(self, h, next).await?,
             Err(HubError::Conflict { .. }) => {}
             Err(e) => return Err(e.into()),
@@ -274,7 +286,10 @@ impl Worker {
                 // An uncertain write stays indexed until closure or readback.
                 Err(e) => return Err(e.into()),
             }
-        } else if (night || self.lane.here.runs(&d.value)) && Self::resumable(&d.value) {
+        } else if (night || self.lane.here.runs(&d.value))
+            && (Self::resumable(&d.value)
+                || (Self::first_ready(&d.value) && self.placed_build(h, &d.value).await?.is_some()))
+        {
             // Also covers a successful update whose reply was lost.
             self.resume_claim(&id, &d.value, night, None).await;
         }

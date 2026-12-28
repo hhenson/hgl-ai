@@ -39,6 +39,68 @@ pub(super) async fn opened_since(h: &dyn Hub, t: &Value, place: u64) -> Result<b
 }
 
 impl Worker {
+    /// The decision at `place` ended the task. First the placed Ready claims are
+    /// invalidated at their revisions, of each tester, so that a fence under way loses
+    /// (`stays_open`). Then the tombstone is written. If this is interrupted, the
+    /// decision is given again, and the claims that are marked end on their own.
+    pub(super) async fn close_task(&self, h: &dyn Hub, t: &Value, place: u64) -> Result<()> {
+        let mut over = t.clone();
+        over["at"] = place.into();
+        loop {
+            let doc = h.doc_get(&closed(t)).await?;
+            let decided = |d: &Doc| at(d, "opened").max(at(d, "at")) >= Some(place);
+            if doc.as_ref().is_some_and(decided) {
+                break;
+            }
+            self.close_claims(h, t, place).await?;
+            let written = match doc {
+                None => h.doc_create(&closed(t), over.clone()).await,
+                Some(d) => h.doc_update(&d.name, over.clone(), d.revision).await,
+            };
+            match written {
+                Ok(_) => break,
+                Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        // Also what was claimed before the tombstone could be seen.
+        self.close_claims(h, t, place).await
+    }
+
+    /// Mark the claims that the decision at `place` ended. One of them can be of a tester
+    /// that is away: it must not run once the task is open again.
+    async fn close_claims(&self, h: &dyn Hub, t: &Value, place: u64) -> Result<()> {
+        if h.host().is_none() {
+            return Ok(());
+        }
+        let ended = |r: &Value| {
+            plan::ready_release(r)
+                && r["closed"] != true
+                && (pending(r) || r["ready_rebuild"] == true)
+                && task(r).as_ref() == Some(t)
+        };
+        let claims = self.history(h).await?;
+        // Read after the claims. While no later decision has given the task out, each of
+        // them is from before one. A claim made since is not among them.
+        if opened_since(h, t, place).await? {
+            return Ok(());
+        }
+        for d in claims.values().filter(|d| ended(&d.value)) {
+            if self.placement(h, &d.value).await?.is_none() {
+                continue;
+            }
+            amend(h, field(&d.value, "id")?, |r| {
+                let ends = ended(r);
+                if ends {
+                    r["closed"] = true.into();
+                }
+                Ok(ends)
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Hold intake from the last check of this task through the closure write.
     /// A create or transfer is resolved by a new revision or by the end of
     /// its writer. Neither wait may block intake for unrelated tasks.
@@ -104,18 +166,22 @@ impl Worker {
     }
 }
 
-/// The decision at `place` ended the task.
-pub(super) async fn close(h: &dyn Hub, t: &Value, place: u64) -> Result<()> {
-    let mut over = t.clone();
-    over["at"] = place.into();
+/// Whether the task is open up to the next write of the caller, which ends a claim for
+/// another reason than closure. This write makes a closure that is under way look for
+/// claims again before its tombstone, and that changes the revision of the claim.
+pub(super) async fn stays_open(h: &dyn Hub, t: &Value) -> Result<bool> {
     loop {
         let written = match h.doc_get(&closed(t)).await? {
-            None => h.doc_create(&closed(t), over.clone()).await,
-            Some(d) if at(&d, "opened").max(at(&d, "at")) >= Some(place) => return Ok(()),
-            Some(d) => h.doc_update(&d.name, over.clone(), d.revision).await,
+            None => {
+                let mut open = t.clone();
+                open["opened"] = 0.into();
+                h.doc_create(&closed(t), open).await
+            }
+            Some(d) if at(&d, "opened").is_none() => return Ok(false),
+            Some(d) => h.doc_update(&d.name, d.value, d.revision).await,
         };
         match written {
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(true),
             Err(HubError::Conflict { .. }) => {}
             Err(e) => return Err(e.into()),
         }
@@ -159,6 +225,9 @@ pub(super) async fn open_again(h: &dyn Hub, t: &Value, place: u64) -> Result<()>
 async fn only_a_later_decision_opens_or_closes_a_task() {
     let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
     let h = hub.connect("tester");
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = json!({"host":"test-a","root":dir.path()});
+    let w = Worker::new(Lane::new(serde_json::from_value(cfg).unwrap()).unwrap());
     let t = json!({"repo":"demo","issue":12});
     open_again(&h, &t, 1).await.unwrap();
     assert!(!is_closed(&h, &t).await.unwrap());
@@ -175,7 +244,7 @@ async fn only_a_later_decision_opens_or_closes_a_task() {
     ] {
         match opens {
             true => open_again(&h, &t, place).await.unwrap(),
-            false => close(&h, &t, place).await.unwrap(),
+            false => w.close_task(&h, &t, place).await.unwrap(),
         }
         assert_eq!(is_closed(&h, &t).await.unwrap(), over, "{place}");
     }
@@ -184,7 +253,7 @@ async fn only_a_later_decision_opens_or_closes_a_task() {
     // The latest place counts, also of a task that was open already.
     open_again(&h, &t, 17).await.unwrap();
     assert!(opened_since(&h, &t, 15).await.unwrap());
-    close(&h, &t, 16).await.unwrap();
+    w.close_task(&h, &t, 16).await.unwrap();
     assert!(!is_closed(&h, &t).await.unwrap());
     // One that an older tester closed does not say where.
     let t = json!({"repo":"demo","issue":13});

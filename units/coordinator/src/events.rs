@@ -788,6 +788,8 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
     }
 }
 
+pub(crate) type OfferRevision = (hgl_ai_kit::Revision, u64);
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Step {
     pub trigger: u64,
@@ -812,6 +814,8 @@ pub(crate) struct Step {
     pub worker: Worker,
     pub class: Complexity,
     pub choice: Result<Recommendation, Refusal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer_revision: Option<OfferRevision>,
 }
 
 /// What the implementor was asked when its turn ended on a spent allowance
@@ -1099,6 +1103,22 @@ pub(crate) struct Bind<'a> {
 }
 
 impl Bind<'_> {
+    /// Rules refusals from the bridge's bind check can outlive a fenced number.
+    pub fn choice_refused(&self, reason: &str) -> bool {
+        let (Some(account), Some(model)) = (&self.binding.account, &self.binding.model) else {
+            return false;
+        };
+        let role = json!(self.worker.role);
+        let effort = self
+            .binding
+            .effort
+            .as_ref()
+            .map_or_else(String::new, |effort| format!(" at effort {effort}"));
+        reason == format!("the mix gives {role} no {model}{effort} on {account}")
+            || reason == format!("account {account} is not on {}", self.binding.host)
+            || reason == format!("model {model} has no family")
+    }
+
     pub fn of_life(self, life: Option<u64>) -> Self {
         Self { life, ..self }
     }
@@ -1136,6 +1156,7 @@ impl Bind<'_> {
         let body = request.body.as_object_mut().expect("binding object");
         body.remove("account");
         body.remove("model");
+        body.remove("effort");
         body.remove("again");
         body.remove("life");
         body.remove("over");

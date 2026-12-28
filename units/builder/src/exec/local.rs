@@ -702,6 +702,7 @@ impl Local {
         let mut launch = self
             .launcher
             .start("step", &paths(&roots), &paths(&readable))?;
+        launch.step_temp(Path::new(&ws.tmp))?;
         launch.registration = step.slice.clone();
         let cmd = cmd(&mut launch)?;
         let run = if self.platform == Platform::Macos {
@@ -739,9 +740,8 @@ impl Local {
         if let Some(dir) = roots.rustup_home {
             paths.push(("RUSTUP_HOME".into(), dir.into_os_string()));
         }
-        if let Some(tmp) = &step.scratch {
-            paths.push(("TMPDIR".into(), tmp.into()));
-        }
+        let tmp = step.scratch.as_deref().unwrap_or(&ws.tmp);
+        paths.extend(["TMPDIR", "TMP", "TEMP"].map(|key| (key.into(), tmp.into())));
         let src = Path::new(&ws.src).canonicalize()?;
         let cwd = src.join(&step.cwd).canonicalize()?;
         if !cwd.starts_with(&src) || !src.starts_with(work.canonicalize()?) {
@@ -1232,7 +1232,7 @@ fn inherited_step(
         paths.retain(|(k, _)| k != "RUSTUP_HOME");
         paths.push(("RUSTUP_HOME".into(), dir.as_os_str().to_owned()));
     }
-    paths.push(("TMPDIR".into(), tmp.as_os_str().to_owned()));
+    paths.extend(["TMPDIR", "TMP", "TEMP"].map(|key| (key.into(), tmp.as_os_str().to_owned())));
     let mut cmd = Command::new("/usr/bin/env");
     step_environment(&mut cmd, step, &paths, nonce, apple)?;
     cmd.current_dir(cwd);
@@ -1267,6 +1267,8 @@ fn direct_step(ws: &Workspace, step: &StepSpec) -> Command {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .envs(step.env.iter().map(|(key, value)| (key, value)))
         .envs(task_environment(step));
+    let tmp = step.scratch.as_deref().unwrap_or(&ws.tmp);
+    cmd.envs(["TMPDIR", "TMP", "TEMP"].map(|key| (key, tmp)));
     cmd
 }
 
@@ -1414,7 +1416,7 @@ impl HostOps for Local {
 /// Remove the directory `path` and everything below it. A test can leave directories
 /// their owner cannot change (hgl-ai#1594, hgl-ai#1707): this user's directories get
 /// those rights first, and no link is followed.
-fn remove_dir(path: &Path) -> Result<(), HostError> {
+pub(super) fn remove_dir(path: &Path) -> Result<(), HostError> {
     use std::os::unix::ffi::OsStrExt as _;
     let failed =
         |e: &dyn std::fmt::Display| HostError::Failed(format!("removing {}: {e}", path.display()));
@@ -1740,10 +1742,19 @@ impl Executor for Local {
             .map_err(|e| HostError::Failed(e.to_string()))
     }
 
-    fn merge_tree(&self, src: &str, repo: &str, start: &str, head: &str) -> Result<Out, HostError> {
-        self.proof_tree(Path::new(src), repo, &super::merge_tree_args(start, head))
-            .map(Out::from)
-            .map_err(|e| HostError::Failed(e.to_string()))
+    fn merge_tree(
+        &self,
+        src: &str,
+        repo: &str,
+        start: &str,
+        head: &str,
+        attributes: Option<&str>,
+    ) -> Result<Out, HostError> {
+        super::with_merge_tree_args(start, head, attributes, |args| {
+            self.proof_tree(Path::new(src), repo, args)
+        })
+        .map(Out::from)
+        .map_err(|e| HostError::Failed(e.to_string()))
     }
 
     fn fetch_main(&self, src: &str, repo: &str, cancel: &Cancel) -> Result<(), HostError> {

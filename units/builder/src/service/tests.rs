@@ -2042,6 +2042,7 @@ async fn a_ready_pass_from_before_the_base_policy_answers_no_gate() {
     let old = key_of(input.clone());
     // From before a build had the pins of its commit (hgl-ai#4140).
     let old_pins = key_of(json!(["ready.v3", input]));
+    let before_batch_check = key_of(json!(["ready.v4", input]));
     let current = w.lane.ready_key(&ready, &main, &Value::Null).unwrap();
     assert!(old != current && old_pins != current);
     let mut gate = record(SECOND, "running");
@@ -2053,7 +2054,12 @@ async fn a_ready_pass_from_before_the_base_policy_answers_no_gate() {
     let (_, h) = hub();
     let h = h.as_ref();
     let name = key(FIRST);
-    for (stored, answers) in [(old, false), (old_pins, false), (current.clone(), true)] {
+    for (stored, answers) in [
+        (old, false),
+        (old_pins, false),
+        (before_batch_check, false),
+        (current.clone(), true),
+    ] {
         let mut proof = record(FIRST, "pass");
         proof["ready_key"] = stored.into();
         owner::replace(h, &name, proof).await.unwrap();

@@ -47,8 +47,8 @@ checkout is `in-use` while a process with that ID in its environment can be read
 or while that look fails for another reason than that a process ended or refuses it.
 If release fails, the role keeps the commit and push facts and restores
 the previous waits.
-The implementor can write the checkout and the session directory from
-the adaptor's `where` under cap.
+The implementor can write the checkout, the session directory from
+the adaptor's `where` and its two Cargo directories under cap.
 An Agy run gets cap's `--terminal`, since Agy opens a pseudo-terminal for
 each command of its agent, and so does a debugger's, for the program that it
 starts. It then reaches every terminal of its account
@@ -58,7 +58,8 @@ acts. A bad table is refused whole, the last good one stays in force, and
 the message of what a wait ended names the value. All are durations but
 `merge_main`, the two numbers of `bundle_*`, which triage's prompt shows,
 `comment_bytes` and `since_bytes`, which a prompt shows where it cuts, `run_poll_ms`,
-`git_busy_tries`, `diagnostic_bytes`, `turn_gib`, `clone_url`, `record_repos`, `record_bytes` and `ask_words`.
+`git_busy_tries`, `diagnostic_bytes`, `turn_gib`, `cargo_build_jobs`, `rust_test_threads`,
+`clone_url`, `record_repos`, `record_bytes`, `ask_words` and `merge_lost_lines`.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -81,11 +82,14 @@ the message of what a wait ended names the value. All are durations but
 | `git_busy_tries` | `200` | 1 to 10000 | how often a Git program that another process has open for writing is started |
 | `diagnostic_bytes` | `300` | 100 to 2048 | the bytes that a message has at most of what Git said of a failure |
 | `turn_gib` | `16` | 2 to 512 | the memory limit of one turn in GiB, with all that it starts; cap counts it whole against `total_gib` of all caps on the host |
+| `cargo_build_jobs` | `4` | 1 to 256 | `CARGO_BUILD_JOBS` for an implementor on this host |
+| `rust_test_threads` | `4` | 1 to 256 | `RUST_TEST_THREADS` for that implementor's tests |
 | `clone_url` | `[tree] clone_url` in the same host file | an address with `{repo}` | where the forge has a repository, to read the context layers and records from; it holds no credential |
 | `record_repos` | none | a list of names | the repositories that `hgl-ai record` reads beside the turn's own |
 | `record_bytes` | `24576` | 1024 to 1048576 | the bytes that `hgl-ai record` prints at most of a file |
 | `record_answer` | `60s` | 5 s to 10 min | for the forge to give `hgl-ai record` its file |
 | `ask_words` | `150` | 10 to 2000 | the words that a question to the owner (`hgl-ai ask`) has at most |
+| `merge_lost_lines` | `20` | 0 to 9223372036854775807 | unexpected main lines a merge can remove from one file at Ready |
 
 A journal beside the checkout records the writer and starting head before
 launch. The bridge supplies the end envelope ID in `owed.turn` to finish an
@@ -305,6 +309,24 @@ the round end would commit it. Where the merge conflicts, the journal keeps
 what was ignored before it. The round end is refused, with the names, while
 the settled `.gitignore` bares any of that, and a checkpoint leaves it out.
 
+## Local checks before Ready
+
+Before each Ready the implementor runs the changed crates' test programs,
+the project's list checks and the cases the issue names (#6517). It fixes
+its failures and names unavailable or unrelated failures in Ready. Only
+the builder and tester supply verdicts. Local checks use the turn's cap
+and take no builder or tester place.
+
+Each launch reads both counts from the host file. Under the task's
+`tmp/author-cargo`, the implementor gets `home` as `CARGO_HOME` and
+`target` as `CARGO_TARGET_DIR`. Cap makes its private scratch under the
+task's `tmp`. Roles refuses a link, a different filesystem from the checkout
+or Cargo storage in the host temporary directory before launching the seat.
+Both directories stay with the task's journal until tree removes the task.
+For a direct checkout, that state lives in the sibling `<name>.roles`
+directory. Both layouts keep the caches outside the checkout and the
+builder's `build` directory.
+
 ## Asking for a Ready build
 
 Inside the turn, `note send --kind ready --headline TEXT [--unit UNIT]
@@ -319,6 +341,20 @@ says what is wanted. Each Ready states it anew. The journal keeps it with
 the author's text, by the head. `evt.roles.ready` has it in `headline` and
 below the first line of its text. A journal from before it gives a Ready
 without one.
+
+For merges from main on the task branch's first-parent history after its
+starting commit, Ready checks files changed by both sides or involved in a
+conflict. It counts extra main lines missing from a resolution only when the
+file is shorter than both parents. Ready refuses a count above `[roles] merge_lost_lines` and reports
+the path, count and first lost main line. To confirm the deletion, copy the
+declaration from the refusal into the Ready body and give the reason. Use one
+`Intentional merge deletion MERGE "PATH": REASON` line per file and merge.
+
+Ready records a remark when the check cannot determine loss, for example when
+there are multiple merge bases, a file may have been renamed without a
+match, or a Git comparison exceeds 8 MiB of output. A skipped comparison
+leaves independent files and merges eligible for checking. A pin turn that finds definite excess loss reports the pushed head to
+the controller so an implementor can inspect it and submit Ready.
 
 The role reads `platforms` of `units/UNIT/unit.toml` as data and runs
 nothing of a recipe. `--platform` limits the list to one OS. Of what is

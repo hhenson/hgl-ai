@@ -46,6 +46,18 @@ The kit owns delivery. The hub run document holds the frozen ask and
 result. During `unskip`, the handler queues the run through the kit's
 fenced hub. After a create conflict or lost acknowledgement, event intake
 retries transient reads on the hub clock and checks the saved ask.
+A build event starts one run. `doc.tester.built.*` keeps the run's ID under the
+event's ID and the build, so the event finds its run also when the builder
+publishes it again after the hub's duplicate window (hgl-ai#6295). A run saved
+by an older tester has no such document. Its ID has the time of the first
+publication, which the tester reads from the first event that the hub keeps under
+that ID. That event can be gone, so the tester first looks among the saved runs.
+It holds a copy of them with `Hub::doc_hold`, read in batches at its start. Each
+lookup misses no run saved before it. It reads what was written since, also when
+the last revision read is no longer kept. Only where the kit cannot go on
+(kit/README.md), as after a new connection, does it read all runs again. No clock
+is compared.
+`again` and `fresh` make a run of their own.
 The worker claims the run by ID on its own connection. Restart
 or redelivery picks up a queued run if the handoff was interrupted.
 The admission document points at the run that did the work.
@@ -420,7 +432,13 @@ does not name is unknown there: that host would end its artifacts as not run.
 - A Ready with `ready_placement` on the build runs its automatic release
   test on the same host. Any tester can save that claim. Only its owner
   can execute it. Reuse stays on that host and a failed local file offer
-  never falls back to pack bytes over the hub.
+  never falls back to pack bytes over the hub. Local file offers require
+  Unix. Keep Windows out of placement until it supports local transfer.
+  The claim watch starts work saved by a peer even before the built event
+  reaches the owner. A fence covers every retry of that ask and build.
+  `doc.tester.ready.*` names the one live run of each ask and build. Only
+  that run can start, state a result or be fenced. Another retry takes its
+  place once it has ended with no fence and no result in force.
 - Every tester receives each build event and tick. For other automatic
   runs, among compatible testers,
   placement prefers a live host with a free slot, then lower one-minute load,
@@ -468,7 +486,10 @@ For a placed Ready the same grace applies. A peer on any platform can
 end the pending run at its current revision with `ready_rebuild`. A later
 result or `again` cannot revive it. Builder follows that record to rebuild
 elsewhere under the original ask. A closed, cancelled or replaced run
-does not call for a rebuild.
+does not call for a rebuild. A closure marks the claims of all testers
+before its tombstone, so a fence that is being written loses. A marked
+claim ends without a start, also once the task is given out again. A claim
+made since then is left alone.
 
 On ordinary takeover the run keeps its ID, original ask, retry links and start notification. Its
 `claims` list records previous owners, revisions, states and transfer times.
@@ -547,6 +568,33 @@ existing work finish before filling a smaller limit. A free slot takes work
 regardless of processor use. Among eligible hosts with free slots, prefer
 the lowest one-minute load. Missing readings do not block work.
 
+When every ordinary slot is taken, a short run need not wait behind long ones
+(hgl-ai#6528). A host has `short_slots` extra slots (default 1) for waiting runs
+that usually take at most `short_minutes` there (default 6). A gate run goes first,
+then the oldest. An ordinary slot still goes to the first run in the line.
+
+- The usual time is the median of this host's passes of the same tests, as for
+  `usual_ms`: by the same `tests.toml`, which is read from the builder for this. It is
+  looked up once, when the run begins to wait.
+- A run without such a pass counts as long, so the first run after a change of its
+  `tests.toml` does. So does one whose `tests.toml` the builder does not give.
+- Until a run's time is looked up, no run behind it takes an extra slot. The whole
+  lookup, in the hub's records and at the builder, has `artifact_wait_seconds` (default
+  300). After that the run counts as long and those behind it go on.
+- Steps in an extra slot reserve memory like all others. Processors are not counted.
+- `short_slots` 0 turns this off. A run that is in an extra slot by then finishes there.
+
+For the operator: when short tests wait behind long ones, look at
+`hgl-ai test resources HOST`, then raise `short_slots` or `short_minutes`, not `slots`.
+`EXTRA SLOTS` shows the extra slots taken and set, `EXTRA MIN` the limit in minutes, and
+the last column the runs in them. In JSON those are `running_short`. `USED` and `used`
+count the ordinary slots alone, and `running` has the runs of both. Until
+`doc.rules.v2` has the two figures, `rules set` refuses them. Set them in
+`[tester.resources]` of the host file, which is also read without a restart. After that:
+
+    hgl-ai rules set tester.short_slots.HOST 2 --reason TEXT
+    hgl-ai rules set tester.short_minutes.HOST 10 --reason TEXT
+
 `jobs_by_step` overrides the recipe's `jobs` (or legacy `min_jobs`).
 Otherwise `step_jobs` defaults to 8, limited by the step's memory budget.
 Each is a ceiling clamped to the execution host when its size is known.
@@ -601,6 +649,8 @@ status` shows them as `reserved` and `peak`, the latter with the limit.
 | `step_reserve_gib` | 24 on Linux (at most a quarter of memory), an eighth of memory on macOS | 0 to 65536 | Memory that the host keeps outside the pool. |
 | `step_backfill_seconds` | 120 | 0 to 4294967295 | Backfill window for legacy requests. |
 | `slots` | `concurrency` (at least 1) | 1 to 4294967295 | Runs at a time. |
+| `short_slots` | 1 | 0 to 1024 | Extra runs at a time, for short runs alone, when every one of `slots` is taken. 0: none. |
+| `short_minutes` | 6 | 0 to 1440 | Longest usual time, in minutes, of a run that may take an extra slot. |
 | `step_jobs` | 8 | 1 to 1024 | Default CPUs per step. |
 | `step_count_percent` | 100 | 1 to 100 | Percentage of the measured reservation. Estimates for extra jobs stay whole. |
 | `step_small_mib` | 1024 | 0 to 1048576 | A measured peak at or below this many MiB before margin and scaling skips the memory wait. The grant still counts. Zero disables this. |
@@ -817,7 +867,9 @@ after reassignment. An applied close or landing drains the task's runs and remov
 their directories and index entries, and the task directory once it is empty.
 A run that began after the task was given out again keeps its output
 (hgl-ai#4642). The hub keeps the results.
-Of the runs outside a task the last 100 that passed keep their logs. One that ages out
+Of the runs outside a task the last 100 that passed keep their logs. A former
+owner counts its output of such a run too, once the new owner's pass is published
+and its own job has drained (hgl-ai#6353). One that ages out
 is renamed to `RUN.pruned` first, so that the next prune can finish a removal that a
 stop cut short. A start removes the lock files that no process holds.
 

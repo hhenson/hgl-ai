@@ -13,7 +13,7 @@ The kit host file's `[deploy]` section supplies `host`, `repo`, `hub`,
 a separate signing credential at `signer`. At SIGTERM the service finishes the
 message in hand and exits 0. One that is not done within `[kit] stop_for` goes back
 to the hub at once (kit README, "Stopped by SIGTERM"). A stop for a replaced binary
-has no such limit, also where SIGTERM comes during it.
+has no limit until SIGTERM comes, and from then on has this one.
 The contracts are those that the program was built with. A `contracts` setting
 has no effect.
 

@@ -607,6 +607,8 @@ pub fn resources(rows: &[Value]) -> String {
         "SLOTS",
         "USED",
         "WAITING",
+        "EXTRA SLOTS",
+        "EXTRA MIN",
         "CPUS/STEP",
         "LOAD 1M",
         "FOR STEPS",
@@ -634,6 +636,17 @@ pub fn resources(rows: &[Value]) -> String {
                 cell(&refused["error"])
             ));
         }
+        let short: Vec<_> = row["running_short"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(cell)
+            .collect();
+        // Used and set. A tester from before these slots shows neither.
+        let extra = match &fig["short_slots"] {
+            Value::Null => "-".to_owned(),
+            slots => format!("{}/{slots}", short.len()),
+        };
         let unknown: Vec<_> = row["unknown"]
             .as_array()
             .into_iter()
@@ -646,11 +659,16 @@ pub fn resources(rows: &[Value]) -> String {
         if notes.is_empty() {
             notes.push(if good.is_null() { "none" } else { "ok" }.to_owned());
         }
+        if !short.is_empty() {
+            notes.push(format!("in extra slots: {}", short.join(", ")));
+        }
         lines.push(vec![
             cell(&row["host"]),
             cell(&fig["slots"]),
             cell(&row["used"]),
             cell(&row["waiting"]),
+            extra,
+            cell(&fig["short_minutes"]),
             cell(&fig["step_jobs"]),
             load,
             pool,

@@ -140,11 +140,16 @@ sequenceDiagram
 - The bridge acknowledges the note when it has published the turn's end, clean or failed.
   A turn that dies is a failed turn. The coordinator decides, by rule, whether it runs
   again, and nothing else retries it (workflow 7).
-- No agent builds or tests in its turn (the owner, 2026-12-18). Every build goes through
-  a builder and every test through the tester. By default the builder is the one on the
-  seat's own host. An agent that wants another platform or host names it, and the builder
-  there builds the pushed commit. The tester places the tests: on that host, or on one
-  that has what they ask for.
+- Before each Ready the implementor runs the test programs of the crates it changed,
+  the project's list checks and the cases the issue names (hgl-ai#6517). Where the
+  project calls for a selection, it runs the programs that cover the change. It can
+  build and test with Cargo, fix a failure and run again in the same turn. It still
+  hands in if a check is unavailable or it believes a failure is unrelated, naming
+  the check and the reason in Ready.
+- Only the builder and tester supply the build result and verdict for Ready and landing.
+  By default the builder runs on the seat's own host. An agent that wants another
+  platform or host names it, and the builder there builds the pushed commit. The tester
+  runs the tests on that host or one that has what they ask for.
 - The build runs in the task's own tree, the one the agent works in. No second checkout
   is made. The tree keeps its build output from one build to the next, so each build
   compiles only what changed.
@@ -152,7 +157,7 @@ sequenceDiagram
   other turn in that task's tree. A note for that task stays until the note of the build
   or the run has come. The task's own `landed` or `closed` note ends the wait too, and so
   does `req.bridge.run`.
-- No turn waits on a build or a test run. The role pushes, asks for the build and ends
+- No turn waits for the builder or tester. The role pushes, asks for the build and ends
   the turn. A note starts the next turn, as `design/` has it (builder 4): the tester's
   `test` note when the code built, the builder's `build` note when it did not. The
   build's result and the verdict are published as well, for the record.
@@ -161,8 +166,8 @@ sequenceDiagram
 - A build has a purpose. The role asks for a `ready` build when the agent says the work is
   done. On a pass of its release tests the role publishes Ready with no model run. On a
   failure the model gets the summary, the builder's or the tester's.
-- An agent that wants a build before it is done types `hgl-ai build run` and ends its turn
-  the same way. That build is `iterate`, of the head that the round end pushed, so a
+- To ask the builder for a build before the work is done, an agent types `hgl-ai build run`
+  and ends its turn. That build is `iterate`, of the head that the round end pushed, so a
   debug or a test can later be given exactly what was built. `hgl-ai test run` asks
   for tests: named tests of the unit's recipe, or tests of its own (workflow 9). The
   summary goes to the model, to that seat only, and a pass never publishes Ready. Neither
@@ -851,9 +856,9 @@ sequenceDiagram
 ```
 
 - Crosses: roles, bridge, builder, tester, cap.
-- Testing is of two kinds (the owner, 2026-12-18). Release testing follows the required
-  recipes and gives the verdicts (workflow 4). Custom testing is what an implementor or a
-  reviewer asks for while a feature is developed. The testing skill teaches the model how,
+- The tester runs two kinds of tests (the owner, 2026-12-18). Release testing follows the
+  required recipes and gives the verdicts (workflow 4). An implementor or reviewer asks
+  for custom tests while developing a feature. The testing skill teaches the model how,
   and `hgl-ai test run` with the tester is the tooling.
 - A custom test is a script, or code compiled against the unit's standard artifacts. The
   builder compiles and packs it, and does not build the unit again. The tester runs it on
@@ -930,19 +935,18 @@ sequenceDiagram
   the worker again, on that host (workflow 12), and a debug tree is made there.
 - Debugging never runs in the task's tree (decision 8). The debug tree is the task's
   own, `<repo>#N-debug`, with build output of its own. It is put at the commit that the
-  failed build names and starts from the build output of the task's tree. Every build
-  of a task's tree is of a pushed commit, so the debugger has exactly what was built,
+  failed build names and starts from the build output of the task's tree. The builder
+  builds a pushed commit there, so the debugger has exactly what was built,
   and it does not matter that a later turn has moved the task's tree on. A gate's build
   is of a merge that is pushed nowhere. Its result names the head and the `main`, and
   **tree** makes that merge again from the two, which the forge holds. A debug of a
   failed test run works over the tree of the build that was tested. The ask, the note and
   the debugger's turn name that run, so where two runs on one build failed, the debugger
   has the tests and the log of the one that was meant. The debugger may change code
-  there and compile it. It compiles through that host's builder and tests through the
-  tester, as every role does, and a build of the debug tree compiles only what the
-  debugger changed. Its round end pushes to a probe branch of the task.
-- Only a debugger runs a built program in its turn: under the platform's debugger and
-  **cap**.
+  there. That host's builder compiles only what the debugger changed, and the tester
+  runs the tests. The round end pushes to a probe branch of the task.
+- Apart from the implementor's checks in workflow 2, only a debugger runs a built
+  program in its turn, under the platform's debugger and **cap**.
 - Nothing it does reaches the task's tree or its branch. Its report names the cause and
   carries the change it proposes. The implementor decides and makes the fix, as `design/`
   has it.

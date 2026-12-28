@@ -338,8 +338,7 @@ pub(super) async fn objected(hub: &dyn Hub, o: &Withheld, tuning: &Tuning) -> Re
     Ok(fit(String::new(), &[item], room))
 }
 
-/// The author's text of the Ready at this EVT place, for the note of a round
-/// after the reviewer's first.
+/// The author's text of the Ready at this EVT place for this head.
 pub(super) async fn words(hub: &dyn Hub, at: At, head: &str, tuning: &Tuning) -> Result<String> {
     let m = event_at(hub, at).await?;
     let at = at.seq;
