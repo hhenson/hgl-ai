@@ -379,6 +379,31 @@ test("a test run's count is of the steps that it runs", () => {
   assert.equal(done([night], 1), "");
 });
 
+test("first tests that failed are counted by repository, platform and time", () => {
+  const first = (repo, at, failed, platform = "linux-x86_64") => ({ repo, platform, at, failed });
+  const rows = model.firstTests([
+    first("demo", "20261223T110000Z", true),
+    first("demo", "20261222T120001Z", false, "macos-aarch64"),
+    first("demo", "20261222T130000Z", false),
+    // To the second a day ago: of the days before.
+    first("demo", "20261222T120000Z", true),
+    first("demo", "20261215T120001Z", false),
+    // Older than both.
+    first("demo", "20261215T120000Z", true),
+    first("older", "20261201T120000Z", true),
+    first("core", "20261220T120000Z", false),
+  ], NOW);
+  assert.deepEqual(rows.map((r) => [r.repo, r.day, r.before]), [
+    ["core", { failed: 0, ended: 0, share: "" }, { failed: 0, ended: 1, share: "0%" }],
+    ["demo", { failed: 1, ended: 3, share: "33%" }, { failed: 1, ended: 2, share: "50%" }],
+  ]);
+  assert.deepEqual(rows[1].platforms.map((p) => [p.platform, p.day.share, p.day.ended, p.before.ended]), [
+    ["linux-x86_64", "50%", 2, 2],
+    ["macos-aarch64", "0%", 1, 0],
+  ]);
+  assert.deepEqual(model.firstTests(null, NOW), []);
+});
+
 test("a service is shown as it was last stated, those that need a look first", () => {
   const unit = (more) => ({ state: "idle", installed: "a".repeat(40), reason: null, ...more });
   const daemon = (ready) => ({ status: { daemon: { running_version: "b".repeat(40), pid: 1, started_at: at, ready } } });

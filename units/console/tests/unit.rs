@@ -557,6 +557,62 @@ async fn a_build_is_held_until_it_has_ended() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_page_is_told_which_first_tests_failed() {
+    let page = Page::new();
+    let (builder, tester) = (page.hub.connect("builder"), page.hub.connect("tester"));
+    let build = example("builder/doc.builder.build.v2.examples/ok/ready-worker.json");
+    let name = format!("doc.builder.build.{}", build["id"].as_str().unwrap());
+    builder.doc_create(&name, build).await.unwrap();
+    let now = page.hub.connect("console").clock().now();
+    let ended = |hours: i64| hgl_ai_kit::clock::utc_stamp(now - chrono::Duration::hours(hours));
+    let run = |issue: u64, status: &str, hours: i64| {
+        let mut run = example("tester/doc.tester.run.v2.examples/ok/ready-worker.json");
+        run["build"] = json!(format!("20261220-020100-ab00{issue:02}"));
+        run["notify_parts"]["issue"] = json!(issue);
+        run["status"] = json!(status);
+        run["ended_at"] = json!(ended(hours));
+        run
+    };
+    // The last one ended before the eight days that the page counts.
+    let mut runs = [
+        run(8, "pass", 30),
+        run(9, "running", 0),
+        run(10, "fail", 193),
+    ];
+    // Its task is known from the build alone.
+    runs[0]["build"] = json!("20261220-020100-ab0000");
+    runs[0].as_object_mut().unwrap().remove("notify_parts");
+    let mut at = Vec::new();
+    for (n, run) in runs.into_iter().enumerate() {
+        let name = format!("doc.tester.run.{n}");
+        at.push(tester.doc_create(&name, run).await.unwrap());
+    }
+
+    let first = |hours: i64, failed: bool| json!({ "repo": "demo", "platform": "linux-x86_64", "at": ended(hours), "failed": failed });
+    let mut reader = page.reader();
+    page.beside(async {
+        // Not before all is read.
+        let read = reader.until(|u| u.get("first_tests").is_some()).await;
+        assert_eq!(read["first_tests"], json!([first(30, false)]));
+        page.reader().until(followed).await;
+
+        let failed = run(9, "fail", 1);
+        tester
+            .doc_update("doc.tester.run.1", failed, at[1])
+            .await
+            .unwrap();
+        let update = reader.until(|u| u.get("first_tests").is_some()).await;
+        let both = json!([first(30, false), first(1, true)]);
+        assert_eq!(update["first_tests"], both);
+        // The run itself is over, and a new page has the first tests too.
+        assert_eq!(update["docs"], json!({ "doc.tester.run.1": null }));
+        reader.from = 0;
+        assert_eq!(reader.until(|_| true).await["first_tests"], both);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_page_has_a_title_and_no_more_of_the_text() {
     let page = Page::new();
     let state = page.hub.connect("state");

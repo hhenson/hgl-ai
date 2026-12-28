@@ -1118,6 +1118,26 @@ function progress(docs) {
 
 const leftOut = (row) => row.selection === "unrelated" || Boolean(row.trigger_skip);
 
+/**
+ * How many first tests of a task failed: a line for each repository, with its platforms. `rows`
+ * are the first tests, as the console found them; `null`: it has not read them all yet.
+ */
+export function firstTests(rows, now) {
+  const spans = [["day", now - DAY, now], ["before", now - 8 * DAY, now - DAY]];
+  const share = (of) => Object.fromEntries(spans.map(([name, from, to]) => {
+    const ended = of.filter((r) => time(r.at) > from && (name === "day" || time(r.at) <= to));
+    const failed = ended.filter((r) => r.failed).length;
+    return [name, { failed, ended: ended.length, share: ended.length ? `${Math.round((100 * failed) / ended.length)}%` : "" }];
+  }));
+  const by = (of, field) => [...new Set(of.map((r) => r[field]))].sort(text).map((name) => [name, of.filter((r) => r[field] === name)]);
+  const recent = (rows ?? []).filter((r) => time(r.at) > now - 8 * DAY);
+  return by(recent, "repo").map(([repo, of]) => ({
+    repo,
+    ...share(of),
+    platforms: by(of, "platform").map(([platform, on]) => ({ platform, ...share(on) })),
+  }));
+}
+
 /** Each build and test run that has not ended, the longest first. */
 export function runs(docs, status) {
   const said = progress(docs);

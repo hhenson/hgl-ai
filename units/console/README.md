@@ -77,7 +77,8 @@ a search of the threads, which changes nothing.
 - **Health**, `#health`. Each build and test run that has not ended: for how long, how long
   it usually takes, the step that runs and what was left out as not needed. Of the steps
   that it runs, how many are done (`total_steps`, of a test run less those left out). One that waits has its place in the line
-  of its host and the reason. Then each service on each host: whether it runs, by its own
+  of its host and the reason. Below them, a line for each repository: how many first tests
+  failed (below). Then each service on each host: whether it runs, by its own
   sign of life (`doc.<unit>.alive`), else as it was last stated. One whose sign is older
   than three times its `every_s` is silent. The units are those with an identity in the
   contracts that the console was built with. That a service runs does not say that its work
@@ -101,7 +102,21 @@ a search of the threads, which changes nothing.
   when, its workers against any limit, each window with how much is used, when it resets and
   when it is forecast to be spent, and each offered model's eligibility and rules stop limits.
 
-It derives nothing. A row is put in a group by its own fields and in the queue in the order
+**First tests that failed** (hgl-ai#6539) shows whether authors who test their own work hand in
+better changes. `src/first.rs` finds the first tests, and the page counts them by the time at which
+they ended: the last 24 hours, and the 7 days before.
+
+- Counted is the first Ready test of each life of a task on each platform: failed, of those that ended.
+- The run's record (`doc.tester.run`) has no life. The task and its life are in the request in the
+  record of the build that it tested (`doc.builder.build`). Without that record it is the first life
+  of the task whose worker asked.
+- Landing checks, artifact tests and a role's own runs are not looked at, nor is a run that ended as
+  not run or stopped: the next one is the first.
+- The oldest that is left has the place. While it goes on nothing counts. If it is a repeat
+  (`again`, `fresh`), states another run's work or was replaced, its life does not count on that
+  platform: a later Ready is not the first, and would make the share look better than it is.
+
+But for that the page derives nothing. A row is put in a group by its own fields and in the queue in the order
 of `hgl-ai status`. A title is shown as a sentence: without its priority, its unit and the
 issues that it names. The unit stands behind it. A landed one whose title has a priority
 (`[P2]`, `P2 —`) is a fault, and "Fixed" stands before it. `for: room` is in the queue and is
@@ -220,7 +235,8 @@ hgl-ai#3963; `design/v3/9-chat.md`, "The deputy" and "When something fails". The
 ## Live
 
 The service follows the documents with one watch for each source and holds them in memory,
-a build or a test run until it has ended.
+a build or a test run until it has ended. Of each Ready build and Ready test it keeps what the
+first tests need, and a page is given those of the last eight days (`first_tests`).
 `api/live` is one stream (server-sent events) for each open page: all there is, then each
 change. A slow page is given the last of several changes. A beat comes where nothing changes.
 

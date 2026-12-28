@@ -29,7 +29,7 @@ function bar(used, pace, full) {
   return e;
 }
 
-const state = { docs: {}, status: null, offset: 0, heard: 0, lost: null, timeline: null, past: null, words: "", box: "", thread: null, aim: null, next: null, sought: "", listAt: 0 };
+const state = { docs: {}, firsts: null, status: null, offset: 0, heard: 0, lost: null, timeline: null, past: null, words: "", box: "", thread: null, aim: null, next: null, sought: "", listAt: 0 };
 const now = () => Date.now() + state.offset;
 const { list, some } = model;
 const timed = (ms, from) => model.clock(ms, from, state.status?.weekday_days ?? 6);
@@ -42,10 +42,11 @@ function connect() {
   source.onmessage = (e) => {
     const update = JSON.parse(e.data);
     const away = !state.status || state.status.lost || state.lost;
-    if (update.all) state.docs = {};
+    if (update.all) [state.docs, state.firsts] = [{}, null];
     state.offset = model.time(update.now) - Date.now();
     [state.heard, state.lost] = [Date.now(), null];
     if (update.status) state.status = update.status;
+    if (update.first_tests) state.firsts = update.first_tests;
     for (const [name, doc] of Object.entries(update.docs ?? {})) {
       if (doc === null) delete state.docs[name];
       else state.docs[name] = doc;
@@ -1025,12 +1026,31 @@ const serviceRow = (s) =>
     cell("started", { class: "nowrap", title: clock(s.started) }, model.when(s.started, now())),
     cell("version", null, s.version));
 
+const shareOf = ({ share, ended }) => (ended ? `${share} of ${ended}` : "none ended");
+
+/** Its platforms stand below the whole, where there are several. */
+const firstCell = (r, span) =>
+  cell(span === "day" ? "last 24 hours" : "7 days before", null, h("span", { class: "count" }, shareOf(r[span])),
+    r.platforms.length > 1 ? r.platforms.map((p) => h("small", null, `${p.platform}: ${shareOf(p[span])}`)) : h("small", null, r.platforms[0].platform));
+
+function firstTestsView() {
+  const rows = model.firstTests(state.firsts, now());
+  return [
+    h("h3", null, "First tests that failed"),
+    rows.length ? table(["Repository", "Last 24 hours", "7 days before"], rows.map((r) =>
+      h("tr", { "data-row": `first ${r.repo}` }, cell("", null, r.repo), firstCell(r, "day"), firstCell(r, "before"))), "firsts")
+      : h("p", { class: "empty card" }, state.firsts ? "No first test has ended in these eight days." : "Not read yet."),
+    h("p", { class: "quiet" }, "Of each task the first test of a change that was handed in, on each platform: how many failed, of how many that ended. Repeats, results taken over from another run, landing checks, artifact tests and runs that ended without a result are left out."),
+  ];
+}
+
 function healthView() {
   const [runs, services] = [model.runs(state.docs, state.status), model.services(state.docs, now())];
   return [
     h("section", null, h("h2", null, "Builds and tests"),
       runs.length ? table(["What", "Of", "Task", "State", "For", "Step now", "Host"], runs.map(runRow), "runs")
-        : h("p", { class: "empty card" }, "No build and no test runs or waits.")),
+        : h("p", { class: "empty card" }, "No build and no test runs or waits."),
+      firstTestsView()),
     h("section", null, h("h2", null, "Services"),
       services.length ? table(["Service", "Host", "State", "Started", "Version"], services.map(serviceRow), "services")
         : h("p", { class: "empty card" }, "No service has said that it started."),

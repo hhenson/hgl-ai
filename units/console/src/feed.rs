@@ -1,5 +1,6 @@
 //! What the page shows: the documents as the hub has them, followed live. The feed holds
-//! each document as its unit wrote it, less secrets, and derives nothing.
+//! each document as its unit wrote it, less secrets, and derives nothing but which test run
+//! was the first of a task ([`crate::first`]).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -19,6 +20,7 @@ use sha2::Sha256;
 use tokio::sync::watch;
 
 use crate::{
+    first::{self, First, Tests},
     schema,
     settings::{Live, Settings},
 };
@@ -123,7 +125,7 @@ const SOURCES: [Source; 18] = [
     all("doc.state.usual.", "doc.state.usual.v1", &["rows"]),
     all("doc.deploy.host.", "doc.deploy.host.v1", &["units"]),
     live(
-        "doc.builder.build.",
+        first::BUILD,
         "doc.builder.build.v2",
         &[
             "id",
@@ -144,7 +146,7 @@ const SOURCES: [Source; 18] = [
         ],
     ),
     live(
-        "doc.tester.run.",
+        first::RUN,
         // A record does not say its version. The second accepts each good one of the first.
         "doc.tester.run.v2",
         &[
@@ -246,6 +248,9 @@ impl Source {
         Ok((value != json!({})).then_some(value))
     }
 }
+
+/// How far back the page counts the first tests: a day, and the seven before it.
+const FIRST_DAYS: i64 = 8;
 
 const USUAL_MOST_RECENT: usize = 50;
 
@@ -432,6 +437,26 @@ struct State {
     shown: Settings,
     /// When any of the four fields before this one last changed.
     status_at: u64,
+    tests: Tests,
+    /// The first tests, once every build and run is read: before, a later one can look first.
+    firsts: Option<Vec<First>>,
+    firsts_at: u64,
+}
+
+impl State {
+    /// Find the first tests again. Whether that changes them.
+    fn find_firsts(&mut self, at: u64) -> bool {
+        let read = |of: &str| self.sources.get(of) == Some(&None);
+        if !(read(first::BUILD) && read(first::RUN)) {
+            return false;
+        }
+        let firsts = Some(self.tests.firsts());
+        let changed = self.firsts != firsts;
+        if changed {
+            (self.firsts, self.firsts_at) = (firsts, at);
+        }
+        changed
+    }
 }
 
 pub struct Feed {
@@ -514,6 +539,18 @@ impl Feed {
                 "quiet_hours": s.tuning.quiet_hours,
             });
         }
+        if let Some(firsts) = state.firsts.as_ref().filter(|_| state.firsts_at > from) {
+            let old = now - chrono::Duration::days(FIRST_DAYS);
+            let rows = firsts.iter().filter(|f| f.at > old).map(|f| {
+                json!({
+                    "repo": mask_key(&f.repo),
+                    "platform": f.platform,
+                    "at": utc_stamp(f.at),
+                    "failed": f.failed,
+                })
+            });
+            update["first_tests"] = rows.collect();
+        }
         let old = now - chrono::Duration::hours(state.shown.tuning.landed_hours.into());
         let docs: Map<String, Value> = (state.docs.iter())
             .filter(|(_, e)| e.at > from)
@@ -527,8 +564,10 @@ impl Feed {
     }
 
     fn put(&self, source: &Source, doc: Doc) {
+        let fact = first::read(&doc.name, &doc.value);
         let read = source.read(doc.value);
         self.change(|state, at| {
+            let found = state.tests.put(&doc.name, fact) && state.find_firsts(at);
             let refused = match &read {
                 Ok(_) => state.refused.remove(&doc.name),
                 Err(why) => {
@@ -544,7 +583,7 @@ impl Feed {
             // on an issue, or of a build that was over before.
             let told = state.docs.get(&doc.name).and_then(|e| e.value.as_ref());
             if told == value.as_ref() {
-                return refused;
+                return refused || found;
             }
             state.docs.insert(doc.name, Entry { at, value });
             true
@@ -552,10 +591,13 @@ impl Feed {
     }
 
     fn source(&self, source: &Source, why: Option<String>) {
-        self.status(|state| {
+        self.change(|state, at| {
             let changed = state.sources.get(source.of) != Some(&why);
             state.sources.insert(source.of, why);
-            changed
+            if changed {
+                state.status_at = at;
+            }
+            state.find_firsts(at) || changed
         });
     }
 
@@ -585,6 +627,8 @@ impl Feed {
         // Gone while no watch was open, as from a bucket that was made again.
         self.change(|state, at| {
             let mut changed = false;
+            // Counted once this source is read whole, below.
+            state.tests.keep(source.of, &unread);
             for (name, e) in &mut state.docs {
                 if source.holds(name) && e.value.is_some() && !unread.contains(name) {
                     *e = Entry { at, value: None };
