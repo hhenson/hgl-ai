@@ -1585,8 +1585,8 @@ async fn no_other_claims_an_issue_while_a_close_can_still_arrive() {
 
 #[tokio::test(start_paused = true)]
 async fn a_close_that_can_still_arrive_is_not_sent_again() {
-    // The gateway's answer proves nothing, the forge's refusal does.
-    for (status, waits) in [(502, 4), (403, 1)] {
+    // A gateway's error and an acceptance prove nothing, the forge's refusal does.
+    for (status, waits) in [(502, 4), (202, 4), (403, 1)] {
         let rig = Rig::bound().await;
         rig.forge(|f| {
             f.plain = 2;

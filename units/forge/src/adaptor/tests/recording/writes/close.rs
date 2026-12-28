@@ -504,3 +504,24 @@ async fn a_close_that_waits_for_a_landings_does_not_take_it_for_its_own() {
     let landing = closes.turn(hub, repo, 12, 120).await;
     assert_eq!(landing.claim(WRITER, "landing", None).await, Ok(false));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_close_that_was_only_accepted_can_still_arrive() {
+    let rig = Rig::new();
+    rig.board(|b| b.faults.extend([Fault::Fine, Fault::Status(202)]));
+    let mut asked = rig.begin(rig.v3("a", &close("k")));
+    assert!(poll(&mut asked).is_none());
+    assert_eq!(rig.writes(), BOTH);
+    // No landing closes the issue meanwhile.
+    let hub = rig.ingress.hub.as_ref();
+    let repo = rig.ingress.repos.values().next().unwrap();
+    let landing = rig.ingress.landings.closes.turn(hub, repo, 12, 120).await;
+    let claimed = landing.claim(WRITER, "landing", None).await;
+    assert!(claimed.unwrap_err().contains("can still arrive"));
+    drop(landing);
+    rig.clock.advance(chrono::Duration::seconds(115));
+    assert!(poll(&mut asked).is_none());
+    assert_eq!(rig.writes(), BOTH);
+    assert!(is_closed(&rig.end(asked)));
+    assert_eq!(rig.writes(), [BOTH[0], BOTH[1], BOTH[1]]);
+}

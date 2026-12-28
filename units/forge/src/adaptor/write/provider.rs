@@ -710,6 +710,8 @@ impl Target<'_> {
         };
         let comment = matches!(self.asked.op, Op::Comment { .. });
         match reply.status {
+            // Accepted, and it can still be to come.
+            202 => Ok(Sending::Lost),
             200..=299 => Ok(Sending::Made(
                 serde_json::from_str(&reply.body).unwrap_or_default(),
             )),

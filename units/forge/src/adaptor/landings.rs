@@ -916,7 +916,8 @@ async fn shut_issue(
         done = false;
         let status = repo.transport.send_status(request).await;
         done = match &status {
-            Ok(status) => matches!(status, 200..=299) || unwritten(*status),
+            // Any other, as a 202, leaves open what is still to come.
+            Ok(status) => taken(*status, &what).is_ok() || unwritten(*status),
             Err(err) => matches!(err, crate::Error::NotSent),
         };
         taken(
