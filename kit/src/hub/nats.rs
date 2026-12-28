@@ -898,7 +898,8 @@ impl NatsHub {
     /// Read the reader `reader` of `stream` to the end it had when it was made, until
     /// `visit` says it has what it wants: a read that writers keep adding to still ends,
     /// and each batch is bounded in time, so a hub that stops answering does not hold it
-    /// (`kv_read::read`).
+    /// (`kv_read::read`). A batch that ends early is not the end ([`Batches`]), and a
+    /// message that was lost is an error, never a shorter answer.
     async fn read_to_end(
         &self,
         reader: &PullConsumer,
@@ -907,33 +908,36 @@ impl NatsHub {
         mut visit: impl FnMut(&jetstream::Message) -> bool,
     ) -> Result<()> {
         let info = reader.cached_info();
-        let mut remaining = info.num_pending;
+        let mut batches = Batches::new(info.num_pending);
         let subject = format!("{API_PREFIX}.CONSUMER.MSG.NEXT.{stream}.{}", info.name);
         let conn = &self.conn;
+        let began = held::connects(conn);
         let read = async {
-            while remaining > 0 {
-                let count = remaining.min(READ_BATCH as u64);
+            while let Some(count) = batches.next() {
                 let batch = async {
-                    let batch = reader.fetch().max_messages(count as usize).messages();
+                    let batch = reader.fetch().max_messages(count).messages();
                     let mut batch = batch.await.map_err(|e| conn.failed(what, e))?;
-                    let mut received = 0;
                     while let Some(m) = batch.next().await {
-                        received += 1;
-                        if visit(&m.map_err(|e| conn.failed(what, e))?) {
-                            return Ok(None);
+                        let m = m.map_err(|e| conn.failed(what, e))?;
+                        let info = m.info().map_err(|e| HubError::Invalid(e.to_string()))?;
+                        if !batches.given(info.consumer_sequence) {
+                            return Err(conn.away(format!("{what}: a message was lost")));
+                        }
+                        if visit(&m) {
+                            return Ok(true);
                         }
                     }
-                    Ok(Some(received))
+                    Ok(false)
                 };
                 let late = |_| conn.away(format!("{what}: no answer in {CONNECT_TIMEOUT:?}"));
                 let batch = tokio::time::timeout(CONNECT_TIMEOUT, batch).await;
-                let Some(received) = batch.map_err(late)?? else {
+                if batch.map_err(late)?? {
                     return Ok(());
-                };
-                if received < count {
-                    break;
                 }
-                remaining -= received;
+            }
+            // What was on its way when the connection ended is not given again.
+            if batches.short() && began != held::connects(conn) {
+                return Err(conn.away(format!("{what}: the connection was lost")));
             }
             Ok(())
         };
@@ -1848,6 +1852,45 @@ fn msg_id(headers: &async_nats::HeaderMap) -> Option<&str> {
     Some(id.as_str())
 }
 
+/// How far a read of a reader's `due` messages is. The hub can end a batch before it is
+/// full, as when the connection is made again: only the messages say what has come. So a
+/// read ends at `due`, or where the hub twice has no more: it then dropped the others, as
+/// it does with a key that was written again.
+struct Batches {
+    due: u64,
+    seen: u64,
+    /// What had come at the start of this batch, and how many before it in a row gave none.
+    before: u64,
+    empty: u8,
+}
+impl Batches {
+    fn new(due: u64) -> Self {
+        Self {
+            due,
+            seen: 0,
+            before: 0,
+            empty: 0,
+        }
+    }
+    /// The size of the next batch, or none at the end. Called once before each.
+    fn next(&mut self) -> Option<usize> {
+        let gave = self.seen > self.before;
+        self.empty = if gave { 0 } else { self.empty + 1 };
+        self.before = self.seen;
+        // The first call counts as one that gave none.
+        let left = self.due.saturating_sub(self.seen);
+        (left > 0 && self.empty < 3).then(|| left.min(READ_BATCH as u64) as usize)
+    }
+    /// The delivery numbered `sequence` came. False where one before it did not.
+    fn given(&mut self, sequence: u64) -> bool {
+        self.seen += 1;
+        self.seen == sequence
+    }
+    fn short(&self) -> bool {
+        self.seen < self.due
+    }
+}
+
 /// A KV message that holds a value, not a delete or a purge (`kv_read::is_put`).
 fn is_put(headers: Option<&async_nats::HeaderMap>) -> bool {
     let Some(headers) = headers else { return true };
@@ -2363,6 +2406,40 @@ impl Hub for NatsHub {
 mod tests {
     use super::*;
     use futures::FutureExt;
+
+    /// Read `due` where the hub gives `batches` in turn, then nothing.
+    fn read(due: u64, batches: &[u64]) -> (u64, bool) {
+        let (mut read, mut hub) = (Batches::new(due), batches.iter());
+        while let Some(count) = read.next() {
+            let gives = hub.next().copied().unwrap_or(0);
+            assert!(gives <= count as u64);
+            for _ in 0..gives {
+                assert!(read.given(read.seen + 1));
+            }
+        }
+        (read.seen, read.short())
+    }
+
+    #[test]
+    fn a_batch_that_ends_early_is_not_the_end_of_the_read() {
+        assert_eq!(read(600, &[256, 256, 88]), (600, false));
+        assert_eq!(read(600, &[256, 3, 256, 85]), (600, false));
+        assert_eq!(read(600, &[256, 0, 256, 88]), (600, false));
+        assert_eq!(read(600, &[0, 256, 0, 256, 88]), (600, false));
+    }
+
+    #[test]
+    fn a_read_ends_where_the_hub_has_no_more() {
+        assert_eq!(read(0, &[]), (0, false));
+        assert_eq!(read(600, &[256, 256, 80]), (592, true));
+    }
+
+    #[test]
+    fn a_message_that_did_not_come_shows_in_the_next_number() {
+        let mut read = Batches::new(3);
+        assert!(read.next().is_some() && read.given(1));
+        assert!(!read.given(3));
+    }
 
     #[test]
     fn an_id_is_kept_while_the_stream_may_have_a_message_of_it() {
