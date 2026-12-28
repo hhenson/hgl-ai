@@ -3,7 +3,7 @@ use super::super::super::queue_renew::{held_at, last_of};
 use super::*;
 use std::collections::BTreeSet;
 
-const FILES: [&str; 6] = [
+pub(super) const FILES: [&str; 6] = [
     "units/demo/src/a",
     "units/next/src/a",
     "units/builder/src/a",
@@ -92,7 +92,7 @@ async fn unit_train(count: usize, work: Work) -> Result<Run> {
     Ok(run)
 }
 
-fn asked_for(jobs: &[Message]) -> Vec<&str> {
+pub(super) fn asked_for(jobs: &[Message]) -> Vec<&str> {
     jobs.iter().map(|m| str_of(m, "unit")).collect()
 }
 

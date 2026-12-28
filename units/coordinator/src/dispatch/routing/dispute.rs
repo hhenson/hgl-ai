@@ -296,6 +296,8 @@ pub(super) fn ask(
             ask.answered = facts.latest(&seat, &c.head, &b);
             ask.stamp = Some(stamp);
             ask.reviewer = Some((w, b));
+            // Only the binding that gave the findings can answer, whatever it is.
+            ask.needs_effort = Some(false);
             ask
         }
         Err(why) => {

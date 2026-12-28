@@ -988,6 +988,17 @@ async fn a_clean_review_that_the_stage_refuses_answers_no_finding() {
         })
         .await;
         let _a = p.answer_requests(&unit).await;
+        // Each reviewer is bound at the effort of its receipt.
+        for (role, model, effort) in [("review", NEON, "high"), ("review-final", CARBON, effort)] {
+            let mut bound = super::effort(20, effort);
+            bound.body["seat"]["role"] = json!(role);
+            bound.body["binding"]["model"] = json!(model);
+            let seat = &bound.body["seat"];
+            let doc = json!({"seat":seat,"repo":"demo","issue":12,"bindings":[stored(&bound)]});
+            let key = format!("doc.bridge.seat.worker.{role}.demo.12");
+            let bridge = p.connect("bridge.host-b");
+            bridge.doc_create(&key, doc).await.unwrap();
+        }
         give(&ctx, &m).await;
         give(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
         assert_eq!(asks(&p).len(), 2);

@@ -873,15 +873,24 @@ impl Pool<'_> {
             }
             _ => b,
         };
+        // Where the binding in force has not the effort that the stage needs, the
+        // same account can still offer it, under a new binding.
+        let mut fitting = |b: Binding| {
+            let old = kept(b.clone());
+            match eligible(&old) {
+                Err(_) if b.effort.is_some() && b.effort != old.effort => eligible(&b).map(|()| b),
+                fits => fits.map(|()| old),
+            }
+        };
         let mut local_allowance = false;
         let mut stage_eligible = BTreeSet::new();
         let result = self
             .recommend_filtered(w, class, request, None, |options, passed| {
                 let mut skipped = BTreeSet::new();
                 let mut fits = Vec::new();
-                for b in options.into_iter().map(kept) {
-                    match eligible(&b) {
-                        Ok(()) => {
+                for b in options {
+                    match fitting(b) {
+                        Ok(b) => {
                             if let (Some(account), Some(model)) = (&b.account, &b.model) {
                                 stage_eligible.insert(Offered {
                                     account: account.clone(),
@@ -900,9 +909,8 @@ impl Pool<'_> {
                     let Some(b) = p.binding.as_deref().cloned() else {
                         continue;
                     };
-                    let b = kept(b);
-                    match eligible(&b) {
-                        Ok(()) => {
+                    match fitting(b) {
+                        Ok(b) => {
                             if p.why.word() == Some(crate::For::Allowance) {
                                 local_allowance = true;
                             }

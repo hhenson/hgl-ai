@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hgl_ai_kit::{Doc, Hub};
+use hgl_ai_kit::{Doc, Hub, Revision};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -558,6 +558,18 @@ impl Policy {
             ReviewerRef::Inline(r) => Some(r),
         }
     }
+
+    /// Whether this stage takes a receipt by its effort.
+    pub fn needs_effort(&self, stage: &Stage) -> bool {
+        self.reviewer(stage).is_some_and(|r| r.effort.is_some())
+    }
+
+    /// Whether some stage that a worker of this role reviews does.
+    pub fn role_needs_effort(&self, role: &str) -> bool {
+        let paths = self.rule.iter().flat_map(|r| &r.path);
+        let mut stages = paths.flat_map(|p| p.stage.iter().enumerate());
+        stages.any(|(n, stage)| stage.role(n) == role && self.needs_effort(stage))
+    }
 }
 
 /// Every place the schema has a table holds a table: `reviewers` and each group, each
@@ -941,6 +953,12 @@ impl PolicyDoc {
             &current,
             kept.as_ref().ok().and_then(Option::as_ref),
         ))
+    }
+
+    /// The rules as they were at this revision, if the hub still gives them.
+    pub async fn read_at(hub: &dyn Hub, revision: Revision) -> Option<Self> {
+        let kept = hub.doc_get_at(Self::RULES, revision).await.ok()??;
+        Some(Self::retained(&kept, Some(&kept)))
     }
 
     fn retained(current: &Doc, kept: Option<&Doc>) -> Self {

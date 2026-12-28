@@ -1,7 +1,7 @@
 //! Select trains through the normal service loop and live host settings.
 use super::*;
 
-const ROSTER: &str = "doc.lander.trains";
+pub(super) const ROSTER: &str = "doc.lander.trains";
 
 pub(super) fn enable(run: &Run, batch: u32, trains: u32) -> Result<()> {
     let file = run.fleet.dir.path().join("host.toml");
@@ -339,14 +339,14 @@ async fn a_negative_reply_cannot_hide_an_owned_build_on_a_main_move() -> Result<
 }
 
 /// Let the service reach its first wait without advancing scripted time.
-async fn idle(run: &Run) {
+pub(super) async fn idle(run: &Run) {
     tokio::select! {
         () = run.idle.notified() => {}
         ended = run.lander.work() => panic!("{ended:?}"),
     }
 }
 
-async fn saved_tip(run: &Run) -> Result<Staged> {
+pub(super) async fn saved_tip(run: &Run) -> Result<Staged> {
     let doc = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
     let members = doc.value["train_gate"]["members"].as_array().unwrap();
     Ok(serde_json::from_value(
