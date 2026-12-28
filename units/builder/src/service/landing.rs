@@ -1261,7 +1261,7 @@ impl Worker {
     }
 
     /// Leave the place of the row to the operator.
-    async fn leave(&self, h: &dyn Hub, mut row: Doc, why: &str) -> Result<()> {
+    async fn leave_place(&self, h: &dyn Hub, mut row: Doc, why: &str) -> Result<()> {
         let (repo, issue) = (field(&row.value, "repo")?, &row.value["issue"]);
         warn_left(&format!("{}={repo}={issue}", self.lane.cfg.host), why);
         row.value["left"] = why.into();
@@ -1338,17 +1338,17 @@ impl Worker {
         } else {
             let Some(end) = end else {
                 let why = "an earlier builder recorded the end, without the event of it";
-                return self.leave(h, row, why).await;
+                return self.leave_place(h, row, why).await;
             };
             // An opening holds in one EVT.
             if evt_made(h).await? != end.evt {
                 let why = "EVT was made again after the end";
-                return self.leave(h, row, why).await;
+                return self.leave_place(h, row, why).await;
             }
             let by = field(&row.value, "ended_by")?.to_owned();
             match self.remove(h, repo, issue, &end, by).await {
                 Ok(None) => {}
-                Ok(Some(why)) => return self.leave(h, row, why).await,
+                Ok(Some(why)) => return self.leave_place(h, row, why).await,
                 Err(e) if e.is::<crate::lane::NotOnForge>() => {
                     let place = format!("{}={repo}={issue}", self.lane.cfg.host);
                     tracing::warn!(%name, %e, "task cleanup waits for \
