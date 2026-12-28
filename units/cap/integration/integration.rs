@@ -2008,7 +2008,7 @@ fn codex_reads_only_the_login_linked_from_the_selected_session() {
 set -e
 cat task/source
 echo ok > login/sessions/mine/state
-if [ "$PROFILE" = reviewer ]; then
+if [ "$PROFILE" != implementor ]; then
     if (echo forbidden > task/source) 2>/dev/null; then exit 11; fi
     if (echo forbidden > task/out) 2>/dev/null; then exit 12; fi
 else
@@ -2039,21 +2039,25 @@ done
             ("implementor", &["--writable", "task"][..]),
             ("reviewer", &[]),
             ("reviewer", &["--writable", "test"]),
+            ("seat", &[]),
+            ("seat", &["--writable", "test"]),
         ] {
-            let args = [
-                &["1G", "--profile", profile],
-                tree,
-                &[
-                    "--writable",
-                    "login/sessions/mine",
-                    "--",
-                    "./seat-codex",
-                    "run",
-                    "--cwd",
-                    "task",
-                ],
-            ]
-            .concat();
+            let mut args = vec!["1G"];
+            if profile == "seat" && tree.is_empty() {
+                args.extend(include_str!("triage-sandbox.args").lines());
+            } else {
+                args.extend(["--profile", profile]);
+                args.extend_from_slice(tree);
+                args.push("--writable");
+            }
+            args.extend([
+                "login/sessions/mine",
+                "--",
+                "./seat-codex",
+                "run",
+                "--cwd",
+                "task",
+            ]);
             let out = cap(&args)
                 .current_dir(&root)
                 .env("HOME", &root)
