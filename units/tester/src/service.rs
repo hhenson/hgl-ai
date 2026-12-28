@@ -1606,7 +1606,9 @@ impl Worker {
     ) -> Result<Option<Doc>> {
         // The start is written at a revision that a closure from now on changes first.
         let row = get(h, id).await?.value;
-        if row["status"] == "queued" && self.current(&row) && self.placement(h, &row).await?.is_some()
+        if row["status"] == "queued"
+            && self.current(&row)
+            && self.placement(h, &row).await?.is_some()
         {
             ensure!(closing::stays_open(h, &row).await?, "ended");
         }
