@@ -5,6 +5,7 @@ use crate::redact::{credentials, redact, replace_path_matches};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::path::{Component, Path};
+use std::sync::LazyLock;
 
 const DEFAULT_TEXT_BYTES: usize = 24 << 10;
 // Leave space for the note envelope, which is stamped after the body is prepared.
@@ -12,7 +13,7 @@ const ENVELOPE_BYTES: usize = 4096;
 
 /// Attach excerpts using the producer's existing step log reader. The callback
 /// supplies a tail already masked in its original log context, with known
-/// checkout paths made relative before path masking (see [`repository_line`]).
+/// checkout paths made relative before path masking (see [`CheckoutPaths::repository_line`]).
 /// Pass the same checkout, when known, to normalize the summary diagnostics.
 pub fn attach(
     body: &mut Value,
@@ -46,6 +47,7 @@ fn attach_bounded(
         return;
     }
     let mut left = limit;
+    let checkout = checkout.and_then(CheckoutPaths::new);
 
     let logs: Vec<_> = body["steps"]
         .as_array()
@@ -55,7 +57,12 @@ fn attach_bounded(
         .filter_map(|step| step["name"].as_str())
         .filter_map(|step| {
             let tail = redacted_tail(step).filter(|tail| !tail.is_empty())?;
-            Some((step, tail))
+            let tail = String::from_utf8(tail)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            let row = json!({"step": step, "text": ""});
+            let overhead = serde_json::to_vec(&row).expect("row is JSON").len();
+            let minimum = wire_bytes(tail.chars().next_back()?);
+            Some((step, tail, overhead, minimum))
         })
         .collect();
     let diagnostics = || {
@@ -65,36 +72,39 @@ fn attach_bounded(
     };
     let count = logs.len();
     let mut excerpts = Vec::new();
-    for (index, (step, tail)) in logs.into_iter().enumerate() {
+    for (index, (step, tail, overhead, minimum)) in logs.iter().enumerate() {
         let remaining = count - index;
-        let empty_row = json!({"step": step, "text": ""});
-        let overhead = serde_json::to_vec(&empty_row).expect("row is JSON").len()
-            + usize::from(!excerpts.is_empty());
-        if left == 0 || room <= overhead {
+        let overhead = overhead + usize::from(!excerpts.is_empty());
+        let minimum = overhead + minimum;
+        if left == 0 || room < minimum {
             continue;
         }
         let share = left / remaining;
-        let wire_share = room / remaining;
-        // In a nearly full note, admit a row when it fits in the total room.
-        let wire_share = if wire_share > overhead {
-            wire_share
-        } else {
-            room
-        };
+
+        // Keep enough wire room for later rows to carry at least the last
+        // character of their tails. Rows that fit can borrow unused space.
+        let mut reserved = 0;
+        for (_, _, later_overhead, later_minimum) in &logs[index + 1..] {
+            let cost = later_overhead + later_minimum + 1; // comma between rows
+            if cost <= room - minimum - reserved {
+                reserved += cost;
+            }
+        }
+        let wire_share = minimum + (room - minimum - reserved) / remaining;
         let mut budget = TextBudget {
             bytes: share,
             wire: wire_share - overhead,
         };
         let mut text = String::new();
         for message in diagnostics()
-            .filter(|row| row["step"].as_str() == Some(step))
+            .filter(|row| row["step"].as_str() == Some(*step))
             .filter_map(|row| row["message"].as_str())
             .filter(|message| !message.is_empty())
         {
             if budget.bytes < 2 || budget.wire < 3 {
                 break;
             }
-            let message = diagnostic(message, checkout);
+            let message = diagnostic(message, checkout.as_ref());
             budget.bytes -= 1;
             budget.wire -= 2;
             let end = message
@@ -111,7 +121,6 @@ fn attach_bounded(
             text.push('\n');
         }
 
-        let tail = String::from_utf8_lossy(&tail);
         let tail_bytes: usize = tail
             .chars()
             .rev()
@@ -142,11 +151,7 @@ struct TextBudget {
 impl TextBudget {
     fn take(&mut self, c: char) -> bool {
         let bytes = c.len_utf8();
-        let wire = match c {
-            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
-            '\u{0}'..='\u{1f}' => 6,
-            _ => bytes,
-        };
+        let wire = wire_bytes(c);
         if self.bytes < bytes || self.wire < wire {
             return false;
         }
@@ -156,98 +161,118 @@ impl TextBudget {
     }
 }
 
-fn diagnostic(message: &str, checkout: Option<&str>) -> String {
-    let Some(checkout) = checkout.and_then(checkout_prefix) else {
+fn wire_bytes(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        '\u{0}'..='\u{1f}' => 6,
+        _ => c.len_utf8(),
+    }
+}
+
+fn diagnostic(message: &str, checkout: Option<&CheckoutPaths<'_>>) -> String {
+    let Some(checkout) = checkout else {
         return redact(message);
     };
     // Mask credentials across the whole diagnostic before treating paths line by line.
     let message = credentials(message);
     let mut normalized = String::new();
     for line in message.split_inclusive('\n') {
-        let relative = repository_line(line, checkout);
+        let relative = checkout.repository_line(line);
         normalized.push_str(relative.as_deref().unwrap_or(line));
     }
     redact(&normalized)
 }
 
-/// Make complete checkout paths relative before the producer's usual masks.
-/// Use on complete log lines only, after checking the original reader's
-/// multiline and decoded credential masks. A line whose checkout cannot be
-/// fully removed is returned masked, including when the checkout is outside a
-/// home directory. `None` means the reader should use its ordinary masking.
-pub fn repository_line(line: &str, checkout: &str) -> Option<String> {
-    let checkout = checkout_prefix(checkout)?;
-    let first = checkout
-        .split(std::path::is_separator)
-        .find(|part| !part.is_empty() && *part != ".")?;
-    if !line.contains(first) {
-        return None;
-    }
+/// A checkout matcher that can be reused across a producer's log lines.
+pub struct CheckoutPaths<'a> {
+    checkout: &'a str,
+    prefix: Regex,
+}
+
+static PARENT_COMPONENT: LazyLock<Regex> = LazyLock::new(|| {
     let separator = if cfg!(windows) { r"[\\/]" } else { "/" };
-    let between = format!(r"{separator}+(?:\.{separator}+)*");
-    let mut pattern = String::new();
-    if checkout.starts_with(std::path::is_separator) {
-        pattern.push_str(&between);
-    }
-    let parts = checkout
-        .split(std::path::is_separator)
-        .filter(|part| !part.is_empty() && *part != ".")
-        .map(regex::escape)
-        .collect::<Vec<_>>();
-    pattern.push_str(&parts.join(&between));
-    let prefix = Regex::new(&pattern).ok()?;
-    if !prefix.is_match(line) {
-        return None;
+    Regex::new(&format!(r#"{separator}\.\.(?:{separator}|$|[\s:'"\])])"#))
+        .expect("parent path component")
+});
+
+impl<'a> CheckoutPaths<'a> {
+    pub fn new(checkout: &'a str) -> Option<Self> {
+        let checkout = checkout.trim_end_matches(std::path::is_separator);
+        if !Path::new(checkout).is_absolute() {
+            return None;
+        }
+        let separator = if cfg!(windows) { r"[\\/]" } else { "/" };
+        let between = format!(r"{separator}+(?:\.{separator}+)*");
+        let mut pattern = String::new();
+        if checkout.starts_with(std::path::is_separator) {
+            pattern.push_str(&between);
+        }
+        let parts = checkout
+            .split(std::path::is_separator)
+            .filter(|part| !part.is_empty() && *part != ".")
+            .map(regex::escape)
+            .collect::<Vec<_>>();
+        pattern.push_str(&parts.join(&between));
+        let prefix = Regex::new(&pattern).ok()?;
+        Some(Self { checkout, prefix })
     }
 
-    let newline = if line.ends_with("\r\n") {
-        "\r\n"
-    } else if line.ends_with('\n') {
-        "\n"
-    } else {
-        ""
-    };
-    let masked = || format!("[redacted]{newline}");
-    if credentials(line) != line {
-        return Some(masked());
-    }
+    /// Make complete checkout paths relative before applying the reader's
+    /// usual masks. Use only after checking original multiline and decoded
+    /// credential masks. Ambiguous paths are masked without filesystem lookup.
+    pub fn repository_line(&self, line: &str) -> Option<String> {
+        let ambiguous = PARENT_COMPONENT.is_match(line);
+        let prefix = &self.prefix;
+        let checkout = self.checkout;
+        if !ambiguous && !prefix.is_match(line) {
+            return None;
+        }
 
-    // A rustfmt header delimits the file even when the path contains spaces.
-    if let Some((path, location)) = line
-        .strip_prefix("Diff in ")
-        .and_then(|line| line.trim_end().strip_suffix(':'))
-        .and_then(|line| line.rsplit_once(':'))
-        && let Some(path) = relative_file(path, checkout)
-        && !location.is_empty()
-        && location.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        let result = format!("Diff in {path}:{location}:{newline}");
-        return Some(if prefix.is_match(&result) {
+        let newline = if line.ends_with("\r\n") {
+            "\r\n"
+        } else if line.ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        };
+        let masked = || format!("[redacted]{newline}");
+        if ambiguous || credentials(line) != line {
+            return Some(masked());
+        }
+
+        // A rustfmt header delimits the file even when the path contains spaces.
+        if let Some((path, location)) = line
+            .strip_prefix("Diff in ")
+            .and_then(|line| line.trim_end().strip_suffix(':'))
+            .and_then(|line| line.rsplit_once(':'))
+            && let Some(path) = relative_file(path, checkout)
+            && !location.is_empty()
+            && location.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            let result = format!("Diff in {path}:{location}:{newline}");
+            return Some(if prefix.is_match(&result) {
+                masked()
+            } else {
+                result
+            });
+        }
+
+        let result =
+            replace_path_matches(line, prefix.find_iter(line).map(|m| m.range()), |span| {
+                let rest = &line[span.end..];
+                let end = rest
+                    .find(|c: char| c.is_whitespace() || matches!(c, ':' | '\'' | '"' | ')' | ']'))
+                    .map_or(line.len(), |end| span.end + end);
+                let path = relative_file(&line[span.start..end], checkout)?;
+                Some((end, path))
+            })
+            .unwrap_or_else(masked);
+        Some(if prefix.is_match(&result) {
             masked()
         } else {
             result
-        });
+        })
     }
-
-    let result = replace_path_matches(line, prefix.find_iter(line).map(|m| m.range()), |span| {
-        let rest = &line[span.end..];
-        let end = rest
-            .find(|c: char| c.is_whitespace() || matches!(c, ':' | '\'' | '"' | ')' | ']'))
-            .map_or(line.len(), |end| span.end + end);
-        let path = relative_file(&line[span.start..end], checkout)?;
-        Some((end, path))
-    })
-    .unwrap_or_else(masked);
-    Some(if prefix.is_match(&result) {
-        masked()
-    } else {
-        result
-    })
-}
-
-fn checkout_prefix(checkout: &str) -> Option<&str> {
-    let checkout = checkout.trim_end_matches(std::path::is_separator);
-    Path::new(checkout).is_absolute().then_some(checkout)
 }
 
 fn relative_file<'a>(path: &'a str, checkout: &str) -> Option<&'a str> {
@@ -265,6 +290,10 @@ fn relative_file<'a>(path: &'a str, checkout: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn repository_line(line: &str, checkout: &str) -> Option<String> {
+        CheckoutPaths::new(checkout)?.repository_line(line)
+    }
 
     fn checkout() -> String {
         if cfg!(windows) {
@@ -381,6 +410,29 @@ mod tests {
         assert_eq!(logs[0]["step"], "format");
     }
 
+    #[test]
+    fn a_long_step_name_leaves_wire_room_for_the_next_row() {
+        let step = "a".repeat(40);
+        let mut body = failed_note();
+        body["steps"][0]["name"] = json!(&step);
+        body["errors"][0]["step"] = json!(&step);
+        body["errors"][0]["message"] = "x".repeat(1024).into();
+        body["padding"] = "".into();
+        let size = serde_json::to_vec(&body).unwrap().len();
+        let field = r#","failure_logs":[]"#.len();
+        body["padding"] = "x"
+            .repeat(MAX_MESSAGE_BYTES - ENVELOPE_BYTES - size - field - 100)
+            .into();
+        attach_bounded(&mut body, None, DEFAULT_TEXT_BYTES, |name| {
+            (name == step || name == "unit").then(|| b"tail".to_vec())
+        });
+        let logs = body["failure_logs"].as_array().unwrap();
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[0]["step"], step);
+        assert!(logs[0]["text"].as_str().unwrap().starts_with('x'));
+        assert_eq!(logs[1]["step"], "unit");
+    }
+
     #[cfg(unix)]
     #[test]
     fn checkout_components_can_have_redundant_separators_and_dots() {
@@ -390,6 +442,21 @@ mod tests {
             assert_eq!(
                 repository_line(&line, checkout).as_deref(),
                 Some("file=src/lib.rs:17"),
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_components_are_masked_even_before_the_checkout_name() {
+        let checkout = CheckoutPaths::new("/srv/work/tree").unwrap();
+        for line in [
+            "file=/srv/work/other/../tree/src/lib.rs:17\n",
+            "Diff in /srv/work/other dir/../tree/src/lib.rs:17:\n",
+        ] {
+            assert_eq!(
+                checkout.repository_line(line).as_deref(),
+                Some("[redacted]\n")
             );
         }
     }
