@@ -1,0 +1,22 @@
+{
+  "host": "test-a",
+  "used": 2,
+  "waiting": 1,
+  "in_force": {
+    "figures": {
+      "slots": 2,
+      "step_jobs": 8
+    },
+    "pool_bytes": null,
+    "since": "20261226T090000Z",
+    "rules_revision": 12,
+    "set": {
+      "slots": 2
+    }
+  },
+  "refused": null,
+  "unknown": [],
+  "running_short": [
+    "20261228-104500-1a2b3c"
+  ]
+}

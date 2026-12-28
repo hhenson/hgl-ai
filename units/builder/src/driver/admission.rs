@@ -3,6 +3,7 @@
 use super::capacity::{Capacity, Growth, Hold};
 use super::figures::Rules;
 use super::peaks::Peaks;
+use super::weights::{Places, Setter};
 use crate::Step;
 use crate::build::{AdmissionBlock, AdmissionWait};
 use crate::exec::HostError;
@@ -43,6 +44,8 @@ struct State {
     reserved: u64,
     next_id: u64,
     running: BTreeMap<u64, Running>,
+    /// The slices of the running steps' builds.
+    places: Places,
     // Each ready step keeps its place across backfills, even within one build.
     queue: VecDeque<Waiting>,
     attached: std::collections::BTreeSet<String>,
@@ -346,6 +349,7 @@ impl State {
     fn release(&mut self, id: u64) {
         let running = self.running.remove(&id).expect("live step");
         self.reserved -= running.bytes;
+        self.places.leave(id);
         self.notify();
     }
 
@@ -466,6 +470,8 @@ pub struct Host {
     rss: Residency,
     cache_readings: bool,
     state: Mutex<State>,
+    /// From the first launch in a slice on.
+    weights: std::sync::OnceLock<Setter>,
     /// What this pool holds beside the lane's other builder processes on the host.
     ledger: Option<Ledger>,
     #[cfg(test)]
@@ -802,6 +808,7 @@ impl Host {
             rss: Box::new(|steps| vec![None; steps.len()]),
             allows_slices,
             state: Mutex::default(),
+            weights: Default::default(),
             ledger,
             #[cfg(test)]
             queued: Default::default(),
@@ -859,7 +866,30 @@ impl Host {
         let State { wakes, builds, .. } = &mut *state;
         wakes.extend(builds.iter().map(|(id, wake)| (*id, wake.clone())));
         state.notify();
+        self.wake_weights();
         Ok(())
+    }
+
+    /// The CPU weights of the slices with running steps, as the builds are now.
+    pub(super) fn weights(&self) -> BTreeMap<String, u32> {
+        let Some(setter) = self.weights.get() else {
+            return BTreeMap::new();
+        };
+        self.weights_in(&setter.start)
+    }
+
+    fn weights_in(&self, start: &str) -> BTreeMap<String, u32> {
+        let state = self.state.lock().unwrap();
+        let rules = self.rules();
+        let weights = (rules.build_cpu_weight, rules.gate_cpu_weight);
+        let is_gate = |run: &str, turn| state.is_gate(run, turn);
+        state.places.weights(start, weights, is_gate)
+    }
+
+    fn wake_weights(&self) {
+        if let Some(setter) = self.weights.get() {
+            setter.wake();
+        }
     }
 
     /// Nothing but its cap bounds a step where there is no cgroup, so its limit is no more
@@ -1262,6 +1292,7 @@ impl Host {
         } else {
             state.attached.remove(run);
         }
+        self.wake_weights();
         if state.queue.iter().any(|w| w.run == run) {
             state.notify();
         }
@@ -1826,10 +1857,12 @@ impl Client {
             },
         );
         state.reserved += bytes;
+        state.places.enter(id, &self.run, self.turn);
         if let Some(l) = ledger
             && let Err(e) = l.publish_state(state)
         {
             state.running.remove(&id);
+            state.places.leave(id);
             state.reserved -= bytes;
             let _ = l.publish_state(state);
             return Err(e);
@@ -1894,6 +1927,16 @@ impl SliceRegistration {
             ledger.publish_state(&state)?;
         }
         Ok(())
+    }
+
+    /// The slice of the step's build, inside `start`, the slice of this start's commands. It
+    /// gets its CPU weight while the step runs.
+    pub(crate) fn slice_in(&self, start: &str) -> Option<String> {
+        let host = self.host.upgrade()?;
+        let slice = host.state.lock().unwrap().places.slice(self.id, start)?;
+        let new = || Setter::new(start, self.host.clone());
+        host.weights.get_or_init(new).wake();
+        Some(slice)
     }
 
     pub fn started(&self, slice: Option<String>) {
@@ -1973,6 +2016,7 @@ impl Drop for Permit {
     fn drop(&mut self) {
         let mut state = self.host.state.lock().unwrap();
         state.release(self.id);
+        self.host.wake_weights();
         if let Some(ledger) = &self.host.ledger {
             // A release that is not written leaves the file saying more than this pool
             // holds (or nothing a reader can parse): the other pools admit less, never
@@ -3376,6 +3420,42 @@ mod tests {
         b.gate_attached("ready", false);
         assert!(ask(&leader).is_none());
         assert!(ask(&first).is_some());
+    }
+
+    /// hgl-ai#6634: the running step is not launched again.
+    #[test]
+    fn a_build_has_the_weight_of_a_gate_while_one_is_attached() {
+        const START: &str = "app-builder_1.slice";
+        let host = Host::new(100, 8, true);
+        let start = |run: &str, purpose: &str| {
+            let build = host.build().of(Turn::of(purpose)).for_run(run);
+            build.client(|| {}).take(1, false).unwrap()
+        };
+        // Each weight in the order of the slices, the start's own last.
+        let weights = || host.weights_in(START).into_values().collect::<Vec<_>>();
+        assert_eq!(weights(), [100]);
+        let build = start("ready", "ready");
+        let other = start("other", "artifact");
+        assert_eq!(weights(), [100, 100, 200]);
+        host.gate_attached("ready", true);
+        assert_eq!(weights(), [400, 100, 500]);
+        host.gate_attached("ready", false);
+        assert_eq!(weights(), [100, 100, 200]);
+        let gate = start("landing", "gate");
+        assert_eq!(weights(), [100, 100, 400, 600]);
+        // A changed setting counts for what runs.
+        let cfg = crate::config::Builder {
+            build_cpu_weight: Some(50),
+            gate_cpu_weight: Some(1000),
+            step_reserve_gib: Some(0),
+            ..Default::default()
+        };
+        host.adjust(&cfg).unwrap();
+        assert_eq!(weights(), [50, 50, 1000, 1100]);
+        drop(gate);
+        assert_eq!(weights(), [50, 50, 100]);
+        drop((build, other));
+        assert_eq!(weights(), [50]);
     }
 
     #[test]

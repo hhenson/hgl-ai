@@ -225,9 +225,10 @@ The builder keeps what the last 16 builds asked for have packed. So a request fo
 of one of them that names this host comes from the file alone, without a read of the hub's
 records. One that names no host still reads them to find its builder.
 
-A running builder holds a copy of all build records and reads only what changed since its
-last look (#6650). The kit gives it no new request while it handles an event, a run or an
-override, so none of these may read the builds one by one.
+A running builder holds a copy of all build records (#6650). Usually a look at it reads only
+the records written since the last one. The first look, and one that cannot go on in the same
+bucket, reads them all in one stream. The kit gives the builder no new request while it
+handles an event, a run or an override, so none of these may read the builds one by one.
 
 `serve` holds `builder.lock` in its `root` for as long as it takes work. It sends
 its `up` and answers `health` at once (#5257): while it holds `builder.lock` and reads
@@ -342,7 +343,7 @@ command. A checkout is free again once cap has reported its result
 (`records/<nonce>.out`). On macOS cap does this only after it has seen that
 nothing is left. On Linux the kernel must also show that the slice of that
 builder start (`app-hgl_ai_builder_<records>_<start>.slice`, or inside the slice that the
-builder itself is in, `HGL_AI_SLICE`) is empty: cap
+builder itself is in, `HGL_AI_SLICE`) is empty, with the slices of its builds in it: cap
 puts its scope there, and so does each cap that the command starts. A cap
 that was killed, or on Linux one that ran without a systemd scope, gives no
 proof. That holds too for a cap that ends without its result, or by any
@@ -419,6 +420,8 @@ the times in milliseconds and the positive job count.
 | `step_poll_ms` | 1000 | How often a waiting build looks again for what another builder process released. |
 | `step_artifacts_mib` | 256 | What the artifacts of one step may take together, and each packed program or test file alone. 0: no limit. |
 | `step_wait_report_gib` | 4 | How far a memory figure of the pool moves before a waiting build writes its record again. 0: each move counts. |
+| `build_cpu_weight` | 100 | Linux: the CPU weight of an ordinary build, 1 to 10000. See [Shares of the processors](#shares-of-the-processors). |
+| `gate_cpu_weight` | 400 | Linux: the CPU weight of the gate of a landing, 1 to 10000. |
 
 With a step pool a step reserves what it was measured to use (hgl-ai#4399): the highest
 peak of its recent runs plus the margin, scaled by `step_count_percent`
@@ -529,6 +532,42 @@ the first wait. A change to the requests or the reason
 updates the report. Memory readings use `step_wait_report_gib`. An SDK installation that
 waits for memory before the first step shows the same, as the step
 `SDK installation`. `build status` reads the wait from the hub.
+
+## Shares of the processors
+
+While more work wants the processors than there are, `build_cpu_weight` and
+`gate_cpu_weight` say who gets how much of them (#6634). They are weights of systemd: they
+count only against what runs beside, and idle processors go to whoever asks. Nothing is
+counted, reserved or queued, and admission does not look at them.
+
+On Linux the running steps of one build share a slice, `<start>-build_<n>.slice`, inside
+the slice of the builder start. It has the weight of a gate if the build is one or if a
+gate has joined it, and else that of a build. A gate that joins a running build, or leaves
+it, changes the weight of that slice, and no step starts again. The slice of the start has
+the sum of the weights of the builds in it, as it alone competes with what is outside. So
+each build has its own weight there, however many run: by default 100, and a gate 400,
+against the 25 that all author runs together have from cap (`author_cpu_weight`, #6632).
+systemd takes at most 10000, so with a higher sum the builds share that. A new build takes
+the number of one without running steps. The next start that runs alone drops the slices
+and their weights, also those of a start that ended before its first step.
+
+A changed setting counts at once, for running steps too:
+
+    hgl-ai rules set builder.gate_cpu_weight.HOST 800 --reason TEXT
+
+That command needs the setting in `doc.rules.v2` (#6637). Without it the host file sets both.
+
+The figures are not compared with each other, so a gate can be given less than a build.
+Outside these slices, with systemd's 100 each inside the slice of the start, are the
+commands that the pool does not admit: Git, fetches and the preparation of a checkout. A
+lane without a step pool, a step on an SSH remote and a Linux host without systemd scopes
+have no weights. Nor has a host whose user manager was not given the `cpu` controller:
+systemd takes the setting there, and it does nothing. A weight that systemd refuses is
+logged, and tried again at the next change; the step runs all the same.
+
+On macOS both settings are read, checked and shown, and do nothing. There are no such
+groups there. A process can only be made to yield, and an ordinary user cannot take that
+back, so a running build could not get the weight of a gate that joins it.
 
 ## Gates go first
 

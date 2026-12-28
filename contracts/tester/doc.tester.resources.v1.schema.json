@@ -18,6 +18,13 @@
       "type": "integer",
       "minimum": 0
     },
+    "running_short": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Added (hgl-ai#6529): the IDs of the runs in extra slots for short runs. `used` does not count them. Absent in older rows."
+    },
     "waiting": {
       "type": "integer",
       "minimum": 0

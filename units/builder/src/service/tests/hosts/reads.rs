@@ -23,46 +23,54 @@ async fn far(site: &mut Site, clock: &ScriptedClock) {
 }
 
 /// The service takes no request while it handles an event, so a piece and a log wait for
-/// all that the event reads.
+/// all that the event reads. Here both are asked for while a landing looks for a retry of
+/// its artifact.
 #[tokio::test(start_paused = true)]
-async fn a_piece_and_a_log_beside_a_landing_wait_for_no_read_of_each_build() {
+async fn a_piece_and_a_log_behind_a_landing_wait_for_no_read_of_each_build() {
     let (memory, clock) = fleet();
     let mut site = Site::scripted(&memory, LINUX).await;
     let script = site.worker.lane.cfg.script.clone().unwrap();
-    // What the landing makes stays in the queue.
+    // The artifact stays in the queue, and its job waits before it looks at other builds.
     site.control("draining").await;
     log_fixture(&site.worker.lane.cfg.root, site.h.as_ref(), b"abcdef").await;
     far(&mut site, &clock).await;
     let mut service = site.serve().await;
+    let inject = |event: Value| {
+        let kind = event["env"]["kind"].as_str().unwrap().to_owned();
+        memory.inject(&kind, serde_json::to_vec(&event).unwrap());
+    };
+    let decision = |action: &str, issue: u64| {
+        json!({"env":{"id":action,"kind":"evt.coordinator.decision","v":2,
+            "time":"20261228T052000Z","sender":"coordinator","about":{"repo":"demo","issue":issue}},
+        "body":{"trigger":0,"candidates":[],"state":"applied","to":null,"rule":"end",
+            "action":action,"reason":"the task ended"}})
+    };
 
     let began = clock.now();
     let (landing, id, _) = away::landing();
-    let closed = json!({"env":{"id":"closed","kind":"evt.coordinator.decision","v":2,
-            "time":"20261228T052000Z","sender":"coordinator","about":{"repo":"demo","issue":72}},
-        "body":{"trigger":0,"candidates":[],"state":"applied","to":null,"rule":"closed",
-            "action":"closed","reason":"the task was closed"}});
-    for event in [landing.to_json(), closed] {
-        let kind = event["env"]["kind"].as_str().unwrap().to_owned();
-        memory.inject(&kind, serde_json::to_vec(&event).unwrap());
-    }
-    let op = memory.connect("operator");
-    let until = began + chrono::Duration::seconds(30);
-    let read = |kind: &str, step: &str| {
-        let body = json!({"id":FIRST,"step":step,"bytes":"0-3"});
-        op.request(Draft::new(kind, body), until)
-    };
-    let (log, piece) = tokio::join!(
-        read("req.builder.log", "check"),
-        read("req.builder.artifact", "artifacts/check/report")
-    );
-    for (answer, want) in [(log, b"abc"), (piece, b"rep")] {
-        let answer = reply(answer);
-        assert_eq!(answer.body["state"], "done", "{}", answer.body);
-        let data = answer.body["value"]["data"].as_str().unwrap();
-        assert_eq!(STANDARD.decode(data).unwrap(), want);
-    }
+    let issue = landing.env.about.as_ref().unwrap().issue.unwrap();
+    inject(landing.to_json());
     let status = service
-        .wait(|s| s.stuck.is_some() || s.handled.len() == 2)
+        .wait(|s| s.stuck.is_some() || s.handled.len() == 1)
+        .await;
+    assert_eq!(status.stuck, None);
+
+    let look = memory.gate(&format!("newest:{PREFIX}"));
+    inject(decision("landed", issue));
+    look.reached().await;
+    // The end of another task looks for its builds, and removes its place.
+    inject(decision("closed", 72));
+    let op = memory.connect("operator");
+    let release = async {
+        let asked = |kind: &str| memory.stored().iter().any(|m| m.subject == kind);
+        memory
+            .until(|_| asked("req.builder.log") && asked("req.builder.artifact"))
+            .await;
+        look.open();
+    };
+    tokio::join!(reads_log_and_piece(&op, None), release);
+    let status = service
+        .wait(|s| s.stuck.is_some() || s.handled.len() == 3)
         .await;
     assert_eq!(status.stuck, None);
     let done = |(_, _, handled): &(_, _, Handled)| matches!(handled, Handled::Done);
@@ -76,6 +84,7 @@ async fn a_piece_and_a_log_beside_a_landing_wait_for_no_read_of_each_build() {
         (&build["host"], &build["status"]),
         (&json!(LINUX), &json!("queued"))
     );
+    // The landing's own place waits for its artifact.
     assert_eq!(script.tree.lock().unwrap().removed, ["host-a=demo=72"]);
     service.stop().await.unwrap();
     site.worker.quiesce();

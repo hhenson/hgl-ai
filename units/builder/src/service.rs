@@ -616,8 +616,10 @@ impl Worker {
             own: Default::default(),
         }
     }
-    /// Every build record as the hub has it now. This reads only what was written since the
-    /// last look, so its cost does not grow with the number of builds (hgl-ai#6650).
+    /// Every build record as the hub has it now, from a held copy (hgl-ai#6650). Usually this
+    /// reads only the records written since the last look, and none one by one. The first look,
+    /// and one that cannot go on in the same bucket, reads them all in one stream. A change
+    /// copies the map while a caller still has the last one.
     async fn history(&self, h: &dyn Hub) -> Result<hgl_ai_kit::HeldDocs> {
         let held = self.history.get_or_try_init(|| h.doc_hold(PREFIX)).await?;
         Ok(held.newest().await?)

@@ -575,7 +575,7 @@ impl Provision<'_> {
                 .start(what, writable, readable)
                 .map(|mut launch| {
                     // As for a step, the pool then charges what it holds.
-                    launch.registration = reservation.as_ref().map(|r| r.0.registration());
+                    launch.admitted(reservation.as_ref().map(|r| r.0.registration()));
                     launch.run_piped(&cmd, cap, &self.opts.log_dir.join(log), self.cancel)
                 })
                 .map_err(|e| format!("starting installer: {e}"))?;
