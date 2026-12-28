@@ -38,6 +38,9 @@ pub(super) struct Dispute {
     /// place. An earlier version saved the places alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     finding_places: Vec<Named>,
+    /// The open review carried through an architect-only dispute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kept_review: Option<String>,
 }
 
 impl Dispute {
@@ -91,6 +94,12 @@ impl Dispute {
 }
 
 impl Routing {
+    pub(super) fn kept_review(&self, order: &Order) -> bool {
+        self.disputes
+            .iter()
+            .any(|d| d.kept_review.as_deref() == Some(order.id.as_str()))
+    }
+
     /// Whether the author has had this reviewer's round at the head.
     pub(super) fn disputed(&self, pr: u64, head: &str, role: &str) -> bool {
         let mut all = self.disputes.iter();
@@ -210,6 +219,18 @@ impl Row {
         {
             return None;
         }
+        let kept_review = self
+            .routing
+            .review
+            .as_ref()
+            .filter(|order| {
+                found.len() == 1
+                    && found.contains_key(ARCHITECT)
+                    && facts.open_finding.is_none()
+                    && order.sent
+                    && self.reviews_now(order)
+            })
+            .map(|order| order.id.clone());
         let each = found.into_iter().map(|(role, findings)| Dispute {
             pr: c.pr,
             head: c.head.clone(),
@@ -218,6 +239,7 @@ impl Row {
             ready_origin: ready.origin,
             findings: findings.iter().map(|item| item.at.seq).collect(),
             finding_places: in_order(findings, |item| item.at),
+            kept_review: kept_review.clone(),
         });
         Some(each.collect())
     }

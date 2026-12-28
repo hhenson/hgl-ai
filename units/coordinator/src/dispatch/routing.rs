@@ -1653,26 +1653,37 @@ impl Handling<'_> {
             evidence = reviewed
                 .filter(|_| signed && read.is_none_or(|r| r.open()))
                 .map(|facts| facts.newest);
+            if !holds
+                && dispute.is_none()
+                && checked
+                    .as_ref()
+                    .is_ok_and(|facts| !facts.conflict && facts.open_finding.is_none())
+                && let Some(order) = &j.row.routing.review
+                && order.sent
+                && j.row.reviews_now(order)
+                && match &sendback {
+                    Some(back) => {
+                        back.objection.is_some()
+                            && back.told_findings.as_ref().is_some_and(Vec::is_empty)
+                            && back.edits.is_none()
+                            && back.conflict.is_none()
+                            && j.row.faults((known, newer)).is_empty()
+                    }
+                    None => !j.row.routing.left(Some(order)) && j.row.routing.kept_review(order),
+                }
+            {
+                keep_review = !j.row.answered(hub, order).await?;
+            }
             if sendback.is_none()
                 && let Some(why) = j.row.routing.broken(visit.as_ref())
             {
                 // No reviewer and no signoff mends a chain of turns.
                 let why = why.into();
                 review = Some(Intent::escalate(c, &rules, why, tuning.escalation_bytes));
-            } else if !holds {
+            } else if !holds && !keep_review {
                 review = match checked.map_err(Why::from).and_then(|facts| {
                     // What goes back asks for no further review.
-                    if let Some(back) = &sendback
-                        && !facts.conflict
-                    {
-                        // An architect's objection alone leaves an open review
-                        // in place for the same visit.
-                        keep_review = back.objection.is_some()
-                            && back.told_findings.as_ref().is_some_and(Vec::is_empty)
-                            && back.edits.is_none()
-                            && back.conflict.is_none()
-                            && facts.open_finding.is_none()
-                            && j.row.faults((known, newer)).is_empty();
+                    if sendback.is_some() && !facts.conflict {
                         return Ok(None);
                     }
                     if let Some(d) = dispute {
@@ -1714,7 +1725,7 @@ impl Handling<'_> {
                     && read
                         .and_then(|r| r.through())
                         .is_some_and(|through| j.row.asked_by(through));
-            } else if let Some(read) = read.filter(|r| !r.open()) {
+            } else if holds && let Some(read) = read.filter(|r| !r.open()) {
                 // No review is due, and the landing waits for the read.
                 review = read.reason(c, &rules, &tuning);
             }
@@ -1819,14 +1830,7 @@ impl Handling<'_> {
                 by = by.or_else(|| open.and_then(|o| o.by.clone()));
             }
             let old = j.row.routing.slot(slot).clone();
-            if reviewing
-                && keep_review
-                && want.is_none()
-                && let Some(order) = &old
-                && order.sent
-                && j.row.reviews_now(order)
-                && !j.row.answered(hub, order).await?
-            {
+            if reviewing && keep_review && want.is_none() {
                 continue;
             }
             // What was asked for this head stands until the read is there. Else

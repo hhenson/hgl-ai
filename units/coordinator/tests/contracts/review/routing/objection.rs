@@ -82,6 +82,11 @@ async fn disputing_an_objection_keeps_the_review_that_is_out() {
 
     give(&ctx, &objects(&p, "objection-1")).await;
     assert_eq!(all(&p, "note.sendback").len(), 1);
+    revise(&p, "rules", "doc.rules.rules", |_| {}).await;
+    let mut rules = changed(0);
+    rules.env.id = "rules-refreshed".into();
+    inject(&p, &mut rules);
+    give(&ctx, &rules).await;
     assert_eq!(asks(&p).len(), 1);
     give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
     assert_eq!((asks(&p).len(), requests(&p).len()), (1, 2));
@@ -122,11 +127,18 @@ async fn findings_end_the_review_kept_during_an_objection() {
     give(&ctx, &said(&p, "ready-1", HEAD, "Ready")).await;
     let notes = asks(&p);
     assert_eq!(notes.len(), 1);
-    give(&ctx, &objects(&p, "objection-1")).await;
+    let objection = objects(&p, "objection-1");
+    give(&ctx, &objection).await;
+    remade(&p, objection.place.seq);
     give(&ctx, &answer(&p, &notes[0], "finding", NEON, "findings")).await;
     assert_eq!(asks(&p).len(), 1);
 
     give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
+    let backs = all(&p, "note.sendback");
+    assert_eq!((backs.len(), asks(&p).len()), (2, 1));
+    assert!(text(&backs[1]).contains("review findings"));
+
+    give(&ctx, &said(&p, "ready-3", HEAD, WORDS)).await;
     assert_eq!(asks(&p).len(), 2);
     assert!(asked(&p).is_empty());
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
