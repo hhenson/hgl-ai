@@ -302,11 +302,17 @@ async fn a_post_cutoff_answer_needs_the_history_between_its_request_and_the_cuto
 }
 
 /// The request went out in an EVT that has gone since, at this place. An answer
-/// of today's needs the history of each that the cutoff at 30 reaches into.
+/// of today's needs the history of each that the cutoff at 30 reaches into, also of
+/// one between the two that the task had an event in.
 #[tokio::test]
 async fn an_answer_of_a_later_evt_needs_the_history_of_its_own() {
     use super::landing::restored::remake;
-    for (through, copied, credit) in [(60, false, true), (60, true, false), (20, false, false)] {
+    for (through, between, copied, credit) in [
+        (60, false, false, true),
+        (60, false, true, false),
+        (60, true, false, false),
+        (20, false, false, false),
+    ] {
         let (p, unit, ctx, mut m) = setup_route(19, false, false).await;
         let answering = p.answer_requests(&unit).await;
         upgrade(&p, through);
@@ -314,6 +320,12 @@ async fn an_answer_of_a_later_evt_needs_the_history_of_its_own() {
         play(&ctx, &m).await;
         assert_eq!(m.place.seq > 30, through == 60);
         remake(&p);
+        if between {
+            let mut seat = effort(40, "high");
+            seat.env.id = "between".into();
+            play(&ctx, &seat).await;
+            remake(&p);
+        }
         upgrade(&p, 18);
         let mut answer = receipt(&asks(&p)[0], 41, SOL, "clean");
         if copied {
@@ -334,9 +346,61 @@ async fn an_answer_of_a_later_evt_needs_the_history_of_its_own() {
             );
         }
         // What cannot be read any more is said once.
-        assert_eq!(unproved(&p).len(), usize::from(through == 20));
+        let missing = between || through == 20;
+        assert_eq!(unproved(&p).len(), usize::from(missing));
         assert!(answering.findings().is_empty());
     }
+}
+
+/// The request and its answer were saved by an earlier version, each in an EVT that
+/// has gone since. Nothing tells that it was one.
+#[tokio::test]
+async fn two_places_of_which_no_evt_is_known_are_not_of_one() {
+    use super::landing::restored::{remake, unmark};
+    let (p, unit, ctx, mut m) = setup_route(19, false, false).await;
+    let answering = p.answer_requests(&unit).await;
+    upgrade(&p, 60);
+    inject(&p, &mut m);
+    play(&ctx, &m).await;
+    remake(&p);
+    upgrade(&p, 38);
+    let mut answer = receipt(&asks(&p)[0], 41, SOL, "clean");
+    inject(&p, &mut answer);
+    play(&ctx, &answer).await;
+    assert_eq!(asks(&p).len(), 2);
+    unmark(&ctx).await;
+    remake(&p);
+    let d = || revoke("bridge.host-b", 30);
+    for _ in 0..2 {
+        assert_eq!(d().handle(&ctx, &changed(70)).await, Handled::Done);
+        assert_eq!(unproved(&p).len(), 1);
+    }
+    assert!(answering.findings().is_empty());
+}
+
+/// Each place that is read then holds an event of the new EVT.
+#[tokio::test]
+async fn history_that_is_read_while_evt_is_remade_proves_nothing() {
+    let (p, unit, ctx, m) = requested(19).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    upgrade(&p, 38);
+    let mut answer = receipt(&asks(&p)[0], 41, SOL, "clean");
+    inject(&p, &mut answer);
+    let hub = p.hub.clone();
+    let remade = Box::pin(async move {
+        hub.remake_stream("EVT");
+        for n in 0..60 {
+            let mut other = changed(0);
+            other.env.id = format!("other-{n}");
+            hub.inject(&other.env.kind, other.encode());
+        }
+    });
+    let ctx = during(&ctx, |name, _| name == "read_at", remade);
+    let d = revoke("bridge.host-b", 30);
+    assert_eq!(d.handle(&ctx, &answer).await, Handled::Done);
+    assert_eq!((asks(&p).len(), unproved(&p).len()), (1, 1));
+    assert!(answering.findings().is_empty());
 }
 
 #[tokio::test]

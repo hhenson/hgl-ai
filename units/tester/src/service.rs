@@ -122,6 +122,7 @@ pub(crate) fn way_out(r: &Value) -> Option<String> {
         }
         "running" => format!("{over} end {id} --reason TEXT"),
         _ if r["kind"] == "rehearsal" => return None,
+        "not-run" if r["ready_rebuild"] == true => return None,
         "not-run" => format!("hgl-ai test again {id}"),
         _ if r["replaced"].is_object() => format!("hgl-ai test again {id}"),
         "fail" if r["kind"] == "release" => format!("{over} fresh {id} --reason TEXT"),
@@ -424,6 +425,7 @@ mod line;
 mod nightly;
 mod progress;
 mod publish;
+mod ready;
 crate::integration_items! {
     #[cfg(all(test, feature = "integration"))]
     #[path = "../integration/recovery_tests.rs"]
@@ -1244,6 +1246,7 @@ impl Worker {
             "different build"
         );
         lane::check_version(r, &b)?;
+        self.lane.check_placement(r, &b)?;
         crate::asker::check_build(r, &b)?;
         self.lane.in_force(h, &b).await?;
         Ok(b)
@@ -1272,6 +1275,8 @@ impl Worker {
         if let Some(reason) = cancel::reason(h.as_ref(), &d.value).await? {
             bail!(reason);
         }
+        // A peer closed it. The task can be open again, and this run stays over.
+        ensure!(d.value["closed"] != true, "ended");
         let _live = self.lane.live.register(id, d.revision.0)?;
         let r = &d.value;
         ensure!(r["kind"] != "rehearsal", "rehearsals retired");
@@ -1280,6 +1285,14 @@ impl Worker {
             ensure!(!closing::is_closed(h.as_ref(), &t).await?, "ended")
         }
         let b = self.build_of(h.as_ref(), r).await?;
+        if plan::placed_ready(r, &b) {
+            // The closer may not have marked it, and it must not take the place of a run
+            // that is made since.
+            ensure!(!closing::ended(h.as_ref(), r).await?, "ended");
+            if let Some(why) = self.claim_ready(h.as_ref(), r).await? {
+                bail!(why);
+            }
+        }
         // Here, so that it does not wait, and again after each wait.
         replaced::check(h.as_ref(), r, &b).await?;
         // Before admission, so that no reused verdict answers for a bad plan.
@@ -1591,9 +1604,19 @@ impl Worker {
         id: &str,
         turn: Option<&mut line::Turn>,
     ) -> Result<Option<Doc>> {
+        // The start is written at a revision that a closure from now on changes first.
+        let row = get(h, id).await?.value;
+        if row["status"] == "queued"
+            && self.current(&row)
+            && self.placement(h, &row).await?.is_some()
+        {
+            ensure!(closing::stays_open(h, &row).await?, "ended");
+        }
         let mut started = false;
         let mut result = amend(h, id, |r| {
-            started = self.current(r) && r["status"] == "queued" && !*self.quiet.borrow();
+            let waits = self.current(r) && r["status"] == "queued";
+            ensure!(!waits || r["closed"] != true, "ended");
+            started = waits && !*self.quiet.borrow();
             if started {
                 line::clear(r);
                 r["status"] = "running".into();
@@ -1680,7 +1703,14 @@ impl Worker {
         let replaced = match result {
             Ok(s) if matches!(s.status, BuildStatus::Pass | BuildStatus::Fail) => {
                 let from = json!(s.reused.as_ref().map(|reused| &reused.from));
-                in_force::why(h, &r, &from).await?
+                let other = match self.placement(h, &r).await? {
+                    Some(_) => self.claim_ready(h, &r).await?,
+                    None => None,
+                };
+                match other {
+                    None => in_force::why(h, &r, &from).await?,
+                    why => why,
+                }
             }
             _ => None,
         };
@@ -1694,7 +1724,8 @@ impl Worker {
             (None, false)
         };
         let stop = cancel::reason(h, &r).await?;
-        let cancelled = stop.is_some()
+        let cancelled = r["closed"] == true
+            || stop.is_some()
             || was_closed
             || self
                 .active
@@ -1974,6 +2005,7 @@ impl Worker {
             );
             let mut r = plan::repeat(h.as_ref(), &self.lane.cfg.host, &id, old);
             r["replaces"] = leader.value["id"].clone();
+            self.date_ready(h.as_ref(), &mut r).await?;
             Self::check_submission(&r)?;
             leader.value["replaced"] = json!({"by":id,"override":m.env.id});
             leader.value["replacement"] = r;
@@ -2077,6 +2109,9 @@ impl Worker {
                 change.after = Some(ended.value)
             }
             "fresh" => {
+                if !done {
+                    self.check_repeat(h.as_ref(), &d.value).await?;
+                }
                 ensure!(
                     !gone || self.lane.here.runs(&d.value),
                     "tester {} does not run these artifacts: name one that does with --host",
@@ -2092,7 +2127,12 @@ impl Worker {
     /// A run for a role names it from its start to its end. So the builder's
     /// record must show that role's request first: without one there is no
     /// run, and nobody is told of any.
-    async fn check_asked(&self, h: &dyn Hub, r: &Value, asker: &crate::asker::Asker) -> Result<()> {
+    async fn check_asked(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        asker: &crate::asker::Asker,
+    ) -> Result<bool> {
         let name = format!("{}{}", lane::BUILDS, field(r, "build")?);
         // One read for each delivery. The kit gives the event again after an
         // unreachable hub, and takes requests until then.
@@ -2101,14 +2141,21 @@ impl Worker {
         if let Some(why) = self.lane.judge_build(&name, &doc.value) {
             return Err(Refusal(why).into());
         }
-        crate::asker::check_build_with_asker(r, &doc.value, Some(asker)).map_err(refusal)
+        crate::asker::check_build_with_asker(r, &doc.value, Some(asker)).map_err(refusal)?;
+        let placed = plan::placed_ready(r, &doc.value);
+        if placed {
+            lane::check_ready_build(r, &doc.value).map_err(refusal)?;
+        }
+        Ok(placed)
     }
     async fn handle(&self, h: &dyn Hub, m: &Message) -> Result<()> {
         let b = &m.body;
         match m.env.kind.as_str() {
             "evt.builder.built" if b["status"] == "pass" && b["test"].is_object() => {
-                // Each eligible tester gets the event. The first create fixes its owner.
-                if !self.claims(h, b) {
+                // Even a peer on another platform must be able to record a
+                // placed Ready if the chosen tester never saw the event.
+                let claims = self.claims(h, b);
+                if !claims && b["purpose"] != "ready" {
                     return Ok(());
                 }
                 let build = field(b, "id")?;
@@ -2116,15 +2163,23 @@ impl Worker {
                 let mut r = plan::event(h, &self.lane.cfg.host, &id, m, b).map_err(refusal)?;
                 // No later try would make room for a result.
                 let (_, asker) = Self::check_submission(&r).map_err(refusal)?;
-                if let Some(asker) = &asker {
-                    self.check_asked(h, &r, asker).await?;
+                let placed = match &asker {
+                    Some(asker) => self.check_asked(h, &r, asker).await?,
+                    None => false,
+                };
+                if placed {
+                    r["host"] = r["builder"].clone();
+                    closing::date(h, &mut r).await?;
+                } else if !claims {
+                    return Ok(());
                 }
                 // `unskip` gives the event once, so a lost answer is no refusal.
                 retry_unreachable(h, &id, || self.note_gate(h, &r)).await?;
                 // An event that is published again has a later time. Its run keeps the first.
                 id = retry_unreachable(h, &id, || self.bind(h, m, build)).await?;
                 r["id"] = id.clone().into();
-                if h.host().is_some()
+                if !placed
+                    && h.host().is_some()
                     && let Some(saved) = self.existing_or_peer_claim(h, &key(&id), b).await?
                     && !self.owns(&saved.value)
                 {
@@ -2167,7 +2222,7 @@ impl Worker {
                         .filter_map(|id| active.get(id).map(|(c, _)| c.begin_cancel()))
                         .collect()
                 };
-                let tombstone = closing::close(h, &t, m.place.seq).await;
+                let tombstone = self.close_task(h, &t, m.place.seq).await;
                 if tombstone.is_ok() {
                     lock.creating.remove(&name);
                 }

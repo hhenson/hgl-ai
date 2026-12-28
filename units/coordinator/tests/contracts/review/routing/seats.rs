@@ -93,6 +93,31 @@ async fn what_a_seat_says_after_evt_is_remade_counts_from_any_place() {
     }
 }
 
+/// The statement at 60 does not fit the binding. An earlier version saved it, and
+/// EVT is still the same.
+#[tokio::test]
+async fn a_late_statement_counts_for_nothing_after_an_older_row_is_dated() {
+    use super::landing::restored::unmark;
+    let (p, unit, ctx, m) = setup_route(14, false, false).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    play(&ctx, &receipt(&asks(&p)[0], 41, SOL, "clean")).await;
+    bound_astra(&p).await;
+    upgrade(&p, 58);
+    let mut other = effort(0, "high");
+    other.env.id = "of-another-account".into();
+    other.body["account"] = json!("codex-a");
+    inject(&p, &mut other);
+    assert_eq!(other.place.seq, 60);
+    play(&ctx, &other).await;
+    unmark(&ctx).await;
+    play(&ctx, &effort(59, "high")).await;
+    assert_eq!(asks(&p).len(), 1);
+    play(&ctx, &effort(90, "high")).await;
+    assert_eq!(asks(&p).len(), 2);
+    assert!(answering.findings().is_empty());
+}
+
 #[tokio::test]
 async fn what_a_seat_that_is_no_reviewer_does_now_costs_nothing() {
     let (_p, _, ctx, _) = setup_route(14, false, false).await;

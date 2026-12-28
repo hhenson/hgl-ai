@@ -82,7 +82,7 @@ impl std::fmt::Display for Platform {
     }
 }
 
-fn select(text: &str, os: Option<&str>, local: &Platform) -> Result<Platform> {
+fn select(text: &str, os: Option<&str>, local: &Platform) -> Result<(Platform, Vec<Platform>)> {
     #[derive(serde::Deserialize)]
     struct Unit {
         platforms: Vec<String>,
@@ -97,7 +97,11 @@ fn select(text: &str, os: Option<&str>, local: &Platform) -> Result<Platform> {
 
 /// The local platform where it is listed, else the first one that is. An OS that was
 /// asked for limits both.
-fn choose(listed: &[&str], os: Option<&str>, local: &Platform) -> Result<Platform> {
+fn choose(
+    listed: &[&str],
+    os: Option<&str>,
+    local: &Platform,
+) -> Result<(Platform, Vec<Platform>)> {
     let listed = listed
         .iter()
         .map(|p| Platform::parse(p))
@@ -114,7 +118,16 @@ fn choose(listed: &[&str], os: Option<&str>, local: &Platform) -> Result<Platfor
             all.join(", ")
         );
     };
-    Ok(fit.find(|p| *p == local).unwrap_or(first).clone())
+    let default = fit.find(|p| *p == local).unwrap_or(first).clone();
+    let mut alternatives = Vec::new();
+    if os.is_none() {
+        for pair in listed {
+            if pair != default && !alternatives.contains(&pair) {
+                alternatives.push(pair);
+            }
+        }
+    }
+    Ok((default, alternatives))
 }
 
 impl Choice {
@@ -173,11 +186,19 @@ impl Choice {
         } else {
             select(&text, os, local)
         };
-        let target = target
+        let (target, alternatives) = target
             .with_context(|| format!("no Ready build of {unit}"))
             .map_err(|e| anyhow::anyhow!("{e:#}"))?;
         body["platform"] = json!(target.os);
         body["arch"] = json!(target.arch());
+        if !alternatives.is_empty() {
+            body["ready_alternatives"] = Value::Array(
+                alternatives
+                    .iter()
+                    .map(|p| json!({"platform":p.os,"arch":p.arch()}))
+                    .collect(),
+            );
+        }
         Ok(body)
     }
 
@@ -393,7 +414,7 @@ impl Ask {
             let one = paths().all(inside) || (area == "kit" && refresh());
             if one
                 && in_commit(trees, &head, area)?.is_some()
-                && let Ok(target) = choose(&AREA_PLATFORMS, None, &local)
+                && let Ok((target, _)) = choose(&AREA_PLATFORMS, None, &local)
             {
                 return Ok(Self::Area(area, target));
             }
@@ -407,7 +428,7 @@ impl Ask {
         if let [unit] = touched[..]
             && units.iter().any(|u| u == unit)
             && let Some(text) = in_commit(trees, &head, unit)?
-            && let Ok(target) = select(&text, None, &local)
+            && let Ok((target, _)) = select(&text, None, &local)
         {
             return Ok(Self::Unit(unit.into(), target));
         }
@@ -474,6 +495,20 @@ mod tests {
     }
 
     #[test]
+    fn ready_pairs_preserve_the_default_and_only_offer_other_listed_pairs_once() {
+        let text = "platforms = ['linux-x86_64','macos-arm64','macos-arm64','linux-x86_64']";
+        let made = |os| build(Some(text), Some("demo"), os, "linux-x86_64");
+        assert_eq!(
+            made(None),
+            json!({"unit":"demo","platform":"linux","arch":"x86_64","ready_alternatives":[{"platform":"macos","arch":"aarch64"}]})
+        );
+        assert_eq!(
+            made(Some("linux")),
+            json!({"unit":"demo","platform":"linux","arch":"x86_64"})
+        );
+    }
+
+    #[test]
     fn a_unit_builds_on_this_host_or_the_first_platform_it_lists() {
         for (text, os, local, platform, arch) in [
             (HUB_ONLY, None, "linux-x86_64", "linux", "x86_64"),
@@ -488,8 +523,26 @@ mod tests {
             (BOTH, Some("macos"), "macos-x86_64", "macos", "aarch64"),
             (BOTH, Some("linux"), "macos-arm64", "linux", "x86_64"),
         ] {
+            let mut got = build(Some(text), Some("coordinator"), os, local);
+            if os.is_none() {
+                let others = got
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("ready_alternatives")
+                    .unwrap();
+                assert_eq!(
+                    others.as_array().unwrap().len(),
+                    if text == BOTH { 2 } else { 1 }
+                );
+                assert!(
+                    !others
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!({"platform":platform,"arch":arch}))
+                );
+            }
             assert_eq!(
-                build(Some(text), Some("coordinator"), os, local),
+                got,
                 json!({"unit":"coordinator","platform":platform,"arch":arch}),
                 "{os:?} on {local}"
             );
@@ -585,9 +638,17 @@ mod tests {
                 (Some("linux"), "macos-arm64", "linux", "x86_64"),
                 (Some("macos"), "linux-x86_64", "macos", "aarch64"),
             ] {
+                let mut expected = json!({"unit":area,"platform":platform,"arch":arch});
+                if os.is_none() {
+                    expected["ready_alternatives"] = if platform == "linux" {
+                        json!([{"platform":"macos","arch":"aarch64"}])
+                    } else {
+                        json!([{"platform":"linux","arch":"x86_64"}])
+                    };
+                }
                 assert_eq!(
                     build(Some("platforms = []"), Some(area), os, local),
-                    json!({"unit":area,"platform":platform,"arch":arch}),
+                    expected,
                     "{os:?} on {local}"
                 );
             }

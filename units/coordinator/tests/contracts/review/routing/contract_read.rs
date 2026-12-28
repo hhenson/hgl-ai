@@ -240,9 +240,27 @@ async fn one_request_goes_out_and_the_last_review_follows_the_read() {
 }
 
 /// The designer's word is at 60 of an EVT that has gone since.
+/// The first review is clean, and the designer was done or objected at 60 of an EVT
+/// that has gone since. Gives the request that the designer has.
+async fn spoke_before(objects: bool, marked: bool) -> (Player, Ctx, Answering, Message) {
+    use super::landing::restored::{remake, unmark};
+    let (p, unit, ctx, m) = contract(19).await;
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    give(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
+    let note = requests(&p).remove(0);
+    let mut old = word(&note, 60, objects);
+    old.env.id = "word-1".into();
+    give(&ctx, &old).await;
+    if !marked {
+        unmark(&ctx).await;
+    }
+    remake(&p);
+    (p, ctx, answering, note)
+}
+
 #[tokio::test]
 async fn what_the_designer_says_is_put_in_order_across_a_remade_evt() {
-    use super::landing::restored::{remake, unmark};
     for (objects, place, marked) in [
         (false, 20, true),
         (false, 20, false),
@@ -251,18 +269,7 @@ async fn what_the_designer_says_is_put_in_order_across_a_remade_evt() {
         (true, 60, true),
         (true, 60, false),
     ] {
-        let (p, unit, ctx, m) = contract(19).await;
-        let answering = p.answer_requests(&unit).await;
-        give(&ctx, &m).await;
-        give(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
-        let note = requests(&p).remove(0);
-        let mut old = word(&note, 60, objects);
-        old.env.id = "word-1".into();
-        give(&ctx, &old).await;
-        if !marked {
-            unmark(&ctx).await;
-        }
-        remake(&p);
+        let (p, ctx, answering, note) = spoke_before(objects, marked).await;
         if objects {
             // A later done of the same turn lifts what it said.
             let mut done = word(&note, place, false);
@@ -281,23 +288,10 @@ async fn what_the_designer_says_is_put_in_order_across_a_remade_evt() {
     }
 }
 
-/// The designer was done at 60 of an EVT that has gone since, and objects now.
 #[tokio::test]
 async fn an_objection_of_a_later_evt_stands_against_an_older_done() {
-    use super::landing::restored::{remake, unmark};
     for (place, marked) in [(20, true), (20, false), (60, true), (60, false)] {
-        let (p, unit, ctx, m) = contract(19).await;
-        let answering = p.answer_requests(&unit).await;
-        give(&ctx, &m).await;
-        give(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
-        let note = requests(&p).remove(0);
-        let mut done = word(&note, 60, false);
-        done.env.id = "word-1".into();
-        give(&ctx, &done).await;
-        if !marked {
-            unmark(&ctx).await;
-        }
-        remake(&p);
+        let (p, ctx, answering, note) = spoke_before(false, marked).await;
         let mut objection = word(&note, place, true);
         objection.env.id = "word-2".into();
         give(&ctx, &objection).await;

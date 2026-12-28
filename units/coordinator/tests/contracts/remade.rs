@@ -2,6 +2,7 @@
 //! of the EVT before tells nothing against a label or an assignment of today's
 //! (#6487, #6520).
 use super::late_state::{unwritten, written};
+use super::review::routing::upgrade;
 use super::room::{assigned, end, label, roomy};
 use super::*;
 
@@ -130,10 +131,15 @@ async fn room_goes_to_the_oldest_label_across_evts() {
 }
 
 /// An offer at 60 was refused, and one at 20 was replaced, in an EVT that has
-/// gone. Neither says anything of the offer at 20 of today's.
+/// gone. Neither says anything of an offer of today's, however far that goes by now.
 #[tokio::test]
 async fn an_offer_of_an_earlier_evt_holds_back_none_of_todays() {
-    for marked in [true, false] {
+    for (marked, place, filled) in [
+        (true, 20, false),
+        (false, 20, false),
+        (false, 20, true),
+        (false, 60, true),
+    ] {
         let (p, unit, ctx, m) = setup().await;
         roomy(&p, 1).await;
         let answering = p.answer_requests(&unit).await;
@@ -154,10 +160,13 @@ async fn an_offer_of_an_earlier_evt_holds_back_none_of_todays() {
         })
         .await;
         remake(&p);
-        let end = end(&m, 20, false);
+        if filled {
+            upgrade(&p, 70);
+        }
+        let end = end(&m, place, false);
         for _ in 0..2 {
             give(&ctx, &end).await;
-            assert_eq!(assigned(&p), [2385, 77], "{marked}");
+            assert_eq!(assigned(&p), [2385, 77], "{marked} {place} {filled}");
         }
         assert!(answering.findings().is_empty());
     }
@@ -202,6 +211,49 @@ async fn an_assignment_at_the_place_of_an_earlier_one_has_ids_of_its_own() {
         assert!(answering.findings().is_empty());
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
+}
+
+/// The same task is assigned again with the same words, by a row that was made anew.
+#[tokio::test]
+async fn one_task_is_assigned_once_at_one_place_of_each_evt() {
+    let (mut p, unit, ctx, m) = setup().await;
+    let answering = p.answer_requests(&unit).await;
+    let mut keys = Vec::new();
+    for round in 1..3 {
+        let new = labelled(&m, 20, &format!("labels-{round}"), true);
+        fold(&p, &new).await;
+        p.hub.cut("evt.coordinator.decision", 0);
+        let first = dispatch().handle(&ctx, &new).await;
+        assert!(matches!(first, Handled::Stuck(_)), "{first:?}");
+        for _ in 0..2 {
+            give(&ctx, &new).await;
+        }
+        let notes = sent(&p, "note.assign");
+        assert_eq!(notes.len(), round);
+        assert_eq!(notes[0].body, notes[round - 1].body);
+        let key = notes[round - 1].env.id.strip_prefix("assign-").unwrap();
+        let step = format!("route-{key}");
+        assert!(!keys.contains(&step));
+        // The cut try and the next one ask for one and the same bind.
+        let mut binds = sent(&p, "req.bridge.bind");
+        binds.retain(|b| b.body["step"] == step);
+        assert_eq!(binds.len(), 2);
+        let decided = sent(&p, "evt.coordinator.decision");
+        assert_eq!(decided.len(), 1);
+        assert_eq!(decided[0].env.id, step);
+        keys.push(step);
+
+        let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
+        let revision = pool.unwrap().revision;
+        let own = p.connect("coordinator");
+        own.doc_delete("doc.coordinator.pool", revision)
+            .await
+            .unwrap();
+        remake(&p);
+    }
+    assert_eq!(sent(&p, "req.bridge.bind").len(), 4);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
 #[tokio::test]

@@ -1474,9 +1474,10 @@ The issue's labels, what a bridge says of a seat, the implementor's last turn, t
 designer's word on a read and each refusal of a Ready are ordered so too (#6564). A
 label of a later EVT waits for a document of state from after that EVT was made.
 Room is offered, and an earlier refusal of an offer counts, in that order too. An
-answer that needs the history of its sender's cutoff needs that of its own EVT, and of
-the EVT of its request where the cutoff is past the request's place. History that has
-gone with an EVT gives no credit. A row that was saved before today's EVT was made has
+answer that needs the history of its sender's cutoff needs that of its own EVT, of each
+between that and its request's that the task had an event in, and of the request's
+where the cutoff is past the request's place. History that has gone with an EVT, or
+that names none, gives no credit. A row that was saved before today's EVT was made has
 no place of today's.
 State's documents name no EVT.
 An end takes a pull request off the count that state still shows open only where

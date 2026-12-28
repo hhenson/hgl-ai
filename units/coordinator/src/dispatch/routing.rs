@@ -1161,10 +1161,7 @@ impl Handling<'_> {
             };
             let mut found = Vec::new();
             let today = Origin::today(hub).await?;
-            let gap = if next.evt.is_some_and(|evt| !evt.same_evt(&today)) {
-                // That EVT has gone, with what was not read by then.
-                Some(next.read + 1)
-            } else {
+            let gap = if next.evt.is_some_and(|evt| evt.same_evt(&today)) {
                 crate::evt::read_history(hub, next.read, next.cutoff, tuning.history_reads, |m| {
                     if let Ok(Fact::Receipt(t, seen)) = fact(&m)
                         && t == *task
@@ -1173,12 +1170,19 @@ impl Handling<'_> {
                     }
                 })
                 .await?
+            } else {
+                // That EVT has gone, with what was not read by then.
+                Some(next.read + 1)
             };
             // They are judged at once, so they need their EVT now.
             let mut dated = Vec::new();
             for (m, mut seen) in found {
                 seen.origin = Some(crate::evt::Origin::read(hub, &m).await?);
                 dated.push((m.env.id, seen));
+            }
+            // An EVT that was made meanwhile can have given any of these places.
+            if !Origin::today(hub).await?.same_evt(&today) {
+                continue;
             }
             j.row.proofs.folded(
                 (next.from, next.evt),

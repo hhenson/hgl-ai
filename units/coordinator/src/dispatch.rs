@@ -14,8 +14,8 @@ use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, future::BoxFuture};
 use hgl_ai_kit::{
-    Answer, Check, Ctx, Handled, Hub, HubError, Message, Place, Reply, Revision, Running, Service,
-    State, Time, Unit,
+    Answer, Check, Ctx, Doc, Handled, Hub, HubError, Message, Place, Reply, Revision, Running,
+    Service, State, Time, Unit,
     hub::EVENTS,
     settings::HubSettings,
     way::{Override, WayOutcome},
@@ -346,6 +346,10 @@ struct Row {
     // back by itself. Set for each route, and never saved.
     #[serde(skip)]
     forge_conflicts: bool,
+    // When the record that this row was read from was saved. It tells of a place
+    // with no EVT whether it can be of today's.
+    #[serde(skip)]
+    saved: Option<Time>,
 }
 
 /// Saved with the end of its step, before its park goes out.
@@ -468,13 +472,15 @@ impl Row {
             landed_answers: BTreeMap::new(),
             held: false,
             forge_conflicts: false,
+            saved: None,
         }
     }
 
     /// Find the EVT of each place that an earlier version saved without it,
-    /// where a step compares it with one that came later. The row was `saved` then.
-    fn date<'b>(&'b mut self, hub: &'b dyn Hub, saved: Option<Time>) -> BoxFuture<'b, Result<()>> {
+    /// where a step compares it with one that came later.
+    fn date<'b>(&'b mut self, hub: &'b dyn Hub) -> BoxFuture<'b, Result<()>> {
         Box::pin(async move {
+            let saved = self.saved;
             self.review.date(hub, &self.task).await?;
             self.labels_in = self.label_place(hub).await?.origin;
             for back in &mut self.unserved {
@@ -518,6 +524,10 @@ impl Row {
             }
             for at in self.replaced.iter_mut().filter(|at| at.origin.is_none()) {
                 at.origin = Origin::left(hub, at.seq, saved).await?;
+            }
+            let refused = self.unassigned.as_mut();
+            if let Some(u) = refused.filter(|u| u.offered && u.at_in.is_none()) {
+                u.at_in = Origin::left(hub, u.at, saved).await?;
             }
             self.routing.date_wait(hub, saved).await?;
             let routing = &mut self.routing;
@@ -668,14 +678,19 @@ impl Row {
         format!("doc.coordinator.task.{}", task.key())
     }
 
-    /// The task's row outside the pool, and when that was saved.
-    async fn read(hub: &dyn Hub, task: &Task) -> Result<(Self, Option<Time>)> {
+    async fn read(hub: &dyn Hub, task: &Task) -> Result<Self> {
         let key = Self::key(task);
         let found = crate::evidence::recover_dated::<Archive>(hub, &key).await?;
         Ok(match found {
-            Some((archive, _, saved)) => (archive.row, Some(saved)),
-            None => (Self::new(task), None),
+            Some((archive, _, saved)) => archive.row.saved(saved),
+            None => Self::new(task),
         })
+    }
+
+    /// It was read from a record that was saved then.
+    fn saved(mut self, at: Time) -> Self {
+        self.saved = Some(at);
+        self
     }
 
     /// The task's row outside the pool. This only reads: the parts that a cut
@@ -726,24 +741,22 @@ impl Journal {
     ) -> BoxFuture<'b, Result<(Self, Option<Revision>)>> {
         Box::pin(async move {
             let loaded;
-            let mut saved;
             let found = crate::evidence::recover_dated::<Self>(hub, KEY).await?;
             let (mut journal, revision) = match found {
                 Some((mut journal, revision, at)) => {
-                    saved = Some(at);
+                    journal.row = journal.row.saved(at);
                     loaded = reading.loaded(hub, Some((revision, &journal.row))).await?;
                     if journal.row.task != *task {
                         // Its copy is saved now, which tells less than the pool's time.
-                        journal.row.date(hub, saved).await?;
+                        journal.row.date(hub).await?;
                         journal.row.archive(hub, revision).await?;
-                        (journal.row, saved) = Row::read(hub, task).await?;
+                        journal.row = Row::read(hub, task).await?;
                     }
                     (journal, Some(revision))
                 }
                 None => {
                     loaded = reading.loaded(hub, None).await?;
-                    let (row, at) = Row::read(hub, task).await?;
-                    saved = at;
+                    let row = Row::read(hub, task).await?;
                     (
                         Self {
                             reservations: Vec::new(),
@@ -760,7 +773,7 @@ impl Journal {
             };
             journal.reading = reading.clone();
             journal.loaded = loaded;
-            journal.row.date(hub, saved).await?;
+            journal.row.date(hub).await?;
             // A stop after saving a refusal leaves its timer or the next request
             // to publish the wake before anything can replace the wait.
             journal.row.renew_wait(hub).await?;
@@ -929,12 +942,12 @@ async fn unread_by(hub: &dyn Hub, m: &Message) -> Result<Option<Unreadable>> {
     }
 }
 
-async fn documents(hub: &dyn Hub, prefix: &str, reads: usize) -> Result<Vec<Value>> {
+async fn documents(hub: &dyn Hub, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
     // One after the other, each would cost a round trip to the hub (#4679).
     futures::stream::iter(hub.doc_keys(prefix).await?)
         .map(|name| async move {
             let doc = hub.doc_get(&name).await?;
-            anyhow::Ok(doc.context("document moved during admission")?.value)
+            doc.context("document moved during admission")
         })
         .buffered(reads)
         .try_collect()
@@ -2210,7 +2223,7 @@ impl Handling<'_> {
             if let Some(u) = r.unassigned.as_ref().filter(|u| u.offered) {
                 let known = match u.at_in {
                     Some(origin) => Some(origin),
-                    None => Origin::past_end(hub, u.at).await?,
+                    None => Origin::left(hub, u.at, r.saved).await?,
                 };
                 refused_at.insert(r.task.clone(), At::of(u.at, known));
             }
@@ -3075,6 +3088,7 @@ impl Handling<'_> {
             return Ok(Handled::Done);
         }
         let row = &mut journal.row;
+        row.proofs.note(at.origin);
         let previous_class = row.work.class;
         let shared = matches!(fact, Fact::WriterConflict(_));
         // Replays finish publication above. Never mint a second outcome

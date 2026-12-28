@@ -256,6 +256,9 @@ impl hgl_ai_kit::Hub for Altered {
         if !self.holds(place) {
             return Ok(None);
         }
+        if place.stream == hgl_ai_kit::hub::EVENTS {
+            self.meet("read_at", &json!(place.seq)).await;
+        }
         begin(&self.reads).await;
         let read = self.hub.read_at(place).await;
         self.reads.lock().unwrap().0 -= 1;

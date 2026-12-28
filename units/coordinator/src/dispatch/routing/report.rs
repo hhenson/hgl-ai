@@ -197,11 +197,10 @@ impl Row {
                 continue;
             };
             let same = b["id"] == held.turn.as_str();
+            let later = !same && at.newer(&r.place()) && b["seat"] == json!(r.worker.seat());
             let over = match b["phase"].as_str() {
-                Some("ended" | "failed") => same,
-                Some("started") => {
-                    !same && at.newer(&r.place()) && b["seat"] == json!(r.worker.seat())
-                }
+                Some("ended" | "failed") => same || later,
+                Some("started") => later,
                 _ => false,
             };
             if !over {
