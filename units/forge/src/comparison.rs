@@ -71,6 +71,13 @@ fn incomplete(msg: impl Into<String>) -> crate::Error {
     crate::Error::IncompleteComparison(msg.into())
 }
 
+fn first_parent_refusal(reason: &str, label: &str, candidates: &[&str]) -> crate::Error {
+    incomplete(format!(
+        "{reason}. Merge the current base branch into your branch and send Ready again. {label}: {}",
+        candidates.join(", "),
+    ))
+}
+
 /// An HTTP 200 that is not the answer asked for, such as a proxy's error
 /// page or a truncated body. It proves nothing, so the read can be retried.
 fn corrupt(msg: &str) -> crate::Error {
@@ -300,6 +307,83 @@ impl ForgejoForge {
         boundary: &[&str],
         limits: Figures,
     ) -> Result<String> {
+        // Follow parent links from the fixed base SHA so commit dates cannot affect the choice.
+        let mut commit = base.to_owned();
+        let mut seen = BTreeSet::new();
+        let mut bytes = 0usize;
+        for pages in 0..=limits.max_pages {
+            if boundary.contains(&commit.as_str()) {
+                let mut dominated = false;
+                for &other in boundary {
+                    if other != commit.as_str()
+                        && self
+                            .is_ancestor(api, &commit, other, limits.max_page_bytes)
+                            .await?
+                    {
+                        dominated = true;
+                        break;
+                    }
+                }
+                if !dominated {
+                    return Ok(commit);
+                }
+                // Older first parents are also ancestors of this candidate.
+                break;
+            }
+            if pages == limits.max_pages {
+                return Err(first_parent_refusal(
+                    &format!(
+                        "first-parent walk exceeds [forge.comparison] max_pages ({})",
+                        limits.max_pages,
+                    ),
+                    "boundary candidates",
+                    boundary,
+                ));
+            }
+            if !seen.insert(commit.clone()) {
+                return Err(corrupt("a commit repeats on the first-parent line"));
+            }
+            let url = self.url(&format!(
+                "{api}/git/commits/{commit}?stat=false&verification=false&files=false"
+            ));
+            let reply = self
+                .fetch(&url, http::JSON, limits.max_page_bytes, "comparison commit")
+                .await
+                .map_err(|err| match err {
+                    crate::Error::ResponseTooLarge => first_parent_refusal(
+                        &format!(
+                            "first-parent commit reply exceeds [forge.comparison] max_page_bytes ({})",
+                            limits.max_page_bytes,
+                        ),
+                        "boundary candidates",
+                        boundary,
+                    ),
+                    other => other,
+                })?
+                .ok_or_else(|| corrupt("a first-parent commit is missing"))?;
+            bytes = bytes.saturating_add(reply.body.len());
+            if bytes > limits.max_bytes {
+                return Err(first_parent_refusal(
+                    &format!(
+                        "first-parent walk exceeds [forge.comparison] max_bytes ({})",
+                        limits.max_bytes,
+                    ),
+                    "boundary candidates",
+                    boundary,
+                ));
+            }
+            let row: Value =
+                serde_json::from_str(&reply.body).map_err(|_| corrupt("invalid commit JSON"))?;
+            if sha_at(&row, "/sha") != Some(commit.as_str()) {
+                return Err(corrupt("commit reply names a different commit"));
+            }
+            let parents = parse_parents(&row)
+                .map_err(|_| corrupt("malformed first-parent commit parents"))?;
+            let Some(parent) = parents.into_iter().next() else {
+                break;
+            };
+            commit = parent;
+        }
         // Keep only maximal candidates. Once a candidate is dominated, any
         // ancestor it dominated is also dominated by the surviving candidate.
         let mut best = Vec::new();
@@ -326,60 +410,11 @@ impl ForgejoForge {
         }
         best.sort_unstable();
 
-        // Follow parent links from the fixed base SHA so commit dates cannot affect the choice.
-        let mut commit = base.to_owned();
-        let mut seen = BTreeSet::new();
-        let mut bytes = 0usize;
-        for pages in 0..=limits.max_pages {
-            if best.contains(&commit.as_str()) {
-                return Ok(commit);
-            }
-            if pages == limits.max_pages {
-                return Err(incomplete(format!(
-                    "first-parent walk exceeds [forge.comparison] max_pages ({}); merge base candidates: {}",
-                    limits.max_pages,
-                    best.join(", "),
-                )));
-            }
-            if !seen.insert(commit.clone()) {
-                return Err(corrupt("a commit repeats on the first-parent line"));
-            }
-            let url = self.url(&format!(
-                "{api}/git/commits/{commit}?stat=false&verification=false&files=false"
-            ));
-            let reply = self
-                .fetch(&url, http::JSON, limits.max_page_bytes, "comparison commit")
-                .await
-                .map_err(|err| match err {
-                    crate::Error::ResponseTooLarge => incomplete(format!(
-                        "first-parent commit reply exceeds [forge.comparison] max_page_bytes ({})",
-                        limits.max_page_bytes,
-                    )),
-                    other => other,
-                })?
-                .ok_or_else(|| corrupt("a first-parent commit is missing"))?;
-            bytes = bytes.saturating_add(reply.body.len());
-            if bytes > limits.max_bytes {
-                return Err(incomplete(format!(
-                    "first-parent walk exceeds [forge.comparison] max_bytes ({})",
-                    limits.max_bytes,
-                )));
-            }
-            let row: Value =
-                serde_json::from_str(&reply.body).map_err(|_| corrupt("invalid commit JSON"))?;
-            if sha_at(&row, "/sha") != Some(commit.as_str()) {
-                return Err(corrupt("commit reply names a different commit"));
-            }
-            let Some(parent) = parse_parents(&row)?.into_iter().next() else {
-                break;
-            };
-            commit = parent;
-        }
-        Err(incomplete(format!(
-            "no unique merge base and no best candidate on the base branch's first-parent history; \
-             candidates: {}. Merge the current base branch into your branch and send Ready again",
-            best.join(", "),
-        )))
+        Err(first_parent_refusal(
+            "no unique merge base and no best candidate on the base branch's first-parent history",
+            "best candidates",
+            &best,
+        ))
     }
 
     /// A complete tree listing at `sha` (recursive or the root only). `Ok(None)` when absent.

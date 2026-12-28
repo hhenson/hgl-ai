@@ -1,8 +1,9 @@
 //! Format only the regular Rust files selected for the turn-end commit.
 
 use super::{
-    Discard, Trees, WorkRecord, aside, discard_if_untouched, open_parent, open_regular_at, os_path,
-    parent_still_bound, regular_matches_expected, same_inode, stream_print, whole, write_work,
+    Discard, Trees, WorkRecord, aside, discard_if_untouched, open_archives, open_parent,
+    open_regular_at, os_path, parent_still_bound, path_key, regular_matches_expected, same_inode,
+    stream_print, whole, write_work,
 };
 use crate::{Result, TreeError, child, limits::FORMAT_ANSWER};
 use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, Stat, fstat, open, renameat_with, statat};
@@ -200,7 +201,7 @@ impl<'a> Formatter<'a> {
 
 /// Kept outside the worktree. It must survive a stopped role until recovery has
 /// either restored the original or reported where it is held.
-const ORIGINAL: &str = "HGL_AI_RUSTFMT_ORIGINAL";
+pub(super) const ORIGINAL: &str = "HGL_AI_RUSTFMT_ORIGINAL";
 const ARCHIVE_PREFIX: &str = "hgl-ai-rustfmt-original-";
 const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -240,11 +241,14 @@ pub(super) fn recover(
     let backup = git_dir.join(ORIGINAL);
     let git =
         open(git_dir, DIRECTORY, Mode::empty()).map_err(|e| TreeError::io(git_dir, e.into()))?;
-    let held = match statat(&git, ORIGINAL, AtFlags::SYMLINK_NOFOLLOW) {
+    let mut held = match statat(&git, ORIGINAL, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(_) => true,
         Err(Errno::NOENT) => false,
         Err(e) => return Err(TreeError::io(&backup, e.into())),
     };
+    if held && saved.archive.is_none() {
+        held = !reconcile_held_link(dir, rec, &git, &backup, &saved.path)?;
+    }
     let restored = if held && saved.archive.is_none() {
         let root = open(src, DIRECTORY, Mode::empty()).map_err(|e| TreeError::io(src, e.into()))?;
         if let Some((parent, name)) = open_parent(&root, src, &saved.path)? {
@@ -284,6 +288,53 @@ pub(super) fn recover(
     rec.formatting = None;
     write_work(dir, rec)?;
     Ok(archived)
+}
+
+/// Finish the unlink if the formatter stopped between linking its original and
+/// removing the holding name. The archive stays on the same inode for open writers.
+fn reconcile_held_link(
+    dir: &Path,
+    rec: &WorkRecord,
+    git: &std::os::fd::OwnedFd,
+    backup: &Path,
+    path: &[u8],
+) -> Result<bool> {
+    let key = path_key(path);
+    let mut names = rec
+        .archived
+        .iter()
+        .filter_map(|(name, entry)| (entry.path == key).then_some(name));
+    let Some(first) = names.next() else {
+        return Ok(false);
+    };
+    let (file, held_st) = match open_regular_at(git, OsStr::new(ORIGINAL)) {
+        Ok(Some(held)) if held.1.st_nlink == 2 => held,
+        Ok(_) | Err(Errno::NOENT | Errno::LOOP | Errno::NXIO | Errno::OPNOTSUPP) => {
+            return Ok(false);
+        }
+        Err(e) => return Err(TreeError::io(backup, e.into())),
+    };
+    let archives = open_archives(dir, rec)?;
+    for name in std::iter::once(first).chain(names) {
+        match statat(&archives, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if same_inode(&st, &held_st) => {
+                if aside::unlink_if_same_inode(git, ORIGINAL, backup, &file, &held_st, true)? {
+                    return Ok(true);
+                }
+                return Err(TreeError::Busy(
+                    "rustfmt original changed during recovery".into(),
+                ));
+            }
+            Ok(_) | Err(Errno::NOENT) => {}
+            Err(e) => {
+                return Err(TreeError::io(
+                    &dir.join(aside::ARCHIVES).join(name),
+                    e.into(),
+                ));
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn archive_original(
@@ -580,4 +631,137 @@ fn an_oversized_notice_reports_its_archive_name_and_keeps_the_full_mapping() {
     assert!(diagnostics.len() <= DIAGNOSTIC_LIMIT);
     assert_eq!(long_archives, [original]);
     assert!(notices.is_empty());
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn held_formatter_originals_use_path_hashes_without_leases() {
+    use super::{Discard, check_archived};
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let git_dir = dir.join("git");
+    std::fs::create_dir(&git_dir).unwrap();
+    let git = open(&git_dir, DIRECTORY, Mode::empty()).unwrap();
+    let backup = git_dir.join(ORIGINAL);
+    let mut rec = WorkRecord::default();
+    let contents = b"fn example(){}\n";
+
+    let mut writers = Vec::new();
+    let mut names = Vec::new();
+    for (path, suffix) in [(b"a.rs".as_slice(), ""), (b"b.rs", ""), (b"a.rs", ".1")] {
+        let mut expected = tempfile::tempfile().unwrap();
+        expected.write_all(contents).unwrap();
+        std::fs::write(&backup, contents).unwrap();
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&backup)
+            .unwrap();
+        let st = fstat(&writer).unwrap();
+        let print = stream_print(&mut expected, &st, &backup).unwrap();
+        let result = aside::run_without_lease(|| {
+            discard_if_untouched(
+                dir,
+                &mut rec,
+                &git,
+                ORIGINAL,
+                &backup,
+                &mut expected,
+                &st,
+                &backup,
+                &print,
+                path,
+                true,
+            )
+        });
+        assert!(matches!(result.unwrap(), Discard::Removed));
+        let name = format!("orig.{}{suffix}", aside::name_of(path));
+        assert_eq!(rec.archived[&name].path, super::path_key(path));
+        assert!(!backup.exists());
+        assert_eq!(
+            std::fs::read(dir.join(aside::ARCHIVES).join(&name)).unwrap(),
+            contents
+        );
+        names.push(name);
+        writers.push(writer);
+    }
+
+    // Reopen a journal from the affected formatter, including a numbered name.
+    let archive_dir = dir.join(aside::ARCHIVES);
+    for (name, suffix) in names.iter().rev().zip([".1", ""]) {
+        let legacy = format!("orig.{ORIGINAL}{suffix}");
+        std::fs::rename(archive_dir.join(name), archive_dir.join(&legacy)).unwrap();
+        let entry = rec.archived.remove(name).unwrap();
+        rec.archived.insert(legacy, entry);
+    }
+    write_work(dir, &rec).unwrap();
+    let mut rec = super::read_work(dir).unwrap();
+    check_archived(dir, &rec).unwrap();
+
+    writers.last_mut().unwrap().write_all(b"late edit").unwrap();
+    let edited = archive_dir.join(format!("orig.{ORIGINAL}.1"));
+    let err = check_archived(dir, &rec).unwrap_err().to_string();
+    assert!(err.contains("orig.HGL_AI_RUSTFMT_ORIGINAL.1"), "{err}");
+    let result = aside::run_without_lease(|| super::cleanup_archived(dir, &mut rec));
+    assert!(result.is_err());
+    assert!(std::fs::read(edited).unwrap().starts_with(b"late edit"));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn restart_reconciles_the_holding_link_before_lease_cleanup() {
+    use super::{Archived, check_archived, cleanup_archived, read_work};
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let src = dir.join("src");
+    let git_dir = src.join(".git");
+    let archive_dir = dir.join(aside::ARCHIVES);
+    std::fs::create_dir_all(&git_dir).unwrap();
+    std::fs::create_dir(&archive_dir).unwrap();
+    let backup = git_dir.join(ORIGINAL);
+    let path = b"example.rs";
+    std::fs::write(src.join("example.rs"), b"fn example() {}\n").unwrap();
+
+    for name in [
+        format!("orig.{ORIGINAL}.1"),
+        format!("orig.{}", aside::name_of(path)),
+    ] {
+        let archive = archive_dir.join(&name);
+        std::fs::write(&backup, b"fn example(){}\n").unwrap();
+        std::fs::hard_link(&backup, &archive).unwrap();
+        let mut original = std::fs::File::open(&backup).unwrap();
+        let st = fstat(&original).unwrap();
+        let print = stream_print(&mut original, &st, &backup).unwrap();
+        let rec = WorkRecord {
+            formatting: Some(Recovery {
+                path: path.to_vec(),
+                parent: parent_id(&fstat(std::fs::File::open(&src).unwrap()).unwrap()),
+                archive: None,
+            }),
+            archived: std::collections::BTreeMap::from([(
+                name,
+                Archived {
+                    path: path_key(path),
+                    print,
+                },
+            )]),
+            ..WorkRecord::default()
+        };
+        write_work(dir, &rec).unwrap();
+
+        let mut rec = read_work(dir).unwrap();
+        assert!(recover(&src, dir, &git_dir, &mut rec).unwrap().is_none());
+        assert!(read_work(dir).unwrap().formatting.is_none());
+        assert!(!backup.exists());
+        assert_eq!(fstat(&original).unwrap().st_nlink, 1);
+        check_archived(dir, &rec).unwrap();
+        let can_lease = matches!(
+            aside::try_exclusive_lease(&original, &archive).unwrap(),
+            aside::ExclusiveLease::Acquired(_)
+        );
+        cleanup_archived(dir, &mut rec).unwrap();
+        assert_eq!(archive.exists(), !can_lease);
+        assert_eq!(rec.archived.is_empty(), can_lease);
+    }
 }

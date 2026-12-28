@@ -454,7 +454,7 @@ async fn multiple_merge_bases_require_a_best_candidate_on_the_first_parent_line(
     };
     assert!(msg.contains("first-parent history"), "{msg}");
     assert!(
-        msg.contains(&format!("candidates: {side_a}, {side_b}.")),
+        msg.contains(&format!("best candidates: {side_a}, {side_b}")),
         "{msg}"
     );
     assert!(msg.contains("send Ready again"), "{msg}");
@@ -660,7 +660,6 @@ async fn train_comparison_keeps_changes_from_both_branch_versions() {
             .page(&range_url(MAIN, HEAD), &range.to_string(), 2, None)
             .counted(&v1, &main_before_train, 1)
             .counted(&main_before_train, &v1, 1)
-            .counted(&v1, &main_before_train, 1)
             .counted(&main_before_train, &v1, 1)
             .ok(
                 &format!("{R}/git/commits/{MAIN}?{Q}"),
@@ -684,4 +683,66 @@ async fn train_comparison_keeps_changes_from_both_branch_versions() {
             ),
     );
     assert_eq!(fx.compare(MAIN, HEAD).await.unwrap(), ["landed", "later"]);
+    assert_eq!(count_calls(&fx), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_parent_walk_limits_keep_the_candidates_and_recovery_advice() {
+    let (a, b, parent) = (sha('1'), sha('2'), sha('3'));
+    let row = commit(MAIN, &[&parent, &a, &b]).to_string();
+    let defaults = Figures::default();
+    for (field, limits) in [
+        (
+            "max_pages",
+            Figures {
+                max_pages: 1,
+                ..defaults
+            },
+        ),
+        (
+            "max_page_bytes",
+            Figures {
+                max_page_bytes: row.len() - 1,
+                ..defaults
+            },
+        ),
+        (
+            "max_bytes",
+            Figures {
+                max_bytes: row.len() - 1,
+                ..defaults
+            },
+        ),
+    ] {
+        let fx = forgejo(script().ok(&format!("{R}/git/commits/{MAIN}?{Q}"), &row));
+        let err =
+            fx.f.first_parent_merge_base(R, MAIN, &[&a, &b], limits)
+                .await
+                .unwrap_err();
+        let crate::Error::IncompleteComparison(why) = err else {
+            panic!("expected incomplete comparison, got {err:?}");
+        };
+        assert!(why.contains(field), "{why}");
+        assert!(why.contains("send Ready again"), "{why}");
+        assert!(
+            why.contains(&format!("boundary candidates: {a}, {b}")),
+            "{why}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn malformed_first_parent_commit_parents_are_retryable() {
+    let (a, b) = (sha('1'), sha('2'));
+    for row in [
+        json!({"sha": MAIN}),
+        json!({"sha": MAIN, "parents": [null]}),
+    ] {
+        let fx = forgejo(script().ok(&format!("{R}/git/commits/{MAIN}?{Q}"), &row.to_string()));
+        assert!(matches!(
+            fx.f.first_parent_merge_base(R, MAIN, &[&a, &b], Figures::default())
+                .await,
+            Err(crate::Error::Response { .. })
+        ));
+    }
 }
