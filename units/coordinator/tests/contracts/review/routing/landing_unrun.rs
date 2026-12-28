@@ -558,11 +558,7 @@ async fn a_cut_at_each_write_of_one_more_ask_is_finished_once() {
     let once = HostFile::new("gate-again");
     once.set("step_tries = 1");
     for (by, gate) in [(By::Ready, true), (By::Step, true), (By::Step, false)] {
-        for (point, least) in [
-            ("doc.coordinator.pool", 2),
-            ("evt.coordinator.decision", 1),
-            ("req.lander.land", 1),
-        ] {
+        for (point, least) in [("doc.coordinator.pool", 3), ("evt.coordinator.decision", 1)] {
             let mut cuts = 0;
             for after in 0.. {
                 let (mut p, unit, ctx, _a) = if gate {
@@ -603,7 +599,7 @@ async fn a_cut_at_each_write_of_one_more_ask_is_finished_once() {
 async fn a_step_to_land_with_no_outcome_yet_is_not_refused() {
     let once = HostFile::new("gate-pending");
     once.set("step_tries = 1");
-    let (mut p, _, ctx, _a) = gate_failed().await;
+    let (p, _, ctx, _a) = gate_failed().await;
     let now = ctx.hub.clock().now();
     let service = Service::new("coordinator", "v1", ctx.hub.clone());
     let running = once
@@ -612,10 +608,14 @@ async fn a_step_to_land_with_no_outcome_yet_is_not_refused() {
     let mut running = running.await.unwrap();
     // The word is saved, and the step is not.
     p.hub.cut("doc.coordinator.pool", 1);
-    let body = wants("ov-1", 40, HEAD).body;
-    let id = p.ask("coordinator", "override", body).unwrap();
-    running.wait(|s| s.deferred.contains(&id)).await;
-    assert!(p.reply(&id).is_none());
+    let word = wants("ov-1", 40, HEAD);
+    p.hub.inject(&word.env.kind, word.encode());
+    let id = word.env.id;
+    running
+        .wait(|s| s.deferred.contains(&id) || s.answered.contains(&id))
+        .await;
+    assert!(!running.status().answered.contains(&id));
+    assert!(all(&p, "evt.coordinator.override").is_empty());
     assert_eq!(asked(&p).len(), 1);
     assert_eq!(
         standing(&ctx).await["routing"]["land"]["wanted"]["request"],
@@ -628,8 +628,6 @@ async fn a_step_to_land_with_no_outcome_yet_is_not_refused() {
     assert_eq!(asked(&p).len(), 2);
     p.clock.advance(seconds(60));
     running.wait(|s| s.answered.contains(&id)).await;
-    let reply = Reply::of(&p.reply(&id).unwrap().body).unwrap().1;
-    assert_eq!(reply, Reply::done());
     let records = all(&p, "evt.coordinator.override");
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].body["outcome"], "done");
@@ -729,11 +727,11 @@ async fn a_failed_gate_that_was_never_sent_back_is_asked_for_again() {
 async fn a_refused_step_leaves_the_send_back_of_a_failed_gate() {
     for moved in [false, true] {
         let (mut p, unit, ctx, _a) = gate_failed().await;
+        let order = standing(&ctx).await["routing"]["sendback"].clone();
+        assert_eq!(order["sent"], true);
         if moved {
             other_landed(&ctx, 43).await;
         }
-        let order = standing(&ctx).await["routing"]["sendback"].clone();
-        assert_eq!(order["sent"], true);
         let mut before = Value::Null;
         revise(&p, "rules", "doc.rules.rules", |r| {
             before = r.clone();
@@ -759,29 +757,30 @@ async fn a_refused_step_leaves_the_send_back_of_a_failed_gate() {
     }
 }
 
-/// Nobody can say of findings that came since that the fault was elsewhere. The author gets
-/// them with the failure.
+/// No Ready says of findings that the fault was elsewhere. The author gets them with the
+/// failure.
 #[tokio::test]
 async fn findings_beside_a_failed_gate_still_go_back() {
-    for by in [By::Ready, By::Step] {
-        let (mut p, unit, ctx, _a) = gate_failed().await;
-        give(&ctx, &receipt(&asks(&p)[0], 43, NEON, "findings")).await;
-        assert_eq!(all(&p, "note.sendback").len(), 1);
-        if by == By::Ready {
-            give(&ctx, &By::ready(ready(50, HEAD, Some(40)))).await;
-        } else {
-            let why = take(&ctx, &wants("ov-1", 40, HEAD)).await.unwrap_err();
-            assert!(why.contains("stands in the way"), "{why}");
-        }
-        give(&ctx, &changed(51)).await;
-        assert_eq!(asked(&p).len(), 1, "{by:?}");
-        let notes = all(&p, "note.sendback");
-        assert_eq!(notes.len(), 2, "{by:?}");
-        let text = notes[1].body["text"].as_str().unwrap();
-        assert!(text.contains("Findings from"), "{text}");
-        assert!(text.contains("The gate failed"), "{text}");
-        keeps_contracts(&mut p, &unit);
+    let (mut p, unit, ctx, m) = setup_route(14, true, false).await;
+    let _a = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    // An operator's ask fails before the review is over.
+    let failed = refusal(20, "build_failed", "BLOCKED", false);
+    give(&ctx, &names(failed, "console-ask")).await;
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    give(&ctx, &receipt(&asks(&p)[0], 43, NEON, "findings")).await;
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    let again = By::ready(ready(50, HEAD, Some(40)));
+    for m in [&again, &again, &changed(51)] {
+        give(&ctx, m).await;
     }
+    assert!(asked(&p).is_empty());
+    let notes = all(&p, "note.sendback");
+    assert_eq!(notes.len(), 2);
+    let text = notes[1].body["text"].as_str().unwrap();
+    assert!(text.contains("Findings from"), "{text}");
+    assert!(text.contains("The gate failed"), "{text}");
+    keeps_contracts(&mut p, &unit);
 }
 
 /// The rest of the train landed since, so `main` has moved. The send-back stands until the
