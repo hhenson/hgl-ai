@@ -569,6 +569,11 @@
                 "files"
               ],
               "description": "Added (hgl-ai#3087), only in answer to `request.recover`: the kept tree's branch could not be brought to the pushed one. The user has the tree, and the checkout is as it was: its commits, its edits and its `HEAD`. Absent: nothing was blocked. Without `recover` a blocked refresh is an error (exit 1, `not-clean`). Reader check: the request has `recover`."
+            },
+            "opening": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "Added (hgl-ai#6656): the id of the present opening of the task's place, drawn by tree and never used again. A new one is drawn when the place is first made, when it is opened again after a removal (by a later `life` or by `hgl-ai tree reopen`) and when a later `life` takes over a place that stands. Every other make or copy of the place gives the same one. A place from before this has one from its next make or copy on. cmd.tree.remove `--opening` names it. Absent: this tree does not know openings."
             }
           },
           "required": [
