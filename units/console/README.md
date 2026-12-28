@@ -108,15 +108,15 @@ they ended: the last 24 hours, and the 7 days before.
 
 - Counted is the first Ready test of each life of a task on each platform: failed, of those that ended.
 - The run's record (`doc.tester.run`) has no life. The task and its life are in the request in the
-  record of the build that it tested (`doc.builder.build`). A run without that record does not
-  count, nor does the task's next run where that would be the first of its life.
+  record of the build that it tested (`doc.builder.build`). A run without that record can be of any
+  life of its task that has no older run. So on its platform no such life counts.
 - Left out before the first is looked for: landing checks, artifact tests, a role's own runs, repeats
   (`again`, `fresh`), results of another run's work, and what ended as not run or stopped. So
   after a run that was not run and its repeat, the next Ready has the first test.
 - The oldest of the rest is the first, and while it goes on nothing counts. It still is one when
   `fresh` replaced it since.
-- The order is that of the seconds in which the runs were made, then of those in which their builds
-  were asked. Where both are the same, neither counts.
+- The order is that of the seconds in which the runs were made. No record orders two of the same
+  second, so where the oldest two of a life are such, that life does not count on that platform.
 - One whose record states no end is in no span. The line of its repository says how many there are.
 - A record that is not as its contract has it is not taken.
 

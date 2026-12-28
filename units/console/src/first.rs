@@ -21,8 +21,6 @@ pub struct Build {
     issue: Option<u64>,
     /// 0: the task's first life.
     life: u64,
-    /// When the build was asked for.
-    asked: Option<Time>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -68,11 +66,10 @@ pub fn read(name: &str, value: &Value, accepts: impl Fn(&Value) -> bool) -> Fact
 }
 
 fn build(value: &Value) -> Build {
-    let request = &value["asked"]["request"];
+    let asked = &value["asked"]["request"]["body"];
     Build {
-        issue: request["body"]["issue"].as_u64().filter(|n| *n > 0),
-        life: request["body"]["life"].as_u64().unwrap_or(0),
-        asked: request["env"]["time"].as_str().and_then(parse_stamp),
+        issue: asked["issue"].as_u64().filter(|n| *n > 0),
+        life: asked["life"].as_u64().unwrap_or(0),
     }
 }
 
@@ -144,53 +141,50 @@ impl Tests {
     pub fn firsts(&self) -> Vec<First> {
         /// The oldest run of a life.
         struct Oldest<'a> {
-            order: (&'a str, Option<Time>),
-            came: &'a Came,
-            sure: bool,
+            run: &'a Run,
+            /// Another run of the life was made in the same second.
+            tied: bool,
         }
-        let mut runs: Vec<_> = (self.runs.values())
-            .map(|run| {
-                let build = self.builds.get(&format!("{BUILD}{}", run.build));
-                let order = (run.made.as_str(), build.and_then(|b| b.asked));
-                (order, build, run)
-            })
-            .collect();
-        runs.sort_by_key(|(order, ..)| *order);
+        let mut runs: Vec<_> = self.runs.values().collect();
+        runs.sort_by_key(|&run| run.made.as_str());
 
         let mut lives: BTreeMap<_, Oldest> = BTreeMap::new();
-        // The tasks whose last run has no build record, so that its life is not known. Lives
-        // follow each other: it can be of the life of the task's next run, and of no later one.
-        let mut unknown = BTreeSet::new();
-        for (order, build, run) in runs {
+        // When each task had its first run without a build record. Its life is not known, and the
+        // runs of two lives can be mixed: it can be of any life that has no older run.
+        let mut unknown: BTreeMap<_, &str> = BTreeMap::new();
+        for run in runs {
+            let build = self.builds.get(&format!("{BUILD}{}", run.build));
             // Without a task it is nobody's first.
             let Some(issue) = build.and_then(|b| b.issue).or(run.issue) else {
                 continue;
             };
             let task = (&run.repo, issue, &run.platform);
             let Some(build) = build else {
-                unknown.insert(task);
+                unknown.entry(task).or_insert(&run.made);
                 continue;
             };
-            let sure = !unknown.remove(&task);
             match lives.entry((task, build.life)) {
                 Entry::Vacant(place) => {
-                    let came = &run.came;
-                    place.insert(Oldest { order, came, sure });
+                    place.insert(Oldest { run, tied: false });
                 }
-                // Two that nothing puts in an order.
-                Entry::Occupied(mut place) if place.get().order == order => {
-                    place.get_mut().sure = false;
+                Entry::Occupied(mut place) => {
+                    let oldest = place.get_mut();
+                    oldest.tied |= oldest.run.made == run.made;
                 }
-                Entry::Occupied(_) => {}
             }
         }
         (lives.into_iter())
-            .filter(|(_, oldest)| oldest.sure)
-            .filter_map(|(((repo, _, platform), _), oldest)| match oldest.came {
+            .filter(|((task, _), oldest)| {
+                let known = unknown
+                    .get(task)
+                    .is_none_or(|made| oldest.run.made.as_str() < *made);
+                known && !oldest.tied
+            })
+            .filter_map(|(_, Oldest { run, .. })| match &run.came {
                 Came::Open => None,
                 Came::Ended { at, failed } => Some(First {
-                    repo: repo.clone(),
-                    platform: platform.clone(),
+                    repo: run.repo.clone(),
+                    platform: run.platform.clone(),
                     at: *at,
                     failed: *failed,
                 }),
@@ -223,9 +217,7 @@ mod tests {
 
     fn built(tests: &mut Tests, n: u32, body: Value) {
         let name = format!("{BUILD}b-{n}");
-        let env = json!({ "time": format!("20261220T01000{n}Z") });
-        let build =
-            json!({ "purpose": "ready", "asked": { "request": { "env": env, "body": body } } });
+        let build = json!({ "purpose": "ready", "asked": { "request": { "body": body } } });
         tests.put(&name, read(&name, &build, |_| true));
     }
 
@@ -359,36 +351,46 @@ mod tests {
     }
 
     #[test]
-    fn a_run_without_its_build_leaves_the_next_life_open() {
+    fn after_a_run_without_its_build_no_other_life_has_a_known_first() {
         let mut tests = Tests::default();
-        let life = |n: u64| json!({ "issue": 7, "life": n });
-        let asker = json!({ "notify_parts": { "issue": 7 } });
-        ran(&mut tests, 1, "fail", asker);
-        // Its life is not known, and it is not taken for the first.
-        assert!(firsts(&tests).is_empty());
-        for (n, of) in [(2, 5), (3, 5), (4, 9)] {
-            built(&mut tests, n, life(of));
-            ran(&mut tests, n, "pass", json!({}));
+        // Two lives, whose runs are mixed: a build of the older one took long.
+        for (n, life, status) in [
+            (1, 5, "pass"),
+            (2, 9, "fail"),
+            (3, 5, "pass"),
+            (4, 9, "pass"),
+        ] {
+            if n != 2 {
+                built(&mut tests, n, json!({ "issue": 7, "life": life }));
+            }
+            let asker = json!({ "notify_parts": { "issue": 7 } });
+            ran(&mut tests, n, status, asker);
         }
-        // It can be of life 5, whose first test is then not known. It is not of life 9.
-        assert_eq!(firsts(&tests), linux(4, false));
+        // Run 2 can be of any life but the one that has an older run.
+        assert_eq!(firsts(&tests), linux(1, false));
         // With its build it has its place.
-        built(&mut tests, 1, life(5));
-        assert_eq!(firsts(&tests), [linux(1, true), linux(4, false)].concat());
+        built(&mut tests, 2, json!({ "issue": 7, "life": 9 }));
+        assert_eq!(firsts(&tests), [linux(1, false), linux(2, true)].concat());
     }
 
     #[test]
-    fn two_of_one_second_follow_the_order_of_their_builds_or_do_not_count() {
+    fn a_run_without_its_build_can_be_the_first_of_its_second() {
+        let mut tests = Tests::default();
+        ready(&mut tests, 1, "pass", json!({}));
+        let other = json!({ "id": "20261220-020001-ffffff", "notify_parts": { "issue": 7 } });
+        ran(&mut tests, 2, "fail", other);
+        assert!(firsts(&tests).is_empty());
+    }
+
+    #[test]
+    fn two_of_one_second_do_not_count() {
         let same = |id: &str| json!({ "id": format!("20261220-020000-{id}") });
         let mut tests = Tests::default();
-        // The digest at the end of an id is no order.
+        // Neither the digest in an id nor when the builds were asked says which test was first.
         ready(&mut tests, 1, "fail", same("ffffff"));
         ready(&mut tests, 2, "pass", same("000000"));
-        assert_eq!(firsts(&tests), linux(1, true));
-        // Two runs of one build.
-        let mut again = same("000000");
-        again["build"] = json!("b-1");
-        ran(&mut tests, 2, "pass", again);
+        // Nor is a later one the first.
+        ready(&mut tests, 3, "pass", json!({}));
         assert!(firsts(&tests).is_empty());
     }
 
