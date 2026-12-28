@@ -327,6 +327,23 @@ fn a_stop_of_the_whole_account_stops_every_model_of_it() {
     f.week(21., Some(LATER));
     assert!(f.select(1, "impl").is_ok());
 
+    // Above both stops the lowest is the one stated, whichever guard is first.
+    f.week(60., Some(LATER));
+    for (first, second) in [(22, 50), (50, 22)] {
+        f.rules.usage_dispatch = guards(json!({"a":guard("balanced", "all", first),
+            "b":guard("frontier", "all", second)}));
+        let why = f.select(1, "impl").unwrap_err();
+        assert!(why.contains("rotation limit 22%"), "{why}");
+        assert!(!why.contains("50%"), "{why}");
+        for model in ["balanced", "frontier"] {
+            let state = f.model("a", model);
+            states(&state, "stop", Some(LATER));
+            assert_eq!(state["stop_at_pct"], 22.0, "{model}");
+            assert_eq!(state["stops"][0]["stop_at_pct"], 22.0, "{model}");
+        }
+    }
+    f.week(21., Some(LATER));
+
     // A model with no guard of its own takes the age of the account's.
     f.rules.usage_dispatch = guards(json!({"a":guard("balanced", "all", 22)}));
     let mut pool = f.pool();

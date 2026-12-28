@@ -21,7 +21,6 @@ type Pick = dyn Fn(&str, &str, &Value) -> Fault + Send + Sync;
 pub(crate) struct Faulty {
     hub: Bus,
     pick: Box<Pick>,
-    clock: Option<Arc<dyn Clock>>,
     turn: bool,
 }
 
@@ -34,7 +33,6 @@ impl Faulty {
                 true => Fault::No,
                 false => Fault::Invalid,
             }),
-            clock: None,
             turn: true,
         })
     }
@@ -48,16 +46,6 @@ impl Faulty {
         Arc::new(Self {
             hub: hub.clone(),
             pick: Box::new(pick),
-            clock: None,
-            turn: false,
-        })
-    }
-
-    pub(crate) fn with_clock(hub: &Bus, clock: Arc<dyn Clock>) -> Bus {
-        Arc::new(Self {
-            hub: hub.clone(),
-            pick: Box::new(|_, _, _| Fault::No),
-            clock: Some(clock),
             turn: false,
         })
     }
@@ -116,7 +104,7 @@ impl Hub for Faulty {
         self.hub.host()
     }
     fn clock(&self) -> Arc<dyn Clock> {
-        self.clock.clone().unwrap_or_else(|| self.hub.clock())
+        self.hub.clock()
     }
     async fn publish(&self, event: Draft) -> Result<SendReceipt> {
         let kind = event.kind.clone();

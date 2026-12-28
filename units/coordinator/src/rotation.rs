@@ -318,6 +318,8 @@ impl Rules {
         let named = policy
             .guards(login, &record.runtime, model)
             .any(|g| g.model == model);
+        // Guards that name one window are one stop, at the lowest figure.
+        let stops = policy.stops(login, &record.runtime, model);
         for guard in policy.guards(login, &record.runtime, model) {
             let aged = !named || guard.model == model;
             if aged
@@ -344,7 +346,8 @@ impl Rules {
                     for b in buckets.iter().filter(|b| b.used_pct >= 100.0) {
                         add_spent(&mut found, b.spent());
                     }
-                } else if let Some(stop) = limit.stop_at_pct
+                } else if let Some(&stop) =
+                    stops.get(&(limit.scope.as_str(), limit.window.as_str()))
                     && pct >= stop
                 {
                     let why = format!(
@@ -355,7 +358,9 @@ impl Rules {
                     let stopped = Against::new(Cause::Stop, why)
                         .until(over.filter_map(|b| b.resets()).max())
                         .window(&limit.scope, Some(&limit.window), Some(stop));
-                    found.push(stopped);
+                    if !found.iter().any(|a| a.same_window(&stopped)) {
+                        found.push(stopped);
+                    }
                 }
             }
         }
