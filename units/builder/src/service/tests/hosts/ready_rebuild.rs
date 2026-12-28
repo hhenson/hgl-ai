@@ -401,13 +401,17 @@ async fn borrowed_here() -> (Fenced, Value, Value) {
     (f, old, run)
 }
 
-/// The operator's `fresh` of `build`.
-async fn fresh(f: &Fenced, build: &str) -> Result<Value> {
-    let ov = json!({"way":"fresh","reason":"look again","item":{"id":build}});
+fn fresh_ask(build: &str) -> Message {
     let mut m = placement::gate();
     m.env.id = format!("fresh-{build}");
-    m.body = ov.clone();
-    let ov = serde_json::from_value(ov).unwrap();
+    m.body = json!({"way":"fresh","reason":"look again","item":{"id":build}});
+    m
+}
+
+/// The operator's `fresh` of `build`.
+async fn fresh(f: &Fenced, build: &str) -> Result<Value> {
+    let m = fresh_ask(build);
+    let ov = serde_json::from_value(m.body.clone()).unwrap();
     let change = f.site.worker.way(f.site.h.clone(), &m, &ov).await?;
     Ok(change.after.unwrap())
 }
@@ -545,7 +549,7 @@ async fn a_linked_build_counts_only_as_the_proved_rebuild() {
     again.body = json!({"id":f.old["id"]});
     let named = async || f.site.worker.request(f.site.h.clone(), &again).await;
     f.site.worker.admit();
-    let cases: [(&str, Value, bool); 8] = [
+    let cases: [(&str, Value, bool); 9] = [
         ("head", json!("c".repeat(40)), false),
         ("unit", json!("other"), false),
         ("issue", json!(73), false),
@@ -557,6 +561,8 @@ async fn a_linked_build_counts_only_as_the_proved_rebuild() {
         ("platform", json!("windows"), false),
         ("arch", json!("riscv64"), false),
         ("ready_placement", Value::Null, false),
+        // The contract does not take it.
+        ("ready_placement", json!(""), false),
         ("arch", json!("x86_64"), true),
     ];
     for (k, v, counts) in cases {
@@ -1130,6 +1136,9 @@ async fn a_retry_of_a_linked_build_starts_only_by_the_proof_of_that_one() {
         for (what, proved) in [
             ("proved", true),
             ("no pair", false),
+            ("an empty pair", false),
+            ("a copy", false),
+            ("another pass", false),
             ("no fence", false),
             ("unrelated", false),
             ("a circle", false),
@@ -1144,6 +1153,9 @@ async fn a_retry_of_a_linked_build_starts_only_by_the_proof_of_that_one() {
             next["steps"] = json!([]);
             if what == "no pair" {
                 next.as_object_mut().unwrap().remove("ready_placement");
+            }
+            if what == "an empty pair" {
+                next["ready_placement"] = "".into();
             }
             f.save(&next).await;
             enable(&f.site);
@@ -1176,10 +1188,28 @@ async fn a_retry_of_a_linked_build_starts_only_by_the_proof_of_that_one() {
                         row.as_object_mut().unwrap().remove("again_of");
                     }
                     "a circle" => row["again_of"] = of.clone().into(),
+                    // The rebuild has no record, and another key has what it would say.
+                    "a copy" if n == 0 => {
+                        let named = get(h.as_ref(), &by).await.unwrap();
+                        h.doc_delete(&named.name, named.revision).await.unwrap();
+                        owner::replace(h.as_ref(), &key(THIRD), next.clone())
+                            .await
+                            .unwrap();
+                        row["again_of"] = THIRD.into();
+                    }
                     _ => {}
                 }
                 f.save(&row).await;
+                let pass = f.now(id(&f.old)).await;
+                if what == "another pass" {
+                    let mut other = f.old.clone();
+                    other["id"] = THIRD.into();
+                    owner::replace(h.as_ref(), &key(id(&f.old)), other)
+                        .await
+                        .unwrap();
+                }
                 let why = worker.stopped(h.as_ref(), &mut row).await.unwrap();
+                f.save(&pass).await;
                 let wanted = (!proved).then_some(rebuild::UNPROVEN);
                 assert_eq!(why.as_deref(), wanted, "{what} {n} {sender}");
                 row["status"] = "not-run".into();
@@ -1297,6 +1327,78 @@ async fn a_start_makes_a_fresh_build_stand_for_the_borrower_too() {
         let row = f.now(id(&old)).await;
         assert_eq!(row["replaced"], json!({"by":by,"override":"stopped"}));
         assert!(row["freshening"].is_null());
+        assert!(f.rebuild(&run).await.unwrap());
+    }
+}
+
+/// The ID of a replacement is not reserved, and only its submission finds that another build
+/// has it. Whatever write or answer is lost before that, the borrower never names that one.
+#[tokio::test(start_paused = true)]
+async fn a_borrower_never_names_another_build_as_its_replacement() {
+    for how in ["lost", "not submitted", "kept"] {
+        let (mut f, old, run) = borrowed_here().await;
+        offer(&f.memory, LINUX, json!(["demo"]), 0).await;
+        let taken = next_id(&fresh_ask(id(&old)), "fresh");
+        let mut other = f.old.clone();
+        other["id"] = taken.clone().into();
+        other["asked"]["request"]["env"]["id"] = "another".into();
+        other["published"] = true.into();
+        let note = format!("doc.builder.reserved.{taken}");
+        if how == "kept" {
+            let kept = json!({"for":{"ask":"another"},"held":true});
+            f.site.h.doc_create(&note, kept).await.unwrap();
+        } else {
+            f.save(&other).await;
+        }
+        let (plain, source) = (f.site.h.clone(), key(id(&f.old)));
+        if how == "lost" {
+            // The work is replaced, and the answer to that is lost.
+            f.site.h = Faulty::at(&plain, "put", &source, Fault::Lost, 1);
+            let borrower = format!("put:{}", key(id(&old)));
+            let (notes, settles) = (f.memory.gate(&borrower), f.memory.gate(&borrower));
+            let reader = async {
+                notes.reached().await;
+                notes.open();
+                settles.reached().await;
+                // The next write comes only after the source has its last ID.
+                assert_ne!(f.now(id(&f.old)).await["replaced"]["by"], taken);
+                let row = f.now(id(&old)).await;
+                assert!(row["replaced"].is_null());
+                assert!(row["freshening"].is_string());
+                settles.open();
+            };
+            let (made, ()) = tokio::join!(fresh(&f, id(&old)), reader);
+            made.unwrap();
+        } else {
+            // It fails before it can find that the ID is taken.
+            let (call, of) = match how {
+                "kept" => ("get", note),
+                _ => ("create", key(&taken)),
+            };
+            f.site.h = Faulty::at(&plain, call, &of, Fault::Away, 1);
+            fresh(&f, id(&old)).await.unwrap_err();
+            assert_eq!(f.now(id(&f.old)).await["replaced"]["by"], taken);
+            let row = f.now(id(&old)).await;
+            assert!(row["replaced"].is_null());
+            assert!(row["freshening"].is_string());
+            assert!(f.rebuild(&run).await.unwrap());
+            let start = Site::new(&f.memory, LINUX).await;
+            start.worker.admit();
+            let _busy = start.worker.slots.acquire().await.unwrap();
+            start.worker.reconcile_runs(start.h.clone()).await.unwrap();
+            if how == "kept" {
+                // Its own record is there still, and is withdrawn before it can start.
+                assert!(f.now(id(&old)).await["replaced"].is_null());
+                continue;
+            }
+        }
+        let by = f.now(id(&f.old)).await["replaced"]["by"].clone();
+        assert_ne!(by, taken);
+        let row = f.now(id(&old)).await;
+        assert_eq!(row["replaced"]["by"], by);
+        assert!(row["freshening"].is_null());
+        assert_eq!(f.now(by.as_str().unwrap()).await["replaces"], f.old["id"]);
+        assert_eq!(f.now(&taken).await, other);
         assert!(f.rebuild(&run).await.unwrap());
     }
 }
