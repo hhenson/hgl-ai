@@ -1457,12 +1457,7 @@ const LOSS: &str = "Ready refused: \\\"src/a.rs\\\" lost 97 lines from main in m
 
 /// The implementor's turn on its newest note ended with this error, at this head
 /// if it states one.
-fn failed_at<'a>(
-    p: &Player,
-    id: &str,
-    head: impl Into<Option<&'a str>>,
-    error: &str,
-) -> Message {
+fn failed_at<'a>(p: &Player, id: &str, head: impl Into<Option<&'a str>>, error: &str) -> Message {
     let last = notes(p).pop();
     failed(p, id, |m| {
         if let Some(note) = last {
