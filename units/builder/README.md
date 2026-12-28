@@ -1226,15 +1226,27 @@ the path tree returns for saved work and finishes pending cleanup, keeping
 any artifacts still used by a successful build of main.
 
 The events of a task's end only save that it ended. The removal runs beside the
-requests, so no build request waits for it.
+requests, so no build request waits for it. A `tree-remove` of a place whose cleanup
+is under way is refused at once: give it again once that is over.
+
+The saved end names the place in `EVT` of the event that ended the task, and when the
+hub made that `EVT`. The builder reads the place's life from tree's list, and removes
+it with `tree remove --life` only if that life is not after the end. A later life keeps
+its place and its builds. Where the event cannot be found, or `EVT` was made less
+than an hour before the decision or again since, only the first life is known to have ended: the place of another stays
+(`unproven` in the saved row). What ends a later life while the cleanup of an earlier
+one is not over, or waits for `tree-remove`, waits in `next` of the same row.
 
 Every 10 minutes the builder also looks for places that no event has ended
 here, as where it did not hear of the end (#6569). It removes one, by the same
-rules, when `doc.state.task` has the task closed for an hour or more and has folded
-an event that is not before the place's life. The place has no user, and
-`tree remove --life` keeps it if a later life has taken it since. Where this host
-did not hear of the landing, its artifact builds are those that the hub's claims
-name. A place that waits for `tree-remove` keeps waiting.
+rules, when tree names no user of it and `doc.state.task` has the task closed:
+
+- for an hour or more, and at least an hour after the hub made its `EVT`;
+- by an event that is not before the place's life;
+- by a landing that `EVT` still has, which names the artifact builds to wait for, or
+  by the coordinator's decision that there was none, as the last event of the task.
+
+Otherwise the place stays.
 
 The builder asks `tree list --no-size`: the walk for the sizes takes minutes on a
 host with many checkouts. A tree from before that option is asked without it.

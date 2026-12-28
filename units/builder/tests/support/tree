@@ -37,6 +37,8 @@ case "$1" in
       printf '%s\n' "$2" >> "$root/removed"
     elif [ "$#" = 4 ] && [ "$3" = --salvage ] && [ "$4" = --json ]; then
       printf '%s %s\n' "$2" "$3" >> "$root/removed"
+    elif [ "$#" = 5 ] && [ "$3" = --life ] && [ "$5" = --json ]; then
+      printf '%s %s %s\n' "$2" "$3" "$4" >> "$root/removed"
     else
       exit 2
     fi
@@ -46,6 +48,6 @@ case "$1" in
     fi
     printf '{"key":"%s","marked":true}\n' "$2" ;;
   list)
-    cat "$root/list.json" ;;
+    if [ -f "$root/list.json" ]; then cat "$root/list.json"; else echo '[]'; fi ;;
   *) exit 2 ;;
 esac

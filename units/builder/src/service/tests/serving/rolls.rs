@@ -344,7 +344,10 @@ async fn the_lock_stays_while_a_landing_removes_a_checkout_also_after_a_second_s
     assert!(site.script.tree.lock().unwrap().removed.is_empty());
     go.send(()).unwrap();
     ended.await;
-    assert_eq!(site.script.tree.lock().unwrap().removed, [PLACE]);
+    assert_eq!(
+        site.script.tree.lock().unwrap().removed,
+        [format!("{PLACE} --life 0")]
+    );
 }
 
 /// It has let its place go to wait for another build, which gives no result.

@@ -1867,7 +1867,7 @@ async fn check_salvage(contracts: Contracts, action: &str, decision_first: bool,
     }
     assert_eq!(
         fs::read_to_string(root.join("removed")).unwrap(),
-        "host-a=demo=12\n"
+        "host-a=demo=12 --life 0\n"
     );
     assert_eq!(builder.jobs.lane.log_dir(FIRST).unwrap(), logs);
     assert!(artifacts.exists());

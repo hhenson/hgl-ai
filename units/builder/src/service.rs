@@ -114,10 +114,17 @@ fn retry_of(r: &mut Value, old: &Value) {
     }
 }
 /// Whether the build `r` was asked for in a later life of its task than `life`.
-fn later_life(r: &Value, life: Option<u64>) -> bool {
-    let of = asked_body(&r["asked"])["life"].as_u64();
-    life.is_some_and(|life| of.is_some_and(|of| of > life))
+fn later_life(r: &Value, life: u64) -> bool {
+    life_of(r) > life
 }
+/// The life of its task that the build `r` was asked for in; 0 where it names none.
+fn life_of(r: &Value) -> u64 {
+    asked_body(&r["asked"])["life"].as_u64().unwrap_or(0)
+}
+/// Nothing says that the life which has the place, or a build, is the one that ended.
+#[derive(Debug, thiserror::Error)]
+#[error("nothing says whether life {0} has ended")]
+struct Unproven(u64);
 fn work(r: &Value) -> &str {
     r["reused"]["from"]
         .as_str()
@@ -448,6 +455,8 @@ pub struct Worker {
     /// A build has met a fault of main to tell.
     faults: Arc<tokio::sync::Notify>,
     cleanup: Arc<tokio::sync::Mutex<()>>,
+    /// The rows of the ends whose places are being removed.
+    cleaned: Arc<Mutex<BTreeSet<String>>>,
     /// Shared by the threads that work on a checkout for no build. See
     /// [`Worker::on_checkout`].
     checkouts: Arc<tokio::sync::RwLock<()>>,
@@ -506,6 +515,7 @@ impl Worker {
             landed: Default::default(),
             faults: Default::default(),
             cleanup: Default::default(),
+            cleaned: Default::default(),
             checkouts: Default::default(),
             kept: Default::default(),
             admits: Default::default(),
@@ -2364,16 +2374,28 @@ impl Worker {
         }
         Ok((answers, left))
     }
-    /// `life`: the life of the task that ends, where the caller knows it. A build of a later
-    /// one goes on.
-    async fn remove(&self, h: &dyn Hub, repo: &str, issue: u64, life: Option<u64>) -> Result<()> {
+    /// `end`: the place in EVT up to which the lives have ended. Without it only the first
+    /// life is known to have. What is of a later one stays, builds too.
+    async fn remove(&self, h: &dyn Hub, repo: &str, issue: u64, end: Option<u64>) -> Result<()> {
+        let lane = self.lane.clone();
+        let name = repo.to_owned();
+        let stands = self.on_checkout(move || lane.place_life(&name, issue));
+        // Tree refuses to remove the place if a later life has it by then.
+        let life = stands.await?.unwrap_or(0);
         let rows = records(h).await?;
-        let own = |r: &&Value| {
-            r["repo"] == repo
-                && task_issue(r) == Some(issue)
-                && r["host"] == self.lane.cfg.host
-                && !later_life(r, life)
+        let of_task = |r: &&Value| {
+            r["repo"] == repo && task_issue(r) == Some(issue) && r["host"] == self.lane.cfg.host
         };
+        if end.is_none() {
+            let builds = rows.iter().filter(of_task).filter(|r| r["gone"] != true);
+            let last = builds.map(life_of).fold(life, u64::max);
+            ensure!(last == 0, Unproven(last));
+        }
+        let end = end.unwrap_or(0);
+        if life > end {
+            return Err(crate::lane::LaterLife(format!("the place is of life {life}")).into());
+        }
+        let own = |r: &&Value| of_task(r) && !later_life(r, end);
         for r in rows.iter().filter(own).filter(|v| pending(v)) {
             let id = field(r, "id")?;
             // The caller tries again.
@@ -2387,21 +2409,15 @@ impl Worker {
         let lane = self.lane.clone();
         self.on_checkout(move || lane.remove_ended_place(&place, life))
             .await?;
-        self.drop_task_outputs(h, repo, issue, life).await
+        self.drop_task_outputs(h, repo, issue, end).await
     }
-    async fn drop_task_outputs(
-        &self,
-        h: &dyn Hub,
-        repo: &str,
-        issue: u64,
-        life: Option<u64>,
-    ) -> Result<()> {
+    async fn drop_task_outputs(&self, h: &dyn Hub, repo: &str, issue: u64, end: u64) -> Result<()> {
         let rows = records(h).await?;
         for r in rows.iter().filter(|r| {
             r["repo"] == repo
                 && task_issue(r) == Some(issue)
                 && r["host"] == self.lane.cfg.host
-                && !later_life(r, life)
+                && !later_life(r, end)
         }) {
             let id = field(r, "id")?;
             let retained = rows
@@ -2492,42 +2508,24 @@ impl Worker {
         self.check_identity(h.as_ref())?;
         let b = &m.body;
         if m.env.kind == "evt.lander.landed" {
-            let main = field(&b["merge"], "resulting_main")?;
             let change = m.env.about.as_ref().context("missing landing")?;
             let repo = change.repo.as_deref().context("no repository")?;
             let issue = change.issue.or(change.pr).context("no landing task")?;
-            let mut builds = Vec::new();
-            let mut units: Vec<_> = b["units"].as_array().context("no units")?.iter().collect();
+            let mut artifacts = landing::artifacts(m)?;
+            let builds: Value = artifacts.iter().map(|a| a.id.clone()).collect();
             if h.host().is_some() {
                 // Register all producers before their release, in either delivery order.
-                units.sort_by_key(|u| u["unit"] == "release");
+                artifacts.sort_by_key(|a| a.unit == "release");
             }
-            for unit in units {
-                let name = field(unit, "unit")?;
-                // Older landings name them. They run nowhere, so there is no artifact.
-                if crate::unit::is_area(name) {
-                    continue;
-                }
-                for platform in unit["platforms"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                {
-                    let (os, arch) = platform.split_once('-').context("bad platform")?;
-                    let id = next_id(m, &format!("{name}-{platform}"));
-                    let body = json!({"repo":repo,"id":id,"unit":name,"head":main,"purpose":"artifact","platform":os,"arch":if arch=="arm64"{"aarch64"}else{arch}});
-                    let asked = json!({"event":{"kind":m.env.kind,"id":m.env.id,"body":body}});
-                    if h.host().is_some() {
-                        self.place_artifact(h.clone(), &id, issue, asked, m.place.seq)
-                            .await?;
-                    } else {
-                        let mut r = self.initial(h.as_ref(), &id, asked);
-                        r["landing"] = issue.into();
-                        r["landing_seq"] = m.place.seq.into();
-                        self.submit(h.clone(), r).await?;
-                    }
-                    builds.push(id);
+            for landing::Artifact { id, asked, .. } in artifacts {
+                if h.host().is_some() {
+                    self.place_artifact(h.clone(), &id, issue, asked, m.place.seq)
+                        .await?;
+                } else {
+                    let mut r = self.initial(h.as_ref(), &id, asked);
+                    r["landing"] = issue.into();
+                    r["landing_seq"] = m.place.seq.into();
+                    self.submit(h.clone(), r).await?;
                 }
             }
             self.record_landing(h.as_ref(), repo, issue, json!({"builds":builds}))
@@ -2538,11 +2536,7 @@ impl Worker {
             let task = m.env.about.as_ref().context("no task")?;
             let repo = task.repo.as_deref().context("missing repo")?;
             let issue = task.issue.context("no issue")?;
-            let end = if b["action"] == "closed" {
-                json!({"ended":true,"builds":[]})
-            } else {
-                json!({"ended":true})
-            };
+            let end = finished::ended(h.as_ref(), m, repo, issue).await?;
             self.record_landing(h.as_ref(), repo, issue, end).await?;
         }
         Ok(())
@@ -2553,7 +2547,19 @@ impl Worker {
         let mut change = Changed::default();
         match ov.way.as_str() {
             "tree-remove" => {
-                let _lock = self.cleanup.lock().await;
+                let id = field(item, "id")?;
+                let place = id.split_once('=').and_then(|(_, p)| p.split_once('='));
+                let task = place.and_then(|(repo, issue)| Some((repo, issue.parse().ok()?)));
+                // It does not wait for a cleanup, as the requests behind it would too.
+                let _cleaning = match task {
+                    Some((repo, issue)) => {
+                        let own = self.cleaning(&landing::landing(h.as_ref(), repo, issue));
+                        Some(own.with_context(|| {
+                            format!("a cleanup of {id} is under way: ask again once it is over")
+                        })?)
+                    }
+                    None => None,
+                };
                 let rows = records(h.as_ref()).await?;
                 let changed = self.remove_override(item).await?;
                 if let [_, repo, number] =

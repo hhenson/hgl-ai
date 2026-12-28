@@ -44,10 +44,10 @@ async fn removal_records_the_whole_tree_result_or_refuses_with_its_error() {
         let ex: Value = serde_json::from_str(example).unwrap();
         fs::write(root.join("remove.json"), ex["result"].to_string()).unwrap();
         fs::write(root.join("remove.exit"), ex["exit"].to_string()).unwrap();
-        let outcome = worker.lane.remove_ended_place("host-a=demo=12", None);
+        let outcome = worker.lane.remove_ended_place("host-a=demo=12", 0);
         assert_eq!(
             fs::read_to_string(root.join("removed")).unwrap(),
-            "host-a=demo=12\n"
+            "host-a=demo=12 --life 0\n"
         );
         fs::remove_file(root.join("removed")).unwrap();
         if ex["result"]["code"] == "in-use" {

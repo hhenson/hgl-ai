@@ -26,7 +26,11 @@ mod execution {
             let root = self.root.path().canonicalize().unwrap();
             git(&root, &["clone", "-q", origin.to_str().unwrap(), "src"]);
             let main = format!("{}={repo}", self.h.host().unwrap());
-            let issue = if task { 12 } else { crate::lane::FIRST_POOL_TREE };
+            let issue = if task {
+                12
+            } else {
+                crate::lane::FIRST_POOL_TREE
+            };
             let key = format!("{main}={issue}");
             fs::write(
                 root.join("main.json"),
@@ -224,7 +228,7 @@ mod execution {
         peer.worker.resume_landings(h).await.unwrap();
         assert_eq!(
             fs::read_to_string(peer.root.path().join("removed")).unwrap(),
-            "host-b=demo=12\n"
+            "host-b=demo=12 --life 0\n"
         );
     }
 
@@ -620,7 +624,7 @@ mod execution {
                 let host = site.h.host().unwrap();
                 assert_eq!(
                     fs::read_to_string(site.root.path().join("removed")).unwrap(),
-                    format!("{host}=demo=1007\n")
+                    format!("{host}=demo=1007 --life 0\n")
                 );
                 for r in &rows {
                     let id = r["id"].as_str().unwrap();

@@ -59,7 +59,7 @@ async fn task_removal_waits_for_the_landed_artifact_and_survives_restart() {
         restarted.reconcile_runs(h.clone()).await.unwrap();
         assert_eq!(
             fs::read_to_string(root.join("removed")).unwrap(),
-            "host-a=demo=12\n"
+            "host-a=demo=12 --life 0\n"
         );
         assert!(root.join("artifacts").join(FIRST).is_dir());
         assert!(!root.join("artifacts").join(SECOND).exists());
@@ -139,16 +139,25 @@ async fn task_end_cleans_up_the_gate_even_if_the_build_finishes_during_cancellat
                 .await
                 .unwrap();
         }
+        let (told, cancelled) = tokio::sync::oneshot::channel();
+        let told = std::sync::Mutex::new(Some(told));
+        let _hook = cancel.hook(move || {
+            if let Some(told) = told.lock().unwrap().take() {
+                let _ = told.send(());
+            }
+        });
         let cleanup = worker.handle(h.clone(), &message);
         tokio::pin!(cleanup);
-        assert!(cleanup.as_mut().now_or_never().is_none());
-        assert!(cancel.is_cancelled());
+        tokio::select! {
+            ended = &mut cleanup => panic!("did not wait for the build: {ended:?}"),
+            told = cancelled => told.unwrap(),
+        }
         gate["status"] = status.into();
         h.doc_update(&key(FIRST), gate, rev).await.unwrap();
         cleanup.await.unwrap();
         assert_eq!(
             fs::read_to_string(root.join("removed")).unwrap(),
-            "host-a=demo=12\n"
+            "host-a=demo=12 --life 0\n"
         );
         assert_ne!(get(h.as_ref(), SECOND).await.unwrap().value["gone"], true);
         assert!(!root.join("artifacts").join(FIRST).exists());
