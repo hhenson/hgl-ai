@@ -142,7 +142,7 @@ fn a_reused_detached_tree_gets_the_hook() {
 #[test]
 fn another_hooks_path_does_not_switch_the_hook_off() {
     let f = Fixture::new();
-    let config = format!("[core]\nhooksPath = {}/elsewhere\n", f.root.display());
+    let config = format!("[core]\nhooksPath = \"{}/elsewhere\"\n", f.root.display());
     fs::write(f.root.join("gitconfig"), config).unwrap();
     let first = dir(&f.ok(&["make"], make())).join("src");
     fs::write(first.join("README"), "mine\n").unwrap();
@@ -174,7 +174,8 @@ fn a_configured_directory_with_a_hook_is_not_switched_off() {
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
     let first = dir(&f.ok(&["make"], make())).join("src");
-    let theirs = f.root.join("theirs");
+    // Git reads an unquoted `#` in a configuration file as the start of a comment.
+    let theirs = f.root.join("theirs#1");
     fs::create_dir(&theirs).unwrap();
     let hook = theirs.join("pre-commit");
     fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
@@ -191,7 +192,7 @@ fn a_configured_directory_with_a_hook_is_not_switched_off() {
     f.git
         .run(&first, ["config", "--unset", "core.hooksPath"])
         .unwrap();
-    let config = format!("[core]\nhooksPath = {}\n", theirs.display());
+    let config = format!("[core]\nhooksPath = \"{}\"\n", theirs.display());
     fs::write(f.root.join("gitconfig"), config).unwrap();
     f.err(&["make"], other(), "tree");
     fs::remove_file(&hook).unwrap();
