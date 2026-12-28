@@ -6,18 +6,18 @@
 //! leaves it once the hub has it. So a crash or redelivery resends the same event under the
 //! same id, also where the condition has cleared or changed since. What is owed goes out
 //! before anything new is written, and a whole round is written before any of it goes out.
-//! A ledger too large for one document is kept in several ([`save`]). Absent keys clear. Gate `not_run_wait` keys keep the work `ids` already named, so new work not
-//! run on the same `(repo, pr, head, main)` reopens reporting.
+//! A ledger too large for one document is kept in several ([`save`]). Absent keys clear.
+//! Gate `not_run_wait` keys keep the work `ids` already named, so new work not run on the
+//! same `(repo, pr, head, main)` reopens reporting.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use hgl_ai_kit::clock::{parse_stamp, utc_stamp};
-use hgl_ai_kit::hub::nats::MAX_DOC_BYTES;
+use hgl_ai_kit::hub::{nats::MAX_DOC_BYTES, new_id};
 use hgl_ai_kit::{About, Draft, Hub, HubError, Revision};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, to_value};
-use sha2::{Digest, Sha256};
 
 use crate::checks::FirstSeen;
 use crate::checks::idle::IdleSnapshot;
@@ -28,8 +28,6 @@ pub const LEDGER_KEY: &str = "doc.watcher.ledger";
 const STALL: &str = "evt.watcher.stall.v2";
 /// The room for a value in one document. JetStream counts the header of a write too.
 const DOC_ROOM: usize = MAX_DOC_BYTES - 128;
-/// How long a part that no ledger names is left, for the write that it may belong to.
-const LOOSE_PART_AGE: TimeDelta = TimeDelta::days(1);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ledger {
@@ -46,9 +44,6 @@ pub struct Ledger {
     pub schedules: BTreeMap<String, String>,
     #[serde(default)]
     pub idle: IdleSnapshot,
-    /// The documents that hold it as last read or written, where one could not.
-    #[serde(skip)]
-    parts: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,73 +209,64 @@ pub async fn load(hub: &dyn Hub) -> Result<(Ledger, Revision), HubError> {
             }
             return Err(invalid(&format!("{name} is missing")));
         }
-        let mut ledger: Ledger = serde_json::from_str(&text).map_err(|e| invalid(&e))?;
-        ledger.parts = parts;
+        let ledger = serde_json::from_str(&text).map_err(|e| invalid(&e))?;
         return Ok((ledger, doc.revision));
     }
 }
 
-/// Write the ledger at `revision`. One too large for a document goes as text into parts
-/// named by their contents, and the write of [`LEDGER_KEY`], which names them, is what
-/// makes them the ledger. So a write that stops half way leaves the last one whole.
+/// Write the ledger at `revision`. One too large for a document goes as text into parts,
+/// and the write of [`LEDGER_KEY`], which names them, is what makes them the ledger. So a
+/// write that stops half way leaves the last one whole.
+///
+/// The names of the parts are of this write alone. A part that is there before
+/// [`LEDGER_KEY`] is written is of the ledger replaced, or of a write that can no longer
+/// win: so it can go, whoever else writes.
 pub async fn save(
     hub: &dyn Hub,
-    ledger: &mut Ledger,
+    ledger: &Ledger,
     revision: Revision,
 ) -> Result<Revision, HubError> {
+    let old = hub.doc_keys(&format!("{LEDGER_KEY}.")).await?;
     let text = serde_json::to_string(ledger).expect("ledger encodes");
-    let mut parts = Vec::new();
     let value = if text.len() <= DOC_ROOM {
-        to_value(&*ledger).expect("ledger encodes")
+        to_value(ledger).expect("ledger encodes")
     } else {
-        let mut rest = text.as_str();
-        while !rest.is_empty() {
-            // As a JSON string a character takes at most twice its bytes.
-            let mut end = rest.len().min(DOC_ROOM / 2 - 16);
-            while !rest.is_char_boundary(end) {
-                end -= 1;
-            }
-            let (piece, after) = rest.split_at(end);
-            rest = after;
-            let name = format!("{LEDGER_KEY}.{:x}", Sha256::digest(piece));
-            match hub.doc_create(&name, json!({ "text": piece })).await {
-                // One that is there has these contents.
-                Ok(_) | Err(HubError::Conflict { .. }) => parts.push(name),
-                Err(e) => return Err(e),
-            }
+        let id = new_id();
+        let mut parts = Vec::new();
+        // A character takes at most four bytes, also where JSON escapes it.
+        let chars: Vec<char> = text.chars().collect();
+        for (n, piece) in chars.chunks(DOC_ROOM / 4 - 16).enumerate() {
+            let name = format!("{LEDGER_KEY}.{id}.{n}");
+            let piece = String::from_iter(piece);
+            hub.doc_create(&name, json!({ "text": piece })).await?;
+            parts.push(name);
         }
-        json!({ "parts": parts })
+        // `active` is no map here, so that a program from before the parts refuses this
+        // ledger. It would take one without `active` for empty and write over it.
+        json!({ "active": "in parts", "parts": parts })
     };
     let revision = if revision == Revision(0) {
         hub.doc_create(LEDGER_KEY, value).await?
     } else {
         hub.doc_update(LEDGER_KEY, value, revision).await?
     };
-    let replaced = std::mem::replace(&mut ledger.parts, parts);
-    if (!replaced.is_empty() || !ledger.parts.is_empty())
-        && let Err(e) = drop_parts(hub, &replaced, &ledger.parts).await
-    {
-        tracing::warn!("removing old parts of {LEDGER_KEY}: {e}");
+    for name in &old {
+        if let Err(e) = delete(hub, name).await {
+            tracing::warn!("{name} is left for the next write: {e}");
+        }
     }
     Ok(revision)
 }
 
-/// Delete the `replaced` parts that are not in `kept`, and those that a write left behind
-/// which stopped before it named them.
-async fn drop_parts(hub: &dyn Hub, replaced: &[String], kept: &[String]) -> Result<(), HubError> {
-    let now = hub.clock().now();
-    for name in hub.doc_keys(&format!("{LEDGER_KEY}.")).await? {
-        if kept.contains(&name) {
-            continue;
-        }
-        let Some(part) = hub.doc_get(&name).await? else {
-            continue;
-        };
-        if replaced.contains(&name) || now - part.created >= LOOSE_PART_AGE {
-            hub.doc_delete(&name, part.revision).await?;
-        }
+/// Delete `name`, if another writer has not.
+async fn delete(hub: &dyn Hub, name: &str) -> Result<(), HubError> {
+    let Some(doc) = hub.doc_get(name).await? else {
+        return Ok(());
+    };
+    match hub.doc_delete(name, doc.revision).await {
+        Err(HubError::Conflict { .. }) => Ok(()),
+        done => done,
     }
-    Ok(())
 }
 
 /// The ledger for a new round, once what an earlier round still owes is published.

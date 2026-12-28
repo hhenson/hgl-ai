@@ -30,6 +30,9 @@ pub fn parse(args: &[&str]) -> Result<Action> {
 /// `hgl-ai watcher health`: what the kit's own `health` gives for `cmd`, as its result. The
 /// kit's `main` has read the arguments, and it prints this.
 pub fn grouped_health(cmd: &dyn Command, ctx: &Ctx) -> Result<Done> {
+    if ctx.request.is_some() {
+        return Err(Usage("watcher takes no --request".into()).into());
+    }
     let args: Vec<String> = ctx.json.then(|| "--json".to_owned()).into_iter().collect();
     let mut bare = ctx.clone();
     bare.args = vec!["health".into()];

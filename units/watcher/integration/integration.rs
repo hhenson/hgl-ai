@@ -331,14 +331,10 @@ async fn live_tick_stalls_dedup_restart_raised_limits_and_cli() {
     let (mut large, revision) = ledger::load(&watcher_hub).await.unwrap();
     let seen = "\"".repeat(MAX_DOC_BYTES);
     large.first_seen.insert(seen.clone(), now_stamp);
-    let revision = ledger::save(&watcher_hub, &mut large, revision)
-        .await
-        .unwrap();
+    let revision = ledger::save(&watcher_hub, &large, revision).await.unwrap();
     assert_eq!(ledger::load(&watcher_hub).await.unwrap().0, large);
     large.first_seen.remove(&seen);
-    ledger::save(&watcher_hub, &mut large, revision)
-        .await
-        .unwrap();
+    ledger::save(&watcher_hub, &large, revision).await.unwrap();
     assert_eq!(ledger::load(&watcher_hub).await.unwrap().0, large);
     let parts = watcher_hub.doc_keys("doc.watcher.ledger.").await.unwrap();
     assert!(parts.is_empty(), "{parts:?}");

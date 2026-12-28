@@ -1900,7 +1900,7 @@ async fn a_large_round_that_fails_outlives_its_conditions() {
     let under = format!("{LEDGER_KEY}.");
     assert!(!hub.doc_keys(&under).await.unwrap().is_empty());
     saved.first_seen.clear();
-    ledger::save(&hub, &mut saved, rev).await.unwrap();
+    ledger::save(&hub, &saved, rev).await.unwrap();
     assert!(hub.doc_keys(&under).await.unwrap().is_empty());
     assert_eq!(ledger::load(&hub).await.unwrap().0, saved);
 }
@@ -1920,30 +1920,99 @@ async fn a_zero_repeat_reports_each_incident_once_a_round() {
     }
 }
 
-/// A write that stops before the ledger names its parts leaves the last ledger whole. What
-/// it left behind goes with a later write, a day on.
+/// The names of the parts that are there, and those that the ledger names.
+async fn parts(hub: &dyn Hub) -> (Vec<String>, Vec<String>) {
+    let there = hub.doc_keys(&format!("{LEDGER_KEY}.")).await.unwrap();
+    let root = hub.doc_get(LEDGER_KEY).await.unwrap().unwrap().value;
+    let named = root.get("parts").cloned().unwrap_or(json!([]));
+    (there, serde_json::from_value(named).unwrap())
+}
+
+/// A write that stops before the ledger names its parts leaves the last ledger whole, and
+/// the next write takes away what it left. So does the next one of a small ledger with
+/// parts that were to go and did not.
 #[tokio::test]
 async fn a_large_write_that_stops_half_way_leaves_the_last_ledger() {
-    let (mem, clock) = MemoryHub::scripted();
+    let (mem, _) = MemoryHub::scripted();
     let hub = mem.connect("watcher");
     let (mut l, _) = oversized(&hub);
-    let rev = ledger::save(&hub, &mut l, hgl_ai_kit::Revision(0))
-        .await
-        .unwrap();
-    let under = format!("{LEDGER_KEY}.");
-    let whole = hub.doc_keys(&under).await.unwrap();
+    let none = hgl_ai_kit::Revision(0);
+    let rev = ledger::save(&hub, &l, none).await.unwrap();
+    let whole = parts(&hub).await;
+    assert_eq!(whole.0, whole.1);
 
-    let mut next = l.clone();
-    next.next = 1;
+    l.next = 1;
     mem.cut(LEDGER_KEY, 0);
-    ledger::save(&hub, &mut next, rev).await.unwrap_err();
-    assert!(hub.doc_keys(&under).await.unwrap().len() > whole.len());
-    let (mut l, rev) = ledger::load(&hub).await.unwrap();
-    assert_eq!(l.next, 0);
+    ledger::save(&hub, &l, rev).await.unwrap_err();
+    let (there, named) = parts(&hub).await;
+    assert_eq!(named, whole.1);
+    assert_eq!(there.len(), 2 * named.len());
+    assert_eq!(ledger::load(&hub).await.unwrap().0.next, 0);
 
-    clock.advance(TimeDelta::days(1));
-    ledger::save(&hub, &mut l, rev).await.unwrap();
-    assert_eq!(hub.doc_keys(&under).await.unwrap(), whole);
+    let rev = ledger::save(&hub, &l, rev).await.unwrap();
+    let (there, named) = parts(&hub).await;
+    assert_eq!(there, named);
+    assert_eq!(ledger::load(&hub).await.unwrap().0, l);
+
+    l.first_seen.clear();
+    mem.cut(&there[0], 0);
+    let rev = ledger::save(&hub, &l, rev).await.unwrap();
+    assert_eq!(parts(&hub).await.0, there[..1]);
+    ledger::save(&hub, &l, rev).await.unwrap();
+    assert!(parts(&hub).await.0.is_empty());
+}
+
+/// Two services write at once, as when one takes over from another. What the first cleans
+/// up late is no part of what the second has written, and a write on an old revision fails.
+#[tokio::test]
+async fn overlapping_large_writes_leave_the_last_ledger_whole() {
+    let (mem, _) = MemoryHub::scripted();
+    let (one, two) = (mem.connect("watcher"), mem.connect("watcher"));
+    let (mut first, _) = oversized(&one);
+    let none = hgl_ai_kit::Revision(0);
+    let rev = ledger::save(&one, &first, none).await.unwrap();
+
+    first.next = 1;
+    let written = mem.gate(&format!("wrote:{LEDGER_KEY}"));
+    let (saved, second) = tokio::join!(ledger::save(&one, &first, rev), async {
+        written.reached().await;
+        let (mut second, now) = ledger::load(&two).await.unwrap();
+        assert_eq!(second, first);
+        second.next = 2;
+        ledger::save(&two, &second, now).await.unwrap();
+        written.open();
+        second
+    });
+    let late = ledger::save(&one, &first, saved.unwrap()).await;
+    assert!(matches!(late, Err(hgl_ai_kit::HubError::Conflict { .. })));
+    assert_eq!(ledger::load(&one).await.unwrap().0, second);
+}
+
+/// The ledger of a program from before the outbox and the parts.
+#[derive(serde::Deserialize)]
+struct OldLedger {
+    #[serde(default)]
+    active: BTreeMap<String, Value>,
+}
+
+/// An older program reads a ledger in one document and refuses one in parts. It would take
+/// that for empty and write over what is owed.
+#[tokio::test]
+async fn an_older_program_refuses_a_ledger_in_parts() {
+    let (mem, clock) = MemoryHub::scripted();
+    let hub = mem.connect("watcher");
+    let (mut l, stalls) = oversized(&hub);
+    l.reconcile(&stalls, clock.now());
+    let none = hgl_ai_kit::Revision(0);
+    let rev = ledger::save(&hub, &l, none).await.unwrap();
+    let root = hub.doc_get(LEDGER_KEY).await.unwrap().unwrap().value;
+    assert!(serde_json::from_value::<OldLedger>(root).is_err());
+
+    l.first_seen.clear();
+    ledger::save(&hub, &l, rev).await.unwrap();
+    let root = hub.doc_get(LEDGER_KEY).await.unwrap().unwrap().value;
+    let old: OldLedger = serde_json::from_value(root).unwrap();
+    assert_eq!(old.active.len(), 3);
 }
 
 /// A stall that does not pass the contract is refused before it is recorded. It holds back
@@ -2016,13 +2085,13 @@ impl command::Command for Checked {
     }
 }
 
-/// `watcher health` prints and exits as the kit's bare `health`.
+/// `watcher health` prints and exits as the kit's bare `health`. It takes no request.
 #[test]
 fn health_is_the_same_under_both_spellings() {
     let run = |check: &hgl_ai_kit::Check, args: &[&str]| {
         let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let stdin = &mut std::io::empty();
+        let stdin = &mut "{}".as_bytes();
         let code = command::run(&Checked(check.clone()), &args, stdin, &mut out, &mut err);
         (
             code,
@@ -2039,6 +2108,9 @@ fn health_is_the_same_under_both_spellings() {
         assert_eq!(run(&check, &["watcher", "health"]), bare);
         let bare = run(&check, &["--json", "health"]);
         assert_eq!(run(&check, &["--json", "watcher", "health"]), bare);
+        let refused = run(&check, &["watcher", "health", "--request", "-"]);
+        assert_eq!(refused.0, command::EXIT_USAGE);
+        assert!(refused.1.is_empty() && refused.2.contains("--request"));
     }
 }
 

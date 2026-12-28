@@ -36,9 +36,18 @@ hub keeps one event for an id for a day.
 What is owed goes out before a round reads the rules or writes anything new. All events of
 a round are written before the first of them goes out.
 
-A ledger too large for one document is kept as text in `doc.watcher.ledger.<sha256>`, and
-`doc.watcher.ledger` then has only `parts`, their names in order. It goes back to one
+A ledger too large for one document is kept as text in `doc.watcher.ledger.<write>.<n>`,
+and `doc.watcher.ledger` then has `parts`, their names in order. It goes back to one
 document when it fits.
+
+An older program knows neither the outbox nor the parts. It refuses a ledger in parts and
+leaves it as it is, so nothing owed is lost, and it reports nothing meanwhile. To go back to
+one:
+
+1. Stop the service and run `hgl-ai watcher health` of this program. Where it names owed
+   events, start the service again until it has sent them.
+2. If `doc.watcher.ledger` has `parts`, delete that document. The older program then starts
+   with an empty ledger and reports the open incidents again.
 
 A ledger from before the outbox has the id of an unconfirmed event and not its body, which
 is lost. While the incident goes on with the same level and work, the present observation

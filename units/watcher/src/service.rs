@@ -238,7 +238,7 @@ impl Watcher {
         }
         if !WATCH_SCHEDULES.contains(&schedule) {
             if meta_changed {
-                let _ = ledger::save(hub, &mut ledger, revision).await?;
+                let _ = ledger::save(hub, &ledger, revision).await?;
             }
             return Ok(());
         }
@@ -275,7 +275,11 @@ pub async fn health_checks(hub: &dyn Hub) -> Vec<Check> {
     match ledger::load(hub).await {
         Ok((ledger, _)) => out.push(Check::ok(
             "ledger",
-            format!("{} active stall(s)", ledger.active.len()),
+            format!(
+                "{} active stall(s), {} owed event(s)",
+                ledger.active.len(),
+                ledger.outbox.len()
+            ),
         )),
         Err(e) => out.push(Check::warn(
             "ledger",
