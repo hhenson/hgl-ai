@@ -33,7 +33,7 @@ fn compiler_job_budgets_follow_the_platform() {
         ("test", 448, 5376, 8),
         ("test-full", 512, 6144, 8),
     ];
-    // All platforms run the list checks first. Linux also checks changed pins.
+    // Linux runs the list checks first (hgl-compiler#2694).
     let early = [
         ("check-lists", 448, 5376, 8),
         ("check-lists-pins", 448, 5376, 8),
@@ -71,7 +71,7 @@ fn compiler_job_budgets_follow_the_platform() {
         let plan = r.plan(platform, None).unwrap();
         let early: &[_] = match platform {
             Platform::Linux => &early,
-            _ => &early[..1],
+            _ => &[],
         };
         let expected = shared[..1].iter().chain(early).chain(&shared[1..]);
         assert_eq!(plan.len(), shared.len() + early.len() + native.len());
@@ -560,24 +560,6 @@ fn hgl_compiler_checks_lists_early_and_a_moved_pins_cases() {
             "{path}"
         );
     }
-    for platform in [Platform::Linux, Platform::Macos, Platform::Windows] {
-        let list = step_of(&recipe, "check-lists");
-        assert!(list.on.is_none(), "{platform}");
-        assert!(
-            list.run_for(platform)
-                .unwrap()
-                .contains("check-lists --no-pins")
-        );
-        for name in ["test", "test-full"] {
-            let test = step_of(&recipe, name);
-            assert!(test.needs.contains(&"step:check-lists".into()));
-            assert!(
-                test.run_for(platform)
-                    .unwrap()
-                    .contains("HGL_AI_RETRY_CARGO_TARGETS")
-            );
-        }
-    }
     for (name, flag) in [("check-lists", "--no-pins"), ("check-lists-pins", "--pins")] {
         let run = step_of(&recipe, name).run_for(Platform::Linux).unwrap();
         // A checkout from before the command passes.
@@ -727,7 +709,6 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
         mac.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
         [
             "fmt",
-            "check-lists",
             "clippy",
             "check-analyser-layers",
             "test",
@@ -769,7 +750,7 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
         "macos-sdk-sanitize-full",
         "macos-core-cases-sanitize",
     ];
-    for s in &mac[6..] {
+    for s in &mac[5..] {
         assert_eq!(
             s.platforms.as_deref(),
             Some(&[Platform::Macos][..]),

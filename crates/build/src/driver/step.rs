@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use super::{Options, read_log, test_retry};
+use super::{Options, read_log};
 use crate::exec::local::ccache;
 use crate::exec::{Cancel, Executor, HostError, StepRun, StepSpec, Workspace, expand_vars};
 use crate::parse::{self, Parsed, Reports};
@@ -301,13 +301,6 @@ impl StepContext<'_> {
         retrying: impl FnOnce(),
     ) -> Completion {
         let cancel = &cancel.for_worker(self.build_stop);
-        let mut spec = spec;
-        let selective = step
-            .env
-            .get(test_retry::MODE)
-            .is_some_and(|value| value == "1");
-        spec.env
-            .retain(|(k, _)| !k.eq_ignore_ascii_case(test_retry::TARGETS));
         let mut versions = BTreeSet::new();
         let run = self.exec.run_step(self.ws, &spec, &self.log(step), cancel);
         let mut first = self.finish(step, &spec, st.clone(), cancel, &mut versions, run);
@@ -316,24 +309,6 @@ impl StepContext<'_> {
             || cancel.is_cancelled()
         {
             return first;
-        }
-        let mut retry_spec = spec.clone();
-        if selective {
-            let log = read_log(&self.log(step));
-            let targets = (matches!(first.summary.exit, Some(1 | 101))
-                && first.parsed.errors.is_empty()
-                && log.len() as u64 == first.summary.log_bytes)
-                .then(|| test_retry::targets(&log))
-                .flatten();
-            let Some(targets) = targets else {
-                let reason = first.summary.reason.get_or_insert_with(String::new);
-                if !reason.is_empty() {
-                    reason.push_str("; ");
-                }
-                reason.push_str("no retry: incomplete failed test target evidence");
-                return first;
-            };
-            retry_spec.env.push((test_retry::TARGETS.into(), targets));
         }
         // Verification and the second execution share a fresh attempt budget.
         retrying();
@@ -359,6 +334,7 @@ impl StepContext<'_> {
                 return first;
             }
         };
+        let mut retry_spec = spec.clone();
         retry_spec.time = spec.time.saturating_sub(started.elapsed());
         let run = if retry_spec.time.is_zero() {
             StepRun {
@@ -369,11 +345,7 @@ impl StepContext<'_> {
             self.exec
                 .run_step(self.ws, &retry_spec, &self.log(step), cancel)
         };
-        let refused = selective && run.exit.is_none() && !run.unreachable;
-        if run.exit.is_none() && (run.stopped || run.limit.is_some())
-            || selective && run.stopped && !run.unreachable
-            || refused
-        {
+        if run.exit.is_none() && (run.stopped || run.limit.is_some()) {
             // A launch refused after rotation is not a second execution.
             if saved && let Err(e) = std::fs::rename(&earlier, self.log(step)) {
                 first.summary.reason = Some(format!("could not restore the first log: {e}"));
@@ -381,12 +353,8 @@ impl StepContext<'_> {
             }
             first.summary.limit = run.limit.map(String::from);
             if run.stopped {
-                if !selective || self.build_stop.is_cancelled() {
-                    first.summary.status = StepStatus::Stopped;
-                }
-                first.summary.reason = Some("the retry was stopped".into());
-            } else if refused && run.limit.is_none() {
-                first.summary.reason = Some("the retry could not run".into());
+                first.summary.status = StepStatus::Stopped;
+                first.summary.reason = Some("stopped before retry".into());
             }
             return first;
         }

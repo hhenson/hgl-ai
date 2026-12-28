@@ -22,7 +22,6 @@ mod peaks;
 mod rules;
 mod schedule;
 mod step;
-mod test_retry;
 use step::StepContext;
 
 pub use crate::selection::Trigger;

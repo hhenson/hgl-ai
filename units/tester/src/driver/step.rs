@@ -627,8 +627,10 @@ impl StepContext<'_> {
         if step.env.get(test_retry::MODE).is_some_and(|v| v == "1") {
             let log = read_log(&self.log(step));
             let ids = (!first.output_incomplete && first.summary.exit.is_some_and(|n| n != 0))
-                .then(|| test_retry::failures(&log))
-                .flatten();
+                .then(|| first.child_ranges.first())
+                .flatten()
+                .and_then(|range| log.get(..range.end as usize))
+                .and_then(test_retry::failures);
             let Some(ids) = ids else {
                 first.no_retry("incomplete failed test program evidence");
                 return first;
@@ -722,14 +724,17 @@ impl StepContext<'_> {
         // refused after rotation.
         let stopped = run.stopped && !run.unreachable;
         let unproven_pass = selected.as_ref().is_some_and(|expected| {
-            if run.exit != Some(0) {
+            if run.exit != Some(0) || run.unreachable {
                 return false;
             }
             let log = self.log(step);
             let bytes = read_log(&log);
+            let end = run.parsed_bytes.unwrap_or(bytes.len() as u64);
             run.output_incomplete
                 || std::fs::metadata(&log).map_or(true, |m| m.len() != bytes.len() as u64)
-                || !test_retry::covers(&bytes, expected)
+                || bytes
+                    .get(..end as usize)
+                    .is_none_or(|child| !test_retry::covers(child, expected))
         });
         let refused = selected.is_some() && run.exit.is_none() && !run.unreachable;
         if stopped || run.exit.is_none() && run.limit.is_some() || unproven_pass || refused {
@@ -747,8 +752,10 @@ impl StepContext<'_> {
             }
             let result = &mut first.summary;
             result.limit = run.limit.map(String::from);
-            if stopped {
+            if stopped || unproven_pass {
                 result.wall_ms = result.wall_ms.saturating_add(run.wall.as_millis() as u64);
+            }
+            if stopped {
                 first.retry_stopped(self.build_stop.is_cancelled());
             }
             if unproven_pass {

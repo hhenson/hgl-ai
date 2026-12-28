@@ -791,6 +791,60 @@ test("each account has its work eligibility and refusal cause from doc.coordinat
   assert.deepEqual([short["kimi-a"].main, short["kimi-a"].read, short["kimi-a"].workers, short["kimi-a"].work.cause], [null, null, 0, "unread"]);
 });
 
+test("both coordinator logins show the shared vendor windows regardless of the writer", () => {
+  const usage = "claude.aaaaaaaaaaaa";
+  const key = `doc.usage.account.${usage}`;
+  const resets = "20261225T060000Z";
+  const spent = "20261224T000000Z";
+  const reading = {
+    runtime: "claude", account: "aaaaaaaaaaaa", label: "Shared", observed_at: "20261223T115900Z",
+    buckets: [{ scope: "all", window: "week", used_pct: 75, resets_at: resets }],
+    forecast: [{ scope: "all", window: "week", spent_at: spent }],
+  };
+  const entry = (host, open, workers, stop) => ({
+    host, runtime: "claude", usage, open, workers, ...(open ? {} : { cause: "stop" }),
+    models: { opus: { open, workers, stops: [{ scope: "all", window: "week", stop_at_pct: stop }] } },
+  });
+  const docs = {
+    "doc.coordinator.accounts": { accounts: {
+      "login-a": entry("build-1", true, 1, 85),
+      "login-b": entry("build-2", false, 2, 70),
+      "login-c": { host: "build-3", runtime: "claude", usage: "claude.bbbbbbbbbbbb", open: true },
+    } },
+    "doc.usage.account.claude.bbbbbbbbbbbb": {
+      ...reading, account: "bbbbbbbbbbbb", label: "unrelated", login: "login-c", host: "build-3",
+      buckets: [{ scope: "all", window: "week", used_pct: 10 }], forecast: [],
+    },
+  };
+  let ids;
+  for (const [login, host] of [["login-a", "build-1"], ["login-b", "build-2"]]) {
+    docs[key] = { ...reading, login, host };
+    const rows = model.accounts(docs);
+    assert.deepEqual(rows.map((row) => row.name), ["login-a", "login-b", "unrelated"]);
+    const [a, b, other] = rows;
+    assert.equal(new Set(rows.map((row) => row.id)).size, rows.length);
+    const sharedIds = [a.id, b.id];
+    ids ??= sharedIds;
+    assert.deepEqual(sharedIds, ids);
+    const window = { name: "Week", used: 75, resets, spent };
+    for (const row of [a, b]) {
+      assert.deepEqual(row.windows, [window]);
+      assert.equal(row.work.name, row.name);
+    }
+    assert.deepEqual([a.host, a.work.open, a.work.models[0].stops], ["build-1", true, [{ name: "Week", stop: 85 }]]);
+    assert.deepEqual([b.host, b.work.cause, b.work.models[0].stops], ["build-2", "stop", [{ name: "Week", stop: 70 }]]);
+    assert.deepEqual([other.work.name, other.windows[0].used], ["login-c", 10]);
+    const short = model.allowances(docs, NOW).slice(0, 2);
+    assert.deepEqual(short.map((row) => [row.main.used, row.soon, row.workers]), [[75, spent, 1], [75, spent, 2]]);
+  }
+  docs[key].replaced_by = "bbbbbbbbbbbb";
+  const [a, b, other] = model.accounts(docs);
+  assert.deepEqual([a.id, b.id], ids);
+  assert.deepEqual([a.read, a.windows, a.work.open, b.read, b.windows, b.work.cause], [null, [], true, null, [], "stop"]);
+  assert.equal(other.windows[0].used, 10);
+  assert.deepEqual(model.allowances(docs, NOW).slice(0, 2).map((row) => row.main), [null, null]);
+});
+
 test("conflicting or unreferenced readings stay separate, past end times drop on Now, and unknown causes stay as stated", () => {
   const all = {
     // Shared vendor document whose reading now belongs to login-b on build-2 while login-a still points at it.

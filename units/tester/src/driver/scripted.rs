@@ -324,13 +324,18 @@ fn packed_retry_keeps_the_first_failure_without_coverage() {
 
     let first = concat!(
         "hgl-test-program [\"core:lists\",false]\n",
+        "hgl-test-program [\"sdk:length\",false]\n",
         "hgl-test-program [\"sdk:other\",true]\n",
-        "hgl-test-programs-complete 2\n",
+        "hgl-test-programs-complete 3\n",
     );
     for (exit, retry, expected) in [
         (
             0,
-            "hgl-test-program [\"core:lists\",true]\nhgl-test-programs-complete 1\n",
+            concat!(
+                "hgl-test-program [\"core:lists\",true]\n",
+                "hgl-test-program [\"sdk:length\",true]\n",
+                "hgl-test-programs-complete 2\n",
+            ),
             StepStatus::Pass,
         ),
         (
@@ -349,7 +354,10 @@ fn packed_retry_keeps_the_first_failure_without_coverage() {
         let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
             let ids = step.env.iter().find(|(k, _)| k == IDS);
             let (text, exit) = if log.with_file_name("suite@first.log").exists() {
-                assert_eq!(ids.map(|(_, v)| v.as_str()), Some("[\"core:lists\"]"));
+                assert_eq!(
+                    ids.map(|(_, v)| v.as_str()),
+                    Some("[\"core:lists\",\"sdk:length\"]")
+                );
                 (retry, exit)
             } else {
                 assert!(ids.is_none());
