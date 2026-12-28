@@ -4,7 +4,7 @@
 use crate::{
     builds::{Change, DispatchPass, Want, is_service, platform as stated},
     evidence::{Target, earlier},
-    journal::{Work, current_visit},
+    journal::{TrainJobs, Work, current_visit},
     landing::Staged,
     past::{AskedOn, Base, Past},
     queue::LandAsk,
@@ -337,10 +337,12 @@ impl Gate<'_> {
     /// ([Past]), whoever asked for it. The newest
     /// that still stands: the records behind both statements are read. If none
     /// does, why the newest pass of each build was refused, by the build's id.
+    /// `train`: only what that unit train sent proves its gate.
     async fn pass(
         &self,
         hub: &dyn Hub,
         platform: &str,
+        train: Option<&TrainJobs>,
     ) -> Result<Result<(Work, DispatchPass), BTreeMap<String, String>>> {
         let mut refused = BTreeMap::new();
         // A replacement builder can state the same build ID. An older statement
@@ -352,6 +354,14 @@ impl Gate<'_> {
                 self.events("builder", "evt.builder.built")
                     .rev()
                     .filter(move |built| built.body["id"] == verdict.body["build"])
+                    // The other pairs of a unit train are no refused work of this one.
+                    .filter(move |built| {
+                        let b = &built.body;
+                        train.is_none()
+                            || (b["unit"] == self.unit
+                                && b["head"] == self.ask.head
+                                && stated(b) == platform)
+                    })
                     .map(move |built| (built, verdict))
             });
         for (built, verdict) in pairs {
@@ -388,7 +398,11 @@ impl Gate<'_> {
                 packed: &packed,
                 change: self.change,
             };
-            match want.verdict_state(hub, built, verdict).await {
+            let judged = match train {
+                Some(jobs) => want.train_verdict(hub, built, verdict, jobs).await,
+                None => want.verdict_state(hub, built, verdict).await,
+            };
+            match judged {
                 Ok(pass) => {
                     return Ok(Ok((
                         Work {
@@ -437,7 +451,7 @@ impl Gate<'_> {
     /// What already decides on the staged main: a pass, or as `Err` a failure of the work
     /// that was last asked for. `None`: nothing does yet, and nothing is asked for.
     pub async fn decided(&self, hub: &dyn Hub, platform: &str) -> Result<Option<Work>> {
-        let refusals = match self.pass(hub, platform).await? {
+        let refusals = match self.pass(hub, platform, None).await? {
             Ok((work, _)) => return Ok(Some(work)),
             Err(refusals) => refusals,
         };
@@ -461,7 +475,7 @@ impl Gate<'_> {
 
     /// `Err` ends the ask: the gate failed, or was not run.
     pub async fn state(&self, hub: &dyn Hub, platform: &str) -> Result<State> {
-        match self.pass(hub, platform).await? {
+        match self.pass(hub, platform, None).await? {
             Ok((work, _)) => Ok(State::Pass(work)),
             Err(refusals) => self.pending(hub, platform, refusals).await,
         }
@@ -474,10 +488,21 @@ impl Gate<'_> {
         platform: &str,
     ) -> Result<Result<DispatchPass, State>> {
         ensure!(self.past.is_none(), "a train needs its own gate");
-        match self.pass(hub, platform).await? {
+        match self.pass(hub, platform, None).await? {
             Ok((_, pass)) => Ok(Ok(pass)),
             Err(refusals) => Ok(Err(self.pending(hub, platform, refusals).await?)),
         }
+    }
+
+    /// One pair of a unit train that sent these `jobs`. As `Err`, why each pass was refused.
+    pub(crate) async fn unit_pass(
+        &self,
+        hub: &dyn Hub,
+        platform: &str,
+        jobs: &TrainJobs,
+    ) -> Result<Result<(Work, DispatchPass), BTreeMap<String, String>>> {
+        ensure!(self.past.is_none(), "a train needs its own gate");
+        self.pass(hub, platform, Some(jobs)).await
     }
 
     async fn pending(

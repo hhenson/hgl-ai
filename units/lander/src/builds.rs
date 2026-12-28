@@ -1,6 +1,7 @@
 //! The exact gate pass and the work behind both statements.
 mod repository;
 mod targets;
+mod train;
 use crate::evidence::Target;
 use crate::git::full_head;
 use crate::schema::accepts;
@@ -458,6 +459,28 @@ impl Want<'_> {
         built: &Message,
         tested: &Message,
     ) -> Result<DispatchPass> {
+        Ok(self.judge(h, built, tested).await?.0)
+    }
+
+    /// The same, for one pair of a unit train that sent these `jobs` (`train.rs`).
+    pub(crate) async fn train_verdict(
+        &self,
+        h: &dyn Hub,
+        built: &Message,
+        tested: &Message,
+        jobs: &crate::journal::TrainJobs,
+    ) -> Result<DispatchPass> {
+        let (pass, found) = self.judge(h, built, tested).await?;
+        self.check_train(jobs, built, &found)?;
+        Ok(pass)
+    }
+
+    async fn judge(
+        &self,
+        h: &dyn Hub,
+        built: &Message,
+        tested: &Message,
+    ) -> Result<(DispatchPass, train::Found)> {
         let (b, v) = (&built.body, &tested.body);
         ensure!(
             stated_by(built, "builder")
@@ -547,11 +570,11 @@ impl Want<'_> {
         pass.packed_inputs(h, self, b).await?;
         let mut builds = vec![&build.record, &build.original];
         let tested_id = string(&run.original["build"]);
-        let prior;
+        let mut prior = None;
         if tested_id == b["id"] {
             check_tested_build(&run.original, &build.record)?;
         } else {
-            prior = pass.work(h, BUILD, tested_id).await?;
+            let prior = prior.insert(pass.work(h, BUILD, tested_id).await?);
             check_tested_build(&run.original, &prior.record)?;
             ensure!(
                 prior.original["id"] == build.original["id"],
@@ -560,7 +583,7 @@ impl Want<'_> {
             builds.push(&prior.record);
         }
         repository::check(self, &builds, &run.record)?;
-        Ok(pass)
+        Ok((pass, train::Found { build, run, prior }))
     }
 }
 

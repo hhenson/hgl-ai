@@ -807,6 +807,17 @@ must select the same trigger as the comparison with published main.
 Split before a mismatch or a root recipe edit. A root recipe edit
 rides alone.
 
+A pair passes by one build and one release verdict of the services
+themselves, which answer a request that the saved gate sent, a retry
+included. Every record behind them has to be a full gate of the same
+final PR, published main, tip and tree. That includes the producers of
+reused work, which have to state the same inputs. Ready work, a prefix's
+gate and a replaced producer do not count, even with the same tree. A
+unit has one build recipe on all its platforms, and no event or record
+proves two pairs. Forge refuses the same at the push. Line 5 says why a
+pass does not count. `preview_unit_proof` shows the event places. Nothing
+sends these requests or writes a v4 decision yet.
+
 Recovery also reads accepted v4 rules trains, including a train of one
 (#6506). Check the gate pairs and event places against the mark's bounds.
 When renewing from Git, use each merge's own first-parent changes and

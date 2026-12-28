@@ -3,7 +3,7 @@
 use super::*;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 pub(super) struct Tip {
     pub(super) ask: LandAsk,
@@ -73,7 +73,7 @@ impl Train {
 }
 
 impl Tip {
-    fn new(judged: &Judged, ask: &LandAsk) -> Result<Self> {
+    pub(super) fn new(judged: &Judged, ask: &LandAsk) -> Result<Self> {
         let primary = judged.targets.first().context("missing train target")?;
         let whole = plan::whole(&judged.rows);
         ensure!(

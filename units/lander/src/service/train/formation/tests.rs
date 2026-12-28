@@ -20,7 +20,7 @@ fn target(unit: &str) -> GateUnit {
     }
 }
 
-fn member(pr: u64, unit: &str) -> (LandAsk, Judged) {
+pub(in crate::service::train) fn member(pr: u64, unit: &str) -> (LandAsk, Judged) {
     let ask = LandAsk {
         repo: "demo".into(),
         pr,
@@ -67,7 +67,9 @@ fn member(pr: u64, unit: &str) -> (LandAsk, Judged) {
 }
 
 /// A train of one member for each of these units, its last tip and its gate.
-fn gated(units: &[impl AsRef<str>]) -> Result<(Train, Tip, TrainGate)> {
+pub(in crate::service::train) fn gated(
+    units: &[impl AsRef<str>],
+) -> Result<(Train, Tip, TrainGate)> {
     let mut train = Train {
         gate: true,
         ..Train::default()
