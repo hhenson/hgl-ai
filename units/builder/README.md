@@ -697,8 +697,10 @@ At startup and after each successful `recipe activate`, the builder lists
 `buildable_repositories` in its sign (#6505). A repository needs one installed
 recipe with a step for the executor's platform and architecture. Snapshots
 do not count. An empty list means none. An absent list means unknown, as
-with an older builder or a failed directory read. Placement still checks
-the requested unit, steps and SDKs.
+with an older builder, a scan in progress or a failed directory read.
+Scans allow beats and withdrawal. A failed sign write leaves snapshot
+sharing intact and the next beat retries with the latest list. Placement
+still checks the requested unit, steps and SDKs.
 
 The sign says how long it holds (`waits.alive_for`) and whether the
 builder can run a build now (`runs`). Its age is by the hub's times alone: a
