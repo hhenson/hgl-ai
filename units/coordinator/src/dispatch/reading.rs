@@ -66,7 +66,9 @@ impl Kept {
     /// Whether this process has seen to it that the task's row knows of this EVT.
     pub(super) fn noted(&self, task: &Task, evt: &Origin) -> bool {
         let noted = lock(&self.noted);
-        noted.get(task).is_some_and(|m| Some(m) == evt.mark().as_ref())
+        noted
+            .get(task)
+            .is_some_and(|m| Some(m) == evt.mark().as_ref())
     }
 
     pub(super) fn note(&self, task: Task, evt: &Origin) {
