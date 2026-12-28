@@ -1746,6 +1746,17 @@ impl Executor for Local {
             .map_err(|e| HostError::Failed(e.to_string()))
     }
 
+    fn batch_tree(&self, src: &str, repo: &str, start: &str, head: &str) -> Result<Out, HostError> {
+        let attr = format!("--attr-source={start}");
+        self.proof_tree(
+            Path::new(src),
+            repo,
+            &super::batch_tree_args(&attr, start, head),
+        )
+        .map(Out::from)
+        .map_err(|e| HostError::Failed(e.to_string()))
+    }
+
     fn fetch_main(&self, src: &str, repo: &str, cancel: &Cancel) -> Result<(), HostError> {
         self.fetch_tree_main(Path::new(src), repo, cancel)
             .map_err(|e| HostError::Failed(e.to_string()))

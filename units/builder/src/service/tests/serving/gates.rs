@@ -80,6 +80,26 @@ async fn kit() -> Site {
 }
 
 #[tokio::test(start_paused = true)]
+async fn two_units_of_the_same_train_build_at_the_tip() {
+    let site = kit().await;
+    site.script
+        .kit
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    site.script
+        .train
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    for (id, unit) in [(FIRST, "demo"), (SECOND, "second")] {
+        submit(&site, id, unit).await;
+        let row = site.ended(id).await;
+        assert_eq!(row["status"], "pass", "{row}");
+        assert_eq!(row["unit"], unit);
+        assert_eq!(row["head"], HEAD);
+        assert_eq!(row["base_sha"], MAIN);
+        site.worker.drained().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn kit_units_read_one_checkout_and_the_last_returns_it() {
     let site = kit().await;
     let (started, mut steps) = tokio::sync::mpsc::unbounded_channel();

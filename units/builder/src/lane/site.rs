@@ -344,6 +344,9 @@ impl Lane {
     ) -> Result<(Option<i32>, Value)> {
         #[cfg(test)]
         if let Some(script) = &self.cfg.script {
+            if request["tree"]["units/second/change"] == "after" {
+                return Ok((Some(0), json!({"areas":["units/second"],"findings":[]})));
+            }
             assert_eq!(request["tree"][script.changed_path()], "after");
             if request["tree"]["kit/change"] == "after" {
                 return Ok((Some(0), json!({"areas":["kit"],"findings":[]})));

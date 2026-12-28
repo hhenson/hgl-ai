@@ -38,6 +38,7 @@ pub(crate) struct Script {
     pub kept: AtomicBool,
     pub kept_dir: Mutex<Option<String>>,
     pub kit: AtomicBool,
+    pub train: AtomicBool,
 }
 
 impl std::fmt::Debug for Script {
@@ -161,6 +162,10 @@ impl Executor for Script {
         let head_recipe = format!("HEAD:{recipe}");
         let unit_tree = format!("040000 tree {unit}\t{dir}");
         let change = format!("A\0{}\0", self.changed_path());
+        let train = self.train.load(Ordering::Relaxed);
+        const FIRST_MERGE: &str = "1111111111111111111111111111111111111111";
+        const ONE: &str = "2222222222222222222222222222222222222222";
+        const TWO: &str = "3333333333333333333333333333333333333333";
         let tests;
         let text = match args {
             ["show", "HEAD:units/release/release.toml"] => {
@@ -178,6 +183,38 @@ impl Executor for Script {
                 "--",
             ] => &format!("{HEAD} {TREE}"),
             ["rev-parse", "HEAD"] | ["log", ..] => HEAD,
+            ["--no-replace-objects", "show", "--no-patch", .., HEAD, "--"] if train => {
+                &format!("{TREE}\0{FIRST_MERGE} {TWO}\0Batch: merge #12 at {TWO}")
+            }
+            [
+                "--no-replace-objects",
+                "show",
+                "--no-patch",
+                ..,
+                FIRST_MERGE,
+                "--",
+            ] if train => &format!("{TREE}\0{MAIN} {ONE}\0Batch: merge #11 at {ONE}"),
+            ["--no-replace-objects", "show", "--no-patch", ..] => {
+                &format!("{TREE}\0{MAIN}\0ordinary")
+            }
+            [
+                "--no-replace-objects",
+                attr,
+                "merge-tree",
+                "--write-tree",
+                "--no-messages",
+                parent,
+                ONE | TWO,
+            ] if train => {
+                assert_eq!(*attr, format!("--attr-source={parent}"));
+                TREE
+            }
+            ["--no-replace-objects", "diff-tree", .., FIRST_MERGE, TREE]
+            | ["--no-replace-objects", "diff-tree", .., MAIN, TWO]
+                if train =>
+            {
+                "A\0units/second/change\0"
+            }
             ["rev-parse", "HEAD^{tree}"] | ["--no-replace-objects", "write-tree"] => TREE,
             ["rev-parse", "origin/main"] => self.main.lock().unwrap().unwrap_or(MAIN),
             [

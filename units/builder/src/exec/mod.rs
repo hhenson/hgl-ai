@@ -739,6 +739,18 @@ fn merge_tree_args<'a>(start: &'a str, head: &'a str) -> [&'a str; 6] {
     ]
 }
 
+fn batch_tree_args<'a>(attributes: &'a str, start: &'a str, head: &'a str) -> [&'a str; 7] {
+    [
+        "--no-replace-objects",
+        attributes,
+        "merge-tree",
+        "--write-tree",
+        "--no-messages",
+        start,
+        head,
+    ]
+}
+
 /// The directories to grant for running `program`: where it is and where its link leads.
 fn program_dirs(program: &Path) -> impl Iterator<Item = PathBuf> {
     [Some(program.to_owned()), program.canonicalize().ok()]
@@ -818,6 +830,19 @@ pub trait Executor: Send + Sync {
         head: &str,
     ) -> Result<Out, HostError> {
         self.git(src, &merge_tree_args(start, head))
+    }
+    /// Replay a Batch member using the attributes of its first parent.
+    fn batch_tree(
+        &self,
+        src: &str,
+        _repo: &str,
+        start: &str,
+        head: &str,
+    ) -> Result<Out, HostError> {
+        self.git(
+            src,
+            &batch_tree_args(&format!("--attr-source={start}"), start, head),
+        )
     }
     /// Update origin/main in a checkout registered by tree.
     fn fetch_main(&self, src: &str, _repo: &str, cancel: &Cancel) -> Result<(), HostError> {
