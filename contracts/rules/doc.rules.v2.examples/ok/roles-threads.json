@@ -1,0 +1,12 @@
+{
+  "roles": {
+    "cargo_build_jobs": {
+      "linux192": 2,
+      "mac192": 1
+    },
+    "rust_test_threads": {
+      "linux192": 7,
+      "mac192": 256
+    }
+  }
+}
