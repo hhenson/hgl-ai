@@ -12,6 +12,8 @@ use tokio::sync::OwnedMutexGuard;
 #[derive(Serialize, Deserialize)]
 struct Claim {
     by: String,
+    /// When it last sent the close, or was about to.
+    at: Time,
     /// The last record in the issue's timeline before it.
     after: u64,
     /// Where only the recent records were read and there was none: from when on they were.
@@ -29,28 +31,62 @@ impl Claim {
     }
 }
 
-/// One operation at a time claims an issue and closes it.
+/// One operation at a time looks at an issue, claims it and closes it.
 #[derive(Default)]
 pub(super) struct Closes(Turns);
 
+/// The turn at one issue, until it is dropped. Take it before the read that says that the
+/// issue is open: the close of the one before is seen then.
+pub(super) struct Turn<'a> {
+    hub: &'a dyn Hub,
+    repo: &'a ForgejoForge,
+    issue: u64,
+    key: String,
+    _turn: OwnedMutexGuard<()>,
+}
+
 impl Closes {
-    /// Claims this open issue for `by`: hold what it gives until the close is sent.
-    /// None: `by` has closed it before, and somebody opened it again. With `seen`
-    /// `by` has looked for that itself, and nothing is read here: it is the last record from
-    /// that time on, or 0.
+    pub(super) async fn turn<'a>(
+        &self,
+        hub: &'a dyn Hub,
+        repo: &'a ForgejoForge,
+        issue: u64,
+    ) -> Turn<'a> {
+        let key = format!("doc.forge.closes.{}", digest(&(&repo.repo, issue)));
+        let _turn = self.0.of(&key).await;
+        Turn {
+            hub,
+            repo,
+            issue,
+            key,
+            _turn,
+        }
+    }
+}
+
+impl Turn<'_> {
+    /// Claims this open issue for `by`, right before it sends the close. False: `by` has
+    /// closed it before, and somebody opened it again. With `seen` `by` has looked for that
+    /// itself, and nothing is read here: it is the last record from that time on, or 0.
+    ///
+    /// A close with no answer can still arrive for `settle_s`. Until then no other claims
+    /// the issue, so that it is not taken for the other's.
     pub(super) async fn claim(
         &self,
-        hub: &dyn Hub,
-        repo: &ForgejoForge,
         writer: u64,
-        issue: u64,
         by: &str,
+        settle_s: u32,
         seen: Option<(u64, Time)>,
-    ) -> Result<Option<OwnedMutexGuard<()>>, String> {
+    ) -> Result<bool, String> {
         let hub_away = |_| "the hub could not be read or written".to_owned();
-        let key = format!("doc.forge.closes.{}", digest(&(&repo.repo, issue)));
-        let turn = self.0.of(&key).await;
-        let saved = hub.doc_get(&key).await.map_err(hub_away)?;
+        let Self {
+            hub,
+            repo,
+            issue,
+            key,
+            ..
+        } = self;
+        let saved = hub.doc_get(key).await.map_err(hub_away)?;
         let mut claims: Vec<Claim> = match &saved {
             Some(doc) => serde_json::from_value(doc.value.clone())
                 .map_err(|_| format!("the record {key} is not readable"))?,
@@ -71,28 +107,37 @@ impl Closes {
                     && !claim.follows(row)
                     && next.is_none_or(|next| next.follows(row))
             }) {
-                return Ok(None);
+                return Ok(false);
             }
         }
-        if claims.last().is_some_and(|last| last.by == by) {
-            return Ok(Some(turn));
+        let now = hub.clock().now();
+        if let Some(last) = claims.last_mut().filter(|last| last.by == by) {
+            last.at = now;
+        } else {
+            let settle = chrono::Duration::seconds(settle_s.into());
+            if claims.last().is_some_and(|last| now < last.at + settle) {
+                return Err(format!(
+                    "another close of issue #{issue} can still arrive for up to {settle_s} s"
+                ));
+            }
+            // Its earlier ones closed nothing, so two that keep failing do not fill the record.
+            claims.retain(|claim| claim.by != by);
+            let last = rows.iter().filter_map(|row| row["id"].as_u64()).max();
+            let (after, since) = seen.map_or((last.unwrap_or(0), None), |(after, since)| {
+                (after, (after == 0).then_some(since))
+            });
+            claims.push(Claim {
+                by: by.to_owned(),
+                at: now,
+                after,
+                since,
+            });
         }
-        // Its earlier ones closed nothing, so two that keep failing do not fill the record.
-        claims.retain(|claim| claim.by != by);
-        let last = rows.iter().filter_map(|row| row["id"].as_u64()).max();
-        let (after, since) = seen.map_or((last.unwrap_or(0), None), |(after, since)| {
-            (after, (after == 0).then_some(since))
-        });
-        claims.push(Claim {
-            by: by.to_owned(),
-            after,
-            since,
-        });
         match saved {
-            Some(doc) => hub.doc_update(&key, json!(claims), doc.revision).await,
-            None => hub.doc_create(&key, json!(claims)).await,
+            Some(doc) => hub.doc_update(key, json!(claims), doc.revision).await,
+            None => hub.doc_create(key, json!(claims)).await,
         }
         .map_err(hub_away)?;
-        Ok(Some(turn))
+        Ok(true)
     }
 }

@@ -464,6 +464,11 @@ async fn attempt(
             "the adaptor's token is not of the writer_id in [[forge.ready]]: correct one of them",
         ));
     }
+    // Before it looks at the issue: a landing can be closing it now.
+    let turn = match asked.op {
+        Op::Close { number, .. } => Some(ingress.landings.closes.turn(hub, repo, number).await),
+        _ => None,
+    };
     let clock = hub.clock();
     loop {
         let read_at = clock.now();
@@ -543,26 +548,14 @@ async fn attempt(
             .max(ingress.writes.figures.now().0.skew_s);
         saved.record.skew_s = Some(effective_skew);
         target.skew = chrono::Duration::seconds(effective_skew.into());
-        // It is held until the forge has answered.
-        let _claimed = match asked.op {
-            Op::Close { number, .. } if saved.record.commented => {
-                let closes = &ingress.landings.closes;
-                let by = asked.document();
-                let claimed = closes
-                    .claim(
-                        hub,
-                        repo,
-                        target.writer,
-                        number,
-                        &by,
-                        Some((plan.after, target.before(target.begun))),
-                    )
-                    .await;
-                let claimed = claimed.map_err(Stop::Again)?;
-                Some(claimed.ok_or_else(|| again("the forge shows the close only now"))?)
-            }
-            _ => None,
-        };
+        if let Some(turn) = &turn
+            && saved.record.commented
+        {
+            let settle_s = ingress.writes.settle_s();
+            let seen = Some((plan.after, target.before(target.begun)));
+            let claimed = turn.claim(target.writer, &saved.name, settle_s, seen).await;
+            claimed.map_err(Stop::Again)?;
+        }
         let earlier = saved.record.sent.take();
         *dispatched = None;
         saved.record.sent = Some(Sent {

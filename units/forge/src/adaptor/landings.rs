@@ -372,7 +372,7 @@ async fn unskip(ingress: &Ingress, hub: &dyn Hub, given: Landed) -> Handled {
     }
     let closed = close(
         hub,
-        &ingress.landings.closes,
+        ingress,
         repo,
         writer,
         &ingress.main_branch,
@@ -543,16 +543,7 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
             landed.left_open = true;
         } else {
             let main = &ingress.main_branch;
-            let closed = close(
-                hub,
-                &ingress.landings.closes,
-                repo,
-                writer,
-                main,
-                &landed,
-                held.as_mut(),
-            )
-            .await;
+            let closed = close(hub, ingress, repo, writer, main, &landed, held.as_mut()).await;
             copy(ingress, &landed);
             match closed {
                 Ok(task) => landed.found(&ingress.landings, task),
@@ -655,7 +646,7 @@ enum Task {
 /// With `held` a skip that comes first stops each write that is still to come.
 async fn close(
     hub: &dyn Hub,
-    closes: &Closes,
+    ingress: &Ingress,
     repo: &ForgejoForge,
     writer: u64,
     main: &str,
@@ -691,7 +682,7 @@ async fn close(
         for &issue in &settlement.issues {
             if let Err(why) = settle_extra(
                 hub,
-                closes,
+                ingress,
                 repo,
                 writer,
                 landed,
@@ -709,12 +700,12 @@ async fn close(
         if let Some(doc) = hub.doc_get(&key).await.map_err(|_| HUB)? {
             serde_json::from_value(doc.value).map_err(|_| HUB)?
         } else {
-            let task = close_task(hub, closes, repo, writer, landed, keeps_open, held).await?;
+            let task = close_task(hub, ingress, repo, writer, landed, keeps_open, held).await?;
             hub.doc_create(&key, json!(task)).await.map_err(|_| HUB)?;
             task
         }
     } else {
-        close_task(hub, closes, repo, writer, landed, keeps_open, held).await?
+        close_task(hub, ingress, repo, writer, landed, keeps_open, held).await?
     };
     match extra_failure {
         Some(why) => Err(why),
@@ -724,7 +715,7 @@ async fn close(
 
 async fn close_task(
     hub: &dyn Hub,
-    closes: &Closes,
+    ingress: &Ingress,
     repo: &ForgejoForge,
     writer: u64,
     landed: &Landed,
@@ -737,6 +728,7 @@ async fn close_task(
     const ISSUE: &str = "the issue could not be read";
     let api = repo.repo_api(&repo.repo).map_err(|e| e.to_string())?;
     let path = format!("{api}/issues/{issue}");
+    let turn = ingress.landings.closes.turn(hub, repo, issue).await;
     let row = repo.get_opt("issue", &path, MAX_JSON).await;
     let Some(row) = row.map_err(|_| ISSUE)? else {
         tracing::warn!(pr=%landed.name(), issue, "the issue of a landing is gone from the forge");
@@ -759,8 +751,9 @@ async fn close_task(
             return Ok(Task::Left);
         }
         let by = landed.key();
-        // None: this landing closed it, and somebody opened it again.
-        if let Some(_turn) = closes.claim(hub, repo, writer, issue, &by, None).await? {
+        // Else this landing closed it, and somebody opened it again.
+        let settle_s = ingress.writes.settle_s();
+        if turn.claim(writer, &by, settle_s, None).await? {
             shut(repo, &path, &format!("issue #{issue}"), held).await?;
         }
     }
@@ -771,7 +764,7 @@ async fn close_task(
 /// issue that someone has since reopened to be closed again.
 async fn settle_extra(
     hub: &dyn Hub,
-    closes: &Closes,
+    ingress: &Ingress,
     repo: &ForgejoForge,
     writer: u64,
     landed: &Landed,
@@ -785,6 +778,7 @@ async fn settle_extra(
     }
     let api = repo.repo_api(&repo.repo).map_err(|err| err.to_string())?;
     let path = format!("{api}/issues/{issue}");
+    let turn = ingress.landings.closes.turn(hub, repo, issue).await;
     let row = repo
         .get_opt("issue to settle", &path, MAX_JSON)
         .await
@@ -798,12 +792,6 @@ async fn settle_extra(
         return finish_extra(hub, &key).await;
     }
 
-    let Some(_turn) = closes
-        .claim(hub, repo, writer, issue, &landed.key(), None)
-        .await?
-    else {
-        return finish_extra(hub, &key).await;
-    };
     let marker = format!("<!-- forge-settled-{mark} -->");
     let text = format!(
         "Settled by pull request #{} in merge {}.",
@@ -819,7 +807,11 @@ async fn settle_extra(
         held.as_deref_mut(),
     )
     .await?;
-    shut(repo, &path, &format!("issue #{issue}"), held).await?;
+    // Else this landing closed it, and somebody opened it again.
+    let settle_s = ingress.writes.settle_s();
+    if turn.claim(writer, &landed.key(), settle_s, None).await? {
+        shut(repo, &path, &format!("issue #{issue}"), held).await?;
+    }
     finish_extra(hub, &key).await
 }
 

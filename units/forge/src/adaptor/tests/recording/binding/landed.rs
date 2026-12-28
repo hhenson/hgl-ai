@@ -1441,8 +1441,14 @@ async fn another_landing_close_does_not_confirm_a_failed_settlement() {
     let repo = rig.ingress.repos.values().next().unwrap();
     let writer = rig.forge(|f| f.actor);
     let closes = &rig.ingress.landings.closes;
-    let claimed = closes.claim(hub, repo, writer, 41, "another", None).await;
-    assert!(claimed.unwrap().is_some());
+    let another = async || {
+        let turn = closes.turn(hub, repo, 41).await;
+        turn.claim(writer, "another", 120, None).await
+    };
+    // The close that was refused could still arrive, for all that the other knows.
+    assert!(another().await.unwrap_err().contains("can still arrive"));
+    rig.clock.advance(chrono::Duration::seconds(120));
+    assert_eq!(another().await, Ok(true));
     rig.forge(|f| {
         let rows = f
             .extra_timeline
@@ -1454,13 +1460,8 @@ async fn another_landing_close_does_not_confirm_a_failed_settlement() {
         rows.push(json!({"id":id,"type":"close","user":{"id":writer}}));
     });
     // Somebody opened it again, so the other has its close and this one is still to come.
-    assert!(
-        closes
-            .claim(hub, repo, writer, 41, "another", None)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert_eq!(another().await, Ok(false));
+    rig.clock.advance(chrono::Duration::seconds(120));
     rig.restart().await;
     rig.forge(|f| {
         assert_eq!(f.extra_issues[&41]["state"], "closed");
@@ -1502,8 +1503,9 @@ async fn a_close_belongs_to_the_last_claim_before_it() {
     let row = |id: u64, kind: &str, user: u64, at: &str| json!({"id":id,"type":kind,"user":{"id":user},"created_at":at});
     let show = |rows: Value| rig.forge(|f| f.extra_timeline.insert(41, rows));
     let closed = async |by: &str, seen| {
-        let claimed = closes.claim(hub, repo, writer, 41, by, seen).await;
-        claimed.unwrap().is_none()
+        rig.clock.advance(chrono::Duration::seconds(120));
+        let turn = closes.turn(hub, repo, 41).await;
+        !turn.claim(writer, by, 120, seen).await.unwrap()
     };
     let early = row(1, "close", writer, "2026-01-01T00:00:00Z");
     show(json!([early]));
