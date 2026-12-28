@@ -40,14 +40,20 @@ A ledger too large for one document is kept as text in `doc.watcher.ledger.<writ
 and `doc.watcher.ledger` then has `parts`, their names in order. It goes back to one
 document when it fits.
 
-An older program knows neither the outbox nor the parts. It refuses a ledger in parts and
-leaves it as it is, so nothing owed is lost, and it reports nothing meanwhile. To go back to
-one:
+An older program does not know the outbox. In a ledger of one document it ignores what is
+owed, and can lose it. A ledger in parts it refuses: it leaves that as it is and reports
+nothing. So go back to an older program only like this:
 
-1. Stop the service and run `hgl-ai watcher health` of this program. Where it names owed
-   events, start the service again until it has sent them.
-2. If `doc.watcher.ledger` has `parts`, delete that document. The older program then starts
-   with an empty ledger and reports the open incidents again.
+1. Stop every running watcher service, and keep them stopped.
+2. Run `hgl-ai watcher health` of this program. Go on only if its `ledger` check is ok and
+   says exactly `0 owed event(s)`. A warning there, or no count, is no zero: put its cause right
+   and run it again. The exit code does not tell, as a warning exits 0 too.
+3. If events are owed, start this program's service to send them, and begin again at step 1.
+   A count taken while a service runs does not hold: it can add events, and one that is
+   sent is owed until the ledger says so.
+4. With the services still stopped, delete `doc.watcher.ledger` if it has `parts`. The older
+   program then starts with an empty ledger and reports the open incidents again.
+5. Start the older program.
 
 A ledger from before the outbox has the id of an unconfirmed event and not its body, which
 is lost. While the incident goes on with the same level and work, the present observation

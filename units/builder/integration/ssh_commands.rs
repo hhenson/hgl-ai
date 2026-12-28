@@ -74,6 +74,10 @@ impl Remote {
     }
 
     fn unowned_with(&self, waits: Live) -> Ssh {
+        self.unrecorded(waits).recorded()
+    }
+
+    fn unrecorded(&self, waits: Live) -> Ssh {
         let proxy = self.root.join("proxy");
         let alias = self.root.to_str().unwrap();
         let conn = Conn::direct(
@@ -94,7 +98,6 @@ impl Remote {
         )
         .with_cap(&self.path("cap"))
         .with_waits(waits)
-        .recorded()
     }
 
     fn ssh(&self, owner: i128) -> Ssh {
@@ -422,14 +425,51 @@ fn a_stop_or_the_time_limit_ends_the_setup_of_a_step() {
 }
 
 #[test]
+fn an_unrecorded_step_cannot_start_unless_ssh_delivers_its_pid() {
+    let remote = Remote::new();
+    let ssh = remote.unrecorded(Live::of(remote.root.join("host.toml")));
+    let ws = remote.workspace();
+    let log = remote.root.join("unrecorded-step.log");
+    let step = StepSpec {
+        script: "touch ../build/ran; exit 23".into(),
+        ..remote.waiting_step()
+    };
+    for fault in ["step-start-fails", "step-hide-pid"] {
+        remote.set(fault, "");
+        let run = ssh.run_step(&ws, &step, &log, &Cancel::default());
+        remote.unset(fault);
+        assert!(run.unreachable, "{fault}: {run:?}");
+        assert_eq!(fs::read_dir(&ws.tmp).unwrap().count(), 0);
+        assert!(!Path::new(&ws.build).join("ran").exists());
+        ssh.settle(None).unwrap();
+        assert!(!ssh.unsettled());
+    }
+    assert!(
+        fs::read_to_string(remote.root.join("hidden-pid"))
+            .unwrap()
+            .starts_with("hgl-ai-pid ")
+    );
+}
+
+#[test]
 fn a_step_whose_kill_fails_stays_tracked() {
     let remote = Remote::new();
     let ssh = remote.ssh(1);
     let settled = || ssh.settle(remote.place.to_str());
 
-    // Control: the kill works.
-    let (nonce, run) = remote.step(&ssh, |_, _, cancel| cancel.cancel());
+    // The runner scratch exists before cancellation and goes with the stopped command.
+    let scratch = |nonce: &str| {
+        remote
+            .place
+            .join("tmp")
+            .join(format!(".step-runner-{nonce}"))
+    };
+    let (nonce, run) = remote.step(&ssh, |nonce, _, cancel| {
+        assert!(scratch(nonce).is_dir());
+        cancel.cancel();
+    });
     assert!(run.stopped && !runs(&nonce), "{run:?}");
+    assert!(!scratch(&nonce).exists());
     settled().unwrap();
 
     remote.set("kill-fails", "all\n");
@@ -443,7 +483,83 @@ fn a_step_whose_kill_fails_stays_tracked() {
     assert_eq!(remote.kills(), 0);
     remote.unset("kill-fails");
     settled().unwrap();
-    assert!(!runs(&nonce));
+    assert!(!runs(&nonce) && !scratch(&nonce).exists());
+}
+
+#[test]
+fn a_successor_recovers_step_scratch_after_the_former_owner_cannot_remove_it() {
+    let remote = Remote::new();
+    let old = Remote::owned(
+        remote
+            .unowned()
+            .with_journal(remote.root.join("old-journal")),
+        1,
+    );
+    let tools = remote.root.join("step-cleanup-tools");
+    fs::create_dir(&tools).unwrap();
+    executable(
+        &tools.join("rm"),
+        r#"#!/bin/sh
+for arg do case "$arg" in */.step-runner-*) exit 1 ;; esac; done
+exec /bin/rm "$@"
+"#,
+    );
+
+    let ws = remote.workspace();
+    let step = StepSpec {
+        script: "exit 23".into(),
+        ..remote.waiting_step()
+    };
+    let log = remote.root.join("completed-step.log");
+    remote.set("step-exit-lost", "");
+    let run = old.run_step(&ws, &step, &log, &Cancel::default());
+    remote.unset("step-exit-lost");
+    assert_eq!(run.exit, Some(23), "{run:?}");
+    let (cancelled, run) = remote.step(&old, |_, _, cancel| cancel.cancel());
+    assert!(run.stopped && !runs(&cancelled), "{run:?}");
+
+    let records = remote.root.join("records/1.1");
+    let scratch = Path::new(&ws.tmp);
+    let runner_dirs = || {
+        fs::read_dir(scratch)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".step-runner-")
+            })
+            .count()
+    };
+    let command_records = || {
+        fs::read_dir(&records).map_or_else(
+            |e| {
+                assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+                0
+            },
+            |files| {
+                files
+                    .filter(|entry| {
+                        entry
+                            .as_ref()
+                            .unwrap()
+                            .path()
+                            .extension()
+                            .is_some_and(|ext| ext == "json")
+                    })
+                    .count()
+            },
+        )
+    };
+    assert_eq!((runner_dirs(), command_records()), (2, 2));
+    fs::remove_dir_all(tools).unwrap();
+    let _successor = remote.ssh(2);
+    assert_eq!((runner_dirs(), command_records()), (0, 0));
+    assert!(old.unsettled());
+    old.settle(None).unwrap();
+    assert!(!old.unsettled());
 }
 
 #[test]

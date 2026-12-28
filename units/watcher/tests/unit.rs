@@ -2053,15 +2053,30 @@ async fn an_invalid_stall_is_never_owed() {
     assert_eq!(published(&mem).len(), 2);
 }
 
-/// The service's own checks.
+/// The service's own checks. The way back to an older program (README) rests on the count
+/// of owed events, and on none where the ledger cannot be read.
 #[tokio::test]
 async fn health_checks_are_of_the_rules_and_the_ledger() {
-    let (mem, _) = MemoryHub::scripted();
-    let checks = service::health_checks(&mem.connect("watcher")).await;
+    let (mem, clock) = MemoryHub::scripted();
+    let hub = mem.connect("watcher");
+    let checks = service::health_checks(&hub).await;
     let lines: Vec<String> = checks.iter().map(hgl_ai_kit::Check::line).collect();
     assert_eq!(lines.len(), 2);
     assert!(lines[0].contains("rules"), "{lines:?}");
     assert!(lines[1].contains("ledger"), "{lines:?}");
+    assert!(lines[1].contains(", 0 owed event(s)"), "{lines:?}");
+
+    mem.cut("evt.watcher.stall", 0);
+    let (_, rev) = failed_round(&hub, &disk_stall(300, clock.now())).await;
+    let owed = service::health_checks(&hub).await[1].line();
+    assert!(owed.contains(", 1 owed event(s)"), "{owed}");
+
+    hub.doc_update(LEDGER_KEY, json!({ "active": "broken" }), rev)
+        .await
+        .unwrap();
+    let broken = service::health_checks(&hub).await[1].line();
+    assert!(broken.starts_with("warn"), "{broken}");
+    assert!(!broken.contains("owed"), "{broken}");
 }
 
 /// A command whose one check is `check`, with the group word before `health`.
