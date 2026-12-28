@@ -29,6 +29,7 @@ pub mod cred;
 mod load;
 pub use load::one_minute_load;
 mod held;
+pub mod log;
 pub mod memory;
 pub mod nats;
 pub(crate) mod predecessor;

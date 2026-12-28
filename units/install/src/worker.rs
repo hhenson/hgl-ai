@@ -643,7 +643,9 @@ mod tests {
         let dir = OwnedDir::new("worker-conflict")?;
         let root = dir.path().canonicalize()?;
         let external = root.join("system.gitconfig");
-        std::fs::write(&external, "")?;
+        // The rule that the played Git reports from it.
+        let rule = "[url \"https://old.invalid/pin.git\"]\n\tinsteadOf = https://github.com/hhenson/hgl_core.git\n";
+        std::fs::write(&external, rule)?;
         let home = root.join("account");
         std::fs::create_dir(&home)?;
         let mode = |mode| std::fs::set_permissions(&home, PermissionsExt::from_mode(mode));
@@ -669,11 +671,13 @@ mod tests {
             let err = keep(&system, &home, &path, &login("v3-worker", Some("tok2"))).unwrap_err();
             assert!(err.to_string().contains(why), "{made:o}: {err:#}");
             assert_eq!(std::fs::read_to_string(&path)?, old);
+            assert_eq!(std::fs::read_to_string(&external)?, rule);
 
             let err = keep_staged_redirects(&system, &git(&home)?, &home, &redirects).unwrap_err();
             assert!(err.to_string().contains("system.gitconfig"), "{err:#}");
+            assert_eq!(std::fs::read_to_string(&path)?, old);
+            assert_eq!(std::fs::read_to_string(&external)?, rule);
             assert!(!home.join(".config").exists());
-            assert_eq!(std::fs::read_to_string(&external)?, "");
             assert!(system.logins.borrow().is_empty());
         }
         Ok(())

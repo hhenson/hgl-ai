@@ -182,20 +182,12 @@ echo confined
 
     impl OwnGit {
         fn new(f: &Fixture) -> Result<Self> {
-            let parent = f.home.path.parent().context("parent")?;
-            let dir = parent.join("git-tools");
-            fs::create_dir_all(&dir)?;
+            let dir = f.home.git_tools()?;
             let git = dir.join("git");
             let script = format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.log\"\nPATH={SYSTEM_PATH}\nexec git \"$@\"\n"
             );
             put(&git, &script, 0o755)?;
-            let launcher = format!(
-                "#!/bin/sh -p\nservice_path={}:{}:{SYSTEM_PATH}\n",
-                f.home.path.join("toolchain/bin").display(),
-                dir.display()
-            );
-            put(&parent.join("launch-builder"), &launcher, 0o755)?;
             // The installer does not retry a program that a sibling test's fork still holds
             // open for writing. Once it ran, none does.
             assert!(Command::new(&git).arg("--version").run()?.success());
