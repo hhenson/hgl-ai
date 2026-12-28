@@ -26,6 +26,14 @@ struct SocketSettings {
     socket_calls: Option<NonZeroU32>,
 }
 
+#[derive(Default, Deserialize)]
+struct ShareSettings {
+    /// The CPU weight of all author runs together; a slice without a setting has 100.
+    author_cpu_weight: Option<u32>,
+}
+
+/// Default `author_cpu_weight`: a quarter of what the builder has.
+const DEFAULT_AUTHOR_CPU_WEIGHT: u32 = 25;
 /// Default limit on concurrently held `--sockets` calls on Linux.
 const DEFAULT_SOCKET_CALLS: u32 = 128;
 /// Default `census_limit` on macOS.
@@ -48,6 +56,7 @@ pub(crate) struct CapSettings {
     /// `None` when configured as `"0"` (never stop).
     pub census_limit: Option<Duration>,
     pub census_retries: u32,
+    pub author_cpu_weight: u32,
 }
 
 impl Default for CapSettings {
@@ -64,6 +73,7 @@ impl Default for CapSettings {
             socket_calls: DEFAULT_SOCKET_CALLS,
             census_limit: Some(DEFAULT_CENSUS_LIMIT),
             census_retries: DEFAULT_CENSUS_RETRIES,
+            author_cpu_weight: DEFAULT_AUTHOR_CPU_WEIGHT,
         }
     }
 }
@@ -76,7 +86,8 @@ impl CapSettings {
         format!(
             "total_gib={} count_percent={} reserve_gib={} start_percent={} \
              block_for={} recheck={} report_every={} slice_wait={} \
-             socket_calls={} census_limit={} census_retries={}",
+             socket_calls={} census_limit={} census_retries={} \
+             author_cpu_weight={}",
             self.total_gib,
             self.count_percent,
             self.reserve_gib,
@@ -88,6 +99,7 @@ impl CapSettings {
             self.socket_calls,
             census_limit,
             self.census_retries,
+            self.author_cpu_weight,
         )
     }
 }
@@ -106,6 +118,7 @@ struct RawCapSettings {
     socket_calls: Option<NonZeroU32>,
     census_limit: Option<String>,
     census_retries: Option<u32>,
+    author_cpu_weight: Option<u32>,
 }
 
 impl Default for RawCapSettings {
@@ -122,6 +135,7 @@ impl Default for RawCapSettings {
             socket_calls: None,
             census_limit: None,
             census_retries: None,
+            author_cpu_weight: None,
         }
     }
 }
@@ -169,6 +183,7 @@ impl RawCapSettings {
             socket_calls,
             census_limit,
             census_retries: self.census_retries.unwrap_or(DEFAULT_CENSUS_RETRIES),
+            author_cpu_weight: author_weight(self.author_cpu_weight)?,
         })
     }
 }
@@ -233,6 +248,52 @@ fn last_good(refused: Option<&str>) -> String {
         let why = why.lines().next().unwrap_or_default();
         format!(", the last good values; the host file is refused: {why}")
     })
+}
+
+/// The weight to use for this value of the file, in systemd's range.
+fn author_weight(set: Option<u32>) -> Result<u32, String> {
+    let weight = set.unwrap_or(DEFAULT_AUTHOR_CPU_WEIGHT);
+    if !(1..=10_000).contains(&weight) {
+        return Err("cap.author_cpu_weight must be from 1 to 10000".into());
+    }
+    Ok(weight)
+}
+
+/// The `author_cpu_weight` setting in force: the last good one.
+pub(crate) struct CpuWeight {
+    file: Option<PathBuf>,
+    weight: u32,
+    refused: Option<String>,
+}
+
+impl CpuWeight {
+    pub fn new(file: Option<PathBuf>) -> Self {
+        Self {
+            file,
+            weight: DEFAULT_AUTHOR_CPU_WEIGHT,
+            refused: None,
+        }
+    }
+
+    /// The weight in force now.
+    pub fn read(&mut self) -> u32 {
+        let set = load::<ShareSettings>(self.file.as_deref());
+        match set.and_then(|set| author_weight(set.author_cpu_weight)) {
+            Ok(weight) => {
+                self.weight = weight;
+                self.refused = None;
+            }
+            Err(why) => self.refused = Some(why),
+        }
+        self.weight
+    }
+
+    /// What holds instead, where the file was refused at the last read.
+    pub fn refused(&self) -> Option<String> {
+        let refused = last_good(Some(self.refused.as_deref()?));
+        let weight = self.weight;
+        Some(format!("[cap] author_cpu_weight is {weight}{refused}"))
+    }
 }
 
 /// The `socket_calls` setting in force: the last good one.
@@ -396,6 +457,25 @@ mod tests {
             let mut calls = SocketCalls::new(Some(file.clone()));
             assert!(calls.allows(1) && !calls.allows(2), "{bad}");
             assert_eq!(calls.text(), "[cap] socket_calls is 2", "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_changed_author_weight_holds_and_a_bad_one_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let mut weight = CpuWeight::new(Some(file.clone()));
+        assert_eq!((weight.read(), weight.refused()), (25, None));
+        for (good, bad) in [(1, "0"), (10_000, "10001"), (50, "-1"), (60, "[")] {
+            // A bad value of another reader changes nothing here.
+            let text = format!("[cap]\nauthor_cpu_weight = {good}\nsocket_calls = 0\n");
+            std::fs::write(&file, text).unwrap();
+            assert_eq!((weight.read(), weight.refused()), (good, None));
+            std::fs::write(&file, format!("[cap]\nauthor_cpu_weight = {bad}\n")).unwrap();
+            assert_eq!(weight.read(), good, "{bad}");
+            let text = weight.refused().unwrap();
+            let start = format!("[cap] author_cpu_weight is {good}, the last good values; ");
+            assert!(text.starts_with(&start) && !text.contains('\n'), "{text}");
         }
     }
 
