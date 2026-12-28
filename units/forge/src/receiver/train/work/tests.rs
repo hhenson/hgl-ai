@@ -1,0 +1,233 @@
+use super::*;
+use crate::receiver::train::{Bounds, Member};
+use serde_json::json;
+use std::collections::BTreeMap;
+
+struct Example {
+    train: Train,
+    pass: Pass,
+    data: BTreeMap<u64, (String, String, Value)>,
+}
+
+impl Source for Example {
+    async fn read(&self, stream: &str, subject: &str, seq: u64) -> Result<Vec<u8>> {
+        let (s, key, value) = self.data.get(&seq).context("unknown position")?;
+        ensure!(s == stream && key == subject, "different subject");
+        Ok(serde_json::to_vec(value)?)
+    }
+}
+
+macro_rules! fixture {
+    ($name:literal) => {
+        serde_json::from_str::<Value>(include_str!(concat!(
+            "../../../../../../contracts/",
+            $name,
+            ".json"
+        )))
+        .unwrap()
+    };
+}
+
+impl Example {
+    fn gate() -> Self {
+        let mut built = fixture!("builder/evt.builder.built.v2.examples/ok/gate");
+        let mut run = fixture!("tester/doc.tester.run.v2.examples/ok/gate");
+        let mut request = fixture!("builder/req.builder.run.v2.examples/ok/gate");
+        let tree = "f".repeat(40);
+        built["body"]["tree"] = json!(tree);
+        run["tree"] = json!(tree);
+        request["env"]["about"] = built["env"]["about"].clone();
+        for key in ["id", "repo", "unit", "head"] {
+            request["body"][key] = built["body"][key].clone();
+        }
+        request["body"]["issue"] = json!(11);
+        request["body"]["base"] = built["body"]["base_sha"].clone();
+        built["env"]["about"]["ask"] = request["env"]["id"].clone();
+        built["env"]["sender"] = json!("builder.build-a");
+        let mut verdict = built.clone();
+        verdict["env"]["id"] = json!("test-gate");
+        verdict["env"]["sender"] = json!("tester.test-a");
+        verdict["env"]["kind"] = json!("evt.tester.verdict");
+        verdict["env"]["v"] = json!(1);
+        verdict["body"] = run.clone();
+        verdict["body"].as_object_mut().unwrap().remove("asked");
+        verdict["body"]["word"] = json!("pass");
+        let mut build = built["body"].clone();
+        build["asked"] = json!({"request":request});
+        build["fingerprint"] = json!("build-inputs");
+        run["fingerprint"] = json!("test-inputs");
+        let tip = build["head"].as_str().unwrap().to_owned();
+        let mut example = Self {
+            train: Train {
+                base: build["base_sha"].as_str().unwrap().to_owned(),
+                tip: tip.clone(),
+                tree,
+                members: vec![Member {
+                    pr: 11,
+                    merge: tip,
+                    visit: String::new(),
+                    head: String::new(),
+                    facts: String::new(),
+                    issues: vec![7],
+                }],
+                evidence: Bounds {
+                    settings: String::new(),
+                    hub: vec![],
+                },
+            },
+            pass: Pass {
+                unit: "demo".into(),
+                platform: "linux-x86_64".into(),
+                build: 101,
+                verdict: 102,
+            },
+            data: BTreeMap::from([
+                (101, ("EVT".into(), "evt.builder.built".into(), built)),
+                (102, ("EVT".into(), "evt.tester.verdict".into(), verdict)),
+            ]),
+        };
+        example.save(11, Build, build);
+        example.save(12, Run, run);
+        example
+    }
+
+    fn save(&mut self, seq: u64, kind: Kind, value: Value) {
+        let (stream, prefix) = match kind {
+            Build => ("KV_doc_builder", "$KV.doc_builder.build."),
+            Run => ("KV_doc_tester", "$KV.doc_tester.run."),
+        };
+        let subject = format!("{prefix}{}", value["id"].as_str().unwrap());
+        self.train.evidence.hub.push(hub::Bound {
+            stream: stream.into(),
+            subject: subject.clone(),
+            after: seq,
+            created: "2026-12-21T04:15:30Z".parse().unwrap(),
+        });
+        self.data.insert(seq, (stream.into(), subject, value));
+    }
+
+    fn at(&mut self, seq: u64) -> &mut Value {
+        &mut self.data.get_mut(&seq).unwrap().2
+    }
+
+    fn reused() -> Self {
+        let mut example = Self::gate();
+        let producer = "20261219-120000-a10001";
+        for (kind, seq, evt, from) in [
+            (Build, 11, 101, producer),
+            (Run, 12, 102, "20261219-130000-c00002"),
+        ] {
+            let mut maker = example.at(seq).clone();
+            maker["id"] = json!(from);
+            if kind == Build {
+                maker["asked"]["request"]["body"]["id"] = json!(from);
+            } else {
+                maker["build"] = json!(producer);
+                maker["asked"]["event"]["build"] = json!(producer);
+                maker["asked"]["event"]["id"] = json!("original");
+            }
+            let reuse = json!({"from":from, "host":maker["host"], "how":"pass"});
+            example.at(seq)["reused"] = reuse.clone();
+            example.at(evt)["body"]["reused"] = reuse;
+            example.save(seq + 10, kind, maker);
+        }
+        example
+    }
+
+    async fn verify(&self) -> Result<()> {
+        verify_all(self, "demo", &self.train, std::slice::from_ref(&self.pass)).await
+    }
+
+    async fn reject(&mut self, changes: &[(u64, &str, Value)]) {
+        for (seq, path, value) in changes {
+            let old = self.at(*seq).clone();
+            *self.at(*seq).pointer_mut(path).unwrap() = value.clone();
+            assert!(self.verify().await.is_err(), "accepted {seq}{path}");
+            *self.at(*seq) = old;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn require_both_original_events_for_the_last_pr_and_exact_tree() {
+    let mut e = Example::gate();
+    e.verify().await.unwrap();
+    e.reject(&[
+        (101, "/env/sender", json!("builder.other")),
+        (102, "/env/sender", json!("builder")),
+        (101, "/env/about/pr", json!(10)),
+        (102, "/env/about/head", json!("c".repeat(40))),
+        (101, "/env/about/repo", json!("other")),
+        (102, "/env/about/ask", json!("other")),
+        (101, "/body/head", json!("b".repeat(40))),
+        (101, "/body/base_sha", json!("b".repeat(40))),
+        (102, "/body/tree", json!("e".repeat(40))),
+        (101, "/body/unit", json!("other")),
+        (102, "/body/arch", json!("aarch64")),
+        (101, "/body/purpose", json!("ready")),
+        (102, "/body/word", json!("fail")),
+        (102, "/body/tests/failed", json!(1)),
+        (101, "/body/steps/0/name", json!("other")),
+        (102, "/body/recipe_rev", json!(99)),
+    ])
+    .await;
+    e.pass.build = 103;
+    assert!(e.verify().await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_two_bound_records_must_agree_with_the_request_and_trigger() {
+    let mut e = Example::gate();
+    e.verify().await.unwrap();
+    e.reject(&[
+        (11, "/asked/request/env/sender", json!("operator")),
+        (11, "/asked/request/body/issue", json!(12)),
+        (11, "/asked/request/body/base", json!("b".repeat(40))),
+        (12, "/asked/event/id", json!("other")),
+        (12, "/asked/event/build", json!("20261219-120000-a10001")),
+        (12, "/asked/event/worktree_trigger", json!("nightly")),
+        (12, "/steps/0/status", json!("fail")),
+        (11, "/id", json!("20261219-120000-a10001")),
+    ])
+    .await;
+    e.train.evidence.hub[0].after += 1;
+    assert!(e.verify().await.is_err());
+    e.train.evidence.hub[0].after -= 1;
+    e.train.evidence.hub[1].subject = "$KV.doc_tester.run.>".into();
+    assert!(e.verify().await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restatement_needs_the_producing_build_and_the_run_on_that_artifact() {
+    let mut e = Example::reused();
+    e.verify().await.unwrap();
+    e.reject(&[
+        (21, "/purpose", json!("ready")),
+        (21, "/head", json!("b".repeat(40))),
+        (21, "/steps/0/name", json!("other")),
+        (22, "/fingerprint", json!("different")),
+        (22, "/recipe_rev", json!(999)),
+        (22, "/tests/passed", json!(2)),
+    ])
+    .await;
+    e.at(21)["replaced"] = json!({"by":"20261221-120000-ff1111"});
+    assert!(e.verify().await.is_err());
+    e.at(21).as_object_mut().unwrap().remove("replaced");
+    let mut other = e.at(21).clone();
+    let id = json!("20261219-120000-ab9999");
+    other["id"] = id.clone();
+    other["asked"]["request"]["body"]["id"] = id.clone();
+    e.save(31, Build, other);
+    e.at(22)["build"] = id.clone();
+    e.at(22)["asked"]["event"]["build"] = id;
+    assert!(
+        e.verify()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("different artifact")
+    );
+    let mut e = Example::reused();
+    e.train.evidence.hub.pop();
+    assert!(e.verify().await.is_err());
+}
