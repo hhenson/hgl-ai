@@ -59,11 +59,15 @@ impl Held {
     pub fn ask(&self, asked: Value) -> TcpStream {
         self.give(&self.token, asked)
     }
-    /// Start `hgl-ai issue new` as the run would, with its environment alone.
+    /// Start `hgl-ai issue new` as the run would.
     pub fn issue(&self, args: &[&str]) -> Child {
+        self.command(&["issue", "new"], args)
+    }
+    /// Start the command `words` as the run would, with its environment alone.
+    fn command(&self, words: &[&str], args: &[&str]) -> Child {
         let env = self.env.lines().filter_map(|l| l.split_once('='));
         Command::new(program())
-            .args(["issue", "new"])
+            .args(words)
             .args(args)
             .env_clear()
             .envs(env)
@@ -408,6 +412,70 @@ fn a_worker_reads_a_log_through_its_bridge() {
     for command in ["hgl-ai build log BUILD", "hgl-ai test log RUN"] {
         assert!(prompt.contains(command), "{command}: {prompt}");
     }
+}
+
+/// hgl-ai#6412: the log comes in the turn, and the turn's own messages are as without it.
+#[test]
+fn a_worker_that_lacks_only_a_log_gets_it_and_sends_no_note() {
+    const ID: &str = "20261218-170511-b07e42";
+    let f = Fixture::implementor();
+    let blocked = |held: &Held, args: &[&str]| {
+        let words = ["note", "send", "--kind", "blocked", "--body", "The log."];
+        held.command(&words, args)
+    };
+    let r = f.while_held(&assign(), |held| {
+        // Refused in the command, so the bridge next takes the first request below.
+        let json = blocked(&held, &["--build", ID, "--json"]);
+        assert_eq!(json.wait_with_output().unwrap().status.code(), Some(1));
+
+        for (flag, kind) in [("--build", "req.builder.log"), ("--run", "req.tester.log")] {
+            let command = blocked(&held, &[flag, ID]);
+            let taken = held.taken();
+            assert_eq!(taken.1["send"], json!({"kind":kind,"body":{"id":ID}}));
+            taken.answer(r#"{"ok":{"id":"req-1","state":"done","value":{"data":"b2sK"}}}"#);
+            let output = command.wait_with_output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(text.contains("untrusted log excerpt"), "{text}");
+            assert!(text.ends_with("\n    ok\n") || text.ends_with("\n    ok\n\n"));
+
+            // Of another task: the service says so, and the worker has no log.
+            let command = blocked(&held, &[flag, ID]);
+            let foreign =
+                r#"{"ok":{"id":"req-2","state":"refused","reason":"no run of your task"}}"#;
+            held.taken().answer(foreign);
+            let output = command.wait_with_output().unwrap();
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert!(output.stdout.is_empty(), "{output:?}");
+            let why = String::from_utf8(output.stderr).unwrap();
+            assert!(why.contains("no run of your task"), "{why}");
+        }
+    });
+    assert_eq!(r["outcome"], "clean", "{r}");
+    // The fixture's agent sends one note of its own.
+    let blocks = |r: &Value| {
+        let sent = r["messages"].as_array().unwrap().iter();
+        let sent = sent.filter(|m| m["kind"] == "evt.roles.blocked");
+        sent.map(|m| m["body"]["text"].clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(blocks(&r), ["check"], "{r}");
+    f.pushed(&r);
+    let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    assert!(prompt.contains("--kind blocked --build BUILD"), "{prompt}");
+
+    // A note that names no log is still the worker's word to the coordinator.
+    for name in ["held", "go"] {
+        fs::remove_file(f.root.join(name)).unwrap();
+    }
+    let mut next = assign();
+    next["turn_id"] = json!("20261219T110000Z-host-a-impl-demo-12-1-2");
+    let r = f.while_held(&next, |held| {
+        let sent = blocked(&held, &[]).wait_with_output().unwrap();
+        assert!(sent.status.success(), "{sent:?}");
+    });
+    let mut both = blocks(&r);
+    both.sort_by_key(|text| text.to_string());
+    assert_eq!(both, ["The log.", "check"], "{r}");
 }
 
 #[test]

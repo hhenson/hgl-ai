@@ -108,9 +108,9 @@ fn refused(m: &mut Message) {
 }
 
 #[tokio::test]
-async fn a_refused_turn_is_run_again_and_told_as_a_crashed_one_is() {
+async fn a_refused_turn_is_run_again_and_the_second_one_is_told() {
     let (mut p, unit, ctx) = coding().await;
-    for n in 1..=4 {
+    for n in 1..=2 {
         let last = notes(&p).pop();
         let end = failed(&p, &format!("refused-{n}"), |m| {
             if let Some(note) = last {
@@ -121,7 +121,7 @@ async fn a_refused_turn_is_run_again_and_told_as_a_crashed_one_is() {
         for _ in 0..2 {
             play(&ctx, &end).await;
             let out = (notes(&p).len(), told(&p).len());
-            assert_eq!(out, (n.min(3), n / 4));
+            assert_eq!(out, (1, n / 2));
         }
     }
     let said = told(&p).remove(0);
@@ -208,30 +208,41 @@ async fn recovering_a_sent_retry_clears_only_the_superseded_order() {
     }
 }
 
-#[tokio::test]
-async fn a_superseded_checkout_failure_does_not_offer_again_for_the_queued_review() {
-    let (p, unit, ctx, first) = quota::reviewing(false).await;
-    let answering = p.answer_requests(&unit).await;
-    let mut push = pr(0, "synchronized-with-files", NEXT, Some(12));
-    push.body["files"] = pr(0, "opened-with-files", HEAD, Some(12)).body["files"].clone();
-    push.body["whole"] = json!(true);
+/// The turn that moved the head from HEAD to NEXT.
+fn next_writer() -> Message {
     let mut w = writer(0);
     w.body["id"] = json!("20261220T090000Z-next");
     w.body["start_head"] = json!(HEAD);
     w.body["end_head"] = json!(NEXT);
     w.body["family"] = json!("gpt");
-    let events = [
+    w
+}
+
+/// The forge states NEXT, then its `writer` ends if it has not yet, then its
+/// Ready comes.
+async fn next_head(p: &Player, ctx: &Ctx, writer: Option<Message>) {
+    let mut push = pr(0, "synchronized-with-files", NEXT, Some(12));
+    push.body["files"] = pr(0, "opened-with-files", HEAD, Some(12)).body["files"].clone();
+    push.body["whole"] = json!(true);
+    let mut events = vec![
         push,
         pr(0, "read", NEXT, Some(12)),
         pr(0, "unlabelled", NEXT, None),
-        w,
-        ready(0, NEXT, Some(40)),
     ];
+    events.extend(writer);
+    events.push(ready(0, NEXT, Some(40)));
     for (i, mut m) in events.into_iter().enumerate() {
         m.env.id = format!("next-head-{i}");
-        inject(&p, &mut m);
-        play(&ctx, &m).await;
+        inject(p, &mut m);
+        play(ctx, &m).await;
     }
+}
+
+#[tokio::test]
+async fn a_superseded_checkout_failure_does_not_offer_again_for_the_queued_review() {
+    let (p, unit, ctx, first) = quota::reviewing(false).await;
+    let answering = p.answer_requests(&unit).await;
+    next_head(&p, &ctx, Some(next_writer())).await;
     let notes = asks(&p);
     assert_eq!(notes.len(), 2, "{:?}", one(&ctx).await.choice);
     let replacement = &notes[1];
@@ -1242,4 +1253,447 @@ async fn a_completed_ready_override_supersedes_an_old_quota_end() {
         assert_eq!(quota::waiting(&ctx).await, 0);
         assert!(answering.findings().is_empty());
     }
+}
+
+/// The head that the author mended the findings with.
+const MENDED: &str = "1111111111111111111111111111111111111111";
+const UNSENT: &str = "the merge lost lines of main in src/a.rs";
+
+/// The release pass at this head is with the author, in this turn. The bridge's
+/// notice of it names the ask that it answers, unless it was `matched` to none.
+async fn passed(p: &Player, id: &str, head: &str, matched: bool) -> Value {
+    let seat = serde_json::from_value::<Seat>(worker().unwrap()).unwrap();
+    let pass = event("roles/note.test.v1.examples/ok/ready-pass", 0);
+    let (mut about, mut body) = (pass.env.about.unwrap(), pass.body);
+    about.head = Some(head.into());
+    body["head"] = json!(head);
+    let ask = about.ask.clone().filter(|_| matched);
+    let note = format!("pass-{id}");
+    let draft = Draft::new("note.test", body).id(note.clone()).about(about);
+    let tester = p.connect("tester.tester-a");
+    let sent = tester.send_note_to(&seat, draft).await.unwrap();
+
+    let example = "bridge/evt.bridge.note.v1.examples/ok/ended-turn-custom-test-with-ask";
+    let mut notice = event(example, 0);
+    let turn = format!("20261220T100000Z-host-a-{id}");
+    notice.env.id = format!("note-{turn}");
+    let about = notice.env.about.as_mut().unwrap();
+    (about.repo, about.issue, about.ask) = (Some("demo".into()), Some(12), ask);
+    notice.body["note"] = json!(note);
+    notice.body["seat"] = worker().unwrap();
+    notice.body["task"] = json!({"repo":"demo","issue":12});
+    notice.body["turn"] = json!(turn);
+    inject(p, &mut notice);
+    if matched {
+        revise(p, "bridge.host-a", IMPL, |d| d["asks"] = json!([])).await;
+    }
+    json!({"id":note,"seq":sent.place.seq,"kind":"test","from":"tester"})
+}
+
+/// A turn with this release pass, which can write nothing.
+fn with_pass(m: &mut Message, row: Value, head: &str) {
+    m.body["note"] = json!({"seq":row["seq"],"kind":"test","from":"tester"});
+    m.body["notes"] = json!([row]);
+    m.body["start_head"] = json!(head);
+    m.body["end_head"] = json!(head);
+    m.body["can_write"] = json!(false);
+}
+
+/// The turn that took in the release pass at this head, and sent no Ready.
+async fn unsent_ready(p: &Player, id: &str, head: &str, matched: bool) -> Message {
+    let row = passed(p, id, head, matched).await;
+    failed(p, id, |m| {
+        with_pass(m, row, head);
+        m.body["error"] = json!(UNSENT);
+    })
+}
+
+/// The author's turn on this send-back moved the head and asked for a Ready
+/// build, whose ask the bridge has. The note of the send-back is not over yet.
+async fn moved(p: &Player, ctx: &Ctx, id: &str, back: &Message, heads: [&str; 2]) {
+    revise(p, "bridge.host-a", IMPL, |d| {
+        d["asks"] = json!([{"id":"req-0104-7c1e","kind":"build","purpose":"ready",
+            "ref":"20261219-085000-4c2a19"}]);
+    })
+    .await;
+    let end = turn(p, "ended", id, |m| {
+        m.body["notes"] = json!([{"id":back.env.id,"kind":"sendback"}]);
+        m.body["start_head"] = json!(heads[0]);
+        m.body["end_head"] = json!(heads[1]);
+    });
+    play(ctx, &end).await;
+}
+
+/// The author has mended the findings, and asked for a Ready build.
+async fn mended() -> (Player, UnitToml, Ctx, Message, Answering) {
+    let (p, unit, ctx, first) = under_review().await;
+    let answering = p.answer_requests(&unit).await;
+    let mut finding = receipt(&first, 0, NEON, "findings");
+    finding.env.id = "finding-1".into();
+    inject(&p, &mut finding);
+    play(&ctx, &finding).await;
+    let back = all(&p, "note.sendback").pop().unwrap();
+    moved(&p, &ctx, "mend", &back, [HEAD, MENDED]).await;
+    crate::step::over(&p, &back).await;
+    (p, unit, ctx, back, answering)
+}
+
+/// The one report of a turn that sent no Ready.
+fn no_ready_told(p: &Player, end: &Message, head: &str, parts: &[&str]) {
+    let said = told(p).pop().unwrap();
+    assert_eq!(said.body["rule"], "turn-failed");
+    assert_eq!(said.body["to"], "controller");
+    assert_eq!(said.body["trigger"], end.place.seq);
+    let about = said.env.about.as_ref().unwrap();
+    assert_eq!(about.head.as_deref(), Some(head));
+    for part in [head, UNSENT].iter().chain(parts) {
+        assert!(reason(&said).contains(part), "{part}: {}", reason(&said));
+    }
+}
+
+/// #6593: findings, mend, passing build, failed turn, repeated request, new
+/// head, Ready. The first turn that sends no Ready is told at once, and its
+/// request goes out again. The Ready that the worker's next pass makes starts
+/// the review of the new head, also while the repeat is not over.
+#[tokio::test]
+async fn a_ready_after_a_failed_ready_turn_starts_the_review_of_its_head() {
+    for in_force in [true, false] {
+        let (mut p, unit, ctx, back, answering) = mended().await;
+        let end = unsent_ready(&p, "unsent-1", MENDED, true).await;
+        for _ in 0..2 {
+            play(&ctx, &end).await;
+            let out = (all(&p, "note.sendback").len(), told(&p).len());
+            assert_eq!(out, (2, 1));
+        }
+        no_ready_told(&p, &end, MENDED, &["gets its last request again"]);
+        let again = all(&p, "note.sendback").pop().unwrap();
+        // It keeps the send-back that it repeats.
+        let about = again.env.about.as_ref().unwrap();
+        assert_eq!(about.head.as_deref(), Some(HEAD));
+        let shown = again.body["text"].as_str().unwrap();
+        assert!(shown.starts_with(FAILED));
+        assert!(shown.ends_with(back.body["text"].as_str().unwrap()));
+        for part in [MENDED, UNSENT, "no Ready of that head went out"] {
+            assert!(shown.contains(part), "{part}: {shown}");
+        }
+        let step = decisions(&p, "assign").pop().unwrap();
+        assert_eq!(step.body["rule"], "failed-turn-again");
+
+        moved(&p, &ctx, "next", &again, [MENDED, NEXT]).await;
+        if !in_force {
+            crate::step::over(&p, &again).await;
+        }
+        assert_eq!(asks(&p).len(), 1);
+        // The pass of that request starts the turn that makes the Ready.
+        let row = passed(&p, "sent", NEXT, true).await;
+        next_head(&p, &ctx, None).await;
+        let notes = asks(&p);
+        assert_eq!(notes.len(), 2, "{:?}", one(&ctx).await.choice);
+        let about = notes[1].env.about.as_ref().unwrap();
+        assert_eq!(about.head.as_deref(), Some(NEXT));
+        let sent = turn(&p, "ended", "sent", |m| with_pass(m, row, NEXT));
+        play(&ctx, &sent).await;
+        let out = (all(&p, "note.sendback").len(), told(&p).len());
+        assert_eq!((asks(&p).len(), out), (2, (2, 1)), "{in_force}");
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+/// #6593: the clean turn between them asked for the Ready, and does not set the
+/// count back.
+#[tokio::test]
+async fn a_second_ready_that_does_not_go_out_is_told_and_not_run_again() {
+    let (mut p, unit, ctx, _, answering) = mended().await;
+    play(&ctx, &unsent_ready(&p, "unsent-1", MENDED, true).await).await;
+    assert_eq!(told(&p).len(), 1);
+    let again = all(&p, "note.sendback").pop().unwrap();
+    moved(&p, &ctx, "next", &again, [MENDED, NEXT]).await;
+    crate::step::over(&p, &again).await;
+
+    let end = unsent_ready(&p, "unsent-2", NEXT, true).await;
+    for _ in 0..2 {
+        play(&ctx, &end).await;
+        let out = (all(&p, "note.sendback").len(), told(&p).len());
+        assert_eq!(out, (2, 2));
+    }
+    let parts = [
+        "2 times since its last Ready",
+        "override step demo#12 assign",
+    ];
+    no_ready_told(&p, &end, NEXT, &parts);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// #6593: a pass that the bridge matched to no ask is news. Its turn owed no
+/// Ready, so it is repeated and told as any failed turn.
+#[tokio::test]
+async fn a_failed_turn_with_an_unmatched_pass_owed_no_ready() {
+    let (p, _, ctx, back, answering) = mended().await;
+    for n in 1..=2 {
+        let end = unsent_ready(&p, &format!("news-{n}"), MENDED, false).await;
+        play(&ctx, &end).await;
+        let sent = all(&p, "note.sendback");
+        assert_eq!((sent.len(), told(&p).len()), (2, n - 1));
+        let shown = sent[1].body["text"].as_str().unwrap();
+        assert!(shown.starts_with(FAILED) && shown.contains(UNSENT));
+        assert!(shown.ends_with(back.body["text"].as_str().unwrap()));
+        assert!(!shown.contains("no Ready of that head"), "{shown}");
+        if n == 1 {
+            crate::step::over(&p, &sent[1]).await;
+        }
+    }
+    let said = told(&p).pop().unwrap();
+    assert!(reason(&said).contains("for the same reason (2 times)"));
+    assert!(answering.findings().is_empty());
+}
+
+const FAILED: &str = "[coord] A turn of yours failed.";
+/// As Roles states it: with its quotes escaped.
+const LOSS: &str = "Ready refused: \\\"src/a.rs\\\" lost 97 lines from main in merge 97d4ed09 \
+                    (limit 20, first lost main line 1871). If intended, include `Intentional merge \
+                    deletion 97d4ed09 \\\"src/a.rs\\\": REASON` in the Ready body.";
+
+/// The implementor's turn on its newest note ended with this error, at this head
+/// if it states one.
+fn failed_at<'a>(p: &Player, id: &str, head: impl Into<Option<&'a str>>, error: &str) -> Message {
+    let last = notes(p).pop();
+    failed(p, id, |m| {
+        if let Some(note) = last {
+            m.body["notes"] = json!([{"id":note.env.id,"kind":"assign"}]);
+        }
+        match head.into() {
+            Some(head) => m.body["end_head"] = json!(head),
+            None => drop(m.body.as_object_mut().unwrap().remove("end_head")),
+        }
+        m.body["error"] = json!(error);
+        m.body["ending"] = json!({"kind":"crashed","why":error});
+    })
+}
+
+/// #6593: Roles refused the Ready once the turn was over, so only the next
+/// request can tell the worker. The same refusal at the same head is told.
+#[tokio::test]
+async fn a_refused_ready_begins_the_next_request_and_the_second_one_is_told() {
+    use crate::step::{assign, over, request, set_aside, take};
+    let (mut p, unit, ctx) = coding().await;
+    let text = |m: &Message| m.body["text"].as_str().unwrap().to_owned();
+    let first = failed_at(&p, "loss-1", MENDED, LOSS);
+    for _ in 0..2 {
+        play(&ctx, &first).await;
+        assert_eq!((notes(&p).len(), told(&p).len()), (1, 0));
+    }
+    let shown = text(&notes(&p)[0]);
+    assert!(shown.starts_with(FAILED), "{shown}");
+    assert_eq!(shown.matches(&format!("\n> {LOSS}\n")).count(), 1);
+    assert!(shown.ends_with("\n\n[coord] Assign demo#12"), "{shown}");
+
+    let second = failed_at(&p, "loss-2", MENDED, LOSS);
+    for _ in 0..2 {
+        play(&ctx, &second).await;
+        assert_eq!((notes(&p).len(), told(&p).len()), (1, 1));
+    }
+    let said = told(&p).remove(0);
+    assert_eq!(said.body["rule"], "turn-failed");
+    assert_eq!(said.body["to"], "controller");
+    for part in [
+        "for the same reason (2 times)",
+        "lost 97 lines from main in merge 97d4ed09",
+        "override step demo#12 assign",
+    ] {
+        assert!(reason(&said).contains(part), "{part}: {}", reason(&said));
+    }
+
+    // An assign by the operator says it as well.
+    over(&p, &notes(&p)[0]).await;
+    let mut ask = request("ov-1", 12, assign());
+    ask.body["item"]["repo"] = json!("demo");
+    set_aside(take(&ctx, &ask).await);
+    let sent = notes(&p);
+    assert_eq!(sent.len(), 2);
+    let shown = text(&sent[1]);
+    assert!(shown.starts_with(FAILED) && shown.contains(LOSS));
+    assert!(shown.contains("by the operator's word"), "{shown}");
+    over(&p, &sent[1]).await;
+    play(&ctx, &failed_at(&p, "loss-3", MENDED, LOSS)).await;
+    assert_eq!((notes(&p).len(), told(&p).len()), (2, 2));
+
+    // After a clean turn it is no longer said.
+    play(&ctx, &turn(&p, "ended", "clean-1", |_| ())).await;
+    play(&ctx, &crashed(&p, "bare")).await;
+    let sent = notes(&p);
+    assert_eq!(sent.len(), 3);
+    assert!(text(&sent[2]).starts_with("[coord] Assign demo#12, by"));
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn the_same_error_at_another_head_is_run_again() {
+    let (p, _, ctx) = coding().await;
+    for (n, head) in [(1, HEAD), (2, MENDED)] {
+        play(&ctx, &failed_at(&p, &format!("loss-{n}"), head, LOSS)).await;
+        assert_eq!((notes(&p).len(), told(&p).len()), (n, 0));
+    }
+    // The second one's error took the place of the first.
+    let shown = notes(&p).pop().unwrap();
+    let shown = shown.body["text"].as_str().unwrap();
+    assert_eq!(shown.matches(FAILED).count(), 1, "{shown}");
+}
+
+/// Nothing says that two turns with no stated head ended at the same one.
+#[tokio::test]
+async fn the_same_error_at_no_stated_head_is_run_again() {
+    let (p, _, ctx) = coding().await;
+    for n in 1..=3 {
+        play(&ctx, &failed_at(&p, &format!("loss-{n}"), None, LOSS)).await;
+        assert_eq!((notes(&p).len(), told(&p).len()), (n, 0));
+    }
+}
+
+/// A failed build of this run is with the author.
+async fn failed_build(p: &Player, run: &str) -> Value {
+    let seat = serde_json::from_value::<Seat>(worker().unwrap()).unwrap();
+    let mut result = event("roles/note.build.v1.examples/ok/fail-with-excerpts", 0);
+    result.body["id"] = json!(run);
+    let note = format!("build-{run}");
+    let about = result.env.about.unwrap();
+    let draft = Draft::new("note.build", result.body);
+    let draft = draft.id(note.clone()).about(about);
+    let builder = p.connect("builder.lab1");
+    let sent = builder.send_note_to(&seat, draft).await.unwrap();
+    json!({"id":note,"seq":sent.place.seq,"kind":"build","from":"builder"})
+}
+
+/// Roles sends the Ready that it kept only for the same request, unchanged
+/// (#4258): also where the request has a log, or the turn took in a new one.
+#[tokio::test]
+async fn a_held_up_commit_repeats_the_request_unchanged() {
+    let error = "no commit: a git (pid 7) is running in the checkout, and the wait for it \
+                 is over: [roles] checkout_git is 5s";
+    for logged in [false, true] {
+        let (p, _, ctx) = coding().await;
+        let first = if logged {
+            let row = failed_build(&p, "20261127-083000-3fa9c1").await;
+            failed(&p, "bare", |m| m.body["notes"] = json!([row]))
+        } else {
+            crashed(&p, "bare")
+        };
+        play(&ctx, &first).await;
+        let before = notes(&p).pop().unwrap();
+        let text = before.body["text"].as_str().unwrap();
+        assert_eq!(text.contains("untrusted log excerpt"), logged, "{text}");
+
+        let row = failed_build(&p, "20261127-093000-3fa9c2").await;
+        let end = failed(&p, "held-1", |m| {
+            m.body["notes"] = json!([{"id":before.env.id,"kind":"assign"}, row]);
+            m.body["error"] = json!(error);
+        });
+        play(&ctx, &end).await;
+        let sent = notes(&p);
+        assert_eq!((sent.len(), told(&p).len()), (2, 0), "{logged}");
+        assert_eq!(sent[1].body, before.body, "{logged}");
+    }
+}
+
+/// The author ran out of allowance on this send-back, and the mix has another
+/// account for it.
+async fn spent_on_findings() -> (Player, UnitToml, Ctx, Message) {
+    let (p, unit, ctx, first) = quota::reviewing(false).await;
+    quota::offered(&p, &["claude-a", "claude-b"]).await;
+    let mut finding = receipt(&first, 0, NEON, "findings");
+    finding.env.id = "finding-1".into();
+    inject(&p, &mut finding);
+    {
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &finding).await;
+        assert!(answering.findings().is_empty());
+    }
+    let back = all(&p, "note.sendback").pop().unwrap();
+    let end = failed(&p, "quota-1", |m| {
+        quota::on_quota(m, "claude-a");
+        m.body["notes"] = json!([{"id":back.env.id,"kind":"sendback"}]);
+    });
+    (p, unit, ctx, end)
+}
+
+/// The review of NEXT is asked for, and this many send-backs are out.
+fn next_is_reviewed(p: &Player, backs: usize) {
+    let sent = asks(p);
+    assert_eq!((sent.len(), all(p, "note.sendback").len()), (2, backs));
+    let about = sent[1].env.about.as_ref().unwrap();
+    assert_eq!(about.head.as_deref(), Some(NEXT));
+    // The bind stands, and is on record once.
+    let mut steps = decisions(p, "assign");
+    steps.retain(|m| m.body["rule"] == "allowance-spent");
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].body["binding"]["account"], "claude-b");
+}
+
+/// #6593: a newer head became Ready while the bind of the repeat had no answer.
+#[tokio::test]
+async fn a_ready_of_a_new_head_takes_the_place_of_a_repeat_whose_bind_is_open() {
+    let (p, unit, ctx, end) = spent_on_findings().await;
+    let silent = with_silence(service(), &p, &ctx, &end, "host-a").await;
+    assert_eq!(silent, Handled::Done);
+    let open = quota::binds(&p).pop().unwrap();
+    assert_eq!(open.body["account"], "claude-b");
+    // Each event of the task asks for the bind again.
+    in_silence(&p, "host-a", next_head(&p, &ctx, Some(next_writer()))).await;
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.remove(0);
+    let answering = p.answer_requests(&unit).await;
+    for _ in 0..2 {
+        play(&ctx, &due).await;
+        next_is_reviewed(&p, 1);
+    }
+    assert!(answering.findings().is_empty());
+}
+
+/// #6593: the repeat was out already, and only the word of it was lost.
+#[tokio::test]
+async fn a_repeat_that_is_out_is_finished_and_the_new_head_is_reviewed() {
+    let (p, unit, ctx, end) = spent_on_findings().await;
+    let answering = p.answer_requests(&unit).await;
+    stopped(&p, &ctx, &end, "inbox-ack", 0).await;
+    assert_eq!(all(&p, "note.sendback").len(), 2);
+    next_head(&p, &ctx, Some(next_writer())).await;
+    next_is_reviewed(&p, 2);
+    assert!(answering.findings().is_empty());
+}
+
+/// #6593: a repeat that waits is not sent once a newer head is Ready.
+#[tokio::test]
+async fn a_ready_of_a_new_head_takes_the_place_of_a_waiting_repeat() {
+    let (p, unit, ctx, first) = quota::reviewing(false).await;
+    let answering = p.answer_requests(&unit).await;
+    let mut finding = receipt(&first, 0, NEON, "findings");
+    finding.env.id = "finding-1".into();
+    inject(&p, &mut finding);
+    play(&ctx, &finding).await;
+    let back = all(&p, "note.sendback").pop().unwrap();
+    let end = turn(&p, "ended", "busy-back", |m| {
+        in_use(m);
+        m.body["notes"] = json!([{"id":back.env.id,"kind":"sendback"}]);
+    });
+    play(&ctx, &end).await;
+    let mut wake = decisions(&p, "park")
+        .into_iter()
+        .find(|m| m.body["rule"] == "not-run")
+        .unwrap();
+    next_head(&p, &ctx, Some(next_writer())).await;
+    assert_eq!(asks(&p).len(), 2, "{:?}", one(&ctx).await.choice);
+
+    p.clock.advance(chrono::Duration::seconds(60));
+    wake.env.id = "busy-back-due".into();
+    wake.body["rule"] = json!("run-again");
+    wake.body["action"] = json!("again");
+    inject(&p, &mut wake);
+    for _ in 0..2 {
+        play(&ctx, &wake).await;
+    }
+    assert_eq!((all(&p, "note.sendback").len(), asks(&p).len()), (1, 2));
+    assert!(answering.findings().is_empty());
 }

@@ -131,9 +131,10 @@ async fn asked(
     memory: &MemoryHub,
     h: &Bus,
     worker: &Worker,
+    seconds: i64,
 ) -> (hgl_ai_kit::Delivery, Message, Reply) {
     let tester = memory.connect("tester");
-    let until = h.clock().now() + chrono::Duration::seconds(60);
+    let until = h.clock().now() + chrono::Duration::seconds(seconds);
     let body = json!({"id":FIRST,"step":STEP,"bytes":"0-6"});
     tokio::spawn(async move {
         let draft = Draft::new("req.builder.artifact", body).id("a");
@@ -151,7 +152,7 @@ async fn a_piece_that_arrives_after_its_short_answer_does_not_replace_it() {
     let (memory, clock, h) = site();
     let root = tempfile::tempdir().unwrap();
     let worker = log_fixture(root.path(), h.as_ref(), b"").await;
-    let (_delivery, m, reply) = asked(&memory, &h, &worker).await;
+    let (_delivery, m, reply) = asked(&memory, &h, &worker, 60).await;
     let held = memory.gate(&format!("answer:{}", m.env.reply.as_ref().unwrap()));
     let mut freed = worker.replies.freed.subscribe();
     let late = async {
@@ -176,7 +177,7 @@ async fn a_piece_whose_reply_was_lost_or_is_gone_is_given_again_under_a_new_id()
         let (memory, clock, h) = site();
         let root = tempfile::tempdir().unwrap();
         let worker = log_fixture(root.path(), h.as_ref(), b"").await;
-        let (delivery, m, reply) = asked(&memory, &h, &worker).await;
+        let (delivery, m, reply) = asked(&memory, &h, &worker, 60).await;
         let subject = m.env.reply.clone().unwrap();
         if gone {
             worker.replies.answer(&h, &m, reply.clone()).await.unwrap();
@@ -198,13 +199,63 @@ async fn a_piece_whose_reply_was_lost_or_is_gone_is_given_again_under_a_new_id()
     }
 }
 
+/// hgl-ai#5911: also after the hub has dropped the short answer, before the wait is over.
+#[tokio::test(start_paused = true)]
+async fn a_taken_piece_that_is_asked_for_again_by_a_redelivery_is_not_given() {
+    let (memory, clock, h) = site();
+    let root = tempfile::tempdir().unwrap();
+    let worker = log_fixture(root.path(), h.as_ref(), b"").await;
+    let tester = memory.connect("tester");
+    let (_delivery, m, reply) = asked(&memory, &h, &worker, 1800).await;
+    worker.replies.answer(&h, &m, reply).await.unwrap();
+    piece(&h, &worker, &tester, "b", Some("a")).await;
+    memory.until(|m| kept(m) == ["b"]).await;
+    for aged_out in [false, true] {
+        if aged_out {
+            clock.advance(chrono::Duration::seconds(600));
+            assert!(memory.take_reply(m.env.reply.as_ref().unwrap()).is_some());
+        }
+        let again = worker.request(h.clone(), &m).await.unwrap();
+        assert_eq!(again.state, State::Refused, "{again:?}");
+        worker.replies.answer(&h, &m, again).await.unwrap();
+        assert!(!kept(&memory).contains(&"a".to_owned()));
+    }
+    piece(&h, &worker, &tester, "c", None).await;
+    assert!(kept(&memory).contains(&"c".to_owned()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_short_answer_that_the_hub_always_refuses_is_given_up() {
+    let (memory, clock, h) = site();
+    let root = tempfile::tempdir().unwrap();
+    let worker = log_fixture(root.path(), h.as_ref(), b"").await;
+    let tries = Arc::new(Mutex::new(0));
+    let counted = tries.clone();
+    let h = Faulty::picked(&h, move |call, id, body| {
+        if (call, id) == ("answer", "a") && body["state"] == "refused" {
+            *counted.lock().unwrap() += 1;
+            return Fault::Invalid;
+        }
+        Fault::No
+    });
+    let tester = memory.connect("tester");
+    piece(&h, &worker, &tester, "a", None).await;
+    let mut freed = worker.replies.freed.subscribe();
+    // Each of these waits for longer than the time between two tries.
+    for id in ["b", "c", "d", "e", "f", "g", "h"] {
+        piece(&h, &worker, &tester, id, None).await;
+        with_time(&clock, freed.changed()).await.unwrap();
+    }
+    assert_eq!(*tries.lock().unwrap(), 5);
+}
+
 /// The hub refuses the first short answer while the piece itself is still on its way.
 #[tokio::test(start_paused = true)]
 async fn a_piece_that_arrives_after_a_refused_short_answer_is_freed_too() {
     let (memory, clock, h) = site();
     let root = tempfile::tempdir().unwrap();
     let worker = log_fixture(root.path(), h.as_ref(), b"").await;
-    let (_delivery, m, reply) = asked(&memory, &h, &worker).await;
+    let (_delivery, m, reply) = asked(&memory, &h, &worker, 60).await;
     let held = memory.gate(&format!("answer:{}", m.env.reply.as_ref().unwrap()));
     let (refused, once) = tokio::sync::oneshot::channel();
     let refused = Mutex::new(Some(refused));
@@ -237,7 +288,7 @@ async fn the_first_answer_to_a_request_for_a_piece_stays() {
     let (memory, _, h) = site();
     let root = tempfile::tempdir().unwrap();
     let worker = log_fixture(root.path(), h.as_ref(), b"").await;
-    let (_delivery, m, reply) = asked(&memory, &h, &worker).await;
+    let (_delivery, m, reply) = asked(&memory, &h, &worker, 60).await;
     worker.replies.answer(&h, &m, reply).await.unwrap();
     let removed = Reply::refused("no artifacts");
     worker.replies.answer(&h, &m, removed).await.unwrap();
@@ -249,7 +300,7 @@ async fn a_late_offer_of_a_file_is_refused() {
     let (memory, clock, h) = site();
     let root = tempfile::tempdir().unwrap();
     let worker = log_fixture(root.path(), h.as_ref(), b"").await;
-    let (_delivery, m, _) = asked(&memory, &h, &worker).await;
+    let (_delivery, m, _) = asked(&memory, &h, &worker, 60).await;
     clock.advance(chrono::Duration::seconds(60));
     let offer = Reply::value(json!({"path":"report","size":6}));
     worker.replies.answer(&h, &m, offer).await.unwrap();

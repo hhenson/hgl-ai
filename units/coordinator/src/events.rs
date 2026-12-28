@@ -870,6 +870,31 @@ pub(crate) struct Resent {
     pub refused: bool,
 }
 
+/// Length of what a note says of a failed turn before its request, in bytes.
+const FAILURE_LEAD: &str = "retry_failure_lead_bytes";
+/// Byte offset of the failed build or test that the text of a repeated note ends with.
+pub(crate) const FAILURE_LOG_OFFSET: &str = "retry_failure_log_offset";
+
+/// Begin the text of this note with `lead`, in place of one that it has.
+pub(crate) fn lead_with(body: &mut Value, lead: Option<&str>) {
+    let size = |v: &Value| v.as_u64().and_then(|n| usize::try_from(n).ok());
+    let Some(text) = body["text"].as_str() else {
+        return;
+    };
+    let old = size(&body[FAILURE_LEAD]).unwrap_or(0);
+    let lead = lead.unwrap_or_default();
+    let text = format!("{lead}{}", text.get(old..).unwrap_or(text));
+    if let Some(log) = size(&body[FAILURE_LOG_OFFSET]) {
+        body[FAILURE_LOG_OFFSET] = json!(log.saturating_sub(old) + lead.len());
+    }
+    body["text"] = json!(text);
+    if !lead.is_empty() {
+        body[FAILURE_LEAD] = json!(lead.len());
+    } else if let Some(body) = body.as_object_mut() {
+        body.remove(FAILURE_LEAD);
+    }
+}
+
 /// The rule of what follows a refused commit.
 pub(crate) const COMMIT_REFUSED: &str = "commit-refused";
 
@@ -928,6 +953,10 @@ pub(crate) struct AskedBy {
     /// step, so that a note which may be out never changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict: Option<Box<crate::refusal::Conflicted>>,
+    /// What the note says first of the worker's failed turn. Saved with the step
+    /// as well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
     /// `--over`: the bridge of the worker's host does not answer, so the bind
     /// is written over the turn, or the owed round end, that is shown there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1003,6 +1032,7 @@ impl AskedBy {
         if let Some(class) = class {
             body["class"] = json!(class);
         }
+        lead_with(&mut body, self.failed.as_deref());
         Draft::new(kind, body)
             .id(format!("assign-{}", self.key()))
             .about(About {

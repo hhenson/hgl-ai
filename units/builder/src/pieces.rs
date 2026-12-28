@@ -60,9 +60,12 @@ impl<T> Recent<T> {
     const MOST: usize = 16;
 
     pub(crate) fn get(&self, id: &str) -> Option<Arc<T>> {
-        let builds = self.0.lock().unwrap();
-        let found = builds.iter().find(|(build, _)| build == id);
-        found.map(|(_, pack)| pack.clone())
+        let mut builds = self.0.lock().unwrap();
+        let at = builds.iter().position(|(build, _)| build == id)?;
+        let found = builds.remove(at)?;
+        let pack = found.1.clone();
+        builds.push_front(found);
+        Some(pack)
     }
 
     pub(crate) fn put(&self, id: &str, pack: Arc<T>) {
@@ -119,6 +122,20 @@ pub(crate) fn masked(source: &str) -> Masked<'_> {
         source,
         sensitive_ranges(&decoded).map(|m| offset(m.start)..offset(m.end)),
     )
+}
+
+#[cfg(test)]
+#[test]
+fn the_builds_asked_for_last_are_kept() {
+    let recent = Recent::default();
+    recent.put("first", Arc::new(0));
+    for n in 1..Recent::<usize>::MOST {
+        recent.put(&n.to_string(), Arc::new(n));
+    }
+    assert_eq!(recent.get("first").as_deref(), Some(&0));
+    recent.put("new", Arc::new(99));
+    assert_eq!(recent.get("first").as_deref(), Some(&0));
+    assert_eq!(recent.get("1"), None);
 }
 
 #[cfg(test)]

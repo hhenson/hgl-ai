@@ -266,6 +266,9 @@ impl Intake {
         let key = format!("{PREFIX}{id}");
         if kind != "req.builder.run" {
             let artifact = kind == "req.builder.artifact";
+            if artifact && let Some(gone) = self.replies.taken(h.as_ref(), m) {
+                return Ok(gone);
+            }
             let row = match self.packs.get(id).filter(|_| artifact) {
                 Some(row) => row,
                 None => {

@@ -70,6 +70,13 @@ pub struct Waits {
     /// look that failed.
     #[serde(with = "text")]
     pub look_retry: Duration,
+    /// Between two looks through the landed artifacts that another builder claimed for this
+    /// one, beside the wake that the other sends.
+    #[serde(with = "text")]
+    pub claim_look: Duration,
+    /// How long such a claim may wait for its build before the log and `health` warn of it.
+    #[serde(with = "text")]
+    pub claim_late: Duration,
     /// How long the copy of an artifact is tried again after a fault of the host. 0: once.
     #[serde(with = "text")]
     pub artifact_copy: Duration,
@@ -109,6 +116,9 @@ impl Default for Waits {
             result_retry: Duration::from_secs(15),
             reply_kept: Duration::from_secs(30),
             look_retry: Duration::from_secs(30),
+            claim_look: Duration::from_secs(120),
+            // A release waits for the builds of its packages first.
+            claim_late: Duration::from_secs(3600),
             artifact_copy: Duration::from_secs(60),
             artifact_retry: Duration::from_secs(5),
             fault_known: Duration::from_secs(7 * 86400),
@@ -146,6 +156,8 @@ impl Waits {
                 "result_retry" => &mut waits.result_retry,
                 "reply_kept" => &mut waits.reply_kept,
                 "look_retry" => &mut waits.look_retry,
+                "claim_look" => &mut waits.claim_look,
+                "claim_late" => &mut waits.claim_late,
                 "artifact_copy" => &mut waits.artifact_copy,
                 "artifact_retry" => &mut waits.artifact_retry,
                 "fault_known" => &mut waits.fault_known,
@@ -188,6 +200,8 @@ impl Waits {
         within("result_retry", self.result_retry, 1, 3600)?;
         within("reply_kept", self.reply_kept, 1, 3600)?;
         within("look_retry", self.look_retry, 1, 3600)?;
+        within("claim_look", self.claim_look, 1, 3600)?;
+        within("claim_late", self.claim_late, 60, 7 * 86400)?;
         within("artifact_copy", self.artifact_copy, 0, 600)?;
         within("artifact_retry", self.artifact_retry, 1, 60)?;
         within("fault_known", self.fault_known, 3600, 90 * 86400)?;
@@ -409,6 +423,14 @@ mod tests {
             (
                 "[builder.waits]\nlook_retry = '0s'\n",
                 "waits.look_retry is not from 1s to 3600s",
+            ),
+            (
+                "[builder.waits]\nclaim_look = '0s'\n",
+                "waits.claim_look is not from 1s to 3600s",
+            ),
+            (
+                "[builder.waits]\nclaim_late = '59s'\n",
+                "waits.claim_late is not from 60s to 604800s",
             ),
             (
                 "[builder.waits]\nartifact_copy = '11m'\n",

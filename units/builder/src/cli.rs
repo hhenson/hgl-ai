@@ -639,12 +639,30 @@ async fn is_retired(h: &dyn Hub, host: &str) -> Result<bool> {
 }
 /// The landed artifact `id` that no builder has taken yet, as `status` and `list` show it.
 fn untaken(id: &str, claim: &Value) -> Value {
+    let host = claim["host"].as_str().unwrap_or("its host");
+    let reason = format!(
+        "waits for the builder of {host}, which has not taken it yet; a release first waits \
+         for its packages"
+    );
     let mut row = json!({"id":id,"purpose":"artifact","status":"queued","host":claim["host"],
-        "reason":"no builder has taken it yet; a release first waits for its packages"});
+        "reason":reason});
     for k in ["repo", "unit", "head", "platform", "arch"] {
         row[k] = claim["asked"]["event"]["body"][k].clone();
     }
     row
+}
+/// The landed artifacts that no builder has taken yet: those that are not in `known`.
+async fn all_untaken(h: &dyn Hub, known: &BTreeSet<String>) -> Result<Vec<Value>> {
+    let mut rows = Vec::new();
+    for name in h.doc_keys(CLAIMS).await? {
+        if let Some(id) = name.strip_prefix(CLAIMS)
+            && !known.contains(id)
+            && let Some(claim) = h.doc_get(&name).await?
+        {
+            rows.push(untaken(id, &claim.value));
+        }
+    }
+    Ok(rows)
 }
 const LIST: &str = "list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] \
     [--host HOST] [--purpose PURPOSE] [--limit N]";
@@ -1078,14 +1096,7 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                     .iter()
                     .filter_map(|r| r["id"].as_str().map(str::to_owned))
                     .collect();
-                for name in h.doc_keys(CLAIMS).await? {
-                    if let Some(id) = name.strip_prefix(CLAIMS)
-                        && !known.contains(id)
-                        && let Some(claim) = h.doc_get(&name).await?
-                    {
-                        rows.push(untaken(id, &claim.value));
-                    }
-                }
+                rows.extend(all_untaken(h, &known).await?);
                 rows.retain(|row| filter.matches(row));
                 rows
             };
@@ -1137,6 +1148,9 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                 _ => return Err(Usage("builder resources [HOST]".into()).into()),
             };
             names.sort();
+            let builds = h.doc_keys(PREFIX).await?;
+            let known = builds.iter().filter_map(|name| name.strip_prefix(PREFIX));
+            let untaken = all_untaken(h, &known.map(str::to_owned).collect()).await?;
             let mut rows = Vec::new();
             for name in names {
                 let doc = h.doc_get(&name).await?;
@@ -1145,6 +1159,12 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                     && let Some(load) = crate::service::resources::load(h, host).await
                 {
                     row["load"] = json!(load);
+                }
+                // They are in no queue of their builder yet.
+                let claimed = untaken.iter().filter(|r| r["host"] == row["host"]).count();
+                if claimed > 0 {
+                    let waiting = row["waiting"].as_u64().unwrap_or(0);
+                    row["waiting"] = json!(waiting + claimed as u64);
                 }
                 rows.push(row);
             }
@@ -1803,6 +1823,21 @@ mod tests {
         assert!(all.text.contains("build-2"));
         assert!(all.text.contains("116G"));
         assert!(all.text.contains("build-3"));
+
+        // hgl-ai#6591: a landed artifact that its builder has not taken waits there too.
+        let claim = json!({"host":"build-3","asked":{"event":{"body":{"repo":"demo"}}}});
+        let id = "20261218-160000-7a6b5c";
+        builder.doc_create(&claim_doc(id), claim).await.unwrap();
+        let more = client(&op, "resources", &[], None).await.unwrap().value;
+        let waiting = |row: &Value| row["waiting"].as_u64().unwrap_or(0);
+        assert_eq!(waiting(&more[0]), waiting(&build_2));
+        assert_eq!(waiting(&more[1]), waiting(&build_3) + 1);
+        builder
+            .doc_create(&format!("{PREFIX}{id}"), json!({"host":"build-3"}))
+            .await
+            .unwrap();
+        let taken = client(&op, "resources", &[], None).await.unwrap().value;
+        assert_eq!(taken, all.value);
 
         let one = client(&op, "resources", &["build-2".into()], None)
             .await

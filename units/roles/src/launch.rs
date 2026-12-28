@@ -652,6 +652,7 @@ pub async fn launch(
     control.heard().await;
     unless_ended(control, run)?;
     idle.give(&mut cmd)?;
+    control.watch = soft_limit::Sample::now();
     let child = cmd.spawn();
     // From here only the run holds its lock.
     drop(cmd);
