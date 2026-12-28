@@ -1853,7 +1853,23 @@ RequiresMountsFor=HOME/.local/share/hgl-v3/nats
 ```
 
 It cannot be on `hgl-v3-nats.service` itself: the installer refuses a hub's service with a
-drop-in, since it could change anything there.
+drop-in, since it could change anything there. Only a CPU weight passes, see below.
+
+## The CPU weight of a service
+
+`install prepare` and `apply` take one kind of drop-in on the hub and on the single services:
+one that sets nothing but `CPUWeight` in `[Service]` (#6636). As the service login, such as in
+`~/.config/systemd/user/hgl-v3-bridge.service.d/weight.conf`:
+
+```ini
+[Service]
+CPUWeight=200
+```
+
+Then `systemctl --user daemon-reload`. The value is 1 to 10000, `idle`, or nothing for the
+default. The directory holds only such `.conf` files, plain ones of the login that nobody else
+can write. A drop-in in any other place is refused, also one that `systemctl --user
+set-property` made. `install pair` takes none on the services of a pair.
 
 ## A service and its pair
 
