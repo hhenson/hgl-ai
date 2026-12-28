@@ -1445,7 +1445,7 @@ pub(super) async fn log_fixture(root: &std::path::Path, h: &dyn Hub, bytes: &[u8
     std::fs::create_dir_all(&artifacts).unwrap();
     std::fs::write(artifacts.join("report"), "report").unwrap();
     std::fs::write(dir.join("check.log"), bytes).unwrap();
-    worker.lane.remember_log(FIRST, &dir, None).unwrap();
+    worker.lane.remember_log(FIRST, &dir).unwrap();
     crate::store::write_final(&dir, &serde_json::from_value(row.clone()).unwrap()).unwrap();
     h.doc_create(&key(FIRST), row).await.unwrap();
     worker
@@ -1817,7 +1817,7 @@ async fn check_salvage(contracts: Contracts, action: &str, decision_first: bool,
     let artifacts = root.join("artifacts").join(FIRST);
     fs::create_dir_all(&artifacts).unwrap();
     let logs = root.join("logs").join(FIRST);
-    builder.jobs.lane.remember_log(FIRST, &logs, None).unwrap();
+    builder.jobs.lane.remember_log(FIRST, &logs).unwrap();
 
     let play = |example: &str| {
         let ex: Value = serde_json::from_str(example).unwrap();

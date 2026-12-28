@@ -1934,7 +1934,7 @@ async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<()> {
     }
     h.publish(draft).await?;
     if judged(r)
-        && r["test"].is_null()
+        && (r["test"].is_null() || r["status"] == "fail")
         && let Some(seat) = seat
     {
         if body["status"] == "fail"

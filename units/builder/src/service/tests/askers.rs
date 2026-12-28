@@ -149,6 +149,7 @@ async fn a_recovered_ready_failure_sends_the_format_diff_to_its_worker() {
         &docs[0],
         json!({
             "status":"fail",
+            "test":{"release":true},
             "steps":steps,
             "errors":[{
                 "step":"fmt", "message":"formatting differs", "count":1, "start":0, "end":header.len()
@@ -167,7 +168,7 @@ async fn a_recovered_ready_failure_sends_the_format_diff_to_its_worker() {
     std::fs::write(dir.join("prior.log"), "output from a passing step").unwrap();
     producer
         .lane
-        .remember_log(id, &dir, checkout.to_str())
+        .remember_log_at(id, &dir, checkout.to_str())
         .unwrap();
 
     let restarted = worker(root.path()).await;

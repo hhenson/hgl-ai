@@ -1705,7 +1705,15 @@ impl Lane {
         file.persist(dir.join(name))?;
         Ok(())
     }
-    pub(crate) fn remember_log(&self, id: &str, path: &Path, checkout: Option<&str>) -> Result<()> {
+    pub fn remember_log(&self, id: &str, path: &Path) -> Result<()> {
+        self.remember_log_at(id, path, None)
+    }
+    pub(crate) fn remember_log_at(
+        &self,
+        id: &str,
+        path: &Path,
+        checkout: Option<&str>,
+    ) -> Result<()> {
         crate::build::check_build_id(id)?;
         let location = LogLocation {
             dir: path.to_owned(),
