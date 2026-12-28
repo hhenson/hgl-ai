@@ -1,0 +1,7 @@
+{
+  "roles": {
+    "rust_test_threads": {
+      "host-1": 0
+    }
+  }
+}

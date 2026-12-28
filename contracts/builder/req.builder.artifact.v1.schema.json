@@ -22,7 +22,7 @@
       "type": "boolean"
     },
     "large": {
-      "description": "With true and an explicit range, the sender also accepts a 512 KiB ceiling in place of 64 KiB. A reader accepts either ceiling on each reply and advances by the bytes received.",
+      "description": "With true and an explicit range, the sender also accepts a higher ceiling in place of 64 KiB: 512 KiB, or (added, hgl-ai#6607) 756 KiB, which as base64 fits a hub message of 1 MiB with the envelope. The range that is asked for bounds the reply, so a reader that asks for 512 KiB never gets more. A reader that asks for more than 512 KiB takes each of the three ceilings on each reply, and a shorter last piece, and advances by the bytes received.",
       "type": "boolean"
     },
     "taken": {
