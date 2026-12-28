@@ -1,5 +1,15 @@
 use super::*;
+use crate::plan::tests::{empty_tree_gate, staged_ask};
 use hgl_ai_kit::{About, hub::memory::MemoryHub};
+
+fn settings(stop_on_failure: bool) -> Settings {
+    serde_json::from_value(json!({
+        "hub":{"url":"nats://hub","credential":"seed"},"landing":"landing.toml",
+        "full_name":"acme/{repo}","forge":{"url":"forge/{repo}"},"mirror":{"url":"mirror/{repo}"},
+        "gate":{"stop_on_failure":stop_on_failure}
+    }))
+    .unwrap()
+}
 
 fn fleet() -> MemoryHub {
     let (bus, _) = MemoryHub::scripted();
@@ -26,38 +36,16 @@ async fn receive(h: &dyn Hub, unit: &str) -> Result<Message> {
 
 #[tokio::test(start_paused = true)]
 async fn failure_before_the_sibling_passes_stops_its_handoff_unless_disabled() -> Result<()> {
-    let ask: LandAsk = serde_json::from_value(json!({"repo":"demo","pr":34,"issue":12,
-        "head":"a".repeat(40),"asked_at":"20261218T000000Z","request":"land-1","revision":1}))?;
-    let staged = Staged {
-        pr: 34,
-        main: "b".repeat(40),
-        head: ask.head.clone(),
-        tree: "c".repeat(40),
-        merge: "d".repeat(40),
-    };
+    let (ask, staged) = staged_ask()?;
+    let asked = plan::Asked::new();
     for stop in [true, false] {
         let bus = fleet();
         let lander = bus.connect("lander");
         let builder = bus.connect("builder.build-a");
         let replacement = bus.connect("builder.build-b");
-        let settings: Settings = serde_json::from_value(json!({
-            "hub":{"url":"nats://hub","credential":"seed"},"landing":"landing.toml",
-            "full_name":"acme/{repo}","forge":{"url":"forge/{repo}"},"mirror":{"url":"mirror/{repo}"},
-            "gate":{"stop_on_failure":stop}
-        }))?;
+        let settings = settings(stop);
         let work = Work::default();
-        let mut gate = plan::Gate {
-            ask: &ask,
-            staged: &staged,
-            unit: "tree",
-            test_recipe: 1,
-            change: None,
-            originals: &[],
-            after: 0,
-            asked: &plan::Asked::new(),
-            past: None,
-            recorded: None,
-        };
+        let mut gate = empty_tree_gate(&ask, &staged, &asked);
         let mut builds = Vec::new();
         for (platform, status) in [("macos-arm64", "fail"), ("linux-x86_64", "running")] {
             let State::Open(draft) = gate.state(&lander, platform).await? else {
@@ -89,7 +77,7 @@ async fn failure_before_the_sibling_passes_stops_its_handoff_unless_disabled() -
         gate.originals = &originals;
         let error = gate.state(&lander, "macos-arm64").await.err().unwrap();
         assert!(error.downcast_ref::<Unmet>().unwrap().gate_failed());
-        let cancel = work.failed(&lander, &gate, "macos-arm64", &settings, false);
+        let cancel = work.failed(&lander, (&gate, &[]), "macos-arm64", &settings, false);
         let reason = "ended: the gate failed on macos-arm64";
         if stop {
             let (stopped, m) = tokio::try_join!(cancel, receive(&replacement, "builder"))?;
@@ -111,6 +99,114 @@ async fn failure_before_the_sibling_passes_stops_its_handoff_unless_disabled() -
             found.map(|d| d.value["reason"].clone()),
             stop.then(|| json!(reason))
         );
+    }
+    Ok(())
+}
+
+/// The builds of each ask come from the held copy, which goes on with what is written later.
+#[tokio::test(start_paused = true)]
+async fn the_recorded_builds_of_each_ask_need_no_listing() -> Result<()> {
+    let (ask, _) = staged_ask()?;
+    let later = LandAsk {
+        asked_at: ask.asked_at + chrono::Duration::seconds(1),
+        ..ask.clone()
+    };
+    let bus = fleet();
+    let lander = bus.connect("lander");
+    let builder = bus.connect("builder.build-a");
+    let record = async |id: &str| {
+        let key = format!("doc.builder.build.{id}");
+        builder.doc_create(&key, json!({"id":id})).await
+    };
+    let listings =
+        ["000000", "000001"].map(|at| bus.gate(&format!("keys:doc.builder.build.20261218-{at}-")));
+    let work = Work::default();
+    let look = async {
+        let [one, two, three] =
+            ["000000-00000a", "000001-00000b", "000001-00000c"].map(|id| format!("20261218-{id}"));
+        record("20261217-235959-ffffff").await?;
+        record(&one).await?;
+        record(&two).await?;
+        let of = |ask| work.recorded_for(&lander, ask);
+        assert_eq!(of(&ask).await?, BTreeSet::from([one.clone()]));
+        assert_eq!(of(&later).await?, BTreeSet::from([two.clone()]));
+        record(&three).await?;
+        assert_eq!(of(&later).await?, BTreeSet::from([two, three]));
+        assert_eq!(of(&ask).await?, BTreeSet::from([one]));
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        () = listings[0].reached() => panic!("a listing for the first ask"),
+        () = listings[1].reached() => panic!("a listing for the later ask"),
+        ended = look => ended,
+    }
+}
+
+/// hgl-ai#5194: gates of an earlier life are of the same entry and visit. The builder has yet
+/// to record some of them.
+#[tokio::test(start_paused = true)]
+async fn a_failure_stops_the_siblings_that_each_life_asked_for() -> Result<()> {
+    let (ask, staged) = staged_ask()?;
+    let above = Staged {
+        main: "e".repeat(40),
+        ..staged.clone()
+    };
+    let other = LandAsk {
+        request: "land-2".into(),
+        ..ask.clone()
+    };
+    let asked = plan::Asked::new();
+    let settings = settings(true);
+    for (stacked, recorded) in [(false, false), (false, true), (true, false), (true, true)] {
+        let bus = fleet();
+        let lander = bus.connect("lander");
+        let builder = bus.connect("builder.build-a");
+        let mut builds = Vec::new();
+        let mut sent = Vec::new();
+        for (ask, staged, life, after, stops) in [
+            (&ask, &staged, None, 0, true),
+            (&ask, &staged, Some(42), 0, true),
+            (&ask, &staged, Some(57), 0, true),
+            // On another base, of another visit and of another entry.
+            (&ask, &above, Some(42), 0, !stacked),
+            (&ask, &staged, Some(42), 9, false),
+            (&other, &staged, Some(42), 0, false),
+        ] {
+            let gate = plan::Gate {
+                life,
+                after,
+                ..empty_tree_gate(ask, staged, &asked)
+            };
+            let State::Open(draft) = gate.state(&lander, "linux-x86_64").await? else {
+                panic!("{life:?} {after}");
+            };
+            sent.push(SentGate::of(ask, &draft)?);
+            let (env, body) = draft.stamp("lander", lander.clock().as_ref());
+            let id = body["id"].as_str().unwrap().to_owned();
+            if recorded {
+                let mut b = body.clone();
+                b["host"] = "build-a".into();
+                b["status"] = "pass".into();
+                b["asked"] = json!({"request":{"env":env,"body":body}});
+                let key = format!("doc.builder.build.{id}");
+                builder.doc_create(&key, b).await?;
+            }
+            builds.push((id, stops));
+        }
+        let gate = plan::Gate {
+            life: Some(57),
+            ..empty_tree_gate(&ask, &staged, &asked)
+        };
+        let work = Work::default();
+        assert!(
+            work.failed(&lander, (&gate, &sent), "macos-arm64", &settings, stacked)
+                .await?
+        );
+        for (n, (id, stops)) in builds.into_iter().enumerate() {
+            let stopped = is_stopped(&lander, &id).await?;
+            assert_eq!(stopped, stops, "{n} stacked={stacked} recorded={recorded}");
+        }
     }
     Ok(())
 }
@@ -165,9 +261,21 @@ async fn another_head_interrupts_the_old_gate_and_ready_but_leaves_manual_work()
             .doc_create(&format!("doc.tester.run.{id}"), run)
             .await?;
     }
+    // hgl-ai#5798: the builder has yet to record all but the first of these.
+    let sent = [(1, 34, &old), (7, 34, &old), (8, 34, &new), (9, 35, &old)].map(|(n, pr, head)| {
+        SentGate {
+            build: format!("20261218-000000-00000{n}"),
+            request: format!("gate-{n}"),
+            pr,
+            head: head.clone(),
+            base: "d".repeat(40),
+            life: None,
+        }
+    });
     let work = Work::default();
     let figures = Figures::default();
-    let cancel = work.replaced(&lander, "demo", 34, (&new, Some(&tip)), &facts, &figures);
+    let own = (new.as_str(), Some(tip.as_str()), &sent[..]);
+    let cancel = work.replaced(&lander, "demo", 34, own, &facts, &figures);
     let (_, b, t) = tokio::try_join!(
         cancel,
         receive(&builder, "builder"),
@@ -182,6 +290,10 @@ async fn another_head_interrupts_the_old_gate_and_ready_but_leaves_manual_work()
         t.body,
         json!({"id":"20261218-010000-000001","reason":reason})
     );
-    assert_eq!(lander.doc_keys("doc.lander.cancel.").await?.len(), 2);
+    assert_eq!(lander.doc_keys("doc.lander.cancel.").await?.len(), 3);
+    // The tester finds this one, however late the builder records and passes the build.
+    let late = "doc.lander.cancel.20261218-000000-000007";
+    let stop = tester.doc_get(late).await?.unwrap();
+    assert_eq!(stop.value["reason"], json!(reason));
     Ok(())
 }

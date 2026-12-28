@@ -1,5 +1,5 @@
 //! Workflow 3. Keep only the bridge's link evidence, never notes or actions.
-use crate::{Rules, Task, worker::valid_family};
+use crate::{Rules, Task, evt::At, worker::valid_family};
 use hgl_ai_kit::{Hub, Message, Seat, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -553,18 +553,18 @@ impl Writers {
         !std::mem::replace(&mut self.conflict, true)
     }
 
-    /// Whether this worker has a folded `started` turn after `trigger`.
+    /// Whether this worker has a folded `started` turn after this place.
     pub(crate) async fn started_after(
         &self,
         hub: &dyn Hub,
         seat: &Value,
-        trigger: u64,
+        place: At,
     ) -> anyhow::Result<bool> {
         for id in self.originals.events.keys() {
             if let Some(m) = hub.fetch(id).await?
-                && m.place.seq > trigger
                 && m.body["phase"] == "started"
                 && m.body["seat"] == *seat
+                && At::read(hub, &m).await?.newer(&place)
             {
                 return Ok(true);
             }

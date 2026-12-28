@@ -49,6 +49,9 @@ pub(in crate::dispatch) struct Failures {
 pub(in crate::dispatch) struct Pause {
     /// The EVT place of the turn's end.
     pub(super) at: u64,
+    /// The EVT that this place is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    at_in: Option<Origin>,
     pub(super) due: Time,
     /// What `why` shows until then. Masked and cut.
     pub(super) why: String,
@@ -189,6 +192,7 @@ impl Handling<'_> {
         worker: &Worker,
     ) -> Result<bool> {
         let at = m.place.seq;
+        let place = At::read(hub, m).await?;
         let last = row.failures.entry(worker.role.clone()).or_default();
         if last.at >= at {
             // Judged before, or the worker has ended a later turn.
@@ -253,6 +257,7 @@ impl Handling<'_> {
             }
             Some(Pause {
                 at,
+                at_in: place.origin,
                 due,
                 why,
                 worker: worker.clone(),
@@ -267,7 +272,7 @@ impl Handling<'_> {
             return Ok(false);
         }
         // A row that was made anew does not know that the controller was told.
-        if hub.fetch(&report::id(&row.task, at)).await?.is_some() {
+        if report::told(hub, &row.task, place).await? {
             return Ok(false);
         }
         let again = if author {
@@ -306,7 +311,8 @@ impl Handling<'_> {
         let Some(next) = row.next_step(hub, worker, b).await? else {
             return Ok(());
         };
-        if hub.fetch(&report::id(&row.task, pause.at)).await?.is_some() {
+        let at = At::of(pause.at, pause.at_in);
+        if report::told(hub, &row.task, at).await? {
             return Ok(());
         }
         let turn = b["id"].as_str().unwrap_or_default();
@@ -319,9 +325,10 @@ impl Handling<'_> {
         let binding = b["binding"].as_u64().unwrap_or_default();
         let of = (binding, Some(turn.to_owned()));
         // Nothing is given up while the repository is not served.
-        let decides = row.stalled(pause.at, worker, of, to, true);
+        let told = (report::id(&row.task, at), at);
+        let decides = row.stalled(told, worker, of, to, true);
         let halted = Halted {
-            trigger: pause.at,
+            at,
             rule: "turn-failed",
             worker: worker.clone(),
             head: None,

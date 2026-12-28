@@ -54,7 +54,13 @@ One loop for each repository of the landing settings, beside the kit's service:
    gates are saved before the next segment and recovered from recorded builds after a stop. The
    request ID follows from the ask, head, visit to that head, `main`, unit,
    platform and any replaced build, so a restart repeats the request instead
-   of adding one. Work is replaced when its own record or that of the work it
+   of adding one. Where an ask of the entry names a `life` of the task, the greatest is in the
+   body of each new request and in both IDs (#5194). A pass counts whatever life it was asked
+   for in, and a failure also stops the work asked for before a later life was named. A wide
+   gate that began in an earlier life has begun: it keeps its order, also after a restart, and
+   `wide.hours` does not hold the later one. A restart finds the retry that the builder took
+   by its record, for each target, and repeats that request.
+   Work is replaced when its own record or that of the work it
    reuses says so. The entry and the lease are checked again before a request. A standing pass
    at the same head is used again, on the same `main` or on a later one
    [where it still counts](#gates-ahead). A failed gate ends the ask while its `main`
@@ -85,7 +91,11 @@ One loop for each repository of the landing settings, beside the kit's service:
    even with `gate.stop_on_failure = false`. The lander saves the first
    reason in `doc.lander.cancel.<build>` before sending `req.builder.cancel`
    and `req.tester.cancel` to the hosts with pending work. A late pass
-   cannot start tests. Manual retries and committed results stand.
+   cannot start tests. That holds too for a build that the builder is still admitting: `sent` in
+   `doc.lander.dispatch` has the ID of each gate build from before its request leaves, also once
+   its ask has left, and each without a record is stopped before the new visit is saved (#5798).
+   A failure stops such builds of its own entry, visit and, on asks ahead, base in the same way.
+   Manual retries and committed results stand.
 5. **Land.** Have the forge read the risk again (below), check the evidence,
    save the attempt, check again, push `main`
    and the mark together, publish `evt.lander.landed`, clear the entry, delete
@@ -117,7 +127,7 @@ request, the older joins it, or is refused where it names another head or task.
 
 `doc.lander.dispatch.<repo>` holds the open asks. A request that no open entry needs
 moves to `doc.lander.spent.<repo>.<id>`: its place, its intake time, the entry that took
-it and a digest. `doc.lander.place.<repo>.<seq>` has the ID that came from a REQ place, and
+it and a digest. The one with the greatest `life` of an open entry stays. `doc.lander.place.<repo>.<seq>` has the ID that came from a REQ place, and
 `doc.lander.newest.<repo>.<pr>` the newest one of a pull request. The fence of a dropped
 head moves to `doc.lander.fence.<repo>.<pr>.<task>.<head>`, and what an override dropped or set
 aside to `doc.lander.dropped.<repo>.<override id>`. A landing marks the fences of its pull
@@ -687,6 +697,7 @@ Several asks have their gates at once, and landings stay one at a time (#4751, `
   one platform is not taken and no work runs on another. So more than the figure
   can be under way for a time once a builder is back. A gate runs once the builder has its
   record: a lost reply or a lower `gates_ahead` costs it no place.
+  An ask that waits for one late platform keeps its order while work runs on another (#5795).
 - **Which asks:** those that lack only their gate, in queue order. One with its pass takes no
   place.
 

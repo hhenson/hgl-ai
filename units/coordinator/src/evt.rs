@@ -7,6 +7,7 @@ use anyhow::Result;
 use futures::{StreamExt, future::BoxFuture};
 use hgl_ai_kit::{EventStep, Hub, Message, Place, Time, hub::EVENTS};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::cmp::Ordering;
 
 /// Whether the EVT that was made at `created` gave this message its place. An
@@ -49,6 +50,21 @@ impl Origin {
         }
     }
 
+    /// Each origin in this record whose EVT is known.
+    pub fn all_in(record: &Value) -> Vec<Self> {
+        match record {
+            Value::Object(fields) => {
+                let own = fields.keys().all(|key| key == "created" || key == "taken");
+                if own && fields.contains_key("created") {
+                    return Self::deserialize(record).into_iter().collect();
+                }
+                fields.values().flat_map(Self::all_in).collect()
+            }
+            Value::Array(items) => items.iter().flat_map(Self::all_in).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Of a place in today's EVT.
     pub async fn today(hub: &dyn Hub) -> Result<Self> {
         Ok(Self::of(hub.stream_state("evt.forge.pr").await?.created))
@@ -57,8 +73,15 @@ impl Origin {
     /// The origin of a saved place with nothing that tells what was there. Past
     /// the end of today's EVT it is of one that has gone. Else it is not known.
     pub async fn past_end(hub: &dyn Hub, seq: u64) -> Result<Option<Self>> {
-        let last = hub.stream_state("evt.forge.pr").await?.last;
-        Ok((seq > last).then_some(Self::GONE))
+        Self::left(hub, seq, None).await
+    }
+
+    /// The same of a place in a record that was `saved` then. All places in one
+    /// from before today's EVT was made are of one that has gone.
+    pub async fn left(hub: &dyn Hub, seq: u64, saved: Option<Time>) -> Result<Option<Self>> {
+        let state = hub.stream_state("evt.forge.pr").await?;
+        let gone = seq > state.last || saved.is_some_and(|at| at < state.created);
+        Ok(gone.then_some(Self::GONE))
     }
 
     /// The origin of a place that an earlier version saved without one. It is
@@ -118,6 +141,21 @@ impl Origin {
         self.created.is_some_and(|created| at >= created)
     }
 
+    /// Whether its EVT is known to be made after this time.
+    pub fn after(&self, at: Time) -> bool {
+        self.created.is_some_and(|created| at < created)
+    }
+
+    /// What tells the IDs of this EVT from those of any other, the same at each
+    /// reading. A redelivery finds by it what was sent. None if nothing tells
+    /// which EVT it is.
+    pub fn mark(&self) -> Option<String> {
+        let at = self.created.or(self.taken)?;
+        // To the nanosecond, as two of them are told apart elsewhere.
+        let (seconds, nanos) = (at.timestamp(), at.timestamp_subsec_nanos());
+        Some(format!("{seconds:x}{nanos:08x}"))
+    }
+
     /// Whether both are known to be of one EVT.
     pub fn same_evt(&self, other: &Self) -> bool {
         self.created.is_some() && self.created == other.created
@@ -155,6 +193,16 @@ pub(crate) struct At {
 }
 
 impl At {
+    /// A place as it is saved, beside its origin.
+    pub fn of(seq: u64, origin: Option<Origin>) -> Self {
+        Self { seq, origin }
+    }
+
+    /// What tells the IDs that are made from this place from those of another EVT.
+    pub fn mark(&self) -> Option<String> {
+        self.origin.and_then(|origin| origin.mark())
+    }
+
     /// The place of this event.
     pub async fn read(hub: &dyn Hub, m: &Message) -> Result<Self> {
         Ok(Self {
@@ -373,6 +421,19 @@ mod tests {
         for other in [at(53, Some(100), Some(110)), gone, at(52, Some(0), None)] {
             assert!(!old.is(&other) && !other.is(&old));
         }
+    }
+
+    #[test]
+    fn the_mark_of_an_evt_is_the_same_at_each_reading_and_no_others() {
+        let mark = |created, taken| at(1, created, taken).origin.unwrap().mark();
+        let fresh = mark(Some(100), Some(110));
+        assert!(fresh.is_some());
+        assert_eq!(fresh, mark(Some(100), None));
+        assert_ne!(fresh, mark(Some(0), Some(50)));
+        assert_ne!(fresh, mark(None, Some(50)));
+        let next = Origin::of(time(100) + chrono::Duration::nanoseconds(1));
+        assert_ne!(fresh, next.mark());
+        assert_eq!(mark(None, None), None);
     }
 
     #[test]

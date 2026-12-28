@@ -158,8 +158,9 @@ impl Handling<'_> {
             refused: true,
         };
         // A row that was made anew does not know that it is out.
+        let place = At::read(hub, m).await?;
         if hub.fetch(&request.id(&row.task)).await?.is_none()
-            && hub.fetch(&report::id(&row.task, at)).await?.is_none()
+            && !report::told(hub, &row.task, place).await?
         {
             row.spent = Some(Box::new(Spent {
                 request,
