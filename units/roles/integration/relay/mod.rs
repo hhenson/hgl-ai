@@ -389,7 +389,7 @@ fn a_worker_reads_a_log_through_its_bridge() {
         let log = r#"{"ok":{"id":"req-1","state":"done","value":{"data":"b2sK"}}}"#;
         // The service refuses a run of another task, and its reason comes back whole.
         let foreign = r#"{"ok":{"id":"req-2","state":"refused","reason":"no run of your task"}}"#;
-        for (kind, target) in [("req.builder.log", "--build"), ("req.tester.log", "--run")] {
+        for kind in ["req.builder.log", "req.tester.log"] {
             for reply in [log, foreign] {
                 let sent = held.ask(send(kind));
                 let taken = held.taken();
@@ -399,59 +399,6 @@ fn a_worker_reads_a_log_through_its_bridge() {
                 assert_eq!(got, format!("{reply}\n"));
                 assert!(!got.contains(TOKEN) && !got.contains(&bridge));
             }
-
-            let args = [
-                "note",
-                "send",
-                "--kind",
-                "need-log",
-                target,
-                "20261218-170511-b07e42",
-                "--step",
-                "unit",
-            ];
-            let call = || {
-                let mut command = Command::new(program());
-                command
-                    .args(args)
-                    .env_clear()
-                    .envs(held.env.lines().filter_map(|line| line.split_once('=')));
-                command
-            };
-            let rejected = call()
-                .env_remove("HGL_AI_RELAY")
-                .arg("--json")
-                .output()
-                .unwrap();
-            let result: Value = serde_json::from_slice(&rejected.stdout).unwrap();
-            assert_eq!(
-                result["error"],
-                "need-log prints the log as text. Omit --json."
-            );
-            let record = json!({"args":args,"exit":rejected.status.code(),"result":result});
-            let errors = check("cmd.roles.note-send.v1", &record);
-            assert!(errors.is_empty(), "{errors:?} {record}");
-
-            let command = call()
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let taken = held.taken();
-            assert_eq!(
-                taken.1["send"],
-                json!({"kind":kind,"body":{"id":"20261218-170511-b07e42","step":"unit"}})
-            );
-            taken.answer(log);
-            let output = command.wait_with_output().unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(
-                String::from_utf8_lossy(&output.stdout).contains("Untrusted log output\n\n    ok")
-            );
         }
     };
     let f = Fixture::implementor();

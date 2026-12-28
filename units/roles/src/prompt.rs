@@ -150,7 +150,6 @@ fn skills(s: &mut String, ready: &Ask, relay: bool, record: &str) {
         concat!(
             "Read the log of a build or a test run\n",
             include_str!("../skills/logs.md"),
-            "- If a named log is all you need and the command above fails, use `hgl-ai note send --kind need-log --build BUILD` or `hgl-ai note send --kind need-log --run RUN`, with `--step STEP` when needed. The command prints the log as text through the task relay. If that also fails, include the refusal or error in your blocked note.\n",
             "Look up and propose issues\n",
             include_str!("../skills/issues.md"),
             include_str!("../skills/issue-show.md")
@@ -1229,7 +1228,7 @@ fn context(j: &Job, limits: &Limits, s: &mut String) {
     }
 }
 
-pub(crate) fn quote_log(text: &str, s: &mut String) {
+fn quote_log(text: &str, s: &mut String) {
     for line in text.lines() {
         if is_plain(line) {
             let _ = writeln!(s, "    {line}");
@@ -1512,6 +1511,7 @@ mod tests {
         }
         // They come before the text that says that there are no others.
         let at = |part: &str| with.find(part).unwrap();
+        assert!(at("Read the failed-step excerpts") < at("hgl-ai build log BUILD"));
         assert!(at("hgl-ai test log") < at("The only helper commands are the ones above"));
         assert!(at("hgl-ai issue new") < at("The only helper commands are the ones above"));
         assert!(!with.contains("neither does any write to the forge"));
