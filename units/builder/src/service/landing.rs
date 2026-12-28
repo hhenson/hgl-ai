@@ -6,6 +6,8 @@ use super::*;
 pub(crate) const CLAIMS: &str = "doc.builder.artifact-owner.";
 pub(super) const WAKE: &str = "doc.builder.artifact-change";
 
+const CLAIMS_CHECK: &str = "artifact claims";
+
 /// The election of a builder for the landed artifact `id`.
 pub(crate) fn claim_doc(id: &str) -> String {
     format!("{CLAIMS}{id}")
@@ -142,41 +144,96 @@ impl Worker {
         }
     }
 
-    /// Whether a landed artifact has stood for this host longer than `waits.claim_late`
-    /// without a build. It reads the hub itself, so it also tells of a look that hangs.
-    pub(super) async fn claims_check(&self, h: &dyn Hub) -> hgl_ai_kit::Check {
+    /// Log each claim of this host that has no build after `waits.claim_late`, once, and keep
+    /// what `health` says of them. It runs beside the looks that take claims and shares no
+    /// copy or lock with them, so it also tells of one that hangs.
+    pub(super) async fn watch_claims(&self, h: &Bus) {
+        if h.host().is_none() {
+            return std::future::pending().await;
+        }
+        let mut told = BTreeSet::new();
+        loop {
+            for id in self.see_claims(h.as_ref(), &mut told).await {
+                tracing::warn!(%id, "a landed artifact for this host has no build after \
+                    builder.waits.claim_late");
+            }
+            let waits = &self.lane.cfg.waits;
+            waits.pause(h.clock().as_ref(), |w| w.claim_look).await;
+        }
+    }
+
+    /// One look of [`Self::watch_claims`]: the claims that are late and not in `told` yet. A
+    /// hub that does not answer is waited for no longer than until the next look is due.
+    pub(super) async fn see_claims(&self, h: &dyn Hub, told: &mut BTreeSet<String>) -> Vec<String> {
         use hgl_ai_kit::Check;
-        const NAME: &str = "artifact claims";
-        let ids = match self.untaken(h).await {
-            Ok(ids) => ids,
-            Err(error) => {
-                let why = format!("not known: {error}");
-                return Check::warn(NAME, why, "check that the hub runs");
+        let waits = &self.lane.cfg.waits;
+        let clock = h.clock();
+        let read = tokio::select! {
+            read = self.waiting_claims(h) => read,
+            () = waits.pause(clock.as_ref(), |w| w.claim_look) => {
+                Err(anyhow::anyhow!("the hub did not answer within builder.waits.claim_look"))
             }
         };
-        let limit = self.lane.cfg.waits.get().claim_late;
-        let now = h.clock().now().naive_utc();
-        let late = |id: &&String| {
-            let asked = id.get(..15).unwrap_or_default();
-            chrono::NaiveDateTime::parse_from_str(asked, "%Y%m%d-%H%M%S")
-                .is_ok_and(|at| (now - at).to_std().is_ok_and(|age| age > limit))
+        let (check, new) = match read {
+            Err(error) => {
+                let why = format!("not known: {error}");
+                let check = Check::warn(CLAIMS_CHECK, why, "check that the hub runs");
+                (check, Vec::new())
+            }
+            Ok((waiting, late)) => {
+                let check = match late.first() {
+                    None => Check::ok(CLAIMS_CHECK, format!("{waiting} not started, none late")),
+                    Some(first) => Check::warn(
+                        CLAIMS_CHECK,
+                        format!(
+                            "{} of {waiting} landed artifacts for this host have no build after \
+                             {}s (builder.waits.claim_late), first {first}",
+                            late.len(),
+                            waits.get().claim_late.as_secs()
+                        ),
+                        "see `hgl-ai build status ID`: a release waits for its packages; else \
+                         read the builder's log",
+                    ),
+                };
+                told.retain(|id| late.contains(id));
+                let new = late.into_iter().filter(|id| told.insert(id.clone()));
+                (check, new.collect())
+            }
         };
-        // The IDs begin with the time of the landing.
-        match ids.iter().filter(late).min() {
-            None => Check::ok(NAME, format!("{} not started yet, none late", ids.len())),
-            Some(first) => Check::warn(
-                NAME,
-                format!(
-                    "{} of {} landed artifacts for this host have no build after {}s \
-                     (builder.waits.claim_late), first {first}",
-                    ids.iter().filter(late).count(),
-                    ids.len(),
-                    limit.as_secs()
-                ),
-                "see `hgl-ai build status ID`: a release waits for its packages; else read the \
-                 builder's log",
-            ),
+        self.claims_seen.send_replace(Some(check));
+        new
+    }
+
+    /// How many claims of this host have no build, and which of them wait for it longer than
+    /// `waits.claim_late`, by the hub's times: a claim that is made or moved now is not late,
+    /// however old its landing is.
+    async fn waiting_claims(&self, h: &dyn Hub) -> Result<(usize, Vec<String>)> {
+        let claims = h.doc_keys(CLAIMS).await?;
+        let builds: BTreeSet<_> = h.doc_keys(PREFIX).await?.into_iter().collect();
+        let here = &self.lane.cfg.host;
+        let mut waiting = Vec::new();
+        for name in &claims {
+            if let Some(id) = name.strip_prefix(CLAIMS)
+                && !builds.contains(&key(id))
+                && let Some(claim) = h.doc_get(name).await?
+                && claim.value["host"] == *here
+            {
+                waiting.push((id.to_owned(), claim.created));
+            }
         }
+        let count = waiting.len();
+        if count > 0 {
+            let now = alive::hub_now(h, here).await?;
+            let limit = self.lane.cfg.waits.get().claim_late;
+            waiting.retain(|(_, since)| (now - *since).to_std().is_ok_and(|age| age > limit));
+        }
+        Ok((count, waiting.into_iter().map(|(id, _)| id).collect()))
+    }
+
+    /// What the last look of [`Self::watch_claims`] found. It asks nothing of the hub.
+    pub(super) fn claims_check(&self) -> hgl_ai_kit::Check {
+        let seen = self.claims_seen.borrow().clone();
+        seen.unwrap_or_else(|| hgl_ai_kit::Check::ok(CLAIMS_CHECK, "not looked at yet"))
     }
 
     /// Each host announces its start before reading the others. Revisions in

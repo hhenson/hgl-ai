@@ -10,19 +10,28 @@ pub(super) fn holds() -> chrono::Duration {
 
 /// The builder of host-b, on Linux too. Its peer host-a is only in the host file.
 pub(super) async fn live(site: &Site) -> Worker {
+    live_among(site, &[LINUX]).await
+}
+
+/// The builder of `site`, on Linux as its `peers` are. A scripted one stays that.
+pub(super) async fn live_among(site: &Site, peers: &[&str]) -> Worker {
     let mut cfg = site.worker.lane.cfg.clone();
-    let peer = cfg.peers.get_mut(LINUX).unwrap();
-    peer.platform = Platform::Linux;
-    peer.arch = "x86_64".into();
+    let mut like = cfg.peers.pop_first().unwrap().1;
+    like.platform = Platform::Linux;
+    like.arch = "x86_64".into();
+    let peers = peers.iter().map(|peer| (peer.to_string(), like.clone()));
+    cfg.peers = peers.collect();
     let mut lane = Lane::for_shell(cfg).await.unwrap();
-    lane.exec = Arc::new(
-        Local::new(
-            lane.cfg.root.clone(),
-            Default::default(),
-            Default::default(),
-        )
-        .on_platform(Platform::Linux),
-    );
+    if lane.cfg.script.is_none() {
+        lane.exec = Arc::new(
+            Local::new(
+                lane.cfg.root.clone(),
+                Default::default(),
+                Default::default(),
+            )
+            .on_platform(Platform::Linux),
+        );
+    }
     lane.arch = "x86_64".into();
     Worker::new(lane)
 }

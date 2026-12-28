@@ -767,6 +767,7 @@ impl Worker {
                 result = worker.follow_beside(&h, beside) => result,
                 () = waits => unreachable!("the waits are read for ever"),
                 () = worker.look_at_claims(&h) => unreachable!("the claims are looked at for ever"),
+                () = worker.watch_claims(&h) => unreachable!("their ages are watched for ever"),
                 () = kept => unreachable!("the kept checkouts are retried for ever"),
                 () = worker.tell_faults(h.as_ref()) => unreachable!("faults are told for ever"),
                 () = worker.follow_kept() => unreachable!("the kept commands are followed for ever"),

@@ -322,7 +322,7 @@ impl Unit for Builder {
         } else {
             let mut checks = vec![Check::ok("executor", &lane.cfg.host)];
             if ctx.hub.host().is_some() {
-                checks.push(self.jobs.claims_check(ctx.hub.as_ref()).await);
+                checks.push(self.jobs.claims_check());
             }
             checks
         }
@@ -439,6 +439,8 @@ pub struct Worker {
     reserved: Arc<Mutex<BTreeMap<String, queue::Hold>>>,
     replies: Arc<replies::Replies>,
     unsubmitted: Arc<Mutex<BTreeSet<String>>>,
+    /// What the last look at the ages of the claims found.
+    claims_seen: Arc<tokio::sync::watch::Sender<Option<hgl_ai_kit::Check>>>,
     retry_landing: Arc<tokio::sync::Notify>,
     /// A build has met a fault of main to tell.
     faults: Arc<tokio::sync::Notify>,
@@ -497,6 +499,7 @@ impl Worker {
             reserved: Default::default(),
             replies: Default::default(),
             unsubmitted: Default::default(),
+            claims_seen: Default::default(),
             retry_landing: Default::default(),
             faults: Default::default(),
             cleanup: Default::default(),

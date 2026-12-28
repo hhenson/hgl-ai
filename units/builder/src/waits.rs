@@ -68,7 +68,7 @@ pub struct Waits {
     /// one, beside the wake that the other sends.
     #[serde(with = "text")]
     pub claim_look: Duration,
-    /// How long such an artifact may stand without a build before `health` warns of it.
+    /// How long such a claim may wait for its build before the log and `health` warn of it.
     #[serde(with = "text")]
     pub claim_late: Duration,
     /// How long the copy of an artifact is tried again after a fault of the host. 0: once.
