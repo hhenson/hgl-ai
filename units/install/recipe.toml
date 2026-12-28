@@ -6,7 +6,7 @@ unit = "install"
 
 [[step]]
 name = "fmt"
-run = "cargo fmt --check"
+run = "cargo fmt --check && rustfmt --edition 2024 --check src/main.rs"
 needs = ["tool:cargo"]
 time = "5m"
 
