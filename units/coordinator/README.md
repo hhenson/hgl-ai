@@ -435,8 +435,8 @@ A seat with `seat_failure_threshold` failed or preparation-failed turns in a
 row raises one operator notice (default 3). The notice names the count, first
 failure time and latest reason. A clean turn ends the series and reports
 recovery if it was announced. Account allowance ends leave the series alone.
-The threshold is in `[coordinator.tuning]`. The notices use the `alert` action
-of `evt.coordinator.decision`.
+The threshold is in `[coordinator.tuning]`. The notices use the `escalate` action
+of `evt.coordinator.decision`, which the default urgent rules forward to the operator.
 
 ## Triage passes
 

@@ -770,7 +770,14 @@ impl Rig {
             .stored()
             .into_iter()
             .map(|s| s.decode().unwrap())
-            .filter(|m| m.env.kind == "evt.coordinator.decision" && m.body["action"] == "alert")
+            .filter(|m| {
+                m.env.kind == "evt.coordinator.decision"
+                    && m.body["action"] == "escalate"
+                    && matches!(
+                        m.body["rule"].as_str(),
+                        Some("seat-failures" | "seat-recovered")
+                    )
+            })
             .collect()
     }
 
@@ -1546,12 +1553,17 @@ async fn a_failed_pass_waits_then_retries_once() {
 
     let mut watch = Box::pin(hgl_ai_coordinator::watch_retries(r.ctx.hub.clone()));
     assert!(futures::poll!(&mut watch).is_pending());
-    r.p.clock.advance(chrono::Duration::minutes(8));
+    r.p.clock.advance(chrono::Duration::minutes(7));
     assert!(futures::poll!(&mut watch).is_pending());
     assert!(r.retry_wakes().is_empty());
     assert_eq!(r.notes().len(), 1);
 
+    r.p.hub.cut("evt.coordinator.decision", 0);
     r.p.clock.advance(chrono::Duration::minutes(1));
+    assert!(futures::poll!(&mut watch).is_pending());
+    assert!(r.retry_wakes().is_empty());
+
+    r.p.clock.advance(chrono::Duration::seconds(5));
     assert!(futures::poll!(&mut watch).is_pending());
     let wake = r.retry_wakes().remove(0);
     // Use the actual decision and its EVT place.

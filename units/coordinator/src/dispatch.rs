@@ -47,6 +47,22 @@ pub use triage::watch_retries;
 pub(crate) const KEY: &str = "doc.coordinator.pool";
 pub(crate) const RULES: &str = "doc.rules.rules";
 
+/// Publish saved transitions under their original IDs, then commit the cleared outbox.
+async fn publish_pending(
+    hub: &dyn Hub,
+    key: &str,
+    revision: Option<Revision>,
+    pending: impl IntoIterator<Item = hgl_ai_kit::Draft>,
+    cleared: Value,
+) -> Result<Revision> {
+    for draft in pending {
+        if routing::published(hub, &draft, None).await?.is_none() {
+            hub.publish(draft).await?;
+        }
+    }
+    crate::evidence::save(hub, key, revision, cleared).await
+}
+
 /// What others say of a task. The rules, the readings of accounts and the
 /// coordinator's own decisions are of none.
 const TASK_EVENTS: [&str; 16] = [

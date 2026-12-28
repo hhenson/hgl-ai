@@ -35,11 +35,9 @@ impl Handling<'_> {
             "doc.coordinator.seat-failures.{}",
             seat.key().map_err(anyhow::Error::msg)?
         );
-        let (mut series, mut revision) = match hub.doc_get(&key).await? {
-            Some(doc) => (
-                serde_json::from_value::<Series>(doc.value)?,
-                Some(doc.revision),
-            ),
+        let (mut series, mut revision) = match crate::evidence::recover::<Series>(hub, &key).await?
+        {
+            Some((series, revision)) => (series, Some(revision)),
             None => (Series::default(), None),
         };
         if series.pending.is_some() {
@@ -62,18 +60,16 @@ impl Handling<'_> {
             {
                 let digest = Sha256::digest(m.env.id.as_bytes());
                 let opening = format!("seat-failures-{digest:x}");
-                let reason = [
-                    &b["ending"]["why"],
-                    &b["ending"]["reason"],
-                    &b["error"],
-                    &b["ending"]["kind"],
-                    &b["outcome"],
-                ]
-                .into_iter()
-                .filter_map(Value::as_str)
-                .find(|s| !s.trim().is_empty())
-                .unwrap_or("turn failed");
-                let reason = crate::redact::single_line(reason, 512);
+                let reason = match routing::failed::reason(b) {
+                    Some(("limit", limit)) => format!("{limit} limit"),
+                    Some((_, text)) => text.to_owned(),
+                    None => b["ending"]["kind"]
+                        .as_str()
+                        .or_else(|| b["outcome"].as_str())
+                        .unwrap_or("turn failed")
+                        .to_owned(),
+                };
+                let reason = crate::redact::single_line(&reason, 512);
                 let name = seat.written();
                 let line = format!(
                     "{name} failed {} turns since {since}: {reason}",
@@ -93,7 +89,7 @@ impl Handling<'_> {
             series.count = 0;
             series.since = None;
         }
-        let revision = save(hub, &key, revision, &series).await?;
+        let revision = crate::evidence::save(hub, &key, revision, json!(series)).await?;
         if series.pending.is_some() {
             flush(hub, &key, &mut series, Some(revision)).await?;
         }
@@ -102,7 +98,7 @@ impl Handling<'_> {
 }
 
 fn notice(m: &Message, rule: &str, reason: String) -> Value {
-    json!({"trigger":m.place.seq,"rule":rule,"action":"alert","state":"applied",
+    json!({"trigger":m.place.seq,"rule":rule,"action":"escalate","state":"applied",
         "to":null,"candidates":[],"reason":reason})
 }
 
@@ -112,29 +108,10 @@ async fn flush(
     series: &mut Series,
     revision: Option<Revision>,
 ) -> Result<Revision> {
-    if let Some((id, body)) = series.pending.take() {
-        let draft = Draft::new("evt.coordinator.decision", body.clone())
-            .v(2)
-            .id(id);
-        if routing::published(hub, &draft, None).await?.is_none() {
-            hub.publish(draft).await?;
-            if let Some(line) = body["reason"].as_str() {
-                eprintln!("coordinator: {line}");
-            }
-        }
-    }
-    save(hub, key, revision, series).await
-}
-
-async fn save(
-    hub: &dyn Hub,
-    key: &str,
-    revision: Option<Revision>,
-    series: &Series,
-) -> Result<Revision> {
-    let value = serde_json::to_value(series)?;
-    Ok(match revision {
-        Some(rev) => hub.doc_update(key, value, rev).await?,
-        None => hub.doc_create(key, value).await?,
-    })
+    let pending = series
+        .pending
+        .take()
+        .into_iter()
+        .map(|(id, body)| Draft::new("evt.coordinator.decision", body).v(2).id(id));
+    super::publish_pending(hub, key, revision, pending, json!(series)).await
 }

@@ -506,7 +506,11 @@ impl Handling<'_> {
             }
             if pass.ended.is_none() {
                 if super::seat_failures::failed(&m.body) && pass.retry_of.is_none() {
-                    let at = m.env.time
+                    let ended = m.body["ended_at"]
+                        .as_str()
+                        .and_then(parse_stamp)
+                        .unwrap_or(m.env.time);
+                    let at = ended
                         + chrono::Duration::seconds(self.tuning.get().triage_retry_seconds as i64);
                     pass.retry_at = Some(utc_stamp(at));
                 }
@@ -643,14 +647,27 @@ impl Handling<'_> {
 }
 
 /// Wake due retries through the normal EVT consumer, which owns pass writes.
-pub async fn watch_retries(hub: std::sync::Arc<dyn Hub>) -> Result<()> {
+pub async fn watch_retries(hub: std::sync::Arc<dyn Hub>) -> std::convert::Infallible {
+    let clock = hub.clock();
+    loop {
+        if let Err(error) = follow_retries(hub.as_ref()).await {
+            let why = crate::redact::single_line(&format!("{error:#}"), 512);
+            eprintln!("coordinator: triage retry watch failed: {why}");
+        }
+        clock
+            .until(clock.now() + chrono::Duration::seconds(5))
+            .await;
+    }
+}
+
+async fn follow_retries(hub: &dyn Hub) -> Result<()> {
     let mut changes = hub.doc_watch_all(DOCS).await?;
     let clock = hub.clock();
     let mut sent = BTreeSet::new();
     loop {
         let mut next: Option<hgl_ai_kit::clock::Time> = None;
         let mut current = BTreeSet::new();
-        for (passes, _) in Passes::all(hub.as_ref()).await? {
+        for (passes, _) in Passes::all(hub).await? {
             let Some(pass) = passes.pass.as_ref() else {
                 continue;
             };
@@ -672,10 +689,7 @@ pub async fn watch_retries(hub: std::sync::Arc<dyn Hub>) -> Result<()> {
                         repo: Some(passes.repo),
                         ..About::default()
                     });
-                if routing::published(hub.as_ref(), &draft, None)
-                    .await?
-                    .is_none()
-                {
+                if routing::published(hub, &draft, None).await?.is_none() {
                     hub.publish(draft).await?;
                 }
                 current.insert(id);
