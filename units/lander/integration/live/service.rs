@@ -617,10 +617,16 @@ async fn play_gate(
         let id = m.body["id"].as_str().unwrap().to_owned();
         let mut reply = Reply::accepted();
         reply.value = Some(json!({"id":id}));
-        let known = builder
-            .doc_get(&format!("doc.builder.build.{id}"))
-            .await?
-            .is_some();
+        let known = builder.doc_get(&format!("doc.builder.build.{id}")).await?;
+        // As the builder does: a taken ID stays with the work that has it.
+        let taken = |doc: &hgl_ai_kit::hub::Doc| doc.value["asked"]["request"]["body"] != m.body;
+        if known.as_ref().is_some_and(taken) {
+            let body = Reply::refused("build id is already taken").body(&m.env.id);
+            builder.answer(&m, body).await?;
+            delivery.ack().await?;
+            continue;
+        }
+        let known = known.is_some();
         let slow = match work {
             Work::Queued => true,
             Work::LateMacOnce => m.body["platform"] == "linux",
