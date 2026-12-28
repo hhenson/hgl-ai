@@ -8,6 +8,29 @@ use crate::config::Peer;
 use std::collections::BTreeMap;
 
 impl Worker {
+    pub(super) async fn placed_build(&self, h: &dyn Hub, r: &Value) -> Result<Option<Value>> {
+        if !plan::ready_release(r) {
+            return Ok(None);
+        }
+        let name = format!("{}{}", lane::BUILDS, field(r, "build")?);
+        let Some(build) = h.doc_get(&name).await? else {
+            return Ok(None);
+        };
+        if !plan::placed_ready(r, &build.value) {
+            return Ok(None);
+        }
+        self.lane.check_build(&name, &build.value)?;
+        Ok(Some(build.value))
+    }
+
+    pub(super) async fn check_repeat(&self, h: &dyn Hub, r: &Value) -> Result<()> {
+        ensure!(r["ready_rebuild"] != true, "Ready fenced for rebuild");
+        if let Some(build) = self.placed_build(h, r).await? {
+            self.lane.check_placement(r, &build)?;
+            self.lane.in_force(h, &build).await?;
+        }
+        Ok(())
+    }
     /// Runs are found by the host that they name, so it has to be the one
     /// that the hub proves.
     pub(crate) fn check_identity(&self, h: &dyn Hub) -> Result<()> {
@@ -143,6 +166,12 @@ impl Worker {
             }
             "req.tester.again" => {
                 let old = get(h, id).await?.value;
+                if old["ready_rebuild"] == true {
+                    return Ok(None);
+                }
+                if let Some(build) = self.placed_build(h, &old).await? {
+                    return Ok(installed(&build));
+                }
                 match installed(&old) {
                     Some(host) if self.runs_on(h, &host, &old) => Ok(Some(host)),
                     // No tester could run it then, or its tester is gone.

@@ -149,6 +149,7 @@ impl Worker {
             "req.tester.run" => plan::request(h, &self.lane, m).await?,
             "req.tester.again" => {
                 let old = get(h, field(&m.body, "id")?).await?.value;
+                self.check_repeat(h, &old).await?;
                 let leader = get(h, work(&old)).await?;
                 ensure!(
                     !pending(&old) && (!judged(&old) || leader.value["replaced"].is_object()),

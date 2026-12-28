@@ -122,6 +122,7 @@ pub(crate) fn way_out(r: &Value) -> Option<String> {
         }
         "running" => format!("{over} end {id} --reason TEXT"),
         _ if r["kind"] == "rehearsal" => return None,
+        "not-run" if r["ready_rebuild"] == true => return None,
         "not-run" => format!("hgl-ai test again {id}"),
         _ if r["replaced"].is_object() => format!("hgl-ai test again {id}"),
         "fail" if r["kind"] == "release" => format!("{over} fresh {id} --reason TEXT"),
@@ -1243,6 +1244,7 @@ impl Worker {
             "different build"
         );
         lane::check_version(r, &b)?;
+        self.lane.check_placement(r, &b)?;
         crate::asker::check_build(r, &b)?;
         self.lane.in_force(h, &b).await?;
         Ok(b)
@@ -2048,6 +2050,7 @@ impl Worker {
                 change.after = Some(ended.value)
             }
             "fresh" => {
+                self.check_repeat(h.as_ref(), &d.value).await?;
                 ensure!(
                     !gone || self.lane.here.runs(&d.value),
                     "tester {} does not run these artifacts: name one that does with --host",
@@ -2063,7 +2066,12 @@ impl Worker {
     /// A run for a role names it from its start to its end. So the builder's
     /// record must show that role's request first: without one there is no
     /// run, and nobody is told of any.
-    async fn check_asked(&self, h: &dyn Hub, r: &Value, asker: &crate::asker::Asker) -> Result<()> {
+    async fn check_asked(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        asker: &crate::asker::Asker,
+    ) -> Result<bool> {
         let name = format!("{}{}", lane::BUILDS, field(r, "build")?);
         // One read for each delivery. The kit gives the event again after an
         // unreachable hub, and takes requests until then.
@@ -2072,22 +2080,36 @@ impl Worker {
         if let Some(why) = self.lane.judge_build(&name, &doc.value) {
             return Err(Refusal(why).into());
         }
-        crate::asker::check_build_with_asker(r, &doc.value, Some(asker)).map_err(refusal)
+        crate::asker::check_build_with_asker(r, &doc.value, Some(asker)).map_err(refusal)?;
+        let placed = plan::placed_ready(r, &doc.value);
+        if placed {
+            lane::check_ready_build(r, &doc.value).map_err(refusal)?;
+        }
+        Ok(placed)
     }
     async fn handle(&self, h: &dyn Hub, m: &Message) -> Result<()> {
         let b = &m.body;
         match m.env.kind.as_str() {
             "evt.builder.built" if b["status"] == "pass" && b["test"].is_object() => {
-                // Each eligible tester gets the event. The first create fixes its owner.
-                if !self.claims(h, b) {
+                // Even a peer on another platform must be able to record a
+                // placed Ready if the chosen tester never saw the event.
+                let claims = self.claims(h, b);
+                if !claims && b["purpose"] != "ready" {
                     return Ok(());
                 }
                 let id = next_id(m, field(b, "id")?);
-                let r = plan::event(h, &self.lane.cfg.host, &id, m, b).map_err(refusal)?;
+                let mut r = plan::event(h, &self.lane.cfg.host, &id, m, b).map_err(refusal)?;
                 // No later try would make room for a result.
-                let (run_id, asker) = Self::check_submission(&r).map_err(refusal)?;
-                if let Some(asker) = &asker {
-                    self.check_asked(h, &r, asker).await?;
+                let (_, asker) = Self::check_submission(&r).map_err(refusal)?;
+                if let Some(asker) = &asker
+                    && self.check_asked(h, &r, asker).await?
+                {
+                    r["host"] = r["builder"].clone();
+                    self.queue_checked(h, &r, &id, true).await?;
+                    return Ok(());
+                }
+                if !claims {
+                    return Ok(());
                 }
                 // `unskip` gives the event once, so a lost answer is no refusal.
                 retry_unreachable(h, &id, || self.note_gate(h, &r)).await?;
@@ -2097,7 +2119,7 @@ impl Worker {
                 {
                     Self::check_replay(&saved.value, &r)?;
                 } else {
-                    self.queue_checked(h, &r, run_id, true).await?;
+                    self.queue_checked(h, &r, &id, true).await?;
                 }
                 retry_unreachable(h, &id, || self.drop_replaced(h, &r)).await?;
             }
