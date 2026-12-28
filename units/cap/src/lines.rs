@@ -11,7 +11,12 @@ pub struct SoftLimits {
 }
 
 impl SoftLimits {
-    pub(super) fn observe(&mut self, elapsed: Duration, peak: Option<u64>, hard_at_ms: Option<u64>) {
+    pub(super) fn observe(
+        &mut self,
+        elapsed: Duration,
+        peak: Option<u64>,
+        hard_at_ms: Option<u64>,
+    ) {
         for line in self
             .crossings(elapsed, peak, hard_at_ms)
             .into_iter()
@@ -83,7 +88,10 @@ mod tests {
             memory: Some((512, ".5kiB".into())),
             time: Some((Duration::from_secs(60), "1m".into())),
         };
-        assert_eq!(soft.crossings(Duration::ZERO, Some(511), None), [None, None]);
+        assert_eq!(
+            soft.crossings(Duration::ZERO, Some(511), None),
+            [None, None]
+        );
         let [time, memory] = soft.crossings(Duration::ZERO, Some(512), None);
         assert!(time.is_none());
         assert_eq!(memory.unwrap()["soft"], ".5kiB");
