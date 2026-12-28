@@ -496,6 +496,7 @@ impl Handling<'_> {
             seat: Some(ask.seat.clone()),
             supersedes: Some(stall.id.clone()),
             conflict: None,
+            failed: j.row.failed_lead().filter(|_| worker.role == "impl"),
             over: false,
         };
         let (decision, step) = if let Some((pr, head)) = change {

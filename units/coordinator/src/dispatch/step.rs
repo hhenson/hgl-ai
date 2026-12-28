@@ -187,6 +187,7 @@ fn asked_by(request: &str, ask: &Ask, max_bytes: usize) -> AskedBy {
         seat: None,
         supersedes: None,
         conflict: None,
+        failed: None,
         over: ask.over,
     }
 }
@@ -682,6 +683,7 @@ impl Handling<'_> {
         let main = routing::newest_main(hub, &task.repo).await?;
         let main = main.as_ref().map(|(at, main)| (*at, main.as_str()));
         asked.conflict = j.row.conflicted(main).map(Box::new);
+        asked.failed = j.row.failed_lead();
         let worker = task.worker("impl");
         if s.pending.contains_key(&worker) {
             return refused("a bind of its worker is still open".into());
