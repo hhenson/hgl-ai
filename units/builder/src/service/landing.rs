@@ -71,33 +71,6 @@ fn landing(h: &dyn Hub, repo: &str, issue: u64) -> String {
     format!("{}{repo}.{issue}", prefix(h))
 }
 
-/// Add what an event told to a row, or to what came late for it.
-fn add(row: &mut Value, part: &Value) -> Result<()> {
-    if row.is_null() {
-        *row = json!({});
-    }
-    let row = row.as_object_mut().context("bad landing record")?;
-    row.extend(part.as_object().context("bad landing record")?.clone());
-    Ok(())
-}
-
-/// The last end of the task of a row, 0 for none.
-fn end_of(row: &Value) -> u64 {
-    row["ended_seq"].as_u64().unwrap_or(0)
-}
-
-/// Whether the row `name` asks for the removal `by`. See [`Worker::end_is_due`].
-fn asks_for(name: &str, by: &str) -> bool {
-    by.rsplit_once('@').is_some_and(|(row, _)| row == name)
-}
-
-fn forget_removal(row: &mut Value) {
-    if let Some(row) = row.as_object_mut() {
-        row.remove("removing");
-        row.remove("late");
-    }
-}
-
 /// The build that is to replace an input of a release.
 pub(super) struct Replacement {
     pub(super) id: String,
@@ -885,8 +858,7 @@ impl Worker {
         issue: u64,
         part: Value,
     ) -> Result<()> {
-        // Without `cleanup`: a removal holds that for as long as tree takes, and the service
-        // takes no request until this event is handled (hgl-ai#6569).
+        let _lock = self.cleanup.lock().await;
         let name = landing(h, repo, issue);
         loop {
             let old = h.doc_get(&name).await?;
@@ -897,8 +869,6 @@ impl Worker {
             // A task that was opened again ends again, also after the cleanup of its first life.
             let ended = row["ended_seq"].as_u64().max(part["ended_seq"].as_u64());
             if row["done"] == true || row["waiting_for_salvage"] == true {
-                // An earlier try to write this can have left it. No removal follows.
-                self.due.settled(|by| asks_for(&name, by));
                 if row["ended_seq"].as_u64() == ended {
                     return Ok(());
                 }
@@ -912,21 +882,11 @@ impl Worker {
                     Err(e) => return Err(e.into()),
                 }
             }
-            // Its removal has begun and is by what the row said then. This part comes after it.
-            let into = match row["removing"] == true {
-                true => &mut row["late"],
-                false => &mut row,
-            };
-            add(into, &part)?;
-            let ends = row["ended"] == true;
+            row.as_object_mut()
+                .context("bad landing record")?
+                .extend(part.as_object().unwrap().clone());
             if ended.is_some() {
                 row["ended_seq"] = ended.into();
-            }
-            let ended_seq = end_of(&row);
-            // Before the write, as its answer can be lost: a build that is asked for before
-            // the event comes again is behind this end too.
-            if ends {
-                self.end_is_due(&name, repo, issue, ended_seq);
             }
             let wrote = match old {
                 Some(d) => h.doc_update(&name, row, d.revision).await,
@@ -934,30 +894,12 @@ impl Worker {
             };
             match wrote {
                 Ok(_) => {
-                    // Again: a look at the row from before the write can have been the last.
-                    if ends {
-                        self.end_is_due(&name, repo, issue, ended_seq);
-                    }
-                    self.clean_up(h, &name).await;
+                    self.attempt_remove(h, &name).await;
                     return Ok(());
                 }
                 Err(HubError::Conflict { .. }) => continue,
                 Err(e) => return Err(e.into()),
             }
-        }
-    }
-
-    /// The cleanup of a saved row that may be due. `start` does it beside the requests,
-    /// which the service takes one at a time.
-    async fn clean_up(&self, h: &dyn Hub, name: &str) {
-        if self.own.lock().unwrap().is_some() {
-            self.landed.notify_one();
-            return;
-        }
-        let _lock = self.cleanup.lock().await;
-        // The next builder looks at the landing once it finds the build let go.
-        if !self.handed_over() {
-            self.attempt_remove(h, name).await;
         }
     }
 
@@ -989,54 +931,10 @@ impl Worker {
         }
     }
 
-    /// The row `name` asks for a removal by the end `ended_seq`. Without `start` the event
-    /// itself waits for it.
-    fn end_is_due(&self, name: &str, repo: &str, issue: u64, ended_seq: u64) {
-        if self.own.lock().unwrap().is_some() {
-            let by = format!("{name}@{ended_seq}");
-            self.due.add(&by, (repo.into(), Some(issue)), ended_seq);
-        }
-    }
-
-    /// The last end of the task of `place` that is known here, 0 for none.
-    pub(super) async fn last_end(&self, h: &dyn Hub, place: &owner::Place) -> Result<u64> {
-        let (repo, Some(issue)) = place else {
-            return Ok(0);
-        };
-        let row = h.doc_get(&landing(h, repo, *issue)).await?;
-        Ok(row.map_or(0, |d| end_of(&d.value)))
-    }
-
-    /// The build `r` that a former start left can come behind a removal by a landing row. It
-    /// waits for the first try of it, also where the row still has to be written: the event
-    /// then comes again.
-    pub(super) fn put_behind_landings(&self, h: &dyn Hub, r: &Value) {
-        let mark = &r[behind::BEHIND];
-        let rows = prefix(h);
-        for by in mark["by"].as_array().into_iter().flatten() {
-            if let Some(by) = by.as_str().filter(|by| pending(r) && by.starts_with(&rows))
-                && let Some(ended_seq) = by.rsplit_once('@').and_then(|(_, n)| n.parse().ok())
-            {
-                self.due.add(by, owner::place(r), ended_seq);
-            }
-        }
-    }
-
     pub(super) async fn resume_landings(&self, h: &dyn Hub) -> Result<()> {
         for name in h.doc_keys(&prefix(h)).await? {
             let _lock = self.cleanup.lock().await;
-            let last = self.due.last();
-            // Only the ends that the row has by now are tried here. The write of a later one
-            // can have failed, and its event comes again.
-            let known = match self.due.has(|by| asks_for(&name, by)) {
-                true => Some(h.doc_get(&name).await?.map_or(0, |d| end_of(&d.value))),
-                false => None,
-            };
-            if self.attempt_remove(h, &name).await
-                && let Some(known) = known
-            {
-                self.due.over(last, known, |by| asks_for(&name, by));
-            }
+            self.attempt_remove(h, &name).await;
         }
         Ok(())
     }
@@ -1050,41 +948,35 @@ impl Worker {
             {
                 tracing::warn!(%error, "completion wake failed, pending joins will retry");
             }
-            self.clean_up(h, &landing(h, repo, issue)).await;
+            let _lock = self.cleanup.lock().await;
+            // The next builder looks at the landing once it finds the build let go.
+            if !self.handed_over() {
+                self.attempt_remove(h, &landing(h, repo, issue)).await;
+            }
         }
         Ok(())
     }
 
-    /// `false`: tree has removed the place, and the row does not say so yet.
-    async fn attempt_remove(&self, h: &dyn Hub, name: &str) -> bool {
-        let Err(error) = self.try_remove(h, name).await else {
-            return true;
-        };
-        tracing::warn!(%name, error = %format!("{error:#}"), "task cleanup needs retry");
-        self.retry_landing.notify_one();
-        !error.is::<behind::Unsaved>()
+    async fn attempt_remove(&self, h: &dyn Hub, name: &str) {
+        if let Err(error) = self.try_remove(h, name).await {
+            tracing::warn!(%name,%error,"task cleanup needs retry");
+            self.retry_landing.notify_one();
+        }
     }
 
     // The override holds cleanup and tree has already removed this place.
     // Journal that fact before deleting files so recovery needs no second removal.
     pub(super) async fn finish_salvage(&self, h: &dyn Hub, repo: &str, issue: u64) -> Result<bool> {
         let name = landing(h, repo, issue);
-        loop {
-            let Some(mut row) = h.doc_get(&name).await? else {
-                return Ok(false);
-            };
-            if row.value["waiting_for_salvage"] != true {
-                return Ok(false);
-            }
-            row.value["waiting_for_salvage"] = false.into();
-            row.value["salvaged"] = true.into();
-            match h.doc_update(&name, row.value, row.revision).await {
-                Ok(_) => break,
-                // An event has told of another end of the task.
-                Err(HubError::Conflict { .. }) => {}
-                Err(e) => return Err(e.into()),
-            }
+        let Some(mut row) = h.doc_get(&name).await? else {
+            return Ok(false);
+        };
+        if row.value["waiting_for_salvage"] != true {
+            return Ok(false);
         }
+        row.value["waiting_for_salvage"] = false.into();
+        row.value["salvaged"] = true.into();
+        h.doc_update(&name, row.value, row.revision).await?;
         self.try_remove(h, &name).await?;
         Ok(true)
     }
@@ -1096,19 +988,6 @@ impl Worker {
         };
         if row.value["done"] == true || row.value["waiting_for_salvage"] == true {
             return Ok(());
-        }
-        // A removal that did not succeed, or was cut short. Now its row counts as it is.
-        if row.value["removing"] == true {
-            let row = &mut row.value;
-            let mut late = row["late"].take();
-            if let Some(late) = late.as_object_mut() {
-                // The row has the last one.
-                late.remove("ended_seq");
-            }
-            if late.is_object() {
-                add(row, &late)?;
-            }
-            forget_removal(row);
         }
         let Some(builds) = row.value["builds"].as_array() else {
             return Ok(());
@@ -1159,42 +1038,21 @@ impl Worker {
                 return Ok(());
             }
         }
-        // From here on no event changes what the removal is by. One that came since the row
-        // was read makes this write fail, and the row is looked at again.
-        let mut begun = row.value.clone();
-        begun["removing"] = true.into();
-        match h.doc_update(name, begun, row.revision).await {
-            Ok(_) => {}
-            Err(HubError::Conflict { .. }) => return Box::pin(self.try_remove(h, name)).await,
-            Err(e) => return Err(e.into()),
-        }
         if row.value["salvaged"] == true {
             self.drop_task_outputs(h, repo, issue).await?;
-        } else if let Err(e) = self.remove(h, repo, issue, end_of(&row.value)).await {
+        } else if let Err(e) = self.remove(h, repo, issue).await {
             if !e.is::<crate::lane::NotOnForge>() {
                 return Err(e);
             }
             let place = format!("{}={repo}={issue}", self.lane.cfg.host);
             tracing::warn!(%name, %e, "task cleanup waits for \
                 `hgl-ai build override tree-remove {place} --reason TEXT`, which saves the work");
-            return self.end_removal(h, name, "waiting_for_salvage").await;
+            row.value["waiting_for_salvage"] = true.into();
+            h.doc_update(name, row.value, row.revision).await?;
+            return Ok(());
         }
-        let ended = self.end_removal(h, name, "done").await;
-        ended.context(behind::Unsaved)
-    }
-
-    /// Save how the removal ended. What events told meanwhile came too late for it, but for
-    /// `ended_seq`.
-    async fn end_removal(&self, h: &dyn Hub, name: &str, how: &str) -> Result<()> {
-        loop {
-            let mut row = h.doc_get(name).await?.context("lost landing")?;
-            forget_removal(&mut row.value);
-            row.value[how] = true.into();
-            match h.doc_update(name, row.value, row.revision).await {
-                Ok(_) => return Ok(()),
-                Err(HubError::Conflict { .. }) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
+        row.value["done"] = true.into();
+        h.doc_update(name, row.value, row.revision).await?;
+        Ok(())
     }
 }

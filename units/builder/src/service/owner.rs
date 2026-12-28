@@ -4,7 +4,6 @@ use crate::waits::{Live, Shown};
 use hgl_ai_kit::clock::Time;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering::Relaxed;
 
 /// Where the builder of `host` shows its waits.
 pub(crate) fn waits_doc(host: &str) -> String {
@@ -708,9 +707,7 @@ impl Worker {
             Ok(users) => self.looked("checkouts", self.free_listed(h.as_ref(), users).await),
             Err(_) => false,
         };
-        let left = self.left_ways(h.as_ref()).await?;
         self.reconcile_runs(h.clone()).await?;
-        self.go_on(&h, left);
         checkouts |= match listed {
             Ok(mut users) => {
                 let freed = self.free_listed(h.as_ref(), &mut users).await;
@@ -735,9 +732,6 @@ impl Worker {
                 }
                 bail!("lost ownership")
             };
-            let list = tokio::sync::Notify::new();
-            // The last list failed, and the joins wake for its retry.
-            let again = std::sync::atomic::AtomicBool::new(false);
             let joins = async {
                 loop {
                     tokio::select! {
@@ -755,24 +749,10 @@ impl Worker {
                         let adopted = worker.adopt(&h).await;
                         look.queue = worker.looked("queue", moved.and(adopted));
                     }
-                    if std::mem::take(&mut look.checkouts) || again.swap(false, Relaxed) {
-                        list.notify_one();
+                    if look.checkouts {
+                        look.checkouts =
+                            worker.looked("checkouts", worker.free_left(h.as_ref()).await);
                     }
-                    worker.landed.notify_one();
-                }
-            };
-            // Beside the joins: tree can take long, and no claim or queued build waits for it.
-            let checkouts = async {
-                loop {
-                    list.notified().await;
-                    if worker.looked("checkouts", worker.free_left(h.as_ref()).await) {
-                        again.store(true, Relaxed);
-                    }
-                }
-            };
-            let landings = async {
-                loop {
-                    worker.landed.notified().await;
                     worker.look_at_landings(h.as_ref()).await;
                 }
             };
@@ -791,8 +771,6 @@ impl Worker {
                 result = fence => result,
                 result = joins => result,
                 result = worker.follow_beside(&h, beside) => result,
-                () = checkouts => unreachable!("the checkouts are listed for ever"),
-                () = landings => unreachable!("the landings are looked at for ever"),
                 () = waits => unreachable!("the waits are read for ever"),
                 () = worker.look_at_claims(&h) => unreachable!("the claims are looked at for ever"),
                 () = worker.watch_claims(&h) => unreachable!("their ages are watched for ever"),

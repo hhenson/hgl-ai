@@ -11,10 +11,10 @@ mod claims;
 mod election;
 pub(super) use crate::examples;
 mod gone;
+mod listing;
 mod placement;
 mod ready_placement;
 mod ready_rebuild;
-mod removals;
 mod repository;
 
 const RECIPE: &str = "repo='demo'\nunit='demo'\n[[step]]\nname='lint'\nrun='true'\n";

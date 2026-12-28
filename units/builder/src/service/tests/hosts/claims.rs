@@ -65,16 +65,20 @@ async fn started(memory: &MemoryHub, site: &Site) -> Ownership {
     };
     let before = wakes();
     let ownership = site.worker.start(site.h.clone()).await.unwrap();
-    // A watch gives the last write before it, if there is one, and then each later one. On
-    // each the builder lists the claims, and `watch_claims` lists them once at its start.
+    // A watch gives the last write before it, if there is one, and then each later one. The
+    // look at the landings is the end of what the builder does on a wake.
     let heard = wakes() - before + before.min(1);
     assert!(heard > 0);
-    let list = format!("newest:{}", landing::claim_doc(""));
-    let looks: Vec<_> = (0..=heard).map(|_| memory.gate(&list)).collect();
-    for look in looks {
+    let end = format!("keys:doc.builder.retire.{}.", site.worker.lane.cfg.host);
+    let mut look = memory.gate(&end);
+    for _ in 1..heard {
         look.reached().await;
+        let next = memory.gate(&end);
         look.open();
+        look = next;
     }
+    look.reached().await;
+    look.open();
     ownership
 }
 
@@ -117,22 +121,8 @@ async fn a_builder_that_joined_later_builds_the_claim_that_another_made_for_it()
         let mut joined = c.admitted().await;
         behind.reached().await;
 
-        // The claim waits neither for a list nor for a removal of tree's (hgl-ai#6569).
-        let script = c.worker.lane.cfg.script.clone().unwrap();
-        let (lists, list) = removals::hold(&script.list);
-        let (removes, removal) = removals::hold(&script.remove);
         if wake_lost {
             memory.cut(landing::WAKE, 0);
-        } else {
-            let late = owner::late_doc(JOINED);
-            owner::replace(c.h.as_ref(), &late, json!({}))
-                .await
-                .unwrap();
-            lists.await.unwrap();
-            let ended = json!({"ended":true,"ended_seq":50,"builds":[]});
-            let told = c.worker.record_landing(c.h.as_ref(), "demo", 12, ended);
-            told.await.unwrap();
-            removes.await.unwrap();
         }
         let h = a.h.as_ref();
         let (event, id) = landing_at("new-landing", "20261218T160000Z", HEAD);
@@ -158,9 +148,6 @@ async fn a_builder_that_joined_later_builds_the_claim_that_another_made_for_it()
         assert_eq!(row["host"], JOINED);
         assert_eq!(row["purpose"], "artifact");
         assert!(landing::is_build_of(&row, &claim), "{row}");
-        assert!(script.tree.lock().unwrap().removed.is_empty());
-        // Without a removal nothing waits for this.
-        let _ = (removal.send(()), list.send(()));
         // Its own delivery of either landing is not handled yet.
         joined
             .wait(|s| {

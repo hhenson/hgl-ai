@@ -1365,27 +1365,8 @@ Only the operator's `tree-remove` override passes `--salvage`. It records
 the path tree returns for saved work and finishes pending cleanup, keeping
 any artifacts still used by a successful build of main.
 
-The events of a task's end only save what they tell. One removal at a time then runs
-beside the requests, so no other build request and no piece of an artifact waits for tree
-(#6569). A removal is by what its row says when it begins (`removing`). What an event tells
-meanwhile is kept in `late`: it counts if the removal fails, and is dropped if it succeeds.
-
-A build that is asked for after the end of its task, or after a `tree-remove` of its place,
-is accepted at once. Its record names those removals in `behind_removal`, with the last end
-known by then. It takes no checkout before the first try of each of them is over, and they do
-not stop it. If tree has removed the place, the try is over only once the hub holds that, as
-another try would remove by the same key. If the hub did not take the row of an end, the build
-waits until the event comes again. A later end of its task ends the build without a checkout.
-This holds over a restart.
-
-A `tree-remove` or `recipe` override runs beside the requests too. Those of one way run one
-after the other, in the order in which the builder took them. The ask and then its outcome are
-in `doc.builder.way.<host>.<request>`. The builder takes no other request before the hub has
-said whether it holds the ask. One that the hub rejects is refused. The answer comes when the builder is asked again, up to 30 seconds
-after tree is done. A new start goes on with those that a former one left, in the same order.
-
 The builder asks `tree list --no-size`: the walk for the sizes takes minutes on a
-host with many checkouts. A tree from before that option is asked without it.
+host with many checkouts (#6569). A tree from before that option is asked without it.
 
 Tree refuses a removed place to a build of the life that ended. After the issue
 is opened again, the asker names the new life in `life` of `req.builder.run`,
