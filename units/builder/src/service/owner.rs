@@ -738,12 +738,11 @@ impl Worker {
                         change = late.next() => { change.context("lost queue watch")??; look = Look::ALL; }
                         change = artifacts.next() => { change.context("lost artifact watch")??; }
                         _ = worker.retry_due(h.as_ref()) => {}
-                        () = worker.landed.notified() => {}
                     }
                     // KV watches can coalesce updates. Each is a hint to
                     // reconcile all pending joins, including other tasks.
                     if h.host().is_some() {
-                        worker.resume_artifacts(h.clone(), false).await?;
+                        worker.take_claims(h.clone()).await?;
                     }
                     if look.queue {
                         let moved = worker.stop_moved(h.as_ref()).await;
@@ -754,6 +753,13 @@ impl Worker {
                         look.checkouts =
                             worker.looked("checkouts", worker.free_left(h.as_ref()).await);
                     }
+                    worker.landed.notify_one();
+                }
+            };
+            // Beside the joins: tree can take long, and no claim or queued build waits for it.
+            let landings = async {
+                loop {
+                    worker.landed.notified().await;
                     worker.look_at_landings(h.as_ref()).await;
                 }
             };
@@ -772,7 +778,10 @@ impl Worker {
                 result = fence => result,
                 result = joins => result,
                 result = worker.follow_beside(&h, beside) => result,
+                () = landings => unreachable!("the landings are looked at for ever"),
                 () = waits => unreachable!("the waits are read for ever"),
+                () = worker.look_at_claims(&h) => unreachable!("the claims are looked at for ever"),
+                () = worker.watch_claims(&h) => unreachable!("their ages are watched for ever"),
                 () = kept => unreachable!("the kept checkouts are retried for ever"),
                 () = worker.tell_faults(h.as_ref()) => unreachable!("faults are told for ever"),
                 () = worker.follow_kept() => unreachable!("the kept commands are followed for ever"),

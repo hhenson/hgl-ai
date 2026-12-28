@@ -6,10 +6,10 @@ use tokio::sync::oneshot;
 
 const ROW: &str = "doc.builder.retire.host-a.demo.12";
 
-type Hook = Mutex<Option<Box<dyn FnOnce() + Send>>>;
+pub(super) type Hook = Mutex<Option<Box<dyn FnOnce() + Send>>>;
 
 /// The next command of tree with `hook` says that it runs, and then waits.
-fn hold(hook: &Hook) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
+pub(super) fn hold(hook: &Hook) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
     let (begun, begins) = oneshot::channel();
     let (go, going) = mpsc::channel();
     *hook.lock().unwrap() = Some(Box::new(move || {
