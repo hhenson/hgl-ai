@@ -11,9 +11,9 @@ use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 
 const LIFE: &str = "life.json";
-/// The key and the opening of a place that has no `life.json`, which would say that the place
-/// was opened again. Where both are there, this one is of an earlier opening. A task can have
-/// left a file of that name: only one that names the place's key is tree's.
+/// The opening of a place that has no `life.json`, which would say that the place was opened
+/// again. Where both are there, this one is of an earlier opening. A task can have left a
+/// file of that name: only exactly what [`Place::opening_record`] gives is tree's.
 pub(crate) const OPENING: &str = "opening.json";
 /// The longest reason, as the override contract has it (override.v2).
 const REASON_CHARS: usize = 4096;
@@ -60,6 +60,11 @@ fn read(path: &Path) -> Result<Option<Value>> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(TreeError::io(path, e)),
     }
+}
+
+/// Whether something other than a regular file stands at `path`, such as a link.
+fn no_file(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|m| !m.is_file())
 }
 
 /// Whether `e` says that what stands there is no record that can be read. Asking again does
@@ -280,6 +285,9 @@ impl Place {
             return Ok(None);
         }
         if self.opened()? {
+            if no_file(&self.root.join(LIFE)) {
+                return Ok(None);
+            }
             let id = match self.life() {
                 Err(e) if unreadable(&e) => None,
                 life => life?.opening,
@@ -300,16 +308,27 @@ impl Place {
 
     fn own_opening(&self, root: &Path) -> Result<Option<String>> {
         let path = root.join(OPENING);
-        if path.symlink_metadata().is_ok_and(|m| !m.is_file()) {
+        if no_file(&path) {
             return Ok(None);
         }
-        let record = match read(&path) {
-            Err(e) if unreadable(&e) => None,
-            record => record?,
+        let text = match read_record(&path).map_err(|e| TreeError::io(&path, e)) {
+            Err(TreeError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(e) if unreadable(&e) => return Ok(None),
+            text => text?,
         };
-        let own = record.filter(|record| record["key"] == self.place_key());
-        let id = own.and_then(|own| own["opening"].as_str().map(str::to_owned));
-        Ok(id.filter(|id| removal_id(id)))
+        let record: Value = serde_json::from_str(&text).unwrap_or_default();
+        let id = record["opening"].as_str().filter(|id| removal_id(id));
+        // To the letter: a saved answer of `make` has the key and the opening too, and a file
+        // with anything more in it can be the only copy of that.
+        let own = id.filter(|id| text == self.opening_record(id).to_string());
+        Ok(own.map(str::to_owned))
+    }
+
+    /// All that `opening.json` holds. Its names are in order, as some builds of JSON sort them.
+    pub(crate) fn opening_record(&self, id: &str) -> Value {
+        json!({"key":self.place_key(),"opening":id,"record":"tree.opening.v1"})
     }
 
     /// Whether `opening.json` in the place is tree's, and no file that a task left.
@@ -345,8 +364,7 @@ impl Place {
             publish(&self.root.join(LIFE), &now)?;
         } else {
             self.clear_opening()?;
-            let record = json!({"key":self.place_key(),"opening":id});
-            publish(&self.root.join(OPENING), &record)?;
+            publish(&self.root.join(OPENING), &self.opening_record(&id))?;
         }
         Ok(id)
     }

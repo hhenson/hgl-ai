@@ -769,12 +769,18 @@ fn a_place_that_is_kept_whole_goes_by_its_opening() {
 /// the record. Neither a removal nor the next make loses it.
 #[test]
 fn a_file_of_the_task_at_the_name_of_the_record_is_kept() {
-    for made_again in [false, true] {
+    let same_key = json!({"key":KEY,"opening":"x","notes":"only copy"});
+    let more = json!({"record":"tree.opening.v1","key":KEY,"opening":"x","notes":"only copy"});
+    let texts = [
+        r#"{"id":"x"}"#.to_owned(),
+        same_key.to_string(),
+        more.to_string(),
+    ];
+    for (notes, made_again) in texts.iter().flat_map(|text| [(text, false), (text, true)]) {
         let f = Fixture::new();
         let worker = dir(&f.ok(&["make"], make()));
         f.free(KEY, turn("impl"));
         let record = worker.with_file_name("opening.json");
-        let notes = r#"{"id":"x"}"#;
         fs::write(&record, notes).unwrap();
         f.err(
             &["remove", KEY, "--opening", "x"],
@@ -792,7 +798,7 @@ fn a_file_of_the_task_at_the_name_of_the_record_is_kept() {
         assert_eq!(gone["kept"]["files"], json!([name]));
         assert_eq!(
             fs::read_to_string(dir(&gone["kept"]).join(name)).unwrap(),
-            notes
+            *notes
         );
     }
 }

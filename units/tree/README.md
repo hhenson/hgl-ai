@@ -202,10 +202,10 @@ each opening, and the next mark takes them over.
 another when it is opened again, by a later life or by hand, and when a later life takes
 over a place that stands. `life.json` has it in one record with the life. A first life has
 no such file, since that says that the place was opened again, and keeps the id in
-`opening.json`, with the place's key. A place from before openings gets one at its next
-`make` or `copy`. A file of the task that has that name by then moves to `opening.json.<n>`,
-and a removal copies it as any other. Where `life.json` is lost or damaged no opening is on
-record.
+`opening.json`. A place from before openings gets one at its next `make` or `copy`. A file
+of the task with that name, that is, one that differs in anything from what tree writes,
+moves to `opening.json.<n>` then, and a removal copies it as any other. Where `life.json`
+is lost, damaged or no regular file, no opening is on record.
 
 `reopen KEY --reason TEXT` is the way out by hand. It opens a removed place in
 the life that it ended with and records the time, the reason and what the mark
