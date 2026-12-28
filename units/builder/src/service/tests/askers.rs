@@ -65,6 +65,7 @@ async fn after_a_restart_each_result_goes_to_the_exact_seat_that_asked() {
     let (memory, h) = hub();
     let root = tempfile::tempdir().unwrap();
     let docs = accepted(&h, root.path(), &mut contracts).await;
+    let producer = worker(root.path()).await;
     let asks = asks();
     assert_eq!(seat(&asks[1]).written(), seat(&asks[2]).written());
     for doc in &docs {
@@ -80,7 +81,12 @@ async fn after_a_restart_each_result_goes_to_the_exact_seat_that_asked() {
     ] {
         let away = Faulty::at(&h, call, point, Fault::Away, 1);
         let saved = h.doc_get(first).await.unwrap().unwrap().value;
-        assert!(publish(away.as_ref(), &saved).await.is_err(), "{point}");
+        assert!(
+            publish(away.as_ref(), &saved, &producer.lane)
+                .await
+                .is_err(),
+            "{point}"
+        );
         assert_eq!(memory.stored().len(), stored, "{point}");
     }
     for _ in 0..2 {
@@ -116,6 +122,122 @@ async fn after_a_restart_each_result_goes_to_the_exact_seat_that_asked() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_recovered_ready_failure_sends_the_format_diff_to_its_worker() {
+    let roots = Examples::new();
+    let mut contracts = Contracts::open(&roots.roots()).unwrap();
+    let (memory, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let docs = accepted(&h, root.path(), &mut contracts).await;
+    let producer = worker(root.path()).await;
+    let id = field(&docs[0].value, "id").unwrap();
+    let dir = root.path().join("logs").join(id);
+    let checkout = root.path().join("checkout");
+    let file = checkout.join("src/some file.rs");
+    let header = format!("Diff in {}:10:", file.display());
+    let outside = ["/", "home", "/other/private.txt"].concat();
+    let log = format!(
+        "{header}\n-fn f(){{}}\n+fn f() {{}}\nartifact {outside}\npassword=&quot;SAMPLE_CREDENTIAL&quot;\n"
+    );
+    let compiler_log = format!(
+        "earlier output\n{}finished compiler output\n",
+        "trailing compiler output\n".repeat(crate::log::MAX as usize / 12),
+    );
+    let steps = json!([
+        {"name":"fmt","status":"fail","exit":1},
+        {"name":"compile","status":"fail","exit":1},
+        {"name":"missing","status":"fail","exit":1},
+        {"name":"prior","status":"pass","exit":0},
+    ]);
+    end(
+        &h,
+        &docs[0],
+        json!({
+            "status":"fail",
+            "test":{"release":true},
+            "steps":steps
+        }),
+    )
+    .await;
+    // Only the producer's saved status names the step log files.
+    let saved = get(h.as_ref(), id).await.unwrap().value;
+    let mut summary: Summary = serde_json::from_value(saved).unwrap();
+    for step in &mut summary.steps {
+        step.log = Some(format!("{}.log", step.name));
+    }
+    crate::store::write_final(&dir, &summary).unwrap();
+    std::fs::write(dir.join("fmt.log"), log).unwrap();
+    std::fs::write(dir.join("compile.log"), compiler_log).unwrap();
+    std::fs::write(dir.join("prior.log"), "output from a passing step").unwrap();
+    producer
+        .lane
+        .remember_log_at(id, &dir, checkout.to_str())
+        .unwrap();
+
+    let restarted = worker(root.path()).await;
+    restarted.recover(h.as_ref(), id, None).await.unwrap();
+
+    let [event, note] = &memory.stored()[..] else {
+        panic!("{:?}", memory.sent_calls());
+    };
+    let event = event.decode().unwrap();
+    let note = note.decode().unwrap();
+    assert_eq!(event.env.kind, "evt.builder.built");
+    assert_eq!(note.env.kind, "note.build");
+    assert_eq!(note.env.recipient(), Some(seat(&asks()[0])));
+    let errors = contracts.check("note.build.v1", &note.to_json());
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(event.body.get("failure_logs").is_none());
+    let record = get(h.as_ref(), id).await.unwrap();
+    assert!(record.value.get("failure_logs").is_none());
+    let [format, compile] = &note.body["failure_logs"].as_array().unwrap()[..] else {
+        panic!("{}", note.body["failure_logs"]);
+    };
+    assert_eq!(format["step"], "fmt");
+    let format = format["text"].as_str().unwrap();
+    assert!(
+        format.starts_with(concat!(
+            "Diff in src/some file.rs:10:\n",
+            "-fn f(){}\n+fn f() {}\n",
+            "artifact [redacted]\n[redacted]\n",
+        )),
+        "{format}"
+    );
+    assert_eq!(compile["step"], "compile");
+    let compile = compile["text"].as_str().unwrap();
+    assert!(!compile.contains("earlier output"));
+    assert!(compile.ends_with("finished compiler output\n"), "{compile}");
+    assert!(format.len() + compile.len() <= 24 << 10);
+    assert!(
+        !note.body["failure_logs"]
+            .to_string()
+            .contains("SAMPLE_CREDENTIAL")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_build_with_a_test_plan_gives_only_the_event_to_other_seats() {
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    for recipient in [
+        json!({"notify":"desk"}),
+        json!({"notify_parts":{"kind":"topic","name":"desk","repo":"demo","issue":7}}),
+    ] {
+        let (memory, h) = hub();
+        let mut row = record(FIRST, "fail");
+        row["test"] = json!({"release":true});
+        row.as_object_mut()
+            .unwrap()
+            .extend(recipient.as_object().unwrap().clone());
+        h.doc_create(&key(FIRST), row.clone()).await.unwrap();
+        publish(h.as_ref(), &row, &worker.lane).await.unwrap();
+        let [event] = &memory.stored()[..] else {
+            panic!("{:?}", memory.sent_calls());
+        };
+        assert_eq!(event.decode().unwrap().env.kind, "evt.builder.built");
+    }
+}
+
 /// The tester sends the note of a build that passed, by the event alone.
 #[tokio::test(start_paused = true)]
 async fn a_worker_s_pass_or_unrun_build_gives_the_event_and_no_note() {
@@ -136,7 +258,8 @@ async fn a_worker_s_pass_or_unrun_build_gives_the_event_and_no_note() {
         let docs = accepted(&h, root.path(), &mut contracts).await;
         end(&h, &docs[0], fields).await;
         let saved = h.doc_get(&docs[0].name).await.unwrap().unwrap().value;
-        publish(h.as_ref(), &saved).await.unwrap();
+        let worker = worker(root.path()).await;
+        publish(h.as_ref(), &saved, &worker.lane).await.unwrap();
         let [event] = &memory.stored()[..] else {
             panic!("{:?}", memory.sent_calls());
         };
@@ -146,7 +269,6 @@ async fn a_worker_s_pass_or_unrun_build_gives_the_event_and_no_note() {
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(event.body["notify_parts"], saved["notify_parts"]);
         // `again` and `fresh` start from what was asked.
-        let worker = worker(root.path()).await;
         let retry = worker.initial(h.as_ref(), SECOND, saved["asked"].clone());
         assert_eq!(retry["notify_parts"], saved["notify_parts"]);
     }

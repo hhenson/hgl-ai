@@ -53,9 +53,10 @@ by an older tester has no such document. Its ID has the time of the first
 publication, which the tester reads from the first event that the hub keeps under
 that ID. That event can be gone, so the tester first looks among the saved runs.
 It holds a copy of them with `Hub::doc_hold`, read in batches at its start. Each
-lookup misses no run saved before it. It reads what was written since, or all
-runs again where the kit says so (kit/README.md), as after a new connection or
-when the last revision read is no longer kept. No clock is compared.
+lookup misses no run saved before it. It reads what was written since, also when
+the last revision read is no longer kept. Only where the kit cannot go on
+(kit/README.md), as after a new connection, does it read all runs again. No clock
+is compared.
 `again` and `fresh` make a run of their own.
 The worker claims the run by ID on its own connection. Restart
 or redelivery picks up a queued run if the handoff was interrupted.
