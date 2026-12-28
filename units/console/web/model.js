@@ -1120,20 +1120,22 @@ const leftOut = (row) => row.selection === "unrelated" || Boolean(row.trigger_sk
 
 /**
  * How many first tests of a task failed: a line for each repository, with its platforms. `rows`
- * are the first tests, as the console found them; `null`: it has not read them all yet.
+ * are the first tests, as the console found them; `null`: it has not read them all yet. One
+ * whose record states no end is in neither span and is counted as `undated`.
  */
 export function firstTests(rows, now) {
   const spans = [["day", now - DAY, now], ["before", now - 8 * DAY, now - DAY]];
   const share = (of) => Object.fromEntries(spans.map(([name, from, to]) => {
-    const ended = of.filter((r) => time(r.at) > from && (name === "day" || time(r.at) <= to));
+    const ended = of.filter((r) => time(r.at) > from && time(r.at) <= to);
     const failed = ended.filter((r) => r.failed).length;
     return [name, { failed, ended: ended.length, share: ended.length ? `${Math.round((100 * failed) / ended.length)}%` : "" }];
   }));
   const by = (of, field) => [...new Set(of.map((r) => r[field]))].sort(text).map((name) => [name, of.filter((r) => r[field] === name)]);
-  const recent = (rows ?? []).filter((r) => time(r.at) > now - 8 * DAY);
-  return by(recent, "repo").map(([repo, of]) => ({
+  const shown = (rows ?? []).filter((r) => !r.at || (time(r.at) > now - 8 * DAY && time(r.at) <= now));
+  return by(shown, "repo").map(([repo, all]) => [repo, all, all.filter((r) => r.at)]).map(([repo, all, of]) => ({
     repo,
     ...share(of),
+    undated: all.length - of.length,
     platforms: by(of, "platform").map(([platform, on]) => ({ platform, ...share(on) })),
   }));
 }

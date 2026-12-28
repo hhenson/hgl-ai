@@ -203,63 +203,36 @@ pub fn check_not_run_wait(
                 ..About::default()
             })
         });
-        match waits["on"].as_str() {
-            Some("build") => {
-                let Some(build_id) = waits["build_id"].as_str() else {
-                    continue;
-                };
-                let mut body = json!({
-                    "kind": "not_run_wait",
-                    "build_id": build_id,
-                    "since": since_str,
-                    "limit": limit_secs("not_run_wait", limit),
-                    "target": "build",
-                });
-                if let Some(p) = parts {
-                    body["parts"] = p.clone();
-                } else if let Some(s) = name {
-                    body["seat"] = json!(s);
-                }
-                if let Some(t) = task {
-                    body["task"] = t;
-                }
-                let summary = format!("seat {seat_id} waiting on not-run build {build_id}");
-                stalls.push(Stall::simple(
-                    format!("not-run-wait:build:{seat_id}:{build_id}:{since_str}"),
-                    about,
-                    body,
-                    summary,
-                ));
-            }
-            Some("test") => {
-                let Some(run_id) = waits["run_id"].as_str() else {
-                    continue;
-                };
-                let mut body = json!({
-                    "kind": "not_run_wait",
-                    "run_id": run_id,
-                    "since": since_str,
-                    "limit": limit_secs("not_run_wait", limit),
-                    "target": "run",
-                });
-                if let Some(p) = parts {
-                    body["parts"] = p.clone();
-                } else if let Some(s) = name {
-                    body["seat"] = json!(s);
-                }
-                if let Some(t) = task {
-                    body["task"] = t;
-                }
-                let summary = format!("seat {seat_id} waiting on not-run test {run_id}");
-                stalls.push(Stall::simple(
-                    format!("not-run-wait:run:{seat_id}:{run_id}:{since_str}"),
-                    about,
-                    body,
-                    summary,
-                ));
-            }
-            _ => {}
+        // The event's target and id field, and the word for a person.
+        let (target, field, work) = match waits["on"].as_str() {
+            Some("build") => ("build", "build_id", "build"),
+            Some("test") => ("run", "run_id", "test"),
+            _ => continue,
+        };
+        let Some(id) = waits[field].as_str() else {
+            continue;
+        };
+        let mut body = json!({
+            "kind": "not_run_wait",
+            "since": since_str,
+            "limit": limit_secs("not_run_wait", limit),
+            "target": target,
+        });
+        body[field] = json!(id);
+        if let Some(p) = parts {
+            body["parts"] = p.clone();
+        } else if let Some(s) = name {
+            body["seat"] = json!(s);
         }
+        if let Some(t) = task {
+            body["task"] = t;
+        }
+        stalls.push(Stall::simple(
+            format!("not-run-wait:{target}:{seat_id}:{id}:{since_str}"),
+            about,
+            body,
+            format!("seat {seat_id} waiting on not-run {work} {id}"),
+        ));
     }
     // Gate not-run waits from `doc.state.pr.*` (`waits.on == "gate"`, never `gate_held`).
     for pr in prs {
@@ -337,7 +310,13 @@ pub fn check_not_run_wait(
     stalls
 }
 
-/// Check `doc.scheduler.heartbeat` for `scheduler_stale`.
+/// What the incident keys of `scheduler_stale` start with.
+pub(crate) const SCHEDULER_STALE: &str = "scheduler-stale:";
+/// The incident, and the first-seen key, of no heartbeat at all.
+pub(crate) const SCHEDULER_MISSING: &str = "scheduler-stale:missing";
+
+/// Check `doc.scheduler.heartbeat` for `scheduler_stale`. A scheduler that never wrote one,
+/// as on a new hub, has the same limit to start in, from when it was first missed.
 pub fn check_scheduler_stale(
     heartbeat: Option<&Value>,
     limits: &Limits,
@@ -345,9 +324,11 @@ pub fn check_scheduler_stale(
     first_seen: &mut FirstSeen,
 ) -> Option<Stall> {
     let limit = limits.scheduler_stale?;
-    let missing_key = "scheduler-stale:missing";
     let Some(hb) = heartbeat else {
-        let since = track_since(first_seen, missing_key, now);
+        let since = track_since(first_seen, SCHEDULER_MISSING, now);
+        if now - since <= limit {
+            return None;
+        }
         let stamp = utc_stamp(since);
         let body = json!({
             "kind": "scheduler_stale",
@@ -358,13 +339,13 @@ pub fn check_scheduler_stale(
             "limit": limit_secs("scheduler_stale", limit),
         });
         return Some(Stall::simple(
-            missing_key.to_owned(),
+            SCHEDULER_MISSING.to_owned(),
             None,
             body,
             "no scheduler heartbeat recorded".into(),
         ));
     };
-    first_seen.remove(missing_key);
+    first_seen.remove(SCHEDULER_MISSING);
     let (Some(instance), Some(lease), Some(at_str)) = (
         hb["instance"].as_str(),
         hb["lease"].as_u64(),
@@ -388,7 +369,7 @@ pub fn check_scheduler_stale(
     let summary =
         format!("scheduler heartbeat stale ({age}s old, last on {instance}, lease {lease})");
     Some(Stall::simple(
-        format!("scheduler-stale:{}:{lease}", single_line(instance, 100)),
+        format!("{SCHEDULER_STALE}{}:{lease}", single_line(instance, 100)),
         None,
         body,
         summary,

@@ -1,10 +1,11 @@
 //! Which test run was the first of a task: of each life of a task and each platform, the
 //! first Ready test, and whether it failed (hgl-ai#6539). The page counts them by time.
 //!
-//! The oldest run that gave a result, or still can, has the place. If its result does not
-//! count, since it is a repeat, states another run's work or was replaced, then no run of
-//! that life counts on that platform: a later one would not be the first. A run that ended
-//! without a result has no place.
+//! Landing checks, repeats and results of other work are left out before the first is looked
+//! for, and so is a run that ended without a result. The oldest of the rest is the first, and
+//! while it goes on nothing counts. A first test that was replaced since still is one.
+//!
+//! Where the records do not say which run was the first, none counts.
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
@@ -20,6 +21,8 @@ pub struct Build {
     issue: Option<u64>,
     /// 0: the task's first life.
     life: u64,
+    /// When the build was asked for.
+    asked: Option<Time>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -27,15 +30,16 @@ enum Came {
     /// It waits or runs.
     Open,
     Ended {
-        at: Time,
+        /// A record need not state it. The start would put the run in a wrong span.
+        at: Option<Time>,
         failed: bool,
-        /// Not a repeat, not another run's work, and still in force.
-        counts: bool,
     },
 }
 
 #[derive(Debug, PartialEq)]
 pub struct Run {
+    /// The second in which it was made, as its id has it. What follows there is no order.
+    made: String,
     repo: String,
     platform: String,
     build: String,
@@ -43,7 +47,7 @@ pub struct Run {
     came: Came,
 }
 
-/// What a document says of it. `None`: it is no Ready build, or no Ready test with a result.
+/// What a document says of it. `None`: nothing that counts.
 #[derive(Debug)]
 pub enum Fact {
     Other,
@@ -51,42 +55,48 @@ pub enum Fact {
     Run(Option<Run>),
 }
 
-pub fn read(name: &str, value: &Value) -> Fact {
-    let ready = value["purpose"] == "ready" && value["withdrawn"] != true;
+/// `accepts`: whether a document is as its contract has it. Only a Ready one is asked about.
+pub fn read(name: &str, value: &Value, accepts: impl Fn(&Value) -> bool) -> Fact {
+    let ready = || value["purpose"] == "ready" && value["withdrawn"] != true && accepts(value);
     if name.starts_with(BUILD) {
-        Fact::Build(ready.then(|| build(value)))
+        Fact::Build(ready().then(|| build(value)))
     } else if name.starts_with(RUN) {
-        let ready = ready && value["kind"] == "release";
-        Fact::Run(ready.then(|| run(value)).flatten())
+        Fact::Run(ready().then(|| run(value)).flatten())
     } else {
         Fact::Other
     }
 }
 
 fn build(value: &Value) -> Build {
-    let asked = &value["asked"]["request"]["body"];
+    let request = &value["asked"]["request"];
     Build {
-        issue: asked["issue"].as_u64().filter(|n| *n > 0),
-        life: asked["life"].as_u64().unwrap_or(0),
+        issue: request["body"]["issue"].as_u64().filter(|n| *n > 0),
+        life: request["body"]["life"].as_u64().unwrap_or(0),
+        asked: request["env"]["time"].as_str().and_then(parse_stamp),
     }
 }
 
 fn run(value: &Value) -> Option<Run> {
     let text = |field: &str| value[field].as_str();
+    let left_out = value["kind"] != "release"
+        || value["automatic_retry"] == true
+        || ["retry_of", "replaces", "reused"]
+            .iter()
+            .any(|field| !value[*field].is_null());
+    if left_out {
+        return None;
+    }
     let came = match text("status")? {
         "queued" | "paused" | "running" => Came::Open,
         status @ ("pass" | "fail") => Came::Ended {
-            at: parse_stamp(text("ended_at").or(text("started_at"))?)?,
+            at: text("ended_at").and_then(parse_stamp),
             failed: status == "fail",
-            counts: value["automatic_retry"] != true
-                && ["retry_of", "replaces", "reused", "replaced"]
-                    .iter()
-                    .all(|field| value[*field].is_null()),
         },
         _ => return None,
     };
     let platform = [text("platform"), text("arch")];
     Some(Run {
+        made: text("id")?.get(..15)?.to_owned(),
         repo: text("repo")?.to_owned(),
         platform: platform.into_iter().flatten().collect::<Vec<_>>().join("-"),
         build: text("build")?.to_owned(),
@@ -95,17 +105,17 @@ fn run(value: &Value) -> Option<Run> {
     })
 }
 
-/// A first test that ended and counts.
+/// A first test that ended.
 #[derive(Clone, Debug, PartialEq)]
 pub struct First {
     pub repo: String,
     pub platform: String,
-    pub at: Time,
+    /// `None`: its record does not say when it ended.
+    pub at: Option<Time>,
     pub failed: bool,
 }
 
-/// Every Ready build and Ready test that the hub has, by its document's name. A name ends in
-/// an id that begins with the time at which it was asked, so their order is that of the asks.
+/// Every Ready build and Ready test that the hub has, by its document's name.
 #[derive(Default)]
 pub struct Tests {
     builds: BTreeMap<String, Build>,
@@ -132,31 +142,58 @@ impl Tests {
     }
 
     pub fn firsts(&self) -> Vec<First> {
-        let mut seen = BTreeMap::new();
-        for run in self.runs.values() {
-            let build = self.builds.get(&format!("{BUILD}{}", run.build));
+        /// The oldest run of a life.
+        struct Oldest<'a> {
+            order: (&'a str, Option<Time>),
+            came: &'a Came,
+            sure: bool,
+        }
+        let mut runs: Vec<_> = (self.runs.values())
+            .map(|run| {
+                let build = self.builds.get(&format!("{BUILD}{}", run.build));
+                let order = (run.made.as_str(), build.and_then(|b| b.asked));
+                (order, build, run)
+            })
+            .collect();
+        runs.sort_by_key(|(order, ..)| *order);
+
+        let mut lives: BTreeMap<_, Oldest> = BTreeMap::new();
+        // The tasks whose last run has no build record, so that its life is not known. Lives
+        // follow each other: it can be of the life of the task's next run, and of no later one.
+        let mut unknown = BTreeSet::new();
+        for (order, build, run) in runs {
             // Without a task it is nobody's first.
             let Some(issue) = build.and_then(|b| b.issue).or(run.issue) else {
                 continue;
             };
-            let life = build.map_or(0, |b| b.life);
-            if let Entry::Vacant(place) = seen.entry((&run.repo, issue, life, &run.platform)) {
-                place.insert(&run.came);
+            let task = (&run.repo, issue, &run.platform);
+            let Some(build) = build else {
+                unknown.insert(task);
+                continue;
+            };
+            let sure = !unknown.remove(&task);
+            match lives.entry((task, build.life)) {
+                Entry::Vacant(place) => {
+                    let came = &run.came;
+                    place.insert(Oldest { order, came, sure });
+                }
+                // Two that nothing puts in an order.
+                Entry::Occupied(mut place) if place.get().order == order => {
+                    place.get_mut().sure = false;
+                }
+                Entry::Occupied(_) => {}
             }
         }
-        (seen.into_iter())
-            .filter_map(|((repo, _, _, platform), came)| match came {
-                Came::Ended {
-                    at,
-                    failed,
-                    counts: true,
-                } => Some(First {
+        (lives.into_iter())
+            .filter(|(_, oldest)| oldest.sure)
+            .filter_map(|(((repo, _, platform), _), oldest)| match oldest.came {
+                Came::Open => None,
+                Came::Ended { at, failed } => Some(First {
                     repo: repo.clone(),
                     platform: platform.clone(),
                     at: *at,
                     failed: *failed,
                 }),
-                _ => None,
             })
             .collect()
     }
@@ -186,27 +223,29 @@ mod tests {
 
     fn built(tests: &mut Tests, n: u32, body: Value) {
         let name = format!("{BUILD}b-{n}");
-        let build = json!({ "purpose": "ready", "asked": { "request": { "body": body } } });
-        tests.put(&name, read(&name, &build));
+        let env = json!({ "time": format!("20261220T01000{n}Z") });
+        let build =
+            json!({ "purpose": "ready", "asked": { "request": { "env": env, "body": body } } });
+        tests.put(&name, read(&name, &build, |_| true));
     }
 
     fn ran(tests: &mut Tests, n: u32, status: &str, more: Value) {
         let name = format!("{RUN}20261220-02000{n}-cd0000");
         let mut run = json!({
-            "repo": "demo", "platform": "linux", "arch": "x86_64", "build": format!("b-{n}"),
+            "id": format!("20261220-02000{n}-cd0000"), "repo": "demo", "platform": "linux", "arch": "x86_64", "build": format!("b-{n}"),
             "kind": "release", "purpose": "ready", "status": status,
             "started_at": "20261220T020000Z", "ended_at": format!("20261220T03000{n}Z"),
         });
         for (field, value) in more.as_object().unwrap() {
             run[field] = value.clone();
         }
-        tests.put(&name, read(&name, &run));
+        tests.put(&name, read(&name, &run, |_| true));
     }
 
     /// Each first test: its platform, the second at which it ended, whether it failed.
     fn firsts(tests: &Tests) -> Vec<(String, i64, bool)> {
         (tests.firsts().into_iter())
-            .map(|f| (f.platform, f.at.timestamp() % 60, f.failed))
+            .map(|f| (f.platform, f.at.unwrap().timestamp() % 60, f.failed))
             .collect()
     }
 
@@ -290,38 +329,90 @@ mod tests {
     }
 
     #[test]
-    fn a_repeat_and_a_result_of_other_work_do_not_count_nor_does_what_follows() {
+    fn a_repeat_and_a_result_of_other_work_are_left_out() {
         for left_out in [
             json!({ "retry_of": "20261220-010000-cd0000" }),
             json!({ "automatic_retry": true }),
             json!({ "replaces": "20261220-010000-cd0000" }),
-            json!({ "replaced": { "by": "20261220-040000-cd0000" } }),
             json!({ "reused": { "from": "20261220-010000-cd0000", "host": "a", "how": "pass" } }),
         ] {
-            let mut tests = Tests::default();
-            ready(&mut tests, 2, "fail", left_out.clone());
-            ready(&mut tests, 3, "pass", json!({}));
-            assert!(firsts(&tests).is_empty(), "{left_out}");
-            // After a first test of its own it changes nothing.
-            ready(&mut tests, 1, "fail", json!({}));
-            assert_eq!(firsts(&tests), linux(1, true), "{left_out}");
+            for status in ["running", "pass"] {
+                let mut tests = Tests::default();
+                ready(&mut tests, 1, "not-run", json!({}));
+                ready(&mut tests, 2, status, left_out.clone());
+                assert!(firsts(&tests).is_empty(), "{left_out}");
+                // The next one that runs its own tests is the first.
+                ready(&mut tests, 3, "fail", json!({}));
+                assert_eq!(firsts(&tests), linux(3, true), "{left_out}");
+            }
         }
     }
 
     #[test]
-    fn the_task_is_the_builds_or_else_the_asking_workers() {
+    fn a_first_test_that_was_replaced_since_still_counts() {
         let mut tests = Tests::default();
-        ran(&mut tests, 1, "fail", json!({}));
+        let replaced = json!({ "replaced": { "by": "20261220-020002-cd0000" } });
+        ready(&mut tests, 1, "fail", replaced);
+        let replaces = json!({ "replaces": "20261220-020001-cd0000" });
+        ready(&mut tests, 2, "pass", replaces);
+        assert_eq!(firsts(&tests), linux(1, true));
+    }
+
+    #[test]
+    fn a_run_without_its_build_leaves_the_next_life_open() {
+        let mut tests = Tests::default();
+        let life = |n: u64| json!({ "issue": 7, "life": n });
+        let asker = json!({ "notify_parts": { "issue": 7 } });
+        ran(&mut tests, 1, "fail", asker);
+        // Its life is not known, and it is not taken for the first.
         assert!(firsts(&tests).is_empty());
-        ran(
-            &mut tests,
-            1,
-            "fail",
-            json!({ "notify_parts": { "issue": 7 } }),
-        );
+        for (n, of) in [(2, 5), (3, 5), (4, 9)] {
+            built(&mut tests, n, life(of));
+            ran(&mut tests, n, "pass", json!({}));
+        }
+        // It can be of life 5, whose first test is then not known. It is not of life 9.
+        assert_eq!(firsts(&tests), linux(4, false));
+        // With its build it has its place.
+        built(&mut tests, 1, life(5));
+        assert_eq!(firsts(&tests), [linux(1, true), linux(4, false)].concat());
+    }
+
+    #[test]
+    fn two_of_one_second_follow_the_order_of_their_builds_or_do_not_count() {
+        let same = |id: &str| json!({ "id": format!("20261220-020000-{id}") });
+        let mut tests = Tests::default();
+        // The digest at the end of an id is no order.
+        ready(&mut tests, 1, "fail", same("ffffff"));
+        ready(&mut tests, 2, "pass", same("000000"));
         assert_eq!(firsts(&tests), linux(1, true));
+        // Two runs of one build.
+        let mut again = same("000000");
+        again["build"] = json!("b-1");
+        ran(&mut tests, 2, "pass", again);
+        assert!(firsts(&tests).is_empty());
+    }
+
+    #[test]
+    fn a_missing_end_is_told_and_not_guessed() {
+        let mut tests = Tests::default();
+        ready(&mut tests, 1, "fail", json!({ "ended_at": null }));
         ready(&mut tests, 2, "pass", json!({}));
-        assert_eq!(firsts(&tests), linux(1, true));
+        let first = &tests.firsts()[0];
+        assert_eq!(
+            (tests.firsts().len(), first.at, first.failed),
+            (1, None, true)
+        );
+    }
+
+    #[test]
+    fn a_record_that_is_not_as_its_contract_has_it_is_not_taken() {
+        let mut tests = Tests::default();
+        ready(&mut tests, 1, "fail", json!({}));
+        let name = format!("{RUN}20261220-020001-cd0000");
+        let bad = json!({ "purpose": "ready", "kind": "release", "status": "pass" });
+        assert!(tests.put(&name, read(&name, &bad, |_| false)));
+        ready(&mut tests, 2, "pass", json!({}));
+        assert_eq!(firsts(&tests), linux(2, false));
     }
 
     #[test]
@@ -332,7 +423,7 @@ mod tests {
         tests.keep(BUILD, &BTreeSet::new());
         tests.keep(RUN, &BTreeSet::from([name.clone()]));
         assert_eq!((tests.builds.len(), tests.runs.len()), (0, 1));
-        assert!(tests.put(&name, read(&name, &Value::Null)));
-        assert!(!tests.put(&name, read(&name, &Value::Null)));
+        assert!(tests.put(&name, read(&name, &Value::Null, |_| true)));
+        assert!(!tests.put(&name, read(&name, &Value::Null, |_| true)));
     }
 }

@@ -560,28 +560,35 @@ async fn a_build_is_held_until_it_has_ended() {
 async fn the_page_is_told_which_first_tests_failed() {
     let page = Page::new();
     let (builder, tester) = (page.hub.connect("builder"), page.hub.connect("tester"));
-    let build = example("builder/doc.builder.build.v2.examples/ok/ready-worker.json");
-    let name = format!("doc.builder.build.{}", build["id"].as_str().unwrap());
-    builder.doc_create(&name, build).await.unwrap();
+    for issue in 8..=10 {
+        let mut build = example("builder/doc.builder.build.v2.examples/ok/ready-worker.json");
+        let id = format!("20261220-020100-ab00{issue:02}");
+        let name = format!("doc.builder.build.{id}");
+        build["id"] = json!(id);
+        build["asked"]["request"]["body"]["issue"] = json!(issue);
+        builder.doc_create(&name, build).await.unwrap();
+    }
     let now = page.hub.connect("console").clock().now();
     let ended = |hours: i64| hgl_ai_kit::clock::utc_stamp(now - chrono::Duration::hours(hours));
     let run = |issue: u64, status: &str, hours: i64| {
         let mut run = example("tester/doc.tester.run.v2.examples/ok/ready-worker.json");
+        run["id"] = json!(format!("20261220-0202{issue:02}-cd0000"));
         run["build"] = json!(format!("20261220-020100-ab00{issue:02}"));
-        run["notify_parts"]["issue"] = json!(issue);
         run["status"] = json!(status);
         run["ended_at"] = json!(ended(hours));
         run
     };
-    // The last one ended before the eight days that the page counts.
-    let mut runs = [
+    // Older than the good one of its task, and not as its contract has it.
+    let mut bad = run(8, "fail", 31);
+    bad["id"] = json!("20261220-020101-cd0000");
+    bad["platform"] = json!("no-platform");
+    let runs = [
         run(8, "pass", 30),
         run(9, "running", 0),
+        // It ended before the eight days that the page counts.
         run(10, "fail", 193),
+        bad,
     ];
-    // Its task is known from the build alone.
-    runs[0]["build"] = json!("20261220-020100-ab0000");
-    runs[0].as_object_mut().unwrap().remove("notify_parts");
     let mut at = Vec::new();
     for (n, run) in runs.into_iter().enumerate() {
         let name = format!("doc.tester.run.{n}");

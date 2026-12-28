@@ -6,6 +6,7 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use hgl_ai_kit::testing::player::Contracts;
 use serde_json::{Value, json};
@@ -31,6 +32,13 @@ struct Seatbelt {
     profile: String,
 }
 
+/// Each [`Host`] shares this, and [`Host::alone`] has it to itself. A run under Landlock
+/// cannot read the environment of a process outside its domain. One of another test that is
+/// of the same control group and younger than the run could be of the run for all that the
+/// kit can tell, so the run rightly reports no verified end (#3020, #6436). This keeps out
+/// the processes of this program only: see [`only_unread`] for those of others.
+static PROCESSES: RwLock<()> = RwLock::new(());
+
 struct Host {
     _dir: tempfile::TempDir,
     root: PathBuf,
@@ -38,6 +46,9 @@ struct Host {
     cwd: PathBuf,
     #[cfg(target_os = "macos")]
     within: Option<Seatbelt>,
+    // Last, so that they are released last.
+    _shared: Option<RwLockReadGuard<'static, ()>>,
+    _alone: Option<RwLockWriteGuard<'static, ()>>,
 }
 
 /// What one call of the program gave.
@@ -55,7 +66,22 @@ impl Out {
 }
 
 impl Host {
+    /// A test has one at a time: a second could wait for ever behind [`Host::alone`].
     fn new() -> Self {
+        let shared = PROCESSES.read().unwrap_or_else(PoisonError::into_inner);
+        Self::with(Some(shared), None)
+    }
+
+    /// A host while no other test has one, and so none has a process.
+    fn alone() -> Self {
+        let alone = PROCESSES.write().unwrap_or_else(PoisonError::into_inner);
+        Self::with(None, Some(alone))
+    }
+
+    fn with(
+        shared: Option<RwLockReadGuard<'static, ()>>,
+        alone: Option<RwLockWriteGuard<'static, ()>>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let stand_in = examples::data("codex");
@@ -78,6 +104,8 @@ impl Host {
             cwd,
             #[cfg(target_os = "macos")]
             within: None,
+            _shared: shared,
+            _alone: alone,
         }
     }
 
@@ -1525,7 +1553,8 @@ fn renewing_a_login_updates_bindings_while_a_turn_runs() {
     use std::io::BufRead as _;
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 
-    let h = Host::new();
+    // The confined turn below has to verify its own teardown.
+    let h = Host::alone();
     let login = h.signed_in("codex-a");
     let initial = std::fs::read(login.join("auth.json")).unwrap();
     let b1 = h.where_("codex-a", 1);
@@ -1720,6 +1749,9 @@ fn renewing_a_login_updates_bindings_while_a_turn_runs() {
             "\n",
         )
         .as_bytes();
+        // From here on, what the run leaves without a parent becomes a child of this process.
+        // Dropped before `h`, also when an assertion fails: later tests find it as it was.
+        let _reaper = Subreaper::set();
         let mut confined = spawn_run(&h, &binding_file, &b1, true);
         confined
             .stdin
@@ -1741,13 +1773,123 @@ fn renewing_a_login_updates_bindings_while_a_turn_runs() {
         let mut rest = String::new();
         std::io::Read::read_to_string(&mut out, &mut rest).unwrap();
         let status = confined.wait().unwrap();
-        assert!(status.success(), "{line}{rest}");
         let last: Value = serde_json::from_str(rest.lines().last().unwrap()).unwrap();
         assert_eq!(last["line"], "result", "{rest}");
-        assert_eq!(last["result_ok"], true, "{rest}");
+        assert_eq!(
+            last["ended"],
+            json!({"kind": "exited", "status": 0}),
+            "{rest}"
+        );
+        // Whatever the run says of its teardown, the kernel says whether a process of it is
+        // left. No other test has a child here ([`Host::alone`]).
+        let cleanup = unverified_cleanup(&h);
+        assert_no_child_left(&format!("{line}{rest}{cleanup}"));
+        // So what the run could not read was not of it. That is the one refusal which is
+        // right here: other programs have processes in this control group.
+        if !status.success() && only_unread(&cleanup) {
+            eprintln!("the run could not read processes of other programs: {cleanup}");
+            assert_eq!(last["result_ok"], false, "{rest}");
+            assert_eq!(
+                last["error"], "a process of the run may still be running",
+                "{rest}"
+            );
+        } else {
+            assert!(status.success(), "{line}{rest}{cleanup}");
+            assert_eq!(last["result_ok"], true, "{rest}");
+        }
         assert_eq!(std::fs::read(b1.join("auth-before")).unwrap(), before_ll);
         assert_eq!(std::fs::read(b1.join("auth-after")).unwrap(), after_ll);
     }
+}
+
+/// Where [`spawn_run`] keeps the program's log.
+const RUN_LOG: &str = "run-stderr";
+
+/// The log's lines on a cleanup that was not verified: the processes that were left, and
+/// those that could not be read. Nothing else of the log is shown.
+#[cfg(target_os = "linux")]
+fn unverified_cleanup(h: &Host) -> String {
+    let log = std::fs::read(h.root.join(RUN_LOG)).unwrap();
+    String::from_utf8_lossy(&log)
+        .lines()
+        .filter(|l| l.contains("could not verify run cleanup"))
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+/// While this lives, an orphan among the descendants of this process becomes its child, also
+/// one in a session of its own, instead of the child of a process further up. The setting is
+/// the whole process's, so its drop puts back what was there.
+#[cfg(target_os = "linux")]
+struct Subreaper {
+    before: libc::c_int,
+}
+
+#[cfg(target_os = "linux")]
+impl Subreaper {
+    fn set() -> Self {
+        let mut before: libc::c_int = 0;
+        let to = (&raw mut before) as libc::c_ulong;
+        let got = Self::call(libc::PR_GET_CHILD_SUBREAPER, to);
+        assert_eq!(got, 0, "{}", std::io::Error::last_os_error());
+        assert_eq!(Self::put(1), 0, "{}", std::io::Error::last_os_error());
+        Self { before }
+    }
+
+    fn put(value: libc::c_int) -> libc::c_int {
+        Self::call(
+            libc::PR_SET_CHILD_SUBREAPER,
+            libc::c_ulong::from(value != 0),
+        )
+    }
+
+    /// prctl(2) is variadic, and a C library may read all four arguments, each as wide as a
+    /// register: so all four are given, in that width.
+    fn call(option: libc::c_int, value: libc::c_ulong) -> libc::c_int {
+        const NONE: libc::c_ulong = 0;
+        // SAFETY: called for two options only. PR_SET_CHILD_SUBREAPER sets a flag of this
+        // process, and PR_GET_CHILD_SUBREAPER writes one int to `value`, the address of one
+        // that outlives the call.
+        unsafe { libc::prctl(option, value, NONE, NONE, NONE) }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Subreaper {
+    fn drop(&mut self) {
+        // No assertion: this can run while a test unwinds.
+        if Self::put(self.before) != 0 {
+            let why = std::io::Error::last_os_error();
+            eprintln!("putting back the child subreaper setting: {why}");
+        }
+    }
+}
+
+/// Collect the children that have ended, and fail unless the kernel then says that this
+/// process has none (`ECHILD`). Under [`Subreaper`], once a run's own process was waited
+/// for, each process that it left is a child of this one or below such a child. So this
+/// proves the run's end by no scan, no environment and no time.
+#[cfg(target_os = "linux")]
+fn assert_no_child_left(what: &str) {
+    loop {
+        // SAFETY: a null status is allowed; the call collects only children that ended.
+        let pid = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG | libc::__WALL) };
+        if pid > 0 {
+            continue;
+        }
+        let why = std::io::Error::last_os_error();
+        assert_ne!(pid, 0, "a process of the run is left: {what}");
+        assert_eq!(why.raw_os_error(), Some(libc::ECHILD), "{why}: {what}");
+        return;
+    }
+}
+
+/// Whether `cleanup` ([`unverified_cleanup`]) names no survivor, only processes that the run
+/// could not read. Test programs of other units run beside this one (`ci/v3-gate.sh`), and
+/// no lock of this program keeps theirs out of the control group.
+#[cfg(target_os = "linux")]
+fn only_unread(cleanup: &str) -> bool {
+    cleanup.contains("left=[] unread=[") && !cleanup.contains("unread=[]")
 }
 
 fn spawn_run(
@@ -1777,9 +1919,11 @@ fn spawn_run(
     .env("PATH", "/usr/bin:/bin")
     .env("HOME", &h.root)
     .envs(ENV)
+    // The log is read by its text: no colours.
+    .env("NO_COLOR", "1")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    .stderr(std::fs::File::create(h.root.join(RUN_LOG)).unwrap());
     #[cfg(target_os = "linux")]
     let _ruleset = if confine_landlock {
         Some(apply_landlock(&mut cmd, h, binding_file, binding_dir))

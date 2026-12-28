@@ -108,13 +108,17 @@ they ended: the last 24 hours, and the 7 days before.
 
 - Counted is the first Ready test of each life of a task on each platform: failed, of those that ended.
 - The run's record (`doc.tester.run`) has no life. The task and its life are in the request in the
-  record of the build that it tested (`doc.builder.build`). Without that record it is the first life
-  of the task whose worker asked.
-- Landing checks, artifact tests and a role's own runs are not looked at, nor is a run that ended as
-  not run or stopped: the next one is the first.
-- The oldest that is left has the place. While it goes on nothing counts. If it is a repeat
-  (`again`, `fresh`), states another run's work or was replaced, its life does not count on that
-  platform: a later Ready is not the first, and would make the share look better than it is.
+  record of the build that it tested (`doc.builder.build`). A run without that record does not
+  count, nor does the task's next run where that would be the first of its life.
+- Left out before the first is looked for: landing checks, artifact tests, a role's own runs, repeats
+  (`again`, `fresh`), results of another run's work, and what ended as not run or stopped. So
+  after a run that was not run and its repeat, the next Ready has the first test.
+- The oldest of the rest is the first, and while it goes on nothing counts. It still is one when
+  `fresh` replaced it since.
+- The order is that of the seconds in which the runs were made, then of those in which their builds
+  were asked. Where both are the same, neither counts.
+- One whose record states no end is in no span. The line of its repository says how many there are.
+- A record that is not as its contract has it is not taken.
 
 But for that the page derives nothing. A row is put in a group by its own fields and in the queue in the order
 of `hgl-ai status`. A title is shown as a sentence: without its priority, its unit and the

@@ -541,14 +541,17 @@ impl Feed {
         }
         if let Some(firsts) = state.firsts.as_ref().filter(|_| state.firsts_at > from) {
             let old = now - chrono::Duration::days(FIRST_DAYS);
-            let rows = firsts.iter().filter(|f| f.at > old).map(|f| {
-                json!({
-                    "repo": mask_key(&f.repo),
-                    "platform": f.platform,
-                    "at": utc_stamp(f.at),
-                    "failed": f.failed,
-                })
-            });
+            let rows = firsts
+                .iter()
+                .filter(|f| f.at.is_none_or(|at| at > old))
+                .map(|f| {
+                    json!({
+                        "repo": mask_key(&f.repo),
+                        "platform": f.platform,
+                        "at": f.at.map(utc_stamp),
+                        "failed": f.failed,
+                    })
+                });
             update["first_tests"] = rows.collect();
         }
         let old = now - chrono::Duration::hours(state.shown.tuning.landed_hours.into());
@@ -564,7 +567,9 @@ impl Feed {
     }
 
     fn put(&self, source: &Source, doc: Doc) {
-        let fact = first::read(&doc.name, &doc.value);
+        // Also of one that is over, which `read` leaves unlooked at.
+        let accepted = |value: &Value| accepts(source.contract, value);
+        let fact = first::read(&doc.name, &doc.value, accepted);
         let read = source.read(doc.value);
         self.change(|state, at| {
             let found = state.tests.put(&doc.name, fact) && state.find_firsts(at);

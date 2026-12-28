@@ -392,9 +392,16 @@ test("first tests that failed are counted by repository, platform and time", () 
     first("demo", "20261215T120000Z", true),
     first("older", "20261201T120000Z", true),
     first("core", "20261220T120000Z", false),
+    // Now, and by a clock that is ahead.
+    first("core", "20261223T120000Z", true),
+    first("core", "20261223T120001Z", true),
+    first("ahead", "20261223T120001Z", true),
+    // Its record states no end.
+    first("core", null, true),
   ], NOW);
+  assert.deepEqual(rows.map((r) => r.undated), [1, 0]);
   assert.deepEqual(rows.map((r) => [r.repo, r.day, r.before]), [
-    ["core", { failed: 0, ended: 0, share: "" }, { failed: 0, ended: 1, share: "0%" }],
+    ["core", { failed: 1, ended: 1, share: "100%" }, { failed: 0, ended: 1, share: "0%" }],
     ["demo", { failed: 1, ended: 3, share: "33%" }, { failed: 1, ended: 2, share: "50%" }],
   ]);
   assert.deepEqual(rows[1].platforms.map((p) => [p.platform, p.day.share, p.day.ended, p.before.ended]), [
