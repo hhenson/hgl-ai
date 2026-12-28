@@ -486,7 +486,8 @@ For a placed Ready the same grace applies. A peer on any platform can
 end the pending run at its current revision with `ready_rebuild`. A later
 result or `again` cannot revive it. Builder follows that record to rebuild
 elsewhere under the original ask. A closed, cancelled or replaced run
-does not call for a rebuild. A closure marks the claims of all testers
+does not call for a rebuild. A build that was replaced by such a fence still
+serves the Ready of another ask that reuses it. A closure marks the claims of all testers
 before its tombstone, so a fence or a start that is being written loses.
 Each claim keeps in `opening` the stream place of the decision that had last
 given its task out. A claim from before the last closure ends without a start

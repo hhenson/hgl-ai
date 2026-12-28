@@ -238,6 +238,21 @@ pub(crate) fn replaced(b: &Value) -> Option<String> {
     })
 }
 
+/// The same for `b`, which states the work of `maker`. A fence replaces that for its own
+/// ask alone (`replaced.ready_run`): what another ask made from it stands.
+pub(crate) fn source_replaced(b: &Value, maker: &Value) -> Option<String> {
+    let ask = |b: &Value| {
+        let request = &b["asked"]["request"];
+        (request["env"]["id"].clone(), request["body"]["id"].clone())
+    };
+    let link = &maker["replaced"];
+    let other = link["ready_run"].is_string() && link["override"].is_null();
+    if other && ask(b) != ask(maker) {
+        return None;
+    }
+    replaced(maker)
+}
+
 /// An artifact or a release build is of one version. An older tester did not save it.
 pub(crate) fn check_version(r: &Value, b: &Value) -> Result<()> {
     ensure!(
@@ -977,7 +992,7 @@ impl Lane {
                 || maker["version"] == b["version"],
             "build reuses the work of another version"
         );
-        match replaced(&maker) {
+        match source_replaced(b, &maker) {
             Some(why) => bail!(why),
             None => Ok(()),
         }

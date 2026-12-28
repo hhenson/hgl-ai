@@ -21,8 +21,9 @@ async fn tested(h: &dyn Hub, r: &Value) -> Result<Option<String>> {
     for k in ["build", "for"] {
         let build = read(h, lane::BUILDS, &r[k]).await?;
         let maker = read(h, lane::BUILDS, &build["reused"]["from"]).await?;
-        if let Some(why) = [&build, &maker].into_iter().find_map(lane::replaced) {
-            return Ok(Some(why));
+        let why = lane::replaced(&build).or_else(|| lane::source_replaced(&build, &maker));
+        if why.is_some() {
+            return Ok(why);
         }
     }
     Ok(None)

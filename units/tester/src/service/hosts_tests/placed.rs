@@ -3,6 +3,10 @@ use hgl_ai_kit::hub::memory::Gate;
 
 async fn placed(two: &Two) -> (Message, String) {
     let build = two.example("doc.builder.build.v2", "ready-placed.json");
+    built(two, build).await
+}
+
+async fn built(two: &Two, build: Value) -> (Message, String) {
     let id = field(&build, "id").unwrap();
     let mut event = two.example("evt.builder.built.v2", "ready-worker.json");
     event["env"]["about"] = build["asked"]["request"]["env"]["about"].clone();
@@ -257,6 +261,52 @@ async fn a_placed_ready_fence_excludes_another_retry_of_the_original() {
         get(b.as_ref(), OLD).await.unwrap().value["status"],
         "not-run"
     );
+}
+
+/// Two asks have one pack, and its tester is away. The builder has already put another
+/// build in the place of the first one when the second is looked at.
+#[tokio::test(start_paused = true)]
+async fn a_build_replaced_for_its_own_ask_alone_does_not_end_the_run_of_a_borrower() {
+    let cases = [
+        ("another-ask", "ready_run", true),
+        ("another-ask", "override", false),
+        ("ask-ready-placed", "ready_run", false),
+    ];
+    for (ask, link, counts) in cases {
+        let mut two = Two::new();
+        let (a, peer) = two.tester("host-a", linux(), &[("host-b", mac())]);
+        let (b, owner) = two.tester("host-b", mac(), &[("host-a", linux())]);
+        let (m, first) = placed(&two).await;
+        let mut borrower = m.body.clone();
+        for k in ["asked", "ready_placement"] {
+            borrower[k] = two.example("doc.builder.build.v2", "ready-placed.json")[k].clone();
+        }
+        borrower["reused"] = json!({"from":m.body["id"],"host":"host-b","how":"pass"});
+        borrower["id"] = "20261228-060000-abcdef".into();
+        borrower["asked"]["request"]["env"]["id"] = ask.into();
+        let (other, second) = built(&two, borrower).await;
+        for m in [&m, &other] {
+            peer.jobs.handle(a.as_ref(), m).await.unwrap();
+        }
+        two.p.clock.advance(chrono::Duration::seconds(300));
+        peer.jobs.rescue_one(a.as_ref(), &key(&first)).await.unwrap();
+        let fenced = get(a.as_ref(), &first).await.unwrap().value;
+        assert_eq!(fenced["ready_rebuild"], true);
+        let builder = two.p.connect("builder");
+        let name = format!("{}{}", lane::BUILDS, field(&m.body, "id").unwrap());
+        let mut made = builder.doc_get(&name).await.unwrap().unwrap();
+        made.value["replaced"] = json!({"by":"20261228-070000-abcdef",link:first});
+        let at = made.revision;
+        builder.doc_update(&name, made.value, at).await.unwrap();
+
+        let row = get(b.as_ref(), &second).await.unwrap().value;
+        let build = owner.jobs.build_of(b.as_ref(), &row).await;
+        assert_eq!(build.is_ok(), counts, "{ask}: {build:?}");
+        peer.jobs.rescue_one(a.as_ref(), &key(&second)).await.unwrap();
+        let row = get(a.as_ref(), &second).await.unwrap().value;
+        assert_eq!(row["status"], "not-run");
+        assert_eq!(row["ready_rebuild"] == true, counts, "{ask}: {row}");
+    }
 }
 
 const RETRY: &str = "20261218-172241-4b5c6d";
