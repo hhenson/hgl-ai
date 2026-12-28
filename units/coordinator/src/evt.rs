@@ -113,6 +113,11 @@ impl Origin {
         self.taken.is_none_or(|at| at < created)
     }
 
+    /// Whether its EVT was there at this time.
+    pub fn since(&self, at: Time) -> bool {
+        self.created.is_some_and(|created| at >= created)
+    }
+
     /// Whether both are known to be of one EVT.
     pub fn same_evt(&self, other: &Self) -> bool {
         self.created.is_some() && self.created == other.created
@@ -187,6 +192,13 @@ impl At {
     pub fn or_newer(self, other: Self) -> Self {
         if other.newer(&self) { other } else { self }
     }
+}
+
+/// What tells today's EVT from any other in an ID that is made from a place.
+/// NOTES keeps an ID for longer than an EVT that is made again.
+pub(crate) async fn mark(hub: &dyn Hub) -> Result<String> {
+    let created = hub.stream_state("evt.forge.pr").await?.created;
+    Ok(format!("{:x}", created.timestamp_micros()))
 }
 
 /// These in the order of their places, across an EVT that was remade. Those of

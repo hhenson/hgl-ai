@@ -1438,7 +1438,11 @@ or a review of an earlier EVT says nothing of a visit that began in a later one.
 The judge of a review knows no EVT. It gets the places as they are while all are
 of one EVT, and else numbers in the same order. The start and the end of a lifetime,
 the openings of its issue and pull requests, and a landing that is kept for one of
-them are ordered so too (#6238). What the forge said of a pull
+them are ordered so too (#6238). A landing from before its pull request opened
+again in this lifetime is of the one before, however late it comes. The record of
+an end has the EVT that it was made in as part of its ID, since NOTES outlives
+EVT. State's documents name no EVT, so the time of a document tells whether it is
+from before an end. What the forge said of a pull
 request is folded in that order too, and an event keeps its own entry where one of
 a later EVT has the same place.
 

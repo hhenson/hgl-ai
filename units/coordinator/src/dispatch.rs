@@ -2743,18 +2743,20 @@ impl Handling<'_> {
                     self.reopen(hub, &mut journal, &mut rev, trigger).await?;
                     return Ok(Handled::Done);
                 }
-                Fact::Closed(_, Some(l)) if journal.row.corrects(&l) => {
+                Fact::Closed(_, Some(l))
+                    if journal.row.corrects(&l) && !journal.row.predates(at, &l) =>
+                {
                     match journal.row.lands(hub, &l).await? {
                         Lands::Refused(why) => return Ok(Handled::Refused(why.into())),
                         Lands::Early => journal.row.review.hold(at, l),
-                        Lands::Ends => journal.correct(hub, (at, trigger), l).await?,
+                        Lands::Ends => journal.correct(hub, (at, at), l).await?,
                     }
                     rev = journal.save(hub, Some(rev)).await?;
                 }
                 Fact::Pull(o)
                     if journal.row.closing.unlanded() && journal.row.review.after_end(&o) =>
                 {
-                    journal.take_landings(hub, trigger).await?;
+                    journal.take_landings(hub, at).await?;
                     rev = journal.save(hub, Some(rev)).await?;
                 }
                 _ if newer => rev = journal.save(hub, Some(rev)).await?,
@@ -2869,7 +2871,7 @@ impl Handling<'_> {
                 match row.review.observe(hub, &o, pull).await? {
                     Err(why) => {
                         // It can state the head of a landing all the same.
-                        let landed = journal.take_landings(hub, trigger).await?;
+                        let landed = journal.take_landings(hub, at).await?;
                         if !landed {
                             journal.save(hub, revision).await?;
                             return Ok(Handled::Refused(why.into()));
@@ -2884,7 +2886,7 @@ impl Handling<'_> {
                     row.reconcile_pulls(hub).await?;
                 }
                 if !row.work.ended && row.review.over() {
-                    journal.end(hub, (at, trigger), None).await?;
+                    journal.end(hub, (at, at), None).await?;
                 }
                 false
             }
@@ -2932,6 +2934,9 @@ impl Handling<'_> {
                 row.review.hold_former(at, landing);
                 false
             }
+            Fact::Closed(_, Some(landing)) if row.predates(at, &landing) => {
+                return Ok(Handled::Done);
+            }
             Fact::Closed(_, Some(landing)) => {
                 match row.lands(hub, &landing).await? {
                     Lands::Refused(why) => return Ok(Handled::Refused(why.into())),
@@ -2940,7 +2945,7 @@ impl Handling<'_> {
                         changed = true;
                     }
                     Lands::Ends => {
-                        journal.end(hub, (at, trigger), Some(landing)).await?;
+                        journal.end(hub, (at, at), Some(landing)).await?;
                     }
                 }
                 false
@@ -2951,7 +2956,7 @@ impl Handling<'_> {
                     changed |= row.reconcile_pulls(hub).await?;
                 }
                 if row.review.over() {
-                    journal.end(hub, (at, trigger), None).await?;
+                    journal.end(hub, (at, at), None).await?;
                 }
                 false
             }
@@ -3050,7 +3055,7 @@ impl Handling<'_> {
                 return Ok(Handled::Done);
             }
         };
-        changed |= journal.take_landings(hub, trigger).await?;
+        changed |= journal.take_landings(hub, at).await?;
         if attempt && replay {
             // The room is offered once, when all is folded.
             journal.row.wants_room = true;

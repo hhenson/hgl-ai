@@ -8,7 +8,7 @@ use crate::{
     review::IssueState,
 };
 use futures::future::BoxFuture;
-use hgl_ai_kit::{About, Draft, EventStep, Place, Seat, hub::EVENTS};
+use hgl_ai_kit::{About, Draft, EventStep, Place, Seat, Time, hub::EVENTS};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -31,6 +31,9 @@ pub(super) struct Closing {
     // before it began here are still being read again.
     #[serde(default)]
     pub(super) replay: Option<u64>,
+    // The EVT that this place is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replay_in: Option<Origin>,
     // The event whose delivery finished that.
     #[serde(default)]
     pub(super) replayed: u64,
@@ -38,6 +41,9 @@ pub(super) struct Closing {
     // that is retired can still be open.
     #[serde(default)]
     gone: (u64, BTreeSet<u64>),
+    // The EVT that this place is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gone_in: Option<Origin>,
     end: Option<End>,
 }
 
@@ -48,6 +54,10 @@ struct End {
     // The EVT that this place is of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trigger_in: Option<Origin>,
+    // What tells its ID from that of an end at the same place of another EVT.
+    // One that an earlier version saved keeps the ID that it had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mark: Option<String>,
     // The event that let it end the task, if that came later.
     #[serde(default)]
     by: u64,
@@ -157,7 +167,10 @@ impl End {
         let scope = crate::review::scope(task);
         match self.word() {
             Some(word) => format!("end-{}-{scope}", word.by.key()),
-            None => format!("end-{}-{scope}", self.trigger),
+            None => match &self.mark {
+                Some(mark) => format!("end-{}-{mark}-{scope}", self.trigger),
+                None => format!("end-{}-{scope}", self.trigger),
+            },
         }
     }
 
@@ -375,8 +388,23 @@ impl Closing {
 
     /// Whether this PR is over by an end that state, folded through this
     /// place, does not show yet. A PR opened again since has a later place.
-    pub(super) fn released(&self, pr: u64, folded: u64) -> bool {
-        folded < self.gone.0 && self.gone.1.contains(&pr)
+    /// State names no EVT with it: `written`, the time of its document, tells
+    /// whether that is of `today`'s.
+    pub(super) fn released(&self, pr: u64, (folded, written): (u64, Time), today: &Origin) -> bool {
+        let fresh = today.since(written);
+        let before = folded < self.gone.0;
+        self.gone.1.contains(&pr)
+            && match &self.gone_in {
+                Some(origin) if origin.same_evt(today) => before || !fresh,
+                Some(_) => before && !fresh,
+                None => before,
+            }
+    }
+
+    /// The newest end is at this place, and these PRs were over by it.
+    fn let_go(&mut self, at: At, pulls: BTreeSet<u64>) {
+        self.gone = (at.seq, pulls);
+        self.gone_in = at.origin;
     }
 
     /// Ended with no landing, which the lander's record can still correct.
@@ -410,6 +438,11 @@ impl Row {
         !issue.closed() && landed.is_none_or(|e| issue.opened().newer(&e.at()))
     }
 
+    /// Whether this landing is of an earlier lifetime of the task or of its PR.
+    pub(super) fn predates(&self, at: At, l: &Landing) -> bool {
+        self.closing.began().newer(&at) || self.review.before_return(at, l)
+    }
+
     /// Whether the next lifetime waits for a bind of this one.
     pub(super) fn reopens_after_bind(&self) -> bool {
         let end = self.closing.end.as_ref();
@@ -436,7 +469,10 @@ impl Row {
     pub(super) fn absorb(&mut self, staged: crate::pull::Staged) -> crate::pull::Pull {
         self.refusals.absorb(staged.refusals, self.task.issue);
         for (at, l) in staged.landings.all() {
-            self.review.hold(at, l);
+            // It could not be told before the PR's task was known.
+            if !self.predates(at, &l) {
+                self.review.hold(at, l);
+            }
         }
         for (id, said) in staged.withheld {
             self.proofs.withhold(&id, said);
@@ -468,6 +504,7 @@ impl Row {
         let merged = merged.filter(|n| next.closing.retired.contains(n));
         next.closing.merged.extend(merged);
         next.closing.gone = std::mem::take(&mut self.closing.gone);
+        next.closing.gone_in = self.closing.gone_in;
         let began = next.review.issue_state.opened();
         (next.closing.started, next.closing.started_in) = (began.seq, began.origin);
         let old = next.closing.retired.difference(&next.closing.merged);
@@ -482,6 +519,7 @@ impl Row {
         let end = self.closing.end.as_ref().map(End::at);
         let started = from(began);
         next.closing.replay = Some(end.map_or(started, |at| from(at).min(started)));
+        next.closing.replay_in = Some(today);
         *self = next;
         Ok(())
     }
@@ -512,7 +550,7 @@ impl Journal {
     /// Take up the landings that waited for the forge, now that this event is
     /// folded. The first that holds ends the task, or corrects its end. The
     /// caller saves the row. True if it changed.
-    pub(super) async fn take_landings(&mut self, hub: &dyn Hub, by: u64) -> Result<bool> {
+    pub(super) async fn take_landings(&mut self, hub: &dyn Hub, by: At) -> Result<bool> {
         let mut changed = false;
         for (at, l) in self.row.review.held() {
             if self.row.work.ended && !self.row.closing.unlanded() {
@@ -541,7 +579,7 @@ impl Journal {
     pub(super) async fn end(
         &mut self,
         hub: &dyn Hub,
-        (trigger, by): (At, u64),
+        (trigger, by): (At, At),
         landing: Option<Landing>,
     ) -> Result<()> {
         let row = &mut self.row;
@@ -563,7 +601,8 @@ impl Journal {
         let mut end = End {
             trigger: trigger.seq,
             trigger_in: trigger.origin,
-            by,
+            mark: Some(crate::evt::mark(hub).await?),
+            by: by.seq,
             landing,
             supersedes: None,
             decided: false,
@@ -600,10 +639,10 @@ impl Journal {
         } else {
             old.clone()
         };
-        row.closing.gone = (trigger.seq.max(by), gone);
+        row.closing.let_go(trigger.or_newer(by), gone);
         row.closing.retired.extend(old);
         row.closing.end = Some(end);
-        row.review.close(by);
+        row.review.close(by.seq);
         *row.routing = Default::default();
         row.routing.land = land;
         row.refusals = Default::default();
@@ -631,7 +670,7 @@ impl Journal {
     pub(super) async fn correct(
         &mut self,
         hub: &dyn Hub,
-        (trigger, by): (At, u64),
+        (trigger, by): (At, At),
         landing: Landing,
     ) -> Result<()> {
         let row = &mut self.row;
@@ -652,10 +691,12 @@ impl Journal {
         if let Some(land) = &mut row.routing.land {
             land.ended(trigger.seq, Some(&landing));
         }
-        (end.trigger, end.trigger_in, end.by) = (trigger.seq, trigger.origin, by);
-        row.closing.gone = (trigger.seq.max(by), landing.pr.into_iter().collect());
+        (end.trigger, end.trigger_in, end.by) = (trigger.seq, trigger.origin, by.seq);
+        end.mark = Some(crate::evt::mark(hub).await?);
+        let pulls = landing.pr.into_iter().collect();
         end.landing = Some(landing);
         end.decided = false;
+        row.closing.let_go(trigger.or_newer(by), pulls);
         Ok(())
     }
 }
@@ -701,16 +742,16 @@ impl Handling<'_> {
             // The end supersedes the row's review decision, which a stop can
             // have kept off the record.
             Self::publish_review(hub, &j.row).await?;
-            let at = hub.events_tail().await?.seq;
+            let tail = hub.events_tail().await?.seq;
             let word = Word {
                 by: asked.clone(),
                 merged: j.row.review.unrecorded(),
             };
             let place = At {
-                seq: at,
+                seq: tail,
                 origin: Some(Origin::today(hub).await?),
             };
-            j.end(hub, (place, at), None).await?;
+            j.end(hub, (place, place), None).await?;
             let end = j.row.closing.end.as_mut().context("no end")?;
             end.word = Some(Box::new(word));
             // The place is not this step's own, so its ID needs more.
@@ -931,6 +972,15 @@ impl Handling<'_> {
             let started = j.row.closing.began();
             let today = Origin::today(hub).await?;
             let tail = hub.events_tail().await?;
+            // Nothing of an EVT that was made since then has been read. A row of
+            // an earlier version shows it only by a place past the end.
+            let own = match j.row.closing.replay_in {
+                Some(origin) => origin.same_evt(&today),
+                None => at <= tail.seq,
+            };
+            if !own {
+                at = 0;
+            }
             let kinds = TASK_EVENTS.map(str::to_owned);
             while at < tail.seq {
                 let step = hub
@@ -967,11 +1017,13 @@ impl Handling<'_> {
                         return Ok(());
                     }
                     j.row.closing.replay = Some(at);
+                    j.row.closing.replay_in = Some(today);
                     j.save(hub, rev).await?;
                 }
             }
             let (mut j, rev) = load().await?;
             j.row.closing.replay = None;
+            j.row.closing.replay_in = None;
             j.row.closing.replayed = trigger;
             let row = &mut j.row;
             if !row.work.ended && row.review.active() {
@@ -994,5 +1046,45 @@ impl Handling<'_> {
             "waiting for obsolete bind or void"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_end_frees_a_pull_only_before_state_folds_what_came_since() {
+        let time = |s| Time::UNIX_EPOCH + chrono::Duration::seconds(s);
+        let of = |s| Origin::of(time(s));
+        let gone = |seq, origin| {
+            let mut closing = Closing::default();
+            closing.let_go(At { seq, origin }, [40].into());
+            closing
+        };
+        let (old, new) = (of(0), of(100));
+        for (end, folded, written, today, over) in [
+            // One EVT.
+            (gone(60, Some(old)), 59, 50, old, true),
+            (gone(60, Some(old)), 60, 50, old, false),
+            // State wrote it after EVT was made again, or before.
+            (gone(60, Some(old)), 22, 110, new, false),
+            (gone(60, Some(old)), 22, 50, new, true),
+            (gone(60, Some(old)), 61, 50, new, false),
+            // The end is of the new EVT, and state is still behind that.
+            (gone(20, Some(new)), 61, 50, new, true),
+            (gone(20, Some(new)), 19, 110, new, true),
+            (gone(20, Some(new)), 22, 110, new, false),
+            // An earlier version saved it.
+            (gone(60, None), 22, 110, new, true),
+        ] {
+            let why = format!("{} {folded} {written}", end.gone.0);
+            assert_eq!(
+                end.released(40, (folded, time(written)), &today),
+                over,
+                "{why}"
+            );
+            assert!(!end.released(41, (folded, time(written)), &today), "{why}");
+        }
     }
 }

@@ -165,6 +165,27 @@ async fn a_ready_that_the_hub_has_dropped_counts_by_the_newest_head() {
 }
 
 #[tokio::test]
+async fn a_dropped_ready_of_a_later_evt_counts_below_the_place_where_its_task_opened() {
+    let (p, _, ctx) = coding().await;
+    for (seq, kind) in [(59, "issue-closed"), (60, "issue-opened")] {
+        let mut m = event("forge/evt.forge.issue.v1.examples/ok/closed", seq);
+        m.env.about.as_mut().unwrap().repo = Some("demo".into());
+        m.body["number"] = json!(12);
+        m.body["kind"] = json!(kind);
+        if kind == "issue-opened" {
+            m.body.as_object_mut().unwrap().remove("closed_at");
+        }
+        play(&ctx, &m).await;
+    }
+    super::landing::restored::remake(&p);
+    let mut ready = ready(20, HEAD, None);
+    ready.env.id = "ready-gone".into();
+    play(&ctx, &ready).await;
+    play(&ctx, &refused(&p, &ready, "operator")).await;
+    assert_eq!(handed(&p).len(), 1);
+}
+
+#[tokio::test]
 async fn only_the_newest_ready_of_an_open_task_is_handed_back() {
     let (p, _, ctx) = coding().await;
     let first = sent(&p, &ctx, "ready-1").await;

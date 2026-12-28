@@ -28,6 +28,10 @@ pub(crate) struct History {
     // Landings of those, by EVT place, until the PR's opening is known.
     #[serde(default, skip_serializing_if = "Landings::is_empty")]
     former_landings: Landings,
+    // Where each PR of an earlier lifetime opened again in this one. What
+    // landed before is of that lifetime, however late it comes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    returned: BTreeMap<u64, At>,
     // Where a later PR that was followed before this one closed.
     #[serde(default)]
     followed_from: u64,
@@ -255,8 +259,8 @@ impl History {
         self.issue_labels.as_deref().unwrap_or_default()
     }
 
-    /// The EVT place and the head of the task's newest Ready.
-    pub fn newest_ready(&self) -> Option<(u64, &str)> {
+    /// The place and the head of the task's newest Ready.
+    pub fn newest_ready(&self) -> Option<(At, &str)> {
         let heads = self.ready.iter();
         let each = heads.filter_map(|(head, claims)| Some((newest(claims)?, head)));
         let last = each.reduce(|a, b| {
@@ -266,7 +270,7 @@ impl History {
                 b
             }
         });
-        last.map(|(ready, head)| (ready.at, head.as_str()))
+        last.map(|(ready, head)| (ready.place(), head.as_str()))
     }
 
     /// The EVT place of the newest Ready at this head, if it can still be
@@ -281,7 +285,7 @@ impl History {
             } else if now.head.is_some_and(|h| h == head) {
                 ready.place().newer(&now.ready_after)
             } else {
-                self.newest_ready() == Some((at, head))
+                self.newest_ready() == Some((ready.place(), head))
             }
         });
         waits.then_some(at)
@@ -526,14 +530,23 @@ impl History {
         let Some(opened) = pull.returned(began) else {
             return Ok(None);
         };
+        self.returned.insert(o.number, opened);
         for (at, l) in std::mem::take(&mut self.former_landings).all() {
             if l.pr != Some(o.number) {
                 self.former_landings.keep(at, l);
-            } else if at.newer(&opened) {
+            } else if !self.before_return(at, &l) {
                 self.landings.keep(at, l);
             }
         }
         Ok(self.former.remove(&o.number))
+    }
+
+    /// Whether this landing is from before its PR opened again in this lifetime.
+    /// One that names no PR is of the one that is followed.
+    pub fn before_return(&self, at: At, l: &Landing) -> bool {
+        let pr = l.pr.or(self.pull.as_ref().map(|p| p.number));
+        let opened = pr.and_then(|n| self.returned.get(&n));
+        opened.is_some_and(|opened| !at.newer(opened))
     }
 
     // A closed PR that did not merge gives way to the task's next one.

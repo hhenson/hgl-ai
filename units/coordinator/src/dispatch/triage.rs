@@ -267,9 +267,10 @@ impl Passes {
     }
 }
 
-/// Whether the pass that this place starts is saved, or a later one.
+/// Whether the last pass is the automatic one that this place starts.
 pub(super) async fn began(hub: &dyn Hub, repo: &str, place: u64) -> Result<bool> {
-    Ok(Passes::read(hub, repo).await?.0.covers(place))
+    let last = Passes::read(hub, repo).await?.0.pass;
+    Ok(last.is_some_and(|p| p.cause == DAILY && p.place == place))
 }
 
 impl Pass {
@@ -547,6 +548,9 @@ impl Handling<'_> {
         let Ok(to) = seat(rules) else {
             return Ok(false);
         };
+        if let Some(last) = passes.pass.as_ref().filter(|p| p.cause == DAILY) {
+            expected::started(hub, &passes.repo, last.place).await?;
+        }
         let opened = std::mem::take(&mut passes.opened).len();
         let pass = Pass {
             note: note_id(&m.env.id, &passes.repo),

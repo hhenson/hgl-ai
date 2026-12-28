@@ -689,9 +689,15 @@ async fn an_opening_in_a_later_evt_starts_a_lifetime_whatever_its_place() {
         play(&ctx, &pull(at + 4, 40, "pull-request-closed")).await;
         play(&ctx, &issue(at - 1, "issue-closed")).await;
         assert!(!ended(&ctx).await, "{why}");
-        play(&ctx, &issue(at + 5, "issue-closed")).await;
+        // The two ends are at one place, or not.
+        play(&ctx, &issue(at.max(55) + 5, "issue-closed")).await;
         assert!(ended(&ctx).await, "{why}");
         assert_eq!(decisions(&p, "closed").len(), 1, "{why}");
+        let mut notes = all(&p, "note.closed");
+        assert_eq!(notes.len(), 2, "{why}");
+        let last = notes.pop().unwrap();
+        assert_ne!(last.env.id, notes[0].env.id, "{why}");
+        assert_eq!(last.env.to, notes[0].env.to, "{why}");
     }
 }
 
@@ -717,5 +723,80 @@ async fn a_kept_landing_of_an_earlier_evt_does_not_land_a_pr_that_opened_since()
         play(&ctx, &landed(33, Some(12), Some(40))).await;
         assert!(ended(&ctx).await, "{why}");
         assert_eq!(decisions(&p, "landed")[0].body["trigger"], 33, "{why}");
+    }
+}
+
+/// The old landing comes only when its PR has opened again, by an `unskip`.
+#[tokio::test]
+async fn a_landing_of_an_earlier_evt_that_comes_late_ends_and_corrects_nothing() {
+    use super::super::landing::restored::{kept, remake};
+    for (at, names_pr) in [(80, true), (32, true), (80, false)] {
+        let why = format!("{at} {names_pr}");
+        let (p, _, ctx, _) = setup_route(19, true, false).await;
+        play(&ctx, &pull(20, 40, "pull-request-closed")).await;
+        play(&ctx, &issue(21, "issue-closed")).await;
+        play(&ctx, &issue(30, "issue-opened")).await;
+        let old = kept(&p, landed(at, Some(12), names_pr.then_some(40)));
+        remake(&p);
+        play(&ctx, &pr(32, "opened-with-files", HEAD, Some(12))).await;
+        play(&ctx, &old).await;
+        assert!(!ended(&ctx).await, "{why}");
+        play(&ctx, &pull(34, 40, "pull-request-closed")).await;
+        play(&ctx, &issue(35, "issue-closed")).await;
+        assert!(ended(&ctx).await, "{why}");
+        play(&ctx, &old).await;
+        assert!(decisions(&p, "landed").is_empty(), "{why}");
+        // One of this lifetime still corrects the end.
+        play(&ctx, &landed(36, Some(12), Some(40))).await;
+        assert_eq!(decisions(&p, "landed")[0].body["trigger"], 36, "{why}");
+    }
+}
+
+#[tokio::test]
+async fn a_landing_kept_with_a_pr_before_its_task_was_known_is_of_its_own_lifetime() {
+    use super::super::landing::restored::remake;
+    let (p, _, ctx, _) = setup_route(19, true, false).await;
+    play(&ctx, &at(second(landed(80, None, None)), NEXT)).await;
+    play(&ctx, &pull(20, 40, "pull-request-closed")).await;
+    play(&ctx, &issue(21, "issue-closed")).await;
+    assert!(ended(&ctx).await);
+    remake(&p);
+    play(&ctx, &issue(20, "issue-opened")).await;
+    play(&ctx, &second(pr(32, "opened-with-files", NEXT, Some(12)))).await;
+    assert!(!ended(&ctx).await);
+    play(&ctx, &at(landed(33, None, Some(41)), NEXT)).await;
+    assert!(ended(&ctx).await);
+    assert_eq!(decisions(&p, "landed")[0].body["trigger"], 33);
+}
+
+/// The stop comes while a lifetime reads its events, and EVT is made again.
+#[tokio::test]
+async fn a_lifetime_reads_a_later_evt_from_its_start() {
+    use super::super::landing::restored::remake;
+    for marked in [true, false] {
+        let (p, _, ctx, _) = setup_route(19, true, false).await;
+        play(&ctx, &pull(20, 40, "pull-request-closed")).await;
+        play(&ctx, &issue(21, "issue-closed")).await;
+        play(&ctx, &issue(30, "issue-opened")).await;
+        revise(&p, "coordinator", "doc.coordinator.pool", |d| {
+            let closing = &mut d["row"]["closing"];
+            closing["replay"] = json!(60);
+            if marked {
+                closing["replay_in"] = closing["started_in"].clone();
+            }
+        })
+        .await;
+        remake(&p);
+        let mut events = [
+            pr(0, "opened-with-files", HEAD, Some(12)),
+            pr(0, "read", HEAD, Some(12)),
+        ];
+        for (n, m) in events.iter_mut().enumerate() {
+            m.env.id = format!("fresh-{n}");
+            inject(&p, m);
+        }
+        // The first is not delivered before the second.
+        play(&ctx, &events[1]).await;
+        assert_eq!(one(&ctx).await.pr, Some(40), "{marked}");
     }
 }

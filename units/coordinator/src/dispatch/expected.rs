@@ -14,7 +14,7 @@ mod alerts;
 mod evidence;
 mod late;
 
-pub(super) use evidence::{began, ended, observe};
+pub(super) use evidence::{began, ended, observe, started};
 
 const REPORT: &str = "doc.coordinator.work";
 pub(super) const RECHECK: &str = "recheck-queue";
