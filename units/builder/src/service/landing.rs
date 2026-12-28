@@ -8,6 +8,35 @@ pub(super) const WAKE: &str = "doc.builder.artifact-change";
 
 const CLAIMS_CHECK: &str = "artifact claims";
 
+/// Let `host` have `claim`, before the claim is written again. For the host that has it
+/// already, `since` keeps when it got it: the hub's time of the document is that of the
+/// last write.
+pub(super) fn assign(claim: &mut Doc, host: &str) {
+    if claim.value["host"] != host {
+        claim.value["host"] = host.into();
+        claim.value["since"] = Value::Null;
+    } else if claim.value["since"].is_null() {
+        claim.value["since"] = json!(claim.created);
+    }
+}
+
+/// Since when the host of `claim` has it.
+fn assigned(claim: &Doc) -> hgl_ai_kit::Time {
+    serde_json::from_value(claim.value["since"].clone()).unwrap_or(claim.created)
+}
+
+/// What [`Worker::watch_claims`] keeps from one look to the next. Its copy of the claims is
+/// its own: a look that hangs with the worker's must not hold this one.
+#[derive(Default)]
+pub(super) struct ClaimAges {
+    held: Option<hgl_ai_kit::Held>,
+    /// The claims of this host that have a build, which are never asked for again. A look
+    /// that is given up keeps what it found.
+    built: BTreeSet<String>,
+    /// The late claims that the log has.
+    told: BTreeSet<String>,
+}
+
 /// The election of a builder for the landed artifact `id`.
 pub(crate) fn claim_doc(id: &str) -> String {
     format!("{CLAIMS}{id}")
@@ -151,9 +180,9 @@ impl Worker {
         if h.host().is_none() {
             return std::future::pending().await;
         }
-        let mut told = BTreeSet::new();
+        let mut ages = ClaimAges::default();
         loop {
-            for id in self.see_claims(h.as_ref(), &mut told).await {
+            for id in self.see_claims(h.as_ref(), &mut ages).await {
                 tracing::warn!(%id, "a landed artifact for this host has no build after \
                     builder.waits.claim_late");
             }
@@ -162,14 +191,14 @@ impl Worker {
         }
     }
 
-    /// One look of [`Self::watch_claims`]: the claims that are late and not in `told` yet. A
+    /// One look of [`Self::watch_claims`]: the claims that are late and not told yet. A
     /// hub that does not answer is waited for no longer than until the next look is due.
-    pub(super) async fn see_claims(&self, h: &dyn Hub, told: &mut BTreeSet<String>) -> Vec<String> {
+    pub(super) async fn see_claims(&self, h: &dyn Hub, ages: &mut ClaimAges) -> Vec<String> {
         use hgl_ai_kit::Check;
         let waits = &self.lane.cfg.waits;
         let clock = h.clock();
         let read = tokio::select! {
-            read = self.waiting_claims(h) => read,
+            read = self.waiting_claims(h, ages) => read,
             () = waits.pause(clock.as_ref(), |w| w.claim_look) => {
                 Err(anyhow::anyhow!("the hub did not answer within builder.waits.claim_look"))
             }
@@ -195,8 +224,8 @@ impl Worker {
                          read the builder's log",
                     ),
                 };
-                told.retain(|id| late.contains(id));
-                let new = late.into_iter().filter(|id| told.insert(id.clone()));
+                ages.told.retain(|id| late.contains(id));
+                let new = late.into_iter().filter(|id| ages.told.insert(id.clone()));
                 (check, new.collect())
             }
         };
@@ -207,18 +236,27 @@ impl Worker {
     /// How many claims of this host have no build, and which of them wait for it longer than
     /// `waits.claim_late`, by the hub's times: a claim that is made or moved now is not late,
     /// however old its landing is.
-    async fn waiting_claims(&self, h: &dyn Hub) -> Result<(usize, Vec<String>)> {
-        let claims = h.doc_keys(CLAIMS).await?;
-        let builds: BTreeSet<_> = h.doc_keys(PREFIX).await?.into_iter().collect();
+    async fn waiting_claims(
+        &self,
+        h: &dyn Hub,
+        ages: &mut ClaimAges,
+    ) -> Result<(usize, Vec<String>)> {
+        let held = match &mut ages.held {
+            Some(held) => held,
+            none => none.insert(h.doc_hold(CLAIMS).await?),
+        };
         let here = &self.lane.cfg.host;
         let mut waiting = Vec::new();
-        for name in &claims {
+        for (name, claim) in held.newest().await?.iter() {
             if let Some(id) = name.strip_prefix(CLAIMS)
-                && !builds.contains(&key(id))
-                && let Some(claim) = h.doc_get(name).await?
                 && claim.value["host"] == *here
+                && !ages.built.contains(id)
             {
-                waiting.push((id.to_owned(), claim.created));
+                if h.doc_get(&key(id)).await?.is_some() {
+                    ages.built.insert(id.to_owned());
+                } else {
+                    waiting.push((id.to_owned(), assigned(claim)));
+                }
             }
         }
         let count = waiting.len();
@@ -711,7 +749,7 @@ impl Worker {
                     let mut r = self.initial(h.as_ref(), id, asked.clone());
                     r["landing"] = issue.into();
                     routing::away(h.as_ref(), &mut r, builder, reason);
-                    claim.value["host"] = here.clone().into();
+                    assign(&mut claim, here);
                     claim.value["unsupported"] = true.into();
                     claim.value["submission"] = r;
                     match h.doc_update(name, claim.value, claim.revision).await {
@@ -722,7 +760,7 @@ impl Worker {
                 let selected = placement.host();
                 let next = selected.as_ref().unwrap_or(here);
                 if next != owner || claim.value["unsupported"] != selected.is_none() {
-                    claim.value["host"] = next.clone().into();
+                    assign(&mut claim, next);
                     claim.value["unsupported"] = selected.is_none().into();
                     match h.doc_update(name, claim.value, claim.revision).await {
                         Ok(_) => owner::replace(h.as_ref(), WAKE, json!({})).await?,
@@ -747,6 +785,7 @@ impl Worker {
             if unavailable {
                 self.end_unsupported(h.as_ref(), &mut r).await?;
             }
+            assign(&mut claim, here);
             claim.value["submission"] = r;
             match h.doc_update(name, claim.value, claim.revision).await {
                 Ok(_) | Err(HubError::Conflict { .. }) => continue,

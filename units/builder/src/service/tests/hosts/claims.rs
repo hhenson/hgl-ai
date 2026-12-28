@@ -174,20 +174,20 @@ async fn a_claim_that_waits_too_long_for_its_builder_is_told_once() {
     let a = Site::new(&memory, LINUX).await;
     let h = a.h.as_ref();
     let limit = chrono::Duration::from_std(a.worker.lane.cfg.waits.get().claim_late).unwrap();
-    let mut told = BTreeSet::new();
+    let mut ages = landing::ClaimAges::default();
     // The landing is weeks old. The claim is not.
     let id = "20261101-000000-7a6b5c";
     let claim = |id: &str, host: &str| (landing::claim_doc(id), json!({"host":host}));
     for (name, value) in [claim(id, LINUX), claim("20261101-000000-7a6b5d", MAC)] {
         h.doc_create(&name, value).await.unwrap();
     }
-    assert!(a.worker.see_claims(h, &mut told).await.is_empty());
+    assert!(a.worker.see_claims(h, &mut ages).await.is_empty());
     clock.advance(limit);
-    assert!(a.worker.see_claims(h, &mut told).await.is_empty());
+    assert!(a.worker.see_claims(h, &mut ages).await.is_empty());
     assert_eq!(a.worker.claims_check().level, Level::Ok);
     clock.advance(chrono::Duration::seconds(1));
-    assert_eq!(a.worker.see_claims(h, &mut told).await, [id]);
-    assert!(a.worker.see_claims(h, &mut told).await.is_empty());
+    assert_eq!(a.worker.see_claims(h, &mut ages).await, [id]);
+    assert!(a.worker.see_claims(h, &mut ages).await.is_empty());
     let check = a.worker.claims_check();
     assert_eq!(check.level, Level::Warn);
     assert!(check.detail.starts_with("1 of 1 "), "{check:?}");
@@ -196,13 +196,51 @@ async fn a_claim_that_waits_too_long_for_its_builder_is_told_once() {
     // It moves here again: its wait begins anew.
     let (name, value) = claim(id, LINUX);
     owner::replace(h, &name, value).await.unwrap();
-    assert!(a.worker.see_claims(h, &mut told).await.is_empty());
+    assert!(a.worker.see_claims(h, &mut ages).await.is_empty());
     assert_eq!(a.worker.claims_check().level, Level::Ok);
     clock.advance(limit + chrono::Duration::seconds(1));
-    assert_eq!(a.worker.see_claims(h, &mut told).await, [id]);
+    assert_eq!(a.worker.see_claims(h, &mut ages).await, [id]);
     h.doc_create(&key(id), record(id, "queued")).await.unwrap();
-    assert!(a.worker.see_claims(h, &mut told).await.is_empty());
+    assert!(a.worker.see_claims(h, &mut ages).await.is_empty());
     assert_eq!(a.worker.claims_check().level, Level::Ok);
+}
+
+/// The owner commits its submission, and the build is not created: it has the claim since
+/// before that write.
+#[tokio::test(start_paused = true)]
+async fn a_submission_without_its_build_leaves_the_age_of_the_claim() {
+    let (memory, clock) = fleet();
+    let a = Site::new(&memory, LINUX).await;
+    let b = Site::new(&memory, MAC).await;
+    let owner = live_among(&a, &[MAC]).await;
+    let peer = live_among(&b, &[LINUX]).await;
+    a.control("draining").await;
+    b.control("draining").await;
+    let h = a.h.as_ref();
+    let (event, id, name) = away::landing();
+    peer.handle(b.h.clone(), &event).await.unwrap();
+    let made = h.doc_get(&name).await.unwrap().unwrap();
+    assert_eq!(made.value["host"], LINUX);
+
+    let limit = chrono::Duration::from_std(owner.lane.cfg.waits.get().claim_late).unwrap();
+    clock.advance(limit);
+    sign(h, LINUX).await;
+    memory.cut(&key(&id), 0);
+    assert!(owner.handle(a.h.clone(), &event).await.is_err());
+    let mut claim = h.doc_get(&name).await.unwrap().unwrap();
+    assert_eq!(claim.value["submission"]["status"], "queued");
+    assert!(claim.created > made.created);
+    assert!(h.doc_get(&key(&id)).await.unwrap().is_none());
+    let mut ages = landing::ClaimAges::default();
+    assert!(owner.see_claims(h, &mut ages).await.is_empty());
+    clock.advance(chrono::Duration::seconds(1));
+    assert_eq!(owner.see_claims(h, &mut ages).await, [id]);
+
+    // Another host has it only from the write that gives it.
+    landing::assign(&mut claim, MAC);
+    assert!(claim.value["since"].is_null());
+    away::stop(&owner).await;
+    away::stop(&peer).await;
 }
 
 /// A served builder looks at the ages by itself, also while the look that takes claims hangs.
@@ -212,6 +250,9 @@ async fn a_look_that_hangs_keeps_neither_the_warning_nor_health_waiting() {
     let a = Site::scripted(&memory, LINUX).await;
     let h = a.h.as_ref();
     let ownership = started(&memory, &a).await;
+    // Its next look at the ages is due only once the clock goes on.
+    let mut seen = a.worker.claims_seen.subscribe();
+    drop(seen.wait_for(|check| check.is_some()).await.unwrap());
     let hangs = memory.gate(&format!("newest:{}", landing::CLAIMS));
     owner::replace(h, landing::WAKE, json!({})).await.unwrap();
     hangs.reached().await;
@@ -220,8 +261,6 @@ async fn a_look_that_hangs_keeps_neither_the_warning_nor_health_waiting() {
     h.doc_create(&name, json!({"host":LINUX})).await.unwrap();
     let waits = a.worker.lane.cfg.waits.get();
     let late = chrono::Duration::from_std(waits.claim_late).unwrap();
-    let mut seen = a.worker.claims_seen.subscribe();
-    drop(seen.wait_for(|check| check.is_some()).await.unwrap());
     clock.advance(late + chrono::Duration::seconds(1));
     let warned = |check: &Option<hgl_ai_kit::Check>| {
         check
@@ -233,9 +272,9 @@ async fn a_look_that_hangs_keeps_neither_the_warning_nor_health_waiting() {
     assert_eq!(a.worker.claims_check(), check);
 
     // The hub does not answer the look itself: that ends, and says so.
-    let silent = memory.gate(&format!("keys:{}", landing::CLAIMS));
-    let mut told = BTreeSet::new();
-    let look = a.worker.see_claims(h, &mut told);
+    let silent = memory.gate(&format!("newest:{}", landing::CLAIMS));
+    let mut ages = landing::ClaimAges::default();
+    let look = a.worker.see_claims(h, &mut ages);
     tokio::pin!(look);
     assert!(look.as_mut().now_or_never().is_none());
     silent.reached().await;
