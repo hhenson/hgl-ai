@@ -96,7 +96,9 @@ impl Worker {
             } else if !own {
                 self.stop_displaced(h, &d.name).await?;
             }
-            let resumed = Self::resumable(&d.value);
+            // A peer can create the first queued claim on the builder's
+            // host. Its owner need not have received the built event yet.
+            let resumed = Self::resumable(&d.value) || Self::first_ready(&d.value);
             if !open(&d.name, &d.value) || (own && !resumed) {
                 waiting.remove(&d.name);
             } else if (waiting.insert(d.name.clone()) || own)
@@ -109,6 +111,10 @@ impl Worker {
 
     fn resumable(r: &Value) -> bool {
         r["status"] != "running" && (r["claims"].is_array() || r["purpose"] == "nightly")
+    }
+
+    fn first_ready(r: &Value) -> bool {
+        r["status"] == "queued" && r["host"] == r["builder"] && plan::ready_release(r)
     }
 
     fn local_job(&self, name: &str) -> Option<Cancel> {
@@ -146,6 +152,48 @@ impl Worker {
         Ok((now.signed_duration_since(since) >= grace).then_some(now))
     }
 
+    /// A placed pack stays on its builder. The terminal run revision is
+    /// Builder's durable instruction to replace that build, even if the
+    /// notification is lost. A heartbeat or a newer run revision wins.
+    async fn fence_ready(&self, h: &dyn Hub, d: &Doc, host: &str) -> Result<bool> {
+        let r = &d.value;
+        let Some(build) = self.placed_build(h, r).await? else {
+            return Ok(false);
+        };
+        lane::check_ready_build(r, &build)?;
+        crate::asker::check_build(r, &build)?;
+        ensure!(host == r["builder"], "different placed Ready tester");
+        let Some(now) = self.expired(h, d, host).await? else {
+            return Ok(true);
+        };
+        let intake = self.intake.lock().await;
+        let ended = r["closed"] == true
+            || r["replaced"].is_object()
+            || cancel::reason(h, r).await?.is_some()
+            || in_force::why(h, r, &Value::Null).await?.is_some()
+            // First, so that a claim that is over does not take the place of a later one.
+            || !closing::stays_open(h, r).await?
+            || self.claim_ready(h, r).await?.is_some();
+        let mut next = r.clone();
+        line::clear(&mut next);
+        next.as_object_mut().unwrap().remove("fetching");
+        if ended {
+            not_run(&mut next, "Ready ended or replaced", Some("ended"));
+        } else {
+            not_run(&mut next, "Ready tester absent after grace", None);
+            next["ready_rebuild"] = true.into();
+        }
+        next["ended_at"] = utc_stamp(now).into();
+        let written = h.doc_update(&d.name, next.clone(), d.revision).await;
+        drop(intake);
+        match written {
+            Ok(_) => announce(self, h, next).await?,
+            Err(HubError::Conflict { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(true)
+    }
+
     pub(super) async fn rescue_one(&self, h: &dyn Hub, name: &str) -> Result<()> {
         // Serialize the read, possible transfer and registration with other
         // writers of this run. A busy ID stays on the watch for another pass.
@@ -174,7 +222,7 @@ impl Worker {
             }
             name
         } else {
-            if !self.lane.here.runs(&d.value) || d.value["kind"] == "rehearsal" {
+            if d.value["kind"] == "rehearsal" {
                 return Ok(());
             }
             let id = field(&d.value, "id")?;
@@ -184,12 +232,18 @@ impl Worker {
         let id = id.to_owned();
         let host = field(&d.value, "host")?;
         if !self.owns(&d.value) {
-            if !self.peers(h).contains_key(host) {
+            let can_take =
+                self.peers(h).contains_key(host) && (night || self.lane.here.runs(&d.value));
+            let ready = !night && plan::ready_release(&d.value) && h.host().is_some();
+            if !can_take && !ready {
                 return Ok(());
             }
             let Some(now) = self.expired(h, &d, host).await? else {
                 return Ok(());
             };
+            if (ready && self.fence_ready(h, &d, host).await?) || !can_take {
+                return Ok(());
+            }
             let state = if night { "state" } else { "status" };
             let previous = json!({
                 "host":host, "revision":d.revision, "until":utc_stamp(now),
@@ -232,7 +286,10 @@ impl Worker {
                 // An uncertain write stays indexed until closure or readback.
                 Err(e) => return Err(e.into()),
             }
-        } else if Self::resumable(&d.value) {
+        } else if (night || self.lane.here.runs(&d.value))
+            && (Self::resumable(&d.value)
+                || (Self::first_ready(&d.value) && self.placed_build(h, &d.value).await?.is_some()))
+        {
             // Also covers a successful update whose reply was lost.
             self.resume_claim(&id, &d.value, night, None).await;
         }

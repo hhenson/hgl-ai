@@ -429,7 +429,18 @@ does not name is unknown there: that host would end its artifacts as not run.
 
 - Only a tester of the artifact's OS and processor takes a new run. An SDK
   or a tool does not count.
-- Every tester receives each build event and tick. Among compatible testers,
+- A Ready with `ready_placement` on the build runs its automatic release
+  test on the same host. Any tester can save that claim. Only its owner
+  can execute it. Reuse stays on that host and a failed local file offer
+  never falls back to pack bytes over the hub. Local file offers require
+  Unix. Keep Windows out of placement until it supports local transfer.
+  The claim watch starts work saved by a peer even before the built event
+  reaches the owner. A fence covers every retry of that ask and build.
+  `doc.tester.ready.*` names the one live run of each ask and build. Only
+  that run can start, state a result or be fenced. Another retry takes its
+  place once it has ended with no fence and no result in force.
+- Every tester receives each build event and tick. For other automatic
+  runs, among compatible testers,
   placement prefers a live host with a free slot, then lower one-minute load,
   then fewer slots in use. A missing usage count falls back to unfinished runs.
   The preferred tester can claim the run or platform plan immediately. Each
@@ -471,7 +482,19 @@ the latest claim write. Grace starts at the later of sign expiry and that write,
 or at the write alone if there is no sign. Checks repeat at most 30 seconds apart
 while the hub answers. The first tester to update that revision takes over.
 
-The run keeps its ID, original ask, retry links and start notification. Its
+For a placed Ready the same grace applies. A peer on any platform can
+end the pending run at its current revision with `ready_rebuild`. A later
+result or `again` cannot revive it. Builder follows that record to rebuild
+elsewhere under the original ask. A closed, cancelled or replaced run
+does not call for a rebuild. A build that was replaced by such a fence still
+serves the Ready of another ask that reuses it. A closure marks the claims of all testers
+before its tombstone, so a fence or a start that is being written loses.
+Each claim keeps in `opening` the stream place of the decision that had last
+given its task out. A claim from before the last closure ends without a start
+or a rebuild, marked or not, also once the task is given out again. A claim
+made since then is left alone, and does not wait for an older one to settle.
+
+On ordinary takeover the run keeps its ID, original ask, retry links and start notification. Its
 `claims` list records previous owners, revisions, states and transfer times.
 The new owner runs interrupted tests from the beginning. A former owner's late
 result cannot replace the current attempt. Each attempt has its own progress IDs

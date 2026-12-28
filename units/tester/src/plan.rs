@@ -129,6 +129,16 @@ pub fn needs_asker(purpose: &str) -> bool {
     purpose == "ready" || named_tests(purpose)
 }
 
+pub(crate) fn ready_release(r: &Value) -> bool {
+    r["purpose"] == "ready"
+        && r["kind"] == "release"
+        && r["asked"]["event"]["kind"] == "evt.builder.built"
+}
+
+pub(crate) fn placed_ready(r: &Value, build: &Value) -> bool {
+    ready_release(r) && build["ready_placement"].is_string()
+}
+
 pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Result<Value> {
     let night = m.env.kind == "evt.scheduler.tick";
     let purpose = if night {

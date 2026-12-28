@@ -24,6 +24,10 @@ pub fn identity(r: &Value, b: &Value) -> anyhow::Result<String> {
     if !crate::plan::full(r, b) {
         key.push(json!({"full":false}));
     }
+    // A verdict from an unplaced run might have been made on another tester.
+    if crate::plan::placed_ready(r, b) {
+        key.push(json!({"ready_host":b["host"]}));
+    }
     Ok(format!(
         "doc.tester.admit.{}",
         hex::encode(Sha256::digest(json!(key).to_string()))
