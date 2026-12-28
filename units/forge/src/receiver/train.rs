@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::Path};
 
 mod scope;
+mod work;
 
 pub(super) struct Mark {
     pub receiver: String,
@@ -187,7 +188,7 @@ impl Landing {
     }
 
     pub fn verify(&self, main: &Update, dir: &Path, cfg: &super::Config) -> Result<()> {
-        self.verify_with(main, dir, cfg, &scope::Objects(cfg))
+        self.verify_with(main, dir, cfg, &scope::Objects(cfg), work::verify)
     }
 
     fn verify_with(
@@ -196,6 +197,7 @@ impl Landing {
         dir: &Path,
         cfg: &super::Config,
         src: &impl scope::Source,
+        check_work: impl FnOnce(&super::Config, &str, &Train, &[Pass]) -> Result<()>,
     ) -> Result<()> {
         let base = match self {
             Self::Single(l) => &l.base,
@@ -230,9 +232,10 @@ impl Landing {
                     }
                     previous = &m.merge;
                 }
-                if let Some((scope, gate)) = scope {
+                if let Some(((repo, scope), gate)) = scope {
                     scope.verify(t, gate, src)?;
-                    anyhow::bail!("unit train work verification is not enabled")
+                    check_work(cfg, &repo, t, gate)?;
+                    anyhow::bail!("unit train plan verification is not enabled")
                 }
             }
         }

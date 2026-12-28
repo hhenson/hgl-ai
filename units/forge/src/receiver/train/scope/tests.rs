@@ -37,7 +37,9 @@ fn only_the_destination_in_the_bound_file_can_select_the_gate() {
         std::fs::write(&file, &text).unwrap();
         Gate::read(Path::new(repo), &file, &hex::encode(Sha256::digest(&text)))
     };
-    assert_eq!(read(ROWS, "demo.git").unwrap().units.len(), 5);
+    let (name, gate) = read(ROWS, "demo.git").unwrap();
+    assert_eq!(name, "Demo");
+    assert_eq!(gate.units.len(), 5);
     assert!(Gate::read(Path::new("demo.git"), &file, &"0".repeat(64)).is_err());
     assert!(read(ROWS, "elsewhere.git").is_err());
     assert!(read(&format!("{ROWS}\n[github.gate.demo]"), "demo.git").is_err());
@@ -336,7 +338,7 @@ fn invalid_toml_values_cannot_select_a_gate() {
 }
 
 #[test]
-fn a_valid_bound_train_still_needs_its_work_verified() {
+fn a_valid_bound_train_still_needs_its_work_and_plan_verified() {
     use crate::receiver::{Mark, Update, tests::config};
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("landing");
@@ -358,13 +360,30 @@ fn a_valid_bound_train_still_needs_its_work_verified() {
     let mut src = History::default();
     src.branch.insert("b".repeat(40), paths(&["units/alpha/a"]));
     src.merged.insert("c".repeat(40), paths(&["units/alpha/a"]));
-    let why = mark
-        .land
-        .unwrap()
-        .verify_with(&main, Path::new("demo.git"), &cfg, &src)
-        .unwrap_err();
-    assert_eq!(
-        why.to_string(),
-        "unit train work verification is not enabled"
-    );
+    let landing = mark.land.unwrap();
+    for valid in [false, true] {
+        let why = landing
+            .verify_with(
+                &main,
+                Path::new("demo.git"),
+                &cfg,
+                &src,
+                |_, repo, train, passes| {
+                    assert_eq!(repo, "Demo");
+                    assert_eq!(train.tip, main.new);
+                    assert_eq!(passes.len(), 2);
+                    ensure!(valid, "work refused");
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            why.to_string(),
+            if valid {
+                "unit train plan verification is not enabled"
+            } else {
+                "work refused"
+            }
+        );
+    }
 }

@@ -12,6 +12,11 @@ fn a_bad_figure_is_refused_and_the_defaults_are_stated() {
     let cfg = config("").unwrap();
     assert_eq!(cfg.check_limit, "10s");
     assert_eq!(cfg.schema, [305]);
+    assert_eq!(cfg.gate_parallelism.get(), 8);
+    assert_eq!(
+        config("gate_parallelism=2").unwrap().gate_parallelism.get(),
+        2
+    );
     assert_eq!(
         (
             cfg.max_gate_file_bytes,
@@ -24,6 +29,7 @@ fn a_bad_figure_is_refused_and_the_defaults_are_stated() {
         "check_limit = \"0\"",
         "answer_wait = \"0\"",
         "source_wait = \"soon\"",
+        "gate_parallelism=0",
         "database_wait = \"600h\"",
         "schema = []",
         "max_gate_file_bytes = 0",

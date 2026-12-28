@@ -943,7 +943,12 @@ The union of the owner's platform rows must match the mark exactly,
 even when a later member undoes a change. Check manifests on both sides.
 A kit change also requires every unit in both trees and the same inventory
 in the settings. Kit and contracts each require Linux x86_64 and macOS arm64.
-The hook still refuses every v4 push pending proof of the plans and results.
+For each pair the hook reads the original build and verdict at their EVT
+sequences and the exact build and run revisions in the mark. Match the
+service, last PR, base, tip, tree, request and release trigger. A restatement
+also needs its direct producer and proof of the artifact tested. Refuse
+a missing, replaced or conflicting record. The hook still refuses every
+v4 push pending proof that the plans cover all member changes.
 
 In Git's `prepared` phase `main` and the mark are locked. The hook then takes
 the write lock of Forgejo's SQLite database through `sqlite3`, resolves each PR's
@@ -1068,6 +1073,7 @@ schema = [305]                      # table versions this program can read
 database_wait = "2s"
 source_wait = "2s"
 hub_wait = "2s"
+gate_parallelism = 8                # positive, unit/platform pairs read together
 check_limit = "10s"                 # for the whole `prepared` hook, from its start,
                                     # and for a question about a branch that moves
 answer_wait = "2s"                  # once per source repository, once for

@@ -79,7 +79,7 @@ fn checked(text: &str, schema: &str) -> Result<Value> {
 }
 
 impl Gate {
-    pub(super) fn read(dir: &Path, file: &Path, digest: &str) -> Result<Self> {
+    pub(super) fn read(dir: &Path, file: &Path, digest: &str) -> Result<(String, Self)> {
         // facts::bind checks this canonical directory against the destination
         // repository ID under lock. Forge stores its name in lower case.
         let name = dir
@@ -94,7 +94,7 @@ impl Gate {
             .context("missing gates")?
             .iter()
             .filter(|(repo, _)| repo.eq_ignore_ascii_case(name));
-        let (_, row) = matches.next().context("missing destination gate")?;
+        let (repo, row) = matches.next().context("missing destination gate")?;
         ensure!(matches.next().is_none(), "ambiguous destination gate");
         let gate: Gate = serde_json::from_value(row.clone())
             .ok()
@@ -103,7 +103,7 @@ impl Gate {
             !gate.followed && gate.units.keys().any(|u| u != "repository"),
             "expected a served repository with units"
         );
-        Ok(gate)
+        Ok((repo.clone(), gate))
     }
 
     /// A dependency refresh may also update the lock files of the units.
