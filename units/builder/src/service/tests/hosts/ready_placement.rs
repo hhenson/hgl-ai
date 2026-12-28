@@ -355,6 +355,7 @@ async fn no_ready_is_placed_on_windows() {
     cfg.peers
         .insert(MAC.into(), serde_json::from_value(peer).unwrap());
     let mut lane = Lane::for_shell(cfg).await.unwrap();
+    lane.exec = a.worker.lane.exec.clone();
     lane.arch = a.worker.lane.arch.clone();
     a.worker = Worker::new(lane);
     enable(&a);
