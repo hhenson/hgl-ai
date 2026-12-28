@@ -2,7 +2,7 @@
 //! after a builder wins the race and publishes a pass, even a tester
 //! that has not seen the event yet will find the reason before starting.
 use super::*;
-use crate::journal::{TrainGate, TrainJobs};
+use crate::journal::{SentGate, TrainGate, TrainJobs};
 
 #[derive(Default)]
 pub(super) struct Work {
@@ -72,6 +72,11 @@ async fn interrupt(h: &dyn Hub, unit: &str, r: &Value, reason: &str, until: Time
     Ok(())
 }
 
+pub(super) async fn is_stopped(h: &dyn Hub, id: &str) -> Result<bool> {
+    let stop = h.doc_get(&format!("doc.lander.cancel.{id}")).await?;
+    Ok(stop.is_some())
+}
+
 async fn mark(h: &dyn Hub, id: &str, reason: &str) -> Result<String> {
     let key = format!("doc.lander.cancel.{id}");
     let body = json!({"id":id,"reason":reason});
@@ -95,16 +100,26 @@ async fn mark(h: &dyn Hub, id: &str, reason: &str) -> Result<String> {
 }
 
 impl Work {
+    /// Every build that the hub has. After the first call only what was written since is read.
+    async fn builds(&self, h: &dyn Hub) -> Result<hub::HeldDocs> {
+        let hold = || h.doc_hold("doc.builder.build.");
+        Ok(self.builds.get_or_try_init(hold).await?.newest().await?)
+    }
+
+    /// The recorded builds of this ask, without a listing of the bucket for each ask.
+    pub(super) async fn recorded_for(
+        &self,
+        h: &dyn Hub,
+        ask: &LandAsk,
+    ) -> Result<BTreeSet<String>> {
+        Ok(plan::recorded_in(&*self.builds(h).await?, ask))
+    }
+
     /// AskedOn remembers bases, including expired and completed ones. Check
     /// the physical gates instead, including retries and the gap between a
     /// build passing and the tester taking its release run.
     pub(super) async fn gates_running(&self, h: &dyn Hub, repo: &str) -> Result<bool> {
-        let builds = self
-            .builds
-            .get_or_try_init(|| h.doc_hold("doc.builder.build."))
-            .await?
-            .newest()
-            .await?;
+        let builds = self.builds(h).await?;
         let mut tests = BTreeSet::new();
         for doc in builds.values() {
             let b = &doc.value;
@@ -173,12 +188,7 @@ impl Work {
                 plan::owns_gate(b, repo, tip, base, job.target(), &job.build, id)
             })
         };
-        let builds = self
-            .builds
-            .get_or_try_init(|| h.doc_hold("doc.builder.build."))
-            .await?
-            .newest()
-            .await?;
+        let builds = self.builds(h).await?;
         let mut tests = BTreeSet::new();
         let mut pending = false;
         // Documents can precede the events. Return every failed ID so
@@ -308,12 +318,7 @@ impl Work {
         matches: impl Fn(&Value) -> bool,
         wait: chrono::Duration,
     ) -> Result<()> {
-        let builds = self
-            .builds
-            .get_or_try_init(|| h.doc_hold("doc.builder.build."))
-            .await?
-            .newest()
-            .await?;
+        let builds = self.builds(h).await?;
         let mut stopped = BTreeMap::new();
         for (name, doc) in builds.iter() {
             let b = &doc.value;
@@ -362,10 +367,28 @@ impl Work {
         Ok(())
     }
 
+    /// The scans see no build that the builder is still admitting. Stop those by their IDs
+    /// before the scan, so that each is either stopped here or in its snapshot.
+    async fn stop_unrecorded(
+        &self,
+        h: &dyn Hub,
+        sent: &[SentGate],
+        reason: &str,
+        matches: impl Fn(&SentGate) -> bool,
+    ) -> Result<()> {
+        for row in sent.iter().filter(|row| matches(row)) {
+            if !plan::recorded(h, &row.build).await? {
+                mark(h, &row.build, reason).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `sent`: the saved requests of the repository.
     pub(super) async fn failed(
         &self,
         h: &dyn Hub,
-        gate: &plan::Gate<'_>,
+        (gate, sent): (&plan::Gate<'_>, &[SentGate]),
         platform: &str,
         settings: &Settings,
         stacked: bool,
@@ -374,19 +397,24 @@ impl Work {
             return Ok(false);
         }
         let ask = gate.ask;
-        let prefix = format!("gate-{}-", plan::ask_tag(ask, gate.after));
+        // Also those asked for before the ask named this life of the task.
         let sibling = |b: &Value| {
             let request = &b["asked"]["request"];
             b["purpose"] == "gate"
                 && b["repo"] == ask.repo
                 && b["head"] == ask.head
                 && request["env"]["about"]["pr"] == ask.pr
-                && request["env"]["id"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with(&prefix))
+                && plan::of_entry(request, ask, gate.after)
                 && (!stacked || request["body"]["base"] == gate.staged.main)
         };
+        let unrecorded = |row: &SentGate| {
+            row.pr == ask.pr
+                && row.head == ask.head
+                && plan::is_id_of(&row.request, ask, gate.after, row.life)
+                && (!stacked || row.base == gate.staged.main)
+        };
         let reason = format!("ended: the gate failed on {platform}");
+        self.stop_unrecorded(h, sent, &reason, unrecorded).await?;
         self.stop(h, &reason, sibling, seconds(settings.figures.ask_seconds))
             .await?;
         Ok(true)
@@ -397,11 +425,14 @@ impl Work {
         h: &dyn Hub,
         repo: &str,
         pr: u64,
-        (head, train_tip): (&str, Option<&str>),
+        (head, train_tip, sent): (&str, Option<&str>, &[SentGate]),
         facts: &[Message],
         figures: &Figures,
     ) -> Result<()> {
         ensure!(full_head(head), "invalid replacement head");
+        let reason = format!("ended: replaced by {head}");
+        let unrecorded = |row: &SentGate| row.pr == pr && row.head != head;
+        self.stop_unrecorded(h, sent, &reason, unrecorded).await?;
         // Ready requests usually name only the task. Require evidence that
         // their commit actually belonged to this PR. A worker may already be
         // building the next push, which the forge has yet to announce.
@@ -436,13 +467,8 @@ impl Work {
                     _ => false,
                 }
         };
-        self.stop(
-            h,
-            &format!("ended: replaced by {head}"),
-            earlier,
-            seconds(figures.ask_seconds),
-        )
-        .await
+        self.stop(h, &reason, earlier, seconds(figures.ask_seconds))
+            .await
     }
 }
 
