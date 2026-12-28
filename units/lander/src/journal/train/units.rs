@@ -38,6 +38,7 @@ impl TrainGate {
                         platform,
                         previous,
                         after,
+                        None,
                     );
                     let id = format!("{prefix}{}", &digest[..24]);
                     let Some(job) = jobs.get(&id) else { break };

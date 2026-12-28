@@ -670,10 +670,12 @@ impl Lander {
         let after = active.after();
         tip.ask.request = active.request()?;
         tip.ask.head = tip.staged.merge.clone();
-        let change = tip.change.for_train(plan::ask_tag(&tip.ask, after));
+        let change = tip.change.for_train(plan::ask_tag(&tip.ask, after, None));
         let recorded = plan::recorded_for(self.hub.as_ref(), &tip.ask).await?;
         let gate = plan::Gate {
             ask: &tip.ask,
+            // The members can be of tasks in several lives.
+            life: None,
             staged: &tip.staged,
             unit: plan::REPOSITORY,
             test_recipe: tip.recipe,

@@ -1642,3 +1642,208 @@ async fn delayed_admission_after_window_close_clears_wide_idle_ahead_of_release(
     run.running.stop().await?;
     Ok(())
 }
+
+/// hgl-ai#5795: as above, but the retry of #34 is accepted for Linux and late for macOS. The
+/// running Linux build keeps #34 ahead of #35, in one run and after a restart alike.
+#[tokio::test]
+async fn pending_contracts_mixed_replies_keep_release_behind_running_linux_across_restart()
+-> Result<()> {
+    for restart in [false, true] {
+        let lease = 3 * RETRY;
+        let (fleet, hub, idle, ask_35) = contracts_and_release(
+            "20261218T020000Z",
+            Work::DelayedMixed("contracts", "release"),
+            &format!(
+                "retry_seconds={RETRY}\nask_seconds={RETRY}\nlease_seconds={lease}\n\
+                 gates_ahead=6\nstack_ahead=3"
+            ),
+        )
+        .await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        for ask in [fleet.landing(), ask_35] {
+            let reply = fleet.ask("coordinator", ask).await?;
+            assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+        }
+        let mut run = Run {
+            fleet,
+            hub,
+            idle,
+            lander,
+            running,
+        };
+        designers(&run.fleet, &["designer"]).await?;
+        let trigger = run.fleet.hub("lander").events_tail().await?.seq;
+        ask_read(&run.fleet, trigger).await?;
+        read(&run.fleet).await?;
+
+        // The first saved row of each, once #34 is no longer `pending`.
+        let promoted = |hub: &MemoryHub| {
+            let saved = hub.writes().into_iter().rfind(|w| w.name == KEY);
+            let gates = saved.and_then(|w| w.value["gates"].as_array().cloned());
+            let gates = gates.unwrap_or_default();
+            let at = |ask: &str| gates.iter().position(|row| row["request"] == ask);
+            let (first, then) = (at("land-34"), at("land-35"));
+            first.is_some_and(|at| gates[at]["pending"].is_null())
+                && then.is_some_and(|then| first < Some(then))
+        };
+        let held_35 = |hub: &MemoryHub| {
+            told(hub, 35)
+                .iter()
+                .any(|m| row(m, 1).1.contains("#34 is ahead") && row(m, 5).0 == "holds")
+        };
+        if restart {
+            run.until(promoted).await?;
+            run = run.restarted().await?;
+        }
+        let act = async {
+            wait_for(&run, promoted).await?;
+            finish_unit(&run, 35, "release").await?;
+            wait_for(&run, |hub| held_35(hub) || !landings(hub).is_empty()).await?;
+            assert!(landings(&run.hub).is_empty(), "restart={restart}");
+            // macOS goes on being late, and #35 goes on waiting.
+            let before = gates_of(&run.hub, 34);
+            wait_for(&run, |hub| gates_of(hub, 34) > before + 1).await
+        };
+        tokio::select! {
+            biased;
+            ended = act => ended?,
+            ended = run.lander.work() => panic!("{ended:?}"),
+        }
+        assert!(landings(&run.hub).is_empty(), "restart={restart}");
+        assert!(promoted(&run.hub), "restart={restart}");
+        assert!(stated(&run.hub, REFUSED).is_empty(), "restart={restart}");
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+/// hgl-ai#5798: the builder has recorded no build of #34 when a new head with the same tree
+/// replaces it. Each build that can still be admitted is stopped before the new visit is
+/// saved, also by a lander that did not send the requests.
+#[tokio::test]
+async fn a_gate_admitted_after_head_replacement_cannot_start_tests() -> Result<()> {
+    let files = ["contracts/a.json"];
+    let wide = "at_once=1\nhours='01:00-07:00'";
+    let work = Work::SilentUnit("contracts");
+    let (run, _) = start_wide("20261218T020000Z", work, &files, wide, "").await?;
+    let lease = 3 * RETRY;
+    run.fleet.figures(&format!(
+        "retry_seconds={RETRY}\nask_seconds={RETRY}\nlease_seconds={lease}\ngates_ahead=6"
+    ))?;
+    designers(&run.fleet, &["designer"]).await?;
+    let trigger = run.fleet.hub("lander").events_tail().await?.seq;
+    ask_read(&run.fleet, trigger).await?;
+    read(&run.fleet).await?;
+    let timed_out = |hub: &MemoryHub| {
+        let saved = hub.writes().into_iter().rfind(|w| w.name == KEY);
+        saved.is_some_and(|w| w.value["gates"][0]["pending"] == true)
+    };
+    run.until(timed_out).await?;
+    let old: std::collections::BTreeSet<String> = stated(&run.hub, GATE)
+        .iter()
+        .map(|m| m.body["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(old.len(), 2);
+
+    let ws = &run.fleet.rig.primary;
+    let staged = &run.fleet.rig.staged;
+    let tree = ws.tree_of(&staged.head).await?;
+    let who = CommitIdentity {
+        name: "test".into(),
+        email: "test@example.invalid".into(),
+    };
+    let next = ws
+        .commit_tree(&tree, &[&staged.main], "again", &who, Time::UNIX_EPOCH)
+        .await?;
+    let visit = commit(ws, &[&run.fleet.rig.visit], "visit-2").await?;
+    for (name, to) in [
+        (SOURCE, &next),
+        ("refs/pull/34/head", &next),
+        (VISIT, &visit),
+    ] {
+        ws.run_checked(&["update-ref", name, to], None, None)
+            .await?;
+    }
+    // The entry of the old head is gone before the lander has seen the push.
+    let ask = run.fleet.landing_of("land-34-again", 34, &next);
+    let reply = run.fleet.ask("coordinator", ask).await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    let run = run.restarted().await?;
+    let named = visit_of(&visit, 34);
+    let is_visit =
+        |name: &str, value: &Value| name == VISITS && value["seen"]["34"]["visit"] == json!(named);
+    run.until(|hub| hub.writes().iter().any(|w| is_visit(&w.name, &w.value)))
+        .await?;
+
+    let writes = run.hub.writes();
+    let saved = writes
+        .iter()
+        .position(|w| is_visit(&w.name, &w.value))
+        .unwrap();
+    let stopped: std::collections::BTreeSet<String> = writes[..saved]
+        .iter()
+        .filter_map(|w| w.name.strip_prefix("doc.lander.cancel.").map(str::to_owned))
+        .collect();
+    assert_eq!(stopped, old);
+    let tester = run.fleet.hub("tester");
+    for id in &old {
+        let stop = tester
+            .doc_get(&format!("doc.lander.cancel.{id}"))
+            .await?
+            .unwrap();
+        assert_eq!(
+            stop.value["reason"],
+            json!(format!("ended: replaced by {next}"))
+        );
+    }
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#5194: 57 and then 42 join while the gate without a life runs. After a restart past
+/// `wide.hours` the gate of 57 is asked for, as the ask has begun, and nothing names 42. The
+/// pass of the first gate still counts.
+#[tokio::test]
+async fn joined_asks_give_each_new_gate_the_greatest_life() -> Result<()> {
+    let files = ["contracts/a.json"];
+    let wide = "at_once=1\nhours='01:00-07:00'";
+    let work = Work::Slow("contracts");
+    let (run, _) = start_wide("20261218T020000Z", work, &files, wide, "").await?;
+    designers(&run.fleet, &["designer"]).await?;
+    let trigger = run.fleet.hub("lander").events_tail().await?.seq;
+    ask_read(&run.fleet, trigger).await?;
+    read(&run.fleet).await?;
+    run.until(|hub| says_line5(hub, 34, "linux-x86_64: build "))
+        .await?;
+    assert_eq!(gates_of(&run.hub, 34), 2);
+    for life in [57, 42] {
+        let mut ask = run.fleet.landing().id(format!("land-34-{life}"));
+        ask.body["life"] = json!(life);
+        let reply = run.fleet.ask("coordinator", ask).await?;
+        assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+        assert_eq!(reply.value.unwrap()["request"], "land-34");
+    }
+    run.fleet.clock.set(stamp("20261218T073000Z"));
+    let run = run.restarted().await?;
+    run.until(|hub| gates_of(hub, 34) == 4).await?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut gates = stated(&run.hub, GATE);
+    gates.retain(|m| seen.insert(m.env.id.clone()));
+    let (first, later): (Vec<_>, Vec<_>) = gates
+        .into_iter()
+        .partition(|m| m.body.get("life").is_none());
+    assert_eq!((first.len(), later.len()), (2, 2));
+    assert!(later.iter().all(|m| m.body["life"] == 57));
+
+    let (builder, tester) = (run.fleet.hub("builder"), run.fleet.hub("tester"));
+    for m in &first {
+        let [id, base, head] = ["id", "base", "head"].map(|k| m.body[k].as_str().unwrap());
+        let tree = run.fleet.rig.primary.merge_tree(base, head).await?.unwrap();
+        answer_gate(builder.as_ref(), tester.as_ref(), Work::Pass, m, id, &tree).await?;
+    }
+    run.until(|hub| landings(hub) == [34]).await?;
+    assert_eq!(gates_of(&run.hub, 34), 4);
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}

@@ -48,6 +48,7 @@ async fn failure_before_the_sibling_passes_stops_its_handoff_unless_disabled() -
         let work = Work::default();
         let mut gate = plan::Gate {
             ask: &ask,
+            life: None,
             staged: &staged,
             unit: "tree",
             test_recipe: 1,
@@ -115,6 +116,74 @@ async fn failure_before_the_sibling_passes_stops_its_handoff_unless_disabled() -
     Ok(())
 }
 
+/// hgl-ai#5194: gates of an earlier life are of the same entry and visit.
+#[tokio::test(start_paused = true)]
+async fn a_failure_stops_the_siblings_that_each_life_asked_for() -> Result<()> {
+    let ask: LandAsk = serde_json::from_value(json!({"repo":"demo","pr":34,"issue":12,
+        "head":"a".repeat(40),"asked_at":"20261218T000000Z","request":"land-1","revision":1}))?;
+    let staged = Staged {
+        pr: 34,
+        main: "b".repeat(40),
+        head: ask.head.clone(),
+        tree: "c".repeat(40),
+        merge: "d".repeat(40),
+    };
+    let settings: Settings = serde_json::from_value(json!({
+        "hub":{"url":"nats://hub","credential":"seed"},"landing":"landing.toml",
+        "full_name":"acme/{repo}","forge":{"url":"forge/{repo}"},"mirror":{"url":"mirror/{repo}"},
+        "gate":{"stop_on_failure":true}
+    }))?;
+    let asked = plan::Asked::new();
+    let gate = |life, after| plan::Gate {
+        ask: &ask,
+        life,
+        staged: &staged,
+        unit: "tree",
+        test_recipe: 1,
+        change: None,
+        originals: &[],
+        after,
+        asked: &asked,
+        past: None,
+        recorded: None,
+    };
+    let bus = fleet();
+    let lander = bus.connect("lander");
+    let builder = bus.connect("builder.build-a");
+    let mut builds = Vec::new();
+    for (life, after, stops) in [
+        (None, 0, true),
+        (Some(42), 0, true),
+        (Some(57), 0, true),
+        // Of another visit.
+        (Some(42), 9, false),
+    ] {
+        let State::Open(draft) = gate(life, after).state(&lander, "linux-x86_64").await? else {
+            panic!("{life:?} {after}");
+        };
+        let (env, body) = draft.stamp("lander", lander.clock().as_ref());
+        let id = body["id"].as_str().unwrap().to_owned();
+        let mut b = body.clone();
+        b["host"] = "build-a".into();
+        b["status"] = "pass".into();
+        b["asked"] = json!({"request":{"env":env,"body":body}});
+        builder
+            .doc_create(&format!("doc.builder.build.{id}"), b)
+            .await?;
+        builds.push((id, stops));
+    }
+    let work = Work::default();
+    let gate = gate(Some(57), 0);
+    assert!(
+        work.failed(&lander, &gate, "macos-arm64", &settings, false)
+            .await?
+    );
+    for (id, stops) in builds {
+        assert_eq!(is_stopped(&lander, &id).await?, stops, "{id}");
+    }
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn another_head_interrupts_the_old_gate_and_ready_but_leaves_manual_work() -> Result<()> {
     let bus = fleet();
@@ -165,9 +234,19 @@ async fn another_head_interrupts_the_old_gate_and_ready_but_leaves_manual_work()
             .doc_create(&format!("doc.tester.run.{id}"), run)
             .await?;
     }
+    // hgl-ai#5798: the builder has yet to record all but the first of these.
+    let sent = [(1, 34, &old), (7, 34, &old), (8, 34, &new), (9, 35, &old)].map(|(n, pr, head)| {
+        SentGate {
+            build: format!("20261218-000000-00000{n}"),
+            request: format!("gate-{n}"),
+            pr,
+            head: head.clone(),
+        }
+    });
     let work = Work::default();
     let figures = Figures::default();
-    let cancel = work.replaced(&lander, "demo", 34, (&new, Some(&tip)), &facts, &figures);
+    let own = (new.as_str(), Some(tip.as_str()), &sent[..]);
+    let cancel = work.replaced(&lander, "demo", 34, own, &facts, &figures);
     let (_, b, t) = tokio::try_join!(
         cancel,
         receive(&builder, "builder"),
@@ -182,6 +261,10 @@ async fn another_head_interrupts_the_old_gate_and_ready_but_leaves_manual_work()
         t.body,
         json!({"id":"20261218-010000-000001","reason":reason})
     );
-    assert_eq!(lander.doc_keys("doc.lander.cancel.").await?.len(), 2);
+    assert_eq!(lander.doc_keys("doc.lander.cancel.").await?.len(), 3);
+    // The tester finds this one, however late the builder records and passes the build.
+    let late = "doc.lander.cancel.20261218-000000-000007";
+    let stop = tester.doc_get(late).await?.unwrap();
+    assert_eq!(stop.value["reason"], json!(reason));
     Ok(())
 }

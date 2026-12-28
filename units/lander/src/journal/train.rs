@@ -151,7 +151,7 @@ impl Journal {
 impl TrainGate {
     pub(crate) fn check_jobs(&self, jobs: &TrainJobs) -> Result<()> {
         let request = self.request()?;
-        let tag = crate::plan::request_tag(&request, self.after());
+        let tag = crate::plan::request_tag(&request, self.after(), None);
         let prefix = format!("gate-{tag}-");
         let targets = self.targets()?;
         if self.unit_train() {

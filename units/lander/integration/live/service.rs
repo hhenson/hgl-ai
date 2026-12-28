@@ -177,6 +177,9 @@ pub(super) enum Work {
     /// retries of the first unit and the second unit's first request record as queued and do
     /// not end, while later requests for the second unit pass.
     DelayedReply(&'static str, &'static str),
+    /// As `DelayedReply`, but the first unit's later requests for another system than Linux
+    /// come too late.
+    DelayedMixed(&'static str, &'static str),
     /// Holds this unit's requests (no reply, no record yet) until another unit's request
     /// arrives, then finishes recording the held builds as queued after answering the other.
     DelayedRecord(&'static str),
@@ -509,7 +512,8 @@ async fn play_gate(
         }
         if matches!(
             work,
-            Work::DelayedReply(unit, _) if m.body["unit"] == unit && dropped < 2
+            Work::DelayedReply(unit, _) | Work::DelayedMixed(unit, _)
+                if m.body["unit"] == unit && dropped < 2
         ) {
             dropped += 1;
             delivery.ack().await?;
@@ -533,7 +537,9 @@ async fn play_gate(
             Work::Late(unit) | Work::LateAndSlow(unit, _) if m.body["unit"] == unit => {
                 Some("late: received after its until")
             }
-            Work::LateAndLost(unit) if m.body["unit"] == unit && m.body["platform"] != "linux" => {
+            Work::LateAndLost(unit) | Work::DelayedMixed(unit, _)
+                if m.body["unit"] == unit && m.body["platform"] != "linux" =>
+            {
                 Some("late: received after its until")
             }
             Work::LateMacOnce if m.body["platform"] == "macos" && dropped == 0 => {
@@ -573,7 +579,7 @@ async fn play_gate(
                 slowed |= first_second;
                 first_second
             }
-            Work::DelayedReply(first, second) => {
+            Work::DelayedReply(first, second) | Work::DelayedMixed(first, second) => {
                 let first_second = m.body["unit"] == second && !slowed;
                 slowed |= first_second;
                 m.body["unit"] == first || first_second
@@ -592,6 +598,7 @@ async fn play_gate(
             | Work::LateAndSlow(..)
             | Work::SilentAndSlow(..)
             | Work::DelayedReply(..)
+            | Work::DelayedMixed(..)
             | Work::LateAndLost(_)
             | Work::LateMacOnce
             | Work::LateThenLost(_)

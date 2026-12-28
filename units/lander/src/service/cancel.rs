@@ -2,7 +2,7 @@
 //! after a builder wins the race and publishes a pass, even a tester
 //! that has not seen the event yet will find the reason before starting.
 use super::*;
-use crate::journal::{TrainGate, TrainJobs};
+use crate::journal::{SentGate, TrainGate, TrainJobs};
 
 #[derive(Default)]
 pub(super) struct Work {
@@ -70,6 +70,11 @@ async fn interrupt(h: &dyn Hub, unit: &str, r: &Value, reason: &str, until: Time
         "{unit} refused cancellation of {id}"
     );
     Ok(())
+}
+
+pub(super) async fn is_stopped(h: &dyn Hub, id: &str) -> Result<bool> {
+    let stop = h.doc_get(&format!("doc.lander.cancel.{id}")).await?;
+    Ok(stop.is_some())
 }
 
 async fn mark(h: &dyn Hub, id: &str, reason: &str) -> Result<String> {
@@ -374,16 +379,14 @@ impl Work {
             return Ok(false);
         }
         let ask = gate.ask;
-        let prefix = format!("gate-{}-", plan::ask_tag(ask, gate.after));
+        // Also those asked for before the ask named this life of the task.
         let sibling = |b: &Value| {
             let request = &b["asked"]["request"];
             b["purpose"] == "gate"
                 && b["repo"] == ask.repo
                 && b["head"] == ask.head
                 && request["env"]["about"]["pr"] == ask.pr
-                && request["env"]["id"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with(&prefix))
+                && plan::of_entry(request, ask, gate.after)
                 && (!stacked || request["body"]["base"] == gate.staged.main)
         };
         let reason = format!("ended: the gate failed on {platform}");
@@ -397,11 +400,19 @@ impl Work {
         h: &dyn Hub,
         repo: &str,
         pr: u64,
-        (head, train_tip): (&str, Option<&str>),
+        (head, train_tip, sent): (&str, Option<&str>, &[SentGate]),
         facts: &[Message],
         figures: &Figures,
     ) -> Result<()> {
         ensure!(full_head(head), "invalid replacement head");
+        let reason = format!("ended: replaced by {head}");
+        // The scan below sees no build that the builder is still admitting. Stop those by
+        // their IDs before it, so that each is either stopped here or in its snapshot.
+        for row in sent.iter().filter(|s| s.pr == pr && s.head != head) {
+            if !plan::recorded(h, &row.build).await? {
+                mark(h, &row.build, &reason).await?;
+            }
+        }
         // Ready requests usually name only the task. Require evidence that
         // their commit actually belonged to this PR. A worker may already be
         // building the next push, which the forge has yet to announce.
@@ -436,13 +447,8 @@ impl Work {
                     _ => false,
                 }
         };
-        self.stop(
-            h,
-            &format!("ended: replaced by {head}"),
-            earlier,
-            seconds(figures.ask_seconds),
-        )
-        .await
+        self.stop(h, &reason, earlier, seconds(figures.ask_seconds))
+            .await
     }
 }
 
