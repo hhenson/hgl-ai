@@ -724,6 +724,7 @@ fn plan_item(
     main: Option<&str>,
     tuning: Tuning,
     read: Option<&contract_read::Gate>,
+    kept: Option<&Order>,
     // Set to whether the review asked for is the last of its path.
     last: &mut bool,
     waiting: &mut BTreeMap<String, BTreeSet<crate::allowance::Offered>>,
@@ -762,58 +763,83 @@ fn plan_item(
     let mut waits = false;
     let mut stage_waits = BTreeMap::new();
     let mut allowance_wait = false;
-    alternatives_for(
-        doc,
-        &checked.change,
-        &checked.receipts,
-        &judgement,
-        &held,
-        |path, index, refuses| {
-            let row_stage = &path.stage[index];
-            if unread.is_some() && index + 1 == path.stage.len() {
-                waits = true;
-                return Err("waits for the designer's read".into());
-            }
-            let stage = &row_stage.id;
-            // MainNeed::Any is independent of a baseline. For the other two
-            // relations the lander has refused what the checkouts showed.
-            if main.is_none()
-                && !checked.receipts.is_empty()
-                && row_stage.main != crate::review_policy::MainNeed::Any
-            {
-                return Err("current main unknown".into());
-            }
-            let w = row.task.worker(&row_stage.role(index));
-            let seat = w.seat();
-            let key = seat.key()?;
-            let b = pool.pick_reviewer_waiting(
-                &w,
-                c.class.complexity,
-                &mut stage_waits,
-                &mut allowance_wait,
-                |b| row.review_offer(&key, &w, b, pool.rules, pool.snapshot, refuses),
-            )?;
-            let mut reason = format!("rule {rule} path {} stage {stage}", path.id);
-            let family = b.model.as_deref().map(|m| pool.rules.family(m));
-            if let Some(Ok(family)) = family
-                && c.writers.contains(family)
-            {
-                reason += &format!("; {family} also wrote the change, which this stage allows");
-            }
-            let mut ask = Intent::new(c, "review", Some(seat.clone()), reason);
-            ask.answered = checked.latest(&seat, &c.head, &b);
-            // An answer to a last review from before the designer's read can
-            // come after the new request. It asks for no third one.
-            *last = index + 1 == path.stage.len();
-            if *last && let Some(through) = read.and_then(|r| r.through()) {
-                ask.answered = ask.answered.filter(|request| *request > through);
-            }
-            ask.reviewer = Some((w, b));
-            ask.stamp = Some(checked.stamp(&seat, c, &row.task));
-            Ok(Some(ask))
-        },
-    )
-    .or_else(|why| {
+    let mut plan = |kept: Option<&Order>| {
+        alternatives_for(
+            doc,
+            &checked.change,
+            &checked.receipts,
+            &judgement,
+            &held,
+            |path, index, refuses| {
+                let row_stage = &path.stage[index];
+                if unread.is_some() && index + 1 == path.stage.len() {
+                    waits |= kept.is_none();
+                    return Err("waits for the designer's read".into());
+                }
+                let stage = &row_stage.id;
+                // MainNeed::Any is independent of a baseline. For the other two
+                // relations the lander has refused what the checkouts showed.
+                if main.is_none()
+                    && !checked.receipts.is_empty()
+                    && row_stage.main != crate::review_policy::MainNeed::Any
+                {
+                    return Err("current main unknown".into());
+                }
+                let w = row.task.worker(&row_stage.role(index));
+                let seat = w.seat();
+                let key = seat.key()?;
+                let is_last = index + 1 == path.stage.len();
+                if let Some(order) = kept {
+                    if let Some((worker, binding)) = &order.intent.reviewer
+                        && *worker == w
+                        && !(is_last
+                            && read
+                                .and_then(|r| r.through())
+                                .is_some_and(|through| row.asked_by(through)))
+                        && row
+                            .review_offer(&key, &w, binding, pool.rules, pool.snapshot, refuses)
+                            .is_ok()
+                    {
+                        *last = is_last;
+                        return Ok(Some(order.intent.planned()));
+                    }
+                    return Err("the outstanding review does not fit this stage".into());
+                }
+                let b = pool.pick_reviewer_waiting(
+                    &w,
+                    c.class.complexity,
+                    &mut stage_waits,
+                    &mut allowance_wait,
+                    |b| row.review_offer(&key, &w, b, pool.rules, pool.snapshot, refuses),
+                )?;
+                let mut reason = format!("rule {rule} path {} stage {stage}", path.id);
+                let family = b.model.as_deref().map(|m| pool.rules.family(m));
+                if let Some(Ok(family)) = family
+                    && c.writers.contains(family)
+                {
+                    reason += &format!("; {family} also wrote the change, which this stage allows");
+                }
+                let mut ask = Intent::new(c, "review", Some(seat.clone()), reason);
+                ask.answered = checked.latest(&seat, &c.head, &b);
+                // An answer to a last review from before the designer's read can
+                // come after the new request. It asks for no third one.
+                *last = is_last;
+                if *last && let Some(through) = read.and_then(|r| r.through()) {
+                    ask.answered = ask.answered.filter(|request| *request > through);
+                }
+                ask.reviewer = Some((w, b));
+                ask.stamp = Some(checked.stamp(&seat, c, &row.task));
+                Ok(Some(ask))
+            },
+        )
+    };
+    // Check all paths for the outstanding review before picking a replacement.
+    if let Some(order) = kept
+        && let Ok(want) = plan(Some(order))
+    {
+        return Ok(want);
+    }
+    plan(None).or_else(|why| {
         if waits && let Some(read) = unread {
             return Ok(read.reason(c, pool.rules, &tuning));
         }
@@ -1373,6 +1399,7 @@ impl Handling<'_> {
         let reads = candidate.is_none() && j.row.review.awaits_read();
         let mut signoff = None;
         let mut review = None;
+        let mut keep_review = false;
         let mut sendback = self.standing(hub, &j.row).await?;
         // The head merges after all, so the change goes on as it is.
         sendback = sendback.filter(|back| !j.row.withdrawn(back));
@@ -1649,16 +1676,40 @@ impl Handling<'_> {
                 });
             let holds = reviewed.is_some();
             let mut last = false;
+            let mut kept = None;
             evidence = reviewed
                 .filter(|_| signed && read.is_none_or(|r| r.open()))
                 .map(|facts| facts.newest);
+            if !holds
+                && dispute.is_none()
+                && checked
+                    .as_ref()
+                    .is_ok_and(|facts| !facts.conflict && facts.open_finding.is_none())
+                && let Some(order) = &j.row.routing.review
+                && order.sent
+                && j.row.reviews_now(order)
+                && match &sendback {
+                    Some(back) => {
+                        back.objection.is_some()
+                            && back.told_findings.as_ref().is_some_and(Vec::is_empty)
+                            && back.edits.is_none()
+                            && back.conflict.is_none()
+                            && j.row.faults((known, newer)).is_empty()
+                    }
+                    None => !j.row.routing.left(Some(order)) && j.row.routing.kept_review(order),
+                }
+                && !j.row.answered(hub, order).await?
+            {
+                keep_review = sendback.is_some();
+                kept = sendback.is_none().then_some(order);
+            }
             if sendback.is_none()
                 && let Some(why) = j.row.routing.broken(visit.as_ref())
             {
                 // No reviewer and no signoff mends a chain of turns.
                 let why = why.into();
                 review = Some(Intent::escalate(c, &rules, why, tuning.escalation_bytes));
-            } else if !holds {
+            } else if !holds && !keep_review {
                 review = match checked.map_err(Why::from).and_then(|facts| {
                     // What goes back asks for no further review.
                     if sendback.is_some() && !facts.conflict {
@@ -1678,6 +1729,7 @@ impl Handling<'_> {
                             base,
                             tuning,
                             read,
+                            kept,
                             &mut last,
                             &mut waiting_offers,
                         )?,
@@ -1703,7 +1755,7 @@ impl Handling<'_> {
                     && read
                         .and_then(|r| r.through())
                         .is_some_and(|through| j.row.asked_by(through));
-            } else if let Some(read) = read.filter(|r| !r.open()) {
+            } else if holds && let Some(read) = read.filter(|r| !r.open()) {
                 // No review is due, and the landing waits for the read.
                 review = read.reason(c, &rules, &tuning);
             }
@@ -1808,6 +1860,9 @@ impl Handling<'_> {
                 by = by.or_else(|| open.and_then(|o| o.by.clone()));
             }
             let old = j.row.routing.slot(slot).clone();
+            if reviewing && keep_review && want.is_none() {
+                continue;
+            }
             // What was asked for this head stands until the read is there. Else
             // that read would ask the same again (#3738).
             if reads

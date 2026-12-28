@@ -129,6 +129,84 @@ mod fixtures {
     }
 
     #[test]
+    fn upgrading_and_rotating_remote_credentials_keeps_one_redirect_per_pin() {
+        let dir = OwnedDir::new("worker-upgrade").unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = home.join(".config/hgl-v3/forge-read.gitconfig");
+        let header = "[http \"https://forge.invalid/\"]\n\textraHeader = X-Test: fixture\n";
+        keep_secret(&home, &path, header, false).unwrap();
+        let redirects = Redirects::new("https://forge.invalid/prefix/mirror/{repo}.git");
+        let git = |args: &[&str]| {
+            RealSystem
+                .run(&super::git(&home).unwrap().args(args.iter().copied()))
+                .unwrap()
+        };
+        assert!(
+            git(&[
+                "config",
+                "--global",
+                "--add",
+                "include.path",
+                path.to_str().unwrap()
+            ])
+            .ok()
+        );
+        let unrelated = "https://unrelated.invalid/other.git";
+        for (source, destination) in redirects.entries() {
+            for key in [
+                format!("url.{destination}.insteadOf"),
+                "url.https://old.invalid/pin.git.insteadOf".into(),
+            ] {
+                assert!(git(&["config", "--global", "--add", &key, source]).ok());
+            }
+        }
+        let other_key = "url.https://old.invalid/pin.git.insteadOf";
+        assert!(git(&["config", "--global", "--add", other_key, unrelated]).ok());
+
+        for _ in 0..2 {
+            keep_staged_redirects(&RealSystem, &super::git(&home).unwrap(), &home, &redirects)
+                .unwrap();
+            let all = git(&[
+                "config",
+                "--includes",
+                "--get-regexp",
+                r"^url\..*\.insteadof$",
+            ]);
+            assert!(all.ok());
+            for (source, _) in redirects.entries() {
+                assert_eq!(
+                    all.stdout
+                        .lines()
+                        .filter(|line| line.ends_with(source))
+                        .count(),
+                    1
+                );
+            }
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), header);
+        // The credential writer replaces the file wholesale.
+        keep_secret(&home, &path, &header.replace("fixture", "rotated"), true).unwrap();
+        assert!(
+            redirects
+                .check(
+                    &RealSystem,
+                    &super::git(&home).unwrap(),
+                    "worker",
+                    "stage again"
+                )
+                .iter()
+                .all(|row| row.level == Level::Ok)
+        );
+        assert_eq!(
+            git(&["ls-remote", "--get-url", "--", unrelated])
+                .stdout
+                .trim(),
+            "https://old.invalid/pin.git"
+        );
+    }
+
+    #[test]
     fn the_workers_push_branches_as_their_own_user_and_the_earlier_token_is_gone() {
         let forge = Forge::start();
         forge.user("own", &["--admin"]);
@@ -165,6 +243,7 @@ mod fixtures {
         let kept = forge.token("hgl-bot", "another", "write:repository");
         let login = |user: &str, token: Option<&str>| Login {
             api: base.clone(),
+            owner: "own".into(),
             user: user.into(),
             token: token.map(str::to_owned),
         };

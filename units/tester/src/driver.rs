@@ -18,6 +18,7 @@ pub(crate) mod peaks;
 mod resident;
 mod schedule;
 mod step;
+pub(crate) mod test_retry;
 pub(crate) mod times;
 use step::StepContext;
 

@@ -473,6 +473,12 @@ async fn retry_on_clock<T, F: Future<Output = Result<Option<T>>>>(
     }
 }
 
+fn retry_ended(ended: std::result::Result<(), tokio::task::JoinError>) {
+    if let Err(e) = ended {
+        tracing::error!(%e, "recovery failed");
+    }
+}
+
 fn unreachable(e: &anyhow::Error) -> bool {
     matches!(
         e.downcast_ref::<HubError>(),
@@ -632,7 +638,9 @@ pub struct Worker {
     cleanups: Arc<Mutex<HashMap<String, Cleanup>>>,
     discovery: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     binding_reads: Arc<tokio::sync::Semaphore>,
-    binding_retries: Arc<Mutex<tokio::task::JoinSet<()>>>,
+    // Shutdown joins these. A send or write under way must end before the root
+    // is released, or the successor repeats it.
+    retries: Arc<Mutex<tokio::task::JoinSet<()>>>,
     stop: tokio::sync::watch::Sender<bool>,
     // Set by a stop: no run begins, and those that have begun go on.
     quiet: tokio::sync::watch::Sender<bool>,
@@ -685,7 +693,7 @@ impl Worker {
             cleanups: Default::default(),
             discovery: Default::default(),
             binding_reads: Arc::new(tokio::sync::Semaphore::new(request::MAX_READS)),
-            binding_retries: Default::default(),
+            retries: Default::default(),
             figures: Default::default(),
             serving: Default::default(),
             stop: tokio::sync::watch::channel(false).0,
@@ -862,7 +870,6 @@ impl Worker {
         let mut stop = self.stop.subscribe();
         let clock = h.clock();
         let start = clock.now();
-        let binding = matches!(work, Recovery::Binding(..));
         let task = async move {
             retry_on_clock(
                 clock,
@@ -891,11 +898,12 @@ impl Worker {
             )
             .await
         };
-        if binding {
-            self.binding_retries.lock().unwrap().spawn(task);
-        } else {
-            tokio::spawn(task);
+        let mut retries = self.retries.lock().unwrap();
+        // Those that have ended stay in the set until they are joined.
+        while let Some(ended) = retries.try_join_next() {
+            retry_ended(ended);
         }
+        retries.spawn(task);
     }
 
     /// Begin no run from now on (hgl-ai#4091). One that waits leaves its place
@@ -972,11 +980,10 @@ impl Worker {
             let _ = cleanup.job.await;
         }
         self.finish_discovery().await;
-        let mut retries = std::mem::take(&mut *self.binding_retries.lock().unwrap());
-        while let Some(result) = retries.join_next().await {
-            if let Err(e) = result {
-                tracing::error!(%e, "request recovery failed");
-            }
+        // `stop` ends their waits. One that is added from here on makes no attempt.
+        let mut retries = std::mem::take(&mut *self.retries.lock().unwrap());
+        while let Some(ended) = retries.join_next().await {
+            retry_ended(ended);
         }
         self.drained().await;
         // To the end of the last run, whose steps may wait for a figure.
@@ -2405,6 +2412,89 @@ mod tests {
             let errors = p.check_published(&manifest);
             assert!(errors.is_empty(), "{errors:?}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_worker_note_includes_only_redacted_failed_step_excerpts() {
+        let examples = Examples::new();
+        let mut p = Player::new(&examples.roots()).unwrap();
+        let manifest = UnitToml::load(&examples.manifest()).unwrap();
+        let hub = p.connect("tester");
+        let mut run = example(&p, "doc.tester.run.v2", "ready-worker.json");
+        run["status"] = "fail".into();
+        run["steps"] = json!([
+            {"name":"unit","status":"fail"},
+            {"name":"check","status":"fail"},
+            {"name":"missing","status":"fail"},
+            {"name":"passed","status":"pass"}
+        ]);
+        run["tests"] = json!({
+            "passed": 1, "failed": 3, "skipped": 0,
+            "failures": [{"step":"unit","name":"assertion","message":"reader failure line",
+                          "start":0,"end":19}]
+        });
+        let id = field(&run, "id").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = serde_json::from_value(json!({"host":"test-a","root":dir.path()})).unwrap();
+        let worker = Worker::new(Lane::new(cfg).unwrap());
+        let logs = worker.lane.take(&run).unwrap();
+        let checkout = if cfg!(windows) {
+            "C:/srv/worker&scratch/work/artifacts/pack"
+        } else {
+            "/srv/worker&scratch/work/artifacts/pack"
+        };
+        std::fs::write(logs.join(crate::log::CHECKOUT_FILE), checkout).unwrap();
+        let encoded = checkout.replace('&', "&amp;");
+        // The source tail fits 64 KiB, but its masks expand beyond that limit.
+        let output = format!(
+            "{}assertion at {checkout}/src/lib.rs:42: password=TAIL_SENTINEL\nassertion at {checkout}/src/lib.rs:43\n<failure message=\"{encoded}/src/lib.rs:44\"/>\n",
+            "token=x\n".repeat(8100),
+        );
+        std::fs::write(logs.join("unit.log"), output).unwrap();
+        std::fs::write(
+            logs.join("check.log"),
+            format!(
+                "{}second failed step\n",
+                "verbose check output\n".repeat(1600)
+            ),
+        )
+        .unwrap();
+        std::fs::write(logs.join("passed.log"), "passing log").unwrap();
+        let mut summary: Summary = serde_json::from_value(run.clone()).unwrap();
+        for step in &mut summary.steps {
+            step.log = Some(format!("{}.log", step.name));
+        }
+        crate::store::write_final(&logs, &summary).unwrap();
+        hub.doc_create(&key(id), run.clone()).await.unwrap();
+        worker.complete(hub.as_ref(), id).await.unwrap();
+
+        let record = get(hub.as_ref(), id).await.unwrap().value;
+        assert!(record.get("failure_logs").is_none());
+        assert!(crate::store::read_status(&logs).is_some());
+        let events: Vec<_> = p.hub.stored().iter().map(|s| s.decode().unwrap()).collect();
+        let verdict = events
+            .iter()
+            .find(|m| m.env.kind == "evt.tester.verdict")
+            .unwrap();
+        assert!(verdict.body.get("failure_logs").is_none());
+        let note = events.iter().find(|m| m.env.kind == "note.test").unwrap();
+        let rows = note.body["failure_logs"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["step"], "unit");
+        assert_eq!(rows[1]["step"], "check");
+        let unit = rows[0]["text"].as_str().unwrap();
+        let check = rows[1]["text"].as_str().unwrap();
+        assert!(unit.starts_with("reader failure line\n"));
+        assert!(unit.contains("assertion at src/lib.rs:43"));
+        assert!(unit.contains("[redacted]"));
+        assert!(!unit.contains("TAIL_SENTINEL"));
+        assert!(unit.contains(r#"<failure message="src/lib.rs:44"/>"#));
+        assert!(!unit.contains(checkout));
+        assert!(!unit.contains(&encoded));
+        assert!(check.ends_with("second failed step\n"));
+        assert!(unit.len() + check.len() <= 24 * 1024);
+        let errors = p.check_published(&manifest);
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]

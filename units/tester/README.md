@@ -70,6 +70,11 @@ sends `note.test` once, as `test-RUN` with the original ask in
 `about.ask`, also after reuse,
 `again`, `fresh` or a restart. A run that did not run sends no note.
 
+Failed test notes carry redacted excerpts from available failed step logs.
+Set `HGL_AI_FAILURE_LOG_BYTES` in the tester service environment to change
+the total excerpt budget. The default is 24 KiB, and 0 omits excerpts. The
+message size limit can reduce the available budget.
+
 The result event of an `again` names the run that it retries in `retry_of`. If
 that run came from `fresh`, or retries one that did, `replaces` names the
 verdict that `fresh` put out of force. `note.test` has no `retry_of`, and has
@@ -195,8 +200,9 @@ At the program's end each one left gets one attempt, all of them within
 outcome or stop the program.
 
 Each run saves its outcome before releasing its workspace. Failed sends retry on
-the hub clock. Restart restores a saved final summary, finishes pending
-sends and ends interrupted work as not run. A recorded task closure
+the hub clock. A stop waits for a send under way before it releases
+`tester.lock`, and leaves later retries to the next start. Restart restores
+a saved final summary, finishes pending sends and ends interrupted work as not run. A recorded task closure
 also ends pending runs during recovery or publication retry. Recovery waits for cap's
 private result when the test may have started. Before authorizing the
 test, the launcher atomically replaces the setup record. A surviving
@@ -491,6 +497,36 @@ refusal names it too. For a run that waits for another one that is the other's.
   `debug` or `write-tests` that comes after the closure lifts it. A closure from before the
   latest of these changes nothing, also when `unskip` gives it late (hgl-ai#4642).
 - `override skip MESSAGE` sets aside a message that the tester cannot get past.
+
+## Retrying failed programs in a packed step
+
+A packed runner can set `env = { HGL_AI_RETRY_PROGRAMS = "1" }` on its
+step in `tests.toml`. The step must use a parser other than `junit` or
+`catch2`.
+
+Before starting any program, write the first line
+`hgl-test-programs-plan ["crate:lists","crate:length"]` with the full
+selection calculated from the pack and the step's arguments. Use unique,
+stable identifiers with up to 128 ASCII letters, digits, underscores,
+colons, dots or hyphens. Write one result per completed program, such as
+`hgl-test-program ["crate:lists",false]`. The Boolean reports whether the
+program passed. After every selected program has finished, end with
+`hgl-test-programs-complete N`, where `N` counts the selected programs.
+Exit nonzero if any program failed.
+
+The runner owns these three record prefixes. Capture both stdout and
+stderr from each child program. When forwarding a child line that begins
+with a reserved prefix, prepend `> ` to it. Write the records and forwarded
+child output through the same stream so records have their own lines and
+the plan and completion lines stay in order.
+
+On an automatic retry the same step receives `HGL_AI_RETRY_PROGRAM_IDS`,
+a JSON array of failed identifiers. The encoded array can contain up to
+8192 bytes, including JSON punctuation. Run only that selection and exit
+nonzero as soon as a program fails again. A passing retry must report
+every selected program passing and end with their count. An incomplete
+first report, interrupted retry, or incomplete retry pass leaves the
+first failure in place.
 
 ## Jobs for a test step
 

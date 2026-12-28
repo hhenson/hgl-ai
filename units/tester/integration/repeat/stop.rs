@@ -82,8 +82,91 @@ async fn a_stop_during_the_second_replacement_leaves_the_first_queued() {
         let name = format!("doc.tester.run.{first}");
         let saved = h.doc_get(&name).await.unwrap().unwrap().value;
         assert_eq!(saved["status"], "queued", "{saved}");
+
+        // The successor has both. Quiet, it shows its queue before any run begins.
+        let next = worker(dir.path());
+        next.quiesce();
+        next.start(h.clone()).await.unwrap();
+        for id in [first, second] {
+            let name = format!("doc.tester.run.{id}");
+            let row = h.doc_get(&name).await.unwrap().unwrap().value;
+            assert_eq!(row["status"], "queued", "{row}");
+        }
+        next.shutdown().await;
         assert!(events(&p, "evt.tester.run").is_empty());
         assert!(events(&p, "evt.tester.not_run").is_empty());
+    }
+}
+
+/// hgl-ai#6359: the run has ended and its verdict is sent again beside it. A stop waits
+/// for a send under way, but not for the time of the next one, which the successor makes.
+#[tokio::test]
+async fn a_stop_keeps_the_lock_until_a_retried_verdict_is_sent() {
+    use crate::lock::FileLock;
+    const VERDICT: &str = "evt.tester.verdict";
+
+    let e = Examples::new();
+    for sending in [true, false] {
+        let mut p = Player::new(&e.roots()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tester.lock");
+        let lock = FileLock::try_lock(&path).unwrap().unwrap();
+        let (built, server) = pack(&p).await;
+        let h = p.connect("tester");
+        let cut = cut::Cut::new(h.clone());
+        let (w, mut service) = start_on(cut.clone(), &e, dir.path()).await;
+        w.finish_discovery().await;
+        p.hub.cut(VERDICT, 0);
+        p.hub.cut(VERDICT, 0);
+        deliver_build(&mut p, &mut service, &built).await;
+        w.drained().await;
+        assert_eq!(cut.attempts(VERDICT), 2);
+        if sending {
+            let held = p.hub.gate(&format!("publish:{VERDICT}"));
+            p.clock.advance(chrono::Duration::seconds(1));
+            held.reached().await;
+            assert_eq!(cut.attempts(VERDICT), 3);
+            // As `serve_lane` stops: nothing is at work, and yet the send is.
+            w.quiesce();
+            service.stop().await.unwrap();
+            w.drained().await;
+            {
+                let stopped = async {
+                    w.shutdown().await;
+                    drop(lock);
+                };
+                tokio::pin!(stopped);
+                assert!(futures::poll!(&mut stopped).is_pending());
+                assert!(FileLock::try_lock(&path).unwrap().is_none());
+                assert!(events(&p, VERDICT).is_empty());
+                held.open();
+                stopped.await;
+            }
+        } else {
+            w.quiesce();
+            service.stop().await.unwrap();
+            // The hub clock stands still.
+            w.shutdown().await;
+            drop(lock);
+            assert_eq!(cut.attempts(VERDICT), 2);
+        }
+        let run = format!("doc.tester.run.{GATE_RUN}");
+        let left = h.doc_get(&run).await.unwrap().unwrap().value;
+        assert_eq!(left["published"] == true, sending, "{left}");
+
+        let _lock = FileLock::try_lock(&path).unwrap().unwrap();
+        let (next, service) = start_on(cut.clone(), &e, dir.path()).await;
+        next.drained().await;
+        service.stop().await.unwrap();
+        next.shutdown().await;
+        assert_eq!(cut.attempts(VERDICT), 3);
+        let verdicts = events(&p, VERDICT);
+        assert_eq!(verdicts.len(), 1);
+        assert_eq!(verdicts[0].body["id"], GATE_RUN);
+        let run = h.doc_get(&run).await.unwrap().unwrap().value;
+        assert_eq!(run["published"], true, "{run}");
+        assert_eq!(run["status"], "pass", "{run}");
+        server.abort();
     }
 }
 

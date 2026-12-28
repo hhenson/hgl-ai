@@ -175,6 +175,41 @@ echo confined
         }
     }
 
+    #[tokio::test]
+    async fn fresh_build_account_checks_both_ssh_submodule_redirects() -> Result<()> {
+        let f = Fixture::new(BUILD_DIRS)?;
+        let layout = crate::hub::workers(true)?;
+        let all = (f.tools()? + &f.workers(FOUND, "")?).replace(
+            "https://example.invalid/{repo}",
+            "ssh://git@127.0.0.1:1/mirror/{repo}.git",
+        );
+        let path = f
+            .home
+            .path
+            .join(".config/hgl-v3/submodule-redirects.gitconfig");
+        assert!(!path.exists());
+        f.stage(&layout, &all, false)?;
+        let text = fs::read_to_string(&path)?;
+        let spec = "https://github.com/hhenson/hgl_spec.git";
+        let core = "https://github.com/hhenson/hgl_core.git";
+        assert!(text.contains("ssh://git@127.0.0.1:1/mirror/hgl_spec.git"));
+        let host = f.home.open()?;
+        let level = |rows: &[Check], source| {
+            rows.iter()
+                .find(|row| row.name == format!("one submodule {source}"))
+                .map(|row| row.level)
+        };
+        let (rows, _) = crate::doctor::run(&host).await?;
+        assert_eq!(level(&rows, spec), Some(hgl_ai_kit::Level::Ok));
+        assert_eq!(level(&rows, core), Some(hgl_ai_kit::Level::Ok));
+
+        fs::write(&path, text.replace(&format!("\tinsteadOf = {core}\n"), ""))?;
+        let (rows, _) = crate::doctor::run(&host).await?;
+        assert_eq!(level(&rows, spec), Some(hgl_ai_kit::Level::Ok));
+        assert_eq!(level(&rows, core), Some(hgl_ai_kit::Level::Fail));
+        Ok(())
+    }
+
     #[test]
     fn both_workers_are_staged_in_the_bootstrap_home_and_find_their_tools() -> Result<()> {
         let f = Fixture::new(BUILD_DIRS)?;
