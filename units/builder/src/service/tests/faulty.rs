@@ -14,6 +14,8 @@ pub(crate) enum Fault {
     Lost,
     /// The hub rejects the call.
     Invalid,
+    /// A listing ends after its first name, and the caller is not told.
+    Short,
 }
 
 type Pick = dyn Fn(&str, &str, &Value) -> Fault + Send + Sync;
@@ -50,6 +52,18 @@ impl Faulty {
         })
     }
 
+    /// [`Self::picked`] on a hub that gives no held copy, so that builds are read by name.
+    pub(crate) fn unheld(
+        hub: &Bus,
+        pick: impl Fn(&str, &str, &Value) -> Fault + Send + Sync + 'static,
+    ) -> Bus {
+        Arc::new(Self {
+            hub: hub.clone(),
+            pick: Box::new(pick),
+            turn: true,
+        })
+    }
+
     /// The first `times` calls `call` of `name` have `fault`.
     pub(crate) fn at(hub: &Bus, call: &str, name: &str, fault: Fault, times: usize) -> Bus {
         let at = (call.to_owned(), name.to_owned());
@@ -71,8 +85,16 @@ impl Faulty {
         value: &Value,
         done: impl Future<Output = Result<T>> + Send,
     ) -> Result<T> {
-        let fault = (self.pick)(call, name, value);
-        if matches!(fault, Fault::No) {
+        Self::faulted((self.pick)(call, name, value), call, name, done).await
+    }
+
+    async fn faulted<T: Send>(
+        fault: Fault,
+        call: &str,
+        name: &str,
+        done: impl Future<Output = Result<T>> + Send,
+    ) -> Result<T> {
+        if matches!(fault, Fault::No | Fault::Short) {
             return done.await;
         }
         if matches!(fault, Fault::Lost) {
@@ -196,7 +218,12 @@ impl Hub for Faulty {
         self.hub.doc_hold(prefix).await
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
-        self.call("keys", prefix, &Value::Null, self.hub.doc_keys(prefix))
-            .await
+        let fault = (self.pick)("keys", prefix, &Value::Null);
+        let listed = Self::faulted(fault, "keys", prefix, self.hub.doc_keys(prefix));
+        let mut names = listed.await?;
+        if matches!(fault, Fault::Short) {
+            names.truncate(1);
+        }
+        Ok(names)
     }
 }

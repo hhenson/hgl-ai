@@ -766,7 +766,7 @@ impl Deployer<'_, '_> {
             if self.store.lost {
                 return Err(e);
             }
-            return self.cancel("check refused", passing(&e)).await;
+            return self.cancel(&local::check_refused(&e), passing(&e)).await;
         }
         self.record.switch_seq = Plan::load(self.proof.hub).await?.0.seq;
         self.enter(State::Installing).await?;

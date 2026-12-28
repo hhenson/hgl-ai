@@ -33,12 +33,14 @@ impl Place {
     }
 }
 
-/// The arguments of v3's `tree remove`: `PLACE [--salvage] [--life N] [--id ID]`.
+/// The arguments of v3's `tree remove`:
+/// `PLACE [--salvage] [--life N | --opening OPENING] [--id ID]`.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RemoveAsk<'a> {
     pub key: &'a str,
     pub salvage: bool,
     pub life: Option<&'a str>,
+    pub opening: Option<&'a str>,
     pub id: Option<&'a str>,
 }
 
@@ -51,46 +53,39 @@ impl<'a> RemoveAsk<'a> {
         if key.starts_with("--") {
             return None;
         }
-        let (mut salvage, mut life, mut id) = (false, None, None);
+        let mut salvage = false;
+        let (mut life, mut opening, mut id) = (None, None, None);
         let mut it = flags.iter().copied();
         while let Some(arg) = it.next() {
-            match arg {
-                "--salvage" => {
-                    if salvage {
-                        return None;
-                    }
-                    salvage = true;
+            if arg == "--salvage" {
+                if salvage {
+                    return None;
                 }
-                "--life" => {
-                    let value = it.next()?;
-                    if life.replace(value).is_some() {
-                        return None;
-                    }
-                }
-                "--id" => {
-                    let value = it.next()?;
-                    if id.replace(value).is_some() {
-                        return None;
-                    }
-                }
-                _ => {
-                    if let Some(value) = arg.strip_prefix("--life=") {
-                        if life.replace(value).is_some() {
-                            return None;
-                        }
-                    } else {
-                        let value = arg.strip_prefix("--id=")?;
-                        if id.replace(value).is_some() {
-                            return None;
-                        }
-                    }
-                }
+                salvage = true;
+                continue;
             }
+            let (flag, value) = match arg.split_once('=') {
+                Some(pair) => pair,
+                None => (arg, it.next()?),
+            };
+            let given = match flag {
+                "--life" => &mut life,
+                "--opening" => &mut opening,
+                "--id" => &mut id,
+                _ => return None,
+            };
+            if given.replace(value).is_some() {
+                return None;
+            }
+        }
+        if life.is_some() && opening.is_some() {
+            return None;
         }
         Some(Self {
             key,
             salvage,
             life,
+            opening,
             id,
         })
     }
@@ -101,6 +96,8 @@ impl<'a> RemoveAsk<'a> {
 pub(crate) struct Remove<'a> {
     pub salvage: bool,
     pub life: Option<u64>,
+    /// Remove the place only in this opening.
+    pub opening: Option<&'a str>,
     pub id: Option<&'a str>,
 }
 
@@ -172,6 +169,7 @@ impl Trees {
             Remove {
                 salvage,
                 life: None,
+                opening: None,
                 id: None,
             },
         )
@@ -184,11 +182,17 @@ impl Trees {
         {
             return Err(invalid("invalid removal id"));
         }
+        if let Some(opening) = ask.opening
+            && !removal_id(opening)
+        {
+            return Err(invalid("invalid opening"));
+        }
         self.remove_with(
             ask.key,
             Remove {
                 salvage: ask.salvage,
                 life,
+                opening: ask.opening,
                 id: ask.id,
             },
         )
@@ -201,6 +205,9 @@ impl Trees {
         }
         if ask.life.is_some() && p.task.is_none() {
             return Err(invalid("--life is for a task's place"));
+        }
+        if ask.opening.is_some() && p.task.is_none() {
+            return Err(invalid("--opening is for a task's place"));
         }
         self.past(&p, self.retire(&p, ask).map(told))
     }
@@ -232,6 +239,12 @@ impl Trees {
             }
         }
         if real_dir(&p.retired())? {
+            if let Some(opening) = ask.opening
+                && p.retired_opening().as_deref() != Some(opening)
+            {
+                // That opening ended before this removal, or none is on record.
+                return Err(TreeError::Refused("gone", format!("{key} is gone")));
+            }
             let _guard = self.lock_clone(&p.repo)?;
             if let Some(req_life) = ask.life {
                 match self.retired_life(p) {
@@ -246,6 +259,7 @@ impl Trees {
                                 Remove {
                                     salvage: true,
                                     life: None,
+                                    opening: None,
                                     id: None,
                                 },
                             )?;
@@ -253,7 +267,7 @@ impl Trees {
                             self.finish_plain(p)?;
                         }
                         self.advance_mark(p, req_life)?;
-                        return Err(self.gone(p, ask.salvage, ask.life));
+                        return Err(self.gone(p, ask));
                     }
                     None => {
                         return Err(TreeError::Refused("gone", format!("{key} is gone")));
@@ -278,6 +292,10 @@ impl Trees {
             let _ = std::fs::remove_dir(&p.root);
         }
         if !real_dir(&p.root)? {
+            if ask.opening.is_some() {
+                // It ends no life, so it marks nothing.
+                return Err(self.gone(p, ask));
+            }
             let moved = !p.moving().is_empty();
             if p.task.is_some()
                 && (moved && !removed || ask.salvage && (moved || removed && p.life().is_err()))
@@ -309,7 +327,7 @@ impl Trees {
             {
                 self.advance_mark(p, req_life)?;
             }
-            return Err(self.gone(p, ask.salvage, ask.life));
+            return Err(self.gone(p, ask));
         }
         if let Some(req_life) = ask.life {
             let place_life = p.life()?;
@@ -323,6 +341,19 @@ impl Trees {
                         "{key} is of life {}, later than {req_life}",
                         place_life.life
                     ),
+                ));
+            }
+        }
+        if let Some(asked) = ask.opening {
+            let present = p.opening()?;
+            if present.as_deref() != Some(asked) {
+                let has = match present {
+                    Some(id) => format!("has the opening {id} of life {}", p.life()?.life),
+                    None => "has no opening on record".to_owned(),
+                };
+                return Err(TreeError::Refused(
+                    "other-opening",
+                    format!("{key} {has}, and {asked} is to end"),
                 ));
             }
         }
@@ -612,10 +643,10 @@ impl Trees {
     /// Why there is nothing to remove. A plain request comes at a task's end, where it is
     /// enough that no place is there. The operator's can be one whose first answer was lost:
     /// it hears what that removal did, or that none is known.
-    fn gone(&self, p: &Place, salvage: bool, life: Option<u64>) -> TreeError {
+    fn gone(&self, p: &Place, ask: Remove<'_>) -> TreeError {
         let key = &p.key;
         let gone = || TreeError::Refused("gone", format!("{key} is gone"));
-        if !salvage {
+        if !ask.salvage {
             return gone();
         }
         let record: Value = read_record(&p.receipt_path())
@@ -623,7 +654,11 @@ impl Trees {
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default();
         let receipt = &record["result"];
-        if receipt["key"] == *key && record["superseded"] != true {
+        // A removal of another opening is not the one that is asked for.
+        let asked = ask
+            .opening
+            .is_none_or(|opening| receipt["opening"] == opening);
+        if asked && receipt["key"] == *key && record["superseded"] != true {
             // From the work root: a home path is masked in an error.
             let kept = &receipt["kept"]["dir"];
             let saved: Vec<_> = [&receipt["salvage"], &receipt["rest"], kept]
@@ -641,7 +676,8 @@ impl Trees {
             return TreeError::Gone(why, Box::new(told(receipt.clone())));
         }
         // A removal of a place that was never made marks the task too, with no receipt.
-        if life.is_some() || receipt.is_object() || p.life().map_or(true, |life| life.unknown) {
+        let named = ask.life.is_some() || ask.opening.is_some();
+        if named || receipt.is_object() || p.life().map_or(true, |life| life.unknown) {
             return gone();
         }
         TreeError::Refused(
@@ -867,6 +903,9 @@ impl Trees {
         if p.task.is_some() && !life.unknown {
             receipt["life"] = ended_life.into();
         }
+        if let Some(opening) = p.opening()? {
+            receipt["opening"] = opening.into();
+        }
         if let Some(id) = ask.id {
             receipt["id"] = id.into();
         }
@@ -1083,6 +1122,14 @@ mod tests {
             read("K --id=req-1 --life=0"),
             Some(("K".into(), false, Some("0".into()), Some("req-1".into())))
         );
+        for words in ["K --opening a --id b", "K --id=b --opening=a"] {
+            let words: Vec<_> = words.split(' ').collect();
+            let ask = RemoveAsk::read(&words).unwrap();
+            assert_eq!(
+                (ask.opening, ask.id, ask.life),
+                (Some("a"), Some("b"), None)
+            );
+        }
         for bad in [
             "--salvage K",
             "K --salvage --salvage",
@@ -1091,6 +1138,10 @@ mod tests {
             "K --life 0 --life 1",
             "K --id a --id b",
             "K --life 0 --life=1",
+            "K --opening",
+            "K --opening a --opening=b",
+            "K --life 0 --opening a",
+            "K --opening=a --id b --life=0",
             "K --unknown",
             "worker demo 12",
             "worker demo 12 --review",

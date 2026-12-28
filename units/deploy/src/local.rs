@@ -107,6 +107,25 @@ pub(crate) fn parse(out: &str) -> Result<Inspection> {
     })
 }
 
+/// A piece of the program did not come, however often it was asked for. The last silence or
+/// refusal is its source, so `passing` goes by that one.
+#[derive(Debug, thiserror::Error)]
+#[error("{why} (bytes {bytes}, asked {tries} times, fetch_tries)")]
+struct Unfetched {
+    why: String,
+    bytes: String,
+    tries: usize,
+}
+
+/// Why an order ends whose check failed. The fleet sees it, so an error that can hold a
+/// path of the host is left out.
+pub(crate) fn check_refused(e: &anyhow::Error) -> String {
+    match e.downcast_ref::<Unfetched>() {
+        Some(e) => format!("check refused: {e}"),
+        None => "check refused".into(),
+    }
+}
+
 /// The report of the agent that calls a helper. At most one wait runs between two
 /// saves of it, so a host at work is never taken for one that is gone.
 #[async_trait::async_trait]
@@ -294,6 +313,41 @@ impl Local {
         Selection::parse(&self.helper("selection").await?).context("invalid slot journal")
     }
 
+    /// The answer for one range of the program, and the ID of the request that got it. A
+    /// refusal is final for its ID and a silence can be a lost answer, so each try is a new
+    /// request. `taken` is the request before, whose bytes are in the file: the builder can
+    /// free them. A piece that did not come is never named so.
+    async fn piece(
+        &self,
+        h: &dyn Hub,
+        build: &str,
+        bytes: &str,
+        taken: Option<&str>,
+        report: &mut dyn Report,
+    ) -> Result<(String, Value)> {
+        let mut body = json!({"id":build,"step":self.artifact,"bytes":bytes});
+        if let Some(taken) = taken {
+            body["taken"] = taken.into();
+        }
+        let mut tries = 0;
+        loop {
+            let limits = self.live.get();
+            let draft = Draft::new("req.builder.artifact", body.clone());
+            let e = match ask_with_id(h, limits.ask_wait(), draft).await {
+                Err(e) if e.is::<NoAnswer>() || e.is::<Refusal>() => e,
+                other => return other,
+            };
+            tries += 1;
+            let why = hgl_ai_kit::redact::single_line(&e.to_string(), 110);
+            if tries >= limits.fetch_tries {
+                let bytes = bytes.into();
+                return Err(e.context(Unfetched { why, bytes, tries }));
+            }
+            tracing::warn!(%build, %bytes, tries, %why, "asking for the piece again");
+            report.while_waiting().await?;
+        }
+    }
+
     // Fetch exactly the configured program from the artifact list. An
     // independent receipt below binds its private copy to the streamed bytes.
     async fn snapshot(
@@ -317,15 +371,13 @@ impl Local {
         let mut file = tempfile::NamedTempFile::new_in(&self.stage)?;
         let mut offset = 0;
         let mut size = None;
+        let mut taken: Option<String> = None;
         let mut hash = Sha256::new();
         loop {
-            let body = json!({"id":main.build,"step":self.artifact,"bytes":format!("{offset}-{}",offset+65536)});
-            let reply = ask(
-                h,
-                self.live.get().ask_wait(),
-                Draft::new("req.builder.artifact", body),
-            )
-            .await?;
+            let bytes = format!("{offset}-{}", offset + 65536);
+            let (id, reply) = self
+                .piece(h, &main.build, &bytes, taken.as_deref(), report)
+                .await?;
             let n = reply["size"].as_u64().context("missing artifact size")?;
             ensure!(
                 (1..=512 * 1024 * 1024).contains(&n)
@@ -341,6 +393,7 @@ impl Local {
             hash.update(&data);
             file.write_all(&data)?;
             offset += data.len() as u64;
+            taken = Some(id);
             if offset == n {
                 break;
             }
@@ -546,11 +599,37 @@ mod tests {
             Ok(())
         }
     }
-    /// A fetch has no limit of its own, so the report can be saved between its parts.
-    #[tokio::test(start_paused = true)]
-    async fn a_fetch_lets_the_agent_report_after_each_part_but_the_last() {
+    const SIZE: usize = 3 * 65536 + 1;
+    const RANGES: [&str; 4] = ["0-65536", "65536-131072", "131072-196608", "196608-262144"];
+    /// What the builder does with one request.
+    #[derive(Clone, Copy)]
+    enum Play {
+        Bytes,
+        /// The bytes, of a file that nobody may execute.
+        Plain,
+        /// No answer reaches the hub, and the agent's wait ends.
+        Lost,
+        /// This refusal replaces the bytes before the agent reads them.
+        Refused(&'static str),
+    }
+    struct Fetched {
+        hash: Result<String>,
+        asked: Vec<Message>,
+        parts: usize,
+        stage: tempfile::TempDir,
+    }
+    /// The bytes that the request asks for, of a program with this mode.
+    fn part(m: &Message, mode: u32) -> Reply {
+        let from = string(&m.body["bytes"]).split_once('-').unwrap().0;
+        let left = SIZE - from.parse::<usize>().unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(vec![7; left.min(65536)]);
+        Reply::value(json!({"size":SIZE,"mode":mode,"data":data}))
+    }
+    /// Fetch a program of `SIZE` bytes. The requests are played in their order, and those
+    /// after the last play get their bytes.
+    async fn fetch(plays: &[Play]) -> Fetched {
         use futures::StreamExt;
-        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let (hub, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
         hub.only("req.builder.artifact", &["deploy"]);
         let (deploy, builder) = (hub.connect("deploy"), hub.connect("builder"));
         let stage = tempfile::tempdir().unwrap();
@@ -563,31 +642,134 @@ mod tests {
             host_file: PathBuf::new(),
             live: Live::default(),
         };
-        let size = 3 * 65536 + 1;
         let build = json!({"steps":[{"status":"pass","artifacts":["program"]}]});
         let mut asks = builder.requests("builder").await.unwrap();
+        let mut asked = Vec::new();
         let play = async {
+            let mut plays = plays.iter().copied();
             loop {
                 let ask = asks.next().await.unwrap().unwrap();
                 let m = ask.message.as_ref().unwrap();
-                let from = string(&m.body["bytes"]).split_once('-').unwrap().0;
-                let left = size - from.parse::<usize>().unwrap();
-                let data =
-                    base64::engine::general_purpose::STANDARD.encode(vec![7; left.min(65536)]);
-                let part = json!({"size":size,"mode":0o755,"data":data});
-                let reply = Reply::value(part).body(&m.env.id);
-                builder.answer(m, reply).await.unwrap();
+                asked.push(m.clone());
+                let body = |reply: Reply| reply.body(&m.env.id);
+                match plays.next().unwrap_or(Play::Bytes) {
+                    Play::Bytes => builder.answer(m, body(part(m, 0o755))).await.unwrap(),
+                    Play::Plain => builder.answer(m, body(part(m, 0o644))).await.unwrap(),
+                    Play::Refused(why) => {
+                        builder.answer(m, body(part(m, 0o755))).await.unwrap();
+                        let (target, gone) = (m.reply_target().unwrap(), Reply::refused(why));
+                        builder.replace_reply(&target, body(gone)).await.unwrap();
+                    }
+                    Play::Lost => clock.set(m.env.until.unwrap()),
+                }
                 ask.ack().await.unwrap();
             }
         };
         let mut parts = Parts::default();
         let main = Image::parse(A).unwrap();
         let hash = tokio::select! {
-            hash = local.snapshot(&deploy, &build, &main, &mut parts) => hash.unwrap(),
+            hash = local.snapshot(&deploy, &build, &main, &mut parts) => hash,
             () = play => unreachable!(),
         };
-        assert_eq!(parts.0, 3);
-        assert_eq!(hash, hex::encode(Sha256::digest(vec![7; size])));
+        Fetched {
+            hash,
+            asked,
+            parts: parts.0,
+            stage,
+        }
+    }
+    /// The ranges asked for. Each request has its own ID, and names as taken the last one
+    /// that got its bytes: those in `failed` got none.
+    fn ranges(asked: &[Message], failed: &[usize]) -> Vec<String> {
+        let ids: Set<_> = asked.iter().map(|m| &m.env.id).collect();
+        assert_eq!(ids.len(), asked.len());
+        let mut taken = None;
+        for (n, m) in asked.iter().enumerate() {
+            assert_eq!(m.body.get("taken").and_then(Value::as_str), taken, "{n}");
+            if !failed.contains(&n) {
+                taken = Some(m.env.id.as_str());
+            }
+        }
+        let range = |m: &Message| string(&m.body["bytes"]).to_owned();
+        asked.iter().map(range).collect()
+    }
+    fn check_whole(fetched: &Fetched) {
+        use std::os::unix::fs::PermissionsExt;
+        let want = vec![7u8; SIZE];
+        let program = fetched.stage.path().join("program");
+        // Nobody runs it from the stage. The helper makes its own copy executable.
+        let mode = program.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let staged = std::fs::read(program).unwrap();
+        assert!(staged == want, "{} bytes", staged.len());
+        let hash = fetched.hash.as_ref().unwrap();
+        assert_eq!(*hash, hex::encode(Sha256::digest(&want)));
+        let commit = std::fs::read_to_string(fetched.stage.path().join("commit")).unwrap();
+        assert_eq!(commit, format!("{A}\n"));
+    }
+    /// A fetch has no limit of its own, so the report can be saved between its parts.
+    #[tokio::test(start_paused = true)]
+    async fn a_fetch_lets_the_agent_report_after_each_part_but_the_last() {
+        let fetched = fetch(&[]).await;
+        check_whole(&fetched);
+        assert_eq!(fetched.parts, 3);
+        assert_eq!(ranges(&fetched.asked, &[]), RANGES);
+    }
+    /// hgl-ai#6617
+    #[tokio::test(start_paused = true)]
+    async fn a_piece_that_did_not_come_is_alone_asked_for_again() {
+        for play in [Play::Lost, Play::Refused("gone"), Play::Refused("late")] {
+            let fetched = fetch(&[Play::Bytes, play]).await;
+            check_whole(&fetched);
+            // Once more, before the second try: the report can be saved between the waits.
+            assert_eq!(fetched.parts, 4);
+            let want = [RANGES[0], RANGES[1], RANGES[1], RANGES[2], RANGES[3]];
+            assert_eq!(ranges(&fetched.asked, &[1]), want);
+        }
+    }
+    /// hgl-ai#6617: silences and refusals share the tries, and the last one is told.
+    #[tokio::test(start_paused = true)]
+    async fn a_piece_that_never_comes_ends_the_fetch_and_stages_nothing() {
+        let (gone, late) = (Play::Refused("gone"), Play::Refused("late"));
+        let refused = "req.builder.artifact refused";
+        for (plays, last, again) in [
+            ([gone, gone, gone], format!("{refused}: gone"), false),
+            ([gone, Play::Lost, late], format!("{refused}: late"), false),
+            (
+                [gone, late, Play::Lost],
+                "no answer from req.builder.artifact".into(),
+                true,
+            ),
+        ] {
+            let fetched = fetch(&[&[Play::Bytes][..], &plays].concat()).await;
+            let e = fetched.hash.unwrap_err();
+            assert_eq!(
+                check_refused(&e),
+                format!("check refused: {last} (bytes 65536-131072, asked 3 times, fetch_tries)")
+            );
+            assert_eq!(passing(&e), again);
+            let want = [RANGES[0], RANGES[1], RANGES[1], RANGES[1]];
+            assert_eq!(ranges(&fetched.asked, &[1, 2, 3]), want);
+            assert_eq!(std::fs::read_dir(fetched.stage.path()).unwrap().count(), 0);
+        }
+    }
+    /// hgl-ai#6617: an answer to a later try is checked as the first one is.
+    #[tokio::test(start_paused = true)]
+    async fn a_piece_of_a_file_that_is_not_executable_ends_the_fetch() {
+        for first in [Play::Lost, Play::Refused("gone")] {
+            let fetched = fetch(&[Play::Bytes, first, Play::Plain]).await;
+            let e = fetched.hash.unwrap_err();
+            assert_eq!(e.to_string(), "invalid artifact");
+            assert!(!passing(&e));
+            let want = [RANGES[0], RANGES[1], RANGES[1]];
+            assert_eq!(ranges(&fetched.asked, &[1, 2]), want);
+            assert_eq!(std::fs::read_dir(fetched.stage.path()).unwrap().count(), 0);
+        }
+    }
+    #[test]
+    fn the_reason_of_a_failed_check_holds_no_path_of_the_host() {
+        let e = anyhow::anyhow!("no space at /stage/program");
+        assert_eq!(check_refused(&e), "check refused");
     }
     #[test]
     fn the_proof_for_the_drain_is_the_newest_process() {

@@ -789,6 +789,21 @@ fn what_was_checked_is_what_is_installed() {
     f.refused(&["--supervised", "status"], "digest mismatch");
 }
 
+/// The agent stages the program for itself alone (hgl-ai#6617).
+#[test]
+fn a_program_that_is_private_in_the_stage_is_installed_executable() {
+    let f = Fixture::new("");
+    f.stage("two", TWO);
+    chmod(&f.sys.dir.join("stage/program"), 0o600);
+    f.ok("check");
+    f.ok("install");
+    f.installed(TWO, Some(ONE));
+    let binary = f.sys.dir.join("bin/program");
+    assert_eq!(fs::read(&binary).unwrap(), program("two"));
+    let mode = binary.metadata().unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o755);
+}
+
 #[test]
 fn a_candidate_of_another_type_or_owner_is_refused() {
     let f = Fixture::new("");

@@ -2394,6 +2394,8 @@ mod legacy_fixture;
 use legacy_fixture::Naming;
 
 #[cfg(test)]
+mod openings;
+#[cfg(test)]
 mod scripted;
 
 #[cfg(test)]

@@ -86,6 +86,16 @@ fn a_service_of_a_pair_starts_the_protected_program_as_its_launcher_did() {
 }
 
 #[test]
+fn a_lock_with_a_character_that_a_service_cannot_take_is_refused() {
+    let given = |lock: &str| lock_of(&toml::Table::from_iter([("lock".into(), lock.into())]));
+    assert_eq!(given("/x/agent.lock").unwrap(), "/x/agent.lock");
+    for lock in ["/repo#1/agent.lock", "/a b/agent.lock", "agent.lock"] {
+        let why = given(lock).unwrap_err().to_string();
+        assert!(why.contains("that a service cannot take"), "{lock}: {why}");
+    }
+}
+
+#[test]
 fn a_service_is_known_by_the_slot_that_is_enabled() {
     let dir = OwnedDir::new("pair").unwrap();
     let home = dir.path();

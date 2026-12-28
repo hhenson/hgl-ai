@@ -182,7 +182,9 @@ echo confined
 
     impl OwnGit {
         fn new(f: &Fixture) -> Result<Self> {
-            let dir = f.home.git_tools()?;
+            // It runs, so the launcher names the directory where it is.
+            let at = f.home.dir.path().canonicalize()?.join("git-tools");
+            let dir = f.home.git_tools(&at.display().to_string())?;
             let git = dir.join("git");
             let script = format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.log\"\nPATH={SYSTEM_PATH}\nexec git \"$@\"\n"
