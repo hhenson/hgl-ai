@@ -651,20 +651,20 @@ fn untaken(id: &str, claim: &Value) -> Value {
     }
     row
 }
-/// How many claims without a listed build are looked up one by one.
-const LOOKUPS: usize = 32;
 /// The builds and the claims by a listing of their names.
 struct Listed {
     /// The IDs of both.
     ids: BTreeSet<String>,
     /// The landed artifacts that no builder has taken yet. `None`: the listing of the builds
-    /// is seen to lack some, or too many claims have none in it to look at each.
+    /// is seen to lack some.
     untaken: Option<Vec<Value>>,
 }
 /// List the names, and read no build that is listed. A claim stays when its build has ended,
 /// and a listing can lack a build that the hub has. So each claim without a listed build is
-/// looked up, which also tells of such a listing (hgl-ai#6659). One that lacks only builds
-/// with no claim is not seen: the kit gives no sign of it (hgl-ai#6663).
+/// looked up, and the first that has a build after all tells of such a listing
+/// (hgl-ai#6659). So the lookups are as many as the artifacts that wait, and one more. A
+/// listing that lacks claims, or only builds with no claim, is not seen: the kit gives no
+/// sign of it (hgl-ai#6663).
 async fn listed(h: &dyn Hub) -> Result<Listed> {
     let claims = h.doc_keys(CLAIMS).await?;
     // Second, so that a claim that was just taken has its build here.
@@ -675,9 +675,6 @@ async fn listed(h: &dyn Hub) -> Result<Listed> {
     let open: Vec<_> = claims.filter(|id| !ids.contains(id)).collect();
     ids.extend(open.iter().cloned());
     let mut untaken = Vec::new();
-    if open.len() > LOOKUPS {
-        return Ok(Listed { ids, untaken: None });
-    }
     for id in &open {
         if h.doc_get(&format!("{PREFIX}{id}")).await?.is_some() {
             return Ok(Listed { ids, untaken: None });
@@ -1739,41 +1736,37 @@ mod tests {
     #[tokio::test]
     async fn a_listing_that_lacks_builds_gives_way_to_the_whole_history() {
         use crate::service::{Fault, Faulty};
-        // With the more claims that none of the builds is looked up.
-        for more in [0, LOOKUPS] {
-            let (hub, op, history) = claimed().await;
-            history.await;
-            let builder = hub.connect("builder");
-            for n in 0..more {
-                let id = format!("20261217-160000-{n:06x}");
-                let claim = json!({"host":"host-a"});
-                builder.doc_create(&claim_doc(&id), claim).await.unwrap();
-                let row = json!({"id":id,"status":"pass","host":"host-a"});
-                let name = format!("{PREFIX}{id}");
-                builder.doc_create(&name, row).await.unwrap();
-            }
-            let short = Faulty::picked(&op, move |call, name, _| match call {
-                "keys" if name == PREFIX => Fault::Short,
-                "get" if more > 0 && name.starts_with(PREFIX) => Fault::Invalid,
-                _ => Fault::No,
-            });
-            for asked in [("list", "--limit 4"), ("resources", "")] {
-                let shown = at_the_look(&hub, short.as_ref(), asked, async {}).await;
-                shows_history(asked.0, &shown);
-                hub.cut(&format!("newest:{PREFIX}"), 0);
-                let args: Vec<_> = asked.1.split_whitespace().map(str::to_owned).collect();
-                assert!(client(short.as_ref(), asked.0, &args, None).await.is_err());
-            }
+        let (hub, op, history) = claimed().await;
+        history.await;
+        // One lookup is enough to see it: that of the first claim with no listed build.
+        let first = format!("{PREFIX}{}", nth(1));
+        let short = Faulty::picked(&op, move |call, name, _| match call {
+            "keys" if name == PREFIX => Fault::Short,
+            "get" if name.starts_with(PREFIX) && name != first => Fault::Invalid,
+            _ => Fault::No,
+        });
+        for asked in [("list", "--limit 4"), ("resources", "")] {
+            let shown = at_the_look(&hub, short.as_ref(), asked, async {}).await;
+            shows_history(asked.0, &shown);
+            hub.cut(&format!("newest:{PREFIX}"), 0);
+            let args: Vec<_> = asked.1.split_whitespace().map(str::to_owned).collect();
+            assert!(client(short.as_ref(), asked.0, &args, None).await.is_err());
         }
     }
 
     /// hgl-ai#6659: with a whole listing neither the history nor a build that is not shown
-    /// is read.
+    /// is read, however many artifacts wait.
     #[tokio::test]
     async fn a_short_list_and_the_resources_read_no_other_build() {
         use crate::service::{Fault, Faulty};
         let (hub, op, history) = claimed().await;
         history.await;
+        let builder = hub.connect("builder");
+        for n in 0..100 {
+            let name = claim_doc(&format!("20261217-160000-{n:06x}"));
+            let claim = json!({"host":"host-b"});
+            builder.doc_create(&name, claim).await.unwrap();
+        }
         hub.cut(&format!("newest:{PREFIX}"), 0);
         for (cmd, line, read) in [("list", "--limit 2", 2), ("resources", "", 3)] {
             let h = Faulty::picked(&op, move |call, name, _| {
