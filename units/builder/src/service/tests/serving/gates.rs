@@ -79,8 +79,7 @@ async fn kit() -> Site {
     site
 }
 
-#[tokio::test(start_paused = true)]
-async fn two_units_of_the_same_train_build_at_the_tip() {
+async fn train() -> Site {
     let site = kit().await;
     site.script
         .kit
@@ -88,20 +87,30 @@ async fn two_units_of_the_same_train_build_at_the_tip() {
     site.script
         .train
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    for (id, unit) in [(FIRST, "demo"), (SECOND, "second")] {
-        submit(&site, id, unit).await;
-        let row = site.ended(id).await;
-        assert_eq!(row["status"], "pass", "{row}");
-        assert_eq!(row["unit"], unit);
-        assert_eq!(row["head"], HEAD);
-        assert_eq!(row["base_sha"], MAIN);
-        site.worker.drained().await;
-    }
+    site
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_units_of_the_same_train_build_at_the_tip() {
+    share_checkout(train().await).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_train_refuses_an_unrelated_unit() {
+    let site = train().await;
+    submit(&site, FIRST, "other").await;
+    let row = site.ended(FIRST).await;
+    assert_eq!(row["status"], "not-run", "{row}");
+    assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
+    site.worker.drained().await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn kit_units_read_one_checkout_and_the_last_returns_it() {
-    let site = kit().await;
+    share_checkout(kit().await).await;
+}
+
+async fn share_checkout(site: Site) {
     let (started, mut steps) = tokio::sync::mpsc::unbounded_channel();
     site.run(move |ws, _, _, _| {
         let (go, resume) = oneshot::channel();
@@ -148,6 +157,9 @@ async fn kit_units_read_one_checkout_and_the_last_returns_it() {
     finish_one.send(()).unwrap();
     let done = site.ended(FIRST).await;
     assert_eq!(done["status"], "pass", "{done}");
+    assert_eq!(done["unit"], "demo");
+    assert_eq!(done["head"], HEAD);
+    assert_eq!(done["base_sha"], MAIN);
     assert_eq!(done["taking_tree"], true);
     assert!(
         !site
@@ -161,6 +173,9 @@ async fn kit_units_read_one_checkout_and_the_last_returns_it() {
     finish_two.send(()).unwrap();
     let done = site.ended(SECOND).await;
     assert_eq!(done["status"], "pass", "{done}");
+    assert_eq!(done["unit"], "second");
+    assert_eq!(done["head"], HEAD);
+    assert_eq!(done["base_sha"], MAIN);
     site.worker.drained().await;
     assert!(site.worker.reserved.lock().unwrap().is_empty());
     assert_retired(&site).await;
