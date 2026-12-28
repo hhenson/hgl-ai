@@ -578,11 +578,12 @@ async fn attempt(
         let sending = target.send(&plan).await;
         if let Some(turn) = turn {
             // An error says that nothing was written.
-            let done = !matches!(sending, Ok(Sending::Lost));
+            let done = !matches!(sending, Ok(Sending::Lost | Sending::Accepted));
             turn.ended(&saved.name, done).await;
         }
         let answer = match sending {
             Ok(Sending::Made(answer)) => answer,
+            Ok(Sending::Accepted) => Value::Null,
             Ok(Sending::Declined) => {
                 return saved.settle(asked, json!({"outcome":"declined"})).await;
             }

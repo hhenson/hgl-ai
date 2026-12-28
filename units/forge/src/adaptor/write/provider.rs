@@ -51,6 +51,9 @@ impl Plan {
 pub(super) enum Sending {
     /// The forge took it. Its answer, or null.
     Made(Value),
+    /// The forge took it, and it can still be to come. So it is looked for and never sent
+    /// again: both could be done.
+    Accepted,
     /// A comment that this account may not make.
     Declined,
     /// No answer, or one that can follow a write.
@@ -710,8 +713,7 @@ impl Target<'_> {
         };
         let comment = matches!(self.asked.op, Op::Comment { .. });
         match reply.status {
-            // Accepted, and it can still be to come.
-            202 => Ok(Sending::Lost),
+            202 => Ok(Sending::Accepted),
             200..=299 => Ok(Sending::Made(
                 serde_json::from_str(&reply.body).unwrap_or_default(),
             )),

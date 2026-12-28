@@ -519,9 +519,31 @@ async fn a_close_that_was_only_accepted_can_still_arrive() {
     let claimed = landing.claim(WRITER, "landing", None).await;
     assert!(claimed.unwrap_err().contains("can still arrive"));
     drop(landing);
-    rig.clock.advance(chrono::Duration::seconds(115));
+    // It is never sent again, and is found once it is done.
+    rig.clock.advance(chrono::Duration::seconds(200));
     assert!(poll(&mut asked).is_none());
-    assert_eq!(rig.writes(), BOTH);
+    rig.board(|b| b.record(12, json!({"type":"close"})));
+    rig.set_state("closed");
     assert!(is_closed(&rig.end(asked)));
-    assert_eq!(rig.writes(), [BOTH[0], BOTH[1], BOTH[1]]);
+    assert_eq!(rig.writes(), BOTH);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_post_that_was_only_accepted_is_never_sent_again() {
+    for (body, path) in [
+        (new_issue("k", &[]), "POST issues"),
+        (comment("k", 12), "POST issues/12/comments"),
+        (close("k"), "POST issues/12/comments"),
+    ] {
+        let rig = Rig::new();
+        rig.board(|b| b.faults.push_back(Fault::Status(202)));
+        let msg = match body["op"].as_str() {
+            Some("close_issue") => rig.v3("a", &body),
+            _ => rig.message("a", "bridge.host-a", &body),
+        };
+        let reply = rig.end(rig.begin(msg));
+        assert_eq!(reply.state, State::Refused, "{path}: {reply:?}");
+        assert!(rig.waited() > 120, "{path}");
+        assert_eq!(rig.writes(), [path]);
+    }
 }
