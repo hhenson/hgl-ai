@@ -12,8 +12,9 @@ publishes the returned messages and merges the returned parts of the handoff.
 The role has no hub
 connection. Soft warnings go to stdout while the model runs. Decisions come
 from the bridge on stdin. An answer to a warning counts until cap's hard limit,
-which runs from the start of the command. The role takes that from when it reads cap's soft
-time line, so its own deadline is later than cap's by the delay of that line (hgl-ai#6018).
+which runs from the start of the command. Cap gives that limit in its soft time line, on the
+host's monotonic clock (`hard_at_ms`, hgl-ai#6387). A line of an older cap has none: then the
+role counts from when it reads the line, and its deadline is later than cap's by that delay.
 
 The role pairs each successful `tree make` with `tree free` for the same user.
 The turn request's `life`, which a task has once its issue was opened again,
@@ -595,7 +596,10 @@ The implementor's prompt says how to ask for a Ready build, how the answers
 come, and what is not available. `note send --kind debug` and `--kind
 write-tests` are refused in the turn with the reason (#4206): the coordinator
 routes no ask to a debugger or a test writer yet, so such an ask would wait for
-nobody. The text is
+nobody. A worker that
+lacks only a log names it with `note send --kind blocked --build BUILD` or `--run RUN`: the
+log comes back in the turn through its relay, as untrusted text of at most 64 KiB, and no
+note is sent (#6412). The builder and the tester refuse one of another task. The text is
 in `skills/`, compiled into the program: no home is read or written, and
 v2's skill is not needed. Where the branch has changed one unit since
 `main`, the prompt has the whole command with that unit and its platform.
