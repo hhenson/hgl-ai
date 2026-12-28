@@ -102,8 +102,9 @@ pub(in crate::dispatch) async fn observe(hub: &dyn Hub, m: &Message) -> Result<(
                 Ok(Some(_)) => {
                     kept.began.insert(job.producer());
                 }
-                Err(e) if e.is::<hgl_ai_kit::HubError>() => unread = true,
-                _ => (),
+                Ok(None) => (),
+                // As long as it cannot be read, the check says so.
+                Err(_) => unread = true,
             }
         }
         if unread {
@@ -193,8 +194,9 @@ impl Job {
         format!("{}/{}", self.unit.as_deref().unwrap_or_default(), self.repo)
     }
 
-    /// The pass that this tick began, if the job's unit saved one.
-    async fn pass(&self, hub: &dyn Hub, tick: &Tick, now: i64) -> Result<Option<(Value, i64)>> {
+    /// The pass that this tick began, if the job's unit saved one, and whether it
+    /// passed. Its times have to be in order.
+    async fn pass(&self, hub: &dyn Hub, tick: &Tick, now: i64) -> Result<Option<(Value, bool)>> {
         let unit = self.unit.as_deref().context("missing daily unit")?;
         let key = format!(
             "doc.{unit}.pass.{}.{}.{}",
@@ -210,7 +212,13 @@ impl Job {
         let started = stamp(&pass["started_at"]).context("invalid start")?;
         let started = started.timestamp();
         ensure!(tick.at <= started && started <= now, "start out of order");
-        Ok(Some((pass, started)))
+        let end = &pass["ended"];
+        if !end.is_null() {
+            let ended = stamp(&end["at"]).context("invalid end")?.timestamp();
+            ensure!(started <= ended && ended <= now, "end out of order");
+        }
+        let passed = end["result"] == "passed";
+        Ok(Some((pass, passed)))
     }
 
     /// The newest pass that counts, if it is newer than the one known, and
@@ -242,17 +250,12 @@ impl Job {
         ensure!(self.unit.is_some(), "missing daily unit");
         seen.started = began.contains(&self.producer());
         for tick in ticks.iter().take_while(|t| Some(t.due) > known) {
-            let Some((pass, started)) = self.pass(hub, tick, now).await? else {
+            let Some((pass, passed)) = self.pass(hub, tick, now).await? else {
                 continue;
             };
             seen.started = true;
-            let end = &pass["ended"];
-            if end.is_null() {
-                continue;
-            }
-            let ended = stamp(&end["at"]).context("invalid end")?.timestamp();
-            ensure!(started <= ended && ended <= now, "end out of order");
-            if end["result"] == "passed" {
+            if passed {
+                let end = &pass["ended"];
                 seen.newest = Some(Pass {
                     due: tick.due,
                     started_at: serde_json::from_value(pass["started_at"].clone())?,

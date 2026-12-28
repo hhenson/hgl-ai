@@ -28,10 +28,10 @@ pub(crate) struct History {
     // Landings of those, by EVT place, until the PR's opening is known.
     #[serde(default, skip_serializing_if = "Landings::is_empty")]
     former_landings: Landings,
-    // Where each PR of an earlier lifetime opened again in this one. What
-    // landed before is of that lifetime, however late it comes.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    returned: BTreeMap<u64, At>,
+    // The PRs of an earlier lifetime that opened again in this one. What landed
+    // before that is of the earlier one, however late it comes.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    returned: BTreeSet<u64>,
     // Where a later PR that was followed before this one closed.
     #[serde(default)]
     followed_from: u64,
@@ -47,14 +47,6 @@ pub(crate) struct History {
     pub issue_state: IssueState,
     pub writers: Writers,
     pub step: Option<ReviewDecision>,
-    // The EVT of the task's first review decision. A step from there is published
-    // again in an EVT that is made later, under the ID that it had.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    decided_in: Option<Origin>,
-    // What the IDs of new decisions have in such a later EVT, where a trigger can
-    // have the place of an old one. Set with each load.
-    #[serde(skip)]
-    mark: Option<String>,
 }
 
 /// The EVT places of the issue's newest opening and closure. The later one
@@ -229,7 +221,8 @@ pub struct ReviewDecision {
     // whose trigger the one before can have used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) scope: Option<String>,
-    // The EVT that it was made in, if the task has decisions of an earlier one.
+    // No other decision has it, also none of another task at the same place of
+    // another EVT. One that an earlier version saved keeps the ID that it had.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mark: Option<String>,
 }
@@ -436,8 +429,6 @@ impl History {
 
     /// These PRs, as the next lifetime starts with them.
     pub fn retire<'a>(&mut self, old: &Self, numbers: impl Iterator<Item = &'a u64>) {
-        self.decided_in = old.decided_in;
-        self.mark.clone_from(&old.mark);
         for &n in numbers {
             let mut known = old.pulls().chain(old.former.values());
             let known = known.find(|p| p.number == n);
@@ -540,26 +531,57 @@ impl History {
         let new = || Pull::former(o.number, None);
         let pull = self.former.entry(o.number).or_insert_with(new);
         pull.apply(hub, o).await?;
-        let Some(opened) = pull.returned(began) else {
+        if pull.returned(began).is_none() {
             return Ok(None);
-        };
-        self.returned.insert(o.number, opened);
-        for (at, l) in std::mem::take(&mut self.former_landings).all() {
-            if l.pr != Some(o.number) {
-                self.former_landings.keep(at, l);
-            } else if !self.before_return(at, &l) {
-                self.landings.keep(at, l);
-            }
         }
+        self.returned.insert(o.number);
         Ok(self.former.remove(&o.number))
     }
 
-    /// Whether this landing is from before its PR opened again in this lifetime.
-    /// One that names no PR is of the one that is followed.
-    pub fn before_return(&self, at: At, l: &Landing) -> bool {
-        let pr = l.pr.or(self.pull.as_ref().map(|p| p.number));
-        let opened = pr.and_then(|n| self.returned.get(&n));
-        opened.is_some_and(|opened| !at.newer(opened))
+    /// The PR that this landing is of, as `lands` takes it.
+    fn of_landing(&self, l: &Landing) -> Option<&Pull> {
+        if let Some(n) = l.pr {
+            return self.pulls().find(|p| p.number == n);
+        }
+        let mut merged = self.pulls().filter(|p| p.merged.is_some()).peekable();
+        if merged.peek().is_some() {
+            return merged.find(|p| p.merged.as_ref() == Some(&l.head));
+        }
+        let pull = self.pull.as_ref();
+        pull.filter(|p| p.current().head == Some(&l.head))
+    }
+
+    /// Whether this landing is from before its PR opened again in the lifetime
+    /// that `began` there, as far as the forge's events show by now.
+    pub fn before_return(&self, at: At, l: &Landing, began: At) -> bool {
+        let pull = self.of_landing(l);
+        let pull = pull.filter(|p| self.returned.contains(&p.number));
+        let opened = pull.and_then(|p| p.reopened(began));
+        opened.is_some_and(|opened| !at.newer(&opened))
+    }
+
+    /// An event can show an earlier opening of a PR, or change which PR a landing
+    /// is of. Keep apart what is from before the opening, and take back what is
+    /// not. True if one moved.
+    pub fn sort_landings(&mut self, began: At) -> bool {
+        let mut moved = false;
+        for (at, l) in self.landings.all() {
+            if self.before_return(at, &l, began) {
+                self.landings.remove(at, &l);
+                self.former_landings.keep(at, l);
+                moved = true;
+            }
+        }
+        for (at, l) in self.former_landings.all() {
+            let pull = self.of_landing(&l);
+            let back = pull.is_some_and(|p| self.returned.contains(&p.number));
+            if back && !self.before_return(at, &l, began) {
+                self.former_landings.remove(at, &l);
+                self.landings.keep(at, l);
+                moved = true;
+            }
+        }
+        moved
     }
 
     // A closed PR that did not merge gives way to the task's next one.
@@ -640,22 +662,6 @@ impl History {
     /// Find the EVT of each Ready that an earlier version saved without it, and
     /// of what was seen of the issue, of each PR and of each landing.
     pub async fn date(&mut self, hub: &dyn Hub, task: &Task) -> anyhow::Result<()> {
-        let today = Origin::today(hub).await?;
-        let decided = match (self.decided_in, &self.step) {
-            (Some(origin), _) => origin,
-            (None, None) => today,
-            // An earlier version saved the step without it.
-            (None, Some(step)) => match hub.fetch(&step.id()).await? {
-                Some(_) => Origin::past_end(hub, step.trigger).await?.unwrap_or(today),
-                None => Origin::GONE,
-            },
-        };
-        self.decided_in = Some(decided);
-        self.mark = if decided.same_evt(&today) {
-            None
-        } else {
-            Some(crate::evt::mark(hub).await?)
-        };
         self.issue_state.date(hub, task).await?;
         self.landings.date(hub).await?;
         self.former_landings.date(hub).await?;
@@ -894,7 +900,7 @@ impl History {
             choice,
             supersedes: self.step.as_ref().map(ReviewDecision::id),
             scope,
-            mark: self.mark.clone(),
+            mark: Some(crate::evt::unique()),
         });
     }
 
@@ -903,7 +909,7 @@ impl History {
             step.supersedes = Some(step.id());
             step.trigger = trigger;
             step.scope = None;
-            step.mark.clone_from(&self.mark);
+            step.mark = Some(crate::evt::unique());
             step.choice = Err("task closed".into());
         }
         self.ready.clear();

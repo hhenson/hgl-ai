@@ -49,10 +49,14 @@ fn take(ingress: &Ingress, msg: &Message) -> Result<Waiting, String> {
     if !ingress.repos.values().any(|r| r.repo == repo) {
         return Err(format!("{repo} is not a repository of the forge adaptor"));
     }
-    let wanted = match msg.body["op"].as_str() {
-        Some("commit_statuses") => Wanted::Statuses(text("commit")),
-        _ => Wanted::Issues(text("label")),
+    let (wanted, foreign) = match msg.body["op"].as_str() {
+        Some("commit_statuses") => (Wanted::Statuses(text("commit")), "label"),
+        _ => (Wanted::Issues(text("label")), "commit"),
     };
+    // The contract's reader check of the other read's field. The schema does not make it.
+    if msg.body.get(foreign).is_some() {
+        return Err(format!("`{foreign}` is not a field of this op"));
+    }
     Ok(Waiting {
         repo,
         wanted,

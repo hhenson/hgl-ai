@@ -864,10 +864,21 @@ within the note limit. Other findings keep up to a quarter of the ordinary
 budget when there is room after the designer’s text. If the text is cut or EVT no longer has it, the note says so and the round
 does not count as the author's. The send-back and escalation decisions name the
 EVT place of the text. An escalation whose reason cuts the designer's text starts
-with `Excerpt:`. The comment with the text on the
-pull request is for `units/forge` (#6152). Only a new head gets a new request: a
-Ready at the same one disputes nothing and records one wait. The next refusal on
-this pull request then goes to a person, until a read has held.
+with `Excerpt:`.
+
+On the pull request, look for a comment beginning with `Designer contract read`.
+Match the head and `EVT N` on its first line to the designer's reply,
+`evt.roles.done` for `passed` or `evt.roles.blocked` for `blocked`. The
+designer's masked text follows. Use the head in the comment even if the
+pull request has since moved.
+
+A later `done` in the same turn can lift a `blocked` reply. A successful
+read opens the gate without a send-back or escalation. When either decision
+cites a reply, use that reply's EVT position to find its comment.
+
+Only a new head gets a new request. A Ready at the same one disputes nothing
+and records one wait. The next refusal on this pull request then goes to a
+person, until a read has held.
 
 A last review that was asked for before the read held does not count, and is
 asked for again, once: an answer to the early one that comes later asks for no
@@ -1021,8 +1032,8 @@ Ready there, which then disputes nothing. The send-back's row lists the findings
 that its note is for, so one that the author has is told from one that came since.
 A Ready of an earlier EVT disputes nothing of a later one, however high its place is.
 
-The request for each round after a reviewer's first, at a new head too, ends
-with the author's text of the Ready that it is for, read from EVT at its place,
+Each review request, including a reviewer's first, ends with the author's
+text from the Ready for that head, read from EVT at its place,
 masked, quoted and cut at `sendback_evidence_bytes`. If EVT no longer has it,
 the note says so. The text does not make a request new: a second Ready at a head
 under review asks for no second review.
@@ -1439,10 +1450,13 @@ The judge of a review knows no EVT. It gets the places as they are while all are
 of one EVT, and else numbers in the same order. The start and the end of a lifetime,
 the openings of its issue and pull requests, and a landing that is kept for one of
 them are ordered so too (#6238). A landing from before its pull request opened
-again in this lifetime is of the one before, however late it comes. The record of
-an end has the EVT that it was made in as part of its ID, since NOTES outlives
-EVT. State's documents name no EVT, so the time of a document tells whether it is
-from before an end. What the forge said of a pull
+again in this lifetime is of the one before, however late it comes. An event can
+still show an earlier opening, so such a landing is kept and judged again. The
+record of an end and a decision on the review inputs have a part of their own in
+their ID, since a place comes again in a later EVT. State's documents name no EVT.
+An end takes a pull request off the count that state still shows open only where
+the end is of today's EVT, and the document is older or folded less far. What the
+forge said of a pull
 request is folded in that order too, and an event keeps its own entry where one of
 a later EVT has the same place.
 

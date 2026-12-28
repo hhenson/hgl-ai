@@ -192,13 +192,11 @@ async fn skipped_publication_precedes_its_replacement() {
     play(&ctx, &pr(7, "synchronized", NEXT, None)).await;
     play(&ctx, &read).await;
     let messages: Vec<_> = p.hub.stored().iter().map(|s| s.decode().unwrap()).collect();
-    assert_eq!(
-        messages
-            .iter()
-            .map(|m| m.env.id.as_str())
-            .collect::<Vec<_>>(),
-        ["inputs-4", "inputs-5", "inputs-6", "inputs-7"]
-    );
+    let ids = messages.iter().map(|m| m.env.id.as_str());
+    for (id, trigger) in ids.zip(4..) {
+        assert!(id.starts_with(&format!("inputs-{trigger}-")), "{id}");
+    }
+    assert_eq!(messages.len(), 4);
     for pair in messages.windows(2) {
         assert_eq!(pair[1].body["supersedes"], pair[0].env.id);
     }

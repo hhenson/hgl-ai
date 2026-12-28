@@ -100,6 +100,18 @@ impl HandBack {
         }
     }
 
+    /// Find the EVT of its Ready if an earlier version saved it without.
+    pub(in crate::dispatch) async fn date(
+        &mut self,
+        hub: &dyn Hub,
+        history: &History,
+    ) -> Result<()> {
+        if self.ready_in.is_none() {
+            self.ready_in = history.ready_origin(hub, &self.head, self.ready).await?;
+        }
+        Ok(())
+    }
+
     fn worker(&self) -> Option<&Seat> {
         self.to
             .as_ref()

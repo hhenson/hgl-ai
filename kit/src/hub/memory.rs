@@ -197,6 +197,7 @@ struct State {
 /// `answer:<reply subject>`, a reply before it is stored;
 /// `newest:<prefix>`, before a held set ([`Hub::doc_hold`]) looks at the hub;
 /// `ack:<stream>/<seq>`, before the delivery is acknowledged;
+/// `nak:<stream>/<seq>`, before the delivery is returned;
 /// `term:<stream>/<seq>`, before the delivery is settled.
 #[derive(Clone, Default)]
 pub struct Gate(Arc<(watch::Sender<bool>, tokio::sync::Notify)>);
@@ -983,6 +984,7 @@ impl Acker for MemoryAck {
 
     async fn nak(&self, delay: Duration) -> Result<()> {
         self.hub.take_cut(&format!("ack:{}", self.place))?;
+        self.hub.pass(&format!("nak:{}", self.place)).await;
         self.record(Ev::Nak(delay));
         if !self.first() {
             return Ok(());

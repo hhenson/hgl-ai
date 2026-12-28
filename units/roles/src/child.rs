@@ -11,7 +11,7 @@ use std::{
     process::{Output, Stdio},
 };
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncRead, AsyncReadExt},
     process::{Child, Command},
     sync::watch,
 };
@@ -69,7 +69,8 @@ pub async fn output_with_input(
 }
 
 /// [`output`] with at most the first `most` bytes that the child prints. Then its output is
-/// closed, which ends a child that still prints: its status says nothing.
+/// closed, which ends a child that still prints: its status says nothing. Stderr is
+/// drained independently and only a bounded diagnostic is retained.
 pub async fn first(
     cmd: &mut Command,
     stop: &Stop,
@@ -84,20 +85,35 @@ pub async fn first(
 
 async fn start_of(mut child: Child, most: u64) -> io::Result<Output> {
     let stdout = child.stdout.take().expect("piped by `run`");
-    let mut stderr = child.stderr.take().expect("piped by `run`");
+    let stderr = child.stderr.take().expect("piped by `run`");
     let start = async move {
         let mut start = vec![];
         stdout.take(most).read_to_end(&mut start).await?;
         Ok::<_, io::Error>(start)
     };
-    let mut told = vec![];
     // Both at once: a child that fills the one waits, and does not end the other.
-    let (start, _) = tokio::try_join!(start, stderr.read_to_end(&mut told))?;
+    let (start, told) = tokio::try_join!(start, stderr_prefix(stderr))?;
     Ok(Output {
         status: child.wait().await?,
         stdout: start,
         stderr: told,
     })
+}
+
+const MAX_STDERR: usize = 64 * 1024;
+const STDERR_CUT: &[u8] = b"\n[stderr truncated]\n";
+
+async fn stderr_prefix(mut stderr: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
+    let mut prefix = Vec::new();
+    (&mut stderr)
+        .take(MAX_STDERR as u64)
+        .read_to_end(&mut prefix)
+        .await?;
+    if tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await? > 0 {
+        prefix.truncate(MAX_STDERR - STDERR_CUT.len());
+        prefix.extend_from_slice(STDERR_CUT);
+    }
+    Ok(prefix)
 }
 
 async fn run<F: Future<Output = io::Result<Output>>>(
@@ -143,4 +159,21 @@ async fn run<F: Future<Output = io::Result<Output>>>(
     )
     .await;
     Ok(Err(why))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn bounded_stderr_is_drained_and_marked_only_when_cut() {
+    let mut exact = vec![b'x'; MAX_STDERR];
+    assert_eq!(stderr_prefix(exact.as_slice()).await.unwrap(), exact);
+    exact.extend(std::iter::repeat_n(b'y', MAX_STDERR));
+    let mut input = exact.as_slice();
+    let captured = stderr_prefix(&mut input).await.unwrap();
+    assert!(input.is_empty());
+    assert_eq!(captured.len(), MAX_STDERR);
+    assert!(captured.ends_with(STDERR_CUT));
+    assert_eq!(
+        captured[..MAX_STDERR - STDERR_CUT.len()],
+        exact[..MAX_STDERR - STDERR_CUT.len()]
+    );
 }

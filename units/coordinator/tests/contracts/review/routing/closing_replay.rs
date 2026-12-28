@@ -795,8 +795,55 @@ async fn a_lifetime_reads_a_later_evt_from_its_start() {
             m.env.id = format!("fresh-{n}");
             inject(&p, m);
         }
+        if !marked {
+            // Its place is no sign: today's EVT has come as far.
+            upgrade(&p, 60);
+        }
         // The first is not delivered before the second.
         play(&ctx, &events[1]).await;
         assert_eq!(one(&ctx).await.pr, Some(40), "{marked}");
     }
+}
+
+/// The forge states a Ready's supplement as an opening, too, and that can come first.
+#[tokio::test]
+async fn a_landing_counts_from_the_earliest_opening_that_is_known() {
+    for landing_first in [true, false] {
+        let (p, _, ctx, _) = setup_route(19, true, false).await;
+        play(&ctx, &pull(20, 40, "pull-request-closed")).await;
+        play(&ctx, &issue(21, "issue-closed")).await;
+        play(&ctx, &issue(30, "issue-opened")).await;
+        play(&ctx, &pr(50, "opened-with-files", HEAD, Some(12))).await;
+        let landing = landed(40, Some(12), Some(40));
+        let opening = pr(32, "opened", HEAD, Some(12));
+        let order = if landing_first {
+            [&landing, &opening]
+        } else {
+            [&opening, &landing]
+        };
+        play(&ctx, order[0]).await;
+        assert!(!ended(&ctx).await, "{landing_first}");
+        play(&ctx, order[1]).await;
+        assert!(ended(&ctx).await, "{landing_first}");
+        assert_eq!(decisions(&p, "landed")[0].body["trigger"], 40);
+    }
+}
+
+#[tokio::test]
+async fn a_landing_that_names_no_pr_is_judged_by_the_pr_that_it_comes_to_match() {
+    use super::super::landing::restored::remake;
+    let (p, _, ctx, _) = setup_route(19, true, false).await;
+    play(&ctx, &pull(20, 40, "pull-request-closed")).await;
+    play(&ctx, &issue(21, "issue-closed")).await;
+    play(&ctx, &issue(30, "issue-opened")).await;
+    play(&ctx, &second(pr(31, "opened-with-files", NEXT, Some(12)))).await;
+    // At the head of the PR that is not followed.
+    play(&ctx, &landed(80, Some(12), None)).await;
+    remake(&p);
+    play(&ctx, &pull(29, 41, "pull-request-closed")).await;
+    play(&ctx, &pr(32, "opened-with-files", HEAD, Some(12))).await;
+    assert!(!ended(&ctx).await);
+    play(&ctx, &landed(34, Some(12), Some(40))).await;
+    assert!(ended(&ctx).await);
+    assert_eq!(decisions(&p, "landed")[0].body["trigger"], 34);
 }

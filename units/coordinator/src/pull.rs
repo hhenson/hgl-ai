@@ -674,8 +674,13 @@ impl Pull {
         if self.merged.is_some() && marks.last().is_some_and(|(_, open)| *open) {
             return None;
         }
+        self.reopened(began)
+    }
+
+    /// The same, whatever became of it since.
+    pub fn reopened(&self, began: At) -> Option<At> {
         let mut was_open = false;
-        marks.into_iter().find_map(|(at, open)| {
+        self.marks().into_iter().find_map(|(at, open)| {
             let before = std::mem::replace(&mut was_open, open);
             (open && !before && at.newer(&began)).then_some(at)
         })

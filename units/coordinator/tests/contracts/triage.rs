@@ -1454,6 +1454,25 @@ async fn expected_work_takes_no_pass_of_a_tick_that_it_never_saw() {
 }
 
 #[tokio::test]
+async fn expected_work_keeps_the_tick_of_a_pass_that_cannot_be_read() {
+    let r = Rig::new().await;
+    r.counts().await;
+    let tick = r.counts_tick("0").await;
+    // It ends before it starts.
+    r.save_count("demo", &tick, "failed", -1).await;
+    for n in 1..10 {
+        r.p.clock.advance(chrono::Duration::hours(1));
+        r.counts_tick(&n.to_string()).await;
+    }
+    let row = r.check_job().await;
+    assert_eq!(row["problem"], "evidence", "{row}");
+    let key = "doc.coordinator.pass.counts.demo.0";
+    let at = utc_stamp(tick.env.time);
+    revise(&r.p, "coordinator", key, |v| v["ended"]["at"] = json!(at)).await;
+    assert_eq!(r.check_job().await["state"], "overdue");
+}
+
+#[tokio::test]
 async fn expected_work_failed_read_keeps_the_last_decision() {
     let r = Rig::new().await;
     r.counts().await;

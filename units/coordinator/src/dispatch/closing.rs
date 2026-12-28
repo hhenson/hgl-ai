@@ -54,7 +54,7 @@ struct End {
     // The EVT that this place is of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trigger_in: Option<Origin>,
-    // What tells its ID from that of an end at the same place of another EVT.
+    // What tells its ID from that of any other end, also at the same place.
     // One that an earlier version saved keeps the ID that it had.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mark: Option<String>,
@@ -389,16 +389,12 @@ impl Closing {
     /// Whether this PR is over by an end that state, folded through this
     /// place, does not show yet. A PR opened again since has a later place.
     /// State names no EVT with it: `written`, the time of its document, tells
-    /// whether that is of `today`'s.
+    /// whether that is of `today`'s. An end of any other EVT frees nothing: what
+    /// state shows can then have come after it.
     pub(super) fn released(&self, pr: u64, (folded, written): (u64, Time), today: &Origin) -> bool {
-        let fresh = today.since(written);
-        let before = folded < self.gone.0;
         self.gone.1.contains(&pr)
-            && match &self.gone_in {
-                Some(origin) if origin.same_evt(today) => before || !fresh,
-                Some(_) => before && !fresh,
-                None => before,
-            }
+            && self.gone_in.is_some_and(|o| o.same_evt(today))
+            && (folded < self.gone.0 || !today.since(written))
     }
 
     /// The newest end is at this place, and these PRs were over by it.
@@ -438,9 +434,11 @@ impl Row {
         !issue.closed() && landed.is_none_or(|e| issue.opened().newer(&e.at()))
     }
 
-    /// Whether this landing is of an earlier lifetime of the task or of its PR.
-    pub(super) fn predates(&self, at: At, l: &Landing) -> bool {
-        self.closing.began().newer(&at) || self.review.before_return(at, l)
+    /// Whether this landing is of an earlier lifetime of the task or of its PR, as
+    /// far as is known.
+    pub(super) fn of_before(&self, at: At, l: &Landing) -> bool {
+        let began = self.closing.began();
+        began.newer(&at) || self.review.before_return(at, l, began)
     }
 
     /// Whether the next lifetime waits for a bind of this one.
@@ -470,7 +468,7 @@ impl Row {
         self.refusals.absorb(staged.refusals, self.task.issue);
         for (at, l) in staged.landings.all() {
             // It could not be told before the PR's task was known.
-            if !self.predates(at, &l) {
+            if !self.closing.began().newer(&at) {
                 self.review.hold(at, l);
             }
         }
@@ -551,7 +549,8 @@ impl Journal {
     /// folded. The first that holds ends the task, or corrects its end. The
     /// caller saves the row. True if it changed.
     pub(super) async fn take_landings(&mut self, hub: &dyn Hub, by: At) -> Result<bool> {
-        let mut changed = false;
+        let began = self.row.closing.began();
+        let mut changed = self.row.review.sort_landings(began);
         for (at, l) in self.row.review.held() {
             if self.row.work.ended && !self.row.closing.unlanded() {
                 break;
@@ -601,7 +600,7 @@ impl Journal {
         let mut end = End {
             trigger: trigger.seq,
             trigger_in: trigger.origin,
-            mark: Some(crate::evt::mark(hub).await?),
+            mark: Some(crate::evt::unique()),
             by: by.seq,
             landing,
             supersedes: None,
@@ -692,7 +691,7 @@ impl Journal {
             land.ended(trigger.seq, Some(&landing));
         }
         (end.trigger, end.trigger_in, end.by) = (trigger.seq, trigger.origin, by.seq);
-        end.mark = Some(crate::evt::mark(hub).await?);
+        end.mark = Some(crate::evt::unique());
         let pulls = landing.pr.into_iter().collect();
         end.landing = Some(landing);
         end.decided = false;
@@ -973,12 +972,9 @@ impl Handling<'_> {
             let today = Origin::today(hub).await?;
             let tail = hub.events_tail().await?;
             // Nothing of an EVT that was made since then has been read. A row of
-            // an earlier version shows it only by a place past the end.
-            let own = match j.row.closing.replay_in {
-                Some(origin) => origin.same_evt(&today),
-                None => at <= tail.seq,
-            };
-            if !own {
+            // an earlier version does not say which one its place is of.
+            let own = j.row.closing.replay_in;
+            if own.is_none_or(|origin| !origin.same_evt(&today)) {
                 at = 0;
             }
             let kinds = TASK_EVENTS.map(str::to_owned);
@@ -1067,16 +1063,16 @@ mod tests {
             // One EVT.
             (gone(60, Some(old)), 59, 50, old, true),
             (gone(60, Some(old)), 60, 50, old, false),
-            // State wrote it after EVT was made again, or before.
+            // The end is of an EVT that has gone, and so can state's fold be.
             (gone(60, Some(old)), 22, 110, new, false),
-            (gone(60, Some(old)), 22, 50, new, true),
+            (gone(60, Some(old)), 22, 50, new, false),
             (gone(60, Some(old)), 61, 50, new, false),
             // The end is of the new EVT, and state is still behind that.
             (gone(20, Some(new)), 61, 50, new, true),
             (gone(20, Some(new)), 19, 110, new, true),
             (gone(20, Some(new)), 22, 110, new, false),
             // An earlier version saved it.
-            (gone(60, None), 22, 110, new, true),
+            (gone(60, None), 22, 110, new, false),
         ] {
             let why = format!("{} {folded} {written}", end.gone.0);
             assert_eq!(

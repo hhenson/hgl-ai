@@ -421,6 +421,9 @@ impl Row {
     fn date<'b>(&'b mut self, hub: &'b dyn Hub) -> BoxFuture<'b, Result<()>> {
         Box::pin(async move {
             self.review.date(hub, &self.task).await?;
+            for back in &mut self.unserved {
+                back.date(hub, &self.review).await?;
+            }
             let own = self.routing.own_ask(hub, &self.review).await?;
             let born = |pr: Option<u64>| self.review.born(pr?);
             self.refusals.date(hub, own, born).await?;
@@ -2744,8 +2747,12 @@ impl Handling<'_> {
                     return Ok(Handled::Done);
                 }
                 Fact::Closed(_, Some(l))
-                    if journal.row.corrects(&l) && !journal.row.predates(at, &l) =>
+                    if journal.row.corrects(&l) && journal.row.of_before(at, &l) =>
                 {
+                    journal.row.review.hold_former(at, l);
+                    rev = journal.save(hub, Some(rev)).await?;
+                }
+                Fact::Closed(_, Some(l)) if journal.row.corrects(&l) => {
                     match journal.row.lands(hub, &l).await? {
                         Lands::Refused(why) => return Ok(Handled::Refused(why.into())),
                         Lands::Early => journal.row.review.hold(at, l),
@@ -2769,7 +2776,9 @@ impl Handling<'_> {
             }
             return Ok(Handled::Done);
         }
-        let live = (journal, revision);
+        // Keep the limits from before the load, even if a health check
+        // refreshed them while we waited. The revision follows the last load.
+        let live = (journal, revision, &tuning);
         Box::pin(self.fold_live(hub, m, fact, initial, replay, live)).await
     }
 
@@ -2783,10 +2792,9 @@ impl Handling<'_> {
         fact: Fact,
         initial: Option<crate::pull::Staged>,
         replay: bool,
-        (mut journal, revision): (Journal, Option<Revision>),
+        (mut journal, revision, tuning): (Journal, Option<Revision>, &crate::Tuning),
     ) -> Result<Handled> {
         let task = journal.row.task.clone();
-        let tuning = self.tuning.get();
         let trigger = m.place.seq;
         if let Fact::Bound(_, seat) = &fact {
             // The bridge wrote the bind of a step that had no answer.
@@ -2934,8 +2942,9 @@ impl Handling<'_> {
                 row.review.hold_former(at, landing);
                 false
             }
-            Fact::Closed(_, Some(landing)) if row.predates(at, &landing) => {
-                return Ok(Handled::Done);
+            Fact::Closed(_, Some(landing)) if row.of_before(at, &landing) => {
+                row.review.hold_former(at, landing);
+                false
             }
             Fact::Closed(_, Some(landing)) => {
                 match row.lands(hub, &landing).await? {

@@ -575,3 +575,21 @@ async fn a_refused_ready_is_held_back_until_its_repository_is_served() {
         }
     }
 }
+
+/// The hand-back was kept by an earlier version, and EVT was made again since.
+#[tokio::test]
+async fn a_newer_ready_of_a_later_evt_takes_back_a_kept_hand_back() {
+    use super::landing::restored::{remake, unmark};
+    let (p, _, ctx) = coding().await;
+    let first = sent(&p, &ctx, "ready-1").await;
+    let m = refused(&p, &first, "worker");
+    assert_eq!(follows().handle(&ctx, &m).await, Handled::Done);
+    silent(&p);
+    unmark(&ctx).await;
+    remake(&p);
+    let second = sent(&p, &ctx, "ready-2").await;
+    assert!(second.place.seq < first.place.seq);
+    let served = offer(&p, "rules-1");
+    assert_eq!(played(false).handle(&ctx, &served).await, Handled::Done);
+    silent(&p);
+}

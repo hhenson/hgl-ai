@@ -194,11 +194,11 @@ impl At {
     }
 }
 
-/// What tells today's EVT from any other in an ID that is made from a place.
-/// NOTES keeps an ID for longer than an EVT that is made again.
-pub(crate) async fn mark(hub: &dyn Hub) -> Result<String> {
-    let created = hub.stream_state("evt.forge.pr").await?.created;
-    Ok(format!("{:x}", created.timestamp_micros()))
+/// A part of an ID that no other one has, for what is saved before it goes out.
+/// The place of an event alone does not do: an EVT that is made again gives it to
+/// another, and what an ID stands for can outlive that.
+pub(crate) fn unique() -> String {
+    hgl_ai_kit::hub::new_id()[..16].to_owned()
 }
 
 /// These in the order of their places, across an EVT that was remade. Those of
