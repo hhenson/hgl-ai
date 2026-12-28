@@ -783,10 +783,14 @@ fn a_guards_stop_holds_and_an_owners_waiver_sets_aside_the_stop_alone() {
     // A stop of all models holds for each one of the login, a narrower one for
     // the guard's own alone.
     let haiku = |g: &mut Value| g["model"] = json!("haiku");
-    used(89.0).guard(haiku).allows();
-    used(90.0)
-        .guard(haiku)
-        .spent("all 5h is 90% used, and 90% is the most");
+    let bound = |mut c: Gate, model: &str| {
+        c.cfg.binding["model"] = json!(model);
+        c
+    };
+    for model in ["opus", "haiku"] {
+        bound(used(89.0).guard(haiku), model).allows();
+        bound(used(90.0).guard(haiku), model).spent("all 5h is 90% used, and 90% is the most");
+    }
     used(90.0)
         .guard(|g| {
             haiku(g);
@@ -814,7 +818,8 @@ fn a_guards_stop_holds_and_an_owners_waiver_sets_aside_the_stop_alone() {
     assert_eq!(resets(90.0, 85.0), parse_stamp("20261218T180000Z"));
     assert_eq!(resets(100.0, 100.0), parse_stamp("20261218T180000Z"));
     assert_eq!(resets(84.0, 85.0), None);
-    let resets_beside = |scope: &str| {
+    // One reading and the guard of haiku, for the binding of each model.
+    let resets_of = |model: &str, scope: &str| {
         let c = used(90.0)
             .found(|f| {
                 f["buckets"][0]["scope"] = json!(scope);
@@ -824,14 +829,18 @@ fn a_guards_stop_holds_and_an_owners_waiver_sets_aside_the_stop_alone() {
                 haiku(g);
                 g["limits"][0]["scope"] = json!(scope);
             });
+        let c = bound(c, model);
         let now = parse_stamp(NOW).unwrap();
         let state = &c.state;
         state
             .logins
             .resets("main", &c.cfg.binding, &state.rules, now)
     };
-    assert_eq!(resets_beside("all"), parse_stamp("20261218T180000Z"));
-    assert_eq!(resets_beside("haiku"), None);
+    for model in ["opus", "haiku"] {
+        assert_eq!(resets_of(model, "all"), parse_stamp("20261218T180000Z"));
+    }
+    assert_eq!(resets_of("haiku", "haiku"), parse_stamp("20261218T180000Z"));
+    assert_eq!(resets_of("opus", "haiku"), None);
 
     let waiver = |issue: u64, account: &str| json!([{"task":{"repo":"Demo","issue":issue},"account":account,"owner_comment":1}]);
     let waived = |pct, w: Value| used(pct).guard(|g| g["waivers"] = w);
@@ -842,14 +851,34 @@ fn a_guards_stop_holds_and_an_owners_waiver_sets_aside_the_stop_alone() {
 
     // The waiver of the model's own guard holds against another one's stop too,
     // and that of another model's guard does nothing for this model.
-    let unwaived = |g: &mut Value| g["waivers"] = json!([]);
-    waived(95.0, waiver(12, FIRST)).beside(unwaived).allows();
-    waived(95.0, waiver(13, FIRST))
-        .beside(unwaived)
-        .spent("95% used");
-    waived(100.0, waiver(12, FIRST))
-        .beside(unwaived)
-        .spent("100% used");
+    // The reading is below the own stop, so the other one alone holds the model.
+    let two = |pct: f64, waivers: Value| {
+        used(pct)
+            .guard(|g| {
+                g["limits"][0]["stop_at_pct"] = json!(97);
+                g["waivers"] = waivers;
+            })
+            .beside(|g| {
+                g["limits"][0]["stop_at_pct"] = json!(90);
+                g["waivers"] = json!([]);
+            })
+    };
+    two(89.0, json!([])).allows();
+    two(95.0, json!([])).spent("95% used, and 90% is the most");
+    two(95.0, waiver(13, FIRST)).spent("95% used, and 90% is the most");
+    two(95.0, waiver(12, FIRST)).allows();
+    // It sets aside neither a spent window, nor exhaustion, nor the age.
+    two(100.0, waiver(12, FIRST)).spent("100% used");
+    two(95.0, waiver(12, FIRST))
+        .found(|f| {
+            f["exhaustion"] = json!([{"scope":"all","window":"week","observed_at":OLD,
+                "resets_at":"20261219T000000Z"}]);
+        })
+        .spent("all is spent until 20261219T000000Z");
+    match two(95.0, waiver(12, FIRST)).bar_at("20261218T172001Z") {
+        Some(Bar::Not(why)) => assert!(why.contains("are stale")),
+        other => panic!("{other:?}"),
+    }
     used(95.0)
         .guard(|g| {
             haiku(g);

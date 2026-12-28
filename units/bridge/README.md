@@ -198,10 +198,11 @@ wakes the loop. The turn needs:
   still holds, and every window of the guard below its `stop_at_pct`. A limit of
   scope `all` counts for every model of the login, also in another model's guard;
   a narrower one counts for its guard's model. An owner's waiver for the task sets
-  aside the stops for its guard's model, also the `all` stop of another guard, and
-  nothing else: a spent window still blocks. A window whose reset has passed
-  blocks nothing. After a turn that ended on a spent allowance only a reading
-  from after it counts.
+  aside its guard's own stops, also the `all` stop of another model's guard, and
+  nothing else: a spent window still blocks. A second guard of the same model
+  keeps its stops unless it has a waiver of its own. A window whose reset has
+  passed blocks nothing. After a turn that ended on a spent allowance only a
+  reading from after it counts.
 
 A seat that waits for its login is `limited` where the allowance is spent, else
 `held` with the reason and no hold id. While the first reading is out it is as it
