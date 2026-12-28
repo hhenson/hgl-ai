@@ -327,7 +327,11 @@ async fn an_answer_of_a_later_evt_needs_the_history_of_its_own() {
         let d = || revoke("bridge.host-b", 30);
         for event in [&answer, &changed(70)] {
             assert_eq!(d().handle(&ctx, event).await, Handled::Done);
-            assert_eq!(asks(&p).len(), 1 + usize::from(credit), "{through} {copied}");
+            assert_eq!(
+                asks(&p).len(),
+                1 + usize::from(credit),
+                "{through} {copied}"
+            );
         }
         // What cannot be read any more is said once.
         assert_eq!(unproved(&p).len(), usize::from(through == 20));

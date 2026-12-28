@@ -105,14 +105,15 @@ impl OneMore {
         saved: Option<Time>,
     ) -> Result<()> {
         let turn = self.turn_place().seq;
-        let own = [
+        let mut places = vec![
             (self.head_at, &mut self.head_in),
             (turn, &mut self.turn_in),
             (self.started_at, &mut self.started_in),
         ];
-        let stalls = self.stalls.iter_mut();
-        let stalls = stalls.map(|s| (s.trigger, &mut s.trigger_in));
-        for (at, origin) in own.into_iter().chain(stalls) {
+        for s in &mut self.stalls {
+            places.push((s.trigger, &mut s.trigger_in));
+        }
+        for (at, origin) in places {
             if at > 0 && origin.is_none() {
                 *origin = Origin::left(hub, at, saved).await?;
             }

@@ -1067,11 +1067,7 @@ impl Step {
     /// The mark of a new step for the event at this place. An offer of room is
     /// looked up by its ID when its event comes again, so its mark is the EVT's.
     pub fn new_mark(at: At, offer: bool) -> Option<String> {
-        if offer {
-            at.mark()
-        } else {
-            Some(unique())
-        }
+        if offer { at.mark() } else { Some(unique()) }
     }
 
     fn key_of(trigger: u64, mark: Option<&str>, scope: Option<&str>) -> String {
