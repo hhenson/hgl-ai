@@ -214,7 +214,7 @@ pub(crate) fn way_past(why: &str, then: &str, command: &str) -> String {
 }
 
 /// v2's status_line: printable ASCII, at most 512.
-fn line(text: &str) -> String {
+pub(crate) fn line(text: &str) -> String {
     redact(text)
         .chars()
         .map(|c| if c.is_ascii_graphic() { c } else { ' ' })

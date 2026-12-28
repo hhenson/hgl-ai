@@ -1,10 +1,12 @@
 //! A red stack goes on without a person (#6557): the service loop of the lander, live
 //! settings files and real Git. The played builder decides by the members that a tip holds.
+use super::super::super::queue_renew::{edit, held_at, last_of};
 use super::live::{enable, idle};
 use super::trial::{accepted, forge_list, in_order, main_is_built, pushes, requests};
 use super::units::asked_for;
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::pin::pin;
 
 /// Whether this unit is red at a tip with these pull requests.
 type Rule = fn(&BTreeSet<u64>, &str) -> bool;
@@ -124,6 +126,7 @@ impl Play {
             self = self.restarted().await?;
         }
         in_order(&self.run, &self.base, prs).await?;
+        asides_follow(&self.run.hub);
         assert_eq!(pushes(&self.run), [(self.mark, prs.to_vec())]);
         let main = self.run.fleet.on(MAIN).await?;
         // The newest request of each unit there: an earlier one was not run.
@@ -177,6 +180,25 @@ impl Play {
     }
 }
 
+/// Each document that keeps a visit out was in a decision that the lease fenced.
+fn asides_follow(hub: &MemoryHub) {
+    let mut decided = Vec::new();
+    for write in hub.writes() {
+        if write.name == KEY {
+            decided.push(write.value["refusal"]["aside"].clone());
+        } else if write.name.starts_with("doc.lander.aside.") {
+            let row = json!({"key":write.name, "row":write.value});
+            assert!(decided.contains(&row), "{row}");
+        }
+    }
+}
+
+/// A line 5 of this pull request ends the wait for the builder.
+fn holds(hub: &MemoryHub, pr: u64, what: &str) -> bool {
+    let last = told(hub, pr).pop();
+    last.is_some_and(|m| row(&m, 5).1.contains(what))
+}
+
 fn row_of(units: &[&str], prs: &[u64]) -> (Vec<String>, Vec<u64>) {
     (units.iter().map(|u| u.to_string()).collect(), prs.to_vec())
 }
@@ -187,10 +209,10 @@ const UNITS: [&str; 3] = [
     "units/builder/src/a",
 ];
 
-/// No probe: the unit has one member. It is not taken again at this head, also on a later
-/// main, and no build is spent on that.
+/// The stack with it fails, and the one right below it passes by its whole gate. It is not
+/// taken again at this head, also on a later main, and no build is spent on that.
 #[tokio::test]
-async fn the_only_member_of_a_red_unit_goes_back_once_and_the_rest_lands_at_once() -> Result<()> {
+async fn the_only_member_of_a_red_unit_goes_back_once_and_the_rest_lands() -> Result<()> {
     for work in [Work::BuildFails, Work::TestsFail] {
         let play = stack_of(&UNITS, work, 24, |prs, unit| {
             unit == "next" && prs.contains(&35)
@@ -198,6 +220,8 @@ async fn the_only_member_of_a_red_unit_goes_back_once_and_the_rest_lands_at_once
         let play = play.await?.lands(&[34, 36]).await?;
         let gates = [
             row_of(&["demo", "next", "builder"], &[34, 35, 36]),
+            row_of(&["next"], &[34, 35]),
+            row_of(&["demo"], &[34]),
             row_of(&["demo", "builder"], &[34, 36]),
         ];
         assert_eq!(play.asked().await?, gates);
@@ -227,7 +251,7 @@ async fn the_only_member_of_a_red_unit_goes_back_once_and_the_rest_lands_at_once
         assert_eq!(again["main"], play.run.fleet.on(MAIN).await?);
         assert_eq!(again["line"], *line);
         idle(&play.run).await;
-        assert_eq!(play.asked().await?.len(), 2);
+        assert_eq!(play.asked().await?.len(), 4);
         assert_eq!(play.run.fleet.asks().await?, json!([]));
         play.stop().await?;
     }
@@ -243,7 +267,8 @@ const SHARED: [&str; 6] = [
     "units/demo/src/d",
 ];
 
-/// Four of the six touch `demo`. A probe ends at one of them and builds `demo` alone.
+/// Four of the six touch `demo`. A probe builds that alone, also at the tip right below the
+/// one at fault.
 #[tokio::test]
 async fn several_members_of_a_red_unit_are_halved_by_builds_of_that_unit_alone() -> Result<()> {
     type Case = (Rule, u64, &'static [&'static [u64]]);
@@ -256,7 +281,7 @@ async fn several_members_of_a_red_unit_are_halved_by_builds_of_that_unit_alone()
         (
             |prs, unit| unit == "demo" && prs.contains(&36),
             36,
-            &[&[34, 35, 36], &[34]],
+            &[&[34, 35, 36], &[34], &[34, 35]],
         ),
         (
             |prs, unit| unit == "demo" && prs.contains(&37),
@@ -267,7 +292,7 @@ async fn several_members_of_a_red_unit_are_halved_by_builds_of_that_unit_alone()
         (
             |prs, unit| unit == "demo" && prs.contains(&34) && prs.contains(&39),
             39,
-            &[&[34, 35, 36], &[34, 35, 36, 37]],
+            &[&[34, 35, 36], &[34, 35, 36, 37], &[34, 35, 36, 37, 38]],
         ),
     ];
     for (rule, culprit, probes) in each {
@@ -280,23 +305,22 @@ async fn several_members_of_a_red_unit_are_halved_by_builds_of_that_unit_alone()
         )];
         gates.extend(probes.iter().map(|prs| row_of(&["demo"], prs)));
         let asked = play.asked().await?;
-        assert_eq!(asked[..gates.len()], gates, "#{culprit}");
-        assert_eq!(asked[gates.len()..].len(), 1, "{asked:?}");
-        assert_eq!(asked[gates.len()].1, rest);
+        // The probe right below the last member and the gate of what is left have one tip.
+        if culprit == 39 {
+            gates.pop();
+        }
+        let (last, first) = asked.split_last().unwrap();
+        assert_eq!(first, gates, "#{culprit}");
+        assert_eq!(last.1, rest);
         let back = play.back();
         let [(pr, line)] = &back[..] else {
             panic!("{back:?}");
         };
         assert_eq!(*pr, culprit);
-        // The earlier ones of `demo` alone.
-        let before = match culprit {
-            34 => None,
-            36 => Some("(it passes with only the changes before this one, #34: "),
-            37 => Some("(it passes with only the changes before this one, #34, #36: "),
-            _ => Some("(it passes with only the changes before this one, #34, #36, #37: "),
-        };
-        assert_eq!(line.contains("(it passes with only"), before.is_some());
-        assert!(line.contains(before.unwrap_or_default()), "{line}");
+        let before: Vec<_> = (34..culprit).map(|pr| format!("#{pr}")).collect();
+        let said = "(it passes with only the changes before this one, ";
+        assert_eq!(line.contains(said), !before.is_empty(), "{line}");
+        assert!(line.contains(&before.join(", ")), "{line}");
         play.stop().await?;
     }
     Ok(())
@@ -361,21 +385,99 @@ async fn without_units_the_later_of_two_goes_back_with_others_between_them() -> 
     later_of_two(red, 38, &probes).await
 }
 
-/// Two faults in two units need one more gate and not two.
+/// One search finds one of them. What is left is red again, and then the other goes back.
 #[tokio::test]
-async fn the_members_of_two_red_units_go_back_together() -> Result<()> {
+async fn the_members_of_two_red_units_go_back_one_after_the_other() -> Result<()> {
     let red: Rule =
         |prs, unit| unit == "demo" && prs.contains(&34) || unit == "builder" && prs.contains(&36);
     let play = stack_of(&UNITS, Work::TestsFail, 24, red).await?;
     let play = play.lands(&[35]).await?;
     let gates = [
         row_of(&["demo", "next", "builder"], &[34, 35, 36]),
-        row_of(&["next"], &[35]),
+        row_of(&["demo"], &[34]),
+        row_of(&["next", "builder"], &[35, 36]),
+        // The probe right below #36 and the gate of what is left have one tip.
+        row_of(&["next", "next"], &[35]),
     ];
     assert_eq!(play.asked().await?, gates);
-    let mut back: Vec<_> = play.back().into_iter().map(|(pr, _)| pr).collect();
-    back.sort_unstable();
+    let back: Vec<_> = play.back().into_iter().map(|(pr, _)| pr).collect();
     assert_eq!(back, [34, 36]);
+    play.stop().await
+}
+
+/// The builder adds checks of the whole checkout to each unit's gate, so that a fault of #35
+/// fails with the unit of #34 or of #36, whichever is told first (review 15363). And #34 can
+/// change a unit that reads the whole checkout, as `checks` does: it passes alone, and what
+/// #35 adds elsewhere fails with it (review 15364). It is #35 each time.
+#[tokio::test]
+async fn a_unit_that_fails_for_a_change_elsewhere_does_not_blame_its_own_member() -> Result<()> {
+    const ALL: &[&str] = &["demo", "next", "builder"];
+    type Gate = (&'static [&'static str], &'static [u64]);
+    let each: [(Rule, &[Gate]); 4] = [
+        (
+            |prs, _| prs.contains(&35),
+            &[(&["demo"], &[34]), (&["demo"], &[34, 35])],
+        ),
+        (
+            |prs, unit| prs.contains(&35) && (unit == "demo" || !prs.contains(&36)),
+            &[(&["demo"], &[34]), (&["demo"], &[34, 35])],
+        ),
+        (
+            |prs, unit| prs.contains(&35) && (unit == "builder" || !prs.contains(&36)),
+            &[(&["demo", "next"], &[34, 35]), (&["demo"], &[34])],
+        ),
+        (
+            |prs, unit| unit == "demo" && prs.contains(&34) && prs.contains(&35),
+            &[(&["demo"], &[34]), (&["demo"], &[34, 35])],
+        ),
+    ];
+    for (n, (red, probes)) in each.into_iter().enumerate() {
+        let play = stack_of(&UNITS, Work::BuildFails, 24, red).await?;
+        let play = play.lands(&[34, 36]).await?;
+        let mut gates = vec![row_of(ALL, &[34, 35, 36])];
+        gates.extend(probes.iter().map(|(units, prs)| row_of(units, prs)));
+        gates.push(row_of(&["demo", "builder"], &[34, 36]));
+        assert_eq!(play.asked().await?, gates, "{n}");
+        let back = play.back();
+        let [(35, line)] = &back[..] else {
+            panic!("{n}: {back:?}");
+        };
+        let said = "(it passes with only the changes before this one, #34: ";
+        assert!(line.contains(said), "{line}");
+        play.stop().await?;
+    }
+    Ok(())
+}
+
+/// The decision is saved, and its holder ends before it writes the document that keeps the
+/// visit out. The next holder writes that and states the refusal, each once.
+#[tokio::test]
+async fn a_member_is_kept_out_by_the_decision_alone() -> Result<()> {
+    let red: Rule = |prs, unit| unit == "next" && prs.contains(&35);
+    let mut play = stack_of(&UNITS, Work::BuildFails, 24, red).await?;
+    let saved = last_of(&play.run.hub, KEY);
+    let visit = saved["train_gate"]["members"][1]["visit"].as_str().unwrap();
+    let digest = hgl_ai_lander::attempt::digest(visit.as_bytes());
+    let aside = format!("doc.lander.aside.demo.35.{}", &digest[..24]);
+    for _ in 0..2 {
+        assert!(!play.step(|_| false).await?);
+    }
+    play.answer().await?;
+    {
+        let look = pin!(play.run.until(|_| false));
+        held_at(&play.run.hub, look, &format!("create:{aside}"), |_| true).await;
+    }
+    assert!(play.back().is_empty());
+    assert!(!play.run.hub.writes().iter().any(|w| w.name == aside));
+    let decided = last_of(&play.run.hub, KEY);
+    assert_eq!(decided["refusal"]["aside"]["key"], aside);
+    assert_eq!(decided["train_red"]["builds"], 2);
+
+    let play = play.restarted().await?.lands(&[34, 36]).await?;
+    let back: Vec<_> = play.back().into_iter().map(|(pr, _)| pr).collect();
+    assert_eq!(back, [35]);
+    let writes = play.run.hub.writes();
+    assert_eq!(writes.iter().filter(|w| w.name == aside).count(), 1);
     play.stop().await
 }
 
@@ -384,29 +486,31 @@ async fn the_members_of_two_red_units_go_back_together() -> Result<()> {
 #[tokio::test]
 async fn past_the_figure_the_train_waits_and_health_names_it() -> Result<()> {
     let red: Rule = |_, unit| unit == "demo";
-    // One probe and the next whole gate of three units are the four.
+    // Two probes, and then the rest needs three units: that does not fit.
     let mut play = stack_of(&SHARED, Work::BuildFails, 4, red).await?;
-    let waits = |hub: &MemoryHub| {
-        let last = told(hub, 39).pop();
-        last.is_some_and(|m| row(&m, 5).1.contains("figures.red_builds is 4"))
-    };
+    let waits = |hub: &MemoryHub| holds(hub, 39, "figures.red_builds is 4");
     while !play.step(waits).await? {
         play = play.restarted().await?;
     }
     let asked = play.asked().await?;
-    let back = play.back().len();
-    assert!((1..4).contains(&back), "{asked:?}");
-    let health = health(&play.run.fleet).await?;
-    assert!(health.contains("the train waits for a person"), "{health}");
-    assert!(
-        health.contains("demo linux-x86_64: build failed"),
-        "{health}"
+    assert_eq!(
+        asked[1..],
+        [row_of(&["demo"], &[34, 35, 36]), row_of(&["demo"], &[34])]
     );
+    assert_eq!(play.back().len(), 1);
+    let said = health(&play.run.fleet).await?;
+    for part in [
+        "the train waits for a person: 2 extra builds",
+        "the next step takes 3 more",
+        "look at main and at the builder first",
+    ] {
+        assert!(said.contains(part), "{said}");
+    }
 
     let play = play.restarted().await?;
     idle(&play.run).await;
     assert_eq!(play.asked().await?, asked);
-    assert_eq!(play.back().len(), back);
+    assert_eq!(play.back().len(), 1);
     assert!(pushes(&play.run).is_empty());
 
     figures(&play.run, 24)?;
@@ -415,15 +519,45 @@ async fn past_the_figure_the_train_waits_and_health_names_it() -> Result<()> {
     play.stop().await
 }
 
+/// The last probe that the figure allows is saved, and its holder ends before it is sent. The
+/// next one sends the same request, and nobody is called for that.
+#[tokio::test]
+async fn a_probe_that_was_saved_is_sent_also_at_the_figure() -> Result<()> {
+    let red: Rule = |prs, unit| unit == "next" && prs.contains(&35);
+    let mut play = stack_of(&UNITS, Work::BuildFails, 1, red).await?;
+    play.answer().await?;
+    {
+        let look = pin!(play.run.until(|_| false));
+        let is_saved = |hub: &MemoryHub| {
+            let doc = last_of(hub, KEY);
+            doc["train_red"].is_object() && doc["train_sent"].is_object()
+        };
+        held_at(&play.run.hub, look, &format!("wrote:{KEY}"), is_saved).await;
+    }
+    assert_eq!(requests(&play.run).len(), 3);
+    let saved = last_of(&play.run.hub, KEY)["train_jobs"].clone();
+    let mut play = play.restarted().await?;
+    assert!(!play.step(|_| false).await?);
+    let probe = requests(&play.run).pop().unwrap();
+    assert_eq!(requests(&play.run).len(), 4);
+    assert!(saved.as_object().unwrap().contains_key(&probe.env.id));
+    let said = health(&play.run.fleet).await?;
+    assert!(!said.contains("waits for a person"), "{said}");
+
+    // The one below it does not fit.
+    let waits = |hub: &MemoryHub| holds(hub, 34, "the next step takes 1 more");
+    assert!(play.step(waits).await?);
+    assert_eq!(requests(&play.run).len(), 4);
+    assert!(play.back().is_empty());
+    play.stop().await
+}
+
 /// As before #6557: nobody is set aside, and a drop is the way out.
 #[tokio::test]
 async fn with_a_figure_of_zero_a_person_drops_the_member() -> Result<()> {
     let red: Rule = |prs, unit| unit == "next" && prs.contains(&35);
     let mut play = stack_of(&UNITS, Work::BuildFails, 0, red).await?;
-    let waits = |hub: &MemoryHub| {
-        let last = told(hub, 34).pop();
-        last.is_some_and(|m| row(&m, 5).1.contains("figures.red_builds is 0"))
-    };
+    let waits = |hub: &MemoryHub| holds(hub, 34, "figures.red_builds is 0");
     assert!(play.step(waits).await?);
     assert!(play.back().is_empty());
     assert_eq!(requests(&play.run).len(), 3);
@@ -434,6 +568,31 @@ async fn with_a_figure_of_zero_a_person_drops_the_member() -> Result<()> {
     play.stop().await
 }
 
+/// Set to 0 while a probe is out, neither its failure nor its pass sends anybody back.
+#[tokio::test]
+async fn a_figure_of_zero_ends_a_search_that_is_under_way() -> Result<()> {
+    let red: Rule = |prs, unit| unit == "next" && prs.contains(&35);
+    for probes in [1, 2] {
+        let mut play = stack_of(&UNITS, Work::BuildFails, 24, red).await?;
+        for _ in 0..probes {
+            assert!(!play.step(|_| false).await?);
+        }
+        let asked = play.asked().await?;
+        assert_eq!(asked.len(), 1 + probes);
+        figures(&play.run, 0)?;
+        play = play.restarted().await?;
+        let waits = |hub: &MemoryHub| holds(hub, 34, "figures.red_builds is 0");
+        assert!(play.step(waits).await?);
+        assert!(play.back().is_empty());
+        assert_eq!(play.asked().await?, asked);
+        figures(&play.run, 24)?;
+        let play = play.lands(&[34, 36]).await?;
+        assert_eq!(play.back().len(), 1);
+        play.stop().await?;
+    }
+    Ok(())
+}
+
 /// A build that no host ran is nobody's fault. The same stack stays, and that pair alone is
 /// asked for again after the wait. The figure bounds that too.
 #[tokio::test]
@@ -442,10 +601,7 @@ async fn work_that_was_not_run_is_asked_for_again_and_nobody_goes_back() -> Resu
     for builds in [24, 2] {
         let mut play = stack_of(&UNITS, Work::NotRun, builds, red).await?;
         let tip = requests(&play.run)[0].body["head"].clone();
-        let waits = |hub: &MemoryHub| {
-            let last = told(hub, 34).pop();
-            last.is_some_and(|m| row(&m, 5).1.contains("figures.red_builds is 2"))
-        };
+        let waits = |hub: &MemoryHub| holds(hub, 34, "figures.red_builds is 2");
         for tries in 1..=2 {
             play.answer().await?;
             idle(&play.run).await;
@@ -473,4 +629,117 @@ async fn work_that_was_not_run_is_asked_for_again_and_nobody_goes_back() -> Resu
         play.stop().await?;
     }
     Ok(())
+}
+
+/// Two are due at the same time and one is left: neither is sent. A drop goes on.
+#[tokio::test]
+async fn repeats_that_do_not_fit_the_figure_together_are_not_sent() -> Result<()> {
+    let red: Rule = |_, unit| unit != "demo";
+    let mut play = stack_of(&UNITS, Work::NotRun, 1, red).await?;
+    let waits = |hub: &MemoryHub| holds(hub, 34, "the next step takes 2 more");
+    assert!(play.step(waits).await?);
+    assert_eq!(requests(&play.run).len(), 3);
+    let said = health(&play.run.fleet).await?;
+    for unit in ["next", "builder"] {
+        let part = format!("{unit} linux-x86_64: not run");
+        assert!(said.contains(&part), "{said}");
+    }
+    play.red = |_, _| false;
+    stack::leaves(&play.run, 35).await?;
+    let play = play.restarted().await?.lands(&[34, 36]).await?;
+    assert_eq!(requests(&play.run).len(), 5);
+    play.stop().await
+}
+
+/// The repeat came before the failure, and the search has what is left after it.
+#[tokio::test]
+async fn a_repeat_before_the_first_failure_counts() -> Result<()> {
+    let red: Rule = |prs, unit| unit == "next" && prs.contains(&35);
+    let mut play = stack_of(&UNITS, Work::NotRun, 2, red).await?;
+    assert!(!play.step(|_| false).await?);
+    play.work = Work::BuildFails;
+    let mut play = play.restarted().await?;
+    assert!(!play.step(|_| false).await?);
+    let waits = |hub: &MemoryHub| holds(hub, 34, "2 extra builds");
+    assert!(play.step(waits).await?);
+    let asked = play.asked().await?;
+    let gates = [
+        row_of(&["demo", "next", "builder", "next"], &[34, 35, 36]),
+        row_of(&["next"], &[34, 35]),
+    ];
+    assert_eq!(asked, gates);
+    assert!(play.back().is_empty());
+    play.stop().await
+}
+
+/// The saved reply says that the builder did not take it, and the builder's record says that
+/// it did. So that one counts, and once the figure is spent no other one leaves.
+#[tokio::test]
+async fn a_build_that_a_damaged_reply_denies_counts_when_it_was_not_run() -> Result<()> {
+    for told in [json!({"Late":{}}), json!({"Refused":{"why":"damaged"}})] {
+        let red: Rule = |_, unit| unit == "next";
+        let mut play = stack_of(&UNITS, Work::NotRun, 1, red).await?;
+        let job = requests(&play.run)
+            .into_iter()
+            .find(|m| m.body["unit"] == "next");
+        let id = job.unwrap().env.id;
+        let mut told = told.clone();
+        let kind = told.as_object().unwrap().keys().next().unwrap().clone();
+        told[&kind]["again"] = json!(play.run.fleet.clock.now());
+        edit(&play.run.fleet, |raw| {
+            raw["train_answers"][&id][1] = told;
+        })
+        .await?;
+        play = play.restarted().await?;
+        assert!(!play.step(|_| false).await?);
+        assert_eq!(requests(&play.run).len(), 4);
+        let waits = |hub: &MemoryHub| holds(hub, 34, "1 extra builds");
+        assert!(play.step(waits).await?);
+        assert_eq!(requests(&play.run).len(), 4);
+        assert!(play.back().is_empty());
+        play.stop().await?;
+    }
+    Ok(())
+}
+
+/// A probe that is itself at fault is not repeated, and nothing narrows on it. Line 5 and the
+/// health check say so, also with builds left.
+#[tokio::test]
+async fn a_probe_at_fault_is_named_to_a_person() -> Result<()> {
+    let red: Rule = |prs, unit| unit == "next" && prs.contains(&35);
+    let mut play = stack_of(&UNITS, Work::BuildFails, 24, red).await?;
+    assert!(!play.step(|_| false).await?);
+    let probe = requests(&play.run).pop().unwrap();
+    let mut event: Value = serde_json::from_str(include_str!(
+        "../../../../../../contracts/builder/evt.builder.not_run.v1.examples/ok/ended.json"
+    ))?;
+    let body = &mut event["body"];
+    for key in ["id", "repo", "head", "unit"] {
+        body[key] = probe.body[key].clone();
+    }
+    body["not_run_cause"] = json!("invalid-request");
+    body["reason"] = json!("no such recipe");
+    let event = Draft::new("evt.builder.not_run", body.take()).id("at-fault");
+    let builder = play.run.fleet.hub("builder");
+    let key = format!("doc.builder.build.{}", probe.body["id"].as_str().unwrap());
+    let mut doc = builder.doc_get(&key).await?.unwrap();
+    doc.value["status"] = json!("not-run");
+    builder.doc_update(&key, doc.value, doc.revision).await?;
+    builder
+        .publish(event.about(probe.env.about.clone().unwrap()))
+        .await?;
+    caught_up(&play.run).await?;
+    play.done.insert(probe.env.id.clone());
+    let waits = |hub: &MemoryHub| holds(hub, 34, "no such recipe");
+    assert!(play.step(waits).await?);
+    let said = health(&play.run.fleet).await?;
+    assert!(
+        said.contains("the train waits for a person: next linux-x86_64"),
+        "{said}"
+    );
+    assert_eq!(requests(&play.run).len(), 4);
+    assert!(play.back().is_empty());
+
+    stack::leaves(&play.run, 35).await?;
+    play.restarted().await?.lands(&[34, 36]).await?.stop().await
 }

@@ -1355,7 +1355,8 @@ impl Sorter<'_> {
                 let mut same = asks.iter().filter(|a| a.request == decided.ask.request);
                 let ask = same.find(|a| !a.under_way)?.clone();
                 let body = decided.body.clone();
-                Some(Refusal { ask, body })
+                let aside = decided.aside.clone();
+                Some(Refusal { ask, body, aside })
             });
             if kept.refusal.is_none() {
                 parts.push("refusal: it does not read, or its ask left".into());

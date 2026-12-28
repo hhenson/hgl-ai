@@ -21,6 +21,9 @@ pub(super) struct Waits {
     pub(super) why: Option<String>,
     /// The pairs that failed. Empty while something else has to be cleared up first.
     pub(super) failures: Vec<plan::TrainFailure>,
+    /// `why` is of a request at fault or of evidence that disagrees. Nothing that the train
+    /// does ends that.
+    pub(super) stuck: bool,
 }
 
 impl Tip {
@@ -112,6 +115,7 @@ impl Tip {
             }
         }
         if found.len() < planned.len() {
+            waits.stuck = stuck.is_some() || (waits.failures.is_empty() && !ended.is_empty());
             if !ended.is_empty() || stuck.is_some() {
                 waits.requests.clear();
             }
@@ -127,6 +131,7 @@ impl Tip {
         }
         if let Err(why) = distinct(&found) {
             waits.why = Some(format!("{why:#}"));
+            waits.stuck = true;
             return Ok(Proof::Waiting(waits));
         }
         Ok(Proof::Passed(

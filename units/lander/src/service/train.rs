@@ -1,7 +1,7 @@
 //! Form a train, send its gate and land it. A repository with units has one gate for the
 //! units of all members, and a decision of its own (`landing-attempt.v4`).
 use super::*;
-use crate::journal::{self, Admission, MemberCheck, TrainGate, TrainJobs, TrainWork};
+use crate::journal::{Admission, Cost, MemberCheck, TrainGate, TrainJobs, TrainWork};
 
 pub(super) mod capacity;
 mod formation;
@@ -139,20 +139,27 @@ impl Train {
         })
     }
 
-    /// Wait for a person, with the reason on line 5 and in the health check.
-    fn hold(&mut self, gate: &TrainGate, cost: usize, most: u32) {
+    /// Wait for a person, with the reason on line 5 and in the health check. `more`: the
+    /// builds that the next step takes.
+    fn hold(&mut self, gate: &TrainGate, (cost, more): (usize, usize), most: u32) {
         let searched = gate.search.as_ref().map(|s| s.failure.to_string());
-        let why = self.refused.take().or(searched).unwrap_or_default();
+        // Neither is there where a member went back and the rest is to be built.
+        let rest = || "The rest of a red train has no gate yet".to_owned();
+        let why = self.refused.take().or(searched).unwrap_or_else(rest);
         let main = &gate.members[0].staged.main[..12];
         let why = format!(
-            "the train waits for a person: {cost} extra builds on main {main}, and \
+            "{cost} extra builds on main {main}, the next step takes {more} more, and \
              figures.red_builds is {most}. {why}"
         );
-        self.isolating = Some(why.clone());
-        self.alarm = Some(format!(
-            "{why}. Drop the member at fault or raise the figure. If more than one change of \
-             this unit went back, look at main and at the builder first"
-        ));
+        let then = "Drop the member at fault or raise the figure. If more than one change went \
+                    back, look at main and at the builder first";
+        self.stop(&why, then);
+    }
+
+    fn stop(&mut self, why: &str, then: &str) {
+        let why = format!("the train waits for a person: {why}");
+        self.alarm = Some(format!("{why}. {then}"));
+        self.isolating = Some(why);
     }
 
     fn describe(&self, pr: u64, judged: &mut Judged) {
@@ -366,7 +373,7 @@ impl Lander {
         mut asks: Vec<(LandAsk, (usize, usize))>,
         refused_visits: &BTreeSet<u64>,
     ) -> Result<()> {
-        let (lease, order, active, jobs, answers, red) = {
+        let (lease, order, active, jobs, answers) = {
             let mut slot = r.slot.lock().await;
             let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
             (
@@ -375,7 +382,6 @@ impl Lander {
                 journal.train_gate().cloned(),
                 journal.train_jobs().clone(),
                 journal.train_answers().clone(),
-                journal.train_red().cloned(),
             )
         };
         let mut plans = Vec::new();
@@ -645,6 +651,7 @@ impl Lander {
         journal.save_train(ready, saved).await?;
         let answers = journal.train_answers().clone();
         let jobs = journal.train_jobs().clone();
+        let red = journal.train_red().map(|red| (red.builds, red.charged));
         drop(slot);
         if let Some(gate) = gate.filter(|_| !plans.is_empty()) {
             let remote = lane.remotes.as_ref().context("no Git remotes")?;
@@ -656,10 +663,7 @@ impl Lander {
                 "different probe platforms"
             );
             let progress = if gate.unit_train() {
-                // The count is of the main of this gate, or there is none.
-                let main = &gate.members[0].staged.main;
-                let red = red.filter(|red| red.main == *main).map(|red| red.builds);
-                let saved = (&jobs, &answers, red);
+                let saved = (&jobs, &answers, red.unwrap_or_default());
                 self.unit_gate(s, r, remote, &gate, plan, view, saved, train)
                     .await?
             } else {
@@ -812,7 +816,7 @@ impl Lander {
     }
 
     /// The gate of a repository with units, or a probe of one. `figures.red_builds` bounds
-    /// what a red one costs beyond its first gate. Past it the train waits for a person.
+    /// what a red one costs beyond its first gate. What does not fit waits for a person.
     #[allow(clippy::too_many_arguments)]
     async fn unit_gate(
         &self,
@@ -822,12 +826,23 @@ impl Lander {
         active: &TrainGate,
         tip: Tip,
         view: &View,
-        (jobs, answers, red): (&TrainJobs, &plan::Asked, Option<usize>),
+        (jobs, answers, (before, charged)): (&TrainJobs, &plan::Asked, (usize, bool)),
         train: &mut Train,
     ) -> Result<Progress> {
         let originals =
             complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
         let repo = tip.ask.repo.clone();
+        let mended;
+        let answers = match train.plan_only {
+            true => answers,
+            false => {
+                mended = self.mended(s, r, &repo, active, (jobs, answers)).await?;
+                &mended
+            }
+        };
+        let most = s.figures.red_builds;
+        let spent = Cost::of(jobs, answers, charged);
+        let cost = before + spent.extra();
         let proof = tip
             .prove(
                 self.hub.as_ref(),
@@ -839,6 +854,10 @@ impl Lander {
             )
             .await?;
         let waits = match proof {
+            Proof::Passed(_) if active.search.is_some() && most == 0 => {
+                train.hold(active, (cost, 0), most);
+                return Ok(Progress::Waiting);
+            }
             Proof::Passed(passes) if active.search.is_some() => {
                 return Ok(Progress::Narrow(Probe {
                     passes,
@@ -857,16 +876,17 @@ impl Lander {
         if train.plan_only {
             return Ok(Progress::Waiting);
         }
-        let ran = journal::ran(jobs, answers);
-        let cost = match red {
-            Some(before) => before + ran,
-            None => ran.saturating_sub(train.planned.len()),
-        };
-        let past = cost >= s.figures.red_builds as usize;
+        if waits.stuck {
+            let why = train.refused.take().unwrap_or_default();
+            let then = "Nothing is asked for until that is mended. A drop of a member gives the \
+                        rest a new gate";
+            train.stop(&why, then);
+            return Ok(Progress::Waiting);
+        }
         if !waits.failures.is_empty() {
-            // A search that is under way costs nothing more to end.
-            if past && active.search.is_none() {
-                train.hold(active, cost, s.figures.red_builds);
+            // Then a person decides, also in a search that began before.
+            if most == 0 {
+                train.hold(active, (cost, 0), most);
                 return Ok(Progress::Waiting);
             }
             return Ok(Progress::Narrow(Probe {
@@ -874,36 +894,24 @@ impl Lander {
                 ..Probe::default()
             }));
         }
-        let repeats = |job: &Draft| {
-            let pair = (
-                job.body["unit"].as_str(),
-                crate::builds::platform(&job.body),
-            );
-            let mut asked = jobs.iter().filter(|(_, old)| {
-                let (unit, platform) = old.target();
-                (Some(unit), platform) == (pair.0, &*pair.1)
-            });
-            // The same request once more, or one after another that no builder took.
-            job.id.as_ref().is_none_or(|id| !jobs.contains_key(id))
-                && asked.any(|(id, _)| {
-                    let told = answers.get(id).map(|(_, told)| told);
-                    !matches!(
-                        told,
-                        Some(plan::Told::Late { .. } | plan::Told::Refused { .. })
-                    )
-                })
-        };
-        let again: Vec<_> = waits.requests.iter().filter(|job| repeats(job)).collect();
-        if past && (active.search.is_some() || !again.is_empty()) {
+        let more = spent.more(&waits.requests);
+        if more > 0 && cost + more > most as usize {
             // Their wait is over, so nothing else names them.
-            if active.search.is_none() && train.refused.is_none() {
-                let name = |job: &&Draft| {
+            if active.search.is_none() && train.refused.is_none() && !charged {
+                let name = |job: &Draft| {
                     let unit = job.body["unit"].as_str().unwrap_or_default();
                     format!("{unit} {}: not run", crate::builds::platform(&job.body))
                 };
-                train.refused = Some(again.iter().map(name).collect::<Vec<_>>().join("; "));
+                train.refused = Some(
+                    waits
+                        .requests
+                        .iter()
+                        .map(name)
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                );
             }
-            train.hold(active, cost, s.figures.red_builds);
+            train.hold(active, (cost, more), most);
             return Ok(Progress::Waiting);
         }
         if !waits.requests.is_empty() {
@@ -911,6 +919,42 @@ impl Lander {
                 .await?;
         }
         Ok(Progress::Waiting)
+    }
+
+    /// A saved answer can deny a build that the builder records as this gate's own, where the
+    /// reply was lost or damaged. The record counts, and the answer is corrected.
+    async fn mended(
+        &self,
+        s: &Settings,
+        r: &Repo,
+        repo: &str,
+        active: &TrainGate,
+        (jobs, answers): (&TrainJobs, &plan::Asked),
+    ) -> Result<plan::Asked> {
+        let (head, base) = (&active.tip().merge, &active.members[0].staged.main);
+        let mut own = plan::Asked::new();
+        for (id, job) in jobs {
+            let Some((owner, plan::Told::Late { .. } | plan::Told::Refused { .. })) =
+                answers.get(id)
+            else {
+                continue;
+            };
+            let key = format!("doc.builder.build.{}", job.build);
+            let doc = self.hub.doc_get(&key).await?;
+            if doc.is_some_and(|doc| {
+                plan::owns_gate(&doc.value, repo, head, base, job.target(), &job.build, id)
+            }) {
+                own.insert(id.clone(), (owner.clone(), plan::Told::Accepted));
+            }
+        }
+        if own.is_empty() {
+            return Ok(answers.clone());
+        }
+        let mut slot = r.slot.lock().await;
+        let journal = self.journal(&mut slot, repo, &s.figures).await?;
+        journal.refresh().await?;
+        journal.save_train_answers(active, own).await?;
+        Ok(journal.train_answers().clone())
     }
 
     /// Keep the tip on the forge, save each job, then send them together.

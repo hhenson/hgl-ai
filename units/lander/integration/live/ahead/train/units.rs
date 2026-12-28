@@ -200,7 +200,13 @@ async fn a_pass_that_forge_would_refuse_lands_nothing_and_line_5_says_why() -> R
     let mut partial = whole.value.clone();
     partial.as_object_mut().unwrap().remove("test");
     let revision = builder.doc_update(&key, partial, whole.revision).await?;
-    assert!(!run.lander.exercise_train("demo").await?);
+    // Nothing that the train does mends that, so a person is told.
+    let trouble = run.lander.exercise_train("demo").await.unwrap_err();
+    let trouble = trouble.to_string();
+    assert!(
+        trouble.contains("the train waits for a person"),
+        "{trouble}"
+    );
     let status = told(&run.hub, 34).pop().unwrap();
     let why = row(&status, 5).1;
     assert!(why.contains("does not cover the whole gate"), "{why}");
