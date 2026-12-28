@@ -47,6 +47,14 @@ pub(crate) struct History {
     pub issue_state: IssueState,
     pub writers: Writers,
     pub step: Option<ReviewDecision>,
+    // The EVT of the task's first review decision. A step from there is published
+    // again in an EVT that is made later, under the ID that it had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decided_in: Option<Origin>,
+    // What the IDs of new decisions have in such a later EVT, where a trigger can
+    // have the place of an old one. Set with each load.
+    #[serde(skip)]
+    mark: Option<String>,
 }
 
 /// The EVT places of the issue's newest opening and closure. The later one
@@ -221,6 +229,9 @@ pub struct ReviewDecision {
     // whose trigger the one before can have used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) scope: Option<String>,
+    // The EVT that it was made in, if the task has decisions of an earlier one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mark: Option<String>,
 }
 
 /// A stable ID fragment for one task, for IDs shared by a trigger.
@@ -425,6 +436,8 @@ impl History {
 
     /// These PRs, as the next lifetime starts with them.
     pub fn retire<'a>(&mut self, old: &Self, numbers: impl Iterator<Item = &'a u64>) {
+        self.decided_in = old.decided_in;
+        self.mark.clone_from(&old.mark);
         for &n in numbers {
             let mut known = old.pulls().chain(old.former.values());
             let known = known.find(|p| p.number == n);
@@ -627,6 +640,22 @@ impl History {
     /// Find the EVT of each Ready that an earlier version saved without it, and
     /// of what was seen of the issue, of each PR and of each landing.
     pub async fn date(&mut self, hub: &dyn Hub, task: &Task) -> anyhow::Result<()> {
+        let today = Origin::today(hub).await?;
+        let decided = match (self.decided_in, &self.step) {
+            (Some(origin), _) => origin,
+            (None, None) => today,
+            // An earlier version saved the step without it.
+            (None, Some(step)) => match hub.fetch(&step.id()).await? {
+                Some(_) => Origin::past_end(hub, step.trigger).await?.unwrap_or(today),
+                None => Origin::GONE,
+            },
+        };
+        self.decided_in = Some(decided);
+        self.mark = if decided.same_evt(&today) {
+            None
+        } else {
+            Some(crate::evt::mark(hub).await?)
+        };
         self.issue_state.date(hub, task).await?;
         self.landings.date(hub).await?;
         self.former_landings.date(hub).await?;
@@ -865,6 +894,7 @@ impl History {
             choice,
             supersedes: self.step.as_ref().map(ReviewDecision::id),
             scope,
+            mark: self.mark.clone(),
         });
     }
 
@@ -873,6 +903,7 @@ impl History {
             step.supersedes = Some(step.id());
             step.trigger = trigger;
             step.scope = None;
+            step.mark.clone_from(&self.mark);
             step.choice = Err("task closed".into());
         }
         self.ready.clear();
@@ -889,6 +920,9 @@ impl ReviewDecision {
         let mut id = format!("inputs-{}", self.trigger);
         if let Some(scope) = &self.scope {
             id = format!("{id}-{scope}");
+        }
+        if let Some(mark) = &self.mark {
+            id = format!("{id}-{mark}");
         }
         // Not the ID of the candidate that named no tier (#3382): a saved row
         // publishes its step again, and the same ID must have the same body.

@@ -40,7 +40,8 @@ const OLD: [Old; 4] = [Old::Restored, Old::Undated, Old::Saved, Old::Unmarked];
 
 /// Leave the coordinator's rows as an earlier version saved them.
 pub(crate) async fn unmark(ctx: &Ctx) {
-    const ADDED: [&str; 23] = [
+    const ADDED: [&str; 24] = [
+        "decided_in",
         "gone_in",
         "replay_in",
         "mark",
