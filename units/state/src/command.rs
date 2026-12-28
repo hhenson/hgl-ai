@@ -1138,7 +1138,7 @@ fn seat_wait_text(seat: &Value) -> String {
 async fn status_seats(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
     let filter = SeatsFilter::read(args)?;
     let (seats, errors) = read_seats(hub).await?;
-    let mut lines = String::from("SEAT HOST ROLE RUNTIME/MODEL STATE TURN WAIT\n");
+    let mut lines = String::from("SEAT HOST ROLE RUNTIME/MODEL STATE TURN WAIT LAST GOOD TURN\n");
     let mut seat_rows = Vec::new();
     for (id, seat) in seats {
         if !filter.takes(&seat) {
@@ -1153,6 +1153,7 @@ async fn status_seats(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
         let turn = seat.get("turn").filter(|v| v.is_object()).cloned();
         let waits = seat.get("waits").filter(|v| v.is_object()).cloned();
         let held = seat.get("held").filter(|v| v.is_object()).cloned();
+        let last_good = seat["last_good_turn_ended_at"].as_str();
 
         let host_text = host
             .as_deref()
@@ -1164,12 +1165,13 @@ async fn status_seats(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
             .map_or_else(|| "-".to_owned(), |s| single_line(s, 32));
         writeln!(
             lines,
-            "{} {host_text} {} {} {state_text} {} {}",
+            "{} {host_text} {} {} {state_text} {} {} {}",
             single_line(&id, 128),
             single_line(&role, 32),
             seat_runtime_model(&seat),
             seat_turn_text(&seat),
-            seat_wait_text(&seat)
+            seat_wait_text(&seat),
+            single_line(last_good.unwrap_or("-"), 16)
         )?;
         seat_rows.push(json!({
             "seat": id,
@@ -1182,6 +1184,7 @@ async fn status_seats(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
             "turn": turn,
             "waits": waits,
             "held": held,
+            "last_good_turn_ended_at": last_good,
             "value": seat,
         }));
     }
@@ -1378,6 +1381,20 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
             }
             for h in &hosts {
                 writeln!(lines, "{}", host_line(h, &seats))?;
+            }
+            for seat in seats
+                .iter()
+                .filter(|seat| seat["parts"]["kind"] == "control")
+            {
+                let name = single_line(text(&seat["parts"]["name"]), 32);
+                let last = seat["last_good_turn_ended_at"]
+                    .as_str()
+                    .unwrap_or("unknown");
+                writeln!(
+                    lines,
+                    "{name} last good turn ended {}",
+                    single_line(last, 16)
+                )?;
             }
             // The full wire stays in the unit document. Status lists
             // identifiers and positions only, never a note or event body.

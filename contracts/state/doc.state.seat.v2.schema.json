@@ -166,6 +166,11 @@
         }
       ]
     },
+    "last_good_turn_ended_at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "For a control seat, the latest clean turn end observed by state."
+    },
     "activity": {
       "type": "object",
       "description": "v2's SeatActivity.",

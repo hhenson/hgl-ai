@@ -1,0 +1,16 @@
+{
+  "env": {
+    "id": "seat-failures-319-over",
+    "kind": "evt.coordinator.alert",
+    "v": 2,
+    "time": "20261228T140000Z",
+    "sender": "coordinator"
+  },
+  "body": {
+    "cause": "seat_failures",
+    "opening": "seat-failures-319",
+    "state": "recovered",
+    "seat": {"kind": "control", "name": "triage"},
+    "at": "20261228T140000Z"
+  }
+}
