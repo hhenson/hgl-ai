@@ -2014,7 +2014,8 @@ impl Lander {
         if let Some(ids) = lane.gate_records.lock().expect("recorded").get(&stamp) {
             return Ok(ids.clone());
         }
-        let ids = plan::recorded_for(self.hub.as_ref(), ask).await?;
+        let hub = self.hub.as_ref();
+        let ids = self.cancellations.recorded_for(hub, ask).await?;
         lane.gate_records
             .lock()
             .expect("recorded")
@@ -3261,8 +3262,6 @@ impl Lander {
             plan::REPOSITORY => Some(Change::read(&remotes.ws, staged).await?),
             _ => None,
         };
-        // After a restart these alone tell which retry the builder took.
-        let recorded_ids = self.recorded_for_ask(lane, ask).await?;
         let required = |unit: &str, recipe: Option<String>| {
             recipe.with_context(|| match plan::is_area(unit) {
                 true => format!("main has no reviewed plan of the tests of {unit}"),
@@ -3277,6 +3276,8 @@ impl Lander {
             j.stands = true;
             return Ok(());
         }
+        // After a restart these alone tell which retry the builder took.
+        let recorded_ids = self.recorded_for_ask(lane, ask).await?;
         let many = targets.len() > 1;
         let life = lane.lives.get(&ask.request).copied();
         let sent = lane.sent.as_slice();

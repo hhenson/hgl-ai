@@ -1732,9 +1732,15 @@ async fn a_restart_replays_the_recorded_retry_of_a_unit_gate() -> Result<()> {
     };
     run.until(|hub| !recorded(hub).is_empty()).await?;
     let retries = recorded(&run.hub);
+    // No look lists the whole bucket for an ask.
+    let listing = run.hub.gate("keys:doc.builder.build.20261218-020000-");
     let run = run.restarted().await?;
     let before = stated(&run.hub, GATE).len();
-    run.until(|hub| stated(hub, GATE).len() > before).await?;
+    tokio::select! {
+        biased;
+        () = listing.reached() => panic!("a listing of the builds for one ask"),
+        done = run.until(|hub| stated(hub, GATE).len() > before) => done?,
+    }
     for m in &stated(&run.hub, GATE)[before..] {
         assert_eq!(m.body["life"], 57);
         assert!(retries.contains(m.body["id"].as_str().unwrap()), "{m:?}");

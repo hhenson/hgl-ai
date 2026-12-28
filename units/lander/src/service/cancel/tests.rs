@@ -103,6 +103,46 @@ async fn failure_before_the_sibling_passes_stops_its_handoff_unless_disabled() -
     Ok(())
 }
 
+/// The builds of each ask come from the held copy, which goes on with what is written later.
+#[tokio::test(start_paused = true)]
+async fn the_recorded_builds_of_each_ask_need_no_listing() -> Result<()> {
+    let (ask, _) = staged_ask()?;
+    let later = LandAsk {
+        asked_at: ask.asked_at + chrono::Duration::seconds(1),
+        ..ask.clone()
+    };
+    let bus = fleet();
+    let lander = bus.connect("lander");
+    let builder = bus.connect("builder.build-a");
+    let record = async |id: &str| {
+        let key = format!("doc.builder.build.{id}");
+        builder.doc_create(&key, json!({"id":id})).await
+    };
+    let listings =
+        ["000000", "000001"].map(|at| bus.gate(&format!("keys:doc.builder.build.20261218-{at}-")));
+    let work = Work::default();
+    let look = async {
+        let [one, two, three] =
+            ["000000-00000a", "000001-00000b", "000001-00000c"].map(|id| format!("20261218-{id}"));
+        record("20261217-235959-ffffff").await?;
+        record(&one).await?;
+        record(&two).await?;
+        let of = |ask| work.recorded_for(&lander, ask);
+        assert_eq!(of(&ask).await?, BTreeSet::from([one.clone()]));
+        assert_eq!(of(&later).await?, BTreeSet::from([two.clone()]));
+        record(&three).await?;
+        assert_eq!(of(&later).await?, BTreeSet::from([two, three]));
+        assert_eq!(of(&ask).await?, BTreeSet::from([one]));
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        () = listings[0].reached() => panic!("a listing for the first ask"),
+        () = listings[1].reached() => panic!("a listing for the later ask"),
+        ended = look => ended,
+    }
+}
+
 /// hgl-ai#5194: gates of an earlier life are of the same entry and visit. The builder has yet
 /// to record some of them.
 #[tokio::test(start_paused = true)]

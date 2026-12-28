@@ -100,16 +100,26 @@ async fn mark(h: &dyn Hub, id: &str, reason: &str) -> Result<String> {
 }
 
 impl Work {
+    /// Every build that the hub has. After the first call only what was written since is read.
+    async fn builds(&self, h: &dyn Hub) -> Result<hub::HeldDocs> {
+        let hold = || h.doc_hold("doc.builder.build.");
+        Ok(self.builds.get_or_try_init(hold).await?.newest().await?)
+    }
+
+    /// The recorded builds of this ask, without a listing of the bucket for each ask.
+    pub(super) async fn recorded_for(
+        &self,
+        h: &dyn Hub,
+        ask: &LandAsk,
+    ) -> Result<BTreeSet<String>> {
+        Ok(plan::recorded_in(&*self.builds(h).await?, ask))
+    }
+
     /// AskedOn remembers bases, including expired and completed ones. Check
     /// the physical gates instead, including retries and the gap between a
     /// build passing and the tester taking its release run.
     pub(super) async fn gates_running(&self, h: &dyn Hub, repo: &str) -> Result<bool> {
-        let builds = self
-            .builds
-            .get_or_try_init(|| h.doc_hold("doc.builder.build."))
-            .await?
-            .newest()
-            .await?;
+        let builds = self.builds(h).await?;
         let mut tests = BTreeSet::new();
         for doc in builds.values() {
             let b = &doc.value;
@@ -178,12 +188,7 @@ impl Work {
                 plan::owns_gate(b, repo, tip, base, job.target(), &job.build, id)
             })
         };
-        let builds = self
-            .builds
-            .get_or_try_init(|| h.doc_hold("doc.builder.build."))
-            .await?
-            .newest()
-            .await?;
+        let builds = self.builds(h).await?;
         let mut tests = BTreeSet::new();
         let mut pending = false;
         // Documents can precede the events. Return every failed ID so
@@ -313,12 +318,7 @@ impl Work {
         matches: impl Fn(&Value) -> bool,
         wait: chrono::Duration,
     ) -> Result<()> {
-        let builds = self
-            .builds
-            .get_or_try_init(|| h.doc_hold("doc.builder.build."))
-            .await?
-            .newest()
-            .await?;
+        let builds = self.builds(h).await?;
         let mut stopped = BTreeMap::new();
         for (name, doc) in builds.iter() {
             let b = &doc.value;

@@ -853,7 +853,8 @@ pub(crate) fn request_tag(request: &str, visit_after: u64, life: Option<u64>) ->
     format!("{:x}", Sha256::digest(key))[..16].to_owned()
 }
 
-/// Build IDs recorded on the hub with `ask`'s `asked_at` timestamp prefix.
+/// Build IDs recorded on the hub with `ask`'s `asked_at` timestamp prefix. This lists the
+/// whole bucket: a look at many asks uses [recorded_in].
 pub(crate) async fn recorded_for(hub: &dyn Hub, ask: &LandAsk) -> Result<BTreeSet<String>> {
     let stem = format!("{BUILD}.");
     let prefix = format!("{stem}{}-", ask_stamp(ask));
@@ -862,6 +863,18 @@ pub(crate) async fn recorded_for(hub: &dyn Hub, ask: &LandAsk) -> Result<BTreeSe
         .into_iter()
         .filter_map(|key| key.strip_prefix(&stem).map(str::to_owned))
         .collect())
+}
+
+/// [recorded_for], from a copy of the build records.
+pub(crate) fn recorded_in<T>(builds: &BTreeMap<String, T>, ask: &LandAsk) -> BTreeSet<String> {
+    let stem = format!("{BUILD}.");
+    let prefix = format!("{stem}{}-", ask_stamp(ask));
+    builds
+        .range(prefix.clone()..)
+        .map(|(key, _)| key)
+        .take_while(|key| key.starts_with(&prefix))
+        .filter_map(|key| key.strip_prefix(&stem).map(str::to_owned))
+        .collect()
 }
 
 async fn doc_replaced(hub: &dyn Hub, value: &Value) -> Result<bool> {
