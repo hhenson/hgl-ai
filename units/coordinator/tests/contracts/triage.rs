@@ -143,6 +143,10 @@ impl Rig {
         m.body["role"] = json!("triage");
         m.body["notes"] = json!([{"id":note.env.id,"kind":"triage"}]);
         m.body["outcome"] = json!(outcome);
+        m.body["ended_at"] = json!(utc_stamp(self.ctx.hub.clock().now()));
+        if outcome == "prep-failed" {
+            m.body["error"] = json!("could not prepare");
+        }
         if outcome == "failed" {
             m.body["phase"] = json!("failed");
             m.body["ending"] = json!({"kind":"crashed","exit":1});
@@ -367,34 +371,31 @@ async fn a_backlog_begins_each_count_at_the_rules_that_first_named_it() {
 
 #[tokio::test]
 async fn what_comes_during_a_pass_counts_for_the_next() {
-    for (outcome, how) in [("clean", "done"), ("failed", "failed")] {
-        let mut r = Rig::new().await;
-        r.play(&mut r.tick("tick-1")).await;
-        let first = r.notes().remove(0);
-        for number in 1..=4 {
-            r.open(number).await;
-        }
-        r.play(&mut r.tick("tick-2")).await;
-        assert_eq!(r.notes().len(), 1);
-        let doc = r.doc().await;
-        assert_eq!(doc["opened"], json!([1, 2, 3, 4]));
-        // The count was reached meanwhile, so the end starts the next.
-        let end = r.end(&first, outcome).await;
-        r.again(&end).await;
-        let notes = r.notes();
-        assert_eq!(notes.len(), 2);
-        assert_eq!(
-            notes[1].body,
-            json!({"cause":"new-issues","since":doc["pass"]["at"],"opened":4})
-        );
-        // A failed one is not tried again by itself.
-        r.end(&notes[1], outcome).await;
-        assert_eq!(r.notes().len(), 2);
-        assert_eq!(r.doc().await["pass"]["ended"]["how"], how);
-        r.play(&mut r.tick("tick-3")).await;
-        assert_eq!(r.notes().len(), 3);
-        r.published();
+    let mut r = Rig::new().await;
+    r.play(&mut r.tick("tick-1")).await;
+    let first = r.notes().remove(0);
+    for number in 1..=4 {
+        r.open(number).await;
     }
+    r.play(&mut r.tick("tick-2")).await;
+    assert_eq!(r.notes().len(), 1);
+    let doc = r.doc().await;
+    assert_eq!(doc["opened"], json!([1, 2, 3, 4]));
+    // The count was reached meanwhile, so the end starts the next.
+    let end = r.end(&first, "clean").await;
+    r.again(&end).await;
+    let notes = r.notes();
+    assert_eq!(notes.len(), 2);
+    assert_eq!(
+        notes[1].body,
+        json!({"cause":"new-issues","since":doc["pass"]["at"],"opened":4})
+    );
+    r.end(&notes[1], "clean").await;
+    assert_eq!(r.notes().len(), 2);
+    assert_eq!(r.doc().await["pass"]["ended"]["how"], "done");
+    r.play(&mut r.tick("tick-3")).await;
+    assert_eq!(r.notes().len(), 3);
+    r.published();
 }
 
 #[tokio::test]
@@ -753,6 +754,33 @@ impl Rig {
             .clone()
     }
 
+    fn retry_wakes(&self) -> Vec<Message> {
+        self.p
+            .hub
+            .stored()
+            .into_iter()
+            .map(|s| s.decode().unwrap())
+            .filter(|m| m.body["rule"] == "triage-retry")
+            .collect()
+    }
+
+    fn seat_notices(&self) -> Vec<Message> {
+        self.p
+            .hub
+            .stored()
+            .into_iter()
+            .map(|s| s.decode().unwrap())
+            .filter(|m| {
+                m.env.kind == "evt.coordinator.decision"
+                    && m.body["action"] == "escalate"
+                    && matches!(
+                        m.body["rule"].as_str(),
+                        Some("seat-failures" | "seat-recovered")
+                    )
+            })
+            .collect()
+    }
+
     fn alerts(&self) -> Vec<Value> {
         self.p
             .hub
@@ -840,9 +868,14 @@ async fn manual_tick_is_no_daily_evidence_and_a_failed_pass_is_never_green() {
     r.end(&r.notes()[1], "failed").await;
     // Only a pass that succeeds counts.
     assert_eq!(r.check_job().await["state"], "overdue");
+    r.p.clock.advance(chrono::Duration::minutes(10));
+    let mut watch = Box::pin(hgl_ai_coordinator::watch_retries(r.ctx.hub.clone()));
+    assert!(futures::poll!(&mut watch).is_pending());
+    r.again(&r.retry_wakes().remove(0)).await;
+    r.end(&r.notes()[2], "failed").await;
     r.p.clock.advance(chrono::Duration::hours(1));
     r.play(&mut r.tick("next")).await;
-    r.end(&r.notes()[2], "clean").await;
+    r.end(&r.notes()[3], "clean").await;
     assert_eq!(r.check_job().await["state"], "completed");
     assert_eq!(r.transitions("missing_tick"), ["open", "recovered"]);
     assert_eq!(r.alerts().len(), 2);
@@ -1412,17 +1445,30 @@ async fn expected_work_whose_pass_was_not_saved_never_started() {
 /// The first check comes after both.
 #[tokio::test]
 async fn expected_work_whose_first_pass_failed_is_overdue_after_a_stop() {
-    let r = Rig::new().await;
-    r.expect_daily().await;
-    r.play(&mut r.tick("first")).await;
-    r.end(&r.notes()[0], "failed").await;
-    r.p.clock.advance(chrono::Duration::hours(1));
-    let mut tick = r.tick("second");
-    tick.env.time = r.ctx.hub.clock().now();
-    inject(&r.p, &mut tick);
-    cut(&r, DOC, &tick).await;
-    r.p.clock.advance(chrono::Duration::seconds(180));
-    assert_eq!(r.check_job().await["state"], "overdue");
+    for retried in [false, true] {
+        let r = Rig::new().await;
+        r.expect_daily().await;
+        r.play(&mut r.tick("first")).await;
+        if retried {
+            r.end(&r.notes()[0], "failed").await;
+            let mut watch = Box::pin(hgl_ai_coordinator::watch_retries(r.ctx.hub.clone()));
+            assert!(futures::poll!(&mut watch).is_pending());
+            r.p.clock.advance(chrono::Duration::minutes(10));
+            assert!(futures::poll!(&mut watch).is_pending());
+            r.again(&r.retry_wakes().remove(0)).await;
+            // The pass has the place of the retry now.
+            r.end(&r.notes()[1], "failed").await;
+        } else {
+            r.end(&r.notes()[0], "quota").await;
+        }
+        r.p.clock.advance(chrono::Duration::hours(1));
+        let mut tick = r.tick("second");
+        tick.env.time = r.ctx.hub.clock().now();
+        inject(&r.p, &mut tick);
+        cut(&r, DOC, &tick).await;
+        r.p.clock.advance(chrono::Duration::seconds(180));
+        assert_eq!(r.check_job().await["state"], "overdue", "{retried}");
+    }
 }
 
 #[tokio::test]
@@ -1601,4 +1647,93 @@ async fn expected_work_keeps_its_cadence_while_the_queue_cannot_be_read() {
     r.p.hub.until(|_| !r.alerts().is_empty()).await;
     assert_eq!(r.standing(), ["missing_tick"]);
     watch.abort();
+}
+
+#[tokio::test]
+async fn a_failed_pass_waits_then_retries_once() {
+    let mut r = Rig::new().await;
+    r.play(&mut r.tick("first-tick")).await;
+    let first = r.notes().remove(0);
+    r.end(&first, "failed").await;
+    r.play(&mut r.tick("early-tick")).await;
+
+    let mut watch = Box::pin(hgl_ai_coordinator::watch_retries(r.ctx.hub.clone()));
+    assert!(futures::poll!(&mut watch).is_pending());
+    r.p.clock.advance(chrono::Duration::minutes(7));
+    assert!(futures::poll!(&mut watch).is_pending());
+    assert!(r.retry_wakes().is_empty());
+    assert_eq!(r.notes().len(), 1);
+
+    r.p.hub.cut("evt.coordinator.decision", 0);
+    r.p.clock.advance(chrono::Duration::minutes(1));
+    assert!(futures::poll!(&mut watch).is_pending());
+    assert!(r.retry_wakes().is_empty());
+
+    r.p.clock.advance(chrono::Duration::seconds(5));
+    assert!(futures::poll!(&mut watch).is_pending());
+    let wake = r.retry_wakes().remove(0);
+    // Use the actual decision and its EVT place.
+    r.again(&wake).await;
+    r.again(&wake).await;
+    let retry = r.notes().remove(1);
+    assert_eq!(retry.body, first.body);
+    r.end(&retry, "failed").await;
+    r.p.clock.advance(chrono::Duration::minutes(10));
+    assert!(futures::poll!(&mut watch).is_pending());
+    assert_eq!(r.retry_wakes().len(), 1);
+    assert_eq!(r.notes().len(), 2);
+
+    r.play(&mut r.tick("next-hour")).await;
+    assert_eq!(r.notes().len(), 3);
+    r.published();
+}
+
+#[tokio::test]
+async fn a_series_reports_once_and_only_a_clean_turn_recovers_it() {
+    let mut r = Rig::new().await;
+    let mut note = r.tick("unused-note");
+    note.env.id = "outside-triage".into();
+
+    let first = r.end(&note, "failed").await;
+    note.env.id = "quota-before-notice".into();
+    r.end(&note, "quota").await;
+    note.env.id = "second-failure".into();
+    r.end(&note, "failed").await;
+    assert!(r.seat_notices().is_empty());
+
+    note.env.id = "third-failure".into();
+    let third = r.end(&note, "prep-failed").await;
+    r.again(&third).await;
+    assert_eq!(r.seat_notices().len(), 1);
+    let opened = r.seat_notices().remove(0);
+    assert_eq!(opened.body["state"], "applied");
+    assert_eq!(opened.body["rule"], "seat-failures");
+    let since = first.body["ended_at"].as_str().unwrap();
+    assert_eq!(
+        opened.body["reason"],
+        format!("triage failed 3 turns since {since}: could not prepare")
+    );
+
+    note.env.id = "fourth-failure".into();
+    r.end(&note, "failed").await;
+    note.env.id = "quota-after-notice".into();
+    r.end(&note, "quota").await;
+    assert_eq!(r.seat_notices().len(), 1);
+    note.env.id = "recovery".into();
+    r.end(&note, "clean").await;
+    assert_eq!(r.seat_notices().len(), 2);
+    let recovered = &r.seat_notices()[1];
+    assert_eq!(recovered.body["rule"], "seat-recovered");
+    assert_eq!(recovered.env.id, format!("{}-over", opened.env.id));
+    assert!(
+        recovered.body["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("triage recovered at ")
+    );
+
+    note.env.id = "new-series".into();
+    r.end(&note, "failed").await;
+    assert_eq!(r.seat_notices().len(), 2);
+    r.published();
 }

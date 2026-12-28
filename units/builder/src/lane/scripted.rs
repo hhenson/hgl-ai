@@ -28,6 +28,7 @@ pub(crate) struct Script {
     pub ready_base: Option<&'static str>,
     pub main: Mutex<Option<&'static str>>,
     pub tree: Mutex<Tree>,
+    pub list: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub make: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub pack: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -36,6 +37,7 @@ pub(crate) struct Script {
     pub freed: tokio::sync::Notify,
     pub run: Mutex<Option<Arc<Run>>>,
     pub kept: AtomicBool,
+    pub superseded: AtomicBool,
     pub kept_dir: Mutex<Option<String>>,
     pub kit: AtomicBool,
 }
@@ -81,6 +83,12 @@ impl Script {
         args: &[&str],
         input: Option<Value>,
     ) -> Result<(Option<i32>, Value)> {
+        if cmd == "list" {
+            let wait = self.list.lock().unwrap().take();
+            if let Some(wait) = wait {
+                wait();
+            }
+        }
         if cmd == "make" {
             let wait = self.make.lock().unwrap().take();
             if let Some(wait) = wait {
@@ -288,6 +296,9 @@ impl Executor for Script {
     }
     fn unsettled(&self) -> bool {
         self.kept.load(Ordering::Relaxed)
+    }
+    fn superseded(&self) -> bool {
+        self.superseded.load(Ordering::Relaxed)
     }
     fn settle(&self, dir: Option<&str>) -> Result<(), HostError> {
         let kept = self.kept_dir.lock().unwrap();

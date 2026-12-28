@@ -687,6 +687,9 @@ fn title(msg: &Message, max: usize) -> String {
             _ => format!("{on}: a question withdrawn. {}", text("reason")),
         },
         "evt.coordinator.decision" => match text("action") {
+            "escalate" if text("rule") == "seat-recovered" => {
+                format!("{on} seat recovered: {}", text("reason"))
+            }
             "escalate" => format!("{on} needs a decision: {}", text("reason")),
             action => format!("{on} {action}: {}", text("reason")),
         },
