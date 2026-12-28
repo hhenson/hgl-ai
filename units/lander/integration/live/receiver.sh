@@ -100,12 +100,12 @@ text=$(git show --no-patch --format=%B "$mark" -- | sed -n 3p)
 nonce=$(field nonce)
 [ "$(git show --no-patch --format=%s "$mark" --)" = "lander mark" ] || refuse "no attempt"
 version=$(field v)
-case $version in 1 | 2) ;; *) refuse "an unknown version" ;; esac
+case $version in 1 | 2 | 4) ;; *) refuse "an unknown version" ;; esac
 [ "$(field receiver)" = "$id" ] || refuse "the attempt names another receiver"
 previous=$(git rev-list --no-walk --parents "$mark" -- | cut -d' ' -f2- -s)
 [ "${previous:-$zero}" = "$mark_old" ] || refuse "the mark does not follow the previous one"
 if [ -z "$main" ]; then
-  [ "$version" = 1 ] || refuse "v2 without main"
+  [ "$version" = 1 ] || refuse "v$version without main"
   [ -z "$(field pr)" ] || refuse "a landing without main"
   [ ! -e "$here/no-fence" ] || refuse "no mark is taken"
   exit 0
@@ -124,7 +124,7 @@ fi
 by=$(field by)
 case $by in rules | override) ;; *) refuse "neither by the rules nor an override" ;; esac
 [ "$(field base)" = "$main_old" ] || refuse "main is not at the attempt's base"
-if [ "$version" = 2 ]; then
+if [ "$version" != 1 ]; then
   [ "$count" = 2 ] && [ "$by" = rules ] || refuse "expected one rules push"
   [ "$(field tip)" = "$main" ] && [ "$(field tree)" = "$(at "$main^{tree}")" ] ||
     refuse "the gate names another tip"
@@ -143,7 +143,9 @@ if [ "$version" = 2 ]; then
     parent=$merge
     n=$((n + 1))
   done
-  [ "$n" -gt 1 ] && [ "$parent" = "$main" ] || refuse "incomplete train"
+  # Only v4 covers a train of one.
+  [ "$n" -gt 1 ] || [ "$version" = 4 ] || refuse "incomplete train"
+  [ "$parent" = "$main" ] || refuse "incomplete train"
   exit 0
 fi
 [ "$(git rev-list --no-walk --parents "$main" --)" = "$main $main_old $(field head)" ] ||

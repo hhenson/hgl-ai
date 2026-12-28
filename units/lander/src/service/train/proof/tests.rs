@@ -1,0 +1,828 @@
+//! Scripted work records of a train of `bravo`, on Linux, then `alpha`, on both platforms.
+use super::*;
+use crate::plan::Told;
+use crate::service::train::formation::tests::{gated, member};
+use hgl_ai_kit::{Place, hub::memory::MemoryHub};
+use std::slice::from_ref;
+
+const PLAN: &str = "[[step]]\nname='unit'\n";
+
+/// The statements and the records of one pair. `more` is work behind a reuse.
+struct Pair {
+    built: Value,
+    verdict: Value,
+    build: Value,
+    run: Value,
+    more: Vec<(&'static str, Value)>,
+    /// How many of the two events were stated.
+    said: usize,
+}
+
+fn drop_key(d: &mut Value, key: &str) {
+    d.as_object_mut().unwrap().remove(key);
+}
+
+impl Pair {
+    /// What the builder and the tester record and state for this request.
+    fn of(tree: &str, revision: u64, job: &Draft) -> Self {
+        let body = &job.body;
+        let id = body["id"].as_str().unwrap();
+        let about = json!(job.about);
+        let mut built = fixture!("builder/evt.builder.built.v2.examples/ok/gate");
+        for key in ["id", "repo", "head", "unit", "platform", "arch"] {
+            built["body"][key] = body[key].clone();
+        }
+        built["body"]["base_sha"] = body["base"].clone();
+        built["body"]["tree"] = json!(tree);
+        built["env"]["id"] = json!(format!("built-{id}"));
+        built["env"]["about"] = about.clone();
+        built["env"]["sender"] = json!("builder.build-a");
+        let mut request = fixture!("builder/req.builder.run.v2.examples/ok/gate");
+        request["env"]["id"] = json!(job.id);
+        request["env"]["about"] = about.clone();
+        request["body"] = body.clone();
+        let mut run = fixture!("tester/doc.tester.run.v2.examples/ok/gate");
+        for key in [
+            "repo", "head", "unit", "platform", "arch", "base_sha", "tree",
+        ] {
+            run[key] = built["body"][key].clone();
+        }
+        run["id"] = json!(format!("{}-{}", &id[..15], &id[16..]).replace("-0", "-1"));
+        run["build"] = json!(id);
+        run["recipe_rev"] = json!(revision);
+        run["asked"]["event"]["build"] = json!(id);
+        run["asked"]["event"]["id"] = built["env"]["id"].clone();
+        run["asked"]["event"]["unit"] = body["unit"].clone();
+        if body["unit"] == plan::REPOSITORY {
+            built["body"]["compared"] = body["base"].clone();
+            built["body"]["test_plan"] = json!([{"name":"unit"}]);
+            run["test_plan"] = built["body"]["test_plan"].clone();
+        }
+        let mut build = built["body"].clone();
+        build["asked"] = json!({"request": request});
+        build["fingerprint"] = json!("build-inputs");
+        build["work_key"] = json!("work");
+        let mut verdict = built.clone();
+        verdict["env"]["id"] = json!(format!("verdict-{id}"));
+        verdict["env"]["sender"] = json!("tester.test-a");
+        verdict["env"]["kind"] = json!("evt.tester.verdict");
+        verdict["env"]["v"] = json!(1);
+        verdict["body"] = run.clone();
+        drop_key(&mut verdict["body"], "asked");
+        drop_key(&mut verdict["body"], "test_plan");
+        verdict["body"]["word"] = json!("pass");
+        run["fingerprint"] = json!("test-inputs");
+        Self {
+            built,
+            verdict,
+            build,
+            run,
+            more: Vec::new(),
+            said: 2,
+        }
+    }
+
+    fn builds(&mut self, key: &str, value: Value) {
+        self.built["body"][key] = value.clone();
+        self.build[key] = value;
+    }
+
+    fn runs(&mut self, key: &str, value: Value) {
+        self.verdict["body"][key] = value.clone();
+        self.run[key] = value;
+    }
+
+    /// The same work as this, done by an earlier gate of the same tip that ended.
+    fn reused(&mut self) {
+        let (mut maker, mut tested) = (self.build.clone(), self.run.clone());
+        let (first, second) = ("20261219-120000-a10001", "20261219-130000-c00002");
+        maker["id"] = json!(first);
+        maker["asked"]["request"]["env"]["id"] = json!("gate-of-an-earlier-train");
+        maker["asked"]["request"]["body"]["id"] = json!(first);
+        tested["id"] = json!(second);
+        tested["build"] = json!(first);
+        tested["asked"]["event"]["build"] = json!(first);
+        tested["asked"]["event"]["id"] = json!("built-earlier");
+        self.builds(
+            "reused",
+            json!({"from":first,"host":maker["host"],"how":"pass"}),
+        );
+        self.runs(
+            "reused",
+            json!({"from":second,"host":tested["host"],"how":"pass"}),
+        );
+        self.more = vec![("builder", maker), ("tester", tested)];
+    }
+}
+
+struct Scene {
+    gate: TrainGate,
+    planned: Vec<(u64, Draft)>,
+    jobs: crate::journal::TrainJobs,
+    asked: plan::Asked,
+    pairs: Vec<Pair>,
+}
+
+fn job(draft: &Draft) -> crate::journal::TrainJob {
+    crate::journal::TrainJob {
+        unit: Some(draft.body["unit"].as_str().unwrap().into()),
+        build: draft.body["id"].as_str().unwrap().into(),
+        platform: crate::builds::platform(&draft.body),
+        until: Time::UNIX_EPOCH,
+    }
+}
+
+impl Scene {
+    fn tip(units: &[&str]) -> Result<(Tip, TrainGate)> {
+        let (train, mut tip, mut gate) = gated(units)?;
+        gate.restart = Some("this-gate".into());
+        if units.last() == Some(&plan::REPOSITORY) {
+            let (next, earlier) = train.member_paths.split_last().context("no member")?;
+            let change = Change::unit_train(PLAN, earlier, next, &next.merged)?;
+            tip.root = Some((change, plan::recipe_rev(PLAN.as_bytes())));
+        }
+        Ok((tip, gate))
+    }
+
+    async fn of(units: &[&str]) -> Result<Self> {
+        let (tip, gate) = Self::tip(units)?;
+        let read = async |files: &[String]| Ok(vec![Some(PLAN.to_owned()); files.len()]);
+        let (_, planned) = tip.unit_plan(&gate, read).await?;
+        let jobs = planned
+            .iter()
+            .map(|(_, draft)| (draft.id.clone().unwrap(), job(draft)))
+            .collect();
+        let tree = &gate.tip().tree;
+        let pairs = planned
+            .iter()
+            .map(|(revision, draft)| Pair::of(tree, *revision, draft))
+            .collect();
+        Ok(Self {
+            gate,
+            planned,
+            jobs,
+            asked: plan::Asked::new(),
+            pairs,
+        })
+    }
+
+    async fn new() -> Result<Self> {
+        Self::of(&["bravo", "alpha"]).await
+    }
+
+    async fn prove(&self) -> Result<Proof> {
+        let units: Vec<_> = self
+            .gate
+            .members
+            .iter()
+            .map(|m| &*m.targets[0].unit)
+            .collect();
+        let (tip, _) = Self::tip(&units)?;
+        let (hub, _) = MemoryHub::scripted();
+        let mut events = Vec::new();
+        for pair in &self.pairs {
+            let own = [
+                ("builder", pair.build.clone()),
+                ("tester", pair.run.clone()),
+            ];
+            for (owner, doc) in own.iter().chain(&pair.more) {
+                let kind = if *owner == "builder" { "build" } else { "run" };
+                let key = format!("doc.{owner}.{kind}.{}", doc["id"].as_str().unwrap());
+                hub.connect(owner).doc_create(&key, doc.clone()).await?;
+            }
+            for event in [&pair.built, &pair.verdict].into_iter().take(pair.said) {
+                let place = Place::new("EVT", 101 + events.len() as u64);
+                let event = Message::decode(&serde_json::to_vec(event)?, place);
+                events.push(event.map_err(anyhow::Error::msg)?);
+            }
+        }
+        let originals: Vec<_> = events.iter().collect();
+        let lander = hub.connect("lander");
+        let saved = (&self.jobs, &self.asked);
+        tip.prove(&lander, &self.gate, &self.planned, saved, &originals)
+            .await
+    }
+
+    async fn passes(&self) -> Vec<DispatchPass> {
+        match self.prove().await.unwrap() {
+            Proof::Passed(passes) => passes,
+            Proof::Waiting(waits) => panic!("{:?}", waits.why),
+        }
+    }
+
+    async fn refused(&self, expected: &str) {
+        let why = self.waits().await.why;
+        let why = why.unwrap_or_else(|| panic!("no reason, not {expected}"));
+        assert!(why.contains(expected), "{why}, not {expected}");
+    }
+
+    async fn waits(&self) -> Waits {
+        match self.prove().await.unwrap() {
+            Proof::Waiting(waits) => waits,
+            Proof::Passed(_) => panic!("passed"),
+        }
+    }
+
+    /// The builder and the tester did nothing, and the builder's replies are these.
+    fn unanswered(mut self, told: &[Told]) -> Result<Self> {
+        self.pairs.clear();
+        let owner = self.gate.request()?;
+        let ids = self.planned.iter().map(|(_, job)| job.id.clone().unwrap());
+        let replies = told.iter().map(|told| (owner.clone(), told.clone()));
+        self.asked = ids.zip(replies).collect();
+        Ok(self)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_units_on_one_platform_and_one_on_two_are_each_proved_in_order() -> Result<()> {
+    let mut scene = Scene::new().await?;
+    let passes = scene.passes().await;
+    let places: Vec<_> = passes.iter().map(|p| (p.build, p.verdict)).collect();
+    assert_eq!(places, [(101, 102), (103, 104), (105, 106)]);
+    for (pass, pair) in passes.iter().zip(&scene.pairs) {
+        let [build, run] = [&pair.build, &pair.run].map(|d| d["id"].as_str().unwrap());
+        let keys: Vec<_> = pass.records.keys().cloned().collect();
+        let expected = [
+            format!("doc.builder.build.{build}"),
+            format!("doc.tester.run.{run}"),
+        ];
+        assert_eq!(keys, expected);
+    }
+    // One pair is missing, and nothing says why.
+    scene.pairs.pop();
+    assert_eq!(scene.waits().await.why, None);
+    Ok(())
+}
+
+fn ids(jobs: &[Draft]) -> Vec<&str> {
+    jobs.iter().map(|job| job.id.as_deref().unwrap()).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_pair_is_sent_once_and_again_under_its_own_id_until_it_is_answered() -> Result<()> {
+    let mut scene = Scene::new().await?.unanswered(&[])?;
+    let planned: Vec<_> = scene.planned.iter().map(|(_, job)| job.clone()).collect();
+    // The jobs are saved before they leave. A stop between the two changes no request.
+    let jobs = std::mem::take(&mut scene.jobs);
+    let first = scene.waits().await;
+    assert_eq!((ids(&first.requests), first.why), (ids(&planned), None));
+    scene.jobs = jobs;
+    let resent = scene.waits().await;
+    assert_eq!(ids(&resent.requests), ids(&planned));
+    for (one, other) in resent.requests.iter().zip(&planned) {
+        assert_eq!(one.body, other.body);
+    }
+
+    // Also with the root, whose own gate leaves out steps by path. So does each retry.
+    let units = ["bravo", plan::REPOSITORY];
+    let scene = Scene::of(&units).await?.unanswered(&[])?;
+    let sent = scene.waits().await.requests;
+    assert_eq!(sent.len(), scene.planned.len());
+    for (one, (_, other)) in sent.iter().zip(&scene.planned) {
+        assert_eq!((&one.id, &one.body), (&other.id, &other.body));
+    }
+    let late = Told::Late {
+        again: Time::UNIX_EPOCH,
+    };
+    let scene = scene.unanswered(&vec![late; sent.len()])?;
+    let retries = scene.waits().await.requests;
+    assert_eq!(retries.len(), sent.len());
+    for (retry, (_, first)) in retries.iter().zip(&scene.planned) {
+        let mut expected = first.body.clone();
+        assert_ne!(retry.body["id"], expected["id"]);
+        expected["id"] = retry.body["id"].clone();
+        assert_eq!(retry.body, expected);
+    }
+
+    // The builder recorded the last one, and its reply was lost.
+    let mut scene = Scene::new()
+        .await?
+        .unanswered(&[Told::Accepted, Told::Accepted])?;
+    let (revision, last) = scene.planned[2].clone();
+    let mut pair = Pair::of(&scene.gate.tip().tree, revision, &last);
+    pair.build["status"] = json!("running");
+    pair.said = 0;
+    scene.pairs.push(pair);
+    assert_eq!(ids(&scene.waits().await.requests), ids(&planned[2..]));
+    let all = [Told::Accepted, Told::Accepted, Told::Accepted];
+    let scene = Scene::new().await?.unanswered(&all)?;
+    let waits = scene.waits().await;
+    assert!(waits.requests.is_empty() && waits.why.is_none());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_not_taken_is_sent_again_under_an_id_that_the_gate_owns() -> Result<()> {
+    let now = MemoryHub::scripted().0.connect("lander").clock().now();
+    let refused = |again| Told::Refused {
+        why: "no room".into(),
+        again,
+    };
+    let later = now + chrono::Duration::seconds(60);
+    let scene = Scene::new().await?;
+    let scene = scene.unanswered(&[Told::Accepted, refused(later), Told::Accepted])?;
+    let waits = scene.waits().await;
+    assert!(waits.requests.is_empty());
+    assert_eq!(waits.why.as_deref(), Some("alpha linux-x86_64: no room"));
+
+    let scene = Scene::new().await?;
+    let mut scene = scene.unanswered(&[Told::Accepted, refused(now), Told::Accepted])?;
+    let waits = scene.waits().await;
+    let [retry] = &waits.requests[..] else {
+        panic!("{} requests", waits.requests.len());
+    };
+    assert_eq!(retry.body["unit"], "alpha");
+    assert_ne!(retry.id, scene.planned[1].1.id);
+    scene.jobs.insert(retry.id.clone().unwrap(), job(retry));
+    scene.gate.check_jobs(&scene.jobs)?;
+    // Refused twice, it is about the request.
+    let owner = scene.gate.request()?;
+    let id = retry.id.clone().unwrap();
+    scene.asked.insert(id, (owner, refused(now)));
+    let waits = scene.waits().await;
+    assert!(waits.requests.is_empty());
+    let why = waits.why.unwrap();
+    assert_eq!(why, "alpha linux-x86_64: build not run: no room");
+    Ok(())
+}
+
+/// A refusal that the record contradicts asks for no second build. A build of another
+/// request that has the ID does not stop the retry.
+#[tokio::test(start_paused = true)]
+async fn a_refused_reply_counts_only_while_the_gate_has_no_build_of_it() -> Result<()> {
+    let refused = Told::Refused {
+        why: "no room".into(),
+        again: Time::UNIX_EPOCH,
+    };
+    let scene = Scene::new().await?;
+    let mut scene = scene.unanswered(&[Told::Accepted, refused, Told::Accepted])?;
+    let (revision, own) = scene.planned[1].clone();
+    let mut pair = Pair::of(&scene.gate.tip().tree, revision, &own);
+    pair.build["status"] = json!("running");
+    pair.said = 0;
+    scene.pairs.push(pair);
+    let waits = scene.waits().await;
+    assert!(waits.requests.is_empty() && waits.why.is_none());
+
+    // It even ended, and its failure is not this gate's.
+    let pair = &mut scene.pairs[0];
+    pair.build["asked"]["request"]["env"]["id"] = json!("gate-of-another");
+    pair.builds("status", json!("fail"));
+    pair.said = 1;
+    let retry = scene.waits().await.requests;
+    assert_eq!(retry.len(), 1);
+    assert_ne!(retry[0].id, own.id);
+
+    // Nor is it while the reply is lost, whichever way that build ended. The same request
+    // gets the reply again, and then the retry goes out.
+    let reply = scene.asked.remove(own.id.as_ref().unwrap()).unwrap();
+    for (kind, v) in [("evt.builder.built", 2), ("evt.builder.not_run", 1)] {
+        let pair = &mut scene.pairs[0];
+        pair.built["env"]["kind"] = json!(kind);
+        pair.built["env"]["v"] = json!(v);
+        pair.built["body"]["reason"] = json!("no builder for this platform");
+        let waits = scene.waits().await;
+        assert_eq!(
+            (ids(&waits.requests), waits.why),
+            (ids(from_ref(&own)), None)
+        );
+    }
+    // An event whose build has no record says nothing of whose it was.
+    let id = scene.pairs[0].build["id"].take();
+    scene.pairs[0].build["id"] = json!("20261220-080000-ab0009");
+    let waits = scene.waits().await;
+    assert_eq!(ids(&waits.requests), ids(from_ref(&own)));
+    assert_eq!(waits.why, None);
+    scene.pairs[0].build["id"] = id;
+    scene.asked.insert(own.id.clone().unwrap(), reply);
+    assert_eq!(ids(&scene.waits().await.requests), ids(&retry));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pair_that_failed_or_was_not_run_is_named_and_stops_every_send() -> Result<()> {
+    let mut scene = Scene::new().await?;
+    let failed = &mut scene.pairs[0];
+    failed.builds("status", json!("fail"));
+    failed.said = 1;
+    let build = failed.build["id"].as_str().unwrap().to_owned();
+    let tests = &mut scene.pairs[2];
+    for body in [&mut tests.verdict["body"], &mut tests.run] {
+        body["status"] = json!("fail");
+    }
+    tests.verdict["body"]["word"] = json!("fail");
+    let run = tests.run["id"].as_str().unwrap().to_owned();
+    // The request of the middle one is still to be sent.
+    scene.pairs.remove(1);
+    let waits = scene.waits().await;
+    assert!(waits.requests.is_empty());
+    let why = format!(
+        "bravo linux-x86_64: build failed: {build}; alpha macos-arm64: tests failed: {run}"
+    );
+    assert_eq!(waits.why, Some(why));
+
+    let mut scene = Scene::new().await?;
+    let pair = &mut scene.pairs[1];
+    pair.said = 1;
+    pair.built["env"]["kind"] = json!("evt.builder.not_run");
+    pair.built["env"]["v"] = json!(1);
+    pair.built["body"]["reason"] = json!("no builder for this platform");
+    let waits = scene.waits().await;
+    assert!(waits.requests.is_empty());
+    let why = "alpha linux-x86_64: build not run: no builder for this platform";
+    assert_eq!(waits.why.as_deref(), Some(why));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_what_this_gate_sent_proves_it() -> Result<()> {
+    // The retry of a request that came too late, and then its pass.
+    let mut scene = Scene::new().await?;
+    let (revision, first) = scene.planned[0].clone();
+    let mut ask = member(2, "alpha").0;
+    ask.head = scene.gate.tip().merge.clone();
+    ask.request = scene.gate.request()?;
+    let base = &scene.gate.members[0].staged.main;
+    let retry = plan::builder_request(
+        &ask,
+        scene.gate.after(),
+        base,
+        "bravo",
+        "linux-x86_64",
+        first.body["id"].as_str().unwrap(),
+        true,
+    )?;
+    scene.pairs[0] = Pair::of(&scene.gate.tip().tree, revision, &retry);
+    scene.refused("gate request of another train").await;
+    scene.jobs.insert(retry.id.clone().unwrap(), job(&retry));
+    scene.passes().await;
+
+    // The coordinator's own retry keeps the request and has another build ID.
+    let mut scene = Scene::new().await?;
+    let id = json!("20261220-080000-ab0009");
+    let pair = &mut scene.pairs[0];
+    pair.builds("id", id.clone());
+    pair.build["automatic_retry"] = json!(true);
+    pair.runs("build", id.clone());
+    pair.run["asked"]["event"]["build"] = id;
+    scene.passes().await;
+    drop_key(&mut scene.pairs[0].build, "automatic_retry");
+    scene.refused("gate request of another train").await;
+    // A saved request ID with another body.
+    let mut scene = Scene::new().await?;
+    let body = &mut scene.pairs[0].build["asked"]["request"]["body"];
+    body["id"] = json!("20261220-080000-ab0009");
+    scene.refused("gate request of another train").await;
+
+    // The same members, visits and tip in another gate have another request.
+    let mut scene = Scene::new().await?;
+    let mut other = Scene::new().await?;
+    other.gate.restart = Some("another-gate".into());
+    let read = async |files: &[String]| Ok(vec![Some(PLAN.to_owned()); files.len()]);
+    let (tip, _) = Scene::tip(&["bravo", "alpha"])?;
+    let (_, planned) = tip.unit_plan(&other.gate, read).await?;
+    scene.pairs[0] = Pair::of(&scene.gate.tip().tree, planned[0].0, &planned[0].1);
+    scene.refused("gate request of another train").await;
+    // Nor can a job of one pair answer for another.
+    let mut scene = Scene::new().await?;
+    let of_alpha = scene.pairs[1].build["asked"]["request"]["env"]["id"].clone();
+    scene.pairs[0].build["asked"]["request"]["env"]["id"] = of_alpha;
+    scene.refused("gate request of another train").await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn partial_or_misplaced_work_does_not_prove_a_pair() -> Result<()> {
+    type Change = fn(&mut Pair);
+    let cases: &[(&str, Change)] = &[
+        ("no gate of this train's tip", |p| {
+            p.builds("superseded_by", json!("20261220-090000-ab0010"))
+        }),
+        ("no gate of this train's tip", |p| {
+            p.builds("checkout_sha", json!("c".repeat(40)))
+        }),
+        ("no gate of this train's tip", |p| {
+            drop_key(&mut p.run, "tree");
+            drop_key(&mut p.verdict["body"], "tree");
+        }),
+        ("wrong build scope", |p| {
+            p.build["asked"]["request"]["body"]["full"] = json!(false)
+        }),
+        ("the plan of another target", |p| {
+            let main = p.build["base_sha"].clone();
+            p.builds("compared", main)
+        }),
+        ("asked for by another gate", |p| {
+            p.build["asked"]["request"]["body"]["requester"] = json!("operator")
+        }),
+        // What only the statement says, and not its record.
+        ("no gate of this train's tip", |p| {
+            p.built["body"]["superseded_by"] = json!("20261220-090000-ab0010")
+        }),
+        // Forge wants the key to be absent. A null is not that.
+        ("no gate of this train's tip", |p| {
+            p.built["body"]["superseded_by"] = Value::Null
+        }),
+        ("no gate of this train's tip", |p| {
+            p.verdict["body"]["superseded_by"] = Value::Null
+        }),
+        ("no gate of this train's tip", |p| {
+            p.built["body"]["replaced"] = Value::Null
+        }),
+        ("no gate of this train's tip", |p| {
+            p.verdict["body"]["replaced"] = Value::Null
+        }),
+        ("no gate of this train's tip", |p| {
+            p.verdict["body"]["without"] = Value::Null
+        }),
+        ("no gate of this train's tip", |p| {
+            p.run["without"] = Value::Null
+        }),
+        ("a verdict states no plan", |p| {
+            p.verdict["body"]["test_plan"] = Value::Null
+        }),
+        ("no full release run", |p| p.run["compared"] = Value::Null),
+        ("no full release run", |p| p.run["test_plan"] = Value::Null),
+        ("no gate of this train's tip", |p| {
+            p.built["body"]["checkout_sha"] = json!("c".repeat(40))
+        }),
+        ("no gate of this train's tip", |p| {
+            p.verdict["body"]["checkout_sha"] = json!("c".repeat(40))
+        }),
+        ("event differs from record", |p| {
+            p.build["checkout_sha"] = p.build["head"].clone();
+            drop_key(&mut p.built["body"], "checkout_sha");
+        }),
+        ("event differs from record", |p| {
+            p.built["body"]["test"]["later"] = json!(true)
+        }),
+        ("not built as its request asked", |p| {
+            p.build["asked"]["request"]["body"]["host"] = json!("build-b")
+        }),
+        ("invalid request envelope", |p| {
+            p.build["asked"]["request"]["env"]["time"] = json!("20261301T000000Z")
+        }),
+        ("no full release run", |p| {
+            let main = p.build["base_sha"].clone();
+            p.runs("compared", main)
+        }),
+        ("no full release run", |p| {
+            p.verdict["body"].as_object_mut().unwrap().remove("tests");
+            p.run.as_object_mut().unwrap().remove("tests");
+        }),
+        ("no full release run", |p| {
+            p.verdict["body"].as_object_mut().unwrap().remove("builder");
+            p.run.as_object_mut().unwrap().remove("builder");
+        }),
+        ("incomplete or replaced", |p| {
+            p.build["replaced"] = json!({"by":"20261220-090000-ab0010"})
+        }),
+        // A bus identity that is not the service's own, on the host that it states.
+        ("missing build", |p| {
+            p.built["env"]["sender"] = json!("builder.build-b")
+        }),
+        ("missing verdict", |p| {
+            p.verdict["env"]["sender"] = json!("tester.test-b")
+        }),
+    ];
+    for (why, change) in cases {
+        for pair in 0..3 {
+            let mut scene = Scene::new().await?;
+            change(&mut scene.pairs[pair]);
+            scene.refused(why).await;
+        }
+    }
+    // Of the first PR, not the last one, which routes the gate.
+    let mut scene = Scene::new().await?;
+    let pair = &mut scene.pairs[0];
+    for event in [&mut pair.built, &mut pair.verdict] {
+        event["env"]["about"]["pr"] = json!(1);
+    }
+    scene.refused("missing build").await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn reused_work_counts_only_from_a_gate_of_the_same_tip() -> Result<()> {
+    let mut scene = Scene::new().await?;
+    scene.pairs[0].reused();
+    // A requested host is the one that built, and the tests can state their work key.
+    let pair = &mut scene.pairs[0];
+    pair.build["asked"]["request"]["body"]["host"] = pair.build["host"].clone();
+    for doc in [&mut pair.run, &mut pair.more[1].1] {
+        doc["work_key"] = json!("tests");
+    }
+    let passes = scene.passes().await;
+    assert_eq!(passes[0].records.len(), 4);
+
+    type Change = fn(&mut Pair);
+    let mut scene = Scene::new().await?;
+    scene.pairs[0].reused();
+    // A prefix of the train, or an earlier train, whose tree is the same.
+    for (_, doc) in &mut scene.pairs[0].more {
+        doc["head"] = json!("d".repeat(40));
+    }
+    let request = &mut scene.pairs[0].more[0].1["asked"]["request"];
+    request["body"]["head"] = json!("d".repeat(40));
+    request["env"]["about"]["head"] = json!("d".repeat(40));
+    scene.refused("no gate of this train's tip").await;
+
+    let cases: &[(&str, Change)] = &[
+        ("incomplete or replaced", |p| {
+            p.more[0].1["replaced"] = json!({"by":"20261220-090000-ab0010"})
+        }),
+        ("incomplete or replaced", |p| {
+            p.more[1].1["replaced"] = json!({"by":"20261220-090000-cd0010"})
+        }),
+        ("different work under reuse", |p| {
+            p.more[0].1["fingerprint"] = json!("other-inputs")
+        }),
+        ("different work under reuse", |p| {
+            p.more[0].1["work_key"] = json!("other")
+        }),
+        ("different work under reuse", |p| {
+            drop_key(&mut p.build, "work_key");
+            drop_key(&mut p.more[0].1, "work_key");
+        }),
+        ("different work under reuse", |p| {
+            p.more[1].1["fingerprint"] = json!("other-inputs")
+        }),
+        ("different work under reuse", |p| {
+            for doc in [&mut p.build, &mut p.more[0].1] {
+                drop_key(doc, "fingerprint");
+            }
+        }),
+        ("different work under reuse", |p| {
+            p.run["work_key"] = json!("tests");
+            p.more[1].1["work_key"] = json!("other-tests");
+        }),
+        ("no full release run", |p| {
+            p.more[1].1["compared"] = Value::Null
+        }),
+        ("no full release run", |p| {
+            p.more[1].1["test_plan"] = Value::Null
+        }),
+        ("not built as its request asked", |p| {
+            p.more[0].1["asked"]["request"]["body"]["host"] = json!("build-b")
+        }),
+        // The present build event cannot have started the tests of an earlier build.
+        ("one event names different builds", |p| {
+            p.more[1].1["asked"]["event"]["id"] = p.built["env"]["id"].clone()
+        }),
+        ("no gate of this train's tip", |p| {
+            for (_, doc) in &mut p.more {
+                doc["base_sha"] = json!("e".repeat(40));
+            }
+            p.more[0].1["asked"]["request"]["body"]["base"] = json!("e".repeat(40));
+        }),
+        ("asked for by another gate", |p| {
+            let request = &mut p.more[0].1["asked"]["request"];
+            request["env"]["about"]["pr"] = json!(1);
+            request["body"]["issue"] = json!(1);
+        }),
+        ("asked for by another gate", |p| {
+            p.more[0].1["asked"]["request"]["env"]["about"]["issue"] = json!(9)
+        }),
+        ("does not cover the whole gate", |p| {
+            drop_key(&mut p.more[0].1, "test")
+        }),
+    ];
+    for (why, change) in cases {
+        let mut scene = Scene::new().await?;
+        scene.pairs[0].reused();
+        change(&mut scene.pairs[0]);
+        scene.refused(why).await;
+    }
+    Ok(())
+}
+
+/// Tests restated for the same build have to answer the statement that is counted.
+#[tokio::test(start_paused = true)]
+async fn restated_tests_keep_the_build_event_that_they_answered() -> Result<()> {
+    for (event, passes) in [(None, true), (Some("built-before"), false)] {
+        let mut scene = Scene::new().await?;
+        let pair = &mut scene.pairs[0];
+        let mut first = pair.run.clone();
+        first["id"] = json!("20261219-130000-c00002");
+        if let Some(event) = event {
+            first["asked"]["event"]["id"] = json!(event);
+        }
+        pair.runs(
+            "reused",
+            json!({"from":first["id"],"host":first["host"],"how":"pass"}),
+        );
+        pair.more = vec![("tester", first)];
+        if passes {
+            scene.passes().await;
+        } else {
+            scene.refused("another build event").await;
+        }
+    }
+    Ok(())
+}
+
+/// The ordinary gate takes this work, by the same tree.
+#[tokio::test(start_paused = true)]
+async fn ready_work_of_the_same_tree_is_no_producer() -> Result<()> {
+    let mut scene = Scene::new().await?;
+    let pair = &mut scene.pairs[0];
+    let mut maker = fixture!("builder/doc.builder.build.v2.examples/ok/ready-worker");
+    let mut tested = fixture!("tester/doc.tester.run.v2.examples/ok/ready-worker");
+    for doc in [&mut maker, &mut tested] {
+        doc["unit"] = json!("bravo");
+        doc["tree"] = pair.build["tree"].clone();
+    }
+    maker["asked"]["request"]["body"]["unit"] = json!("bravo");
+    tested["asked"]["event"]["unit"] = json!("bravo");
+    for key in ["steps", "recipe_rev", "fingerprint", "work_key"] {
+        maker[key] = pair.build[key].clone();
+    }
+    for key in ["steps", "tests", "recipe_rev", "fingerprint"] {
+        tested[key] = pair.run[key].clone();
+    }
+    pair.builds(
+        "reused",
+        json!({"from":maker["id"],"host":maker["host"],"how":"pass"}),
+    );
+    pair.runs(
+        "reused",
+        json!({"from":tested["id"],"host":tested["host"],"how":"pass"}),
+    );
+    pair.more = vec![("builder", maker), ("tester", tested)];
+    scene.refused("no gate of this train's tip").await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_unit_has_one_build_recipe_and_no_evidence_counts_twice() -> Result<()> {
+    let mut scene = Scene::new().await?;
+    // Each unit has its own.
+    scene.pairs[0].builds("recipe_rev", json!(40));
+    scene.passes().await;
+    scene.pairs[2].builds("recipe_rev", json!(40));
+    scene.refused("alpha: different build recipes").await;
+
+    let work = |build| Work {
+        build,
+        verdict: build + 1,
+        build_recipe: 1,
+        test_recipe: 1,
+        packed: BTreeMap::new(),
+        base: None,
+    };
+    let pass = |build, record: &str| DispatchPass {
+        build,
+        verdict: build + 1,
+        records: BTreeMap::from([(record.to_owned(), hub::Revision(1))]),
+        ..Default::default()
+    };
+    let (alpha, bravo) = ("alpha".to_owned(), "bravo".to_owned());
+    let check = |second| distinct(&[(&alpha, (work(1), pass(1, "a"))), (&bravo, second)]);
+    check((work(3), pass(3, "b")))?;
+    for second in [pass(1, "b"), pass(2, "b"), pass(3, "a")] {
+        assert!(check((work(3), second)).is_err());
+    }
+    let started = |mut pass: DispatchPass, build: &str| {
+        pass.triggers = BTreeMap::from([("built-earlier".to_owned(), build.to_owned())]);
+        pass
+    };
+    let check = |build| {
+        let first = (work(1), started(pass(1, "a"), "one"));
+        let second = (work(3), started(pass(3, "b"), build));
+        distinct(&[(&alpha, first), (&bravo, second)])
+    };
+    check("one")?;
+    assert!(check("two").is_err());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_root_needs_its_whole_plan_against_published_main() -> Result<()> {
+    let units = ["bravo", plan::REPOSITORY];
+    let scene = Scene::of(&units).await?;
+    assert_eq!(scene.passes().await.len(), 2);
+    let mut scene = Scene::of(&units).await?;
+    scene.pairs[1].builds("compared", json!("c".repeat(40)));
+    scene.refused("against published main").await;
+    // The ordinary gate takes both: such a request may leave out steps by path.
+    let mut scene = Scene::of(&units).await?;
+    scene.pairs[1].build["asked"]["request"]["body"]["full"] = json!(false);
+    scene.refused("does not cover the whole gate").await;
+    let mut scene = Scene::of(&units).await?;
+    let pair = &mut scene.pairs[1];
+    drop_key(&mut pair.build, "test_plan");
+    drop_key(&mut pair.built["body"], "test_plan");
+    drop_key(&mut pair.run, "test_plan");
+    scene.refused("the plan of another target").await;
+    // By its request it had to leave out nothing.
+    let mut scene = Scene::of(&units).await?;
+    let pair = &mut scene.pairs[1];
+    let steps = json!([
+        {"name":"compile","status":"pass"},
+        {"name":"docs","status":"skipped","selection":"unrelated"}
+    ]);
+    pair.builds("steps", steps);
+    scene.refused("does not cover the whole gate").await;
+    Ok(())
+}
