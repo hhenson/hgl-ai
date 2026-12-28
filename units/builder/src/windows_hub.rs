@@ -12,11 +12,6 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, watch};
 
 #[cfg(windows)]
-use {
-    futures::StreamExt,
-    std::collections::{BTreeMap, HashMap},
-};
-#[cfg(windows)]
 #[path = "service/replies.rs"]
 mod replies;
 #[cfg(unix)]
@@ -48,7 +43,7 @@ struct Site {
 struct Intake {
     site: Arc<Site>,
     queue: mpsc::UnboundedSender<String>,
-    journal: replies::Journal,
+    replies: replies::Replies,
     // Cleanup follows the lifetime of published reads, including drain.
     _serving: watch::Sender<()>,
 }
@@ -63,7 +58,6 @@ pub struct Worker {
     hub: Bus,
     site: Arc<Site>,
     queue: mpsc::UnboundedReceiver<String>,
-    journal: replies::Journal,
     waits: crate::waits::Live,
 }
 
@@ -102,15 +96,14 @@ pub async fn start(
             () = crate::waits::follow_waits(clock.as_ref(), &live) => {},
         }
     });
-    let journal = replies::Journal::standalone(host.into(), waits.clone(), async move {
+    let replies = replies::Replies::new(waits.clone(), async move {
         let _ = closed.changed().await;
     });
-    journal.resume_piece_cleanup(hub.clone());
     let intake = Intake {
         site: site.clone(),
         queue: tx,
         _serving: serving,
-        journal: journal.clone(),
+        replies,
     };
     let running = Service::new("builder", env!("CARGO_PKG_VERSION"), hub.clone())
         .boot(boot, Some(host))
@@ -123,7 +116,6 @@ pub async fn start(
             hub,
             site,
             queue: rx,
-            journal,
             waits,
         },
     ))
@@ -228,13 +220,6 @@ impl Unit for Intake {
         }
     }
 
-    fn late_request(&self, m: &Message) -> Option<Reply> {
-        (m.env.kind == "req.builder.artifact"
-            && m.body["taken"].is_string()
-            && self.site.contract(m).is_ok())
-        .then(Reply::accepted)
-    }
-
     async fn answer_or_later(
         &self,
         ctx: &Ctx,
@@ -260,7 +245,7 @@ impl Unit for Intake {
         } else {
             reply
         };
-        match self.journal.answer_piece(h, m, reply).await {
+        match self.replies.answer(h, m, reply).await {
             Err(HubError::Unreachable { .. }) => Ok(false),
             other => other.map(|()| true),
         }
@@ -279,14 +264,6 @@ impl Intake {
         let key = format!("{PREFIX}{id}");
         if kind != "req.builder.run" {
             let artifact = kind == "req.builder.artifact";
-            if artifact {
-                if m.env.until.is_some_and(|until| until <= h.clock().now()) {
-                    return self.journal.late_piece(h, m).await;
-                }
-                if let Some(reply) = self.journal.piece_asked(h, m).await? {
-                    return Ok(reply);
-                }
-            }
             let doc = h.doc_get(&key).await?.context("unknown build")?;
             let row = &doc.value;
             self.site.verify(&key, row)?;
@@ -523,8 +500,6 @@ impl Worker {
 
     pub async fn run(mut self) -> Result<()> {
         let mut phase = self.site.phase.subscribe();
-        // The draining owner could serve more chunks after the standby scan.
-        self.journal.resume_piece_cleanup(self.hub.clone());
         let keys = loop {
             if *phase.borrow() == Phase::Stopping {
                 return Ok(());
@@ -972,15 +947,12 @@ mod tests {
             "queued"
         );
         // Keep the standby from consuming requests until the old owner has
-        // served two chunks, both after the standby's empty recovery scan.
-        let scan = bus.gate("keys:doc.builder.taken-artifact.");
+        // served two chunks.
         let up = bus.gate("publish:evt.builder.up");
         let config = dir.path().join("host.toml");
         fs::write(&config, "[builder.waits]\nreread='1s'\nreply_kept='2m'\n").unwrap();
         let ((service, worker), ()) = tokio::join!(backend.open(&h), async {
             up.reached().await;
-            scan.reached().await;
-            scan.open();
             let first = chunk(&operator, "piece1", "0-65536", None).await;
             assert_eq!(first["size"], 65537);
             let last = chunk(&operator, "piece2", "65536-65537", Some("piece1")).await;
@@ -1009,8 +981,6 @@ mod tests {
         changes.changed().await.unwrap();
         assert_eq!(changes.borrow().in_force.result_retry.as_secs(), 3);
         assert_eq!(kept(&bus), ["piece2"]);
-        clock.advance(chrono::Duration::seconds(90));
-        bus.until(|m| kept(m).is_empty()).await;
         service.stop().await.unwrap();
         task.await.unwrap().unwrap();
         assert_eq!(backend.1.load(Ordering::SeqCst), 2);
