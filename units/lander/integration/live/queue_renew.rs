@@ -973,72 +973,66 @@ async fn an_override_that_landed_is_not_refused_while_the_queue_cannot_be_read()
     Ok(())
 }
 
-/// The override landed, and then its attempt cannot be read (hgl-ai#5283), as a whole or only
-/// the request in it ("part"). The claim that the kit saved names it, or the event where the
-/// landing was stated. These claims do not count: for another head, refused, one that the kit
-/// cannot read or that is of another request, and one from after the damage. With a second open
-/// one for the head it is not known whose landing it is. Where an override has this very merge
-/// as its answer, no other one gets it.
+/// The override landed, and then its attempt cannot be read (hgl-ai#5283): as a whole, only the
+/// request in it ("part"), or all but a request that nobody made ("missing"). The event names
+/// the override where the landing was stated, else the status that the lander sent of it. A
+/// later request for the head ("later") has no such status, so it never gets the landing, also
+/// where the claim of the right one is lost or does not read. With two that have one it is not
+/// known whose landing it is.
 #[tokio::test]
 async fn an_override_that_landed_is_answered_where_nothing_of_its_attempt_reads() -> Result<()> {
     for case in [
         "alone",
-        "beside others",
+        "later",
         "stated",
-        "stated beside two",
+        "stated two",
         "part",
-        "part stated beside two",
-        "late",
+        "part stated two",
+        "missing",
+        "missing stated two",
         "two",
-        "answered",
+        "later, claim lost",
+        "later, claim unread",
     ] {
         let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
         let (lander, mut running) = fleet.start(fleet.site()).await?;
         hub.cut(LANDED, 0);
+        let own = fleet.hub("lander");
+        let known = !case.contains("claim") && case != "two";
         let act = async {
             let ask = fleet.ask("operator", over(&fleet, "merge-1"));
             tokio::pin!(ask);
             put_off(ask.as_mut(), &mut running, 1).await;
-            let own = fleet.hub("lander");
-            let claims = "doc.lander.override-claim.";
-            let claim = own.doc_get(&format!("{claims}merge-1")).await?.unwrap();
-            let beside = async |id: &str, change: &dyn Fn(&mut Value)| {
-                let mut other = claim.value.clone();
-                other["request"] = json!(id);
-                other["env"]["id"] = json!(id);
-                change(&mut other);
-                own.doc_create(&format!("{claims}{id}"), other).await
-            };
-            if case == "beside others" {
-                let head = "d".repeat(40);
-                beside("other-head", &|c| c["body"]["item"]["head"] = json!(head)).await?;
-                beside("spent", &|c| c["refusal"] = json!("late")).await?;
-                beside("unread", &|c| c["event"] = Value::Null).await?;
-                beside("unread-too", &|c| c["published"] = json!("no")).await?;
-                beside("unbound", &|c| c["env"]["id"] = json!("merge-1")).await?;
-            } else if case.ends_with("two") {
-                beside("merge-2", &|_| ()).await?;
-            }
-            if case == "answered" {
-                beside("merge-0", &|c| c["published"] = json!(true)).await?;
-                let answer = json!({"request":"merge-0","outcome":"done",
-                    "after":{"merge_commit":fleet.on(MAIN).await?}});
-                own.doc_create("doc.lander.override.merge-0", answer)
+            let first = "doc.lander.override-claim.merge-1";
+            if case.contains("later") || case.contains("two") {
+                let mut claim = own.doc_get(first).await?.unwrap().value;
+                claim["request"] = json!("merge-2");
+                claim["env"]["id"] = json!("merge-2");
+                own.doc_create("doc.lander.override-claim.merge-2", claim)
                     .await?;
             }
+            if case.contains("two") {
+                let status = stated(&hub, STATUS).pop().unwrap();
+                let mut body = status.body;
+                assert_eq!(body["request"], "merge-1");
+                body["request"] = json!("merge-2");
+                let status = Draft::new(STATUS, body).about(status.env.about.unwrap());
+                own.publish(status).await?;
+            }
             let mut attempt = Value::Null;
+            // After the later claim, so the order of the two writes tells nothing.
             let (at, _) = edit(&fleet, |value| {
                 attempt = value["attempt"].clone();
                 assert_eq!(attempt["state"], "Landed");
-                match case.starts_with("part") {
-                    true => value["attempt"]["ask"]["request"] = json!(7),
-                    false => value["attempt"] = json!(7),
+                if case.starts_with("part") {
+                    value["attempt"]["ask"]["request"] = json!(7);
+                } else if case.starts_with("missing") {
+                    value["attempt"] = json!({"ask":{"request":"missing"}});
+                } else {
+                    value["attempt"] = json!(7);
                 }
             })
             .await?;
-            if case == "late" {
-                beside("merge-2", &|_| ()).await?;
-            }
             // As a lander that stopped before it saved that it had stated it.
             if case.contains("stated") {
                 let saved = Record::deserialize(&attempt)?;
@@ -1046,20 +1040,31 @@ async fn an_override_that_landed_is_answered_where_nothing_of_its_attempt_reads(
             }
             fleet.clock.advance(seconds(RETRY));
             put_off(ask.as_mut(), &mut running, 2).await;
+            if case.contains("claim") {
+                let mut claim = own.doc_get(first).await?.unwrap();
+                if case.ends_with("lost") {
+                    own.doc_delete(first, claim.revision).await?;
+                } else {
+                    claim.value["event"] = Value::Null;
+                    own.doc_update(first, claim.value, claim.revision).await?;
+                }
+            }
             done(renewal(&fleet, at).await?);
+            let ends = last_of(&hub, KEY)["ends"].clone();
+            assert_eq!(ends.get("merge-1").is_some(), known, "{case}: {ends}");
+            assert!(ends.get("merge-2").is_none(), "{case}: {ends}");
             fleet.clock.advance(seconds(RETRY));
             ask.await
         };
         let reply = serving(&lander, act).await?;
         let main = fleet.on(MAIN).await?;
-        let kept = record(&hub, "merge-1");
-        if case == "two" || case == "answered" {
-            refusal(reply);
-            assert_eq!(kept["outcome"], "refused", "{case}");
-        } else {
+        if known {
             done(reply);
+            let kept = record(&hub, "merge-1");
             assert_eq!(kept["outcome"], "done", "{case}");
             assert_eq!(kept["after"]["merge_commit"], main, "{case}");
+        } else {
+            refusal(reply);
         }
         let landed = stated(&hub, LANDED);
         assert_eq!(landed.len(), 1, "{case}");
