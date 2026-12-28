@@ -129,6 +129,47 @@ mod fixtures {
     }
 
     #[test]
+    fn each_fetching_account_uses_the_forge_for_both_pins() {
+        for label in ["worker-seat", "worker-build"] {
+            let dir = OwnedDir::new(label).unwrap();
+            let home = dir.path().canonicalize().unwrap();
+            fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+            let path = home.join(".config/hgl-v3/forge-read.gitconfig");
+            let header = "[http \"https://forge.invalid/\"]\n\textraHeader = X-Test: fixture\n";
+            keep_secret(&home, &path, header, false).unwrap();
+            let redirects = Redirects::new("https://forge.invalid/prefix/mirror/{repo}.git");
+            let check = || redirects.check(&RealSystem, &home, label, "stage again");
+
+            keep_staged_redirects(&RealSystem, &home, &redirects).unwrap();
+            let first = fs::read_to_string(&path).unwrap();
+            assert!(first.starts_with(header));
+            assert!(check().iter().all(|row| row.level == Level::Ok));
+            keep_staged_redirects(&RealSystem, &home, &redirects).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), first);
+
+            let unrelated = "https://github.com/hhenson/hgraph.git";
+            let out = RealSystem
+                .run(
+                    &super::git(&home)
+                        .unwrap()
+                        .args(["ls-remote", "--get-url", "--", unrelated]),
+                )
+                .unwrap();
+            assert!(out.ok());
+            assert_eq!(out.stdout.trim(), unrelated);
+
+            let core = "https://github.com/hhenson/hgl_core.git";
+            let line = format!("\tinsteadOf = {core}\n");
+            fs::write(&path, first.replace(&line, "")).unwrap();
+            let rows = check();
+            assert_eq!(rows[0].level, Level::Ok);
+            assert_eq!(rows[1].level, Level::Fail);
+            assert!(rows[1].name.contains(label));
+            assert!(rows[1].name.contains(core));
+        }
+    }
+
+    #[test]
     fn the_workers_push_branches_as_their_own_user_and_the_earlier_token_is_gone() {
         let forge = Forge::start();
         forge.user("own", &["--admin"]);
@@ -165,6 +206,7 @@ mod fixtures {
         let kept = forge.token("hgl-bot", "another", "write:repository");
         let login = |user: &str, token: Option<&str>| Login {
             api: base.clone(),
+            owner: "own".into(),
             user: user.into(),
             token: token.map(str::to_owned),
         };

@@ -1,0 +1,2 @@
+https://github.com/hhenson/hgl_spec.git
+https://github.com/hhenson/hgl_core.git

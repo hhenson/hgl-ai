@@ -36,6 +36,8 @@ pub struct Worker {
 #[serde(deny_unknown_fields)]
 pub struct Login {
     pub api: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner: String,
     pub user: String,
     pub token: Option<String>,
 }
@@ -63,9 +65,152 @@ fn render(api: &str, user: &str, token: &str) -> Result<String> {
     ))
 }
 
+// Upstream URLs recorded by the language submodules. The destination comes
+// from the forge settings of the account that fetches them.
+const PINS: &str = include_str!("../../../golive/submodule-pins.txt");
+const START: &str = "# hgl-ai install submodule redirects";
+const END: &str = "# End hgl-ai install submodule redirects";
+
+struct Redirects(Vec<(&'static str, String)>);
+
+impl Redirects {
+    fn new(template: &str) -> Self {
+        Self(
+            PINS.lines()
+                .map(|source| {
+                    let repo = source.rsplit('/').next().unwrap().trim_end_matches(".git");
+                    (source, template.replace("{repo}", repo))
+                })
+                .collect(),
+        )
+    }
+
+    fn landing(api: &str, owner: &str) -> Result<Self> {
+        Ok(Self::new(&format!(
+            "{}/{owner}/{{repo}}.git",
+            access::site(api)?
+        )))
+    }
+
+    fn entries(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        self.0
+            .iter()
+            .map(|(source, target)| (*source, target.as_str()))
+    }
+
+    fn render(&self, text: &str) -> Result<String> {
+        let (before, after) = without_redirects(text);
+        let mut out = format!("{before}{after}");
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out += &format!("{START}\n");
+        for (source, target) in self.entries() {
+            ensure!(
+                !target.contains(|c: char| c.is_control() || c == '"' || c == '\\'),
+                "invalid submodule destination"
+            );
+            out += &format!("[url \"{target}\"]\n\tinsteadOf = {source}\n");
+        }
+        out += &format!("{END}\n");
+        Ok(out)
+    }
+
+    fn check(&self, sys: &dyn System, home: &Path, host: &str, fix: &str) -> Vec<Check> {
+        self.entries()
+            .map(|(source, target)| {
+                let name = format!("{host} submodule {source}");
+                let result = git(home).and_then(|cmd| {
+                    Ok(sys.run(
+                        &cmd.args(["ls-remote", "--get-url", "--", source])
+                            .bounded_output(1 << 16),
+                    )?)
+                });
+                if result.is_ok_and(|out| {
+                    out.ok() && !out.stdout_invalid && out.stdout.trim_end() == target
+                }) {
+                    Check::ok(name, "Git uses the configured forge")
+                } else {
+                    Check::fail(
+                        name,
+                        "Git does not resolve this URL to the configured forge",
+                        fix,
+                    )
+                }
+            })
+            .collect()
+    }
+}
+
+fn without_redirects(text: &str) -> (&str, &str) {
+    let start = format!("{START}\n");
+    let end = format!("{END}\n");
+    for (at, _) in text.match_indices(&start) {
+        if (at == 0 || text.as_bytes()[at - 1] == b'\n')
+            && let Some((_, after)) = text[at + start.len()..].split_once(&end)
+        {
+            return (&text[..at], after);
+        }
+    }
+    (text, "")
+}
+
+fn staged(host: &Host) -> Option<Redirects> {
+    let template = host.tables.get("tree")?.get("clone_url")?.as_str()?;
+    // Apply these HTTPS mirror redirects only to an HTTP(S) clone template.
+    (template.starts_with("https://") || template.starts_with("http://"))
+        .then(|| Redirects::new(template))
+}
+
+/// Stage the redirects in the same include as a remote account's forge login.
+pub(crate) fn stage_redirects(sys: &dyn System, host: &Host) -> Result<()> {
+    let Some(redirects) = staged(host) else {
+        return Ok(());
+    };
+    keep_staged_redirects(sys, &host.home, &redirects)
+}
+
+fn keep_staged_redirects(sys: &dyn System, home: &Path, redirects: &Redirects) -> Result<()> {
+    let path = home.join(".config/hgl-v3/forge-read.gitconfig");
+    let old = if path.try_exists()? {
+        crate::client::secret(home, &path)?
+    } else {
+        String::new()
+    };
+    let text = redirects.render(&old)?;
+    if text != old {
+        keep_secret(home, &path, &text, true)?;
+    }
+    let name = path.to_str().context("a path is not UTF-8")?;
+    let cmd = git(home)?.args(["config", "--global"]);
+    let includes = sys.run(
+        &cmd.clone()
+            .args(["--includes", "--path", "--get-all", "include.path"])
+            .bounded_output(1 << 16),
+    )?;
+    ensure!(
+        matches!(includes.code, Some(0 | 1)) && !includes.stdout_invalid,
+        "Git does not show its global includes"
+    );
+    if !includes.stdout.lines().any(|line| line == name) {
+        ensure!(
+            sys.run(&cmd.args(["--add", "include.path", name]))?.ok(),
+            "Git could not include {name}"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn staged_checks(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
+    staged(host).map_or_else(Vec::new, |redirects| {
+        redirects.check(sys, &host.home, &s.host, "stage this account again")
+    })
+}
+
 /// The user and the token of a login file for this forge, and of no other file.
 fn read(text: &str, api: &str) -> Result<(String, String)> {
-    let lines = text.lines().map(str::trim);
+    let (before, after) = without_redirects(text);
+    let lines = before.lines().chain(after.lines()).map(str::trim);
     let lines: Vec<_> = lines
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .collect();
@@ -160,9 +305,28 @@ pub fn holds(sys: &dyn System, home: &Path, path: &Path, login: &Login) -> Resul
 /// Keep a new login, if there is one, and see that Git reads the file.
 pub fn keep(sys: &dyn System, home: &Path, path: &Path, login: &Login) -> Result<()> {
     let old = holds(sys, home, path, login)?;
-    if let Some(token) = &login.token {
-        let text = render(&login.api, &login.user, access::token(token)?)?;
+    let previous = old
+        .as_ref()
+        .map(|_| crate::client::secret(home, path))
+        .transpose()?;
+    let fresh = login
+        .token
+        .as_deref()
+        .map(|token| render(&login.api, &login.user, access::token(token)?))
+        .transpose()?;
+    let current = fresh
+        .as_deref()
+        .or(previous.as_deref())
+        .context("no worker login to keep")?;
+    let text = if login.owner.is_empty() {
+        current.to_owned()
+    } else {
+        Redirects::landing(&login.api, &login.owner)?.render(current)?
+    };
+    if previous.as_deref() != Some(text.as_str()) {
         keep_secret(home, path, &text, true)?;
+    }
+    if fresh.is_some() {
         report!("{} has the login of {}", path.display(), login.user);
         if let Some(old) = old.filter(|old| *old != login.user) {
             report!("that of {old} is gone from it");
@@ -194,13 +358,29 @@ pub fn checks(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
         ensure!(reads, "Git does not read {}", worker.file.display());
         token(&host.home, &worker.file, &worker.api, &worker.user)
     });
-    match token {
+    let mut rows = match token {
         Ok(token) => {
             let limits = Limits::of_doctor(s.limits.command_seconds);
             rights(sys, worker, &token, limits)
         }
         Err(e) => vec![Check::fail(LOGIN, format!("{e:#}"), again)],
+    };
+    let cfg = crate::doctor::adaptor(host).ok();
+    if let Some(owner) = cfg
+        .as_ref()
+        .and_then(|t| t.get("owner"))
+        .and_then(|v| v.as_str())
+    {
+        match Redirects::landing(&worker.api, owner) {
+            Ok(redirects) => rows.extend(redirects.check(sys, &host.home, &s.host, again)),
+            Err(e) => rows.push(Check::fail(
+                "submodule redirects",
+                format!("{}: {e:#}", s.host),
+                again,
+            )),
+        }
     }
+    rows
 }
 
 /// What the workers' user may do, as the forge answers its own token.
@@ -325,6 +505,7 @@ mod tests {
     fn login(user: &str, token: Option<&str>) -> Login {
         Login {
             api: API.into(),
+            owner: "mirror".into(),
             user: user.into(),
             token: token.map(str::to_owned),
         }
@@ -353,8 +534,29 @@ mod tests {
         let kept = text();
         assert!(kept.contains("[http \"https://f/forge/\"]\n") && !kept.contains("tok2"));
 
+        for (source, target) in [
+            (
+                "https://github.com/hhenson/hgl_spec.git",
+                "https://f/forge/mirror/hgl_spec.git",
+            ),
+            (
+                "https://github.com/hhenson/hgl_core.git",
+                "https://f/forge/mirror/hgl_core.git",
+            ),
+        ] {
+            let row = format!("[url \"{target}\"]\n\tinsteadOf = {source}\n");
+            assert_eq!(kept.matches(&row).count(), 1);
+        }
+
+        // Upgrade a login from before redirects, with its existing token.
+        std::fs::write(&path, render(API, "v3-worker", "tok2").unwrap()).unwrap();
+        keep("v3-worker", None).unwrap();
+        assert_eq!(text(), kept);
+        assert_eq!(token(&home, &path, API, "v3-worker").unwrap(), "tok2");
+
         // Again, and when only the include is missing.
         keep("v3-worker", None).unwrap();
+        assert_eq!(text(), kept);
         git.logins.take();
         git.deaf.set(true);
         let why = keep("v3-worker", None).unwrap_err().to_string();

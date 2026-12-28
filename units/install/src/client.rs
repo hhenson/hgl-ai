@@ -1569,6 +1569,9 @@ impl Host {
             );
         }
         self.preflight(&settings)?;
+        if self.role != Role::Hub {
+            crate::worker::stage_redirects(&self.system(), self)?;
+        }
         self.announce(prior, &ready)?;
         if let Some(contracts) = contracts {
             contracts.publish(self)?;
