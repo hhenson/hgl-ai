@@ -5,10 +5,12 @@
 //! A bound author gets the note first, then the decision that names it. A pin
 //! update has no author to answer, so its failure starts an implementor: the
 //! bind, the decision with the binding, then the note.
+use super::contract_read::{self, Edits};
 use super::*;
 use crate::{
     allowance::Offered,
     dispatch::step::note_open,
+    evt::event_at,
     proof::{ARCHITECT, Objection},
     redact::{QUOTE_CUT, quoted},
     refusal::{Conflicted, Fault, Refusal},
@@ -23,10 +25,87 @@ pub(super) const FINDINGS: &str = "receipt-findings";
 pub(super) struct Clash {
     /// The EVT place of that statement.
     stated: u64,
+    /// The EVT that `stated` is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stated_in: Option<Origin>,
     /// The EVT place that named the `main` which the note gives.
     main_at: u64,
+    /// The EVT that `main_at` is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    main_in: Option<Origin>,
     /// Nothing else sends the head back.
     alone: bool,
+}
+
+impl Clash {
+    fn stated(&self) -> At {
+        At {
+            seq: self.stated,
+            origin: self.stated_in,
+        }
+    }
+
+    fn main_at(&self) -> At {
+        At {
+            seq: self.main_at,
+            origin: self.main_in,
+        }
+    }
+
+    /// Find the EVT of its places if an earlier version saved it without them.
+    /// `base` is the `main` that the note gives.
+    pub(super) async fn date(
+        &mut self,
+        hub: &dyn Hub,
+        task: &Task,
+        history: &History,
+        base: Option<&str>,
+    ) -> Result<()> {
+        if self.stated_in.is_none() {
+            let known = history.mergeable_at(self.stated);
+            let known = known.and_then(|at| at.origin);
+            self.stated_in = Some(known.unwrap_or(Origin::GONE));
+        }
+        if self.main_in.is_none() {
+            const KINDS: [&str; 3] = [
+                "evt.lander.status",
+                "evt.lander.refused",
+                "evt.lander.landed",
+            ];
+            // Each repository has a `main` of its own.
+            let names = |m: &Message| {
+                let about = m.env.about.as_ref();
+                let ours = about.is_some_and(|a| a.repo.as_ref() == Some(&task.repo))
+                    && matches!(
+                        fact(m),
+                        Ok(Fact::Lander(_) | Fact::Refusal(_) | Fact::Landed(_))
+                    );
+                let main = if m.env.kind == "evt.lander.landed" {
+                    &m.body["merge"]["resulting_main"]
+                } else {
+                    &m.body["main"]
+                };
+                ours && base.is_some() && main.as_str() == base
+            };
+            let found = Origin::of_place(hub, &KINDS, self.main_at, names).await?;
+            self.main_in = Some(found);
+        }
+        Ok(())
+    }
+
+    /// Take over what only a later version saves.
+    pub(super) fn dated_as(&mut self, other: &Self) {
+        self.stated_in = self.stated_in.or(other.stated_in);
+        self.main_in = self.main_in.or(other.main_in);
+    }
+}
+
+/// What was said of the head that its author has to answer.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Raised<'a> {
+    pub objections: &'a [Objection],
+    /// Those of the designer's read.
+    pub edits: Option<&'a Edits>,
 }
 
 enum Author {
@@ -76,7 +155,7 @@ async fn take_over(
         snapshot.pending.remove(w);
     }
     reading.slots(hub, &mut snapshot).await?;
-    reading.restore(hub, task, &mut snapshot).await?;
+    reading.restore(hub, task, &mut snapshot, None).await?;
     if let Some(open) = snapshot.pulls.get_mut(&task.repo) {
         open.remove(&c.pr);
     }
@@ -137,7 +216,10 @@ pub(super) fn fit(title: String, items: &[Item], max_bytes: usize) -> String {
     let rest = &items[named..];
     let last = rest.iter().map(|i| i.seq).max();
     let tail = last.map(|seq| more(rest.len(), seq)).unwrap_or_default();
-    room = room.saturating_sub(encoded(&tail));
+    let Some(left) = room.checked_sub(encoded(&tail)) else {
+        return title;
+    };
+    room = left;
     let mut out = title;
     for item in &items[..named] {
         out.push_str(&item.head);
@@ -178,29 +260,29 @@ fn opening(quote: &str) -> Option<&str> {
     Some(&said[..at + c.len_utf8()])
 }
 
-/// The note, and whether it states some of the architect's objection, if there
-/// is one.
+/// The note, whether it states some of the architect's objection, if there is
+/// one, and whether it has less than the whole of the designer's edits.
 async fn text(
     hub: &dyn Hub,
     task: &Task,
     c: &Candidate,
     what: &str,
-    objections: &[Objection],
+    raised: Raised<'_>,
     faults: &[(Refusal, Fault)],
     tuning: &Tuning,
-) -> Result<(String, bool)> {
+) -> Result<(String, bool, bool)> {
     let shown = |s: &str| quoted(s, tuning.sendback_evidence_bytes);
-    let max = tuning.sendback_note_bytes;
+    let mut max = tuning.sendback_note_bytes;
     let mut note = format!(
         "[coord] Sendback {}#{} at {}: {what}.\n",
         task.repo, c.pr, c.head
     );
     let mut told = false;
     let mut items = Vec::new();
-    for o in objections {
+    for o in raised.objections {
         // The saved receipt keeps one bounded line. Give the author the whole
         // text while EVT still holds the original.
-        let whole = hub.read_at(&Place::new(hub::EVENTS, o.seq)).await?;
+        let whole = event_at(hub, o.at()).await?;
         let field = |k: &str| {
             whole
                 .as_ref()
@@ -264,7 +346,40 @@ async fn text(
             parts: vec![format!("\n{}", quoted(&r.line, usize::MAX))],
         });
     }
-    Ok((fit(note, &items, max), told))
+    let mut excerpt = false;
+    if let Some(e) = raised.edits {
+        let source = hub.read_at(&Place::new(hub::EVENTS, e.seq)).await?;
+        let source = source.filter(|m| m.env.id == e.id);
+        let said = source.as_ref().and_then(|m| m.body["text"].as_str());
+        let mut head = format!(
+            "\nThe designer read the change and asks for these edits, at EVT {}. A new head \
+             gets a new read, and a Ready at this one does not:\n",
+            e.seq
+        );
+        if said.is_none() {
+            head += "EVT no longer has the text. This is how it began, and more can be missing:\n";
+        }
+        let part = format!("\n{}", quoted(said.unwrap_or(&e.summary), usize::MAX));
+        let need = |i: &Item| {
+            let parts = i.parts.iter().map(|p| encoded(p));
+            encoded(&i.head) + encoded(CUT) + parts.sum::<usize>()
+        };
+        let item = Item {
+            seq: e.seq,
+            head,
+            parts: vec![part.clone()],
+        };
+        let others = items.iter().map(need).sum::<usize>().min(max / 4);
+        // The ordinary evidence budget yields to the designer's full text.
+        // Leave room for both the transport envelope and the worker's turn.
+        const TEXT_LIMIT: usize = hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES - (64 << 10);
+        let required = encoded(&note) + need(&item);
+        max = max.max(required + others).min(TEXT_LIMIT);
+        let reserved = others.min(max.saturating_sub(required));
+        note = fit(note, &[item], max - reserved);
+        excerpt = said.is_none() || !note.ends_with(&part);
+    }
+    Ok((fit(note, &items, max), told, excerpt))
 }
 
 /// Whether this visit's faults start an implementor for a pin update. `entry`
@@ -273,23 +388,25 @@ pub(super) fn starts(
     row: &Row,
     c: &Candidate,
     pool: &Pool<'_>,
-    objections: &[Objection],
-    entry: (Option<(u64, &str)>, Option<&str>),
+    raised: Raised<'_>,
+    entry: (Option<(At, &str)>, Option<&str>),
 ) -> bool {
-    (!objections.is_empty() || !row.faults(entry).is_empty())
+    (!raised.objections.is_empty() || raised.edits.is_some() || !row.faults(entry).is_empty())
         && matches!(author(row, c, pool), Ok(Author::Pin))
 }
 
-/// What to do about this visit's findings and failed gates, if it has any.
+/// What to do about this visit's findings, the designer's edits and failed
+/// gates, if it has any.
 pub(super) async fn correct(
     by: (&dyn Hub, &Reading),
     row: &Row,
     c: &Candidate,
     pool: &Pool<'_>,
-    objections: &[Objection],
-    entry: (Option<(u64, &str)>, Option<&str>),
+    raised: Raised<'_>,
+    entry: (Option<(At, &str)>, Option<&str>),
     tuning: &Tuning,
 ) -> Result<Option<Intent>> {
+    let objections = raised.objections;
     let faults = row.faults(entry);
     let mut why = Vec::new();
     // One rule for both: a Ready at the head disputes either.
@@ -298,6 +415,9 @@ pub(super) async fn correct(
     }
     if objections.iter().any(|o| o.role == ARCHITECT) {
         why.push((FINDINGS, "an architect's objection"));
+    }
+    if raised.edits.is_some() {
+        why.push((contract_read::RULE, "edits of the designer"));
     }
     for (fault, rule, what) in [
         (Fault::Conflict, "merge-conflict", "merge conflict"),
@@ -318,25 +438,28 @@ pub(super) async fn correct(
     {
         what += " after a dispute, so only a new head enters review again";
     }
+    // The decision names the place of the whole text.
+    let place = raised.edits.map(|e| contract_read::whole_at(e.seq));
+    let place = place.unwrap_or_default();
     let mut intent = match author(row, c, pool) {
         Err(e) => {
-            let why = format!("{what}: {e}").into();
+            let why = format!("{place}{what}: {e}").into();
             Intent::escalate(c, pool.rules, why, tuning.escalation_bytes)
         }
         Ok(Author::Bound(seat)) => {
-            let reason = format!("{what}; {} stays bound", seat.written());
+            let reason = format!("{place}{what}; {} stays bound", seat.written());
             Intent::new(c, "sendback", Some(seat), reason)
         }
         Ok(Author::Pin) => match take_over(by, row, c, pool).await? {
             Ok(pick) => {
                 let worker = row.task.worker("impl");
-                let reason = format!("{what} on a pin update: {}", pick.reason);
+                let reason = format!("{place}{what} on a pin update: {}", pick.reason);
                 let mut intent = Intent::new(c, "sendback", Some(worker.seat()), reason);
                 intent.reviewer = Some((worker, pick.binding));
                 intent
             }
             Err(e) => {
-                let reason = format!("{what} on a pin update: no implementor yet: {e}");
+                let reason = format!("{place}{what} on a pin update: no implementor yet: {e}");
                 let reason = single_line(&reason, tuning.escalation_bytes);
                 let mut intent = Intent::new(c, "park", None, reason);
                 intent.waits = e.wait();
@@ -346,19 +469,30 @@ pub(super) async fn correct(
     };
     intent.rule = Some((*rule).into());
     if intent.action == "sendback" {
-        let (note, told) = text(by.0, &row.task, c, &what, objections, &faults, tuning).await?;
+        let (note, told, excerpt) =
+            text(by.0, &row.task, c, &what, raised, &faults, tuning).await?;
         intent.text = Some(note);
+        intent.edits = raised.edits.map(|e| e.seq);
+        intent.excerpt = excerpt;
         let mut signs = objections.iter().filter(|o| o.role == ARCHITECT);
-        intent.objection = signs.next().map(|o| o.seq);
+        if let Some(o) = signs.next() {
+            (intent.objection, intent.objected) = (Some(o.seq), Some(o.named.clone()));
+        }
+        let findings = objections.iter().filter(|o| o.role != ARCHITECT);
+        intent.told_findings = Some(findings.map(|o| o.named.clone()).collect());
         intent.untold = intent.objection.is_some() && !told;
         let mut newest = faults.iter().rev();
         if let Some((r, _)) = newest.find(|(_, fault)| *fault == Fault::Conflict) {
             intent.conflict = r.main.clone();
             let main = entry.0.filter(|_| r.request.is_empty());
-            intent.clash = main.map(|(main_at, _)| Clash {
-                stated: r.seq,
-                main_at,
-                alone: why.len() == 1,
+            intent.clash = main.map(|(main_at, _)| {
+                Box::new(Clash {
+                    stated: r.seq,
+                    stated_in: r.origin,
+                    main_at: main_at.seq,
+                    main_in: main_at.origin,
+                    alone: why.len() == 1,
+                })
             });
         }
     }
@@ -369,7 +503,7 @@ impl Row {
     /// This visit's faults that still stand. `entry` is as in [`starts`].
     pub(super) fn faults(
         &self,
-        (main, newer): (Option<(u64, &str)>, Option<&str>),
+        (main, newer): (Option<(At, &str)>, Option<&str>),
     ) -> Vec<(Refusal, Fault)> {
         let Some(now) = self.review.visit() else {
             return Vec::new();
@@ -392,18 +526,20 @@ impl Row {
     /// The conflict of this head that the forge states, with the newest `main`
     /// that the lander named. A head that did not merge with an earlier one is
     /// taken not to merge with this one either.
-    fn clash(&self, main: Option<(u64, &str)>) -> Option<Refusal> {
+    fn clash(&self, main: Option<(At, &str)>) -> Option<Refusal> {
         let (_, main) = main?;
         let (now, at) = self.review.unmergeable()?;
         // A gate that failed later ran on a clean merge.
         let later = self.refusals.faults(&now, None);
-        let merged = later.iter().any(|(r, f)| *f == Fault::Gate && r.seq > at);
+        let merged = later
+            .iter()
+            .any(|(r, f)| *f == Fault::Gate && r.at().newer(&at));
         (!merged).then(|| Refusal::by_forge(&self.task, &now, at, main))
     }
 
     /// What an operator's `assign` gives the worker to merge, whether the forge
     /// or the lander found the conflict.
-    pub(in crate::dispatch) fn conflicted(&self, main: Option<(u64, &str)>) -> Option<Conflicted> {
+    pub(in crate::dispatch) fn conflicted(&self, main: Option<(At, &str)>) -> Option<Conflicted> {
         if self.review.awaits_push() {
             return None;
         }
@@ -422,7 +558,7 @@ impl Row {
     /// forge's word alone.
     pub(super) fn withdrawn(&self, back: &Intent) -> bool {
         let clash = back.clash.as_ref().filter(|c| c.alone);
-        clash.is_some_and(|c| self.review.merges_since(c.stated))
+        clash.is_some_and(|c| self.review.merges_since(c.stated()))
     }
 
     /// Whether a head that was sent back, and that the forge says conflicts, is
@@ -433,7 +569,7 @@ impl Row {
     pub(super) async fn conflicts_anew(
         &self,
         hub: &dyn Hub,
-        main: Option<(u64, &str)>,
+        main: Option<(At, &str)>,
     ) -> Result<bool> {
         let order = self.routing.sendback.as_ref();
         let (Some((at, base)), Some(order), Some((_, stated))) = (
@@ -443,14 +579,13 @@ impl Row {
         ) else {
             return Ok(false);
         };
-        let told = match &order.intent.clash {
-            Some(clash) => clash.main_at,
+        let told_since = match &order.intent.clash {
+            Some(clash) => clash.main_at().newer(&stated),
             // The lander names the `main` that it tried itself.
-            None if order.intent.conflict.is_some() => u64::MAX,
-            None => 0,
+            None => order.intent.conflict.is_some(),
         };
         let step = self.stepped.as_ref();
-        if (stated < at && stated < told)
+        if (at.newer(&stated) && told_since)
             || self.clash(main).is_none()
             || order.intent.conflict.as_deref() == Some(base)
             || step.is_some_and(|s| s.gave(&order.intent.head, base))
@@ -489,13 +624,16 @@ impl Row {
         {
             self.last_note = Some(order.note_id());
         }
+        self.routing.returned(order);
     }
 
     /// A decision applies to one visit of one head.
     pub(super) fn visits(&self, order: &Order) -> bool {
         !self.work.ended
             && self.review.visit().is_some_and(|now| {
-                now.holds(order.visit) && order.intent.pr == now.pr && order.intent.head == now.head
+                now.holds(order.visit())
+                    && order.intent.pr == now.pr
+                    && order.intent.head == now.head
             })
     }
 }
@@ -540,7 +678,11 @@ impl Unbound {
         if self.revision != at || self.intent != Self::plain(want) {
             return None;
         }
-        let why = format!("no implementor took over the pin update: {}", self.reason);
+        let place = want.edits.map(contract_read::whole_at).unwrap_or_default();
+        let why = format!(
+            "{place}no implementor took over the pin update: {}",
+            self.reason
+        );
         let mut told = Intent::escalate(c, rules, why.into(), tuning.escalation_bytes);
         told.rule = want.rule.clone();
         Some(told)
@@ -575,13 +717,20 @@ impl Handling<'_> {
         j: &mut Journal,
         c: &Candidate,
         (rules, at): (&Rules, Revision),
-        entry: (Option<(u64, &str)>, Option<&str>),
+        entry: (Option<(At, &str)>, Option<&str>),
     ) -> Result<(Option<Intent>, Snapshot, BTreeSet<Offered>)> {
         let task = j.row.task.clone();
         let mut snapshot = j.snapshot(hub).await?;
         j.row.proofs.restore(&mut snapshot);
         snapshot.tasks.insert(task.clone(), j.row.work.clone());
-        self.reading.restore(hub, &task, &mut snapshot).await?;
+        self.reading
+            .restore(
+                hub,
+                &task,
+                &mut snapshot,
+                Some((rules, &self.landing, self.tuning.get())),
+            )
+            .await?;
         let usage = self.reading.usage(hub).await?;
         let (signed_out, waiting) = allowance::state(hub).await?;
         snapshot.waiting_offers = waiting;
@@ -593,7 +742,8 @@ impl Handling<'_> {
             now: hub.clock().now(),
         };
         let tuning = self.tuning.get();
-        let want = correct((hub, &self.reading), &j.row, c, &pool, &[], entry, &tuning).await?;
+        let none = Raised::default();
+        let want = correct((hub, &self.reading), &j.row, c, &pool, none, entry, &tuning).await?;
         let want = j.row.or_told(want, c, rules, at, &tuning);
         // By the same readings as the pick, so that none falls between them.
         let spent = match &want {
@@ -637,6 +787,7 @@ impl Handling<'_> {
         hub: &dyn Hub,
         row: &Row,
         m: &Message,
+        at: At,
     ) -> Result<Option<String>> {
         let about = m.env.about.as_ref();
         let head = about.and_then(|a| a.head.as_ref());
@@ -646,7 +797,7 @@ impl Handling<'_> {
                 && row.visits(o)
                 && !row.withdrawn(&o.intent)
                 && head == Some(&o.intent.head)
-                && row.review.counts(pr, m.place.seq)
+                && row.review.counts(pr, at)
         }) else {
             return Ok(None);
         };
@@ -685,8 +836,10 @@ impl Handling<'_> {
             return Ok(());
         };
         let current = !j.row.review.awaits_push() && j.row.visits(&order);
+        let mut told = false;
         if order.told_first() {
-            if !self.record_told(hub, &j.row.task, &order).await? && current {
+            told = self.record_told(hub, &j.row.task, &order).await?;
+            if !told && current {
                 return Ok(());
             }
         } else if current {
@@ -698,7 +851,8 @@ impl Handling<'_> {
             }
         }
         order.sent = true;
-        if order.told_first() {
+        // A head that has gone can have left its note unsent.
+        if told {
             j.row.sent_back(&order);
         }
         j.row.routing.sendback = current.then_some(order);

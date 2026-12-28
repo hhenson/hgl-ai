@@ -4,6 +4,8 @@ pub(crate) mod build_home;
 mod launch;
 mod load;
 pub(crate) mod mac;
+pub(crate) mod mac_budget;
+pub(crate) mod mac_host;
 mod pins;
 mod program;
 pub(crate) mod single_user;
@@ -79,6 +81,8 @@ pub struct Stage {
     #[serde(default)]
     skills: BTreeMap<String, Policy>,
     limits: Option<Figures>,
+    /// Remote hosts whose expired worker heartbeats doctor reports as away.
+    intermittent_hosts: Option<Vec<String>>,
     /// The workers' forge user, from `install landing` alone.
     worker: Option<crate::worker::Worker>,
     /// The contract tree of the workers' build, in a Mac's build home.
@@ -322,6 +326,9 @@ pub struct Settings {
     pub includes: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Limits::is_default")]
     pub limits: Limits,
+    /// The public registration key each intermittent host was staged against.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub intermittent_hosts: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker: Option<crate::worker::Worker>,
     /// By worker, the digest of the contract tree that its settings name.
@@ -596,6 +603,65 @@ fn native_account(given: &toml::Table, now: Option<&toml::Value>) -> Result<Opti
 
 fn local_service<'a>(unit: &'a str, role: &'a str) -> &'a str {
     if role == "deploy-agent" { role } else { unit }
+}
+
+impl Program {
+    // A seat runs the build and test commands through the turn relay.
+    // Only the build home admits their services and credentials.
+    fn seat_command(&self, home: Role, role: &str, unit: &str) -> Result<bool> {
+        let command =
+            home == Role::Seat && role == unit && crate::requests::WORKERS.contains(&unit);
+        ensure!(
+            !command || self.settings.is_empty() && self.includes.is_empty(),
+            "stage takes the seat's {unit} command without service settings or changes"
+        );
+        Ok(command)
+    }
+}
+
+impl Stage {
+    // The plan applies these inputs to a fresh home. Stage keeps any existing
+    // figures that the new table does not name.
+    fn configure(&self, role: Role, settings: &mut Settings) -> Result<Option<toml::Value>> {
+        if let Some(limits) = self.limits {
+            settings.limits = limits.over(settings.limits, role)?;
+        }
+        if let Some(given) = self.build_home.clone() {
+            settings.build_home = given.over(settings.build_home.clone())?;
+        }
+        if let Some(hosts) = &self.intermittent_hosts {
+            ensure!(role == Role::Hub, "intermittent_hosts belongs on the hub");
+            let mut seen = std::collections::BTreeSet::new();
+            for host in hosts {
+                ensure!(
+                    is_host(host) && host != &self.host && seen.insert(host),
+                    "intermittent_hosts must name distinct remote hosts"
+                );
+            }
+        }
+        self.load.as_ref().map(load::Load::table).transpose()
+    }
+
+    fn fresh_inputs(&self, role: Role) -> Result<()> {
+        role.inputs(self)?;
+        self.check_endpoint()?;
+        self.configure(role, &mut Settings::default())?;
+        launch::manifest_inputs(&self.manifests)
+    }
+
+    fn check_endpoint(&self) -> Result<()> {
+        ensure!(
+            self.endpoint
+                .split_once("://")
+                .is_some_and(|(scheme, addr)| matches!(scheme, "nats" | "tls")
+                    && !addr.is_empty()
+                    && addr
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b".-:[]".contains(&c))),
+            "invalid hub endpoint"
+        );
+        Ok(())
+    }
 }
 
 impl Host {
@@ -912,8 +978,8 @@ impl Host {
         launch::interrupted(self, settings, &[]).map(drop)
     }
 
-    /// Root's guard watches the lock of these settings, and its helpers have fixed places. Once
-    /// they are there, a change of the settings leaves both.
+    /// Root's guard watches the lock of these settings, and its helpers and rights are for the
+    /// units that they name. Once they are there, a change of the settings leaves both.
     fn keeps_places(&self, settings: &toml::Table) -> Result<()> {
         let deploy = crate::hub::DEPLOY;
         if !mac::handed_over(self, deploy)? {
@@ -921,9 +987,16 @@ impl Host {
         }
         let new = toml::Table::from_iter([(deploy.to_owned(), settings.clone().into())]);
         let old = launch::reader_settings(self, deploy)?;
+        let (lock, services) = crate::mac_pairs::places(self, &new)?;
+        let (had, rolled) = crate::mac_pairs::places(self, &old)?;
         ensure!(
-            crate::mac_pairs::lock(self, &new)? == crate::mac_pairs::lock(self, &old)?,
+            lock == had,
             "agent.lock stays as it is: the guard that root installed watches it"
+        );
+        ensure!(
+            services == rolled,
+            "agent.units stays as it is ({rolled:?} and deploy, not {services:?}): root installed \
+             the helpers and rights of just these. Go back first (install mac-pairs, back)"
         );
         Ok(())
     }
@@ -1096,23 +1169,15 @@ impl Host {
                 && s.user == identity("id", "-un")?,
             "host or user mismatch"
         );
-        ensure!(
-            s.endpoint
-                .split_once("://")
-                .is_some_and(|(scheme, addr)| matches!(scheme, "nats" | "tls")
-                    && !addr.is_empty()
-                    && addr
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b".-:[]".contains(&c))),
-            "invalid hub endpoint"
-        );
+        s.check_endpoint()?;
         ensure!(
             !s.program.is_empty()
                 || !s.manifests.is_empty()
                 || s.limits.is_some_and(Figures::any)
                 || s.build_home.as_ref().is_some_and(|b| !b.is_default())
-                || s.load.is_some(),
-            "no reviewed programs, manifests, limits, load or build_home"
+                || s.load.is_some()
+                || s.intermittent_hosts.is_some(),
+            "no reviewed programs, manifests or install settings"
         );
         let mut settings = if self.tables.contains_key("install") {
             let old = self.settings()?;
@@ -1135,7 +1200,18 @@ impl Host {
                     == Some(&s.host),
                 "bootstrap host mismatch"
             );
-            self.audit_on(layout, &settings)?;
+            let (keys, _, _) = self.audit_on(layout, &settings)?;
+            if let Some(intermittent) = &s.intermittent_hosts {
+                settings.intermittent_hosts = intermittent
+                    .iter()
+                    .map(|host| {
+                        let key = keys
+                            .host_registration(host)
+                            .context("intermittent_hosts must name hosts registered on this hub")?;
+                        Ok((host.clone(), key))
+                    })
+                    .collect::<Result<_>>()?;
+            }
         }
         if let Some(policy) = s.landing.clone() {
             ensure!(
@@ -1146,15 +1222,8 @@ impl Host {
             crate::doctor::landing(&policy, &self.home)?;
             settings.landing = Some(policy);
         }
-        if let Some(limits) = s.limits {
-            settings.limits = limits.over(settings.limits, self.role)?;
-        }
-        if let Some(given) = s.build_home.clone() {
-            settings.build_home = given.over(settings.build_home)?;
-        }
-        // Without one the table that is there stays, as each save keeps every table.
-        if let Some(load) = &s.load {
-            self.tables.insert("load".into(), load.table()?);
+        if let Some(load) = s.configure(self.role, &mut settings)? {
+            self.tables.insert("load".into(), load);
         }
         if let Some(worker) = s.worker.clone() {
             ensure!(
@@ -1207,7 +1276,7 @@ impl Host {
         bundle.manifests(self, &s.manifests)?;
         bundle.reconcile(self, &settings)?;
         if self.role == Role::Hub {
-            bundle.operator(self, &s.endpoint)?;
+            bundle.operator(self, &settings)?;
         }
         let mut alone = vec![];
         for (role, input) in &s.program {
@@ -1233,6 +1302,15 @@ impl Host {
                 !unit.job.is_empty() && unit.platforms.iter().any(|p| p == platform()),
                 "unsupported program"
             );
+            if input.seat_command(self.role, role, name)? {
+                let group = if name == "builder" { "build" } else { "test" };
+                ensure!(
+                    unit.commands.iter().any(|c| c == group),
+                    "missing command group"
+                );
+                bundle.command(self, name, manifest, input)?;
+                continue;
+            }
             let service = account.is_some_and(|u| u.identity.is_some());
             let per_host = account.is_some_and(|u| u.per_host);
             self.role.takes(name, service, per_host)?;
@@ -1325,7 +1403,7 @@ impl Host {
                     self.issued_for(role)?;
                     self.keeps_places(&input.settings)?;
                 }
-                if self.role.builds() && name != "bridge" {
+                if self.role.builds() && crate::requests::WORKERS.contains(&name) {
                     let tree = contracts.as_ref().context("missing contract tree")?;
                     settings.contracts.insert(name.into(), tree.sha.clone());
                     let work = self.base.join(launch::work_root(name));
@@ -1470,7 +1548,7 @@ impl Host {
         }
         // cap alone holds what these services run, and only apply looks whether it does.
         if self.role == Role::Single && ready.replaces_command(self, "cap") {
-            for app in single_user::SERVICES {
+            for app in single_user::CAP_USERS {
                 ensure!(
                     stopped(self, app),
                     "{app} is not seen stopped. Before cap is replaced: install stop --single-user"
@@ -1481,7 +1559,7 @@ impl Host {
         let jobs: &[&str] = match self.role {
             // A person's own Mac has no queue: apply alone starts a service there.
             Role::Hub | Role::Single => &[],
-            Role::Seat => &["bridge", crate::hub::DEPLOY],
+            Role::Seat => &["bridge", crate::hub::DEPLOY, crate::hub::SCHEDULER],
             Role::Build => &crate::requests::WORKERS,
         };
         for app in jobs {

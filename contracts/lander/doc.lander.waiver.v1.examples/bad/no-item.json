@@ -1,0 +1,59 @@
+{
+  "request": "ov-20261227-001",
+  "by": "operator",
+  "reason": "the linux builder is away; build 20261227-050000-ab12cd ran by hand on this tree, and its record cannot be read",
+  "thread": "q-1a2b3c4d",
+  "members": [
+    {
+      "pr": 12,
+      "merge": "cccccccccccccccccccccccccccccccccccccccc",
+      "review": {
+        "revision": 31,
+        "rule": "ordinary",
+        "path": "one",
+        "stages": [
+          {
+            "stage": "final",
+            "seq": 4051,
+            "seat": {
+              "kind": "worker",
+              "role": "review",
+              "repo": "demo",
+              "issue": 7
+            },
+            "family": "gemini",
+            "model": "gemini-4-carbon",
+            "proof": "bridge",
+            "carry": "exact"
+          }
+        ]
+      }
+    },
+    {
+      "pr": 14,
+      "merge": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "review": {
+        "revision": 31,
+        "rule": "ordinary",
+        "path": "one",
+        "stages": [
+          {
+            "stage": "final",
+            "seq": 4063,
+            "seat": {
+              "kind": "worker",
+              "role": "review",
+              "repo": "demo",
+              "issue": 14
+            },
+            "family": "gemini",
+            "model": "gemini-4-carbon",
+            "proof": "bridge",
+            "carry": "exact"
+          }
+        ]
+      }
+    }
+  ],
+  "attempt": 1
+}

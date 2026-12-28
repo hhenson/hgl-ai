@@ -10,7 +10,7 @@ bin=$(mktemp -d)
 trap 'rm -rf "$bin"' EXIT
 for unit in cap tree checks cli roles seat-claude seat-codex seat-agy \
     rules state usage coordinator lander builder tester deploy notifier console forge \
-    release; do
+    release scheduler; do
     cargo build --quiet --locked --manifest-path "../$unit/Cargo.toml"
     # Two units name their program hgl-ai.
     for name in "hgl-ai-$unit" "$unit" hgl-ai; do
@@ -25,6 +25,9 @@ cp ../seat-agy/tests/stand-in/agy "$bin/agy"
 cp ../seat-agy/fixtures/agy-usage.json "$bin/usage.json"
 export HGL_V3_PROGRAMS="$bin"
 cargo test --locked --features integration \
-    --bin hgl-ai-install -- --ignored --nocapture the_real_services with_the_real_release
+    --test integration_engine -- --ignored --nocapture the_real_scheduler the_real_services with_the_real_release
 cargo test --locked --features integration \
     --test integration the_real_agy -- --ignored --nocapture
+cargo test --locked --features integration \
+    --test integration_engine a_worker_cannot_start_the_real_builder_or_tester_directly \
+    -- --ignored --nocapture

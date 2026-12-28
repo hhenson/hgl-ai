@@ -352,6 +352,9 @@ mod tests {
         let none = || -> Result<Vec<String>> { Ok(vec![]) };
         let why = super::hub("stop", control("is-active hgl-v3-rules.service"), none).unwrap_err();
         assert!(why.to_string().contains("rules uses the hub"));
+        let why =
+            super::hub("free", control("is-active hgl-v3-scheduler.service"), none).unwrap_err();
+        assert!(why.to_string().contains("scheduler uses the hub"));
         assert!(!calls.take().iter().any(|c| c.starts_with("stop")));
         // Nor while one with a login of its own does, or while that is not known.
         let console = || -> Result<Vec<String>> { Ok(vec!["console (the host's own)".into()]) };
@@ -462,6 +465,63 @@ mod tests {
         assert_eq!(wait_for(&Limits::default(), None), sec(90));
         assert_eq!(wait_for(&configured, None), sec(120));
         assert_eq!(wait_for(&configured, Some(sec(15))), sec(15));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_fleet_scheduler_has_one_key_and_one_health_route() -> Result<()> {
+        use futures::StreamExt as _;
+        use hgl_ai_kit::{hub::memory::MemoryHub, way};
+
+        let layout = hub::contracts()?;
+        let keys = hub::principals(&layout, &["one".into(), "two".into()])?;
+        let schedulers: Vec<_> = keys
+            .into_iter()
+            .filter(|(p, _)| p.starts_with("scheduler"))
+            .collect();
+        assert_eq!(
+            schedulers,
+            [("scheduler".to_owned(), "scheduler".to_owned())]
+        );
+        let (memory, _) = MemoryHub::scripted();
+        memory.unit("operator", "operator", false);
+        memory.unit("scheduler", "scheduler", false);
+        memory.only("req.scheduler.health", &["operator"]);
+        let operator = memory.connect("operator");
+        let scheduler = memory.connect("scheduler");
+        let mut requests = scheduler.requests("scheduler").await?;
+        let wait = Duration::from_secs(41);
+        let services = [("scheduler", crate::pair::single("scheduler"))];
+        let start = each_with(
+            || async { Ok(()) },
+            &operator,
+            &layout,
+            "one",
+            &services,
+            wait,
+            |args| {
+                assert!(matches!(
+                    args,
+                    ["is-enabled", "hgl-v3-scheduler.service"]
+                        | ["enable", "--now", "hgl-v3-scheduler.service"]
+                ));
+                Ok(String::new())
+            },
+        );
+        let answer = async {
+            let delivery = requests.next().await.unwrap().unwrap();
+            let req = delivery.message.as_ref().unwrap();
+            assert_eq!(req.env.kind, "req.scheduler.health");
+            assert_eq!(req.env.host, None);
+            assert_eq!(req.env.until, Some(operator.clock().now() + wait));
+            let report = way::health("scheduler", "1", &[Check::ok("lease", "active")]);
+            scheduler
+                .answer(req, way::Reply::value(report).body(&req.env.id))
+                .await
+                .unwrap();
+            delivery.ack().await.unwrap();
+        };
+        let (ended, ()) = tokio::join!(start, answer);
+        ended
     }
 
     #[tokio::test]

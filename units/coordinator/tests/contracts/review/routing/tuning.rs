@@ -38,19 +38,23 @@ async fn health_shows_the_values_in_force_and_what_was_refused() {
                     document_reads 64 (default 64), \
                     not_run_wait_seconds 60 (default 60), \
                     override_request_seconds 300 (default 300), \
-                    again_request_seconds 70 (default 70)";
+                    again_request_seconds 70 (default 70), \
+                    ready_linux_weight 1 (default 1), ready_macos_weight 1 (default 1)";
     let now = shown().await;
     assert_eq!((now.level, now.detail.as_str()), (Level::Ok, defaults));
 
-    file.set("history_reads = 8");
+    file.set("history_reads = 8\nready_linux_weight = 2\nready_macos_weight = 3");
     let now = shown().await;
-    let eight = defaults.replacen("64", "8", 1);
+    let eight = defaults
+        .replacen("64", "8", 1)
+        .replace("ready_linux_weight 1", "ready_linux_weight 2")
+        .replace("ready_macos_weight 1", "ready_macos_weight 3");
     assert_eq!((now.level, &now.detail), (Level::Ok, &eight));
 
     // The rest of a file with one bad value still applies.
     file.set("history_reads = 0\nescalation_bytes = 512");
     let now = shown().await;
-    let mixed = eight.replacen("1024", "512", 1);
+    let mixed = defaults.replacen("64", "8", 1).replacen("1024", "512", 1);
     assert_eq!(now.level, Level::Warn);
     assert_eq!(
         now.detail,
@@ -392,4 +396,31 @@ async fn a_long_review_escalation_is_cut_to_the_note_limit_and_names_its_decisio
     assert!(text.contains("cut here"), "{text}");
     assert!(answering.findings().is_empty());
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn ready_placement_uses_the_current_os_weights() {
+    let file = HostFile::new("ready-placement");
+    let (_p, _, ctx, mut request) = setup_route(19, true, false).await;
+    let d = file.start(service());
+    request.env.kind = "req.coordinator.ready-placement".into();
+    request.env.sender = "builder.linux".into();
+    request.env.v = 1;
+    let host = |label, platform, waiting| {
+        json!({
+            "host": label,
+            "platform": platform,
+            "build": {"slots": 4, "used": 0, "waiting": 0},
+            "test": {"slots": 3, "used": 0, "waiting": waiting}
+        })
+    };
+    request.body = json!({
+        "candidates": [host("linux", "linux", 0), host("mac", "macos", 1)]
+    });
+    let before = d.request(&ctx, &request).await;
+    assert_eq!(before.value, Some(json!({"host": "linux"})));
+
+    file.set("ready_macos_weight = 3");
+    let after = d.request(&ctx, &request).await;
+    assert_eq!(after.value, Some(json!({"host": "mac"})));
 }

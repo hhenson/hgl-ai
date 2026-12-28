@@ -17,6 +17,7 @@ mod proof;
 mod pull;
 mod question;
 mod raw_args;
+mod ready_placement;
 mod redact;
 mod refusal;
 mod review;

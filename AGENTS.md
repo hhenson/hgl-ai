@@ -1,32 +1,37 @@
-# Project rules
+<!-- hgl-ai:layer project hgl-ai; cap 8000; keeper architect -->
+# hgl-ai
 
-- Keep documents, issues, and reviews terse. Put open decisions in this
-  repository's issues.
-- Keep coordination primitives independent of single-host filesystem paths.
-- Report validation with its scope (unit tests vs live NATS JetStream).
-- Keep host details, credentials, and local paths out of tracked files.
-- Unit tests make no wall-clock assertions (hgl-ai#305): application-owned
-  deadlines (retry intervals, ack waits, barrier expiry, lease refresh, grace
-  periods) run on paused Tokio time (`start_paused`/`advance`) or an injected
-  clock; real-time and real-process cases live in the `integration-tests`
-  tier; condition waits use generous watchdogs, never tight deadlines.
-  The recipe's `test-time` step holds the ratchet on real time and real processes
-  in the unit tier (hgl-ai#1072): a new sleep, wall-clock read or process
-  start in unit-tier tests needs a baseline entry, and a count never rises.
-- Tests wait on events: no new sleep or polling loop in any tier, and no
-  time-out as the tested condition; a fixed time-out may only guard a hang
-  around an event wait (hgl-ai#1941, `docs/roles.md`). The `test-sleeps` step
-  (v3: the `test-sleeps` rule of `units/checks`) counts all three, hang guards
-  included; a count rises only by an `exception:` with its reason.
-- Farm code is Rust (hgl-ai#1444). Python, Ruby and Perl prototypes go in
-  `scratch-prototypes/`; the `structure` recipe step refuses those files
-  anywhere else, and any farm reference to that directory.
+## Writing
 
-- Work slots remain occupied until landing, including review-clean and gate or
-  landing waits. Only fixes for a current general or specific landing blocker may
-  exceed caps, with the concrete reason recorded (owner 2026-12-15; issue #2268).
-- Stack PRs on Ready in delivery order and resolve conflicts early. Keep exact-head
-  reviews and exact-tree gates valid; do not treat a clean review as a free slot.
-- If integration requires fundamental rework, remove the item from the landing
-  stack until corrected and Ready again. Retain its work slot; restack successors,
-  block dependent items and refresh affected review/gate evidence (issue #2268).
+- Keep documents, issues and reviews terse. [FND-8]
+- Open decisions go into this repository's issues. [FND-10]
+- No host details, credentials or local paths in a tracked file. [design/v3/2-architecture.md, units/README.md]
+- Report a validation with its scope: unit tests, or live NATS JetStream. [WRK-38, skill/SKILL.md]
+
+## Code
+
+- A primitive of the coordination does not depend on the file system paths of one host. [docs/design.md, design/v3/README.md]
+- The tooling stays generic. Repositories, hosts, forges, publish targets and labels come from configuration, never from code. [WRK-30, docs/design.md]
+- Code that runs on the farm is Rust, unless there is a good reason. [WRK-42, hgl-ai#1444]
+- A prototype in Python, Ruby or Perl goes into `scratch-prototypes/`, and nothing of the farm uses that directory. [hgl-ai#1444]
+- The recipe step `structure` refuses such a file anywhere else, and a link to that directory. It searches v2's code and recipes and all shell scripts for a use of it, but not the rest of `units/` and `kit/`, nor the root `recipe.toml`: there only a review finds one. [units/README.md, crates/ci/src/scripts.rs]
+- A Python script that needs tests before it can be trusted is a code smell. If it cannot be validated at once, it is probably too large. [WRK-42]
+- An example of a published contract is never changed. A version that proves wrong gets the next number. [contracts/README.md, design/v3/3-contracts.md]
+
+## Tests
+
+- A unit test asserts nothing on the wall clock. A deadline of the application, such as a retry interval, an ack wait, a barrier's expiry, a lease's refresh or a grace period, runs on paused Tokio time (`start_paused`, `advance`) or on an injected clock. [hgl-ai#305]
+- The unit tier gains no sleep, wall-clock read or process start. In v2 the step `test-time` holds the count: a new one needs an entry in the baseline, and a count never rises. In v3 `test-time` and `test-sleeps` compare with the base of the change, and an approved exception is marked `// test-time: exception: <why>`. [hgl-ai#1072, hgl-ai#5409, units/checks/README.md]
+- A test waits for an event. No tier gains a sleep or a polling loop, and no time-out is the tested condition. A fixed time-out only guards a hang around the wait for an event, and it is generous, never tight. [hgl-ai#1941, docs/roles.md]
+- `test-sleeps` counts sleeps, polling loops and time-outs, the guards against a hang included. In v2 it is a recipe step, in v3 a rule of `units/checks`. A count rises only by an `exception:` with its reason. [hgl-ai#3250, units/checks/README.md]
+- A test that needs real time or a real process goes into the periodic integration tier, outside the merge gate. It runs nightly, for a release and when somebody asks for it. Here this replaces the path-gated tier of the core layer. [docs/testing-plan.md, hgl-ai#1942, hgl-ai#5807]
+- In v3 that tier is a unit's `integration/` with its `integration.toml`. The kit has no such recipe: its tests are behind its `integration` feature. In v2 the tier is the `integration-tests` feature. [units/README.md, hgl-ai#6372]
+- In v3 `checks units` refuses a process, a server or a connection in a unit's unit tests. An exception is a row in `ci/v3-tier-exceptions.tsv`, added before the unit changes. [units/README.md]
+
+## Slots and the stack
+
+- A task holds its work slot until it has landed, also with a clean review and while it waits for the gate or the landing. [ROLE-26, hgl-ai#2268]
+- Only a fix for what blocks landings now, all of them or one, may exceed a cap. Its concrete reason is recorded. [ROLE-26, hgl-ai#2268]
+- On Ready a pull request joins the stack in the order of delivery, and its conflicts are resolved early. [WRK-8, hgl-ai#2268]
+- Where the merge shows that a change needs rework at its root, it leaves the stack until it is corrected and Ready again, and keeps its slot. Its successors are stacked again, and what depends on it is blocked. [WRK-9, hgl-ai#2268]
+- A change in the stack keeps a review of its exact head and a gate of its exact tree. When the stack changes, those that this affects are renewed. A review may carry instead, where ROLE-11 allows it; a gate never does. [WRK-8, WRK-9, ROLE-11, docs/roles.md]

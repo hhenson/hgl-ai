@@ -192,18 +192,23 @@ fn status_at(row: &Value, s: &Summary, width: usize, shown: usize) -> String {
     if let Some(by) = text(&row["replaced"]["by"]) {
         let _ = writeln!(o, "  replaced by test run {by}");
     }
-    body(
-        &mut o,
-        s,
-        row["steps"].as_array().map(Vec::as_slice),
-        width,
-        shown,
-    );
+    let fetch = &row["fetching"];
+    if s.status == BuildStatus::Running
+        && let (Some(file), Some(files)) = (fetch["file"].as_u64(), fetch["files"].as_u64())
+    {
+        let _ = write!(o, "  fetching artifact {file} of {files}");
+        if let (Some(done), Some(size)) = (fetch["bytes"].as_u64(), fetch["size"].as_u64()) {
+            let _ = write!(o, ", {done} of {size} bytes");
+        }
+        o.push('\n');
+    }
+    body(&mut o, s, Some(row), width, shown);
     o
 }
 
 /// All that follows the first line.
-fn body(o: &mut String, s: &Summary, rows: Option<&[Value]>, width: usize, shown: usize) {
+fn body(o: &mut String, s: &Summary, row: Option<&Value>, width: usize, shown: usize) {
+    let rows = row.and_then(|r| r["steps"].as_array());
     if let Some(rev) = s.recipe_rev {
         let _ = write!(o, "  imported recipe r{rev}");
         if let Some(sha) = &s.checkout_sha {
@@ -249,14 +254,39 @@ fn body(o: &mut String, s: &Summary, rows: Option<&[Value]>, width: usize, shown
     if let Some(n) = s.queue_position.filter(|_| s.status == BuildStatus::Queued) {
         let _ = writeln!(o, "  position {n} in the queue of {}", s.host);
     }
-    if let Some(r) = &s.reason {
+    if let Some(wait) = row.and_then(|r| r["handover"].as_str()) {
+        let _ = writeln!(o, "  standby {wait}");
+    } else if let Some(r) = &s.reason {
         let _ = writeln!(o, "  {}", cut(r, width));
     }
-    for (name, jobs) in &s.held_jobs {
-        let _ = writeln!(o, "  {} holds {jobs} jobs", cut(name, 100));
-    }
-    for (name, jobs) in &s.waiting_jobs {
-        let _ = writeln!(o, "  waiting: step {} asks for {jobs} jobs", cut(name, 60));
+    if let Some(wait) = &s.admission {
+        let reason = match wait.reason.as_str() {
+            "backfill" => "an earlier step",
+            "memory-pool" => "memory in the pool",
+            "mem-available" => "available host memory",
+            _ => "step admission",
+        };
+        let _ = write!(
+            o,
+            "  waiting: step {} waits for {reason} (needs {}, pool {}",
+            cut(&wait.step, 60),
+            size(wait.request_bytes),
+            size(wait.pool_bytes)
+        );
+        if let Some(bytes) = wait.pool_free_bytes {
+            let _ = write!(o, ", {} left in pool", size(bytes));
+        }
+        if let Some(bytes) = wait.available_bytes {
+            let _ = write!(o, ", {} available on host", size(bytes));
+        }
+        if let Some(bytes) = wait.ahead_bytes {
+            let _ = write!(o, ", earlier request {}", size(bytes));
+        }
+        o.push_str(")\n");
+    } else {
+        for name in s.waiting_jobs.keys() {
+            let _ = writeln!(o, "  waiting: step {} waits for admission", cut(name, 60));
+        }
     }
     if !s.steps.is_empty() {
         let (passed, failed, skipped) = step_counts(s);
@@ -593,6 +623,9 @@ pub fn resources(rows: &[Value]) -> String {
             .as_f64()
             .map_or_else(|| "-".into(), |n| format!("{n:.2}"));
         let mut notes = Vec::new();
+        if let Some(reason) = row["reason"].as_str() {
+            notes.push(reason.to_owned());
+        }
         let refused = &row["refused"];
         if !refused.is_null() {
             notes.push(format!(
@@ -718,16 +751,36 @@ mod status_text {
     }
 
     #[test]
+    fn fetching_shows_both_counts_only_during_the_run() {
+        let mut row = json!({"status":"running","steps":[],"fetching":{
+            "file":2,"files":3,"bytes":65536,"size":90000}});
+        assert!(text(row.clone(), None).contains("fetching artifact 2 of 3, 65536 of 90000 bytes"));
+        row["status"] = "not-run".into();
+        assert!(!text(row, None).contains("fetching"));
+    }
+
+    #[test]
     fn a_running_run_counts_the_step_that_runs() {
         let t = text(
             json!({"status": "running", "wall_ms": 61_000, "steps": [
                 {"name": "unit", "status": "pass", "wall_ms": 8000},
-                {"name": "contract", "status": "running", "jobs": 8}], "waiting_jobs": {"suite": 12}, "held_jobs": {"peer/compile": 8}}),
+                {"name": "contract", "status": "running", "jobs": 8}], "waiting_jobs": {"suite": 12}, "held_jobs": {"peer/compile": 8},
+                "admission":{"step":"suite","reason":"mem-available","request_bytes":8589934592u64,
+                    "pool_bytes":17179869184u64,"pool_free_bytes":2147483648u64,"available_bytes":1073741824}}),
             None,
         );
         assert!(t.starts_with(&format!("{HEAD}RUNNING in 61s\n")), "{t}");
-        assert!(t.contains("peer/compile holds 8 jobs"), "{t}");
-        assert!(t.contains("waiting: step suite asks for 12 jobs"), "{t}");
+        assert!(!t.contains("peer/compile"), "{t}");
+        assert!(
+            t.contains(&format!(
+                "step suite waits for available host memory (needs {}, pool {}, {} left in pool, {} available on host)",
+                size(8 << 30),
+                size(16 << 30),
+                size(2 << 30),
+                size(1 << 30)
+            )),
+            "{t}"
+        );
         assert!(t.contains("jobs 8"), "{t}");
         let steps = "  steps: 1 passed, 0 failed, 0 skipped, 1 running\n";
         assert!(t.contains(steps), "{t}");

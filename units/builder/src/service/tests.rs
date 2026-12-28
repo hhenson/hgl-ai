@@ -153,7 +153,7 @@ async fn a_waiting_follower_leaves_a_queued_leader_at_a_stop_and_keeps_a_running
         let follower = record(THIRD, "running");
         let (cancel, shutdown) = (Cancel::default(), Cancel::default());
         let free = async { Ok(()) };
-        let waiting = admit_while(h.as_ref(), &follower, CLAIM, &cancel, &shutdown, free);
+        let waiting = admit_while(None, h.as_ref(), &follower, CLAIM, &cancel, &shutdown, free);
         tokio::pin!(waiting);
         assert!(waiting.as_mut().now_or_never().is_none());
         shutdown.cancel();
@@ -176,6 +176,49 @@ pub(super) async fn worker(root: &std::path::Path) -> Worker {
     .unwrap();
     cfg.script = Some(Default::default());
     Worker::new(Lane::new(cfg).await.unwrap())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_leader_keeps_priority_until_its_last_gate_leaves() {
+    for keep in [true, false] {
+        let (_, h) = hub();
+        let root = tempfile::tempdir().unwrap();
+        let worker = worker(root.path()).await;
+        worker.slots.resize(1, BTreeMap::new());
+        let busy = worker.slots.acquire().await.unwrap();
+        let ready = record(FIRST, "queued");
+        h.doc_create(CLAIM, json!({"id":FIRST})).await.unwrap();
+        h.doc_create(&key(FIRST), ready.clone()).await.unwrap();
+        let cancel = Cancel::default();
+        let other = record(SECOND, "queued");
+        let mut earlier = Box::pin(worker.slots.for_build(&other, &cancel));
+        let mut leader = Box::pin(worker.slots.for_build(&ready, &cancel));
+        assert!(earlier.as_mut().now_or_never().is_none());
+        assert!(leader.as_mut().now_or_never().is_none());
+        let mut gate = record(THIRD, "running");
+        gate["purpose"] = "gate".into();
+        let extra = worker.attach_gate(FIRST);
+        let mut waiting = Box::pin(admit_while(
+            Some(&worker),
+            h.as_ref(),
+            &gate,
+            CLAIM,
+            &cancel,
+            &worker.shutdown,
+            async { Ok(()) },
+        ));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        drop(extra);
+        let _live = keep.then_some(waiting);
+        drop(busy);
+        let (first, mut second) = if keep {
+            (leader, earlier)
+        } else {
+            (earlier, leader)
+        };
+        assert!(second.as_mut().now_or_never().is_none());
+        first.now_or_never().unwrap().unwrap();
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -433,6 +476,32 @@ async fn a_build_ending_while_waiting_drops_its_admission_report() {
     let ended = get(h.as_ref(), FIRST).await.unwrap().value;
     assert_eq!(ended["status"], "not-run");
     assert!(ended.get("admission").is_none(), "{ended}");
+}
+
+/// hgl-ai#6271, review 15010: a follower has the answer of its leader when a stop comes.
+#[tokio::test(start_paused = true)]
+async fn only_a_build_that_ends_as_passed_keeps_the_reason_of_an_unsaved_cache() {
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    for stopped in [false, true] {
+        let (_, h) = hub();
+        let row = record(SECOND, "running");
+        h.doc_create(&key(SECOND), row.clone()).await.unwrap();
+        let running = get(h.as_ref(), SECOND).await.unwrap();
+        let mut leader: Summary = serde_json::from_value(record(FIRST, "pass")).unwrap();
+        leader.cxx_cache_unsaved = Some("no space".into());
+        let own = serde_json::from_value(row).unwrap();
+        let answer = admit::answer(own, &leader, ReuseKind::Attached, h.clock().now());
+        let cancel = Cancel::default();
+        if stopped {
+            cancel.cancel();
+        }
+        let done = worker.complete(h.as_ref(), running, answer, &cancel);
+        done.await.unwrap();
+        let ended = get(h.as_ref(), SECOND).await.unwrap().value;
+        assert_eq!(ended["status"] == "pass", !stopped, "{ended}");
+        assert_eq!(ended.get("cxx_cache_unsaved").is_none(), stopped, "{ended}");
+    }
 }
 
 /// hgl-ai#3028, item 1
@@ -738,15 +807,12 @@ async fn an_activation_during_a_main_build_leaves_its_end_answerable() {
     build["purpose"] = "artifact".into();
     build["head"] = "1".repeat(40).into();
     h.doc_create(&key(FIRST), build).await.unwrap();
-    // The build is held just after it took the main tree.
+    // The build is held just after it took its turn.
     let gate = memory.gate(&format!("wrote:{}", key(FIRST)));
     worker.dispatch(h.clone(), FIRST.into());
     gate.reached().await;
-    let error = way(activate.clone())
-        .now_or_never()
-        .expect("the activation waits for the build")
-        .unwrap_err();
-    assert!(error.to_string().contains("main tree"), "{error}");
+    let done = way(activate.clone()).await.unwrap();
+    assert_eq!(done.after, Some(json!({"repo":"hgl-ai","unit":"demo"})));
     let end = way(json!({"way":"end","item":{"id":FIRST},"reason":"stop"}));
     let (ended, ()) = tokio::join!(end, async { gate.open() });
     let ended = ended.unwrap().after.unwrap();
@@ -814,10 +880,18 @@ async fn a_follower_yields_its_tree_before_the_fresh_build_starts() {
     let cancel = Cancel::default();
     let (released, observed) = tokio::sync::oneshot::channel();
     let running = Cancel::default();
-    let follower = admit_while(h.as_ref(), &waiting, CLAIM, &cancel, &running, async {
-        released.send(()).unwrap();
-        Ok(())
-    });
+    let follower = admit_while(
+        None,
+        h.as_ref(),
+        &waiting,
+        CLAIM,
+        &cancel,
+        &running,
+        async {
+            released.send(()).unwrap();
+            Ok(())
+        },
+    );
     let fresh = async {
         observed.await.unwrap();
         h.doc_create(&key(SECOND), record(SECOND, "pass"))
@@ -853,10 +927,18 @@ async fn a_handover_leaves_a_follower_of_unstarted_work_to_the_successor() {
                 shutdown.cancel();
             }
             let mut released = false;
-            let waiting = admit_while(h.as_ref(), &follower, CLAIM, &cancel, &shutdown, async {
-                released = true;
-                Ok(())
-            });
+            let waiting = admit_while(
+                None,
+                h.as_ref(),
+                &follower,
+                CLAIM,
+                &cancel,
+                &shutdown,
+                async {
+                    released = true;
+                    Ok(())
+                },
+            );
             let answer = {
                 tokio::pin!(waiting);
                 if !early {
@@ -881,9 +963,15 @@ async fn a_handover_still_gives_a_follower_its_running_leaders_result() {
         .unwrap();
     let follower = record(SECOND, "running");
     let (cancel, shutdown) = (Cancel::default(), Cancel::default());
-    let waiting = admit_while(h.as_ref(), &follower, CLAIM, &cancel, &shutdown, async {
-        Ok(())
-    });
+    let waiting = admit_while(
+        None,
+        h.as_ref(),
+        &follower,
+        CLAIM,
+        &cancel,
+        &shutdown,
+        async { Ok(()) },
+    );
     tokio::pin!(waiting);
     assert!(waiting.as_mut().now_or_never().is_none());
     shutdown.cancel();
@@ -1138,11 +1226,17 @@ async fn a_gate_whose_checkout_is_in_use_holds_up_no_other_build() {
     let places = queue::Places::new(2);
     let end = Cancel::default();
     let task = |n: u64| Some(("demo".to_owned(), n));
-    let first = places.both(1, Turn::Yields, task(1), &end).await.unwrap();
+    let first = places
+        .both(1, Turn::of("ready"), task(1), &end)
+        .await
+        .unwrap();
     let mut gate = Box::pin(places.both(2, Turn::Gate, task(1), &end));
     assert!(gate.as_mut().now_or_never().is_none());
     assert!(places.asked().now_or_never().is_some());
-    let other = places.both(3, Turn::Yields, task(2), &end).await.unwrap();
+    let other = places
+        .both(3, Turn::of("ready"), task(2), &end)
+        .await
+        .unwrap();
     drop(other);
     drop(first);
     assert!(gate.await.is_ok());
@@ -1154,9 +1248,12 @@ async fn a_gate_whose_checkout_is_in_use_moves_no_other_build() {
     let places = queue::Places::new(2);
     let end = Cancel::default();
     let task = |n: u64| Some(("demo".to_owned(), n));
-    let running = places.both(1, Turn::Yields, task(1), &end).await.unwrap();
+    let running = places
+        .both(1, Turn::of("ready"), task(1), &end)
+        .await
+        .unwrap();
     let busy = places.acquire().await.unwrap();
-    let mut iterate = Box::pin(places.both(2, Turn::Yields, task(2), &end));
+    let mut iterate = Box::pin(places.both(2, Turn::of("iterate"), task(2), &end));
     let mut artifact = Box::pin(places.both(3, Turn::Asked, None, &end));
     let mut gate = Box::pin(places.both(4, Turn::Gate, task(1), &end));
     assert!(iterate.as_mut().now_or_never().is_none());
@@ -1166,12 +1263,13 @@ async fn a_gate_whose_checkout_is_in_use_moves_no_other_build() {
     assert!(gate.as_mut().now_or_never().is_none());
     assert!(artifact.as_mut().now_or_never().is_none());
     let started = iterate.await.unwrap();
-    // The artifact build asked before the gate, which does not pass it.
+    // As soon as its checkout is free the gate passes even the earlier artifact.
     drop(running);
+    assert!(artifact.as_mut().now_or_never().is_none());
+    let gate = gate.await.unwrap();
     drop(started);
-    assert!(gate.as_mut().now_or_never().is_none());
     assert!(artifact.await.is_ok());
-    assert!(gate.await.is_ok());
+    drop(gate);
 }
 
 /// hgl-ai#3139: a gate goes first only among the builds that wait for its checkout.
@@ -1185,11 +1283,12 @@ async fn a_gate_that_waits_for_a_checkout_is_shown_before_the_builds_of_its_task
     let end = Cancel::default();
     let task = |n: u64| Some(("demo".to_owned(), n));
     let mut running = Vec::new();
-    for (asked, tree) in [(1, task(1)), (2, None), (3, task(2))] {
+    let unit = queue::tree(&json!({"purpose":"artifact","repo":"demo","unit":"demo"}));
+    for (asked, tree) in [(1, task(1)), (2, unit), (3, task(2))] {
         let build = worker.slots.both(asked, Turn::Asked, tree, &end);
         running.push(build.await.unwrap());
     }
-    // An artifact build takes the checkout of main.
+    // The artifact waits for the earlier build of its unit.
     let asked = [
         (FIRST, "iterate", 1),
         (SECOND, "artifact", 9),
@@ -1228,15 +1327,16 @@ async fn a_gate_that_waits_for_a_checkout_is_shown_before_the_builds_of_its_task
 }
 
 #[tokio::test(start_paused = true)]
-async fn mains_checkout_is_lent_only_while_no_build_has_it_or_waits_for_it() {
+async fn a_second_activation_does_not_overtake_a_build_waiting_on_the_first() {
     let places = queue::Places::new(1);
     let end = Cancel::default();
-    let lent = places.try_main().unwrap();
-    assert!(places.try_main().is_none());
-    let mut waits = Box::pin(places.both(4, Turn::Asked, None, &end));
+    let lent = places.try_activation().unwrap();
+    assert!(places.try_activation().is_none());
+    let row = json!({"id":FIRST,"purpose":"ready","issue":12,"repo":"demo"});
+    let mut waits = Box::pin(places.for_build(&row, &end));
     assert!(waits.as_mut().now_or_never().is_none());
     drop(lent);
-    assert!(places.try_main().is_none());
+    let _second = places.try_activation().unwrap();
     assert!(waits.await.is_ok());
 }
 
@@ -1361,7 +1461,12 @@ async fn log_read(
         "req.builder.log"
     };
     let reply = worker
-        .local_read(h, kind, &json!({"id":FIRST,"step":step,"bytes":bytes}))
+        .local_read(
+            h,
+            kind,
+            &json!({"id":FIRST,"step":step,"bytes":bytes}),
+            false,
+        )
         .await?;
     Ok(STANDARD.decode(reply.value.unwrap()["data"].as_str().unwrap())?)
 }
@@ -1378,6 +1483,7 @@ async fn default_log_skips_pack_and_bounds_expanding_redactions() {
             h.as_ref(),
             "req.builder.log",
             &json!({"id":FIRST,"step":null}),
+            false,
         )
         .await
         .unwrap();
@@ -1406,6 +1512,98 @@ async fn log_ranges_are_bounded() {
             64 << 10
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_local_tester_can_opt_in_to_a_file() {
+    use std::os::unix::fs::MetadataExt;
+    let memory = MemoryHub::scripted().0;
+    memory.rights(&crate::rights(true));
+    let h = memory.connect("builder.host-a");
+    let root = tempfile::tempdir().unwrap();
+    let builder = root.path().canonicalize().unwrap();
+    let worker = log_fixture(&builder, &h, b"").await;
+    let file = builder.join("artifacts").join(FIRST).join("check/report");
+    let mut ask = message(&json!({"id":FIRST,"step":"artifacts/check/report","bytes":"0-999999"}));
+    ask.env.kind = "req.builder.artifact".into();
+    ask.env.host = Some("host-a".into());
+    ask.env.sender = "tester.host-a".into();
+    let read = async |m: &Message| worker.read(&h, m).await.unwrap().value.unwrap();
+    assert_eq!(read(&ask).await["data"], STANDARD.encode("report"));
+    ask.body["local"] = true.into();
+    let offer = read(&ask).await;
+    let meta = file.metadata().unwrap();
+    assert_eq!(
+        offer,
+        json!({"path":file,"size":6,
+        "mode":meta.mode() & 0o777,"dev":meta.dev(),"ino":meta.ino()})
+    );
+    for sender in ["tester.host-b", "operator", "tester", "deploy.host-a"] {
+        ask.env.sender = sender.into();
+        let v = read(&ask).await;
+        assert!(v.get("path").is_none());
+        assert_eq!(v["data"], STANDARD.encode("report"));
+    }
+    std::fs::write(&file, vec![1; 600_000]).unwrap();
+    for (large, size) in [(false, 64 << 10), (true, 512 << 10)] {
+        ask.body["large"] = large.into();
+        let data = read(&ask).await;
+        assert_eq!(
+            STANDARD
+                .decode(data["data"].as_str().unwrap())
+                .unwrap()
+                .len(),
+            size
+        );
+    }
+    ask.env.sender = "tester.host-a".into();
+    std::fs::write(&file, b"").unwrap();
+    ask.body["bytes"] = "0-65536".into();
+    let first = read(&ask).await;
+    assert_eq!(first["path"], json!(file));
+    assert_eq!(first["size"], 0);
+    ask.body["bytes"] = "65536-131072".into();
+    let later = read(&ask).await;
+    assert!(later.get("path").is_none());
+    assert_eq!(later["data"], "");
+    assert_eq!(later["size"], 0);
+    ask.body["bytes"] = "0-65536".into();
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(root.path().join("logs").join(FIRST).join("check.log"), file)
+        .unwrap();
+    assert!(worker.read(&h, &ask).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn artifact_reads_walk_from_the_configured_root() {
+    let (_, h) = hub();
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let root = base.join("builder");
+    let worker = log_fixture(&base.join("builder/"), h.as_ref(), b"").await;
+    let ask = json!({"id":FIRST,"step":"artifacts/check/report","bytes":"0-3","local":true});
+    let read = |local| worker.local_read(h.as_ref(), "req.builder.artifact", &ask, local);
+    let artifacts = root.join("artifacts");
+    let build = artifacts.join(FIRST);
+    let check = build.join("check");
+    let moved = dir.path().join("moved");
+    for path in [&artifacts, &build, &check, &root] {
+        std::fs::rename(path, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, path).unwrap();
+        for local in [true, false] {
+            assert!(read(local).await.is_err(), "{path:?}, local={local}");
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::rename(&moved, path).unwrap();
+    }
+
+    // An alias above the configured root still permits the normal byte
+    // read, but must never turn into a canonicalized offer.
+    std::fs::rename(&base, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &base).unwrap();
+    let reply = read(true).await.unwrap().value.unwrap();
+    assert!(reply.get("path").is_none());
+    assert_eq!(reply["data"], STANDARD.encode("rep"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1796,6 +1994,7 @@ async fn a_whole_repositorys_ready_answers_a_gate_with_its_plan() {
     let mut proof = record(FIRST, "pass");
     proof["unit"] = "repository".into();
     proof["ready_key"] = k.into();
+    proof["compared"] = main.clone().into();
     h.doc_create(&key(FIRST), proof).await.unwrap();
     for (full, answers) in [(false, true), (true, false)] {
         let mut gate = record(SECOND, "running");
@@ -1804,6 +2003,22 @@ async fn a_whole_repositorys_ready_answers_a_gate_with_its_plan() {
         let answer = w.ready_gate(h.as_ref(), &gate).await.unwrap();
         assert_eq!(answer.is_some(), answers);
     }
+
+    let mut gate = record(SECOND, "running");
+    gate["base"] = main.clone().into();
+    gate["asked"] = json!({"request":{"body":ask("repository", false.into())}});
+    let original = get(h.as_ref(), FIRST).await.unwrap();
+    let mut alias = original.value.clone();
+    alias["id"] = THIRD.into();
+    alias["reused"] = json!({"from":FIRST,"host":"host-a","how":"pass"});
+    let mut stale = original.value;
+    stale["ready_key"] = Value::Null;
+    stale["compared"] = "c".repeat(40).into();
+    h.doc_update(&key(FIRST), stale, original.revision)
+        .await
+        .unwrap();
+    h.doc_create(&key(THIRD), alias).await.unwrap();
+    assert!(w.ready_gate(h.as_ref(), &gate).await.unwrap().is_none());
 }
 
 /// hgl-ai#2913: a Ready pass stored before base markers bound Ready reuse
@@ -1829,24 +2044,25 @@ async fn a_ready_pass_from_before_the_base_policy_answers_no_gate() {
     gate["asked"] = json!({"request":{"body":
         {"repo":"demo","unit":"demo","head":head,"base":main,"purpose":"gate"}}});
     std::fs::create_dir_all(root.path().join("artifacts").join(FIRST)).unwrap();
+    let (_, h) = hub();
+    let h = h.as_ref();
+    let name = key(FIRST);
     for (stored, answers) in [(old, false), (old_pins, false), (current.clone(), true)] {
-        let (_, h) = hub();
         let mut proof = record(FIRST, "pass");
         proof["ready_key"] = stored.into();
-        h.doc_create(&key(FIRST), proof).await.unwrap();
-        let answer = w.ready_gate(h.as_ref(), &gate).await.unwrap();
+        owner::replace(h, &name, proof).await.unwrap();
+        let answer = w.ready_gate(h, &gate).await.unwrap();
         assert_eq!(answer.is_some(), answers);
     }
     // Older Ready passes could reuse an iterate build under the same fingerprint.
-    let (_, h) = hub();
     let mut test = record(FIRST, "pass");
     test["purpose"] = "iterate".into();
-    h.doc_create(&key(FIRST), test).await.unwrap();
+    owner::replace(h, &name, test).await.unwrap();
     let mut proof = record(THIRD, "pass");
     proof["ready_key"] = current.into();
     proof["reused"] = json!({"from":FIRST,"host":"host-a","how":"pass"});
     h.doc_create(&key(THIRD), proof).await.unwrap();
-    assert!(w.ready_gate(h.as_ref(), &gate).await.unwrap().is_none());
+    assert!(w.ready_gate(h, &gate).await.unwrap().is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1879,7 +2095,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let (worker, task) = start(&h).await;
     let shown = watch.next().await.unwrap();
     let first = json!({"reread":"30s","kept_retry":"3600s","owner_retry":"30s","build_limit":"0s","fetch_main":"600s","remote_grace":"10s",
-        "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","rules_retry":"30s",
+        "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","absent_for":"2700s","rules_retry":"30s",
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","artifact_copy":"60s",
         "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s"});
     assert_eq!(shown, json!({ "in_force": first }));
@@ -1896,7 +2112,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     clock.advance(chrono::Duration::seconds(30));
     let shown = watch.next().await.unwrap();
     let good = json!({"reread":"30s","kept_retry":"30s","owner_retry":"30s","build_limit":"2400s","fetch_main":"600s","remote_grace":"10s",
-        "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","rules_retry":"30s",
+        "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","absent_for":"2700s","rules_retry":"30s",
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","artifact_copy":"60s",
         "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s"});
     assert_eq!(shown, json!({ "in_force": good }));

@@ -357,13 +357,18 @@ impl Gate<'_> {
         platform: &str,
     ) -> Result<Result<(Work, DispatchPass), BTreeMap<String, String>>> {
         let mut refused = BTreeMap::new();
-        for verdict in self.events("tester", "evt.tester.verdict").rev() {
-            let Some(built) = self
-                .events("builder", "evt.builder.built")
-                .find(|b| b.body["id"] == verdict.body["build"])
-            else {
-                continue;
-            };
+        // A replacement builder can state the same build ID. An older statement
+        // that disagrees with the durable record must not hide the current one.
+        let pairs = self
+            .events("tester", "evt.tester.verdict")
+            .rev()
+            .flat_map(|verdict| {
+                self.events("builder", "evt.builder.built")
+                    .rev()
+                    .filter(move |built| built.body["id"] == verdict.body["build"])
+                    .map(move |built| (built, verdict))
+            });
+        for (built, verdict) in pairs {
             let id = built.body["id"].as_str().unwrap_or_default().to_owned();
             // The builder alone can name the recipe it holds from main. Its
             // statement and its record have to agree on it.
@@ -597,6 +602,8 @@ impl Gate<'_> {
                 None
             };
             let matches = |b: &&Value| owned != Some(false) && b["id"] == id;
+            // Completion and handoff compete for the same revision before publication.
+            // A peer may report either service's saved not-run (README, #6385).
             if let Some(b) = self
                 .statements("builder", "evt.builder.not_run")
                 .find(matches)
@@ -1401,8 +1408,13 @@ mod tests {
     /// hgl-ai#3325: the hub keeps the first answer to an id for a day.
     #[tokio::test]
     async fn a_request_that_the_builder_did_not_take_is_sent_under_another_id() -> Result<()> {
-        let (hub, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
-        let hub = hub.connect("lander");
+        use futures::StreamExt;
+        use hgl_ai_kit::{Answer, Reply, State as Said};
+
+        let (memory, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        memory.unit("builder", "builder", true);
+        memory.only("req.builder.run", &["lander"]);
+        let hub = memory.connect("lander");
         let ask: LandAsk = serde_json::from_value(json!({"repo":"demo","pr":34,"issue":12,
             "head":"a".repeat(40),"asked_at":"20261218T000000Z","request":"land-1",
             "revision":1}))?;
@@ -1460,6 +1472,188 @@ mod tests {
             panic!("not under way");
         };
         assert_eq!(request.body["id"], json!(id));
+
+        let (env, body) = (*request).clone().stamp("lander", hub.clock().as_ref());
+        let mut row = body.clone();
+        row["asked"] = json!({"request":{"env":env,"body":body}});
+        row["host"] = json!("build-a");
+        row["status"] = json!("queued");
+        let key = format!("{BUILD}.{id}");
+        let revision = memory
+            .connect("builder.build-a")
+            .doc_create(&key, row.clone())
+            .await?;
+        row["host"] = json!("build-b");
+        row["moved"] = json!([{"from":"build-a","at":"20261218T000100Z"}]);
+        let replacement = memory.connect("builder.build-b");
+        let revision = replacement.doc_update(&key, row.clone(), revision).await?;
+
+        // A restarted reader has no remembered acceptance to fall back on.
+        let State::Unheard(recovered) = state(&Asked::new()).await? else {
+            panic!("the restarted gate did not recover the accepted build");
+        };
+        assert_eq!(recovered.id, request.id);
+        assert_eq!(recovered.body, request.body);
+
+        let mut requests = replacement.requests("builder").await?;
+        let accept = async {
+            let delivery = requests.next().await.context("missing replay")??;
+            let replay = delivery
+                .message
+                .as_ref()
+                .map_err(|bad| anyhow::anyhow!("invalid replay: {}", bad.reason))?;
+            assert_eq!(Some(&replay.env.id), request.id.as_ref());
+            assert_eq!(replay.body, request.body);
+            let mut reply = Reply::accepted();
+            reply.value = Some(json!({"id":replay.body["id"]}));
+            replacement
+                .answer(replay, reply.body(&replay.env.id))
+                .await?;
+            delivery.ack().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let until = hub.clock().now() + chrono::Duration::seconds(30);
+        let (answer, ()) = tokio::try_join!(
+            async {
+                hub.request(*recovered, until)
+                    .await
+                    .map_err(anyhow::Error::from)
+            },
+            accept
+        )?;
+        let Answer::Reply(reply) = answer else {
+            panic!("the replacement did not answer the replay");
+        };
+        assert_eq!(reply.env.sender, "builder.build-b");
+        let (of, reply) = Reply::of(&reply.body).context("invalid replay reply")?;
+        assert_eq!(Some(of.as_str()), request.id.as_deref());
+        assert_eq!(reply.state, Said::Accepted);
+        assert_eq!(reply.value, Some(json!({"id":id})));
+        let accepted = Asked::from([(of, (ask.request.clone(), Told::Accepted))]);
+        assert!(matches!(state(&accepted).await?, State::Building(work) if work == id));
+
+        row["status"] = json!("pass");
+        replacement.doc_update(&key, row.clone(), revision).await?;
+        let sent = replacement
+            .publish(Draft::new("evt.builder.built", row).about(ask.about()))
+            .await?;
+        let built = hub
+            .read_at(&sent.place)
+            .await?
+            .context("missing completion")?;
+        let gate = Gate {
+            ask: &ask,
+            staged: &staged,
+            unit: "tree",
+            test_recipe: 1,
+            change: None,
+            originals: &[&built],
+            after: 0,
+            asked: &accepted,
+            past: None,
+            recorded: None,
+        };
+        assert!(
+            matches!(gate.state(&hub, "linux-x86_64").await?, State::Testing(work) if work == id)
+        );
+
+        let ids = recorded_for(&hub, &ask).await?;
+        let known = (&[][..], &ids);
+        let pair = ("tree", "linux-x86_64");
+        assert!(started_on(&hub, known, &ask, &staged.main, pair, 0).await?);
+        let moved_main = "e".repeat(40);
+        assert!(!started_on(&hub, known, &ask, &moved_main, pair, 0).await?);
+        let newer_head = LandAsk {
+            head: "f".repeat(40),
+            ..ask.clone()
+        };
+        assert!(!started_on(&hub, known, &newer_head, &staged.main, pair, 0).await?);
+        Ok(())
+    }
+
+    fn staged_ask() -> Result<(LandAsk, Staged)> {
+        let ask: LandAsk = serde_json::from_value(json!({"repo":"demo","pr":34,"issue":12,
+            "head":"a".repeat(40),"asked_at":"20261218T000000Z","request":"land-1",
+            "revision":1}))?;
+        let staged = Staged {
+            pr: 34,
+            main: "b".repeat(40),
+            head: ask.head.clone(),
+            tree: "c".repeat(40),
+            merge: "d".repeat(40),
+        };
+        Ok((ask, staged))
+    }
+
+    fn empty_tree_gate<'a>(ask: &'a LandAsk, staged: &'a Staged, asked: &'a Asked) -> Gate<'a> {
+        Gate {
+            ask,
+            staged,
+            unit: "tree",
+            test_recipe: 1,
+            change: None,
+            originals: &[],
+            after: 0,
+            asked,
+            past: None,
+            recorded: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_peer_can_report_not_run_for_an_absent_host() -> Result<()> {
+        let (ask, staged) = staged_ask()?;
+        for what in ["build", "tests"] {
+            let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+            for unit in ["builder", "tester"] {
+                memory.unit(unit, unit, true);
+            }
+            let hub = memory.connect("lander");
+            let asked = Asked::new();
+            let mut gate = empty_tree_gate(&ask, &staged, &asked);
+            let platform = "linux-x86_64";
+            let mut build = gate.request(&staged.main, platform, "")?.body;
+            let id = build["id"].as_str().unwrap().to_owned();
+            build["host"] = json!("build-a");
+            let builder = memory.connect("builder.build-a");
+            if what == "build" {
+                build["status"] = json!("not-run");
+                build["reason"] = json!("host fault");
+            } else {
+                build["status"] = json!("pass");
+            }
+            builder
+                .doc_create(&format!("{BUILD}.{id}"), build.clone())
+                .await?;
+            let mut events = Vec::new();
+            let (peer, kind, row) = if what == "build" {
+                ("builder.build-b", "evt.builder.not_run", build)
+            } else {
+                let sent = builder
+                    .publish(Draft::new("evt.builder.built", build))
+                    .await?;
+                events.push(hub.read_at(&sent.place).await?.unwrap());
+                let run = "20261218-000000-cccccc";
+                let row = json!({"id":run,"build":id,"host":"test-a",
+                    "status":"not-run","reason":"host fault"});
+                memory
+                    .connect("tester.test-b")
+                    .doc_create(&format!("{RUN}.{run}"), row.clone())
+                    .await?;
+                ("tester.test-b", "evt.tester.not_run", row)
+            };
+            let sent = memory.connect(peer).publish(Draft::new(kind, row)).await?;
+            events.push(hub.read_at(&sent.place).await?.unwrap());
+            let originals = events.iter().collect::<Vec<_>>();
+            gate.originals = &originals;
+            let error = gate.state(&hub, platform).await.err().unwrap();
+            assert!(ends_ask(&error));
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("{what} not run: host fault"))
+            );
+        }
         Ok(())
     }
 
@@ -1481,29 +1675,9 @@ mod tests {
             for unit in ["builder", "tester"] {
                 hub.unit(unit, unit, hosts);
             }
-            let ask: LandAsk = serde_json::from_value(json!({"repo":"demo","pr":34,"issue":12,
-                "head":"a".repeat(40),"asked_at":"20261218T000000Z","request":"land-1",
-                "revision":1}))?;
-            let staged = Staged {
-                pr: 34,
-                main: "b".repeat(40),
-                head: ask.head.clone(),
-                tree: "c".repeat(40),
-                merge: "d".repeat(40),
-            };
+            let (ask, staged) = staged_ask()?;
             let asked = Asked::new();
-            let mut gate = Gate {
-                ask: &ask,
-                staged: &staged,
-                unit: "tree",
-                test_recipe: 1,
-                change: None,
-                originals: &[],
-                after: 0,
-                asked: &asked,
-                past: None,
-                recorded: None,
-            };
+            let mut gate = empty_tree_gate(&ask, &staged, &asked);
             let State::Open(first) = gate.state(&hub.connect("lander"), "linux-x86_64").await?
             else {
                 panic!("no request");

@@ -44,6 +44,10 @@ pub struct Waits {
     /// builder's value and not their own.
     #[serde(with = "text")]
     pub alive_for: Duration,
+    /// How long another builder may give no sign of life, counted from the end of its last
+    /// one, before this one takes over the builds that it had. 0: never.
+    #[serde(with = "text")]
+    pub absent_for: Duration,
     /// Before the rules document is watched again after its watch ended, and between two
     /// tries to show the step figures in force.
     #[serde(with = "text")]
@@ -91,6 +95,8 @@ impl Default for Waits {
             // does not move work. An orderly stop withdraws the sign, so then a claim that
             // is not submitted moves at once, or ends as not run if no other builder is up.
             alive_for: Duration::from_secs(120),
+            // As v2's `sleep_grace`: a laptop that is closed for a while keeps its builds.
+            absent_for: Duration::from_secs(45 * 60),
             rules_retry: Duration::from_secs(30),
             result_retry: Duration::from_secs(15),
             reply_kept: Duration::from_secs(30),
@@ -120,6 +126,7 @@ impl Waits {
                 "cap_grace" => &mut waits.cap_grace,
                 "alive_every" => &mut waits.alive_every,
                 "alive_for" => &mut waits.alive_for,
+                "absent_for" => &mut waits.absent_for,
                 "rules_retry" => &mut waits.rules_retry,
                 "result_retry" => &mut waits.result_retry,
                 "reply_kept" => &mut waits.reply_kept,
@@ -156,8 +163,11 @@ impl Waits {
         within("remote_grace", self.remote_grace, 6, 20)?;
         within("step_output", self.step_output, 1, 60)?;
         // cap uses its own grace once for the command and once for what that left.
-        let cap = 2 * crate::cap::CapSpec::DEFAULT_KILL_AFTER.as_secs();
-        within("cap_grace", self.cap_grace, cap + 1, 300)?;
+        #[cfg(unix)]
+        {
+            let cap = 2 * crate::cap::CapSpec::DEFAULT_KILL_AFTER.as_secs();
+            within("cap_grace", self.cap_grace, cap + 1, 300)?;
+        }
         within("rules_retry", self.rules_retry, 1, 3600)?;
         within("result_retry", self.result_retry, 1, 3600)?;
         within("reply_kept", self.reply_kept, 1, 3600)?;
@@ -166,6 +176,7 @@ impl Waits {
         within("artifact_retry", self.artifact_retry, 1, 60)?;
         within("fault_known", self.fault_known, 3600, 90 * 86400)?;
         within("standby_return", self.standby_return, 1, 300)?;
+        within("absent_for", self.absent_for, 0, 7 * 86400)?;
         within("alive_every", self.alive_every, 1, 1800)?;
         // One sign may be late or lost.
         let two = 2 * self.alive_every.as_secs();
@@ -216,7 +227,7 @@ impl Live {
     }
 
     /// Also waits that a table may not have.
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     pub(crate) fn set(&self, in_force: Waits) {
         self.shown.send_modify(|shown| shown.in_force = in_force);
     }
@@ -301,7 +312,15 @@ impl Live {
     }
 }
 
-#[cfg(test)]
+/// Track host-file changes without publishing the owner's waits document.
+pub(crate) async fn follow_waits(clock: &dyn Clock, waits: &Live) {
+    loop {
+        waits.pause(clock, |w| w.reread).await;
+        waits.reread();
+    }
+}
+
+#[cfg(all(unix, test))]
 mod tests {
     use super::*;
     use futures::FutureExt as _;
@@ -373,6 +392,10 @@ mod tests {
             (
                 "[builder.waits]\nstandby_return = '0s'\n",
                 "waits.standby_return is not from 1s to 300s",
+            ),
+            (
+                "[builder.waits]\nabsent_for = '8d'\n",
+                "waits.absent_for is not from 0s to 604800s",
             ),
             (
                 "[builder.waits]\nalive_every = '70s'\n",

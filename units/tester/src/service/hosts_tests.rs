@@ -226,6 +226,29 @@ async fn a_request_bound_before_it_was_passed_on_is_the_same_request() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn service_failure_ends_a_registered_run_before_its_first_poll() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    let ready = two.example("doc.tester.run.v2", "ready-worker.json");
+    let run = plan::repeat(h.as_ref(), "test-a", OLD, &ready);
+    h.doc_create(&key(OLD), run).await.unwrap();
+
+    // On this single-thread runtime start registers the job and returns
+    // without yielding again. Fail before the service opens, with no
+    // graceful stop or override to settle the job.
+    let w = &tester.jobs;
+    w.start(h.clone()).await.unwrap();
+    assert_eq!(w.at_work(), [OLD]);
+    w.shutdown().await;
+
+    let saved = get(h.as_ref(), OLD).await.unwrap().value;
+    assert_eq!(saved["status"], "not-run");
+    assert_eq!(saved["not_run_cause"], "ended");
+    assert_eq!(saved["published"], true);
+    assert!(w.at_work().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_the_owner_ends_replaces_or_finishes_a_run() {
     let mut two = Two::new();
     let (h, tester) = two.tester("test-a", linux(), &[("test-b", linux())]);
@@ -444,6 +467,59 @@ async fn a_verdict_of_a_tester_that_is_gone_is_replaced_where_its_artifacts_run(
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_gate_attaching_here_or_on_a_peer_promotes_the_waiting_leader() {
+    for local in [true, false] {
+        let mut two = Two::new();
+        let mine = "20261219-090000-00000b";
+        let claim = "doc.tester.admit.work";
+        for (id, purpose, host) in [
+            (OLD, "ready", "test-a"),
+            (mine, "gate", if local { "test-a" } else { "test-b" }),
+        ] {
+            two.row(id, host, &linux(), |r| {
+                r["fingerprint"] = claim.into();
+                r["status"] = "queued".into();
+                r["purpose"] = purpose.into();
+                r["kind"] = "release".into();
+            })
+            .await;
+        }
+        let (h, leader) = two.tester("test-a", linux(), &[]);
+        let (peer, other) = two.tester("test-b", linux(), &[]);
+        h.doc_create(claim, json!({"id":OLD})).await.unwrap();
+        let run = get(h.as_ref(), mine).await.unwrap().value;
+        let ready = get(h.as_ref(), OLD).await.unwrap().value;
+        let worker = &leader.jobs;
+        let _first = worker.enter("ordinary");
+        let turn = worker.enter(OLD);
+        let cancel = Cancel::default();
+        let (bus, follower) = if local {
+            (&h, worker)
+        } else {
+            (&peer, &other.jobs)
+        };
+        let waits = admission::admit(follower, bus.as_ref(), &run, claim, &cancel);
+        tokio::pin!(waits);
+        let mut rows = h.doc_watch(&key(mine)).await.unwrap();
+        loop {
+            tokio::select! {
+                outcome = &mut waits => panic!("expected attachment, got {outcome:?}"),
+                row = rows.next() => {
+                    if row.unwrap().unwrap().value["reason"].as_str().is_some_and(|s| s.contains(OLD)) {
+                        break;
+                    }
+                }
+            }
+        }
+        if !local {
+            admission::follow_gate(worker, h.as_ref(), OLD, &ready).await;
+        }
+        assert_eq!(worker.line.borrow().of(OLD, "test-a", 1).unwrap().0, 1);
+        turn.acquire(&cancel).await.unwrap();
+    }
+}
+
 /// `fresh` commits the new run in the record of the old one. If its tester is gone before
 /// it queues that run, each later run of the build waits for one that has no record.
 #[tokio::test(start_paused = true)]
@@ -474,7 +550,7 @@ async fn a_run_that_was_promised_and_never_queued_is_ended_and_the_next_goes_on(
     h.doc_create(claim, json!({"id":OLD})).await.unwrap();
     let run = get(h.as_ref(), mine).await.unwrap().value;
     let cancel = Cancel::default();
-    let waits = admission::admit(h.as_ref(), &run, claim, &cancel);
+    let waits = admission::admit(&tester.jobs, h.as_ref(), &run, claim, &cancel);
     tokio::pin!(waits);
     let mut rows = h.doc_watch(&key(mine)).await.unwrap();
     let mut said = String::new();
@@ -535,7 +611,7 @@ async fn an_attempt_that_lost_to_a_tester_that_is_back_changes_nothing() {
         assert!(run["replaced"].is_null() && run["ended_by"].is_null());
         assert_eq!(run["status"] == "running", way == "end");
         // Its reservation is given back.
-        assert!(tester.jobs.intake.lock().await.is_empty());
+        assert!(tester.jobs.intake.lock().await.reserved.is_empty());
     }
 }
 
@@ -614,6 +690,249 @@ async fn the_log_of_a_run_is_gone_only_with_the_life_of_its_task() {
     closing::open_again(h.as_ref(), &t, 8).await.unwrap();
     assert!(!answers(OLD).await);
     assert!(answers(former).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_reads_published_runs_once_and_landing_only_visits_its_own_task() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    let other = "20261218-172241-4b5c6d";
+    let peer = "20261218-172242-4b5c6d";
+    let rows = [
+        (OLD, "test-a", 12),
+        (other, "test-a", 13),
+        (peer, "test-b", 12),
+    ];
+    for (id, host, issue) in rows {
+        two.row(id, host, &linux(), |r| {
+            r["purpose"] = "gate".into();
+            r["about"]["issue"] = issue.into();
+        })
+        .await;
+    }
+    let cut = crate::cut::Cut::new(h.clone());
+    cut.fail_read_after(&key(other), 1);
+    tester.jobs.start(cut.clone()).await.unwrap();
+    tester.jobs.finish_discovery().await;
+    let mut close = two.example("evt.coordinator.decision.v2", "assign.json");
+    close["env"]["about"] = json!({"repo":"hgl-ai","issue":12});
+    close["body"]["action"] = "landed".into();
+    let close = message(&close);
+    cut.exhaust_next_listing(PREFIX);
+    tester.jobs.handle(cut.as_ref(), &close).await.unwrap();
+    assert_eq!(get(h.as_ref(), OLD).await.unwrap().value["gone"], true);
+    for id in [other, peer] {
+        assert_ne!(get(h.as_ref(), id).await.unwrap().value["gone"], true);
+    }
+    assert!(cut.doc_get(&key(other)).await.is_err());
+    assert!(cut.doc_keys(PREFIX).await.is_err());
+    // A repeated decision has no work left, even if its old row cannot be read.
+    cut.fail_next_read(&key(OLD));
+    tester.jobs.handle(cut.as_ref(), &close).await.unwrap();
+    assert!(cut.doc_get(&key(OLD)).await.is_err());
+    tester.jobs.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restored_fetch_cannot_dispatch_during_the_closure_write() -> Result<()> {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    let w = &tester.jobs;
+    let old = two.example("doc.tester.run.v1", "ready-from-built.json");
+    let mut run = plan::repeat(h.as_ref(), "test-a", OLD, &old);
+    run["about"] = json!({"repo":"hgl-ai","issue":12});
+    run["status"] = "running".into();
+    run["taking"] = true.into();
+    let task = task(&run).unwrap();
+    let name = key(OLD);
+    h.doc_create(&name, run).await?;
+    let marker = w.return_marker(OLD);
+    std::fs::create_dir_all(marker.parent().unwrap())?;
+    std::fs::write(&marker, b"")?;
+    let restore = two.p.hub.gate(&format!("put:{name}"));
+    w.start(h.clone()).await?;
+    restore.reached().await;
+    assert!(w.intake.try_lock().is_ok());
+    let mut rows = h.doc_watch(&name).await?;
+    assert_eq!(rows.next().await.unwrap()?.value["status"], "running");
+
+    let tombstone = closing::closed(&task);
+    let fence = two.p.hub.gate(&format!("create:{tombstone}"));
+    let mut decision = two.example("evt.coordinator.decision.v2", "assign.json");
+    decision["env"]["about"] = task;
+    decision["body"]["action"] = "closed".into();
+    let close = message(&decision);
+    let closing = w.handle(h.as_ref(), &close);
+    tokio::pin!(closing);
+    tokio::select! {
+        _ = fence.reached() => {}
+        result = &mut closing => panic!("closure missed the fence: {result:?}"),
+    }
+    // Closure has already cancelled the jobs in its snapshot. The return
+    // can commit, but the job must not start before the tombstone exists.
+    restore.open();
+    assert_eq!(rows.next().await.unwrap()?.value["status"], "queued");
+    assert!(w.at_work().is_empty());
+    assert!(marker.exists());
+    fence.open();
+    closing.await?;
+    w.drained().await;
+    let ended = get(h.as_ref(), OLD).await?.value;
+    assert_eq!(ended["status"], "not-run");
+    assert_eq!(ended["gone"], true);
+    assert!(!marker.exists());
+    w.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn closure_finds_a_recovered_run_before_its_create_reply_arrives() -> Result<()> {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    let w = &tester.jobs;
+    w.start(h.clone()).await?;
+    w.finish_discovery().await;
+
+    let old = two.example("doc.tester.run.v1", "ready-from-built.json");
+    let mut run = plan::repeat(h.as_ref(), "test-a", OLD, &old);
+    run["about"] = json!({"repo":"hgl-ai","issue":12});
+    let t = task(&run).unwrap();
+    let binding = "doc.tester.request.recovered";
+    let saved = json!({"id":OLD,"submission":run});
+    h.doc_create(binding, saved).await?;
+    let cut = crate::cut::Cut::new(h.clone());
+    let reply = cut.hold_create_reply(&key(OLD));
+    let mut writes = h.doc_watch(&key(OLD)).await?;
+    let known = BTreeSet::new();
+    let restore = w.restore_binding(cut.as_ref(), binding, &known, None);
+    tokio::pin!(restore);
+    tokio::select! {
+        result = &mut restore => panic!("create was not held: {result:?}"),
+        row = writes.next() => assert_eq!(row.unwrap()?.value["status"], "queued"),
+    }
+    let ended = close_pending_run(&two, w, &cut, &t).await?;
+    reply.send(()).unwrap();
+    assert_eq!(restore.await?, Some(()));
+    check_closed_run(w, h.as_ref(), ended).await
+}
+
+async fn close_pending_run(
+    two: &Two,
+    w: &Worker,
+    cut: &crate::cut::Cut,
+    t: &Value,
+) -> Result<Value> {
+    assert!(w.intake.try_lock().is_ok());
+    let mut close = two.example("evt.coordinator.decision.v2", "assign.json");
+    close["env"]["about"] = t.clone();
+    close["body"]["action"] = "closed".into();
+    cut.exhaust_next_listing(PREFIX);
+    w.handle(cut, &message(&close)).await?;
+    let ended = get(cut, OLD).await?.value;
+    assert_eq!(ended["status"], "not-run");
+    assert_eq!(ended["closed"], true);
+    assert_eq!(ended["gone"], true);
+    closing::open_again(cut, t, 2).await?;
+    Ok(ended)
+}
+
+async fn check_closed_run(w: &Worker, h: &dyn Hub, ended: Value) -> Result<()> {
+    assert!(w.at_work().is_empty());
+    assert_eq!(get(h, OLD).await?.value, ended);
+    let intake = w.intake.lock().await;
+    assert!(intake.creating.is_empty());
+    assert!(intake.by_task.as_ref().unwrap().is_empty());
+    drop(intake);
+    w.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn closure_finds_a_transfer_before_its_reply_even_if_the_watch_stops() -> Result<()> {
+    for (before_write, lost) in [(true, false), (false, false), (false, true)] {
+        let mut two = Two::new();
+        let (h, tester) = two.tester("test-a", linux(), &[("test-b", linux())]);
+        let w = &tester.jobs;
+        let mut run = interrupted(&two, &h);
+        run["about"] = json!({"repo":"hgl-ai","issue":12});
+        let t = task(&run).unwrap();
+        let name = key(OLD);
+        h.doc_create(&name, run).await?;
+        two.p.clock.advance(chrono::Duration::seconds(300));
+        let write = before_write.then(|| two.p.hub.gate(&format!("put:{name}")));
+        let reply = two.p.hub.gate(&format!("wrote:{name}"));
+        w.start(h.clone()).await?;
+        w.finish_discovery().await;
+        let cut = crate::cut::Cut::new(h.clone());
+        let close = close_pending_run(&two, w, &cut, &t);
+        tokio::pin!(close);
+        if let Some(write) = write {
+            write.reached().await;
+            // The old owner's row is visible but cannot settle the transfer.
+            assert!(futures::poll!(&mut close).is_pending());
+            write.open();
+        }
+        reply.reached().await;
+        assert_eq!(get(h.as_ref(), OLD).await?.value["host"], "test-a");
+        let queue = w.queues.get(OLD.into());
+        if lost {
+            let watch = w.rescue.lock().unwrap().take().unwrap();
+            watch.abort();
+            assert!(watch.await.unwrap_err().is_cancelled());
+        }
+        let ended = close.await?;
+        reply.open();
+        // The writer releases this permit only after it handles the reply.
+        drop(queue.acquire().await?);
+        check_closed_run(w, h.as_ref(), ended).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn closure_reconciles_a_failed_create_without_claiming_another_tasks_row() -> Result<()> {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    let w = &tester.jobs;
+    w.start(h.clone()).await?;
+    w.finish_discovery().await;
+    let old = two.example("doc.tester.run.v1", "ready-from-built.json");
+    let mut run = plan::repeat(h.as_ref(), "test-a", OLD, &old);
+    run["about"] = json!({"issue":12});
+    let mut close = two.example("evt.coordinator.decision.v2", "assign.json");
+    close["env"]["about"] = task(&run).unwrap();
+    close["body"]["action"] = "closed".into();
+    let other = "20261218-172241-4b5c6d";
+    for id in [OLD, other] {
+        run["id"] = id.into();
+        two.p.hub.cut(&key(id), 0);
+        assert!(w.queue(h.as_ref(), run.clone(), false).await.is_err());
+    }
+    // Only one id acquired a row, for another task.
+    two.row(other, "test-a", &linux(), |r| {
+        r["about"]["issue"] = 13.into();
+    })
+    .await;
+    w.handle(h.as_ref(), &message(&close)).await?;
+    assert!(h.doc_get(&key(OLD)).await?.is_none());
+    assert_ne!(get(h.as_ref(), other).await?.value["gone"], true);
+    assert!(w.intake.lock().await.creating.is_empty());
+    w.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shared_record_accepts_only_one_write_at_a_revision() {
+    let mut two = Two::new();
+    let (h, _tester) = two.tester("test-a", linux(), &[]);
+    two.row(OLD, "test-a", &linux(), |_| {}).await;
+    let cut = crate::cut::Cut::new(h.clone());
+    cut.compete(&key(OLD), 0, |r| r["freed"] = true.into());
+    publish::mark(cut.as_ref(), OLD, "closed").await.unwrap();
+    assert!(cut.competed());
+    let saved = get(h.as_ref(), OLD).await.unwrap().value;
+    assert_eq!(saved["freed"], true);
+    assert_eq!(saved["closed"], true);
 }
 
 /// hgl-ai#4642: the closure was skipped, the task was given out again, and then the
@@ -892,7 +1211,7 @@ async fn a_stopped_preferred_peer_cannot_own_an_unclaimed_event() {
     let (h, tester) = two.tester("test-a", linux(), &[("test-b", linux())]);
     let (peer, other) = two.tester("test-b", linux(), &[("test-a", linux())]);
     peer_sign(peer.as_ref()).await;
-    let held = tester.jobs.enter("held", None);
+    let held = tester.jobs.enter("held");
     held.acquire(&Cancel::default()).await.unwrap();
     let m = message(&two.example("evt.builder.built.v2", "gate-test-plan.json"));
     let id = next_id(&m, m.body["id"].as_str().unwrap());
@@ -916,7 +1235,7 @@ async fn the_free_peer_claims_the_night_and_keeps_it_on_replay() {
     let (h, tester) = two.tester("test-a", linux(), &[("test-b", linux())]);
     let (peer, other) = two.tester("test-b", linux(), &[("test-a", linux())]);
     peer_sign(peer.as_ref()).await;
-    let held = tester.jobs.enter("held", None);
+    let held = tester.jobs.enter("held");
     held.acquire(&Cancel::default()).await.unwrap();
     let mut tick = two.example("evt.scheduler.tick.v1", "slot.json");
     tick["body"]["schedule"] = "nightly".into();
@@ -977,7 +1296,7 @@ async fn a_silent_leader_leaves_the_free_peer_next_in_line() {
     c.doc_create("doc.tester.alive.test-c", json!({"at":at,"every_s":60}))
         .await
         .unwrap();
-    let held = full.jobs.enter("held", None);
+    let held = full.jobs.enter("held");
     held.acquire(&Cancel::default()).await.unwrap();
     a.doc_create("doc.tester.alive.test-a", json!({"at":at,"every_s":60}))
         .await
@@ -1029,4 +1348,426 @@ async fn startup_resumes_a_nightly_claim_interrupted_before_selection() {
     assert_eq!(saved.value["state"], "queued");
     assert_eq!(saved.value["runs"], json!([]));
     restart.jobs.shutdown().await;
+}
+
+fn interrupted(two: &Two, h: &Bus) -> Value {
+    let old = two.example("doc.tester.run.v1", "ready-from-built.json");
+    let mut r = plan::repeat(h.as_ref(), "test-b", OLD, &old);
+    r["retry_of"] = old["id"].clone();
+    r["retry_request"] = "retry-1".into();
+    r["automatic_retry"] = true.into();
+    r["status"] = "running".into();
+    r["starting"] = true.into();
+    r["sent_start"] = true.into();
+    r["taking"] = true.into();
+    r["fetching"] = json!({"file":1,"files":2});
+    r["steps"] = json!([{"name":"unit","status":"running"}]);
+    r
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_beat_resets_grace_and_only_a_configured_compatible_peer_can_take_over() {
+    let mut two = Two::new();
+    let peers = [("test-b", linux())];
+    let (a, tester) = two.tester("test-a", linux(), &peers);
+    let (c, other) = two.tester("test-c", mac(), &peers);
+    let (d, unknown) = two.tester("test-d", linux(), &[]);
+    let name = key(OLD);
+    let mut r = interrupted(&two, &a);
+    r["status"] = "queued".into();
+    let rev = a.doc_create(&name, r).await.unwrap();
+    peer_sign(a.as_ref()).await;
+    let sign = "doc.tester.alive.test-b";
+    let beat = a.doc_get(sign).await.unwrap().unwrap();
+    let advance = |s| two.p.clock.advance(chrono::Duration::seconds(s));
+    advance(479);
+    tester.jobs.rescue_one(a.as_ref(), &name).await.unwrap();
+    assert_eq!(get(a.as_ref(), OLD).await.unwrap().revision, rev);
+    // Reuse the old local timestamp. The hub dates this beat anew.
+    a.doc_update(sign, beat.value, beat.revision).await.unwrap();
+    advance(479);
+    tester.jobs.rescue_one(a.as_ref(), &name).await.unwrap();
+    advance(1);
+    other.jobs.rescue_one(c.as_ref(), &name).await.unwrap();
+    unknown.jobs.rescue_one(d.as_ref(), &name).await.unwrap();
+    assert_eq!(get(a.as_ref(), OLD).await.unwrap().revision, rev);
+    tester.jobs.rescue_one(a.as_ref(), &name).await.unwrap();
+    assert_eq!(get(a.as_ref(), OLD).await.unwrap().value["host"], "test-a");
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_rescuer_wins_and_a_late_result_cannot_follow_the_run_back_home() {
+    let mut two = Two::new();
+    let peers = [("test-b", linux())];
+    let (a, first) = two.tester("test-a", linux(), &peers);
+    let (c, second) = two.tester("test-c", linux(), &peers);
+    let (b, former) = two.tester("test-b", linux(), &[("test-c", linux())]);
+    let name = key(OLD);
+    let mut r = interrupted(&two, &b);
+    r["about"] = json!({"repo":"hgl-ai","issue":12});
+    let mut pass: Summary = serde_json::from_value(r.clone()).unwrap();
+    pass.status = BuildStatus::Pass;
+    let old_dir = former.jobs.lane.take(&r).unwrap();
+    crate::store::write_final(&old_dir, &pass).unwrap();
+    let rev = b.doc_create(&name, r.clone()).await.unwrap();
+    two.p.clock.advance(chrono::Duration::seconds(300));
+    let write = two.p.hub.gate(&format!("put:{name}"));
+    let (lost, ()) = tokio::join!(first.jobs.rescue_one(a.as_ref(), &name), async {
+        write.reached().await;
+        assert!(!first.jobs.intake.lock().await.creating.is_empty());
+        second.jobs.rescue_one(c.as_ref(), &name).await.unwrap();
+        write.open();
+    });
+    lost.unwrap();
+    assert!(first.jobs.intake.lock().await.creating.is_empty());
+    let won = get(b.as_ref(), OLD).await.unwrap();
+    assert_eq!(won.value["host"], "test-c");
+    assert_eq!(won.value["claims"][0]["revision"], json!(rev));
+    assert_eq!(won.value["claims"][0]["state"], "running");
+    assert_eq!(won.value["status"], "queued");
+    assert_eq!(won.value["steps"], json!([]));
+    assert!(won.value["taking"].is_null());
+    assert!(won.value["fetching"].is_null());
+    for k in [
+        "id",
+        "asked",
+        "retry_of",
+        "retry_request",
+        "automatic_retry",
+        "sent_start",
+    ] {
+        assert_eq!(won.value[k], r[k]);
+    }
+    let late = Ok(pass);
+    former.jobs.finish(b.as_ref(), OLD, &late).await.unwrap();
+    assert_eq!(get(b.as_ref(), OLD).await.unwrap().revision, won.revision);
+    two.p.clock.advance(chrono::Duration::seconds(300));
+    former.jobs.rescue_one(b.as_ref(), &name).await.unwrap();
+    let back = get(b.as_ref(), OLD).await.unwrap();
+    assert_eq!(rescue::claim(&back.value), ("test-b", 2));
+    former.jobs.finish(b.as_ref(), OLD, &late).await.unwrap();
+    assert_eq!(get(b.as_ref(), OLD).await.unwrap().revision, back.revision);
+    assert!(two.p.hub.stored().is_empty());
+    let mut running = back.value;
+    running["status"] = "running".into();
+    running["taking"] = true.into();
+    assert!(former.jobs.lane.saved_result(&running).unwrap().is_none());
+    assert_ne!(former.jobs.lane.take(&running).unwrap(), old_dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_after_transfer_observes_the_lander_stop_before_running() {
+    let mut two = Two::new();
+    let peers = [("test-b", linux())];
+    let (h, first) = two.tester("test-a", linux(), &peers);
+    let name = key(OLD);
+    let r = interrupted(&two, &h);
+    let build = field(&r, "build").unwrap().to_owned();
+    h.doc_create(&name, r).await.unwrap();
+    two.p.clock.advance(chrono::Duration::seconds(300));
+    first.jobs.rescue_one(h.as_ref(), &name).await.unwrap();
+    let reason = "ended: the gate failed on linux-x86_64";
+    two.p
+        .connect("lander")
+        .doc_create(
+            &format!("doc.lander.cancel.{build}"),
+            json!({"id":build,"reason":reason}),
+        )
+        .await
+        .unwrap();
+    let (_, restart) = two.tester("test-a", linux(), &peers);
+    let activate = restart.jobs.prepare(h.clone()).await.unwrap();
+    assert!(restart.jobs.at_work().is_empty());
+    assert!(restart.jobs.rescue.lock().unwrap().is_none());
+    let before = get(h.as_ref(), OLD).await.unwrap().value;
+    assert_eq!(before["status"], "queued");
+    activate();
+    assert!(restart.jobs.rescue.lock().unwrap().is_some());
+    restart.jobs.drained().await;
+    let done = get(h.as_ref(), OLD).await.unwrap().value;
+    assert_eq!(done["host"], "test-a");
+    assert_eq!(done["status"], "not-run");
+    assert_eq!(done["reason"], reason);
+    assert!(done["taking"].is_null());
+    restart.jobs.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wake_without_another_tick_resumes_the_saved_nightly_selection() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[("test-b", linux())]);
+    let name = format!("doc.tester.nightly.tick.{}", linux());
+    let plan = json!({"host":"test-b","tick":{},"state":"choosing","runs":[]});
+    let seen = two.p.hub.gate("get:doc.tester.alive.test-b");
+    tester.jobs.start(h.clone()).await.unwrap();
+    tester.jobs.finish_discovery().await;
+    h.doc_create(&name, plan).await.unwrap();
+    seen.reached().await;
+    let queued = two.p.hub.gate(&format!("wrote:{name}"));
+    two.p.clock.advance(chrono::Duration::seconds(300));
+    seen.open();
+    queued.reached().await;
+    let taken = h.doc_get(&name).await.unwrap().unwrap();
+    assert_eq!(taken.value["host"], "test-a");
+    assert_eq!(taken.value["state"], "choosing");
+    let finished = two.p.hub.gate(&format!("wrote:{name}"));
+    queued.open();
+    finished.reached().await;
+    finished.open();
+    tester.jobs.drained().await;
+    let saved = h.doc_get(&name).await.unwrap().unwrap();
+    assert_eq!(saved.value["state"], "queued");
+    assert_eq!(saved.value["claims"][0]["host"], "test-b");
+    tester.jobs.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_returning_run_only_serves_logs_from_its_new_attempt() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    two.row(OLD, "test-a", &linux(), |_| {}).await;
+    output(&h, &tester, OLD, &["old"]).await;
+    let mut back = get(h.as_ref(), OLD).await.unwrap();
+    back.value["claims"] = json!([{"host":"test-a"},{"host":"test-b"}]);
+    let write = h.doc_update(&back.name, back.value, back.revision);
+    write.await.unwrap();
+    let old = message(&log_of(&two, OLD, "old"));
+    assert!(data(&tester.request(&ctx(&h), &old).await).is_none());
+    output(&h, &tester, OLD, &["new"]).await;
+    let new = message(&log_of(&two, OLD, "new"));
+    let reply = tester.request(&ctx(&h), &new).await;
+    assert_eq!(data(&reply).as_deref(), Some(OLD));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_watch_that_first_sees_the_final_row_stops_the_displaced_job() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    two.row(OLD, "test-b", &linux(), |r| {
+        r["claims"] = json!([{"host":"test-a"}]);
+    })
+    .await;
+    let cancel = Cancel::default();
+    let (_ended, done) = tokio::sync::watch::channel(false);
+    let active = &tester.jobs.active;
+    let job = (cancel.clone(), done);
+    active.lock().unwrap().insert(OLD.into(), job);
+    tokio::select! {
+        _ = tester.jobs.watch_claims(&h) => panic!("watch ended"),
+        _ = cancelled(&cancel) => {}
+    }
+    assert!(cancel.is_cancelled());
+}
+
+impl Two {
+    async fn former_output(
+        &self,
+        h: &Bus,
+        worker: &Worker,
+        flag: &str,
+    ) -> (Doc, Value, std::path::PathBuf) {
+        self.row(OLD, "test-b", &linux(), |r| {
+            r["about"]["issue"] = 12.into();
+            r["claims"] = json!([{"host":"test-a"}]);
+            r[flag] = true.into();
+        })
+        .await;
+        let saved = get(h.as_ref(), OLD).await.unwrap();
+        let mut local = saved.value.clone();
+        local.as_object_mut().unwrap().remove("claims");
+        local["host"] = "test-a".into();
+        let dir = worker.lane.take(&local).unwrap();
+        (saved, local, dir)
+    }
+}
+
+async fn wait_cleanup(worker: &Worker) {
+    let changed = {
+        let jobs = worker.cleanups.lock().unwrap();
+        jobs.get(OLD).map(|job| job.changed.clone())
+    };
+    if let Some(changed) = changed {
+        changed.closed().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn closure_and_restart_remove_former_output_without_touching_the_new_verdict() {
+    for restart in [false, true] {
+        let mut two = Two::new();
+        let (h, tester) = two.tester("test-a", linux(), &[]);
+        let (saved, _, dir) = two.former_output(&h, &tester.jobs, "gone").await;
+        let lane = &tester.jobs.lane;
+        if restart {
+            tester.jobs.start(h.clone()).await.unwrap();
+            wait_cleanup(&tester.jobs).await;
+            tester.jobs.shutdown().await;
+        } else {
+            let mut close = two.example("evt.coordinator.decision.v2", "assign.json");
+            close["env"]["about"] = task(&saved.value).unwrap();
+            close["body"]["action"] = "closed".into();
+            close["body"].as_object_mut().unwrap().remove("note");
+            let close = message(&close);
+            tester.jobs.handle(h.as_ref(), &close).await.unwrap();
+        }
+        assert!(!dir.exists());
+        assert!(!lane.cfg.root.join("index").join(OLD).exists());
+        assert_eq!(get(h.as_ref(), OLD).await.unwrap().revision, saved.revision);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_rescues_another_run_while_a_closed_attempt_drains() {
+    for flag in ["closed", "gone"] {
+        let mut two = Two::new();
+        let (h, tester) = two.tester("test-a", linux(), &[("test-b", linux())]);
+        let worker = &tester.jobs;
+        let (saved, mut local, old) = two.former_output(&h, worker, flag).await;
+        let t = task(&saved.value).unwrap();
+        let cancel = Cancel::default();
+        let (ended, done) = tokio::sync::watch::channel(false);
+        let job = (cancel.clone(), done);
+        worker.active.lock().unwrap().insert(OLD.into(), job);
+
+        closing::close(h.as_ref(), &t, 5).await.unwrap();
+        closing::open_again(h.as_ref(), &t, 8).await.unwrap();
+        let later = "20261219-090000-00000b";
+        local["id"] = later.into();
+        let new = worker.lane.take(&local).unwrap();
+
+        // Keep the old job draining until a different claim has transferred.
+        let next = "20261219-090000-00000c";
+        let drain = async {
+            cancelled(&cancel).await;
+            two.row(next, "test-b", &linux(), |r| r["status"] = "queued".into())
+                .await;
+            let taken = two.p.hub.gate(&format!("wrote:{}", key(next)));
+            two.p.clock.advance(chrono::Duration::seconds(300));
+            taken.reached().await;
+            let moved = get(h.as_ref(), next).await.unwrap();
+            assert_eq!(moved.value["host"], "test-a");
+            assert!(old.exists());
+            taken.open();
+            ended.send_replace(true);
+        };
+        tokio::select! {
+            _ = worker.watch_claims(&h) => panic!("watch ended"),
+            _ = drain => {}
+        }
+        wait_cleanup(worker).await;
+        assert!(!old.exists() && new.exists());
+        assert!(!worker.lane.cfg.root.join("index").join(OLD).exists());
+        assert!(worker.lane.has_output(later).unwrap());
+        assert_eq!(get(h.as_ref(), OLD).await.unwrap().revision, saved.revision);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_progress_cannot_flush_or_deduplicate_progress_after_transfer() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-b", linux(), &[]);
+    let old = interrupted(&two, &h);
+    let mut new = old.clone();
+    new["host"] = "test-a".into();
+    new["claims"] = json!([{"host":"test-b"}]);
+    h.doc_create(&key(OLD), new.clone()).await.unwrap();
+    let (fetch, updates) = tokio::sync::watch::channel(Value::Null);
+    fetch.send_replace(json!({"file":2,"files":2}));
+    progress::fetching(h.as_ref(), OLD, rescue::claim(&old), updates).await;
+    assert_eq!(get(h.as_ref(), OLD).await.unwrap().value, new);
+    let change = progress::Change {
+        passed: 0,
+        failed: 0,
+        left: 1,
+        suite: None,
+    };
+    let first = publish::progress(&old, 0, &change);
+    let second = publish::progress(&new, 0, &change);
+    assert_ne!(first.id, second.id);
+    let (send, queued) = tokio::sync::mpsc::unbounded_channel();
+    assert!(send.send(change).is_ok());
+    drop(send);
+    let (_over, stop) = tokio::sync::watch::channel(true);
+    progress::tell(h, old, queued, stop, tester.jobs.lane.clone()).await;
+    assert!(two.p.hub.stored().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_children_keep_the_owner_at_creation_across_two_transfers() {
+    let mut two = Two::new();
+    let (a, old) = two.tester("test-a", linux(), &[]);
+    let (b, middle) = two.tester("test-b", linux(), &[("test-a", linux())]);
+    let (c, new) = two.tester("test-c", linux(), &[("test-b", linux())]);
+    let name = format!("doc.tester.nightly.tick.{}", linux());
+    let tick = message(&two.example("evt.scheduler.tick.v1", "slot.json"));
+    let build = two.example("doc.builder.build.v2", "artifact-files.json");
+    let child = |id| plan::event(a.as_ref(), "test-a", id, &tick, &build).unwrap();
+    let next = "20261219-090000-00000b";
+    let last = "20261219-090000-00000c";
+    let runs = [child(next), child(OLD), child(last)];
+    let plan = json!({"host":"test-a","state":"queuing","runs":runs});
+    a.doc_create(&name, plan).await.unwrap();
+    // A pending create from the first owner will need the archived revision.
+    let run = child(OLD);
+    let first = old.jobs.queue_for(a.as_ref(), run, false, Some(&name));
+    first.await.unwrap();
+    two.p.clock.advance(chrono::Duration::seconds(300));
+    let create = two.p.hub.gate(&format!("create:{}", key(next)));
+    let cancel = Cancel::default();
+    let assigning = two.p.hub.gate(&format!("get:{}", key(next)));
+    let transfer = async {
+        create.reached().await;
+        middle.jobs.rescue_one(b.as_ref(), &name).await.unwrap();
+        create.open();
+        assigning.reached().await;
+    };
+    // Drop A after its stale create succeeds but before it can assign the child.
+    tokio::select! {
+        result = old.jobs.finish_night(a.as_ref(), &name, &cancel) => panic!("{result:?}"),
+        _ = transfer => {}
+    }
+    assigning.open();
+    two.p.clock.advance(chrono::Duration::seconds(300));
+    new.jobs.rescue_one(c.as_ref(), &name).await.unwrap();
+    let resumed = new.jobs.finish_night(c.as_ref(), &name, &cancel);
+    resumed.await.unwrap();
+    let earlier = get(a.as_ref(), OLD).await.unwrap();
+    let later = get(a.as_ref(), next).await.unwrap();
+    let newest = get(c.as_ref(), last).await.unwrap();
+    assert_eq!(earlier.value["host"], "test-a");
+    assert!(earlier.value["night_pending"].is_null());
+    assert_eq!(newest.value["host"], "test-c");
+    assert_eq!(later.value["host"], "test-b");
+    assert!(later.value["night_pending"].is_null());
+    let done = a.doc_get(&name).await.unwrap().unwrap();
+    assert_eq!(done.value["state"], "queued");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_nightly_plan_can_move_twice_without_losing_selection_or_history() {
+    use hgl_ai_kit::hub::nats::MAX_DOC_BYTES;
+    let mut two = Two::new();
+    let (a, first) = two.tester("test-a", linux(), &[("test-b", linux())]);
+    let (b, second) = two.tester("test-b", linux(), &[("test-a", linux())]);
+    let name = format!("doc.tester.nightly.tick.{}", linux());
+    let mut plan = json!({"host":"test-a","state":"choosing","runs":[{"data":""}]});
+    let space = MAX_DOC_BYTES - serde_json::to_vec(&plan).unwrap().len();
+    plan["runs"][0]["data"] = "x".repeat(space).into();
+    a.doc_create(&name, plan.clone()).await.unwrap();
+    for (h, tester) in [(&b, &second), (&a, &first)] {
+        two.p.clock.advance(chrono::Duration::seconds(300));
+        tester.jobs.rescue_one(h.as_ref(), &name).await.unwrap();
+        let saved = h.doc_get(&name).await.unwrap().unwrap().value;
+        assert!(tester.jobs.owns(&saved));
+        assert!(serde_json::to_vec(&saved).unwrap().len() <= MAX_DOC_BYTES);
+        let link = field(&saved, "runs").unwrap();
+        let frozen = h.doc_get(link).await.unwrap().unwrap();
+        assert_eq!(frozen.value, plan["runs"]);
+    }
+    let saved = a.doc_get(&name).await.unwrap().unwrap().value;
+    let latest = &saved["claims"][0];
+    assert_eq!(latest["host"], "test-b");
+    let link = field(latest, "previous").unwrap();
+    let history = a.doc_get(link).await.unwrap().unwrap();
+    assert_eq!(history.value[0]["host"], "test-a");
 }

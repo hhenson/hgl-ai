@@ -266,7 +266,7 @@ fi
     for (failure, expected) in status.tests.failures.iter().zip([inline, report]) {
         let body =
             json!({"step":failure.source, "bytes":format!("{}-{}", failure.start, failure.end)});
-        assert_eq!(w.lane.log(id, &body).unwrap(), expected.as_bytes());
+        assert_eq!(w.lane.log(&run, &body).unwrap(), expected.as_bytes());
     }
     assert!(worker(root.path()).start(h.clone()).await.is_err());
     assert_ne!(get(h.as_ref(), id).await.unwrap().value["freed"], true);

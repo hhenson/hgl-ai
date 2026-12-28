@@ -1,7 +1,7 @@
 //! The figures of the step admission rules, changed while the tester runs (hgl-ai#3191).
 //! The owner's channels and the operator set one with
 //! `hgl-ai rules set tester.<figure>.<host> VALUE --reason TEXT`. Only the tester that has
-//! `tester.lock` follows the document, so each host's row has one writer.
+//! `tester.lock` follows the document. A standby may also mark its presence.
 use super::*;
 use crate::driver::figures;
 use hgl_ai_kit::{Revisions, hub::nats::HISTORY};
@@ -387,9 +387,25 @@ impl Following {
     }
 
     fn row(&self) -> Value {
-        let (used, waiting) = self.line.borrow().counts();
-        json!({"used":used,"waiting":waiting,"host":self.lane.cfg.host,"in_force":self.good,"refused":self.refused,
-            "unknown":self.unknown})
+        let line = self.line.borrow();
+        let (used, waiting) = line.counts();
+        let waiting = waiting + line.returned.len();
+        let mut row = json!({
+            "used":used, "waiting":waiting, "host":self.lane.cfg.host,
+            "in_force":self.good, "refused":self.refused, "unknown":self.unknown,
+            "slot_pid":std::process::id(), "running":line.running(),
+            "draining":line.draining, "step_starts":line.starts,
+            "queue_stall_seconds":self.lane.cfg.queue_stall_seconds,
+        });
+        if waiting > 0 && (used as u64) < line.limit() {
+            row["idle_since"] = self
+                .written
+                .as_ref()
+                .filter(|last| last["step_starts"] == line.starts)
+                .map(|last| last["idle_since"].clone())
+                .unwrap_or_default();
+        }
+        row
     }
 
     /// Whether the row still has to be written.
@@ -402,12 +418,107 @@ impl Following {
         if !self.owes() {
             return;
         }
-        let row = self.row();
+        let mut row = self.row();
+        if row.get("idle_since").is_some_and(Value::is_null) {
+            row["idle_since"] = utc_stamp(h.clock().now()).into();
+        }
         match replace(h, &self.name(), &row).await {
             Ok(()) => self.written = Some(row),
             Err(error) => tracing::warn!(%error, "showing the step figures needs retry"),
         }
     }
+}
+
+// A crashed standby cannot clear its marker. Refresh it while waiting for
+// tester.lock, independently of changes to the holder's resource counts.
+const REFRESH: i64 = 10;
+
+pub(crate) async fn waiting(h: &dyn Hub, lane: &Lane) {
+    let clock = h.clock();
+    loop {
+        if let Err(e) = standby(h, lane, true).await {
+            tracing::warn!(%e, "could not report standby");
+        }
+        let next = clock.now() + chrono::Duration::seconds(REFRESH);
+        clock.until(next).await;
+    }
+}
+
+pub(crate) async fn standby(h: &dyn Hub, lane: &Lane, waiting: bool) -> Result<()> {
+    // A legacy holder replaces the entire resource row on every change.
+    // Keep the lease in a separate document owned by the standby.
+    let name = format!("doc.tester.standby.{}", lane.cfg.host);
+    let pid = std::process::id();
+    if !waiting {
+        while let Some(d) = h.doc_get(&name).await? {
+            if d.value["standby_pid"] != pid {
+                break;
+            }
+            match h.doc_delete(&name, d.revision).await {
+                Err(HubError::Conflict { .. }) => continue,
+                result => return result.map_err(Into::into),
+            }
+        }
+        return Ok(());
+    }
+    let holder = format!("{IN_FORCE}{}", lane.cfg.host);
+    let Some(d) = h.doc_get(&holder).await? else {
+        return Ok(());
+    };
+    let mut lease = json!({"standby_pid":pid,"slot_pid":d.value["slot_pid"]});
+    if !lease["slot_pid"].is_number() {
+        let live = lane.live.others()?;
+        let mut running = Vec::new();
+        for id in live.runs.keys() {
+            if let Some(r) = h.doc_get(&key(id)).await?
+                && r.value["status"] == "running"
+            {
+                running.push(id);
+            }
+        }
+        lease["holder_pid"] = json!(live.outgoing().map(|(pid, _)| pid));
+        lease["holder_runs"] = json!(running);
+    }
+    let until = h.clock().now() + chrono::Duration::seconds(3 * REFRESH);
+    lease["standby_until"] = utc_stamp(until).into();
+    replace(h, &name, &lease).await
+}
+
+fn present(h: &dyn Hub, row: &Value) -> bool {
+    row["standby_pid"].is_number()
+        && row["standby_until"]
+            .as_str()
+            .and_then(hgl_ai_kit::clock::parse_stamp)
+            .is_some_and(|until| until > h.clock().now())
+}
+
+pub(crate) async fn handover(h: &dyn Hub, row: &mut Value) -> Option<String> {
+    let host = row["host"].as_str()?;
+    let name = format!("doc.tester.standby.{host}");
+    let mut lease = h.doc_get(&name).await.ok()??.value;
+    if !present(h, &lease) || lease["slot_pid"] != row["slot_pid"] {
+        return None;
+    }
+    row["standby_pid"] = lease["standby_pid"].take();
+    row["standby_until"] = lease["standby_until"].take();
+    if !row["slot_pid"].is_number() && lease["holder_pid"].is_number() {
+        row["slot_pid"] = lease["holder_pid"].take();
+        row["running"] = lease["holder_runs"].take();
+    }
+    let pid = row["slot_pid"].as_u64()?;
+    let runs = row["running"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    let left = if runs.is_empty() {
+        "none".into()
+    } else {
+        runs.join(", ")
+    };
+    Some(format!(
+        "waits for the other slot to end (pid {pid}, runs {left})"
+    ))
 }
 
 async fn replace(h: &dyn Hub, name: &str, v: &Value) -> Result<()> {
@@ -525,9 +636,9 @@ mod tests {
         let w = site.start();
         let mut following = Following::new(&w);
         let cancel = Cancel::default();
-        let first = w.enter("a", None);
+        let first = w.enter("a");
         first.acquire(&cancel).await.unwrap();
-        let second = w.enter("b", None);
+        let second = w.enter("b");
         {
             let next = second.acquire(&cancel);
             tokio::pin!(next);
@@ -543,13 +654,485 @@ mod tests {
             next.await.unwrap();
         }
         following.take(site.h.as_ref(), None).await.unwrap();
-        let third = w.enter("c", None);
+        let third = w.enter("c");
         assert_eq!(w.line.borrow().counts(), (2, 1));
         drop(first);
         assert!(futures::poll!(std::pin::pin!(third.acquire(&cancel))).is_pending());
         drop(second);
         third.acquire(&cancel).await.unwrap();
         assert_eq!(w.line.borrow().counts(), (1, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_step_restarts_the_idle_interval_and_a_stop_keeps_the_queue_visible() {
+        let site = Site::new();
+        let w = site.start();
+        let mut following = Following::new(&w);
+        let h = site.h.as_ref();
+        let waiting = w.enter("a");
+        following.take(h, None).await.unwrap();
+        let since = site.row().await["idle_since"].clone();
+        assert!(since.is_string());
+        site.clock.advance(chrono::Duration::seconds(60));
+        standby(h, &w.lane, true).await.unwrap();
+        w.line.send_modify(|line| line.starts += 1);
+        following.show(h).await;
+        let row = site.row().await;
+        assert_ne!(row["idle_since"], since);
+        w.quiesce();
+        drop(waiting);
+        following.show(h).await;
+        let mut row = site.row().await;
+        assert_eq!(row["waiting"], 1);
+        assert_eq!(row["used"], 0);
+        let reason = handover(h, &mut row).await.unwrap();
+        assert_eq!(row["standby_pid"], std::process::id());
+        assert!(reason.contains("waits for the other slot to end"));
+        assert_eq!(row["idle_since"], utc_stamp(site.clock.now()));
+        site.clock.advance(chrono::Duration::seconds(3 * REFRESH));
+        w.line.send_modify(|line| line.starts += 1);
+        following.show(h).await;
+        let mut row = site.row().await;
+        assert!(handover(h, &mut row).await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_the_build_read_keeps_the_queue_visible_through_the_threshold() {
+        stop_before_admission(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_the_first_run_read_keeps_the_registration_visible() {
+        stop_before_admission(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_transferred_registration_is_removed_when_the_drain_read_returns() {
+        let site = Site::new();
+        let w = site.start();
+        let h = site.h.as_ref();
+        let id = "20261218-181500-000024";
+        let name = key(id);
+        let mut row = json!({"id":id,"host":"test-a","status":"queued"});
+        let revision = h.doc_create(&name, row.clone()).await.unwrap();
+        let activate = w.prepare(site.h.clone()).await.unwrap();
+        let point = format!("get:{name}");
+        let first = site.memory.gate(&point);
+        activate();
+        first.reached().await;
+        row["host"] = "test-b".into();
+        row["claims"] = json!([{"host":"test-a"}]);
+        h.doc_update(&name, row, revision).await.unwrap();
+        let check = site.memory.gate(&point);
+        w.quiesce();
+        w.drained().await;
+        check.reached().await;
+        let mut line = w.line.subscribe();
+        assert!(line.borrow().returned.contains(id));
+        check.open();
+        line.changed().await.unwrap();
+        assert!(!line.borrow().returned.contains(id));
+        w.shutdown().await;
+    }
+
+    async fn stop_before_admission(first_read: bool) {
+        let site = Site::new();
+        site.file("slots=2");
+        let w = site.start();
+        let mut figures = Following::new(&w);
+        let h = site.h.as_ref();
+        figures.take(h, None).await.unwrap();
+        let mut long = w.enter("long");
+        long.acquire(&Cancel::default()).await.unwrap();
+        long.queued = false;
+
+        let id = "20261218-181500-000022";
+        let row = json!({
+            "id":id,"build":id,"host":"test-a","status":"queued",
+            "platform":w.lane.here.platform,"arch":w.lane.here.arch
+        });
+        h.doc_create(&key(id), row).await.unwrap();
+        // Let registration see the queued row before blocking the job.
+        let cut = crate::cut::Cut::new(site.h.clone());
+        let activate = w.prepare(cut.clone()).await.unwrap();
+        let point = if first_read {
+            format!("get:{}", key(id))
+        } else {
+            format!("get:doc.builder.build.{id}")
+        };
+        let read = site.memory.gate(&point);
+        activate();
+        read.reached().await;
+        assert_eq!(w.line.borrow().counts(), (1, 0));
+        let observer = first_read.then(|| site.memory.gate(&point));
+        w.quiesce();
+        w.drained().await;
+        if let Some(check) = &observer {
+            check.reached().await;
+        }
+        assert_eq!(get(h, id).await.unwrap().value["status"], "queued");
+        check_idle_interval(&site, &mut figures).await;
+        if let Some(check) = observer {
+            // Transfer only after the observer has accepted a successful
+            // local read and consumed the current value of its new watch.
+            let changes = h.doc_watch(&key(id)).await.unwrap();
+            let seen = Arc::new(tokio::sync::Notify::new());
+            let signal = seen.clone();
+            cut.give_watch(changes.inspect(move |_| signal.notify_one()).boxed());
+            check.open();
+            seen.notified().await;
+            let mut line = w.line.subscribe();
+            let mut d = get(h, id).await.unwrap();
+            d.value["host"] = "test-b".into();
+            d.value["claims"] = json!([{"host":"test-a"}]);
+            h.doc_update(&d.name, d.value, d.revision).await.unwrap();
+            line.changed().await.unwrap();
+            figures.show(h).await;
+            let row = site.row().await;
+            assert_eq!(row["used"], 1);
+            assert_eq!(row["waiting"], 0);
+            assert!(row["idle_since"].is_null());
+        }
+        drop(long);
+        w.shutdown().await;
+    }
+
+    async fn check_idle_interval(site: &Site, figures: &mut Following) {
+        let h = site.h.as_ref();
+        let since = utc_stamp(site.clock.now());
+        figures.show(h).await;
+        site.clock.advance(chrono::Duration::seconds(180));
+        figures.show(h).await;
+        let row = site.row().await;
+        assert_eq!(row["used"], 1);
+        assert_eq!(row["waiting"], 1);
+        assert_eq!(row["queue_stall_seconds"], 180);
+        assert_eq!(row["idle_since"], since);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_reuse_counts_only_a_still_queued_run() {
+        for ended in [false, true] {
+            let site = Site::new();
+            site.file("slots=2");
+            let w = site.start();
+            let h = site.h.as_ref();
+            let mut figures = Following::new(&w);
+            figures.take(h, None).await.unwrap();
+            let mut long = w.enter("long");
+            long.acquire(&Cancel::default()).await.unwrap();
+            long.queued = false;
+
+            let id = "20261218-181500-000023";
+            let mut row = json!({"id":id,"host":"test-a","status":"queued"});
+            if ended {
+                not_run(&mut row, "ended", Some("ended"));
+            }
+            h.doc_create(&key(id), row.clone()).await.unwrap();
+            let read = site.memory.gate(&format!("get:{}", key(id)));
+            // A leader has answered. The follower enters begin without a place.
+            let begin = w.begin(h, id, None);
+            tokio::pin!(begin);
+            tokio::select! {
+                () = read.reached() => {}
+                _ = &mut begin => panic!("begin finished before the run read"),
+            }
+            w.quiesce();
+            read.open();
+            assert!(begin.await.unwrap().is_none());
+            assert_eq!(get(h, id).await.unwrap().value, row);
+            if ended {
+                figures.show(h).await;
+                let shown = site.row().await;
+                assert_eq!(shown["waiting"], 0);
+                assert!(shown["idle_since"].is_null());
+            } else {
+                check_idle_interval(&site, &mut figures).await;
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unbegun_run_returns_even_if_it_already_had_a_place() {
+        let site = Site::new();
+        let w = site.start();
+        let mut following = Following::new(&w);
+        let turn = w.enter("a");
+        turn.acquire(&Cancel::default()).await.unwrap();
+        assert_eq!(w.line.borrow().counts(), (1, 0));
+        // The stop drops the run before begin can commit.
+        w.quiesce();
+        drop(turn);
+        following.take(site.h.as_ref(), None).await.unwrap();
+        let row = site.row().await;
+        assert_eq!(row["waiting"], 1);
+        assert_eq!(row["used"], 0);
+        assert!(row["idle_since"].is_string());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_finishing_a_shared_run_leaves_no_local_return_marker() {
+        for offline in [false, true] {
+            let site = Site::new();
+            let w = site.start();
+            let id = "20261218-181500-000025";
+            let name = key(id);
+            let row = json!({
+                "id":id,"host":"test-a","kind":"release","purpose":"artifact",
+                "status":"running","taking":true,"about":{"issue":12}
+            });
+            assert!(lane::shared(&row));
+            assert!(task(&row).is_none());
+            let dir = w.lane.take(&row).unwrap();
+            let h = site.h.as_ref();
+            let revision = h.doc_create(&name, row.clone()).await.unwrap();
+            let cut = crate::cut::Cut::new(site.h.clone());
+            let finish = |r: &mut Value| {
+                r["host"] = "test-b".into();
+                r["claims"] = json!([{"host":"test-a"}]);
+                r["status"] = "pass".into();
+                r["published"] = true.into();
+            };
+            if offline {
+                *cut.offline.lock().unwrap() = Some(name.clone());
+            } else {
+                cut.compete(&name, 0, finish);
+            }
+            w.quiesce();
+            let cancel = Cancel::default();
+            w.give_back(cut, id, dir, &cancel).await.unwrap();
+            w.shutdown().await;
+            let marker = w.return_marker(id);
+            if offline {
+                assert!(marker.exists());
+                let mut settled = row;
+                finish(&mut settled);
+                h.doc_update(&name, settled, revision).await.unwrap();
+                let next = site.start();
+                next.start(site.h.clone()).await.unwrap();
+                next.shutdown().await;
+            }
+            assert!(!marker.exists());
+            let saved = get(h, id).await.unwrap().value;
+            assert_eq!(saved["host"], "test-b");
+            assert_eq!(saved["status"], "pass");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_outage_throughout_drain_leaves_the_return_for_the_next_holder() {
+        let site = Site::new();
+        let w = site.start();
+        let id = "20261218-181500-000018";
+        let row = json!({
+            "id":id,"host":"test-a","status":"running","taking":true,
+            "claims":[{"host":"test-a"},{"host":"test-b"}]
+        });
+        let owner = w.for_run(&row);
+        let dir = w.lane.take(&row).unwrap();
+        let h = site.h.as_ref();
+        h.doc_create(&key(id), row).await.unwrap();
+        // A startup retry from the first local claim sees the run back
+        // on this host, but cannot finish its read until after the rename.
+        let read = site.memory.gate(&format!("get:{}", key(id)));
+        let stale = w.follow_return(site.h.clone(), id.into(), ReturnCheck::Restore);
+        read.reached().await;
+        let cut = crate::cut::Cut::new(site.h.clone());
+        *cut.offline.lock().unwrap() = Some(key(id));
+        w.quiesce();
+        let cancel = Cancel::default();
+        owner.give_back(cut, id, dir, &cancel).await.unwrap();
+        assert!(owner.return_marker(id).exists());
+        read.open();
+        stale.await.unwrap();
+        assert!(owner.return_marker(id).exists());
+        assert_eq!(get(h, id).await.unwrap().value["status"], "running");
+        w.shutdown().await;
+        let mut changes = h.doc_watch(&key(id)).await.unwrap();
+        let before = changes.next().await.unwrap().unwrap();
+        assert_eq!(before.value["status"], "running");
+        let next = site.start();
+        assert!(next.return_marker(id).exists());
+        // Keep the returned record visible through the startup scan.
+        next.quiesce();
+        next.start(site.h.clone()).await.unwrap();
+        let saved = changes.next().await.unwrap().unwrap().value;
+        next.shutdown().await;
+        assert_eq!(saved["status"], "queued");
+        assert!(saved["taking"].is_null());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_return_releases_the_slot_at_the_deadline() {
+        let site = Site::new();
+        let w = site.start();
+        let id = "20261218-181500-000020";
+        let row = json!({"id":id,"host":"test-a","status":"running"});
+        let dir = w.lane.take(&row).unwrap();
+        let h = site.h.as_ref();
+        h.doc_create(&key(id), row).await.unwrap();
+        let gate = site.memory.gate(&format!("put:{}", key(id)));
+        w.quiesce();
+        let cancel = Cancel::default();
+        let returning = w.give_back(site.h.clone(), id, dir, &cancel);
+        tokio::pin!(returning);
+        tokio::select! {
+            _ = gate.reached() => {}
+            _ = &mut returning => panic!("no queue update"),
+        }
+        site.clock.advance(chrono::Duration::seconds(5));
+        returning.await.unwrap();
+        w.shutdown().await;
+        assert!(w.return_marker(id).exists());
+        assert_eq!(get(h, id).await.unwrap().value["status"], "running");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_return_is_counted_when_reads_resume_during_drain() {
+        let mut site = Site::new();
+        site.file("slots=2");
+        let w = site.start();
+        let mut figures = Following::new(&w);
+        let h = site.h.as_ref();
+        figures.take(h, None).await.unwrap();
+        let cancel = Cancel::default();
+        let mut long = w.enter("long");
+        long.acquire(&cancel).await.unwrap();
+        long.queued = false;
+
+        let id = "20261218-181500-000021";
+        let mut fetch = w.enter(id);
+        fetch.acquire(&cancel).await.unwrap();
+        fetch.queued = false;
+        let row = json!({"id":id,"host":"test-a","status":"running","taking":true});
+        let dir = w.lane.take(&row).unwrap();
+        let name = key(id);
+        h.doc_create(&name, row).await.unwrap();
+        let cut = crate::cut::Cut::new(site.h.clone());
+        cut.lose_update_and_readback(&name);
+        let wrote = site.memory.gate(&format!("wrote:{name}"));
+        w.quiesce();
+        let returning = w.give_back(cut.clone(), id, dir, &cancel);
+        tokio::pin!(returning);
+        tokio::select! {
+            _ = wrote.reached() => {}
+            _ = &mut returning => panic!("no return write"),
+        }
+        *cut.offline.lock().unwrap() = Some(name.clone());
+        wrote.open();
+        returning.await.unwrap();
+        drop(fetch);
+        assert_eq!(get(h, id).await.unwrap().value["status"], "queued");
+        assert_eq!(figures.row()["waiting"], 0);
+
+        // Both the outgoing deadline and the background retry have armed.
+        let deadline = site.waits.recv().await.unwrap();
+        assert_eq!(deadline, chrono::Duration::seconds(5));
+        let retry = site.waits.recv().await.unwrap();
+        let mut line = w.line.subscribe();
+        *cut.offline.lock().unwrap() = None;
+        site.clock.advance(retry);
+        line.changed().await.unwrap();
+        figures.show(h).await;
+        let row = site.row().await;
+        assert_eq!(row["used"], 1);
+        assert_eq!(row["waiting"], 1);
+        assert!(row["idle_since"].is_string());
+
+        let mut end = get(h, id).await.unwrap();
+        not_run(&mut end.value, "ended", Some("ended"));
+        end.value["published"] = true.into();
+        h.doc_update(&name, end.value, end.revision).await.unwrap();
+        w.complete(h, id).await.unwrap();
+        assert!(!w.return_marker(id).exists());
+        assert_eq!(figures.row()["waiting"], 0);
+        drop(long);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_begin_reply_during_drain_does_not_create_a_waiter() {
+        let site = Site::new();
+        let w = site.start();
+        let id = "20261218-181500-000019";
+        let h = site.h.as_ref();
+        let row = json!({"id":id,"host":"test-a","status":"queued","sent_start":true});
+        h.doc_create(&key(id), row).await.unwrap();
+        let cut = crate::cut::Cut::new(site.h.clone());
+        cut.lose_update_and_readback(&key(id));
+        let mut turn = w.enter(id);
+        turn.acquire(&Cancel::default()).await.unwrap();
+        let gate = site.memory.gate(&format!("wrote:{}", key(id)));
+        {
+            let begin = w.begin(cut.as_ref(), id, Some(&mut turn));
+            tokio::pin!(begin);
+            tokio::select! {
+                _ = gate.reached() => {}
+                _ = &mut begin => panic!("begin returned before the write"),
+            }
+            w.quiesce();
+            gate.open();
+            assert!(begin.await.unwrap().is_some());
+        }
+        drop(turn);
+        assert_eq!(get(h, id).await.unwrap().value["status"], "running");
+        Following::new(&w).take(h, None).await.unwrap();
+        let row = site.row().await;
+        assert_eq!(row["waiting"], 0);
+        assert!(row["idle_since"].is_null());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_standby_reports_an_old_holders_live_runs_until_its_lease_expires() {
+        let site = Site::new();
+        let h = site.h.as_ref();
+        let old = site.start();
+        let next = site.start();
+        let row = json!({"host":"test-a","used":16,"waiting":1,"in_force":null,
+            "refused":null,"unknown":[]});
+        h.doc_create(ROW, row.clone()).await.unwrap();
+        let mut held = Vec::new();
+        let mut ids = Vec::new();
+        for n in 0..16 {
+            let id = format!("20261218-181500-{n:06}");
+            held.push(old.lane.live.register(&id, n).unwrap());
+            h.doc_create(&key(&id), json!({"status":"running"}))
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        let id = "20261218-181500-000017";
+        let _queued = old.lane.live.register(id, 17).unwrap();
+        let reason = "waits for a free place";
+        let run = json!({"v":1,"id":id,"repo":"demo","host":"test-a","platform":"linux",
+            "executor":"local","log_dir":"","started_at":"20261218T181500Z","steps":[],
+            "status":"queued","reason":reason,"queue_position":1});
+        h.doc_create(&key(id), run).await.unwrap();
+        standby(h, &next.lane, true).await.unwrap();
+        // The older holder rewrites all counts before the next refresh.
+        let mut legacy = row;
+        legacy["waiting"] = 2.into();
+        replace(h, ROW, &legacy).await.unwrap();
+        let args = [id.to_owned()];
+        let status = crate::cli::client(h, "status", &args, None).await.unwrap();
+        let table = crate::cli::client(h, "resources", &[], None).await.unwrap();
+        assert_eq!(table.value[0]["slot_pid"], std::process::id());
+        assert_eq!(table.value[0]["running"], json!(ids));
+        let pid = format!("pid {}", std::process::id());
+        for text in [&status.text, &table.text] {
+            assert!(text.contains(&pid), "{text}");
+            for run in &ids {
+                assert!(text.contains(run), "{text}");
+            }
+        }
+        assert!(!table.text.contains(id));
+        assert!(status.text.len() <= crate::render::TEXT_LIMIT);
+        // No clear write, as when a standby dies.
+        site.clock.advance(chrono::Duration::seconds(3 * REFRESH));
+        let status = crate::cli::client(h, "status", &args, None).await.unwrap();
+        assert_eq!(status.value["reason"], reason);
+        assert_eq!(status.value["queue_position"], 1);
+        assert!(status.value["handover"].is_null());
+        drop(held);
     }
 
     fn default_jobs(row: &Value) -> &Value {

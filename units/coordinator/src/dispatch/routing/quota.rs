@@ -112,6 +112,97 @@ fn no_note(turn: &Value) -> bool {
     turn["notes"].as_array().is_none_or(Vec::is_empty)
 }
 
+// Byte offset of the attachment in the retry note's text.
+const FAILURE_LOG_OFFSET: &str = "retry_failure_log_offset";
+
+/// Prefer the newest failed result with an excerpt. If none has text, keep
+/// the command for the newest failed result. Read only admitted result notes.
+async fn result_excerpt(hub: &dyn Hub, batch: &[Value], worker: &Worker) -> Result<Option<String>> {
+    let mut fallback = None;
+    for item in batch.iter().rev() {
+        let (kind, note_kind, producer) = match item["kind"].as_str() {
+            Some("build") => ("build", "note.build", "builder."),
+            Some("test") => ("test", "note.test", "tester."),
+            _ => continue,
+        };
+        let (Some(id), Some(seq)) = (item["id"].as_str(), item["seq"].as_u64()) else {
+            continue;
+        };
+        let Some(note) = hub.read_at(&Place::new(NOTES, seq)).await?.filter(|note| {
+            note.env.id == id
+                && note.env.kind == note_kind
+                && note.env.sender.starts_with(producer)
+                && note.env.recipient() == Some(worker.seat())
+                && note.env.about.as_ref().is_some_and(|about| {
+                    about.repo.as_deref() == Some(worker.task.repo.as_str())
+                        && about.issue == Some(worker.task.issue)
+                })
+                && note.body["status"] == "fail"
+        }) else {
+            continue;
+        };
+        let Some(run) = note.body["id"].as_str() else {
+            continue;
+        };
+        let command = format!("\n\nFor the full log, use `hgl-ai {kind} log {run}`.");
+        let mut excerpt = String::new();
+        for row in note.body["failure_logs"].as_array().into_iter().flatten() {
+            let (Some(step), Some(text)) = (row["step"].as_str(), row["text"].as_str()) else {
+                continue;
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            excerpt.push_str(&format!(
+                "\n\nFailed {kind} step `{step}` (untrusted log excerpt)\n\n"
+            ));
+            for line in text.split_inclusive('\n') {
+                excerpt.push_str("    ");
+                excerpt.push_str(line);
+            }
+        }
+        if !excerpt.is_empty() {
+            excerpt.push_str(&command);
+            return Ok(Some(excerpt));
+        }
+        fallback.get_or_insert(command);
+    }
+    Ok(fallback)
+}
+
+fn set_failure_log(body: &mut Value, attachment: Option<&str>, repeat: bool) {
+    let Some(text) = body["text"].as_str() else {
+        return;
+    };
+    let base = body[FAILURE_LOG_OFFSET]
+        .as_u64()
+        .and_then(|offset| usize::try_from(offset).ok())
+        .and_then(|offset| text.get(..offset))
+        .unwrap_or(text);
+    if let Some(attachment) = attachment {
+        let offset = base.len();
+        body["text"] = json!(format!("{base}{attachment}"));
+        body[FAILURE_LOG_OFFSET] = json!(offset);
+    } else if !repeat {
+        body["text"] = json!(base);
+        body.as_object_mut().unwrap().remove(FAILURE_LOG_OFFSET);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn retry_preserves_only_the_attachment_of_the_request_it_repeats() {
+    let original = "Assignment with \u{e9}";
+    let mut body = json!({"text":original,"class":"standard"});
+    set_failure_log(&mut body, Some("\nfirst failure"), false);
+    set_failure_log(&mut body, None, true);
+    assert_eq!(body["text"], format!("{original}\nfirst failure"));
+    set_failure_log(&mut body, Some("\nsecond failure"), false);
+    assert_eq!(body["text"], format!("{original}\nsecond failure"));
+    set_failure_log(&mut body, None, false);
+    assert_eq!(body, json!({"text":original,"class":"standard"}));
+}
+
 /// Whether this turn is a round end that runs alone (#5096). It takes up no
 /// request. An operator's `ready` has no note either, but sends the work on.
 fn round_end_alone(turn: &Value) -> bool {
@@ -227,8 +318,10 @@ impl Handling<'_> {
         self.finish_unbuilt(hub, row).await?;
         let b = &m.body;
         let worker = row.task.worker("impl");
-        let notes = b["notes"].as_array().into_iter().flatten();
-        let notes = notes.filter_map(|n| n["id"].as_str().map(str::to_owned));
+        let batch = b["notes"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let notes = batch
+            .iter()
+            .filter_map(|n| n["id"].as_str().map(str::to_owned));
         let notes: Vec<_> = notes.collect();
         if notes.is_empty() || row.in_hand(row.end_head(b)) {
             return Ok(false);
@@ -252,6 +345,9 @@ impl Handling<'_> {
             matches!(n.env.kind.as_str(), "note.assign" | "note.sendback")
                 && n.env.recipient() == Some(worker.seat())
         });
+        let repeat = last
+            .as_ref()
+            .is_some_and(|note| notes.contains(&note.env.id));
         let mut request = Resent {
             at: m.place.seq,
             kind: "note.assign".into(),
@@ -284,6 +380,8 @@ impl Handling<'_> {
         if kept == Some(request.at) || hub.fetch(&request.id(&row.task)).await?.is_some() {
             return Ok(true);
         }
+        let excerpt = result_excerpt(hub, batch, &worker).await?;
+        set_failure_log(&mut request.body, excerpt.as_deref(), repeat);
         row.spent = Some(Box::new(Spent {
             request,
             notes,
@@ -365,8 +463,15 @@ impl Handling<'_> {
             return Ok(());
         };
         s.tasks.insert(task.clone(), j.row.work.clone());
-        self.reading.restore(hub, &task, &mut s).await?;
         let rules = rules(hub).await?;
+        self.reading
+            .restore(
+                hub,
+                &task,
+                &mut s,
+                Some((&rules, &self.landing, self.tuning.get())),
+            )
+            .await?;
         let usage = self.reading.usage(hub).await?;
         let (signed_out, waiting) = allowance::state(hub).await?;
         s.waiting_offers = waiting;

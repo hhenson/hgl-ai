@@ -1569,6 +1569,7 @@ impl Lander {
                                 &asks,
                                 &s.figures,
                                 lane.train_tip.as_deref(),
+                                &mut BTreeSet::new(),
                             )
                             .await
                     {
@@ -1643,7 +1644,9 @@ impl Lander {
         lane.changes.retain(|request, _| open(request));
         lane.asked.retain(|_, (request, _)| open(request));
         // As soon as a head is known: evidence counts only from here on.
-        let unseen = self
+        let selected = s.train_repositories.contains(&lane.repo);
+        let mut refused_visits = BTreeSet::new();
+        let mut unseen = self
             .see(
                 &mut lane.visits,
                 &lane.repo,
@@ -1651,8 +1654,17 @@ impl Lander {
                 &asks,
                 &s.figures,
                 lane.train_tip.as_deref(),
+                &mut refused_visits,
             )
             .await;
+        if unseen.is_ok()
+            && lane.train.is_none()
+            && !selected
+            && let Some(pr) = refused_visits.first()
+        {
+            let why = "the forge's receiver does not answer about it";
+            unseen = Err(anyhow::anyhow!("the visit of #{pr} is not known: {why}"));
+        }
         // Before any landing of this round, so that the events keep the order of `main`.
         let (more, unrecorded) = match self.by_hand(&lane.repo, remotes, &file).await {
             Ok(more) => (more, None),
@@ -1661,7 +1673,6 @@ impl Lander {
                 (false, Some(why))
             }
         };
-        let selected = s.train_repositories.contains(&lane.repo);
         let live = lane.train.is_none() && (selected || lane.train_tip.is_some());
         if live && (s.figures.batch == 0 || !selected) {
             let mut slot = r.slot.lock().await;
@@ -1680,6 +1691,21 @@ impl Lander {
             train::capacity::release(self.hub.as_ref(), journal, &lane.repo).await?;
         }
         if live {
+            // Visit uncertainty forbids admission and dispatch. It need
+            // not reserve a place for a gate that nobody can still use.
+            if unseen.is_err() && lane.train_tip.is_some() {
+                let mut slot = r.slot.lock().await;
+                let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
+                let queued = journal.queue().asks();
+                if let Some(gate) = journal.train_gate()
+                    && gate.members.iter().all(|m| {
+                        refused_visits.contains(&m.staged.pr)
+                            || !queued.iter().any(|a| a.request == m.request)
+                    })
+                {
+                    self.drain_train(journal, &lane.repo).await?;
+                }
+            }
             ensure!(
                 plan::whole(plan::rows(&file?, &lane.repo)),
                 "shared trains require a repository-only gate"
@@ -1710,7 +1736,8 @@ impl Lander {
             if live {
                 lane.train = Some(train::Train::live());
             }
-            let result = Box::pin(self.form_train(lane, &r, &s, asks)).await;
+            let form = self.form_train(lane, &r, &s, asks, &refused_visits);
+            let result = Box::pin(form).await;
             let again = live && lane.train.take().is_some_and(|t| t.passed || t.again);
             result?;
             return Ok((again || more || lane.unread, behind));
@@ -2155,9 +2182,38 @@ impl Lander {
         Ok(())
     }
 
+    /// An identity probe skips Forge's repository lookup. A successful PR
+    /// question on this same receiver proves that it can bind the base.
+    async fn confirms_base(
+        remotes: &Remotes,
+        receiver: &str,
+        missing: u64,
+        asks: &[(LandAsk, (usize, usize))],
+    ) -> Result<bool> {
+        for (ask, _) in asks {
+            let pr = ask.pr;
+            if pr == missing {
+                continue;
+            }
+            match remotes.ask(Some((pr, &[]))).await {
+                Ok(answer) => return Ok(answer.receiver == receiver),
+                Err(e) => {
+                    let Some(no) = e.downcast_ref::<NoAnswer>() else {
+                        return Err(e);
+                    };
+                    if !no.lasts(pr) && !no.missing_repository() {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Ask the receiver for the visit of each head that Forge has told of
-    /// since the last look. One that it refuses to answer about, until the pull
-    /// request changes, is trouble only if one of `asks` names it.
+    /// since the last look. Keep the queued refusals even on error so
+    /// withdrawn work can drain without allowing any new work.
+    #[allow(clippy::too_many_arguments)]
     async fn see(
         &self,
         seen: &mut Option<Visits>,
@@ -2166,6 +2222,7 @@ impl Lander {
         asks: &[(LandAsk, (usize, usize))],
         figures: &Figures,
         train_tip: Option<&str>,
+        unanswered: &mut BTreeSet<u64>,
     ) -> Result<()> {
         let known = self.visits(seen, repo).await?.pulls();
         let (pulls, through) = {
@@ -2179,20 +2236,42 @@ impl Lander {
             return Err(e);
         }
         let evt = known.evt().await?;
-        let (mut unseen, mut unanswered) = (Ok(()), Ok(()));
+        let mut unseen = Ok(());
         let open = pulls.into_iter().filter_map(|(pr, told)| Some((pr, told?)));
         for (pr, told) in open {
             let known = self.visits(seen, repo).await?;
             if known.knows(pr, told, &evt) {
                 continue;
             }
+            let queued = asks.iter().any(|(ask, _)| ask.pr == pr);
             if !known.refused(pr, told, &evt) {
                 let asked = self
                     .asked(seen, repo, remotes, (pr, &[]), told, train_tip)
                     .await;
-                let Err(e) = asked else { continue };
+                let Err(mut e) = asked else { continue };
                 // Without a receiver the others need no question.
-                remotes.identity().await?;
+                let receiver = remotes.identity().await?;
+                let refusal = e.downcast_ref::<NoAnswer>();
+                if unseen.is_ok()
+                    && refusal.is_some_and(NoAnswer::missing_repository)
+                    && Self::confirms_base(remotes, &receiver, pr, asks).await?
+                {
+                    // Preserve the observation cutoff even if this round
+                    // completes a rebuild. The miss itself stays retryable.
+                    self.visits(seen, repo).await?.missing_fork(pr, told, &evt);
+                    // The base may have recovered between questions.
+                    if !queued {
+                        continue;
+                    }
+                    let retry = self.asked(seen, repo, remotes, (pr, &[]), told, train_tip);
+                    let Err(err) = retry.await else { continue };
+                    let no = err.downcast_ref::<NoAnswer>();
+                    if no.is_some_and(NoAnswer::missing_repository) {
+                        unanswered.insert(pr);
+                        continue;
+                    }
+                    e = err;
+                }
                 let refusal = e.downcast_ref::<NoAnswer>().filter(|no| no.lasts(pr));
                 let Some(NoAnswer(said)) = refusal else {
                     unseen = Err(e.context(format!("the visit of #{pr} is not known")));
@@ -2205,10 +2284,8 @@ impl Lander {
                     return Err(e);
                 }
             }
-            if asks.iter().any(|(ask, _)| ask.pr == pr) {
-                unanswered = Err(anyhow::anyhow!(
-                    "the visit of #{pr} is not known: the forge's receiver does not answer about it"
-                ));
+            if queued {
+                unanswered.insert(pr);
             }
         }
         unseen?;
@@ -2216,7 +2293,7 @@ impl Lander {
             *seen = None;
             return Err(e);
         }
-        unanswered
+        Ok(())
     }
 
     async fn visits<'a>(&self, seen: &'a mut Option<Visits>, repo: &str) -> Result<&'a mut Visits> {

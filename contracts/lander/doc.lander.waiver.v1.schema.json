@@ -1,0 +1,280 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. doc.lander.waiver.<repo>.<request>.<attempt> (hgl-ai#6024): the train decision behind one push for a `waive-gate` (override.lander.v4), with the reviews that the push rests on. `<repo>` is in key-token.v1, `<request>` is the request's ID as it stands and `<attempt>` counts the pushes for it from 1. The lander creates it before that push, and never changes or removes it. The next number is made only once the push before it is known to have missed, and only with the same request and `item`. Its reviews are judged again and can differ, as after a change of the rules. So each push has the reviews that it was judged on, and the events name the one that landed. Its digest is the SHA-256 of the value as compact JSON in UTF-8, the keys of every object sorted by code point (as `cut.item` of override-record.v1).\n\nCross-record checks, before each push and before each event. Any difference refuses, and no record is mended from another:\n1. The request and this document agree on the request ID, the actor, the reason, the thread (equal, or absent in both) and `item`. The actor is the request's `env.sender` as the hub authenticated it, and the landing settings name it. `land.waiver` of landing-attempt.v3 has the same request ID, actor, reason, `plan` and `gate`.\n2. `base`, `tip` and `tree` of the attempt's `land`, and `pr`, `head` and `visit` of its members in order, equal `item`. `merge` of each member equals `members` here. `evidence.settings` equals `plan.settings`.\n3. `revision` of every review here equals `after` of the attempt's bound on `$KV.doc_rules.rules`.\n4. `land.waiver.decision` of the attempt, and `override.waiver` of each landed event, name this document. The name is the one that `item.repo`, `request` and `attempt` here give, and `sha256` is this document's digest.\n5. On confirmed landing there is one evt.lander.landed.v1 for each member, in order. Its `env.about` has `item.repo` and the member's `pr` and `head`. `merge_commit` is the member's `merge`, `previous_main` the merge before it (for the first member `item.base`), and `resulting_main` is `item.tip`. `override` has the request ID and the actor from here, and the reason and the one `unmet` row in the form that the event's contract gives.\n\nEach file in `doc.lander.waiver.v1.examples/cross/` breaks one of these. `in` names a contract whose `ok/waive-gate.json` (for the landed event `ok/waiver-first.json`) is changed: the value at the JSON pointer `at` becomes `value`. The changed record still passes its own schema. With the other records unchanged a reader must refuse the set.",
+  "type": "object",
+  "properties": {
+    "request": {
+      "description": "The override request's ID, as in the key.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$"
+    },
+    "attempt": {
+      "description": "Which push for the request this is, as in the key.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 999999999
+    },
+    "by": {
+      "description": "The authenticated sender of the request.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+    },
+    "reason": {
+      "description": "The request's reason, unchanged.",
+      "$ref": "../common/override.v2.schema.json#/properties/reason"
+    },
+    "thread": {
+      "description": "The request's thread, where it names one.",
+      "$ref": "../common/override.v2.schema.json#/properties/thread"
+    },
+    "item": {
+      "description": "What `waive-gate` names: one exact train and the gate proof that it lacks. At most 16384 bytes as JSON (override.v2, reader check).",
+      "type": "object",
+      "properties": {
+        "repo": {
+          "description": "The repository.",
+          "$ref": "../common/override.v2.schema.json#/properties/item/properties/repo"
+        },
+        "base": {
+          "description": "The published `main` that the train is stacked on.",
+          "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/base"
+        },
+        "tip": {
+          "description": "The last member's merge, the new `main`.",
+          "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/tip"
+        },
+        "tree": {
+          "description": "The tree of `tip`. Nothing here says that it passed.",
+          "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/tree"
+        },
+        "members": {
+          "description": "In landing order. Reader check: at least two, and no PR twice.",
+          "type": "array",
+          "oneOf": [
+            {
+              "const": [],
+              "description": "An empty list matches both branches and is refused."
+            },
+            {
+              "type": "array"
+            }
+          ],
+          "items": {
+            "type": "object",
+            "properties": {
+              "pr": {
+                "description": "The pull request.",
+                "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/pr"
+              },
+              "head": {
+                "description": "Its actual head.",
+                "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/head"
+              },
+              "visit": {
+                "description": "The newest move of its source branch, from receiver-answer.v1. A branch that left the head and came back is at another visit.",
+                "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/visit"
+              }
+            },
+            "required": [
+              "pr",
+              "head",
+              "visit"
+            ]
+          }
+        },
+        "plan": {
+          "description": "The exact gate that the rules require for this train. It is resolved against `base` from the union of all members' changes, as req.builder.run.v2 has it. `base`, `tree` and `full` fix the steps and the release tests.",
+          "type": "object",
+          "properties": {
+            "settings": {
+              "description": "SHA-256 of the bytes of file.lander.landing.v1 that the plan was made with.",
+              "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/evidence/properties/settings"
+            },
+            "targets": {
+              "description": "Every required target. Reader check: no unit twice.",
+              "type": "array",
+              "oneOf": [
+                {
+                  "const": [],
+                  "description": "An empty list matches both branches and is refused."
+                },
+                {
+                  "type": "array"
+                }
+              ],
+              "items": {
+                "type": "object",
+                "properties": {
+                  "unit": {
+                    "description": "A unit, or a reserved name such as `repository`.",
+                    "$ref": "evt.lander.landed.v1.schema.json#/properties/units/items/properties/unit"
+                  },
+                  "platforms": {
+                    "description": "Every platform of its gate. Reader check: none twice.",
+                    "type": "array",
+                    "oneOf": [
+                      {
+                        "const": [],
+                        "description": "An empty list matches both branches and is refused."
+                      },
+                      {
+                        "type": "array"
+                      }
+                    ],
+                    "items": {
+                      "$ref": "evt.lander.landed.v1.schema.json#/properties/units/items/properties/platforms/items"
+                    }
+                  },
+                  "full": {
+                    "description": "`full` of its gate request.",
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "unit",
+                  "platforms",
+                  "full"
+                ]
+              }
+            }
+          },
+          "required": [
+            "settings",
+            "targets"
+          ]
+        },
+        "gate": {
+          "description": "Every target and platform of `plan` whose proof is missing, and no other. Reader check: each is in `plan`, and none is there twice. A gate that failed is not missing and cannot be named: the way is then refused.",
+          "type": "array",
+          "oneOf": [
+            {
+              "const": [],
+              "description": "An empty list matches both branches and is refused."
+            },
+            {
+              "type": "array"
+            }
+          ],
+          "items": {
+            "type": "object",
+            "properties": {
+              "unit": {
+                "$ref": "evt.lander.landed.v1.schema.json#/properties/units/items/properties/unit"
+              },
+              "platform": {
+                "$ref": "evt.lander.landed.v1.schema.json#/properties/units/items/properties/platforms/items"
+              },
+              "lacks": {
+                "description": "`build`: no build pass that can be read, attributed and is still in force, so no tests either. `tests`: the build passed, and such a verdict on it is missing.",
+                "type": "string",
+                "enum": [
+                  "build",
+                  "tests"
+                ]
+              },
+              "build": {
+                "description": "With `tests`: the build that passed. It is still required, and `evidence.hub` of the attempt binds its record.",
+                "type": "string",
+                "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+              }
+            },
+            "required": [
+              "unit",
+              "platform",
+              "lacks"
+            ],
+            "oneOf": [
+              {
+                "properties": {
+                  "lacks": {
+                    "const": "build"
+                  },
+                  "build": {
+                    "description": "Absent. Name an outside build in the reason: its ID proves nothing.",
+                    "enum": []
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "lacks": {
+                    "const": "tests"
+                  }
+                },
+                "required": [
+                  "build"
+                ]
+              }
+            ]
+          }
+        },
+        "pr": {
+          "description": "Absent, as are `head`, `id` and `at`: they name an item of another way.",
+          "enum": []
+        },
+        "head": {
+          "description": "Absent: no value passes an empty enum.",
+          "enum": []
+        },
+        "id": {
+          "description": "Absent: no value passes an empty enum.",
+          "enum": []
+        },
+        "at": {
+          "description": "Absent: no value passes an empty enum.",
+          "enum": []
+        }
+      },
+      "required": [
+        "repo",
+        "base",
+        "tip",
+        "tree",
+        "members",
+        "plan",
+        "gate"
+      ]
+    },
+    "members": {
+      "description": "One for each of `item.members`, in the same order (reader check).",
+      "type": "array",
+      "oneOf": [
+        {
+          "const": [],
+          "description": "An empty list matches both branches and is refused."
+        },
+        {
+          "type": "array"
+        }
+      ],
+      "items": {
+        "type": "object",
+        "properties": {
+          "pr": {
+            "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/pr"
+          },
+          "merge": {
+            "description": "This member's own merge. The last one is `item.tip`.",
+            "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/merge"
+          },
+          "review": {
+            "description": "The review that this member passed at its head on its first parent. Absent only where the landing settings ask for none.",
+            "$ref": "evt.lander.landed.v1.schema.json#/properties/review"
+          }
+        },
+        "required": [
+          "pr",
+          "merge"
+        ]
+      }
+    }
+  },
+  "required": [
+    "request",
+    "attempt",
+    "by",
+    "reason",
+    "item",
+    "members"
+  ]
+}

@@ -9,13 +9,63 @@ async fn submit(site: &Site, id: &str, unit: &str) {
 }
 
 fn gate(site: &Site, id: &str, unit: &str) -> Value {
+    gate_at(site, id, unit, MAIN)
+}
+
+fn gate_at(site: &Site, id: &str, unit: &str, base: &str) -> Value {
     let mut ask = site.ask(id)["asked"].take();
     ask["request"]["env"]["about"] = json!({"repo":"hgl-ai","issue":12});
     let b = &mut ask["request"]["body"];
     b["purpose"] = "gate".into();
     b["unit"] = unit.into();
-    b["base"] = MAIN.into();
+    b["base"] = base.into();
     site.worker.initial(site.h.as_ref(), id, ask)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plain_repository_gate_reuses_only_work_on_its_base() {
+    use crate::unit::REPOSITORY;
+
+    const RESTAGED: &str = "ffffffffffffffffffffffffffffffffffffffff";
+    let site = Site::with_unit(
+        REPOSITORY,
+        "[[step]]\nname='build'\nrun='true'\non=['nightly','pull-request']\n",
+        None,
+        |_| {},
+    )
+    .await;
+    fs::write(
+        site.root.path().join("task/src/tests.toml"),
+        "repo='hgl-ai'\n[[step]]\nname='test'\nrun='true'\non=['nightly','pull-request']\n",
+    )
+    .unwrap();
+
+    for (id, base, reused) in [
+        (FIRST, MAIN, None),
+        (SECOND, RESTAGED, None),
+        (THIRD, RESTAGED, Some(SECOND)),
+    ] {
+        *site.script.main.lock().unwrap() = Some(base);
+        site.worker
+            .submit(site.h.clone(), gate_at(&site, id, REPOSITORY, base))
+            .await
+            .unwrap();
+        let row = site.ended(id).await;
+        assert_eq!(row["status"], "pass", "{row}");
+        assert_eq!(row["reused"]["from"].as_str(), reused, "{row}");
+        assert_eq!(row["base_sha"], base, "{row}");
+        assert_eq!(row["compared"], base, "{row}");
+        assert_eq!(row["test_plan"], json!([{"name":"test"}]));
+        assert!(row["tree"].is_string(), "{row}");
+        let first = site.saved(FIRST).await;
+        assert_eq!(row["tree"], first["tree"]);
+        assert_eq!(row["head"], first["head"]);
+        let producer = site.saved(reused.unwrap_or(id)).await;
+        assert_eq!(producer["tree"], row["tree"]);
+        assert_eq!(producer["base_sha"], base);
+        assert_eq!(producer["compared"], base);
+        site.worker.drained().await;
+    }
 }
 
 async fn kit() -> Site {

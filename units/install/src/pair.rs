@@ -119,12 +119,16 @@ pub fn slot(app: &str, slot: &str) -> String {
     format!("hgl-v3-{app}-{slot}.service")
 }
 
+pub fn slots(unit: &str) -> &'static [&'static str] {
+    if unit == ALONE { &SLOTS[..1] } else { &SLOTS }
+}
+
 /// The words that a service's program gets.
 pub fn arguments(app: &str) -> &'static str {
     match app {
         "builder" => " builder serve",
         "tester" => " test serve",
-        "deploy" => " serve",
+        "deploy" | crate::hub::SCHEDULER => " serve",
         AGENT => " agent",
         _ => "",
     }
@@ -175,6 +179,21 @@ fn live(
         }
     }
     Ok(None)
+}
+
+/// Whether anything of `app` runs or is about to: either slot, enabled or not, or the single
+/// service. One that its manager says nothing of is an error.
+pub fn runs(app: &str, control: impl Fn(&[&str]) -> Result<String>) -> Result<bool> {
+    let [a, b] = SLOTS.map(|s| slot(app, s));
+    let mut any = false;
+    for name in [a, b, single(app)] {
+        // With its LoadState, by which `control` knows one that is not installed.
+        let shown = control(&["show", "-p", "LoadState,ActiveState", &name])?;
+        let state = shown.lines().find_map(|l| l.strip_prefix("ActiveState="));
+        let state = state.filter(|s| !s.is_empty());
+        any |= !idle(state.with_context(|| format!("the state of {name} is not shown"))?);
+    }
+    Ok(any)
 }
 
 /// Whether a slot of `app` is enabled, runs or is about to.
@@ -400,11 +419,7 @@ impl Unit {
     }
 
     fn slots(&self) -> &'static [&'static str] {
-        if self.name == ALONE {
-            &SLOTS[..1]
-        } else {
-            &SLOTS
-        }
+        slots(&self.name)
     }
 
     fn base(&self) -> PathBuf {
@@ -449,6 +464,7 @@ impl Unit {
         }
         let program = self.program.display();
         let other = single(app);
+        let after = crate::plan::order(app);
         let of = match self.name.as_str() {
             ALONE => String::new(),
             _ => format!(", slot {slot} of its pair"),
@@ -456,7 +472,7 @@ impl Unit {
         format!(
             "# Written by hgl-ai install pair\n\
              [Unit]\nDescription=HGL v3 {app}{of}\nAfter=hgl-v3-nats.service {other}\n\
-             Conflicts={other}\nConditionFileIsExecutable={program}\n\n\
+             {after}Conflicts={other}\nConditionFileIsExecutable={program}\n\n\
              [Service]\nType=notify\nUMask=0077\n\
              Environment=HGL_AI_HOST_FILE={}\n{env}Environment=PATH={}\n\
              ExecStart={program}{}\nTimeoutStartSec={start}\n{more}\

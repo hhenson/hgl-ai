@@ -2063,3 +2063,178 @@ fn a_failed_free_does_not_retire_the_ready_wait() {
     assert!(find(&retry, "evt.roles.ready").is_some());
     assert_eq!(retry["handoff"]["role"]["asked"], json!([OTHER_ASK]));
 }
+
+#[test]
+fn turn_end_formats_only_changed_source_and_keeps_a_file_rustfmt_refuses() {
+    let f = Fixture::new();
+    fs::write(
+        f.src.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.100.99\"\n",
+    )
+    .unwrap();
+    fs::write(
+        f.src.join(".gitattributes"),
+        "generated.rs linguist-generated\n",
+    )
+    .unwrap();
+    fs::create_dir(f.src.join("fixtures")).unwrap();
+    let untouched = ["unchanged.rs", "generated.rs", "fixtures/example.rs"];
+    let unformatted = "fn example(){}\n";
+    for path in untouched {
+        fs::write(f.src.join(path), unformatted).unwrap();
+    }
+    f.git.run(&f.src, ["add", "unchanged.rs"]).unwrap();
+    f.git
+        .run(&f.src, ["commit", "-m", "Add a Rust file"])
+        .unwrap();
+    let start = f.head();
+    f.git
+        .run(&f.src, ["push", "origin", "HEAD:refs/heads/q12-fix"])
+        .unwrap();
+    fs::write(f.root.join("task-main"), start).unwrap();
+    let mut formatted = (0..10)
+        .map(|n| format!("changed-{n}.rs"))
+        .collect::<Vec<_>>();
+    formatted.push(format!("{}.rs", "z".repeat(210)));
+    for path in &formatted {
+        fs::write(f.src.join(path), unformatted).unwrap();
+    }
+    fs::write(f.src.join("mode.rs"), "fn mode(){}\n").unwrap();
+    fs::write(f.src.join("broken.rs"), "fn broken(\n").unwrap();
+    script(
+        &f.root.join("bin/rustup"),
+        r#"
+[ "$*" = "run 1.100.99 rustfmt --edition 2024 --emit stdout" ]
+case "$(cat)" in
+    'fn broken(') echo 'unclosed delimiter' >&2; exit 1 ;;
+    'fn mode(){}') chmod 600 mode.rs; printf 'fn mode() {}\n' ;;
+    'fn example(){}') printf 'fn example() {}\n' ;;
+    *) exit 1 ;;
+esac
+"#,
+    );
+
+    let result = f.turn(&assign());
+    f.pushed(&result);
+    let committed = |path: &str| {
+        f.git
+            .run(&f.forge, ["show", &format!("q12-fix:{path}")])
+            .unwrap()
+    };
+    for path in &formatted {
+        assert_eq!(committed(path).trim(), "fn example() {}");
+    }
+    assert_eq!(committed("mode.rs").trim(), "fn mode(){}");
+    assert_eq!(
+        fs::metadata(f.src.join("mode.rs"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let request = find(&result, "req.builder.run").unwrap();
+    let work = f.src.parent().unwrap().join("work.json");
+    let mut journal = read(&work);
+    assert_eq!(journal["ready"][0], f.head());
+    let warnings = journal["ready"][1].as_str().unwrap();
+    assert!(warnings.contains("unclosed delimiter"), "{warnings}");
+    assert!(
+        request["body"]["format_warnings"]
+            .as_str()
+            .unwrap()
+            .contains("unclosed delimiter")
+    );
+    assert!(
+        warnings.contains("rustfmt skipped mode.rs: file changed"),
+        "{warnings}"
+    );
+    for path in untouched {
+        assert_eq!(committed(path).trim(), unformatted.trim());
+    }
+    assert_eq!(committed("broken.rs").trim(), "fn broken(");
+
+    // Simulate interruption after placement. The occupied slot and the held inode
+    // must both survive the next round end, and the transaction must clear.
+    use std::os::unix::fs::MetadataExt as _;
+    let parent = fs::metadata(&f.src).unwrap();
+    let git_dir = f.src.join(".git");
+    let held = git_dir.join("HGL_AI_RUSTFMT_ORIGINAL");
+    fs::write(&held, unformatted).unwrap();
+    journal["formatting"] = json!({
+        "path": b"changed-0.rs",
+        "parent": format!("{}:{}", parent.dev(), parent.ino())
+    });
+    fs::write(&work, serde_json::to_vec(&journal).unwrap()).unwrap();
+
+    let mut next = assign();
+    next["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
+    f.pushed(&f.turn(&next));
+    assert!(read(&work).get("formatting").is_none());
+    assert!(!held.exists());
+    let kept = fs::read_dir(&git_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("hgl-ai-rustfmt-original-")
+        })
+        .unwrap();
+    assert_eq!(fs::read_to_string(kept.path()).unwrap(), unformatted);
+    assert_eq!(committed("changed-0.rs").trim(), "fn example() {}");
+    let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    assert!(prompt.contains("rustfmt skipped broken.rs"), "{prompt}");
+    let notice = prompt
+        .lines()
+        .find(|line| line.starts_with("The previous round end ran rustfmt"))
+        .unwrap();
+    for path in &formatted {
+        assert!(notice.contains(path), "{notice}");
+    }
+
+    // Simulate interruption after archiving but before clearing the journal.
+    let id = "b1483ca6-5c7a-4b68-b72b-4da66625a45d";
+    let saved_name = format!("hgl-ai-rustfmt-original-{id}");
+    fs::write(git_dir.join(&saved_name), unformatted).unwrap();
+    let mut journal = read(&work);
+    journal["formatting"] = json!({
+        "path": b"changed-0.rs",
+        "parent": format!("{}:{}", parent.dev(), parent.ino()),
+        "archive": id
+    });
+    fs::write(&work, serde_json::to_vec(&journal).unwrap()).unwrap();
+
+    f.adaptor(
+        r#"git -C "$9" rev-parse HEAD >"$9/.git/CHERRY_PICK_HEAD"
+exec run/program "$@""#,
+    );
+    next["turn_id"] = "20261219T120000Z-host-a-impl-demo-12-1-3".into();
+    let refused = f.turn(&next);
+    assert_eq!(refused["round_end"]["pushed"], false, "{refused}");
+    let journal = read(&work);
+    assert!(journal.get("formatting").is_none());
+    assert!(
+        journal["pending_format_archives"][0]
+            .as_str()
+            .unwrap()
+            .contains(&saved_name)
+    );
+
+    fs::remove_file(git_dir.join("CHERRY_PICK_HEAD")).unwrap();
+    next["turn_id"] = "20261219T130000Z-host-a-impl-demo-12-1-4".into();
+    next["owed"] = json!({"turn":"evt-formatter","refusal":refused["round_end"]["refusal"]});
+    next.as_object_mut().unwrap().remove("notes");
+    let paid = f.turn(&next);
+    assert_eq!(paid["owed_end"]["pushed"], true, "{paid}");
+    let journal = read(&work);
+    assert!(journal.get("pending_format_archives").is_none());
+    assert_eq!(journal["format_errors"][0], f.head());
+    let warnings = journal["format_errors"][1].as_str().unwrap();
+    assert!(warnings.contains(&saved_name), "{warnings}");
+    assert_eq!(
+        fs::read_to_string(git_dir.join(saved_name)).unwrap(),
+        unformatted
+    );
+}

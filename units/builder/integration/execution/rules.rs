@@ -174,7 +174,7 @@ async fn a_program_that_main_does_not_hold_judges_nothing() {
     let landed = home
         .site
         .worker
-        .landed_checks(&records(home.site.h.as_ref()).await.unwrap());
+        .landed_checks(records(home.site.h.as_ref()).await.unwrap().iter());
     assert_eq!(landed.len(), 2);
     let row = |main: &str| {
         let mut asked = home.asked("gate", "demo", FIRST, &head);

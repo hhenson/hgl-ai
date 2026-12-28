@@ -19,9 +19,9 @@ exit 2, and with `--request` the option is refused, as `--root` and `--base` are
 
 | Command | Rules |
 | --- | --- |
-| `change` | `one-area`, `unit-name`, `test-sleeps`, `test-time` |
+| `change` | `one-area`, `unit-name`, `test-sleeps`, `test-time`, `release-workflow` (removal from the base) |
 | `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `level`, `example-changed`, `version-in-use` |
-| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag`, `unit-read` |
+| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag`, `unit-read`, `release-workflow` |
 | `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` |
 | `layers` | `layer-head`, `layer-form`, `layer-record`, `layer-line`, `layer-glossary`, `layer-cap`, `layer-near-cap` |
 | `health` | `git`, `one-area`, `schemas` (`health.v1` diagnostics; `--json` or plain text) |
@@ -122,7 +122,8 @@ to gains a reference that leads to the changed schema.
 `one-area.tsv` lists paths that may change together across areas. A change under
 `recipes/` may include its pin tests and builder recipe examples. The `contracts`
 command still checks example compatibility. A change to `kit/Cargo.toml` or
-`kit/Cargo.lock` may refresh unit locks: each is a regular file before and after, and
+`kit/Cargo.lock` may refresh the locks of the units and of the tests in `integration/`: each
+is a regular file before and after, and
 nothing else changes. No other change crosses areas, also not one that adds this unit's
 manifest.
 The pin of a submodule is a path of its area, also where `.gitmodules` says to ignore it.
@@ -260,3 +261,18 @@ crate group counts and every baseline with its count check.
 `tests.toml` runs `tests/hgl_ai_checks` and `tests/contracts` from the pack.
 `sh ci/v3-gate.sh --integration checks` selects `integration.toml` for the five
 Git fixtures and the gate script. `src/tiers.rs` checks the separation.
+
+### Windows CLI
+
+With Git for Windows and x64 MSVC Rust, run from `units/checks` on NTFS.
+The Git fixtures use temporary repositories. The gate script fixture is Unix-only.
+
+```powershell
+cargo build --locked --release --bin hgl-ai-checks
+cargo test --locked
+cargo test --locked --no-fail-fast --features integration --test 'integration_git_*'
+```
+
+The program is `hgl-ai-checks.exe`. Give `--root` a native path and name files
+within it with Git separators (`/`). This is a standalone build. The fleet
+recipe and platform list still cover Linux and macOS.

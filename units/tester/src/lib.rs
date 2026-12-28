@@ -4,13 +4,16 @@ pub mod client {
     pub mod summary;
 }
 pub mod config;
+#[cfg(unix)]
 pub mod container;
 pub mod driver;
 pub mod exec;
 pub mod live;
+#[cfg_attr(windows, path = "windows_lock.rs")]
 pub mod lock;
 pub mod log;
 pub mod parse;
+#[cfg(unix)]
 pub mod procs;
 pub mod recipe;
 pub mod redact;
@@ -31,10 +34,13 @@ pub fn check_head(h: &str) -> Result<(), ProtoError> {
         Err(ProtoError::Head(h.into()))
     }
 }
+#[cfg(unix)]
 use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::{io, path::Path};
+#[cfg(unix)]
 const POLL: Duration = Duration::from_millis(50);
+#[cfg(unix)]
 const SHELL_GRACE: Duration = Duration::from_secs(2);
 #[cfg(target_os = "linux")]
 const SMALL_READ: u64 = 64 << 10;

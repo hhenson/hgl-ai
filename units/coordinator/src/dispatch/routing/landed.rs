@@ -747,7 +747,14 @@ impl Handling<'_> {
         work.class = Some(landed.class.complexity);
         work.risk = Some(landed.class.risk);
         snapshot.tasks.insert(task.clone(), work);
-        self.reading.restore(hub, &task, &mut snapshot).await?;
+        self.reading
+            .restore(
+                hub,
+                &task,
+                &mut snapshot,
+                Some((&rules, &self.landing, tuning)),
+            )
+            .await?;
         let usage = self.reading.usage(hub).await?;
         let (signed_out, waiting) = allowance::state(hub).await?;
         snapshot.waiting_offers = waiting;
@@ -881,7 +888,9 @@ impl Handling<'_> {
                 crate::review::scope(&j.row.task)
             ),
             trigger: at,
+            trigger_origin: None,
             visit: at,
+            visit_origin: None,
             intent,
             revision,
             supersedes: old.or(last),

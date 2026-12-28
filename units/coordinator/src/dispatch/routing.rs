@@ -6,15 +6,17 @@ use super::*;
 use crate::{
     Bar, Candidate,
     again::Later,
-    evt::At,
-    proof::{Checked, Withheld},
+    evt::{At, Origin},
+    proof::{Checked, Named, Proofs, Withheld},
     redact::single_line,
+    review::History,
     review_facts::{Carry, Fact as KnownFact, MainFact, Proof, ProofFact, Receipt},
     review_judge::{Outcome, alternatives_for, judge_held, misses_last},
     review_policy::PolicyDoc,
     tuning::Tuning,
     unrun::Limits,
 };
+use futures::future::BoxFuture;
 use hgl_ai_kit::{About, Draft, Seat};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -67,7 +69,11 @@ pub(super) struct Routing {
     // Each Ready folded after its head was sent back, with that order, until
     // it opens a dispute or its wait is on record.
     #[serde(default)]
-    pub(super) repeated: Vec<(u64, String)>,
+    repeated: Vec<(u64, String)>,
+    // The EVT of each of these places, in the same order. Beside them, so that an
+    // earlier version still reads the row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    repeated_in: Vec<Option<Origin>>,
     // The findings that the author disputes or has disputed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     disputes: Vec<dispute::Dispute>,
@@ -146,6 +152,22 @@ enum Slot {
 }
 
 impl Row {
+    fn review_offer(
+        &self,
+        key: &str,
+        worker: &Worker,
+        binding: &Binding,
+        rules: &Rules,
+        snapshot: &Snapshot,
+        refuses: &mut dyn FnMut(&Receipt) -> Option<String>,
+    ) -> Result<(), String> {
+        let model = binding.model.as_deref().ok_or("no reviewer model")?;
+        let family = rules.family(model)?;
+        binding.account.as_ref().ok_or("no reviewer account")?;
+        let receipt = self.prospective_receipt(key, worker, binding, model, family, snapshot);
+        refuses(&receipt).map_or(Ok(()), Err)
+    }
+
     fn prospective_receipt(
         &self,
         key: &str,
@@ -185,6 +207,63 @@ impl Row {
 }
 
 impl Routing {
+    /// Keep a Ready at a head that this order has sent back.
+    pub(super) fn repeat(&mut self, at: At, order: String) {
+        // An earlier version can have changed the other list alone.
+        self.repeated_in.resize(self.repeated.len(), None);
+        self.repeated.push((at.seq, order));
+        self.repeated_in.push(at.origin);
+    }
+
+    /// The places of the Readies that were kept.
+    fn repeated_at(&self) -> Vec<At> {
+        let known = self.repeated_in.len() == self.repeated.len();
+        let at = |(n, (seq, _)): (usize, &(u64, String))| At {
+            seq: *seq,
+            origin: self.repeated_in.get(n).copied().flatten().filter(|_| known),
+        };
+        self.repeated.iter().enumerate().map(at).collect()
+    }
+
+    /// The Readies that were kept, with what each came after.
+    fn take_repeated(&mut self) -> Vec<(At, String)> {
+        let places = self.repeated_at();
+        self.repeated_in.clear();
+        let orders = std::mem::take(&mut self.repeated).into_iter();
+        places.into_iter().zip(orders.map(|(_, id)| id)).collect()
+    }
+
+    /// Find the EVT of each place that an earlier version saved without it.
+    pub(super) async fn date_orders(
+        &mut self,
+        hub: &dyn Hub,
+        task: &Task,
+        history: &History,
+        proofs: &Proofs,
+    ) -> Result<()> {
+        // The review of a landed change rests on no Ready.
+        let review = self.review.as_mut().filter(|_| self.landed.is_none());
+        let read = self.read.as_mut().map(|r| r.order_mut());
+        let orders = [review, self.signoff.as_mut(), self.sendback.as_mut(), read];
+        for order in orders.into_iter().flatten() {
+            order.date(hub, task, history, proofs).await?;
+        }
+        if let Some(back) = &self.sendback {
+            let mut origins = Vec::new();
+            for at in self.repeated_at() {
+                origins.push(match at.origin {
+                    Some(origin) => Some(origin),
+                    None => history.ready_origin(hub, &back.intent.head, at.seq).await?,
+                });
+            }
+            self.repeated_in = origins;
+        }
+        for d in &mut self.disputes {
+            d.date(hub, history, proofs).await?;
+        }
+        Ok(())
+    }
+
     /// Whether a review or a takeover waits for a place on an account.
     pub(super) fn waits_for_room(&self) -> bool {
         let orders = [&self.review, &self.sendback].into_iter().flatten();
@@ -251,10 +330,23 @@ struct Intent {
     conflict: Option<String>,
     // What that rests on, where the forge alone states it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    clash: Option<sendback::Clash>,
+    clash: Option<Box<sendback::Clash>>,
     // The EVT place of the architect's objection that a send-back is for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     objection: Option<u64>,
+    // The same objection, told from any other at that place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    objected: Option<Named>,
+    // The findings that a send-back's note is for. An earlier
+    // version did not save them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    told_findings: Option<Vec<Named>>,
+    // The EVT place of the designer's edits that a send-back has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edits: Option<u64>,
+    // The note has less than the whole of them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    excerpt: bool,
     // The note has none of its text, so no Ready can dispute it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     untold: bool,
@@ -281,8 +373,14 @@ struct Missing {
 pub(super) struct Order {
     id: String,
     trigger: u64,
+    // The EVT of what it was made for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trigger_origin: Option<Origin>,
     #[serde(default)]
     visit: u64,
+    // The EVT that `visit` is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    visit_origin: Option<Origin>,
     intent: Intent,
     revision: Revision,
     supersedes: Option<String>,
@@ -343,6 +441,10 @@ impl Intent {
             conflict: None,
             clash: None,
             objection: None,
+            objected: None,
+            told_findings: None,
+            edits: None,
+            excerpt: false,
             untold: false,
             stamp: None,
             answered: None,
@@ -397,6 +499,51 @@ impl Intent {
 }
 
 impl Order {
+    /// The place of the Ready that it rests on.
+    fn visit(&self) -> At {
+        At {
+            seq: self.visit,
+            origin: self.visit_origin,
+        }
+    }
+
+    /// Find the EVT of its places if an earlier version saved it without them.
+    async fn date(
+        &mut self,
+        hub: &dyn Hub,
+        task: &Task,
+        history: &History,
+        proofs: &Proofs,
+    ) -> Result<()> {
+        let (pr, head) = (self.intent.pr, &self.intent.head);
+        if self.visit_origin.is_none() {
+            self.visit_origin = history.ready_origin(hub, head, self.visit).await?;
+        }
+        if self.trigger_origin.is_none() {
+            // Its own decision came right after what it was made for.
+            self.trigger_origin = match hub.fetch(&self.id).await? {
+                Some(m) => Some(Origin::read(hub, &m).await?),
+                None => self.sent.then_some(Origin::GONE),
+            };
+        }
+        if self.intent.objected.is_none()
+            && let Some(at) = self.intent.objection
+        {
+            let said = proofs.said(pr, head, crate::proof::ARCHITECT, at);
+            self.intent.objected = Some(said);
+        }
+        if self.intent.action == "sendback" && self.intent.told_findings.is_none() {
+            // Its own text tells. The row has no finding yet that came since.
+            let note = self.intent.text.as_deref().unwrap_or_default();
+            self.intent.told_findings = Some(proofs.named_in(note, pr, head));
+        }
+        if let Some(clash) = &mut self.intent.clash {
+            let base = self.intent.conflict.as_deref();
+            clash.date(hub, task, history, base).await?;
+        }
+        Ok(())
+    }
+
     fn matches(&self, want: &Intent, revision: Option<Revision>) -> bool {
         let old = &self.intent;
         match old.action.as_str() {
@@ -409,7 +556,17 @@ impl Order {
                     && old.waits == want.waits
                     && old.missing == want.missing;
             }
-            _ => return old.planned() == *want,
+            _ => {
+                let mut old = old.planned();
+                // An earlier version saved less of what the note is for.
+                old.objected = old.objected.or_else(|| want.objected.clone());
+                // The text says which findings those are.
+                old.told_findings.clone_from(&want.told_findings);
+                if let (Some(clash), Some(new)) = (&mut old.clash, &want.clash) {
+                    clash.dated_as(new);
+                }
+                return old == *want;
+            }
         }
         // The diagnostic may evolve as evidence arrives. Replay the
         // original decision and note until this missing step changes.
@@ -634,14 +791,7 @@ fn plan_item(
                 c.class.complexity,
                 &mut stage_waits,
                 &mut allowance_wait,
-                |b| {
-                    let model = b.model.as_deref().ok_or("no reviewer model")?;
-                    let family = pool.rules.family(model)?;
-                    b.account.as_ref().ok_or("no reviewer account")?;
-                    let prospective =
-                        row.prospective_receipt(&key, &w, b, model, family, pool.snapshot);
-                    refuses(&prospective).map_or(Ok(()), Err)
-                },
+                |b| row.review_offer(&key, &w, b, pool.rules, pool.snapshot, refuses),
             )?;
             let mut reason = format!("rule {rule} path {} stage {stage}", path.id);
             let family = b.model.as_deref().map(|m| pool.rules.family(m));
@@ -682,7 +832,7 @@ fn plan_item(
     })
 }
 
-fn main_key(repo: &str) -> Result<String> {
+pub(super) fn main_key(repo: &str) -> Result<String> {
     Ok(format!(
         "doc.coordinator.main.{}",
         hgl_ai_kit::key_token(repo).map_err(anyhow::Error::msg)?
@@ -690,12 +840,17 @@ fn main_key(repo: &str) -> Result<String> {
 }
 
 /// The newest `main` that a lander event named, and its place.
-fn known_main(doc: &Value) -> Option<(u64, &str)> {
+fn known_main(doc: &Value) -> Option<(At, &str)> {
     let known = doc.get("known").unwrap_or(doc);
-    Some((known["at"].as_u64()?, known["main"].as_str()?))
+    let created = serde_json::from_value(doc["created"].clone()).ok();
+    let at = At {
+        seq: known["at"].as_u64()?,
+        origin: created.map(Origin::of),
+    };
+    Some((at, known["main"].as_str()?))
 }
 
-pub(super) async fn newest_main(hub: &dyn Hub, repo: &str) -> Result<Option<(u64, String)>> {
+pub(super) async fn newest_main(hub: &dyn Hub, repo: &str) -> Result<Option<(At, String)>> {
     let doc = hub.doc_get(&main_key(repo)?).await?;
     let known = doc.as_ref().and_then(|d| known_main(&d.value));
     Ok(known.map(|(at, main)| (at, main.to_owned())))
@@ -768,6 +923,83 @@ impl<'a> ReviewChecks<'a> {
     }
 }
 
+/// Collect the policy-eligible offers of each currently missing stage,
+/// including alternatives. An empty entry prevents a generic mix claim.
+pub(super) fn review_claim_offers(
+    row: &Row,
+    mut candidate: Candidate,
+    snapshot: &Snapshot,
+    (rules, landing, tuning): (&Rules, &crate::LandingSettings, Tuning),
+    doc: &PolicyDoc,
+    main: Option<&str>,
+) -> BTreeMap<String, BTreeSet<crate::allowance::Offered>> {
+    let visit = row.review.visit();
+    candidate.writers.extend(row.routing.wrote(visit.as_ref()));
+    let checks = ReviewChecks {
+        row,
+        candidate: &candidate,
+        rules,
+        snapshot,
+        landing,
+        after: row.routing.signoff_after(visit.as_ref()),
+        denied: row.routing.denied(visit.as_ref()),
+    };
+    let assumed = checks.assumed_main(main);
+    let main = main.or(assumed.as_deref());
+    let mut offers = BTreeMap::new();
+    let Ok(checked) = checks.check(main, None) else {
+        return offers;
+    };
+    let read = contract_read::claim_gate(row, &candidate, rules, landing, tuning.escalation_bytes);
+    let held = contract_read::held(read.as_ref(), &checked);
+    let judgement = judge_held(Ok(doc), &checked.change, &checked.receipts, &tuning, &held);
+    let _: Result<(), Refusal> = alternatives_for(
+        doc,
+        &checked.change,
+        &checked.receipts,
+        &judgement,
+        &held,
+        |path, index, refuses| {
+            let stage = &path.stage[index];
+            let worker = row.task.worker(&stage.role(index));
+            let eligible: &mut BTreeSet<_> = offers.entry(worker.role.clone()).or_default();
+            let key = worker.seat().key()?;
+            let last_unread =
+                index + 1 == path.stage.len() && read.as_ref().is_some_and(|g| !g.open());
+            let needs_main = main.is_none()
+                && !checked.receipts.is_empty()
+                && stage.main != crate::review_policy::MainNeed::Any;
+            if !checked.conflict && !last_unread && !needs_main {
+                for offer in rules.offers(&worker, candidate.class.complexity) {
+                    for login in &offer.accounts {
+                        let Some(account) = rules.accounts.get(login) else {
+                            continue;
+                        };
+                        let binding = Binding {
+                            number: 0,
+                            host: account.host.clone(),
+                            account: Some(login.clone()),
+                            model: Some(offer.model.clone()),
+                        };
+                        if row
+                            .review_offer(&key, &worker, &binding, rules, snapshot, refuses)
+                            .is_ok()
+                        {
+                            eligible.insert(crate::allowance::Offered {
+                                account: login.clone(),
+                                model: offer.model.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            // Visit every path so an eligible alternative can still reserve.
+            Err(Refusal::plain("collect review offers"))
+        },
+    );
+    offers
+}
+
 /// Validate a landing before even staging a PR without a known task.
 /// Publish its tip and remaining members together once the task agrees.
 pub(super) struct MainWrite {
@@ -821,10 +1053,10 @@ impl MainWrite {
             }
             // An event that could not read main hides no earlier move.
             let known = saved.and_then(known_main);
-            if main.is_string() && known.is_none_or(|(at, _)| at < m.place.seq) {
+            if main.is_string() && known.is_none_or(|(at, _)| at.seq < m.place.seq) {
                 value["known"] = new;
             } else if let Some((at, main)) = known {
-                value["known"] = json!({"at":at,"main":main});
+                value["known"] = json!({"at":at.seq,"main":main});
             }
         }
         if let Fact::Landed(l) = fact {
@@ -944,7 +1176,7 @@ impl Handling<'_> {
     pub(super) async fn route(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
         let routed = async {
             loop {
-                if let ControlFlow::Break(later) = self.routed(hub, task, trigger).await? {
+                if let ControlFlow::Break(later) = self.boxed_routed(hub, task, trigger).await? {
                     return Ok(later);
                 }
             }
@@ -992,6 +1224,18 @@ impl Handling<'_> {
         Ok(j.row.held)
     }
 
+    /// [`Self::routed`] on the heap. A debug build makes a future on the stack before
+    /// it moves it there. In a call of its own that room is free again before the
+    /// future runs, which it is not where an async function boxes it.
+    fn boxed_routed<'b>(
+        &'b self,
+        hub: &'b dyn Hub,
+        task: &'b Task,
+        trigger: u64,
+    ) -> BoxFuture<'b, Result<ControlFlow<Option<Later>>>> {
+        Box::pin(self.routed(hub, task, trigger))
+    }
+
     /// Gives when to try the land ask again, if it waits for the lander, or that
     /// the task has to be judged once more.
     async fn routed(
@@ -1022,7 +1266,7 @@ impl Handling<'_> {
         {
             j.row
                 .proofs
-                .sent(seq, order.trigger, &order.intent.head, order.visit, w, b);
+                .sent(seq, order.trigger, &order.intent.head, order.visit(), w, b);
             order.sent = true;
             true
         } else {
@@ -1071,14 +1315,16 @@ impl Handling<'_> {
         // A Ready that can dispute the send-back is kept until its change is
         // judged below. Any other waits for a new head. Say so once for each,
         // so that none vanishes.
-        let later = std::mem::take(&mut j.row.routing.repeated);
+        let later = j.row.routing.take_repeated();
         let (kept, waits): (Vec<_>, Vec<_>) = later
             .into_iter()
             .partition(|(_, order)| j.row.disputable(order));
-        j.row.routing.repeated = kept;
+        for (ready, order) in kept {
+            j.row.routing.repeat(ready, order);
+        }
         if !waits.is_empty() {
             for (ready, order) in &waits {
-                crate::wake::sent_back(hub, task, *ready, order).await?;
+                crate::wake::sent_back(hub, task, ready.seq, order).await?;
             }
             rev = j.save(hub, Some(rev)).await?;
         }
@@ -1122,7 +1368,7 @@ impl Handling<'_> {
             .then(|| j.row.review.stuck(task, &rules))
             .flatten();
         let ready = candidate.as_ref().or(stuck.as_ref());
-        let ready_at = ready.map(|c| c.ready_at);
+        let ready_at = ready.map(|c| j.row.review.ready_place(task, &rules, c));
         let visit = j.row.review.visit();
         let reads = candidate.is_none() && j.row.review.awaits_read();
         let mut signoff = None;
@@ -1141,7 +1387,7 @@ impl Handling<'_> {
         // The reviewers that this is no first round for, and the place of the
         // Ready that a review asked for now is for.
         let mut known_reviewers = BTreeSet::new();
-        let mut said_at = 0;
+        let mut said_at = At::default();
         // The objection that a new sign-off request names, and the Ready that
         // disputes it.
         let mut contested = None;
@@ -1189,6 +1435,12 @@ impl Handling<'_> {
                 return Ok(ControlFlow::Continue(()));
             };
             let read = read.as_ref();
+            // The author has a send-back from before the designer's turn was
+            // over. One more has the edits, with all that still stands.
+            let edits = read.and_then(contract_read::Gate::edits);
+            if edits.is_some_and(|e| j.row.routing.lacks(e)) {
+                sendback = None;
+            }
             snapshot = j.snapshot(hub).await?;
             let contributors = j.row.review.writers.contributors();
             let signer = control(&rules, "architect");
@@ -1201,7 +1453,14 @@ impl Handling<'_> {
             work.writers.extend(c.writers.iter().cloned());
             work.risk = Some(c.class.risk);
             snapshot.tasks.insert(task.clone(), work);
-            self.reading.restore(hub, task, &mut snapshot).await?;
+            self.reading
+                .restore(
+                    hub,
+                    task,
+                    &mut snapshot,
+                    Some((&rules, &self.landing, tuning)),
+                )
+                .await?;
             let usage = self.reading.usage(hub).await?;
             let (signed_out, waiting) = allowance::state(hub).await?;
             snapshot.waiting_offers = waiting;
@@ -1231,7 +1490,7 @@ impl Handling<'_> {
             let checked = checks.check(base, None);
             if !j.row.routing.repeated.is_empty() {
                 let found = j.row.disputes(c, checked.as_ref().ok(), (known, newer));
-                let later = std::mem::take(&mut j.row.routing.repeated);
+                let later = j.row.routing.take_repeated();
                 if let Some(found) = found {
                     // The send-back gives way to the reviewer's answer.
                     if let Some(order) = j.row.routing.sendback.take()
@@ -1242,7 +1501,7 @@ impl Handling<'_> {
                     j.row.routing.disputes.extend(found);
                 } else {
                     for (ready, order) in &later {
-                        crate::wake::sent_back(hub, task, *ready, order).await?;
+                        crate::wake::sent_back(hub, task, ready.seq, order).await?;
                     }
                 }
                 j.save(hub, Some(rev)).await?;
@@ -1250,7 +1509,7 @@ impl Handling<'_> {
             }
             let dispute = checked.as_ref().ok();
             let dispute = dispute.and_then(|f| j.row.routing.dispute(visit.as_ref(), task, f));
-            said_at = dispute.map_or(c.ready_at, |d| d.ready);
+            said_at = dispute.map_or(ready_at.unwrap_or_default(), dispute::Dispute::ready);
             if let Some(d) = dispute {
                 // No other account can answer it.
                 let own = d.offer(task, &snapshot);
@@ -1279,21 +1538,25 @@ impl Handling<'_> {
                     .filter(|facts| !facts.conflict)
                     .map(|facts| {
                         let found = facts.objections.iter();
-                        let found = found.filter(|s| !j.row.routing.in_dispute(s.place()));
+                        let found = found.filter(|s| !j.row.routing.in_dispute(&s.named()));
                         found
                             .map(|s| s.objection(tuning.review_value_bytes))
                             .collect()
                     })
                     .unwrap_or_default();
-                let undisputed = |o: &&Withheld| !j.row.routing.in_dispute(o.place());
+                let undisputed = |o: &&Withheld| !j.row.routing.in_dispute(&o.named());
                 let told = withheld.as_ref().filter(undisputed);
                 objections.extend(told.map(Withheld::objection));
+                let raised = sendback::Raised {
+                    objections: &objections,
+                    edits,
+                };
                 // The implementor that takes over must leave the reviewer
                 // that may still be bound independent. Settle that bind first.
                 if let Some(order) = &j.row.routing.review
                     && !order.sent
                     && order.step().is_some()
-                    && sendback::starts(&j.row, c, &pool, &objections, (known, newer))
+                    && sendback::starts(&j.row, c, &pool, raised, (known, newer))
                 {
                     let order = order.clone();
                     self.supplant(hub, &mut j, &order).await?;
@@ -1309,14 +1572,16 @@ impl Handling<'_> {
                     &j.row,
                     c,
                     &pool,
-                    &objections,
+                    raised,
                     entry,
                     &tuning,
                 )
                 .await?;
                 // An objection that the author cannot answer, sent alone, would
                 // keep the reviewer from the answer to a dispute. It waits.
-                let alone = objections.len() == 1 && j.row.faults(entry).is_empty();
+                let alone = objections.len() == 1
+                    && raised.edits.is_none()
+                    && j.row.faults(entry).is_empty();
                 if dispute.is_some() && alone {
                     sendback = sendback.filter(|back| !back.untold);
                 }
@@ -1325,7 +1590,7 @@ impl Handling<'_> {
             }
             let objected = withheld.is_some();
             contested = withheld.and_then(|o| {
-                let ready = j.row.routing.contested(o.place())?;
+                let ready = j.row.routing.contested(&o.named())?;
                 Some((o, ready))
             });
             let signed = c.assessment.bar != Some(Bar::Architect)
@@ -1335,7 +1600,7 @@ impl Handling<'_> {
             if !signed && (contested.is_some() || !objected) {
                 signoff = Some(if independent {
                     let mut why = match &contested {
-                        Some((o, ready)) => dispute::sign_again(o, *ready),
+                        Some((o, ready)) => dispute::sign_again(o, ready.seq),
                         None => "architect bar applies".to_owned(),
                     };
                     let after = j.row.routing.signoff_after(visit.as_ref()).seq;
@@ -1386,7 +1651,7 @@ impl Handling<'_> {
             let mut last = false;
             evidence = reviewed
                 .filter(|_| signed && read.is_none_or(|r| r.open()))
-                .map(|facts| (facts.evidence.max(c.ready_at), facts.newest));
+                .map(|facts| facts.newest);
             if sendback.is_none()
                 && let Some(why) = j.row.routing.broken(visit.as_ref())
             {
@@ -1473,19 +1738,19 @@ impl Handling<'_> {
             }
             allowance::set(hub, task, j.row.waits_for_usage()).await?;
         }
-        let ask = candidate
-            .as_ref()
-            .zip(evidence)
-            .map(|(c, (evidence, newest))| Ask {
+        let ask = candidate.as_ref().zip(evidence).map(|(c, newest)| {
+            let ready = ready_at.unwrap_or_default();
+            Ask {
                 change: c,
-                evidence,
-                newest: newest.or_newer(j.row.review.ready_place(task, &rules, c)),
+                ready,
+                newest: newest.or_newer(ready),
                 rules: rules_doc.revision,
                 main,
                 known,
                 limits: Limits::new(&rules, &tuning),
                 now: hub.clock().now(),
-            });
+            }
+        });
         let mut unrun_alert = false;
         if !held
             && let (Some(ask), Some(now)) = (&ask, &visit)
@@ -1495,7 +1760,7 @@ impl Handling<'_> {
             let intent = Intent::escalate(ask.change, &rules, why.into(), tuning.escalation_bytes);
             let told = j.row.routing.unrun_told(now);
             let saved = j.row.routing.review.as_ref().filter(|order| {
-                if !now.holds(order.visit) {
+                if !now.holds(order.visit()) {
                     return false;
                 }
                 let mut want = intent.clone();
@@ -1556,7 +1821,7 @@ impl Handling<'_> {
             let unrun_alert = reviewing && unrun_alert;
             let same = match (&old, &want) {
                 (Some(o), Some(i)) => {
-                    visit.as_ref().is_some_and(|v| v.holds(o.visit))
+                    visit.as_ref().is_some_and(|v| v.holds(o.visit()))
                         && (unrun_alert || !(unread || reviewing && early))
                         && o.matches(i, (!unrun_alert).then_some(rules_doc.revision))
                 }
@@ -1665,7 +1930,10 @@ impl Handling<'_> {
                     let answer = dispute::words(hub, *ready, &i.head, &tuning).await?;
                     i.words = Some(objection + &answer);
                 }
+                let from = self.place_of(hub, trigger).await?;
                 let next = want.map(|intent| {
+                    let visit = ready_at.or(old.as_ref().map(Order::visit));
+                    let visit = visit.unwrap_or_default();
                     let bind = intent.reviewer.as_ref().is_some_and(|(w, b)| {
                         snapshot.workers.get(w).and_then(|h| h.current.as_ref()) != Some(b)
                     });
@@ -1682,9 +1950,9 @@ impl Handling<'_> {
                             crate::review::scope(task)
                         ),
                         trigger,
-                        visit: ready_at
-                            .or(old.as_ref().map(|o| o.visit))
-                            .unwrap_or_default(),
+                        trigger_origin: from.origin,
+                        visit: visit.seq,
+                        visit_origin: visit.origin,
                         intent,
                         revision: rules_doc.revision,
                         supersedes,
@@ -1929,7 +2197,7 @@ impl Handling<'_> {
             {
                 j.row
                     .proofs
-                    .sent(seq, order.trigger, &order.intent.head, order.visit, w, b)
+                    .sent(seq, order.trigger, &order.intent.head, order.visit(), w, b)
             }
         }
         if order.intent.action == "escalate" && order.intent.waits == Some(For::Family) {
@@ -1949,5 +2217,31 @@ impl Handling<'_> {
             }
         }
         Ok(Delivery::Sent)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_kit::Time;
+
+    #[test]
+    fn two_kept_readies_at_one_place_keep_the_evt_of_each() {
+        let of = |s| At {
+            seq: 80,
+            origin: Some(Origin::of(Time::UNIX_EPOCH + chrono::Duration::seconds(s))),
+        };
+        let (fresh, old) = (of(100), of(0));
+        let mut routing = Routing::default();
+        routing.repeat(fresh, "order".into());
+        routing.repeat(old, "order".into());
+        assert_eq!(routing.repeated_at(), [fresh, old]);
+        // An earlier version added one of its own.
+        routing.repeated.push((90, "order".into()));
+        let bare = |seq| At { seq, origin: None };
+        assert_eq!(routing.repeated_at(), [80, 80, 90].map(bare));
+        let kept = routing.take_repeated();
+        assert_eq!(kept.len(), 3);
+        assert!(routing.repeated_at().is_empty() && routing.repeated_in.is_empty());
     }
 }

@@ -49,7 +49,7 @@ struct Schedule<'a> {
     /// How many rows had ended at the last progress.
     stated: usize,
     shown_jobs: std::collections::BTreeMap<String, usize>,
-    shown_holders: std::collections::BTreeMap<String, usize>,
+    shown_wait: Option<crate::build::Admission>,
 }
 
 impl<'a> Schedule<'a> {
@@ -120,7 +120,7 @@ impl<'a> Schedule<'a> {
             unreachable: false,
             stated: 0,
             shown_jobs: Default::default(),
-            shown_holders: Default::default(),
+            shown_wait: Default::default(),
         }
     }
 
@@ -300,12 +300,11 @@ impl<'a> Schedule<'a> {
         }
     }
 
-    // A request can outlive its eligibility when a sibling backfills.
-    // Keeping it in the pool would block every later build as soon as it
-    // fits (or ages out), even though choose cannot dispatch it.
-    fn withdraw_blocked(&self, client: &Client, index: usize, full: bool) {
+    // A backfilled sibling makes queued steps in its group ineligible.
+    // Leaving them queued would let them block other runs while they cannot dispatch.
+    fn withdraw_blocked(&self, client: &Client, index: usize) {
         let group = self.slots[index].group();
-        client.withdraw(|i| full || self.slots[i].group() == group);
+        client.withdraw(|i| self.slots[i].group() == group);
     }
 
     fn choose(
@@ -318,8 +317,8 @@ impl<'a> Schedule<'a> {
         width: usize,
     ) -> Result<Dispatch, Idle> {
         self.summary.waiting_jobs.clear();
-        self.summary.held_jobs.clear();
-        if self.unreachable || running >= width {
+        self.summary.admission = None;
+        if self.unreachable || (admission.is_none() && running >= width) {
             return Err(if running == 0 { Idle::Done } else { Idle::Wait });
         }
         // Snapshot the live failure policy once so readiness, barriers, and preparation
@@ -386,13 +385,17 @@ impl<'a> Schedule<'a> {
                 Ok(Some(permit)) => {
                     let group = self.slots[i].group();
                     self.summary.waiting_jobs.retain(|name, _| {
-                        running + 1 < width
-                            && self.slots[..i]
-                                .iter()
-                                .any(|s| s.step.name == *name && s.group() != group)
+                        self.slots[..i]
+                            .iter()
+                            .any(|s| s.step.name == *name && s.group() != group)
                     });
-                    if self.summary.waiting_jobs.is_empty() {
-                        self.summary.held_jobs.clear();
+                    if self
+                        .summary
+                        .admission
+                        .as_ref()
+                        .is_some_and(|a| !self.summary.waiting_jobs.contains_key(&a.step))
+                    {
+                        self.summary.admission = None;
                     }
                     return Ok(self.dispatch(i, Some(permit)));
                 }
@@ -400,7 +403,7 @@ impl<'a> Schedule<'a> {
                     blocked = true;
                     if let Ok(jobs) = policy.host.jobs(step) {
                         if self.summary.waiting_jobs.is_empty() {
-                            self.summary.held_jobs = client.holders();
+                            self.summary.admission = client.wait();
                         }
                         self.summary.waiting_jobs.insert(step.name.clone(), jobs);
                     }
@@ -424,8 +427,7 @@ impl<'a> Schedule<'a> {
                     return Err(Idle::Retry);
                 }
             }
-            // Width one preserves recipe order even when the host is full.
-            if width == 1 || !step.parallel_safe {
+            if !step.parallel_safe {
                 break;
             }
         }
@@ -436,7 +438,7 @@ impl<'a> Schedule<'a> {
     }
 
     fn publish(&mut self, progress: &mut dyn FnMut(&Summary)) {
-        self.shown_holders.clone_from(&self.summary.held_jobs);
+        self.shown_wait.clone_from(&self.summary.admission);
         self.shown_jobs.clone_from(&self.summary.waiting_jobs);
         self.stated = self.ended();
         self.snapshot();
@@ -453,7 +455,7 @@ impl<'a> Schedule<'a> {
         if !self.unreachable
             && (self.ended() != self.stated
                 || self.shown_jobs != self.summary.waiting_jobs
-                || self.shown_holders != self.summary.held_jobs)
+                || self.shown_wait != self.summary.admission)
         {
             self.publish(progress);
         }
@@ -636,7 +638,6 @@ pub(super) fn run(
             let policy = ctx.opts.admission.as_ref();
             policy.map_or_else(Default::default, |a| a.host.poll())
         };
-        let width = admission.map_or(width, |(policy, _)| policy.width());
         let mut running = 0;
         loop {
             let (work, event) = match rx.try_recv() {
@@ -695,7 +696,7 @@ pub(super) fn run(
                 continue;
             };
             if let Some((_, client)) = admission {
-                state.withdraw_blocked(client, index, running + 1 == width);
+                state.withdraw_blocked(client, index);
             }
             let step = state.slots[index].step;
             let skip = |guard: &Closing| {
@@ -722,9 +723,7 @@ pub(super) fn run(
                 continue;
             }
 
-            // A shared pool of width one also needs the coordinator's ledger
-            // wakes while its one worker runs. Width still limits dispatch.
-            if width == 1 && !shared {
+            if admission.is_none() && width == 1 {
                 drop(guard);
                 let done = ctx.execute(step, spec, st, child, || state.publish(progress));
                 state.finished(index, done, ctx, external, child);
@@ -778,7 +777,7 @@ pub(super) fn run(
         }
     });
     state.summary.waiting_jobs.clear();
-    state.summary.held_jobs.clear();
+    state.summary.admission = None;
     state.snapshot();
     if !state.unreachable {
         state.summary.status = if state.summary.reason.as_deref() == Some(HOST_OOM) {

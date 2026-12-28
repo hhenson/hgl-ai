@@ -1,10 +1,10 @@
 //! Preparation, execution and parsing of an individual recipe step.
-#[cfg(all(test, feature = "integration"))]
+#[cfg(all(unix, test, feature = "integration"))]
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use super::{Options, read_log};
+use super::{Options, read_log, test_retry};
 use crate::build::{FailedAttempt, StepStatus, StepSummary};
 use crate::exec::{
     ArtifactVersions, Cancel, Executor, HostError, StepRun, StepSpec, Workspace, expand_vars,
@@ -432,6 +432,9 @@ impl StepContext<'_> {
         cancel: &Cancel,
         retrying: impl FnOnce(),
     ) -> Completion {
+        let mut spec = spec;
+        spec.env
+            .retain(|(k, _)| !k.eq_ignore_ascii_case(test_retry::IDS));
         let mut done = self.attempts(step, &spec, st, cancel, retrying);
         if done.summary.status == StepStatus::Fail {
             super::failed::tell(self.opts, &self.log(step), &mut done);
@@ -619,6 +622,30 @@ impl StepContext<'_> {
         {
             return first;
         }
+        let mut retry_spec = spec.clone();
+        let mut selected = None;
+        if step.env.get(test_retry::MODE).is_some_and(|v| v == "1") {
+            let log = read_log(&self.log(step));
+            let ids = (!first.output_incomplete && first.summary.exit.is_some_and(|n| n != 0))
+                .then(|| first.child_ranges.first())
+                .flatten()
+                .and_then(|range| log.get(..range.end as usize))
+                .and_then(test_retry::failures);
+            let Some(ids) = ids else {
+                first.no_retry("incomplete failed test program evidence");
+                return first;
+            };
+            let Ok(value) = serde_json::to_string(&ids) else {
+                first.no_retry("could not encode failed test programs");
+                return first;
+            };
+            if value.len() > 8192 {
+                first.no_retry("too many failed test programs to select");
+                return first;
+            }
+            retry_spec.env.push((test_retry::IDS.into(), value));
+            selected = Some(ids);
+        }
         // Verification and the second execution share a fresh attempt budget.
         retrying();
         if cancel.is_cancelled() {
@@ -644,7 +671,7 @@ impl StepContext<'_> {
             return first;
         }
         // The first attempt has its result and reports. Its workspace goes.
-        let clean = self.attempt(spec, cancel).and_then(|at| {
+        let clean = self.attempt(&retry_spec, cancel).and_then(|at| {
             let seen = self.inherited(step, &at, cancel).map_err(|e| StepRun {
                 error: Some(format!("could not list the reports before a retry: {e}")),
                 ..Default::default()
@@ -696,7 +723,22 @@ impl StepContext<'_> {
         // A stopped retry has no result, even where cap reports its exit. Nor has a launch
         // refused after rotation.
         let stopped = run.stopped && !run.unreachable;
-        if stopped || run.exit.is_none() && run.limit.is_some() {
+        let unproven_pass = selected.as_ref().is_some_and(|expected| {
+            if run.exit != Some(0) || run.unreachable {
+                return false;
+            }
+            let log = self.log(step);
+            let bytes = read_log(&log);
+            let end = run.parsed_bytes.unwrap_or(bytes.len() as u64);
+            run.output_incomplete
+                || std::fs::metadata(&log).map_or(true, |m| m.len() != bytes.len() as u64)
+                || bytes
+                    .get(..end as usize)
+                    .is_none_or(|child| !test_retry::covers(child, expected))
+        });
+        let refused = selected.is_some() && run.exit.is_none() && !run.unreachable;
+        let capped = run.limit.is_some() && (selected.is_some() || run.exit.is_none());
+        if stopped || capped || unproven_pass || refused {
             // The first attempt is the step's result, so STEP.log is its log again.
             if saved && let Err(e) = std::fs::rename(&earlier, self.log(step)) {
                 return first.rotation_failed(
@@ -711,9 +753,16 @@ impl StepContext<'_> {
             }
             let result = &mut first.summary;
             result.limit = run.limit.map(String::from);
-            if stopped {
+            if stopped || capped || unproven_pass {
                 result.wall_ms = result.wall_ms.saturating_add(run.wall.as_millis() as u64);
+            }
+            if stopped {
                 first.retry_stopped(self.build_stop.is_cancelled());
+            }
+            if unproven_pass {
+                first.no_retry("the repeat did not report all selected programs passing");
+            } else if refused && !stopped && run.limit.is_none() {
+                first.no_retry("the repeat could not run");
             }
             self.append_retry_stop(step, spec, &run, &mut first);
             return first;
@@ -888,7 +937,12 @@ impl StepContext<'_> {
             for (p, size) in collected.files {
                 let rel = p
                     .strip_prefix(log_dir)
-                    .map(|r| r.display().to_string())
+                    .map(|r| {
+                        r.components()
+                            .map(|c| c.as_os_str().to_string_lossy())
+                            .collect::<Vec<_>>()
+                            .join("/")
+                    })
                     .unwrap_or_else(|_| p.display().to_string());
                 if uses_xml && rel.ends_with(".xml") {
                     match read_report(&p, size) {
@@ -977,13 +1031,13 @@ impl StepContext<'_> {
 }
 
 crate::integration_items! {
-    #[cfg(all(test, feature = "integration"))]
+    #[cfg(all(unix, test, feature = "integration"))]
     #[path = "../../integration/repeats.rs"]
     mod repeats;
 }
 
 crate::integration_items! {
-    #[cfg(all(test, feature = "integration"))]
+    #[cfg(all(unix, test, feature = "integration"))]
     #[path = "../../integration/inherited.rs"]
     mod inherited;
 }
@@ -1063,7 +1117,7 @@ fn unreadable_or_short_report_is_incomplete() {
     assert!(read_report(&path, 42).is_err());
 }
 
-#[cfg(all(test, feature = "integration"))]
+#[cfg(all(unix, test, feature = "integration"))]
 fn packed_suite(
     root: PathBuf,
     recipe: &Recipe,
@@ -1074,7 +1128,7 @@ fn packed_suite(
     packed_completion(root, recipe, script, times, budget).summary
 }
 
-#[cfg(all(test, feature = "integration"))]
+#[cfg(all(unix, test, feature = "integration"))]
 fn packed_completion(
     root: PathBuf,
     recipe: &Recipe,
@@ -1085,7 +1139,7 @@ fn packed_completion(
     packed_selected(root, recipe, script, times, budget, None)
 }
 
-#[cfg(all(test, feature = "integration"))]
+#[cfg(all(unix, test, feature = "integration"))]
 fn packed_fixture(
     root: &Path,
     script: &str,
@@ -1124,7 +1178,7 @@ fn packed_fixture(
 }
 
 /// [`packed_completion`] of a run that selects steps, as `only` names them.
-#[cfg(all(test, feature = "integration"))]
+#[cfg(all(unix, test, feature = "integration"))]
 fn packed_selected(
     root: PathBuf,
     recipe: &Recipe,

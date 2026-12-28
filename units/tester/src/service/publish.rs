@@ -79,8 +79,12 @@ pub(super) fn progress(r: &Value, seq: u64, now: &super::progress::Change) -> Dr
     if let Some(t) = task(r) {
         v["task"] = t
     }
+    let id = match rescue::claim(r).1 {
+        0 => format!("run-{}-p{seq}", work(r)),
+        generation => format!("run-{}-g{generation}-p{seq}", work(r)),
+    };
     Draft::new("evt.tester.progress", v)
-        .id(format!("run-{}-p{seq}", work(r)))
+        .id(id)
         .about(change(r, asker::of(r).ok().flatten().as_ref()))
 }
 pub(super) async fn mark(h: &dyn Hub, id: &str, flag: &str) -> Result<()> {
@@ -92,7 +96,7 @@ pub(super) async fn mark(h: &dyn Hub, id: &str, flag: &str) -> Result<()> {
     .await
     .map(drop)
 }
-pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
+pub(super) async fn settle(worker: &Worker, h: &dyn Hub, r: &Value) -> Result<()> {
     if r["published"] == true {
         return Ok(());
     }
@@ -103,6 +107,8 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
     for k in [
         "asked",
         "about",
+        "claims",
+        "night_pending",
         "fingerprint",
         "test_plan",
         "version",
@@ -118,6 +124,7 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
         "kept",
         "retry_request",
         "automatic_retry",
+        "withheld_gate",
         "flakes",
         "sent_end",
         "sent_verdict",
@@ -163,7 +170,7 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
         .await?;
     } else {
         if r["kind"] == "release" && r["sent_verdict"] != true {
-            if in_force::withheld(h, r).await? {
+            if in_force::withheld(worker, h, r).await? {
                 return Ok(());
             }
             let mut verdict = body.clone();
@@ -178,7 +185,7 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
         }
         if let Some(asker) = &asker {
             // Again, as the verdict can be from before a stop.
-            if in_force::withheld(h, r).await? {
+            if in_force::withheld(worker, h, r).await? {
                 return Ok(());
             }
             // The events alone tell how a retry follows the earlier runs (hgl-ai#2887).

@@ -838,7 +838,7 @@ async fn stepped(
     dirs: &[String],
 ) -> Result<Versions> {
     let range = format!("{base}..{main}");
-    let mut args = vec!["rev-list", "--first-parent", &range, "--"];
+    let mut args = vec!["rev-list", "--topo-order", "--first-parent", &range, "--"];
     args.extend(dirs.iter().map(String::as_str));
     let steps = ws.run_checked(&args, None, None).await?;
     let mut units = Versions::new();
@@ -990,7 +990,20 @@ async fn stated_member(hub: &dyn Hub, repo: &str, pr: u64, head: &str, tip: &str
     };
     let merge = member["merge"].as_str().context("missing member merge")?;
     let id = landed_id(repo, pr, merge);
-    let event = hub.fetch(&id).await?.context("missing train landing")?;
+    let Some(event) = hub.fetch(&id).await? else {
+        let receipt = crate::journal::publication_key(repo, tip)?;
+        let saved = hub.doc_get(&receipt).await?;
+        let proof = saved.context("missing train landing")?;
+        let row = json!({"pr":pr,"head":head,"merge":merge});
+        let published = proof.value["members"].as_array();
+        ensure!(
+            proof.value["repo"] == repo
+                && proof.value["tip"] == tip
+                && published.is_some_and(|rows| rows.contains(&row)),
+            "conflicting train publication {receipt}"
+        );
+        return Ok(true);
+    };
     ensure!(
         event.env.sender == "lander"
             && event.env.kind == LANDED

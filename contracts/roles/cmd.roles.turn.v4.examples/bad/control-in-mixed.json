@@ -1,0 +1,48 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261226T051100Z-host-a-controller-1-1",
+    "seat": {
+      "kind": "control",
+      "name": "controller"
+    },
+    "role": "controller",
+    "binding": {
+      "runtime": "claude",
+      "family": "claude",
+      "model": "claude-opus-5-5",
+      "host": "host-a",
+      "account": "claude-a"
+    },
+    "target": {
+      "kind": "inbox"
+    },
+    "notes": []
+  },
+  "control": {
+    "out": [],
+    "in": [
+      {
+        "turn": "20261226T051100Z-host-a-controller-1-1",
+        "silent_turn_minutes": 10,
+        "kill_child": {
+          "request": "kill-child-mixed",
+          "turn": "20261226T051100Z-host-a-controller-1-1",
+          "pid": 4215,
+          "start": 987654321,
+          "reason": "mixed control line",
+          "by": "operator"
+        }
+      }
+    ]
+  },
+  "result": {
+    "outcome": "clean",
+    "messages": []
+  }
+}

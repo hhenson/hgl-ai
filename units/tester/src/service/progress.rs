@@ -1,5 +1,56 @@
 use super::*;
 
+/// Dropping preparation interrupts hub retries. A blocking local copy keeps
+/// its progress sender until it stops using the files that cleanup removes.
+pub(super) async fn stop_fetch(fetch: &Cancel, mut updates: tokio::sync::watch::Receiver<Value>) {
+    fetch.cancel();
+    while updates.changed().await.is_ok() {}
+}
+
+#[tokio::test(start_paused = true)]
+async fn cleanup_waits_for_the_cancelled_local_copy_to_release_its_sender() {
+    let fetch = Cancel::default();
+    let (copy, updates) = tokio::sync::watch::channel(Value::Null);
+    copy.send_replace(json!({"file":1,"files":2}));
+    let stopping = stop_fetch(&fetch, updates);
+    tokio::pin!(stopping);
+    assert!(futures::poll!(&mut stopping).is_pending());
+    assert!(fetch.is_cancelled());
+    drop(copy);
+    stopping.await;
+}
+
+/// Publish the latest file and byte counts at most once a second. Preparation
+/// never waits for this. Its next revision clears the last report.
+pub(super) async fn fetching(
+    h: &dyn Hub,
+    id: &str,
+    claim: (&str, usize),
+    mut updates: tokio::sync::watch::Receiver<Value>,
+) {
+    let clock = h.clock();
+    let current = |r: &Value| r["status"] == "running" && rescue::claim(r) == claim;
+    while updates.changed().await.is_ok() {
+        let now = updates.borrow_and_update().clone();
+        match amend(h, id, |r| {
+            if !current(r) {
+                return Ok(false);
+            }
+            r["fetching"] = now.clone();
+            Ok(true)
+        })
+        .await
+        {
+            Ok(d) if !current(&d.value) => return,
+            Ok(_) => {}
+            Err(e) => tracing::warn!(%id,%e,"fetch progress not stated"),
+        }
+        clock
+            .until(clock.now() + chrono::Duration::seconds(1))
+            .await;
+    }
+}
+
 /// One statement of progress until it is sent. The rest of its event is the
 /// run's own and is added then, so a hub that is slow holds back no copies.
 pub(super) struct Change {
@@ -14,7 +65,7 @@ pub(super) struct Change {
 struct Rows {
     steps: Value,
     waiting_jobs: Value,
-    held_jobs: Value,
+    admission: Value,
     total: Option<u32>,
 }
 
@@ -23,7 +74,7 @@ impl Rows {
         Self {
             steps: json!(crate::client::summary::shared_steps(&s.steps, roots)),
             waiting_jobs: json!(s.waiting_jobs),
-            held_jobs: json!(s.held_jobs),
+            admission: json!(s.admission),
             total: s.total_steps,
         }
     }
@@ -79,7 +130,12 @@ fn progress_projects_steps_without_visiting_failures() {
 
 /// Keep the record's rows at the driver's last ones. While the hub is slow a
 /// later state takes the place of an earlier one, and the program goes on.
-async fn keep_rows(h: &dyn Hub, id: &str, mut rows: tokio::sync::watch::Receiver<Option<Rows>>) {
+async fn keep_rows(
+    h: &dyn Hub,
+    id: &str,
+    claim: (&str, usize),
+    mut rows: tokio::sync::watch::Receiver<Option<Rows>>,
+) {
     let mut stated = None;
     while rows.changed().await.is_ok() {
         if *rows.borrow() == stated {
@@ -89,17 +145,19 @@ async fn keep_rows(h: &dyn Hub, id: &str, mut rows: tokio::sync::watch::Receiver
             let now = rows.borrow().clone();
             if let Some(now) = &now {
                 amend(h, id, |r| {
+                    ensure!(rescue::claim(r) == claim, "claim changed");
                     ensure!(r["status"] == "running", "ended");
                     for (field, jobs) in [
                         ("waiting_jobs", &now.waiting_jobs),
-                        ("held_jobs", &now.held_jobs),
+                        ("admission", &now.admission),
                     ] {
-                        if jobs == &json!({}) {
+                        if jobs.is_null() || jobs == &json!({}) {
                             r.as_object_mut().unwrap().remove(field);
                         } else {
                             r[field] = jobs.clone();
                         }
                     }
+                    r.as_object_mut().unwrap().remove("held_jobs");
                     r["steps"] = now.steps.clone();
                     r["total_steps"] = json!(now.total.unwrap_or_default());
                     ensure!(fit_rows(r)?, "the rows exceed the hub message limit");
@@ -156,7 +214,7 @@ async fn state_usual(h: &dyn Hub, r: &Value, recipe: Option<u64>) {
     let id = r["id"].as_str().unwrap_or_default();
     let state = || async {
         if let Some(ms) = usual_ms(r, recipe, &records(h).await?) {
-            advance(h, id, |r| r["usual_ms"] = ms.into()).await?;
+            advance(h, id, rescue::claim(r), |r| r["usual_ms"] = ms.into()).await?;
         }
         Ok(())
     };
@@ -177,10 +235,19 @@ impl Worker {
         let (over, stop) = tokio::sync::watch::channel(false);
         let id = field(r, "id")?;
         let record = h.clone();
-        let telling = tokio::spawn(tell(h, r.clone(), queued, stop, self.lane.clone()));
+        let telling = tell(h, r.clone(), queued, stop, self.lane.clone());
+        let lost = cancel.clone();
+        let telling = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = cancelled(&lost) => {}
+                _ = telling => {}
+            }
+        });
         let recipe = job.meta.recipe_rev;
         let (rows, stated) = tokio::sync::watch::channel(None);
         let own = self.lane.clone();
+        let line = self.line.clone();
         let running = tokio::task::spawn_blocking(move || {
             let mut running = BTreeSet::<String>::new();
             let mut first = true;
@@ -207,6 +274,9 @@ impl Worker {
                     changes.push(None)
                 }
                 changes.extend(running.difference(&now).map(|_| now.first().cloned()));
+                if now.difference(&running).next().is_some() {
+                    line.send_modify(|line| line.starts += 1);
+                }
                 changes.extend(now.difference(&running).map(|v| Some(v.clone())));
                 // Suites that end without a start change the count alone.
                 if changes.is_empty() && left != stated {
@@ -252,7 +322,7 @@ impl Worker {
         });
         // The result has every row, so its write need not wait for these.
         let stating = async {
-            let rows = keep_rows(record.as_ref(), id, stated);
+            let rows = keep_rows(record.as_ref(), id, rescue::claim(r), stated);
             tokio::join!(rows, state_usual(record.as_ref(), r, recipe));
         };
         let result = line::beside(running, stating).await;
@@ -267,7 +337,7 @@ impl Worker {
 /// says nothing about the tests, so it delays these events and nothing else.
 /// After the program's end what is left has the wait then in force in all,
 /// and is dropped.
-async fn tell(
+pub(super) async fn tell(
     h: Bus,
     r: Value,
     mut queued: tokio::sync::mpsc::UnboundedReceiver<Change>,
@@ -291,8 +361,14 @@ async fn tell(
             let draft = publish::progress(&r, seq, &change);
             seq += 1;
             let send = || async {
+                if h.host().is_some() {
+                    let current = get(h.as_ref(), id).await?.value;
+                    if rescue::claim(&current) != rescue::claim(&r) || !pending(&current) {
+                        return Ok(false);
+                    }
+                }
                 h.publish(draft.clone()).await?;
-                Ok(())
+                Ok(true)
             };
             let sent = tokio::select! {
                 biased;
@@ -303,6 +379,9 @@ async fn tell(
                 Some(sent) => sent,
                 None => send().await,
             };
+            if matches!(sent, Ok(false)) {
+                return;
+            }
             if let Err(e) = sent {
                 tracing::warn!(%id, %e, "progress not published");
                 if *over.borrow() {

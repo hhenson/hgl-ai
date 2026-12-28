@@ -47,7 +47,7 @@ impl Remotes {
             return Ok(None);
         }
         let range = format!("{base}..{main}");
-        let args = ["rev-list", "--merges", "--parents", &range];
+        let args = ["rev-list", "--topo-order", "--merges", "--parents", &range];
         let merges = self.ws.run_checked(&args, None, None).await?;
         let merge = merge_of(&merges, base, head).map(str::to_owned);
         Ok(merge.map(|merge| (Mark::Single(attempt), merge)))

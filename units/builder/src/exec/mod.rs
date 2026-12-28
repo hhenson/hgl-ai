@@ -1547,65 +1547,11 @@ fn remove_job_locked(h: &dyn HostOps, ws: &Workspace) -> Result<(), HostError> {
     Ok(())
 }
 
-/// Expand `$VAR` and `${VAR}` from `env` (others are left as written).
-pub fn expand_vars(s: &str, env: &[(String, String)]) -> String {
-    let get = |k: &str| {
-        env.iter()
-            .rev()
-            .find(|(n, _)| n == k)
-            .map(|(_, v)| v.clone())
-    };
-    let mut out = String::new();
-    let mut rest = s;
-    while let Some(i) = rest.find('$') {
-        out.push_str(&rest[..i]);
-        let after = &rest[i + 1..];
-        let (name, used) = if let Some(b) = after.strip_prefix('{') {
-            match b.find('}') {
-                Some(e) => (&b[..e], e + 2),
-                None => ("", 0),
-            }
-        } else {
-            let e = after
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(after.len());
-            (&after[..e], e)
-        };
-        match (name.is_empty(), get(name)) {
-            (false, Some(v)) => {
-                out.push_str(&v);
-                rest = &after[used..];
-            }
-            _ => {
-                out.push('$');
-                rest = after;
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
+pub use crate::recipe::expand_vars;
 
-/// `*` and `?` within one path segment.
-pub fn wildcard(pattern: &str, name: &str) -> bool {
-    fn go(p: &[u8], n: &[u8]) -> bool {
-        match (p.first(), n.first()) {
-            (None, None) => true,
-            (Some(b'*'), _) => go(&p[1..], n) || (!n.is_empty() && go(p, &n[1..])),
-            (Some(b'?'), Some(_)) => go(&p[1..], &n[1..]),
-            (Some(a), Some(b)) if a == b => go(&p[1..], &n[1..]),
-            _ => false,
-        }
-    }
-    go(pattern.as_bytes(), name.as_bytes())
-}
-
-/// The default of `step_artifacts_mib`, in bytes.
-pub const ARTIFACT_LIMIT: u64 = 256 << 20;
+pub use crate::recipe::{ARTIFACT_FILES, ARTIFACT_LIMIT, wildcard};
 /// Why a link, a directory or a device is not kept.
 const NOT_REGULAR: &str = "is not a regular file";
-/// The most artifacts kept of one step.
-pub const ARTIFACT_FILES: usize = 100;
 
 #[cfg(test)]
 mod tests {

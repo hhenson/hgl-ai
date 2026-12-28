@@ -37,9 +37,14 @@ fn proc_suite(out: &Path) -> io::Result<()> {
     const SOURCE: &str = "../../kit/tests/proc.rs";
     println!("cargo:rerun-if-changed={SOURCE}");
     let source = fs::read_to_string(SOURCE)?;
-    let (docs, items) = source
-        .split_once("#![cfg(feature = \"integration\")]")
-        .expect("expected the kit process suite's integration gate");
+    // Either form leaves the suite empty without the feature.
+    let (docs, items) = [
+        "#![cfg(all(unix, feature = \"integration\"))]",
+        "#![cfg(feature = \"integration\")]",
+    ]
+    .iter()
+    .find_map(|gate| source.split_once(gate))
+    .expect("expected the kit process suite's integration gate");
     assert!(
         docs.lines()
             .all(|line| line.starts_with("//!") || line.is_empty())

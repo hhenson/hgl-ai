@@ -1413,12 +1413,13 @@ mod tests {
             .render_accounts(&["UADMIN".into()], &[("rules".into(), "URULES".into())])
             .unwrap();
         let conf = render_conf("127.0.0.1", 4222, Path::new("/srv/hub"), &accounts);
-        assert!(conf.starts_with(
+        let pid_sep = if cfg!(windows) { r"\\" } else { "/" };
+        assert!(conf.starts_with(&format!(
             "# hgl-ai hub, written by the kit's layout; writing it again replaces it.\n\
-             host: \"127.0.0.1\"\nport: 4222\nmax_payload: 4MB\npid_file: \"/srv/hub/nats.pid\"\n\n\
-             jetstream {\n  store_dir: \"/srv/hub\"\n}\n\naccounts {\n  HUB {\n    jetstream: enabled\n\
-             \x20   users: [\n      { nkey: \"UADMIN\" }  # administrator\n"
-        ), "{conf}");
+             host: \"127.0.0.1\"\nport: 4222\nmax_payload: 4MB\npid_file: \"/srv/hub{pid_sep}nats.pid\"\n\n\
+             jetstream {{\n  store_dir: \"/srv/hub\"\n}}\n\naccounts {{\n  HUB {{\n    jetstream: enabled\n\
+             \x20   users: [\n      {{ nkey: \"UADMIN\" }}  # administrator\n"
+        )), "{conf}");
         assert!(
             conf.contains("{ service: \"evt.rules.>\", accounts: [\"rules\"] }"),
             "{conf}"

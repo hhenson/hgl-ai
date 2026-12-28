@@ -568,7 +568,7 @@ redacted and escaped with `redact::line`.
 | `policy_id_bytes` | 80 | 16 to 16384 | An id quoted from review rows that are refused |
 | `policy_error_bytes` | 512 | 16 to 16384 | The decoder's error for review rows it cannot read |
 | `sendback_evidence_bytes` | 16384 | 64 to 65536 | One review's evidence, or its limitations, in a send-back's note, the author's text in a review's, and one receipt's findings in the review of a landed head |
-| `sendback_note_bytes` | 262144 | 4096 to 1000000 | The whole text of a send-back, as its note encodes it. What is cut stays named by its EVT place |
+| `sendback_note_bytes` | 262144 | 4096 to 1000000 | The send-back evidence budget in encoded bytes. A designer’s edits can extend it within the note limit. What is cut stays named by its EVT place |
 | `lander_text_bytes` | 1024 | 64 to 16384 | The text kept from a lander's answer, such as a failed gate's line, a line or a path of the forge's refusal of a Ready, and each text of a worker's report to the controller |
 | `land_ask_seconds` | 30 | 1 to 3600 | Seconds to wait for the lander's reply to one land request |
 | `land_valid_seconds` | 1209600 | 86401 to 31536000 | Seconds for which the lander can take one land request, from each time it is sent. Longer than the day for which the hub takes a repeat for sent already, so that a later try is a new message |
@@ -582,9 +582,23 @@ redacted and escaped with `redact::line`.
 | `not_run_wait_seconds` | 60 | 1 to 86400 | Seconds before work that was not run is first asked for again, where the rules have no `stall_limits.not_run_wait` (see "Work that was not run") |
 | `override_request_seconds` | 300 | 1 to 86400 | Seconds that `hgl-ai coordinator override` waits for the answer, without `--wait` |
 | `again_request_seconds` | 70 | 1 to 3600 | Seconds that `hgl-ai coordinator again` waits for the answer. In a turn the bridge's deadline counts as well (see below) |
+| `ready_linux_weight` | 1 | 1 to 1000 | Relative Linux share for cross-platform Ready placement |
+| `ready_macos_weight` | 1 | 1 to 1000 | Relative macOS share for cross-platform Ready placement |
 | `step_tries` | 3 | 1 to 100 | Tries of one step of the operator or the controller while its outcome is not known. Each can wait `bind_seconds` |
 | `step_retry_seconds` | 300 | 1 to 86400 | Seconds until such a step that is still open, or a bind that got no answer, is tried again |
 | `step_reason_bytes` | 4096 | 64 to 65536 | The operator's reason in the worker's note and the decision |
+
+The tuning health check reports both Ready weights. The coordinator's
+placement handler takes the builder's eligible hosts and each host's build
+and release test slot counts, including occupied slots and queued work.
+It prefers hosts with room in both queues, then ranks by the higher of the
+two projected loads relative to capacity and OS weight. It still chooses
+an eligible host when all are busy. A named OS limits the choice.
+
+The coordinator handler needs a hub contract and a builder caller before
+it can place live Ready requests. The request needs the optional OS and,
+for each eligible host, its label, OS, and `slots`, `used` and `waiting` for
+both build and test. The reply returns the host label.
 
 An escalation can quote the judge's text, so its detail is cut by the two
 `review_*_bytes` keys before `escalation_bytes`. For refused review rows, a
@@ -826,14 +840,32 @@ The read holds by two events of one bridge that is not revoked:
 | The designer | Next |
 | --- | --- |
 | has not finished | wait |
-| sends `evt.roles.blocked` with the same `about`, `ask` or not | `escalate` with its text, unless a later done of the same turn lifts it |
-| ends the turn without that done, or the turn fails | `escalate` |
+| sends `evt.roles.blocked` with the same `about`, `ask` or not | `sendback` to the author once the turn is over, unless a later done of the same turn lifts it |
+| does so with a text that begins with `could not read` | `escalate` with its text, also once the turn is over |
+| does so again after the author had a send-back for an earlier read | `escalate` with its text |
+| ends the turn without that done, or the turn fails, also after a `blocked` | `escalate`, with the text of the `blocked` |
+| sends a `blocked` that is not from the bridge of that turn, or comes after its end | `escalate` with its text |
 | is not configured, or not alone in its role | `escalate` |
 | wrote part of the change, by the bridge's turns that can write | `escalate` |
 
 Each `escalate` has the rule `contract-read` and goes out once the last review is
-due. No finding goes to the author by itself: a `blocked` can also say that the
-designer could not read. After one, only a new head gets a new request.
+due. The request asks the designer to begin with `could not read` (or `cannot
+read`) where that is so. The names of the runtime and the role can stand before it.
+Any other `blocked` asks for edits.
+
+The edits go to the author as findings do (#6151, "Send-backs" below), with the rule
+`contract-read`, or `receipt-findings` where review findings or an architect's
+objection go with them. If a send-back for this head was out before the designer's
+turn was over, one more takes its place, with the edits and what else still stands.
+The note can extend past `sendback_note_bytes` to carry the designer's full text
+within the note limit. Other findings keep up to a quarter of the ordinary
+budget when there is room after the designer’s text. If the text is cut or EVT no longer has it, the note says so and the round
+does not count as the author's. The send-back and escalation decisions name the
+EVT place of the text. An escalation whose reason cuts the designer's text starts
+with `Excerpt:`. The comment with the text on the
+pull request is for `units/forge` (#6152). Only a new head gets a new request: a
+Ready at the same one disputes nothing and records one wait. The next refusal on
+this pull request then goes to a person, until a read has held.
 
 A last review that was asked for before the read held does not count, and is
 asked for again, once: an answer to the early one that comes later asks for no
@@ -877,7 +909,8 @@ of `crates/gh/src/routing.rs`, with `author_seats` and `current_seats` of
 slice 1. Bridge writers and lander events replace forge reads and comments.
 
 Work goes back for findings in a receipt that answers a request of the
-current visit, for an architect's objection at the current head (below), for a `BLOCKED` with failure `checks_failed` or
+current visit, for an architect's objection at the current head (below), for the
+edits of the designer's read (above), for a `BLOCKED` with failure `checks_failed` or
 `build_failed`, and for a `CONFLICT` with failure `blocked`. A `CONFLICT`
 with any other failure is refused as contradictory. It can also go
 back where the forge itself says that the head does not merge (below). Only the
@@ -906,14 +939,16 @@ again at the next delivery. If the bridge refuses it for any other reason and
 no turn runs, one `escalate` says so, and the same pick is not asked for
 again under the same rules. An author that cannot be named goes to the controller.
 
-A send-back is made once for each visit. It stays as decided once its note,
-decision or bind is out, and until then it is decided again from what is
-known. While it stands, no review goes out for that head. Each Ready that
-arrives there after the note records one wait, except one that opens a dispute
-(below). A new head, or a push that returns to this one, starts a new visit and
-its review carries the earlier findings. An order belongs to the visit in which its Ready stands, by EVT
-place, so an earlier event that comes late sends nothing again. A note that is out gets its
-decision even if the head has moved. A bind that has not won is made void.
+A send-back is made once for each visit, but for a newer `main` (below) and for
+edits of the designer that came after it (above). It stays as decided once its note,
+decision or bind is out, and until then it is decided again from what is known.
+While it stands, no review goes out for that head. Each Ready that arrives there
+after the note records one wait, except one that opens a dispute (below). A new
+head, or a push that returns to this one, starts a new visit and its review carries
+the earlier findings. An order belongs to the visit in which its Ready stands, by
+EVT place, so an earlier event that comes late sends nothing again. A note that is
+out gets its decision even if the head has moved. A bind that has not won is made
+void.
 
 The note quotes the receipt from its EVT place, or the line saved in the
 task row once EVT has dropped it. Text is redacted and bounded, first each
@@ -963,7 +998,7 @@ gave them. Its stamp has that head as `earlier` and that reviewer's findings. Th
 | findings again | one more send-back, which says that only a new head enters review again |
 | a Ready while the reviewer has the dispute | nothing |
 | a Ready after findings that followed a dispute | one wait |
-| a Ready while a failed gate or a conflict of this head stands | one wait |
+| a Ready while a failed gate or a conflict of this head stands, or the send-back has the designer's edits | one wait |
 
 No other binding is asked: none has read the change. While that one cannot be
 used, one `escalate` says so, or a `park` if only a place or its allowance is
@@ -976,6 +1011,13 @@ reviewer answers for its own findings. With `after_findings` on an earlier
 stage, as in the policy of 2026-12-19, a clean answer of the final reviewer
 still leaves that earlier review due again, and then the final one: the lander
 counts no receipt from before a finding.
+
+A finding or an objection is told by its place and the EVT of that (#6135). After
+EVT is remade another one can come at the place of one that was sent back or
+disputed. It goes to the author first. If a send-back is out, that is at the next
+Ready there, which then disputes nothing. The send-back's row lists the findings
+that its note is for, so one that the author has is told from one that came since.
+A Ready of an earlier EVT disputes nothing of a later one, however high its place is.
 
 The request for each round after a reviewer's first, at a new head too, ends
 with the author's text of the Ready that it is for, read from EVT at its place,
@@ -1386,6 +1428,15 @@ a later denial, whatever their places (#6079). For a row that an earlier
 version saved, EVT itself tells: a place that no longer holds that same answer,
 to a request that the step knows, is of an earlier EVT. A copy of a receipt or
 signoff is as old as its original, also if that is of an earlier EVT.
+
+The same holds for all that the row compares with a visit: its start, the Ready
+that a request, a send-back or a landing step rests on, the first place of each
+land ask, an operator's drop and an answer that ended an ask (#6119). A refusal
+or a review of an earlier EVT says nothing of a visit that began in a later one.
+The judge of a review knows no EVT. It gets the places as they are while all are
+of one EVT, and else numbers in the same order. What the forge said of a pull
+request is folded in that order too, and an event keeps its own entry where one of
+a later EVT has the same place.
 
 Keep an operator's drop as a fact of its head, even if no step knows the
 entry yet or the PR's task is not proved. It counts for the task that the

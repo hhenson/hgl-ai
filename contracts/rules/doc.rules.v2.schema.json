@@ -1095,16 +1095,21 @@
         },
         "step_backfill_seconds": {
           "type": "object",
-          "description": "Backfill window for legacy requests. Fixed job requests always wait in arrival order.",
+          "description": "Backfill window for legacy requests. Gates go first for slots and step admission. Within each priority, fixed requests wait in arrival order unless exempt from the memory wait.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,
             "maximum": 4294967295
           }
         },
+        "step_count_percent": {
+          "type": "object",
+          "description": "Percentage of the highest recent measured peak counted toward the memory reservation. Defaults to 100. Leaves unmeasured estimates and the step's memory limit unchanged.",
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 100}
+        },
         "step_small_mib": {
           "type": "object",
-          "description": "Size limit in MiB for passing a protected legacy request.",
+          "description": "A step whose highest recent measured peak is at most this many MiB skips the memory wait. Defaults to 1024. Zero disables the bypass. Also limits the size of a request passing a protected legacy request.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,
@@ -1304,7 +1309,7 @@
     },
     "tester": {
       "type": "object",
-      "description": "Added (hgl-ai#3199): the figures of the tester's step admission rules that replace those of a host's own file, by figure and by the host of the tester. One is set by `tester.<figure>.<host>`. Each has the name, the range and the meaning of 0 that it has in `builder`. A host that is not named keeps its own file's figure.",
+      "description": "Added (hgl-ai#3199): the figures of the tester's step admission rules that replace those of a host's own file, by figure and by the host of the tester. One is set by `tester.<figure>.<host>`. Each has the name, the range and the meaning of 0 that it has in `builder`. Changes apply to waiting steps without a restart. A host that is not named keeps its own file's figure.",
       "properties": {
         "step_pool_gib": {
           "type": "object",
@@ -1326,12 +1331,22 @@
         },
         "step_backfill_seconds": {
           "type": "object",
-          "description": "Backfill window for legacy requests. Fixed job requests always wait in arrival order.",
+          "description": "Backfill window for legacy requests. Gates go first for slots and step admission. Within each priority, fixed requests wait in arrival order unless exempt from the memory wait.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,
             "maximum": 4294967295
           }
+        },
+        "step_count_percent": {
+          "type": "object",
+          "description": "Percentage of the highest recent measured peak counted toward the memory reservation. Defaults to 100. Leaves unmeasured estimates and the step's memory limit unchanged.",
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 100}
+        },
+        "step_small_mib": {
+          "type": "object",
+          "description": "A step whose highest recent measured peak is at most this many MiB skips the memory wait. Defaults to 1024. Zero disables the bypass.",
+          "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 1048576}
         },
         "slots": {
           "type": "object",
@@ -1954,6 +1969,12 @@
           "type": "string",
           "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
           "description": "v2's [limits] turn_timeout (Limits): the hard limit of an agent turn. v2's value: 2h."
+        },
+        "silent_turn_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "v2's [limits] silent_turn_minutes (Limits, crates/config/src/lib.rs, default 15, hgl-ai#5709, hgl-ai#5886): uninterrupted minutes with no agent event during a turn of any v3 role before notifying the operator with the running process while the turn continues. Must be positive; absent uses 15."
         },
         "disk_alert_every": {
           "type": "string",

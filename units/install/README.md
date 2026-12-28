@@ -50,8 +50,9 @@ the command line.
    recorded bucket that is missing still refuses, and nothing is made.
    `receiver` has a key and a bucket but is no service.
 2. On macOS use the verified homes and dormant launch jobs from #2663. In
-   the seat home supply only that host's private 0600 bridge credential. The
-   Mac has no operator key. A deploy agent is optional there and has a key of
+   the seat home supply that host's private 0600 bridge credential. The
+   Mac has no operator key. If this Mac runs the fleet scheduler, see below.
+   A deploy agent is optional there and has a key of
    its own, see "The deploy agent of a Mac". Builder and tester have a home
    of their own, see "The build home of a Mac". One person's own Mac needs
    no account and no root step, see "One person's own Mac".
@@ -119,7 +120,7 @@ the command line.
    `services/<role>.toml` files through `HGL_AI_HOST_FILE`. The builder
    runs `builder serve`, the tester runs `test serve`, each with its own
    `[hub]`, `[tree]` and unit settings. Deploy takes `serve` or `agent`.
-   Both are local to the hub. Other service inputs must support a
+   The scheduler takes `serve`. Other service inputs must support a
    zero-argument start. With per-host worker contracts, use the
    qualified principal in the profile. The local worker launcher keeps
    its short name.
@@ -176,6 +177,10 @@ the command line.
    adaptors even when they have no command groups. On Mac the launchers
    retain the bootstrap Git directory before system tools. Private vendor
    programs in the login's `.local/bin` and `.cargo/bin` follow system tools.
+
+   On a Mac seat, the build and test wrappers offer status and log, and the
+   seat has no builder or tester service credentials, so direct starts are
+   subject to the existing hub permissions and sandbox.
 
    Stage replaces nothing that it staged before, unless the program's table
    says `replace = true`. Then the program and its settings become the ones in
@@ -259,6 +264,213 @@ the command line.
    reports. Enable each reviewed service separately. Automatic rolls need
    the protected helper and compatible service manager (#2667, #2681, #2682).
 
+## One scheduler for the fleet
+
+1. As the Linux service user, run `install prepare` and `install apply` with
+   the current hub profile. Adding the scheduler alone reloads the hub and
+   leaves all services running. Keep the issued `nats/credentials/scheduler.cred`
+   in place.
+2. Stage `[program.scheduler]` on the Linux hub for the operator's commands
+   with the reviewed `path`, `sha256` and `manifest` from the staging instructions.
+   Stage writes `[scheduler.hub]` in `services/scheduler.toml`. It also updates
+   an existing `operator.toml` without restarting any service.
+3. Run the service on **one** host. If it runs on a Mac, keep the Linux
+   service disabled. Privately copy the scheduler key to the Mac's
+   `credentials/scheduler.cred` (0600) and stage the macOS build there
+   (#6158). The scheduler lease allows one generator.
+4. Start rules and deploy before the scheduler. Stop the scheduler first
+   for a full shutdown. Disable it on the old host before moving it.
+
+| Host | Start | Stop and disable |
+| --- | --- | --- |
+| Linux hub | `install start scheduler` | `systemctl --user disable --now hgl-v3-scheduler.service` |
+| Single-user Mac | `install apply --single-user` | `install stop scheduler --single-user` |
+| Dedicated Mac, after the owner registers the dormant job (#6160) | From the seat home, `../launch-scheduler start` | Remove `queue-scheduler/ready` and end the job |
+
+Linux and single-user macOS need no root command. Doctor checks the local
+service or launchd job. On Linux it also asks a running scheduler for its
+lease and schedules. Use `rules show schedules` and `rules set schedules.NAME
+JSON --reason TEXT` to choose the cadence, grace and expiry. With no schedule
+there is no automatic tick. Each tick lets deploy consider a roll.
+`schedule trigger NAME` requires the running service.
+
+If the scheduler is down, use the Linux service login with the staged CLI
+and scheduler from #6158. Give the schedule name and a one-line reason.
+
+```sh
+v3=$HOME/.local/share/hgl-v3
+HGL_AI_HOST_FILE=$v3/operator.toml "$v3/bin/hgl-ai" schedule tick NAME --reason "scheduler down"
+```
+
+The command refuses a held lease. Otherwise it gives one immediate tick,
+records the operator and reason, and leaves planned ticks unchanged.
+
+## Before adding a Mac
+
+Give the owner the reviewed `mac-host.sh` alone. From its directory, in an
+ordinary login, run `/usr/bin/env -i /bin/sh ./mac-host.sh --check` (#6159).
+This inventory needs no profile, network, sudo or service login. It reads
+system limits, space, occupied local role IDs, launchd and slot selections.
+It checks tool locations without running the tools. A system compiler may
+be a stub. The SDK reading comes from the selected developer directory.
+
+`unknown` or `incomplete` means the reading could not be confirmed. An
+override and a running job can disagree during handover. `DONE:` means the
+inventory finished. It does not authorize a switch. Private configuration,
+the shared memory budget and the build login's actual tools still need
+verification. This version accepts only `--check`.
+
+### Fixed shares for simultaneous builds
+
+Use the reviewed installer's read-only check before staging both workers.
+The build stage is the caller's private 0600 file. Keep the old builder's
+configuration on its own host and out of both v3 homes.
+
+```sh
+hgl-ai-install install mac-budget BUILD_STAGE HEADROOM_GIB V2_GIB V3_JOBS < V2_CONFIG
+```
+
+Once v2 has retired and its work has finished, pass 0 for its share and
+redirect from `/dev/null`.
+Otherwise the v2 configuration must set a positive `builder.step_memory_gib`
+within that share. The report gives the configured places, pool and reserve.
+
+In each worker's `settings.resources` set positive `concurrency`,
+`step_jobs` and `step_pool_gib`. Set the builder's `step_max_parallel=1`.
+The two pools, the v2 share and positive headroom for
+the system, seats and peaks must fit physical RAM. Each pool must also fit
+after its own `step_reserve_gib`. Memory scratch comes out of the tester's
+pool once. It must leave space for tests.
+
+Budget `V3_JOBS` across both workers. Each uses `slots` (default
+`concurrency`) times `step_jobs`. Leave `jobs_by_step` empty on both workers.
+Recipes and live rules can still exceed these defaults (#6180, #6181).
+Keep a host requiring a strict ceiling out of routing until that is enforced.
+
+The check only reads startup settings. Before routing work, verify the
+running v2 builder's figures separately. Check v3 overrides with
+`build resources` and `test resources`. Reservations can be exceeded.
+On macOS `cap` limits each command tree. Its host-wide admission settings
+apply on Linux only (#6176).
+
+### Fresh dedicated Mac with worker pairs
+
+`install mac-host < profile > mac.sh` prints a host-specific script for
+review. Generate it in the private input directory. Keep the inputs, output
+and their digests off the forge. Use the same reviewed installer revision
+for generation and execution. Do not combine this with the four-job
+bootstrap or the bridge migration below.
+
+| Local input | Contents |
+|---|---|
+| `build.toml`, `deploy.toml` | Private 0600 `install stage` files for the same host, endpoint and `uname -n`, under different role names |
+| `build.tar` | Native toolchain, private Cargo and Git settings, read-only forge include, worker keys, contracts, tools (including nats, nats-server and node), programs and stage sources |
+| `deploy.tar` | Host deploy-agent key, contracts, archived manifests and stage sources. Only a seat host also takes the bridge key, roles, adaptors and all three Codex executables |
+| `install`, `helper`, `reboot` | Reviewed native hgl-ai-install, hgl-ai-deploy-mac and hgl-ai-reboot-mac |
+
+Use reviewed archives relative to each new home. Include only inputs,
+no queues, prior installation state, operator keys or signing keys.
+Extracted private directories need mode 0700, secrets 0600. Only the
+respective unprivileged role extracts its archive. Stage paths refer to the
+final homes `PARENT/build` and `PARENT/deploy`. Use the build stage described
+below with disk scratch. The agent settings follow “The deploy agent of a
+Mac”, with `UNITS=PARENT/units`. Use exactly builder and tester (both
+services), deploy (no service), and bridge (service) only where requested.
+Include each unit's archived manifest. A deploy-only stage has exactly
+`deploy-agent.HOST` and no seat or AI programs.
+
+The profile is TOML. Supply all fields locally.
+
+| Field | Value |
+|---|---|
+| `parent` | New direct child of /Library containing v3 |
+| `build_uid`, `deploy_uid` | Distinct free IDs in 450–499. Both stage users start with an underscore and contain v3 |
+| `bridge` | false for a worker-only host |
+| `headroom_gib`, `v2_gib`, `v3_jobs` | As in the share check above |
+| `v2_label` | Existing builder label without the standby suffix |
+| `[retire]` | Required only without a bridge. Supply the hub label `lane`, login `user`, numeric `uid` and reviewed `plist_sha256` of the single enabled v2 builder |
+| `v2_config` | Only with a positive v2 share on a seat host. Absolute path to the active builder's private config |
+| `min_free_kib`, `min_files`, `min_processes` | Positive floors for space including rollback, open files and processes. No global changes |
+| `exit_seconds` | Positive launchd allowance at least as long as the longest job |
+| `verify_seconds` | Optional positive wait for worker startup and v2 recovery. Defaults to 60. Both require three stable PID observations |
+| `[release]` | Each agent unit by name with its staged COMMIT.BUILD |
+| `[sha256]` | Lowercase hex for install, helper, reboot, "build.tar" and "deploy.tar" |
+
+Worker-only hosts require `bridge=false` and `v2_gib=0`. For example,
+on a daytime worker set `headroom_gib=80`, `v3_jobs=8` and both workers'
+`settings.resources` to
+`concurrency=1`, `step_pool_gib=24` and `step_jobs=4`, with no named
+overrides. Set `step_max_parallel=1` on the builder only. Adjust places,
+pools, jobs and headroom to the approved shares. The dry plan prints the
+configured figures. Startup defaults can be overridden by recipes and live
+rules. No bridge, AI login or seat credentials belong here.
+
+State `includes=["hgl-ai#3193"]` in the tester service's program when
+verified. Bare builder and tester commands on a seat take no settings
+or includes. Generation checks stage inputs and pins both worker service
+files. Replay compares both files under the stage locks before stopping
+v2, even when interrupted before the stage marker was written.
+Activation checks them again under the locks.
+
+Review `/usr/bin/env -i /bin/sh ./mac.sh --dry-run` as an ordinary user.
+It prints the plan without inspecting the target. For an inventory use
+`mac-host.sh --check`. Before a switch get clearance, exclude the new
+roles from placement and keep deploy orders off the host. Keep an
+intermittent host out of landing traffic pending #6162–#6166.
+
+For a worker-only host the hub operator identifies the local builder
+`$lane` and every row whose `proxy` is that label in
+`hgl-ai builder list --json`. Run `hgl-ai builder retire LABEL` for each,
+then set `at=$(date -u +%Y%m%dT%H%M%SZ)`. Confirm accepted and queued work
+has settled on every lane. From subsequent heartbeats prepare the private
+report on the hub using the same shell.
+
+```sh
+umask 077
+hgl-ai builder list --json > builders.jsonl &&
+jq -se --arg lane "$lane" --arg at "$at" '
+  map(select(.label == $lane or .proxy == $lane)) |
+  if any(.label == $lane) then {retired_at:$at,builders:.} else error("missing local lane") end
+' builders.jsonl > retired.json
+```
+
+Include only `retired.json` in the kit from this step. Root requires
+each lane to be reachable, retired and idle with the local PID, updated
+after retirement and less than 120 seconds ago. Refresh the report if stale.
+The script stages both private homes with the reviewed installer under
+their respective logins and checks the tools while v2 is still running.
+Under both stage locks it rechecks the worker settings, job and retirement
+report before disabling and unloading v2. If the report ages out, refresh
+it and rerun. The plist and work stay in place. A seat host keeps v2 running.
+
+For an authorized run use one noninteractive root invocation in a protected
+root-owned 0700 kit directory. Use single-link root copies, 0700 for
+`mac.sh` and `install`, 0600 for the rest. Verify the reviewed script
+digest independently before execution. Run `/usr/bin/env -i /bin/sh ./mac.sh
+--apply`. It performs the same preflight as the generated script's
+`--check` before creating the parent.
+
+On `STOPPED at`, preflight refusals leave the target alone. A failure
+during provisioning, private stage, role checks or startup can leave
+partial state. Correct the cause and repeat the identical kit. Do not
+edit a journal. `DONE:` still needs hub health, live resources, SDK and
+access checks before routing. After an external drain, undo locally as
+root with `/usr/bin/env -i /bin/sh ./mac.sh --back`. This unloads the
+initial jobs, removes the grant and boot files and restores the saved
+v2 job. It retains accounts, work and journals. Verify the old builder
+before the operator runs `hgl-ai builder resume LABEL` for each retired lane.
+Routing stays with the operator. Once deploy has rolled, use its rollback
+and handover procedures. The bootstrap refuses a changed slot or binary.
+
+If a permanent kit error prevented staging, use the original kit's
+`--back` first. Before unit creation only, run
+`/usr/bin/env -i /bin/sh ./mac.sh --retire-plan` with that kit. It requires
+the undo record, no grant or jobs and a restored v2 builder on a worker-only
+host. It archives the prior homes and programs under a private root directory
+and keeps the role identities. Generate the corrected kit for the same roles,
+repeat the retirement checks and apply. A partial account can resume only
+with the UUID recorded by root before creation.
+
 ## The build home of a Mac
 
 The bootstrap (`packaging/v3-macos`) makes two homes. `install` tells them
@@ -268,7 +480,7 @@ directories of both is refused, and so is a host file of the other role.
 
 | | Seat home | Build home |
 | --- | --- | --- |
-| Services | `bridge.<host>`, `deploy-agent.<host>` | `builder.<host>`, `tester.<host>` |
+| Services | `bridge.<host>`, `deploy-agent.<host>`, optional `scheduler` | `builder.<host>`, `tester.<host>` |
 | Others | roles, seat adaptors, commands | `cap`, `tree`, `checks`, `cli`, `install` |
 | Refused | builder, tester, `[contracts]`, `[build_home]` | logins, `[landing]`, `[skills]`, `[manifests]`, `[limits]`, `[load]`, `tree.shared_places` |
 
@@ -331,9 +543,13 @@ it so until the operator's switch, after the proofs of #2677, #2678 and #2680. A
 worker that runs also reports on its own settings. Its health on the hub is
 asked on the hub's host, where the operator's key is.
 
+Once root has moved a service to its own directory (`install mac-pairs`), its row, also of
+the bridge and of deploy's agent in the seat home, says which slot launchd runs. Both at once
+is right for a unit that hands over its work.
+
 ## One person's own Mac
 
-`--single-user` runs the bridge, and the builder and the tester where they are staged,
+`--single-user` runs the staged bridge, workers and optional fleet scheduler
 in your own macOS login: no `sudo`, no other account (#5353). Use accounts of their own
 on a shared or unattended Mac. A Mac that has those is refused here.
 
@@ -341,7 +557,8 @@ Everything is in `.hgl-v3-single-user` in your home, 0700, and that directory is
 `HOME` of every service and CLI. Of your own files only the definitions
 `Library/LaunchAgents/org.hgl-ai.v3.single.<service>.plist` are written.
 
-**`apply` refuses, and writes and starts nothing, until the staged cap has the single-user rules (#5423).**
+**The bridge and workers require a staged cap with the single-user rules (#5423)
+before `apply` starts anything.** The scheduler runs no jobs.
 
 All processes have your UID, so Seatbelt is the only boundary. `apply` therefore first asks
 cap, in each profile that the services use, whether a run is kept from the service's key,
@@ -353,7 +570,7 @@ session. No Mac has run this yet: its tests play launchd, the account records an
 | Command, each with `--single-user` | Does |
 | --- | --- |
 | `install prepare` | Makes the private directories. What is there stays |
-| `install stage < FILE` | As step 3, for `bridge.<host>`, `builder.<host>`, `tester.<host>`, roles, seat adaptors and commands. Put `credentials/<role>.<host>.cred` there first, 0600. The workers also need `toolchain`, `[tree]`, `[contracts]` and their tools, as in "The build home of a Mac". `[landing]`, `[manifests]`, the workers' forge login, shared places and every other service are refused |
+| `install stage < FILE` | As step 3, for `bridge.<host>`, `builder.<host>`, `tester.<host>`, roles, seat adaptors and commands. Put `credentials/<role>.<host>.cred` there first, 0600. For `scheduler` see "One scheduler for the fleet". The workers also need `toolchain`, `[tree]`, `[contracts]` and their tools, as in "The build home of a Mac". `[landing]`, `[manifests]`, the workers' forge login, shared places and every other service are refused |
 | `install login ACCOUNT --runtime RUNTIME [--pasted] [--reauth]` | Signs an account in. A runtime whose CLI has no login directory of its own on macOS (Claude, AGY) is refused: it could replace your own sign-in |
 | `install apply [--bridge-exit-seconds N]` | Writes and loads a LaunchAgent for each staged service, now and for each login. One that runs with the same definition is left alone, one that ended is started again, and one that was disabled is enabled. `N` is how long the bridge may end its running turns before launchd kills it: 86400, or what an earlier run set |
 | `install stop [SERVICE...]` | Ends all or these, and removes their definitions. The stack stays. Do it before a stage that replaces a program, for all services before one that replaces `cap`, then `apply` |
@@ -385,24 +602,30 @@ key (#2777). Nothing here starts it.
    units. The entry point is the bootstrap's, `bin/deploy` without arguments, and it runs
    `deploy agent`. Stage refuses the agent while `queue-deploy` holds a request, and the
    bridge while `queue-bridge` does, since launchd would start it. In `[….settings.agent]` `lock` is under this home,
-   `reboot` is `UNITS/deploy/hgl-ai-reboot`, and `units` has these two and no other, with `UNITS`
-   the directory `units` beside the home:
+   `reboot` is `UNITS/deploy/hgl-ai-reboot`, and `units` has `deploy` and any of the services
+   below, with `UNITS` the directory `units` beside the home. One agent rolls them all: the
+   build home has none.
 
    | Unit | `helper` | `stage` | `binary` | `service` |
    | --- | --- | --- | --- | --- |
-   | `bridge` | `UNITS/bridge/hgl-ai-deploy` | `UNITS/bridge/stage` | `UNITS/bridge/bin/bridge` | `true` |
+   | `bridge`, `builder`, `tester` | `UNITS/UNIT/hgl-ai-deploy` | `UNITS/UNIT/stage` | `UNITS/UNIT/bin/UNIT` | `true` |
    | `deploy` | `UNITS/deploy/hgl-ai-deploy` | `UNITS/deploy/stage` | `UNITS/deploy/bin/deploy` | `false` |
 
-3. Stage the bridge too, if it is not. Then print root's step as the seat login, with
-   `install mac-pairs < FILE`. It changes nothing and needs no right:
+3. Stage the services too, each in its home. Then print root's step as the seat login, with
+   `install mac-pairs < FILE`. It changes nothing and needs no right. For the builder and the
+   tester the build login prints `install mac-pairs --build`, and FILE ends with that:
 
    ```toml
    git_dir = "/opt/git/bin"            # as in the bootstrap's profile
-   bridge = "COMMIT.BUILD"             # the releases that are staged now
-   deploy = "COMMIT.BUILD"
+   deploy = "COMMIT.BUILD"             # the releases that are staged now
+   bridge = "COMMIT.BUILD"             # these three as in the agent's units, else left out
+   builder = "COMMIT.BUILD"
+   tester = "COMMIT.BUILD"
    bridge_exit_seconds = 86400         # the default: how long the bridge may end its work
+   builder_exit_seconds = 86400        # the same for the builder
+   tester_exit_seconds = 86400         # and for the tester
    agent_exit_seconds = 300            # the default, for the agent
-   manager_seconds = 540               # the default, for one step of the bridge's helper
+   manager_seconds = 540               # the default, for one step of a service's helper
    verify_seconds = 60                 # the default: how often root looks whether a job runs and is `ready to roll`
 
    [helper]                            # the reviewed hgl-ai-deploy-mac, readable to this login
@@ -414,11 +637,17 @@ key (#2777). Nothing here starts it.
    sha256 = "..."
    ```
 
-4. **Once, by the operator:** review the script and run it as root, without arguments. It is
+4. Before that, each of the two logins and root can run `sh SCRIPT check`. It names every job
+   that it sees and what only another login or root can read, and changes nothing. As root it
+   refuses all that the real run refuses, but for a lock that is held.
+5. **Once, by the operator:** review the script and run it as root, without arguments. It is
    the only protected step. It takes the staged programs and the two helpers by their SHA-256 and
    makes, with the texts that it shows, what units/deploy lists in "The helper of a Mac":
-   `UNITS/bridge` and `UNITS/deploy`, the sudo rules of the seat login's UID for exactly the
-   helper's command lines (`hgl-v3-mac-units`), the bridge's pair and the agent's guard.
+   a directory in `UNITS` for each unit, the sudo rules of the seat login's UID for exactly the
+   helper's command lines (`hgl-v3-mac-units`), the pairs and the agent's guard. The build
+   login gets no right. The pairs of builder and tester run as that login, with what their
+   launchers set. The tester's launcher also makes its disk in memory, and a pair has no
+   launcher: until #6174 such a tester uses its own directory.
 
    For a planned restart (units/deploy, "The reboot helper of a Mac") it also puts
    `hgl-ai-reboot-mac` at `UNITS/deploy/hgl-ai-reboot`, root's and 0755, and adds one line to
@@ -428,23 +657,44 @@ key (#2777). Nothing here starts it.
    #UID ALL=(root) NOPASSWD: NOSETENV: UNITS/deploy/hgl-ai-reboot reboot
    ```
 
-The script disables the bootstrap's jobs `org.hgl-ai.v3.deploy` and `org.hgl-ai.v3.bridge`,
-empties their queues, asks them to stop, waits for their end however long the bridge works, and unloads
-them. Only then does it load `org.hgl-ai.v3.bridge-a` and `org.hgl-ai.v3.deploy-agent`, or starts
-one that is there and idle, and sees that each keeps its process. So no two of them run together, and there is a moment without a bridge. Cut off, also by a
-restart of the host, the Mac may be without a bridge or an agent until the script runs
+The script ends the bootstrap's `org.hgl-ai.v3.deploy`. Then for one service after the other
+it disables the bootstrap's job, empties its queue, asks it to stop, waits for its end however
+long it works, and unloads it. Only then does it load `org.hgl-ai.v3.UNIT-a`, or starts
+one that is there and idle, and sees that it keeps its process. The agent's
+`org.hgl-ai.v3.deploy-agent` comes last. So no two of a unit run together, and each takes no new
+work from its stop to the end of its last. Cut off, also by a
+restart of the host, the Mac may be without a service or an agent until the script runs
 again. It then goes on, and changes nothing that a roll has changed since. Before any job is
 touched it refuses another program, login or setting than when it was printed, a file or
 directory that is not root's alone, an earlier file of another content, a stage, roll or `abandon`
-under way, a job of another definition under one of these names, and a bridge in the other slot,
+under way, a job of another definition under one of these names, and a service in the other slot,
 which may still have work: run it again once that has ended. If the agent's settings were staged
 again before the guard was there, print the script again.
 
-Afterwards deploy alone replaces the two programs, and stage refuses to. The agent's settings may
-change by a stage with `replace = true`, but not its `lock` or the places of its units. The bootstrap's `verify`
-no longer fits these two jobs. There is no automatic way back: root unloads the new jobs,
-removes their files in `LaunchDaemons`, the sudo rules and `UNITS`, and enables and loads the
-old jobs.
+Afterwards deploy alone replaces these programs, and stage refuses to. The agent's settings may
+change by a stage with `replace = true`, but not its `lock`, which units it has or their places. For
+another service go back first, and then print the script for all of them. The bootstrap's `verify`
+no longer fits these jobs.
+
+**The way back** is `sh SCRIPT back`, as root, and again if it was cut off. It ends the agent, takes
+the sudo rules away, and for each service unloads the pair, waits for the end of its work, and
+starts the bootstrap's job. That runs the program that is staged, which is the one from before
+the first roll. `UNITS` stays as `UNITS.back-N`, and a stage replaces programs again. No stage
+runs meanwhile.
+
+- Take the script that was run, or one printed from the same FILE. It refuses before any change if
+  `UNITS` has a unit that it does not name, or the rules, the guard or a definition are of
+  another plan.
+- It refuses, as `check` and the run do, if a pair or its definition for a restart is there
+  while the unit's directory in `UNITS` is not. Put that back first.
+- It refuses while a roll or an `abandon` is under way. If one began as the agent ended, the agent
+  runs again to end it.
+- If launchd refuses a request, it stops there with `UNITS` in place. Run it again.
+
+The agent's report on the hub outlives this, and the agent halts at a roll from any other release
+than its report has. So the script lets a unit in again only as the release that it had last, which
+the newest `UNITS.back-N` says, and with the program that is there: stage that one, print the script
+for it, and let deploy roll on from there.
 
 A later stage may name another `reboot`, but sudo then refuses it and a planned restart fails.
 The proof of an automatic roll is #2636. The script has
@@ -532,8 +782,9 @@ instead: only it can say whether its saved evidence is complete. In both cases
 `lander evidence` must be ok before the next landing, with no place missing.
 
 **The operator's commands.** Stage writes `.local/share/hgl-v3/operator.toml`,
-which names the hub and the operator's key by path and holds no secret. As the
-service login:
+which holds paths to keys on the same hub. `[hub]` uses `operator.cred`.
+For an offline tick, `[scheduler.hub]` also names `scheduler.cred`.
+As the service login:
 
 ```sh
 v3=$HOME/.local/share/hgl-v3
@@ -1186,6 +1437,7 @@ path = "/reviewed/hgl-ai-forge"
 sha256 = "..."
 lander = "v3-lander"                # the v3 lander's own user on the forge
 repositories = ["owner/name"]       # where v3 lands: one first, more later
+shared = []                         # those where v2 can land too, see "The shared landing window"
 service = "forgejo.service"         # the default
 # root, database and state come from the forge's settings unless given
 [receiver.settings]                 # further [receiver] settings, such as waits
@@ -1312,6 +1564,146 @@ fails too, or the run was killed, `/etc/hgl-v3/policy-change` keeps the old rule
 the names of the readers: correct the cause and run the same command again. Until
 then `install landing FILE` refuses. To go back later, give the earlier
 reviewed file the same way.
+
+## The shared landing window
+
+`install window FILE [--to v2|v3|none [--reconciled COMMIT] [--despite REASON]]`, run as
+root, is for a `main` that v2 and v3 share (#2674, #2413). One stack at a time may land there.
+Without `--to` it only says who has the right to move `main`, who can use it now, and what is
+not in order. It makes and deletes one temporary administrator on the forge, as `install
+landing` does.
+
+With `--to` it changes one thing: the protection of `main`. It stops and starts nothing, and
+moves no mark. What an operator has to do first is a `DO:` line, and what it could not find
+out a `NOT KNOWN:` line. Either one holds every write back.
+
+**`--to v2` and `--to none` refuse as long as v3's lander states no result.** It has to state,
+under its lease, that nothing is left to settle at the mark on the forge. No contract has that
+yet (#5425), and the queue, the health check and `followed` do not show it: an override that is
+under way has no ask. That v3's lander owes this is kept in the record, whoever is on the lists
+of `main` later, and holds without a record too. `--to v3` works, also where both have the
+right: v3's lander settles its own first.
+
+**`--despite REASON`** is the operator's way past that, with `--to v2` or `--to none`. It goes on
+only if v3's lander has stated nothing, and
+
+- its queue is there and has no open ask,
+- its health check `landing` names nothing of the repository, or it is stopped, in either slot
+  and as a single service,
+- the mark is there, and names the live receiver, and
+- it is stopped, or `followed = true` is set for the repository.
+
+It goes past nothing else, is for one change, and has to hold at each step up to its end: a run
+that goes on needs it again, and so does another target. The record keeps who, when, why and
+what the three showed, for the last 50 times. The run prints what is not proven: a push that is
+still on its way finds no right on `main`, but a landing from just before can be stated late. So
+v3 gets the window back only if the newest landing that its lander has stated is of the actual
+`main`. Where v3 had the right in between, also for a moment, or its mark
+has moved, v2's window needs a new word. Before a stopped lander starts again, set `followed`.
+
+**No write is made unless both stacks are stopped for the repository.** First the right goes
+from the stack that has it, then the other one gets it. So a run can end anywhere: at each
+moment at most one can land, and mostly none.
+
+| Stopped | Means |
+| --- | --- |
+| v2 | Each copy in `settings` has the repository on this forge, lists it, and has `lander_serves`, `train` and `coordinator_lands` off. Each of `runners` is down, or started after those files last changed, so it can go on for other repositories. Each of `stopped` is down and disabled, and what such a timer starts is over. Each of `scripts` is where it was, with no right to it (`chmod 0`), and no process names it or has it open. v2's own `doctor --landing-released` says that no lease is held and nothing is left to recover, on the hub that `hub` names. |
+| v3 | `followed = true` for the repository in the landing rules that v3 has pinned, no open ask, and for `--to v2` and `--to none` the result of its lander, or `--despite` (above). |
+
+1. Stop new asks for the stack that has the window, and let the open ones end or drop them.
+2. Stop both for the repository, as in the table. In v2 it stays listed.
+3. Run `install window FILE --to STACK`. It takes the right away. If the incoming stack is not
+   known to have the actual `main`, it stops there.
+4. Let that stack take `main` into its records, and refresh the checks that rest on an earlier
+   one. Then run the command again with `--reconciled` and that commit. If `main` has moved
+   since v3's last window, v3's lander has to have stated a landing with the actual `main` as
+   well, and so it has where v2 had the right beside v3 or after `--despite`. It does so for
+   each merge of a pull request while it follows. After a push without one v3 waits for the
+   next merge.
+5. Switch the stack on: v2 by its own checks, v3 by taking `followed` out with `--policy`. As
+   long as it is off, each run checks it again.
+
+- **`main` or the mark moved** while both were stopped, also during the last write: the run
+  stops and names both commits. See whose push it was. The incoming stack then needs the new
+  `main` too, as in step 4. A mark that is gone is never taken for one that has moved.
+- **The receiver** has to guard the mark, whichever stack gets the window: the reviewed
+  program, its settings with the lander's number, `main` and this hub, and both hooks as
+  `install landing` wrote them, in the place where Git finds them by the settings of the
+  forge's own Git home. A copy of the forge's own hook is tried on a hook that takes and one
+  that refuses. The receiver's `state N` has to say that nothing is stalled. The forge's user
+  looks, as its service sees the files. After `renew`, or with another repository
+  in its place, v3's lander has to make a new mark before v2 can get the window. The receiver
+  itself says what it is, by a question as the lander asks it (`receiver-question.v1`).
+- **The rule.** It sends only who may push and who may merge. Every other field has to be right
+  before, and the same afterwards. A name, team or deploy key that FILE does not know stops the
+  run. A user of `keep` may be there. A write takes it off, since sending it again could undo
+  that somebody just took it off. Who shall be there puts it back once the window is given.
+- **The required statuses** are changed by a person on the forge, once neither stack has the
+  right and before the window is given:
+  those of the incoming stack in, those that only the other one writes out. A run names each.
+  The forge takes only a whole list, so a write of it could lose one that was just added.
+- **Other writers of the rule.** The forge takes no condition with a write. The lock of root's
+  commands keeps `install landing` out, and v2's repair has to be stopped, with its schedule and
+  its last run. Right before the write everything is read again, and a difference stops it.
+- **A write without an answer** could still be applied later, also where the forge already shows
+  it. The record has the administrator that sent it. The next run sees to it that the same
+  forge has it no more, and from then on nothing of it is taken. So no further write is made
+  until the forge's service has started after that: run the command again, restart the service
+  when it says so, and run it once more.
+- **What v3's lander has stated** is read from the hub's events, in a step of its own that
+  ends at three quarters of `step_wait`. The record keeps how far it came. On a hub with many events the first time
+  takes more runs, as each says. A stream that was made again is read from its beginning.
+  Of a train only the last landing's statement counts, since each names the `main` after all.
+- **A person** must not change the protection while this runs. The forge takes the two lists
+  whole and with no condition, so who is added to them in the moment of a write is lost. Nobody
+  gets a right back that was just taken. The record has both lists as they were at the last read
+  before each write, and at the first read after it, for the last 50 writes. That
+  read is kept also by a run without `--to`, and by one that fails after it. A name that was
+  added in between is in neither: whoever added it makes the edit again. This rest is accepted
+  (#2674, the operator's ruling on the two lists).
+- **`receiver.shared`** in the file of `install landing` has to name the repository. That
+  command then never gives v3's lander the right to push there, and does all else. It does the
+  same for a repository with a record of this command.
+- **The record**, `/etc/hgl-v3/window-OWNER~NAME.json`, keeps the last write asked for, the
+  mark, where each stack last had `main`, and the last 50 windows. It has no credential. One
+  that cannot be read stops both commands.
+
+```toml
+landing = "/reviewed/first-landing.toml" # the file of `install landing`
+repository = "owner/name"
+keep = ["owner"]                    # who else may stay on the lists of main, default none
+
+[v2]
+principal = "v2-lander"             # its lander's user on the forge
+user = "example-lander"             # the login of its check
+check = ["/usr/bin/hgl-ai", "--config", "/etc/example/landing.toml"]
+hub = "lander key ..."              # the reviewed text of the row `lander hub` of that check
+api_base = "https://forge.example/api/v1" # default that of v3's forge adaptor
+settings = ["/etc/example/landing.toml"] # every copy from which something lands
+runners = [{ unit = "example-lander.service" }]
+stopped = [{ unit = "example-train@name.timer", user = "controller" }]
+                                    # also what repairs the protection by a schedule. A
+                                    # masked timer needs `starts = "NAME.service"`
+scripts = ["/opt/example/land.sh"]
+statuses = ["gate"]                 # required in its window alone, default none
+status_writer = "v2-gate"
+status_head = "..."                 # a commit that v2 has judged, which shows that writer
+
+[v3]                                # statuses, status_writer and status_head, default none
+```
+
+**Limits.** It knows of v2 only what FILE names, and on this host alone. A process that has read
+its script to the end and closed it, as Python does, is known by its command line only.
+
+From v2 at `4813c0b98df09c01da4606d898ff7290cdee6224`, the `main` at which the
+source was read for this port (#2674 names `564092ab`). No crate is linked:
+
+| v2, in `crates/` | Here |
+| --- | --- |
+| `install/src/doctor/lander.rs` `released`, `hgl-ai/src/cmd/doctor.rs` `landing_handoff`, `gh/src/land/service.rs` `recovery_pending` | Not copied: they read v2's hub. v2's own command runs them, and its three rows have to be there. That it is listed with all modes off is checked here as well. |
+| `install/src/forge/provision.rs` `landing_fields`, `configured_fields`, `protection_differences` | `window.rs` `fields`, `holds`. The tests of the fields, of what is not owned and of the order of names are in `window/tests.rs`. |
+| `install/src/doctor/forge.rs` `protection_problems` | `window.rs` `problems`, with its cases. |
+| The lander's heartbeat, mirror and candidate checks | Omitted: they are v2's own before it is switched on. |
 
 ## A change of a running hub
 
@@ -1623,10 +2015,21 @@ A host that is named again later gets a new key.
 
 Singleton wildcard durables can cause JetStream 10100 even after a stop.
 Doctor checks each staged singleton independently. A persistent worker
-health ask requires both a waiting pull on that route and an active local
-service. Doctor reports remote worker liveness as unverified and skips
-those asks. During a per-host switch it requires the complete reader set
-for both workers before sending asks.
+health ask requires a waiting pull on its route and either an active local
+service or a fresh per-host worker heartbeat on the hub. The heartbeat
+comes from the worker itself, including on a build-only host. During a
+per-host switch doctor requires the complete reader set for both workers
+before sending asks.
+
+For a host that can sleep or go offline, set `intermittent_hosts = ["portable-build"]`
+at the top level of the hub's `install stage` input. Use labels already in
+the hub's `other_hosts`. Stage can take this setting on its own and an empty
+list clears it. The exemption applies to the current registration. Stage
+the list again to exempt a host that has been removed and registered anew.
+An expired heartbeat on a listed host gives an away warning and doctor
+queues no health request. A fresh heartbeat lets doctor check
+health again. Expired heartbeats on required hosts, missing or malformed
+heartbeats, reader errors, and failed health checks still fail.
 A staged singleton pins its credential in the private service file. `prepare`
 and `apply` refuse grants that this file does not fit, before they withdraw a
 grant or retire a reader.

@@ -58,3 +58,9 @@ required-features = ["integration"]
 name = "integration_deploy_deadline"
 path = "integration/deploy_deadline.rs"
 required-features = ["integration"]
+
+[[test]]
+name = "integration_launchd"
+harness = false
+path = "integration/launchd.rs"
+required-features = ["integration"]

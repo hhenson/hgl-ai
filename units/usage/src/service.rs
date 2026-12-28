@@ -4,8 +4,10 @@
 //! `evt.bridge.seat.v1` and states `evt.usage.cost.v1` ([`crate::task`]). Keeps
 //! `doc.usage.seat.control.<name>` from those runs and `evt.bridge.turn`, v2 and v3
 //! ([`crate::seat`]), publishes `evt.usage.spent.v1` on allowance-spent turns
-//! ([`crate::spent`]), and folds `doc.usage.cost.<repo>.<pr>` per pull request from
-//! turns, runs, receipts, escaped defects, landings, and forge PR events ([`crate::cost`]).
+//! ([`crate::spent`]), folds `doc.usage.cost.<repo>.<pr>` per pull request from turns,
+//! runs, receipts, escaped defects, landings, and forge PR events ([`crate::cost`]), and
+//! folds `doc.usage.model.<account>.<model>` and `doc.usage.host.<host>` from EVT
+//! ([`crate::rollup`]).
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -26,6 +28,7 @@ use crate::fold::{
     parse_override_item,
 };
 use crate::record::{UsageBucket, rewrite_doc_name, usage_doc_name};
+use crate::rollup;
 use crate::schema;
 use crate::seat;
 use crate::spent;
@@ -81,7 +84,8 @@ pub async fn start_with(hub: Arc<dyn Hub>, seat_days: NonZeroUsize) -> hub::Resu
         cost::settle_pending(hub.as_ref()).await?;
         task::count_history(hub.as_ref()).await?;
         seat::count_history(hub.as_ref(), seat_days).await?;
-        cost::count_history(hub.as_ref()).await
+        cost::count_history(hub.as_ref()).await?;
+        rollup::count_history(hub.as_ref()).await
     };
     if let Err(err) = ready.await {
         return Err(match err.downcast::<HubError>() {
@@ -100,6 +104,7 @@ pub async fn start_with(hub: Arc<dyn Hub>, seat_days: NonZeroUsize) -> hub::Resu
             cost::ESCAPED,
             cost::LANDED,
             cost::PR,
+            rollup::ISSUE,
         ])
         .ways(&[REWRITE_WAY])
         .start(svc)
@@ -272,14 +277,22 @@ impl UsageService {
         }
     }
 
-    async fn handle_cost(&self, hub: &dyn Hub, msg: &Message) -> Handled {
-        let change = match cost::read(msg) {
-            Ok(Some(change)) => change,
+    async fn handle_projection<T, F>(
+        &self,
+        msg: &Message,
+        read: impl Fn(&Message) -> Result<Option<T>, String>,
+        count: impl FnOnce(T) -> F,
+    ) -> Handled
+    where
+        F: Future<Output = Result<Result<(), String>>> + Send,
+    {
+        let event = match read(msg) {
+            Ok(Some(event)) => event,
             Ok(None) => return Handled::Done,
             Err(why) => return Handled::Refused(why),
         };
         let _guard = self.write_lock.lock().await;
-        match cost::count(hub, &change).await {
+        match count(event).await {
             Ok(Ok(())) => Handled::Done,
             Ok(Err(why)) => Handled::Refused(why),
             Err(e) => Handled::Stuck(format!("{e:#}")),
@@ -293,6 +306,7 @@ impl UsageService {
             Err(e) => Handled::Stuck(format!("{e:#}")),
         }
     }
+
     async fn handle_override(&self, hub: &dyn Hub, msg: &Message) -> Handled {
         if msg.env.v != 1 {
             return Handled::Refused(format!("unsupported evt.usage.override v{}", msg.env.v));
@@ -709,41 +723,77 @@ fn merge_handled(first: Handled, second: Handled) -> Handled {
 #[async_trait]
 impl Unit for UsageService {
     async fn handle(&self, ctx: &Ctx, msg: &Message) -> Handled {
+        let hub = ctx.hub.as_ref();
+        let count_cost = |change| async move { cost::count(hub, &change).await };
+        let count_rollup = |event| async move { rollup::count(hub, &event).await };
         match msg.env.kind.as_str() {
-            "evt.bridge.account" => self.handle_account(ctx.hub.as_ref(), msg).await,
-            "evt.usage.override" => self.handle_override(ctx.hub.as_ref(), msg).await,
-            task::SEAT => self.handle_task(ctx.hub.as_ref(), msg).await,
-            // A run is of a task or of a control seat, never of both. Each projection validates
-            // the message on its own, so a refusal in task or seat (e.g., an out-of-order sum
-            // overflow) still lets cost resolve its own EVT-order state.
-            task::RUN => {
-                let first = self.handle_task(ctx.hub.as_ref(), msg).await;
+            "evt.bridge.account" => self.handle_account(hub, msg).await,
+            "evt.usage.override" => self.handle_override(hub, msg).await,
+            task::SEAT => {
+                let first = self.handle_task(hub, msg).await;
                 if matches!(first, Handled::Stuck(_)) {
                     return first;
                 }
-                let second = self.handle_seat(ctx.hub.as_ref(), msg).await;
+                let second = self
+                    .handle_projection(msg, rollup::read, count_rollup)
+                    .await;
+                merge_handled(first, second)
+            }
+            // A run is of a task or of a control seat, never of both. Each projection validates
+            // the message on its own, so a refusal in task or seat (e.g., an out-of-order sum
+            // overflow) still lets cost and rollup resolve their own EVT-order state.
+            task::RUN => {
+                let first = self.handle_task(hub, msg).await;
+                if matches!(first, Handled::Stuck(_)) {
+                    return first;
+                }
+                let second = self.handle_seat(hub, msg).await;
                 if matches!(second, Handled::Stuck(_)) {
                     return second;
                 }
-                let third = self.handle_cost(ctx.hub.as_ref(), msg).await;
-                merge_handled(merge_handled(first, second), third)
+                let third = self.handle_projection(msg, cost::read, count_cost).await;
+                if matches!(third, Handled::Stuck(_)) {
+                    return third;
+                }
+                let fourth = self
+                    .handle_projection(msg, rollup::read, count_rollup)
+                    .await;
+                merge_handled(merge_handled(merge_handled(first, second), third), fourth)
             }
             seat::TURN => {
-                let first = self.handle_seat(ctx.hub.as_ref(), msg).await;
+                let first = self.handle_seat(hub, msg).await;
                 if matches!(first, Handled::Stuck(_)) {
                     return first;
                 }
                 if first == Handled::Done {
-                    let spent = self.handle_spent(ctx.hub.as_ref(), msg).await;
+                    let spent = self.handle_spent(hub, msg).await;
                     if !matches!(spent, Handled::Done) {
                         return spent;
                     }
                 }
-                let second = self.handle_cost(ctx.hub.as_ref(), msg).await;
+                let second = self.handle_projection(msg, cost::read, count_cost).await;
+                if matches!(second, Handled::Stuck(_)) {
+                    return second;
+                }
+                let third = self
+                    .handle_projection(msg, rollup::read, count_rollup)
+                    .await;
+                merge_handled(merge_handled(first, second), third)
+            }
+            cost::RECEIPT | cost::ESCAPED | cost::LANDED => {
+                let first = self.handle_projection(msg, cost::read, count_cost).await;
+                if matches!(first, Handled::Stuck(_)) {
+                    return first;
+                }
+                let second = self
+                    .handle_projection(msg, rollup::read, count_rollup)
+                    .await;
                 merge_handled(first, second)
             }
-            cost::RECEIPT | cost::ESCAPED | cost::LANDED | cost::PR => {
-                self.handle_cost(ctx.hub.as_ref(), msg).await
+            cost::PR => self.handle_projection(msg, cost::read, count_cost).await,
+            rollup::ISSUE => {
+                self.handle_projection(msg, rollup::read, count_rollup)
+                    .await
             }
             other => Handled::Refused(format!("{other} is not read by usage")),
         }

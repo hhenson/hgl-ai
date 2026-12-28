@@ -771,6 +771,13 @@ impl Recipe {
         }
         for s in &self.steps {
             let at = |m: &str| RecipeError::Invalid(format!("step {:?}: {m}", s.name));
+            if s.env
+                .get(crate::driver::test_retry::MODE)
+                .is_some_and(|value| value == "1")
+                && matches!(s.parser, ParserKind::Junit | ParserKind::Catch2)
+            {
+                return Err(at("program retries require a non-XML parser"));
+            }
             if s.arch
                 .as_ref()
                 .is_some_and(|a| a.iter().any(|v| !arch_ok(v)))
@@ -982,6 +989,26 @@ impl Recipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn program_retries_require_a_non_xml_parser() {
+        for parser in ["junit", "catch2"] {
+            let recipe = format!(
+                r#"
+repo = "demo"
+[[step]]
+name = "suite"
+run = "tests/suite"
+parser = "{parser}"
+env = {{ HGL_AI_RETRY_PROGRAMS = "1" }}
+"#
+            );
+            assert!(
+                matches!(Recipe::parse(&recipe), Err(RecipeError::Invalid(message))
+                if message.contains("program retries require a non-XML parser"))
+            );
+        }
+    }
 
     const R: &str = r#"
 repo = "demo"
@@ -1467,18 +1494,20 @@ on = ["main", "release"]
         );
         text.push(b' ');
         std::fs::write(&path, &text).unwrap();
-        let args = ["recipe".to_owned(), path.display().to_string()];
         let error = read(&path).unwrap_err().to_string();
         assert_eq!(error, "recipe: longer than 1048576 bytes");
-        // The command reads by the same rule, even from a source without an end.
-        for endless in [args[1].as_str(), "/dev/zero"] {
+        let check_command = |source: &std::path::Path| {
             let ctx = hgl_ai_kit::command::Ctx {
-                args: vec![args[0].clone(), endless.into()],
+                args: vec!["recipe".into(), source.display().to_string()],
                 ..Default::default()
             };
             let told = hgl_ai_kit::command::Command::run(&crate::cli::Test, &ctx);
             assert_eq!(told.unwrap_err().to_string(), error);
-        }
+        };
+        check_command(&path);
+        // Also exercise a source without an end on Unix.
+        #[cfg(unix)]
+        check_command(std::path::Path::new("/dev/zero"));
         std::fs::write(&path, b"repo='\xff'").unwrap();
         let error = read(&path).unwrap_err().to_string();
         assert_eq!(error, "recipe: not UTF-8");

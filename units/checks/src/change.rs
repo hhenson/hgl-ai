@@ -70,9 +70,11 @@ fn kit_dependency(path: &str) -> bool {
     matches!(path, "kit/Cargo.toml" | "kit/Cargo.lock")
 }
 
-/// A unit's own lock file: `units/<unit>/Cargo.lock`.
-fn unit_lock(path: &str) -> bool {
+/// The lock file of a unit or of a repository-wide test: `units/<unit>/Cargo.lock`,
+/// `integration/<test>/Cargo.lock`. Each names what the kit depends on.
+fn lock(path: &str) -> bool {
     path.strip_prefix("units/")
+        .or_else(|| path.strip_prefix("integration/"))
         .and_then(|rest| rest.strip_suffix("/Cargo.lock"))
         .is_some_and(|unit| !unit.is_empty() && !unit.contains('/'))
 }
@@ -118,7 +120,7 @@ fn crossing(diff: &Diff) -> Option<(String, String)> {
         && touched.iter().all(|p| {
             diff.modified.contains(*p)
                 && !diff.irregular.contains(*p)
-                && (kit_dependency(p) || unit_lock(p))
+                && (kit_dependency(p) || lock(p))
         });
     if only_dependencies || allowed_together(&touched) {
         return None;
@@ -168,6 +170,7 @@ pub fn check(input: &Input) -> Result<Report> {
     let areas = areas(&touched);
     let mut report = Report::new("change");
     report.set("areas", json!(areas.keys().collect::<Vec<_>>()));
+    crate::release_workflow::check_removal(&diff, &mut report);
     for (file, message) in misnamed(&diff, &input.head.units()?) {
         report.push(Finding::new("unit-name", file, message));
     }
@@ -392,11 +395,12 @@ mod tests {
     }
 
     #[test]
-    fn only_the_kits_dependencies_may_refresh_each_units_lock() {
+    fn only_the_kits_dependencies_may_refresh_the_lock_files() {
         let refresh = [
             "kit/Cargo.toml",
             "units/tree/Cargo.lock",
             "units/rules/Cargo.lock",
+            "integration/landing/Cargo.lock",
         ];
         assert!(check(&change(&refresh)).unwrap().findings().is_empty());
         assert!(
@@ -411,6 +415,7 @@ mod tests {
             ["kit/Cargo.toml", "units/tree/src/lib.rs"],
             ["kit/Cargo.toml", "units/tree/Cargo.toml"],
             ["kit/Cargo.toml", "units/tree/sub/Cargo.lock"],
+            ["kit/Cargo.toml", "integration/landing/src/lib.rs"],
         ] {
             let found = rules(&check(&change(&second)).unwrap()).len();
             assert_eq!(found, 1, "{second:?}");

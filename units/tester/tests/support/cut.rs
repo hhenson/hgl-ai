@@ -21,7 +21,10 @@ pub(crate) struct Cut {
     full_list: Mutex<Option<String>>,
     delayed: Mutex<Option<(String, oneshot::Sender<Value>)>>,
     readback: Mutex<Option<String>>,
+    lose_update: Mutex<Option<String>>,
+    pub offline: Mutex<Option<String>>,
     pub empty_read: Notify,
+    pub stop_on_read: Mutex<Option<(String, Arc<Notify>)>>,
     denied_watches: Mutex<Option<String>>,
     pub watch_denied: Notify,
     unreadable: Mutex<Option<(String, usize)>>,
@@ -51,7 +54,10 @@ impl Cut {
             full_list: Mutex::default(),
             delayed: Mutex::default(),
             readback: Mutex::default(),
+            lose_update: Mutex::default(),
+            offline: Mutex::default(),
             empty_read: Notify::new(),
+            stop_on_read: Mutex::default(),
             denied_watches: Mutex::default(),
             watch_denied: Notify::new(),
             unreadable: Mutex::default(),
@@ -82,6 +88,10 @@ impl Cut {
         *self.writer.lock().unwrap() = Some((by, name.into()));
     }
 
+    pub fn lose_update_and_readback(&self, name: &str) {
+        *self.lose_update.lock().unwrap() = Some(name.into());
+    }
+
     pub fn fail_next_read(&self, name: &str) {
         self.fail_read_after(name, 0);
     }
@@ -92,17 +102,17 @@ impl Cut {
         tx
     }
 
-    #[cfg(feature = "integration")]
+    #[cfg(all(unix, feature = "integration"))]
     pub fn deny_watches(&self, prefix: &str) {
         *self.denied_watches.lock().unwrap() = Some(prefix.into());
     }
 
-    #[cfg(feature = "integration")]
+    #[cfg(all(unix, feature = "integration"))]
     pub fn commit_during_watch(&self, name: &str) {
         *self.watch_gap.lock().unwrap() = Some(name.into());
     }
 
-    #[cfg(feature = "integration")]
+    #[cfg(all(unix, feature = "integration"))]
     pub fn hold_watch_setup(&self) -> oneshot::Sender<()> {
         let (tx, rx) = oneshot::channel();
         *self.watch_setup.lock().unwrap() = Some(rx);
@@ -113,7 +123,7 @@ impl Cut {
         *self.full_list.lock().unwrap() = Some(prefix.into());
     }
 
-    #[cfg(feature = "integration")]
+    #[cfg(all(unix, feature = "integration"))]
     pub fn delay_create(&self, name: &str) -> oneshot::Receiver<Value> {
         let (tx, rx) = oneshot::channel();
         *self.delayed.lock().unwrap() = Some((name.into(), tx));
@@ -136,7 +146,7 @@ impl Cut {
     }
 
     /// From now on no event of `kind` gets an answer.
-    #[cfg(feature = "integration")]
+    #[cfg(all(unix, feature = "integration"))]
     pub fn stall_publish(&self, kind: &str) {
         *self.stalled.lock().unwrap() = Some(kind.into());
     }
@@ -173,7 +183,8 @@ impl Hub for Cut {
         }
         let replacing = value["replaced"]["override"].is_string();
         let result = self.hub.doc_update(name, value, revision).await;
-        if replacing {
+        let lost_update = self.lose_update.lock().unwrap().take_if(|key| key == name);
+        if replacing || lost_update.is_some() {
             self.fail_next_read(name);
             return Err(lost());
         }
@@ -200,7 +211,18 @@ impl Hub for Cut {
             self.read_failed.notify_one();
             return Err(lost());
         }
+        if self.offline.lock().unwrap().as_deref() == Some(name) {
+            return Err(lost());
+        }
         let doc = self.hub.doc_get(name).await?;
+        if let Some((_, stop)) = self
+            .stop_on_read
+            .lock()
+            .unwrap()
+            .take_if(|(key, _)| key == name)
+        {
+            stop.notify_one();
+        }
         if doc.is_none()
             && self
                 .readback

@@ -1,6 +1,23 @@
+#[cfg(unix)]
 pub mod apple;
+mod diagnostic;
+#[cfg_attr(windows, path = "windows.rs")]
 pub mod launch;
 pub mod local;
+#[cfg(unix)]
+pub mod own;
+#[cfg(windows)]
+pub mod own {
+    pub fn running() -> std::io::Result<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        std::fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(std::env::current_exe()?)
+    }
+}
+#[cfg(unix)]
 pub mod record;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -152,7 +169,10 @@ impl Workspace {
 
 /// Short, unique within this plan, including on case-insensitive hosts.
 pub(crate) fn step_tmp(root: &str, index: usize) -> String {
-    format!("{root}/s{index}")
+    Path::new(root)
+        .join(format!("s{index}"))
+        .display()
+        .to_string()
 }
 /// The `HOME` of the step whose `TMPDIR` is `scratch`: beside it, so both start empty.
 pub(crate) fn step_home(scratch: &str) -> String {
