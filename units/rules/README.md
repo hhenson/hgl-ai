@@ -80,6 +80,16 @@ A changed account, or one that a set names, needs a live login for its whole
 group (host, user, runtime). A revert that leaves an account group as it is
 does not check its logins.
 
+The mix may offer an account with a model that no usage guard covers. Such an edit or
+revert is stored, and its answer names each such account and model under `warnings`,
+which `rules set` and `rules revert` print. An edit of `mix`, of `accounts` or of
+`usage_dispatch` or a key below it is told of all of them, one of `accounts.NAME` of
+that account's, also where the answer is `unchanged`. A revert is told by the sections
+that it changes. The answer names at most 20 and then counts the rest. A guard covers
+its own `model` on the login that its `profile` names, where its `runtime` is that
+account's. One with a limit of the scope `all` covers every model of that login. Where
+nothing is missing the answer has no `warnings`.
+
 The key of a `builder` figure is a host name (`build-1`, not `build_1`).
 Edits and reverts may not add or change another key. A stored one can be
 removed and blocks no other edit.

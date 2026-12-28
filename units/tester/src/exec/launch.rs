@@ -9,6 +9,7 @@ use crate::cap::{CapSpec, Method};
 use crate::container::{self, NONCE_ENV};
 
 use super::record::{Container, Held, Record, Records};
+use super::share::{SLICE_ENV, Share};
 use super::{Cancel, StepRun};
 
 impl Method {
@@ -129,6 +130,9 @@ pub struct Launcher {
     recorder: Option<Arc<Recorder>>,
     /// What the packed steps start by.
     own: Option<Arc<super::own::Own>>,
+    share: Arc<Share>,
+    /// Reads the setting `cpu_weight`.
+    weight: Option<Arc<dyn Fn() -> u32 + Send + Sync>>,
 }
 
 struct Recorder {
@@ -278,6 +282,11 @@ pub struct Launch {
     /// Private temporary directory retained with the workspace if cap cannot prove drainage.
     pub(super) temp: Option<tempfile::TempDir>,
     pub(super) registration: Option<crate::driver::SliceRegistration>,
+    /// The slice of all steps, in which cap makes the scope of this one.
+    slice: Option<String>,
+    share: Arc<Share>,
+    /// The nice value of the command, where the steps have no such slice.
+    nice: Option<i32>,
 }
 /// What a takeover found in the records of former holders.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -306,6 +315,8 @@ impl Launcher {
     /// [`Method::Scope`], else a session.
     pub fn recorded(dir: PathBuf, method: Method) -> Launcher {
         Launcher {
+            share: Arc::new(Share::of(&dir, method == Method::Scope)),
+            weight: None,
             #[cfg(all(test, feature = "integration"))]
             before_result: None,
             #[cfg(all(test, feature = "integration"))]
@@ -317,6 +328,17 @@ impl Launcher {
             })),
             own: None,
         }
+    }
+
+    /// Go by `weight`, the setting `cpu_weight`, which is read again at each use.
+    pub fn following_weight(mut self, weight: impl Fn() -> u32 + Send + Sync + 'static) -> Self {
+        self.weight = Some(Arc::new(weight));
+        self
+    }
+
+    /// How the steps share the processors.
+    pub fn share(&self) -> &Share {
+        &self.share
     }
 
     /// Start the packed steps by a copy of `program` in `dir`, whatever becomes of its file.
@@ -389,6 +411,9 @@ impl Launcher {
             diagnostics: None,
             temp: None,
             registration: None,
+            slice: self.share.slice().map(str::to_owned),
+            nice: self.weight.as_ref().and_then(|w| self.share.nice(w())),
+            share: self.share.clone(),
         })
     }
     /// A session around cap cannot prove anything about its inner command.
@@ -607,6 +632,7 @@ impl Launch {
             command.arg("--no-address-limit");
         }
         mark_pooled(&mut command, spec.pooled);
+        join_slice(&mut command, self.slice.as_deref());
         for root in &self.roots {
             command.arg("--writable").arg(root);
         }
@@ -700,6 +726,10 @@ impl Launch {
             }
             let mut child = start_child(&mut gated)?;
             drop(gated);
+            // The gate waits for its permit, so cap and the step begin with it.
+            if let Some(nice) = self.nice {
+                self.share.lower(child.id(), nice);
+            }
             let Some(leader) = self.permit_gate(&mut child, cancel)? else {
                 r.stopped = true;
                 return Ok(());
@@ -1132,6 +1162,13 @@ fn mark_pooled(cap: &mut Command, pooled: bool) {
     }
 }
 
+/// Have cap make its scope in `slice`. Without one it goes by what the tester has.
+fn join_slice(cap: &mut Command, slice: Option<&str>) {
+    if let Some(slice) = slice {
+        cap.env(SLICE_ENV, slice);
+    }
+}
+
 /// `cmd` behind [`GATE`]: the same program, arguments, environment and directory.
 fn gate(cmd: &Command) -> Command {
     let handoff = r#"exec "$@""#;
@@ -1298,9 +1335,12 @@ mod tests {
             let mut cap = Command::new("cap");
             cap.env(POOLED_ENV, "forged");
             mark_pooled(&mut cap, pooled);
+            // Pooled or not, its scope goes into the slice of all steps.
+            join_slice(&mut cap, Some("app-x.slice"));
             let gated = gate(&cap);
-            let found = gated.get_envs().find(|(k, _)| *k == POOLED_ENV).unwrap();
-            assert_eq!(found.1.and_then(|v| v.to_str()), value);
+            let of = |name: &str| gated.get_envs().find(|(k, _)| *k == name).unwrap().1;
+            assert_eq!(of(POOLED_ENV).and_then(|v| v.to_str()), value);
+            assert_eq!(of(SLICE_ENV).and_then(|v| v.to_str()), Some("app-x.slice"));
         }
     }
 

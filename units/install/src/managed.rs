@@ -1,6 +1,6 @@
 // Keep the directories checked at preflight open. Walk from the service home
 // without following links and reject a different directory on subsequent use.
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use hgl_ai_kit::hub::new_id;
 use rustix::{
     fs::{
@@ -13,7 +13,7 @@ use std::{
     cell::RefCell,
     collections::BTreeMap,
     fs::File,
-    io::{Read, Write},
+    io::Write,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
@@ -119,13 +119,8 @@ impl Managed {
 
     pub fn read(&self, path: &Path) -> Result<Option<String>> {
         let dir = self.dir(path.parent().unwrap())?;
-        let file = match openat(
-            dir,
-            path.file_name().unwrap(),
-            OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-            Mode::empty(),
-        ) {
-            Ok(fd) => File::from(fd),
+        let file = match crate::files::open_at(&dir, path.file_name().unwrap()) {
+            Ok(file) => file,
             Err(Errno::NOENT) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
@@ -145,10 +140,10 @@ impl Managed {
         if let Some(wrong) = wrong {
             bail!("unsafe managed file: {wrong}");
         }
-        let mut text = String::new();
-        file.take(READ_LIMIT as u64 + 1).read_to_string(&mut text)?;
-        ensure!(text.len() <= READ_LIMIT, "oversized managed file");
-        Ok(Some(text))
+        let bytes = crate::files::read_bounded(file, READ_LIMIT as u64)?;
+        Ok(Some(String::from_utf8(
+            bytes.context("oversized managed file")?,
+        )?))
     }
 
     pub fn write(&self, path: &Path, data: &str, previous: Option<&str>) -> Result<()> {
