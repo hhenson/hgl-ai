@@ -1048,11 +1048,7 @@ fn a_layer_record_uses_the_tree_address() {
     );
     let url = format!("{}/layers/{{repo}}", f.root.display());
     f.host_file(&format!("[tree]\nclone_url = '{url}'\n"));
-    fs::write(
-        f.root.join("before"),
-        "hgl-ai record wrapper roles/reviewer.md >record-result 2>&1\necho $? >record-exit\n",
-    )
-    .unwrap();
+    f.opens(&[("rule", "wrapper roles/reviewer.md")]);
     let context = json!({"layers":{"reviewer":{"repo":"wrapper","path":"roles/reviewer.md"}}});
     let r = f.distilled(
         &distil("role"),
@@ -1063,14 +1059,8 @@ fn a_layer_record_uses_the_tree_address() {
         |_| (),
     );
     assert_eq!(r["outcome"], "clean", "{r}");
-    let record = fs::read_to_string(f.root.join("record-result")).unwrap();
-    assert_eq!(
-        fs::read_to_string(f.root.join("record-exit"))
-            .unwrap()
-            .trim(),
-        "0",
-        "{record}"
-    );
+    let (exit, record) = f.opened("rule");
+    assert_eq!(exit, "0", "{record}");
     assert!(
         record.contains(&rev[1]) && record.contains("Current rules."),
         "{record}"

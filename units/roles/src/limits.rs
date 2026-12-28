@@ -256,6 +256,7 @@ type Set = BTreeMap<String, Value>;
 pub struct Limits {
     set: Set,
     refused: Option<String>,
+    tree_url_error: Option<String>,
 }
 
 impl Limits {
@@ -265,28 +266,28 @@ impl Limits {
             .and_then(Kept::open)
             .inspect_err(|e| tracing::warn!("the last good [roles] settings: {e}"))
             .ok();
-        let set = match settings::host_file_from(|key| env.get(OsStr::new(key)).cloned()) {
-            Ok(path) => match read_file(&path) {
-                Ok(text) => effective(&text, &path),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Set::new()),
-                Err(source) => Err(ConfigError::Read { path, source }.to_string()),
-            },
-            Err(_) => Ok(Set::new()),
+        let limits = match host_path(env) {
+            Some(path) => read_host(&path).and_then(|text| match text {
+                Some(text) => effective(&text, &path),
+                None => Ok(Self::default()),
+            }),
+            None => Ok(Self::default()),
         };
-        match set {
-            Ok(set) => {
+        match limits {
+            Ok(limits) => {
                 if let Some(kept) = kept
-                    && let Err(e) = kept.keep(&set)
+                    && let Err(e) = kept.keep(&limits.set)
                 {
                     tracing::warn!("keeping the [roles] settings: {e}");
                 }
-                Self { set, refused: None }
+                limits
             }
             Err(why) => {
                 tracing::warn!("[roles] is refused: {why}");
                 Self {
                     set: kept.and_then(|k| k.last()).unwrap_or_default(),
                     refused: Some(why),
+                    tree_url_error: None,
                 }
             }
         }
@@ -303,8 +304,11 @@ impl Limits {
 
     /// The address of `repo` on the forge, or why there is none.
     pub fn clone_url(&self, repo: &str) -> Result<String, String> {
-        let url = self.set.get(CLONE_URL).and_then(Value::as_str);
-        url.map(|url| url.replace("{repo}", repo))
+        if let Some(why) = &self.tree_url_error {
+            return Err(why.clone());
+        }
+        self.forge()
+            .map(|url| url.replace("{repo}", repo))
             .ok_or_else(|| self.last_good(format!("{CLONE_URL} is not set in [roles] or [tree]")))
     }
 
@@ -417,46 +421,52 @@ pub(crate) enum SettingsInspect {
     Absent(Limits),
     /// File could not be read, is not a regular file, or `[roles]` failed validation.
     Invalid(String),
+    /// Roles settings are valid, but the inherited forge address is unusable.
+    InvalidTreeUrl(String),
 }
 
 /// Read and validate `[roles]` from `path` without touching kept state or blocking on FIFOs.
 pub(crate) fn inspect_file(path: &Path) -> SettingsInspect {
-    let text = match read_file(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return SettingsInspect::Absent(Limits::default());
-        }
-        Err(source) => {
-            let err = ConfigError::Read {
-                path: path.to_path_buf(),
-                source,
-            }
-            .to_string();
-            let first = err.lines().next().unwrap_or_default().to_owned();
-            return SettingsInspect::Invalid(first);
-        }
-    };
-    match effective(&text, path) {
-        Ok(set) => SettingsInspect::Loaded(Limits { set, refused: None }),
-        Err(why) => SettingsInspect::Invalid(format!("host file {}: {why}", path.display())),
+    match read_host(path) {
+        Ok(Some(text)) => match effective(&text, path) {
+            Ok(mut limits) => match limits.tree_url_error.take() {
+                Some(why) => SettingsInspect::InvalidTreeUrl(why),
+                None => SettingsInspect::Loaded(limits),
+            },
+            Err(why) => SettingsInspect::Invalid(format!("host file {}: {why}", path.display())),
+        },
+        Ok(None) => SettingsInspect::Absent(Limits::default()),
+        Err(why) => SettingsInspect::Invalid(why),
     }
 }
 
-fn effective(text: &str, path: &Path) -> Result<Set, String> {
-    let table = settings::parse_at(text, path, "roles").map_err(|e| e.to_string())?;
-    let mut set = of(&table)?;
-    if !set.contains_key(CLONE_URL) {
-        let mut tree: Set = settings::parse_at(text, path, "tree").map_err(|e| e.to_string())?;
-        if let Some(url) = tree.remove(CLONE_URL) {
-            if !names_repo(&url) {
-                return Err(format!(
-                    "[tree] {CLONE_URL} is not an address with {{repo}}"
-                ));
+fn effective(text: &str, path: &Path) -> Result<Limits, String> {
+    let table = parse_table(text, path, "roles")?;
+    let mut limits = Limits {
+        set: of(&table)?,
+        ..Limits::default()
+    };
+    if limits.forge().is_none() {
+        match tree_url(text, path) {
+            Ok(Some(url)) => {
+                limits.set.insert(CLONE_URL.to_owned(), url);
             }
-            set.insert(CLONE_URL.to_owned(), url);
+            Ok(None) => {}
+            Err(why) => limits.tree_url_error = Some(why),
         }
     }
-    Ok(set)
+    Ok(limits)
+}
+
+fn tree_url(text: &str, path: &Path) -> Result<Option<Value>, String> {
+    let mut tree = parse_table(text, path, "tree")?;
+    let url = tree.remove(CLONE_URL);
+    if url.as_ref().is_some_and(|value| !names_repo(value)) {
+        return Err(format!(
+            "[tree] {CLONE_URL} is not an address with {{repo}}"
+        ));
+    }
+    Ok(url)
 }
 
 impl Count {
@@ -477,19 +487,42 @@ fn sizes(set: &Set) -> Result<(), String> {
 
 /// The table `[unit]` of the host file. It is empty where there is none.
 pub fn host_table(env: &Env, unit: &str) -> Result<BTreeMap<String, Value>, String> {
-    let Ok(path) = settings::host_file_from(|key| env.get(OsStr::new(key)).cloned()) else {
-        return Ok(BTreeMap::new());
+    let Some(path) = host_path(env) else {
+        return Ok(Set::new());
     };
-    let table = match read_file(&path) {
-        Ok(text) => settings::parse_at(&text, &path, unit),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-        Err(source) => Err(ConfigError::Read { path, source }),
-    };
+    match read_host(&path)? {
+        Some(text) => parse_table(&text, &path, unit),
+        None => Ok(Set::new()),
+    }
+}
+
+fn host_path(env: &Env) -> Option<PathBuf> {
+    settings::host_file_from(|key| env.get(OsStr::new(key)).cloned()).ok()
+}
+
+fn read_host(path: &Path) -> Result<Option<String>, String> {
+    match read_file(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(config_issue(ConfigError::Read {
+            path: path.to_owned(),
+            source,
+        })),
+    }
+}
+
+fn parse_table(text: &str, path: &Path, unit: &str) -> Result<Set, String> {
+    settings::parse_at(text, path, unit).map_err(config_issue)
+}
+
+fn config_issue(error: ConfigError) -> String {
     // Only the first line: the rest of a parse error quotes the file.
-    table.map_err(|e| {
-        let text = e.to_string();
-        text.lines().next().unwrap_or_default().to_owned()
-    })
+    error
+        .to_string()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// The whole file: a part of it could read as a good table that lacks settings. Nothing at
@@ -717,6 +750,35 @@ mod tests {
             "https://forge.invalid/demo.git"
         );
         assert_eq!(now(fixed).unwrap(), "https://forge.invalid/demo.git");
+    }
+
+    #[test]
+    fn an_invalid_tree_address_does_not_keep_an_old_record_allowlist() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let env: Env = [
+            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
+            ("XDG_STATE_HOME".into(), dir.path().into()),
+        ]
+        .into();
+        std::fs::write(
+            &file,
+            "[tree]\nclone_url = 'https://forge.invalid/{repo}'\n[roles]\nrecord_repos = ['private']\n",
+        )
+        .unwrap();
+        assert_eq!(Limits::read(&env).record_repos().next(), Some("private"));
+
+        std::fs::write(
+            &file,
+            "[tree]\nclone_url = 'https://forge.invalid/fixed'\n[roles]\nrecord_repos = []\n",
+        )
+        .unwrap();
+        let limits = Limits::read(&env);
+        assert_eq!(limits.record_repos().next(), None);
+        assert_eq!(
+            limits.clone_url("demo").unwrap_err(),
+            "[tree] clone_url is not an address with {repo}"
+        );
     }
 
     #[test]
