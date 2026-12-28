@@ -129,6 +129,11 @@ fn escalate_after(
 #[error("{0}")]
 pub(super) struct Interrupted(String);
 
+/// A cleanup reached its limit, this many seconds. Its writer can go on.
+#[derive(Debug, thiserror::Error)]
+#[error("checkout recovery exceeded {0}s")]
+pub(super) struct Expired(u64);
+
 impl Worker {
     /// A blocking writer can outlive its async waiter and even the last
     /// Worker on shutdown. A successor must still see its live build file
@@ -255,7 +260,7 @@ impl Worker {
             biased;
             limit = self.limit(h, changes) => {
                 self.stop_writer(h, guard.0.take().unwrap());
-                bail!("checkout recovery exceeded {}s", limit.as_secs())
+                Err(Expired(limit.as_secs()).into())
             }
             result = crate::exec::BUILD_STOP.scope(stop, work) => {
                 guard.0 = None;

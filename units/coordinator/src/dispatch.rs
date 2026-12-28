@@ -34,6 +34,7 @@ mod helper;
 mod landing;
 mod reading;
 mod routing;
+mod seat_failures;
 mod seats;
 mod step;
 mod triage;
@@ -41,9 +42,26 @@ use closing::Lands;
 pub(crate) use held::Questions;
 pub use reading::Kept;
 pub(crate) use reading::{Reading, Text};
+pub use triage::watch_retries;
 
 pub(crate) const KEY: &str = "doc.coordinator.pool";
 pub(crate) const RULES: &str = "doc.rules.rules";
+
+/// Publish saved transitions under their original IDs, then commit the cleared outbox.
+async fn publish_pending(
+    hub: &dyn Hub,
+    key: &str,
+    revision: Option<Revision>,
+    pending: impl IntoIterator<Item = hgl_ai_kit::Draft>,
+    cleared: Value,
+) -> Result<Revision> {
+    for draft in pending {
+        if routing::published(hub, &draft, None).await?.is_none() {
+            hub.publish(draft).await?;
+        }
+    }
+    crate::evidence::save(hub, key, revision, cleared).await
+}
 
 /// What others say of a task. The rules, the readings of accounts and the
 /// coordinator's own decisions are of none.
@@ -2416,6 +2434,7 @@ impl Handling<'_> {
         // Before anything picks an account by a reading from before this turn.
         if m.env.kind == "evt.bridge.turn" {
             allowance::ran_out(hub, &m.body).await?;
+            Box::pin(self.seat_failures(hub, m)).await?;
         }
         if m.env.kind == "evt.coordinator.decision"
             && m.env.sender == hub.identity()
@@ -2763,7 +2782,9 @@ impl Handling<'_> {
             }
             return Ok(Handled::Done);
         }
-        let live = (journal, revision);
+        // Keep the limits from before the load, even if a health check
+        // refreshed them while we waited. The revision follows the last load.
+        let live = (journal, revision, &tuning);
         Box::pin(self.fold_live(hub, m, fact, initial, replay, live)).await
     }
 
@@ -2777,10 +2798,9 @@ impl Handling<'_> {
         fact: Fact,
         initial: Option<crate::pull::Staged>,
         replay: bool,
-        (mut journal, revision): (Journal, Option<Revision>),
+        (mut journal, revision, tuning): (Journal, Option<Revision>, &crate::Tuning),
     ) -> Result<Handled> {
         let task = journal.row.task.clone();
-        let tuning = self.tuning.get();
         let trigger = m.place.seq;
         if let Fact::Bound(_, seat) = &fact {
             // The bridge wrote the bind of a step that had no answer.

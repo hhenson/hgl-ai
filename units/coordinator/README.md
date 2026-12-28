@@ -431,12 +431,19 @@ repository. Only a current question has a question ID. `progress` is for a queue
 task with no worker and no known cause after `progress_seconds`. Another refused
 bind does not end it.
 
+A seat with `seat_failure_threshold` failed or preparation-failed turns in a
+row raises one operator notice (default 3). The notice names the count, first
+failure time and latest reason. A clean turn ends the series and reports
+recovery if it was announced. Account allowance ends leave the series alone.
+The threshold is in `[coordinator.tuning]`. The notices use the `escalate` action
+of `evt.coordinator.decision`, which the default urgent rules forward to the operator.
+
 ## Triage passes
 
 The coordinator starts each pass of the triage seat over the open issues of one
 repository (#4061, #4553; `src/dispatch/triage.rs`). It sends `note.triage` to the
 one control seat of the rules with the role `triage`. A pass is no task: it binds no
-worker, takes no place of N, and has no row and no decision.
+worker, takes no place of N, and has no task row.
 
 `doc.rules` `triage` names the repositories (`repos`), the count (`new_issues`, 10)
 and the schedule (`schedule`, `triage`). It is read at each event, and other rules
@@ -455,9 +462,13 @@ repository there nothing starts and nothing is counted. A pass starts
 One pass of a repository runs at a time. It ends when a turn that names its note
 ends or fails (`evt.bridge.turn`), or when the note is dropped (`evt.bridge.note`). A
 note that is moved still waits. Issues that are opened meanwhile count for the next
-pass, and if there are enough, the end of this one starts it. A tick meanwhile
-starts no additional pass. The monitor still records the automatic tick. A pass that failed is not tried again: the next
-cause starts another.
+pass, and if there are enough, a successful pass starts it. A tick during a pass
+starts no additional pass. The monitor still records the automatic tick.
+
+A failed or preparation-failed pass is tried once more after
+`triage_retry_seconds` in `[coordinator.tuning]` (default 600). The coordinator
+keeps the deadline in the pass record. If the retry fails, the repository
+waits for the next scheduled tick.
 
 `doc.coordinator.triage.<repo>` holds the last pass and the issues that count. It is
 written before the note goes out. The note's ID is made from the ID of the event that
@@ -862,10 +873,21 @@ within the note limit. Other findings keep up to a quarter of the ordinary
 budget when there is room after the designer’s text. If the text is cut or EVT no longer has it, the note says so and the round
 does not count as the author's. The send-back and escalation decisions name the
 EVT place of the text. An escalation whose reason cuts the designer's text starts
-with `Excerpt:`. The comment with the text on the
-pull request is for `units/forge` (#6152). Only a new head gets a new request: a
-Ready at the same one disputes nothing and records one wait. The next refusal on
-this pull request then goes to a person, until a read has held.
+with `Excerpt:`.
+
+On the pull request, look for a comment beginning with `Designer contract read`.
+Match the head and `EVT N` on its first line to the designer's reply,
+`evt.roles.done` for `passed` or `evt.roles.blocked` for `blocked`. The
+designer's masked text follows. Use the head in the comment even if the
+pull request has since moved.
+
+A later `done` in the same turn can lift a `blocked` reply. A successful
+read opens the gate without a send-back or escalation. When either decision
+cites a reply, use that reply's EVT position to find its comment.
+
+Only a new head gets a new request. A Ready at the same one disputes nothing
+and records one wait. The next refusal on this pull request then goes to a
+person, until a read has held.
 
 A last review that was asked for before the read held does not count, and is
 asked for again, once: an answer to the early one that comes later asks for no
@@ -1019,8 +1041,8 @@ Ready there, which then disputes nothing. The send-back's row lists the findings
 that its note is for, so one that the author has is told from one that came since.
 A Ready of an earlier EVT disputes nothing of a later one, however high its place is.
 
-The request for each round after a reviewer's first, at a new head too, ends
-with the author's text of the Ready that it is for, read from EVT at its place,
+Each review request, including a reviewer's first, ends with the author's
+text from the Ready for that head, read from EVT at its place,
 masked, quoted and cut at `sendback_evidence_bytes`. If EVT no longer has it,
 the note says so. The text does not make a request new: a second Ready at a head
 under review asks for no second review.
