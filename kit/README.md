@@ -76,8 +76,8 @@ what the wake was published for, where a plain watch can still be behind it.
   put back in its store. Never swap those under a server that runs.
 - It reads all again where it cannot show that it goes on in the same life of the bucket: one
   made again or restored, and each time that the connection was made again. So too after a key
-  was purged by hand, and where the last document that it was given is deleted, or written more
-  often between two calls than the bucket keeps revisions.
+  was purged by hand. If the last revision it was given is gone, it reads on if it receives
+  a later revision or deletion marker for that key. Otherwise it reads all again.
 - Not seen: one revision taken out by hand with an older one of its key kept, where something
   else was written to the bucket during the call before or since. No unit may do it. The next
   write of that document mends it.

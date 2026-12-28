@@ -36,7 +36,7 @@ struct Seatbelt {
 /// cannot read the environment of a process outside its domain. One of another test that is
 /// of the same control group and younger than the run could be of the run for all that the
 /// kit can tell, so the run rightly reports no verified end (#3020, #6436). This keeps out
-/// the processes of this program only: see [`only_foreign_unread`] for those of others.
+/// the processes of this program only: see [`only_unread`] for those of others.
 static PROCESSES: RwLock<()> = RwLock::new(());
 
 struct Host {
@@ -1749,6 +1749,8 @@ fn renewing_a_login_updates_bindings_while_a_turn_runs() {
             "\n",
         )
         .as_bytes();
+        // From here on, what the run leaves without a parent becomes a child of this process.
+        subreaper(true);
         let mut confined = spawn_run(&h, &binding_file, &b1, true);
         confined
             .stdin
@@ -1777,14 +1779,14 @@ fn renewing_a_login_updates_bindings_while_a_turn_runs() {
             json!({"kind": "exited", "status": 0}),
             "{rest}"
         );
-        // Whatever the run says of its teardown, this test is not confined and sees for itself.
-        let (tree, marker) = run_tree(&b1);
-        let left = hgl_ai_kit::adaptor::proc::members(&tree);
-        assert_eq!(left, [0i32; 0], "{line}{rest}");
-        // The one refusal that is right here: a process of another program in this control
-        // group, which the confined run could not read and this test can.
+        // Whatever the run says of its teardown, the kernel says whether a process of it is
+        // left. No other test has a child here ([`Host::alone`]).
         let cleanup = unverified_cleanup(&h);
-        if !status.success() && only_foreign_unread(&cleanup, &marker) {
+        assert_no_child_left(&format!("{line}{rest}{cleanup}"));
+        subreaper(false);
+        // So what the run could not read was not of it. That is the one refusal which is
+        // right here: other programs have processes in this control group.
+        if !status.success() && only_unread(&cleanup) {
             eprintln!("the run could not read processes of other programs: {cleanup}");
             assert_eq!(last["result_ok"], false, "{rest}");
             assert_eq!(
@@ -1815,41 +1817,49 @@ fn unverified_cleanup(h: &Host) -> String {
         .collect()
 }
 
-/// The process group and the marker of the run whose binding's directory is `dir`, as the
-/// stand-in wrote them.
+/// Whether an orphan among the descendants of this process becomes its child, also one in a
+/// session of its own, instead of the child of a process further up.
 #[cfg(target_os = "linux")]
-fn run_tree(dir: &Path) -> (hgl_ai_kit::adaptor::proc::TreeId, String) {
-    let text = std::fs::read_to_string(dir.join("run.tree")).unwrap();
-    let (pgid, marker) = text.trim_end().split_once(' ').unwrap();
-    assert!(!marker.is_empty(), "{text}");
-    let tree = hgl_ai_kit::adaptor::proc::TreeId {
-        marker: Some(marker.to_string()),
-        pgid: Some(pgid.parse().unwrap()),
+fn subreaper(on: bool) {
+    let none: libc::c_ulong = 0;
+    // SAFETY: PR_SET_CHILD_SUBREAPER only sets a flag of this process.
+    let set = unsafe {
+        libc::prctl(
+            libc::PR_SET_CHILD_SUBREAPER,
+            libc::c_ulong::from(on),
+            none,
+            none,
+            none,
+        )
     };
-    (tree, marker.to_string())
+    assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// Collect the children that have ended, and fail unless the kernel then says that this
+/// process has none (`ECHILD`). Under [`subreaper`], once a run's own process was waited
+/// for, each process that it left is a child of this one or below such a child. So this
+/// proves the run's end by no scan, no environment and no time.
+#[cfg(target_os = "linux")]
+fn assert_no_child_left(what: &str) {
+    loop {
+        // SAFETY: a null status is allowed; the call collects only children that ended.
+        let pid = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG | libc::__WALL) };
+        if pid > 0 {
+            continue;
+        }
+        let why = std::io::Error::last_os_error();
+        assert_ne!(pid, 0, "a process of the run is left: {what}");
+        assert_eq!(why.raw_os_error(), Some(libc::ECHILD), "{why}: {what}");
+        return;
+    }
 }
 
 /// Whether `cleanup` ([`unverified_cleanup`]) names no survivor, only processes that the run
-/// could not read, and each of them has gone or is seen here not to carry the run's
-/// `marker`. Test programs of other units run beside this one (`ci/v3-gate.sh`), and no
-/// lock of this program keeps theirs out of the control group. One that this test cannot
-/// read either proves nothing.
+/// could not read. Test programs of other units run beside this one (`ci/v3-gate.sh`), and
+/// no lock of this program keeps theirs out of the control group.
 #[cfg(target_os = "linux")]
-fn only_foreign_unread(cleanup: &str, marker: &str) -> bool {
-    let unread = cleanup
-        .split_once("left=[] unread=[")
-        .and_then(|(_, rest)| rest.split_once(']'));
-    let Some((pids, _)) = unread.filter(|(pids, _)| !pids.is_empty()) else {
-        return false;
-    };
-    let carried = format!("{}={marker}", hgl_ai_kit::adaptor::proc::MARKER).into_bytes();
-    pids.split(", ").all(|pid| {
-        let pid: i32 = pid.parse().unwrap();
-        match std::fs::read(format!("/proc/{pid}/environ")) {
-            Ok(env) => !env.split(|b| *b == 0).any(|kv| kv == carried),
-            Err(e) => e.kind() != std::io::ErrorKind::PermissionDenied,
-        }
-    })
+fn only_unread(cleanup: &str) -> bool {
+    cleanup.contains("left=[] unread=[") && !cleanup.contains("unread=[]")
 }
 
 fn spawn_run(
