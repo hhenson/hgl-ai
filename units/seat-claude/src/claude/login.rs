@@ -10,6 +10,7 @@
 //! the integration tier prints an address, reads a code and saves a login.
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::process::Stdio;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -24,6 +25,7 @@ use super::child::Cli;
 use super::renewal::{Staged, signed_in};
 use super::{Config, VARIABLE, auth, keychain};
 use hgl_ai_kit::adaptor::binding::account_ok;
+use hgl_ai_kit::redact::Masked;
 
 /// The default most time a sign-in may take, from the start of the CLI.
 pub const TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -44,8 +46,6 @@ static ADDRESS: LazyLock<Regex> =
 const MAX_TAIL: usize = 16 * 1024;
 /// The most of its last line that is passed on, in characters.
 const MAX_SAID: usize = 200;
-/// What stands for a word that is not passed on.
-const HIDDEN: &str = "[…]";
 
 /// Terminal sequences, and any other control character.
 static CONTROL: LazyLock<Regex> = LazyLock::new(|| {
@@ -91,30 +91,40 @@ impl Tail {
             .skip(usize::from(self.cut))
             .map(|line| CONTROL.replace_all(line, ""))
             .collect();
-        let text = hgl_ai_kit::redact::credentials(&lines.join("\n"));
+        let text = lines.join("\n");
         let line = text.lines().map(str::trim).rfind(|line| !line.is_empty())?;
-        let line = without(line, codes)?;
-        let line = PRIVATE.replace_all(&line, HIDDEN);
-        Some(line.chars().take(MAX_SAID).collect())
+        let start = line.as_ptr().addr() - text.as_ptr().addr();
+        // Each is looked for in the text as it was: what one hides can be a part of another.
+        let private = PRIVATE.find_iter(line).map(|m| m.range());
+        let hidden = private
+            .chain(places(line, codes))
+            .map(|m| start + m.start..start + m.end);
+        let line = Masked::new(&text, hidden).excerpt(start..start + line.len());
+        Some(
+            String::from_utf8_lossy(&line)
+                .chars()
+                .take(MAX_SAID)
+                .collect(),
+        )
     }
 }
 
-/// `line` without `codes` and their parts, however short: a pasted code is `code#state`, or
-/// the address that holds both, and the CLI may name either. `None`: it cannot be told.
-fn without(line: &str, codes: &[String]) -> Option<String> {
-    let mut parts: Vec<&str> = codes
+/// Where `line` has one of `codes` or a part of one, however short: a pasted code is
+/// `code#state`, or the address that holds both, and the CLI may name either.
+fn places(line: &str, codes: &[String]) -> Vec<Range<usize>> {
+    let parts: Vec<&str> = codes
         .iter()
         .flat_map(|code| std::iter::once(code.as_str()).chain(code.split(['#', '?', '&', '='])))
         .filter(|part| !part.is_empty())
         .collect();
-    if parts.is_empty() {
-        return Some(line.to_owned());
-    }
-    // The first that matches is taken, so the whole code comes before its parts.
-    parts.sort_by_key(|part| std::cmp::Reverse(part.len()));
-    let parts: Vec<_> = parts.into_iter().map(regex::escape).collect();
-    let any = Regex::new(&parts.join("|")).ok()?;
-    Some(any.replace_all(line, HIDDEN).into_owned())
+    line.char_indices()
+        .flat_map(|(at, _)| {
+            let here = parts
+                .iter()
+                .filter(move |part| line[at..].starts_with(**part));
+            here.map(move |part| at..at + part.len())
+        })
+        .collect()
 }
 
 /// `failed`, with the CLI's own reason where it gave one.
@@ -442,22 +452,25 @@ mod tests {
             "Couldn't save your login"
         );
         for (said, want) in [
-            ("code abcd1234#state567 is bad", "code […] is bad"),
-            ("code 'abcd1234' is bad", "code '[…]' is bad"),
-            ("state state567 is bad", "state […] is bad"),
-            ("open https://claude.ai/x?code=true now", "open […] now"),
-            ("open claude.ai/x?code=1 now", "open […] now"),
-            ("open claude.ai/oauth now", "open […] now"),
+            ("code abcd1234#state567 is bad", "code [redacted] is bad"),
+            ("code 'abcd1234' is bad", "code '[redacted]' is bad"),
+            ("state state567 is bad", "state [redacted] is bad"),
+            (
+                "open https://claude.ai/x?code=true now",
+                "open [redacted] now",
+            ),
+            ("open claude.ai/x?code=1 now", "open [redacted] now"),
+            ("open claude.ai/oauth now", "open [redacted] now"),
             (
                 "no answer of api.example.com:443 yet",
-                "no answer of […] yet",
+                "no answer of [redacted] yet",
             ),
-            ("someone@example.com has no plan", "[…] has no plan"),
+            ("someone@example.com has no plan", "[redacted] has no plan"),
         ] {
             assert_eq!(line(said).unwrap(), want);
         }
         let token = "x1-".repeat(12);
-        assert_eq!(line(&format!("token {token}")).unwrap(), "token […]");
+        assert_eq!(line(&format!("token {token}")).unwrap(), "token [redacted]");
         assert_eq!(line(&"no ".repeat(400)).unwrap().chars().count(), MAX_SAID);
         assert_eq!(line(" \n\x1b[0m\n"), None);
     }
@@ -465,9 +478,26 @@ mod tests {
     #[test]
     fn a_short_code_and_each_part_of_one_are_hidden() {
         for (code, said, want) in [
-            ("123", "invalid code 123", "invalid code […]"),
-            ("a1#z", "invalid a1, z", "invalid […], […]"),
-            ("https://x.example/cb?code=q7&state=s9", "bad q7", "bad […]"),
+            ("123", "invalid code 123", "invalid code [redacted]"),
+            // What the code is a part of stays hidden, and so does what is a part of it.
+            (":", "open https://local.test", "open [redacted]"),
+            (
+                "t",
+                "write to me@local.test",
+                "wri[redacted]e [redacted]o [redacted]",
+            ),
+            (
+                "//local",
+                "open https://local.test now",
+                "open [redacted] now",
+            ),
+            ("aba", "bad ababa", "bad [redacted]"),
+            ("a1#z", "invalid a1, z", "invalid [redacted], [redacted]"),
+            (
+                "https://x.example/cb?code=q7&state=s9",
+                "bad q7",
+                "bad [redacted]",
+            ),
         ] {
             assert_eq!(last_line(said, &[code]).unwrap(), want);
         }

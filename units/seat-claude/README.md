@@ -340,8 +340,9 @@ from the credentials that would override a login; a login is placed by its accou
   moved into its cwd's project for `--resume`.
 - On macOS (hgl-ai#5426) nothing has run against the real CLI yet: that its sign-in falls
   back to the file under the profile, that a running worker's CLI reads the file again after
-  a renewal, and that the sign-in of a run in `cap` is found. For hgl-ai#6561, by hand as
-  an account without a login keychain, under this profile and under `cap`'s: that
-  `security add-generic-password` ends at once and starts no `SecurityAgent`, and that the
-  CLI then writes `.credentials.json`.
+  a renewal, and that the sign-in of a run in `cap` is found. Open for hgl-ai#6561,
+  by hand on an account without a login keychain, under this profile: how long
+  `security add-generic-password` takes (wanted: under a second), whether `SecurityAgent`
+  starts, and whether the CLI then writes `.credentials.json`. The same under `cap`'s
+  profile goes with hgl-ai#6562.
 - `recipe.toml` and `tests.toml` have no settled format yet.

@@ -1200,7 +1200,7 @@ fn login_signs_a_login_in_by_its_pasted_code() {
     assert_eq!(bad.result()["code"], "refused");
     // hgl-ai#6561: with the CLI's reason, and without the code that it repeats.
     let why = "the CLI did not sign the login in; \
-               the CLI said: claude: OAuth error: invalid code […]";
+               the CLI said: claude: OAuth error: invalid code [redacted]";
     assert_eq!(bad.result()["error"], why);
     assert!(!bad.stderr.contains("wrong-code"), "{}", bad.stderr);
 
