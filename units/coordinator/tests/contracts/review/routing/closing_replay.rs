@@ -847,3 +847,43 @@ async fn a_landing_that_names_no_pr_is_judged_by_the_pr_that_it_comes_to_match()
     assert!(ended(&ctx).await);
     assert_eq!(decisions(&p, "landed")[0].body["trigger"], 34);
 }
+
+/// The landing was set apart from the PR of an earlier lifetime at the same head.
+#[tokio::test]
+async fn a_landing_that_names_no_pr_can_come_to_match_a_new_one() {
+    let (p, _, ctx, _) = setup_route(19, true, false).await;
+    play(&ctx, &pull(20, 40, "pull-request-closed")).await;
+    play(&ctx, &issue(21, "issue-closed")).await;
+    play(&ctx, &issue(30, "issue-opened")).await;
+    play(&ctx, &pr(50, "opened-with-files", HEAD, Some(12))).await;
+    play(&ctx, &landed(40, Some(12), None)).await;
+    assert!(!ended(&ctx).await);
+    // What came before it is delivered late. Both PRs are open until the merge.
+    let opened = second(pr(32, "opened-with-files", HEAD, Some(12)));
+    let refused = service().handle(&ctx, &opened).await;
+    assert!(matches!(refused, Handled::Refused(_)), "{refused:?}");
+    assert!(!ended(&ctx).await);
+    let merged = service()
+        .handle(&ctx, &pull(39, 41, "pull-request-merged"))
+        .await;
+    assert_eq!(merged, Handled::Done);
+    assert!(ended(&ctx).await);
+    assert_eq!(decisions(&p, "landed")[0].body["trigger"], 40);
+}
+
+#[tokio::test]
+async fn a_landing_that_only_counts_again_hides_no_second_open_pr() {
+    let (p, _, ctx, _) = setup_route(19, true, false).await;
+    play(&ctx, &pull(20, 40, "pull-request-closed")).await;
+    play(&ctx, &issue(21, "issue-closed")).await;
+    play(&ctx, &issue(30, "issue-opened")).await;
+    play(&ctx, &second(pr(31, "opened-with-files", HEAD, Some(12)))).await;
+    // Of PR 40, at a head that it does not have.
+    play(&ctx, &at(landed(40, Some(12), Some(40)), NEXT)).await;
+    let opened = service()
+        .handle(&ctx, &pr(32, "opened-with-files", HEAD, Some(12)))
+        .await;
+    assert_eq!(opened, Handled::Refused("conflicting PR for task".into()));
+    assert!(!ended(&ctx).await);
+    assert!(decisions(&p, "landed").is_empty());
+}

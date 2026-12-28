@@ -462,28 +462,31 @@ impl History {
     /// Whether the landing is of this task's PR, at the head that merged.
     /// False if the forge has not yet stated that head.
     pub fn lands(&self, l: &Landing) -> Result<bool, &'static str> {
-        let head = |p: &Pull| match &p.merged {
-            Some(head) => *head == l.head,
-            None => p.current().head == Some(&l.head),
-        };
         if self.pulls().next().is_none() {
             return Ok(true);
         }
         let other = "landing at another head than its PR's merge";
-        let Some(n) = l.pr else {
-            // It names no PR, so a merge that is known decides. The head of
-            // a PR that gave way to another says nothing.
-            let mut merged = self.pulls().filter(|p| p.merged.is_some()).peekable();
-            return match merged.peek() {
-                Some(_) => merged.any(head).then_some(true).ok_or(other),
-                None => Ok(self.pull.as_ref().is_some_and(head)),
-            };
-        };
-        match self.pulls().find(|p| p.number == n) {
-            None => Err("landing of another PR for task"),
-            Some(p) if p.merged.is_some() && !head(p) => Err(other),
-            Some(p) => Ok(head(p)),
+        match self.of_landing(l) {
+            Some(p) if p.merged.is_some() && !p.at_head(l) => Err(other),
+            Some(p) => Ok(p.at_head(l)),
+            None if l.pr.is_some() => Err("landing of another PR for task"),
+            None if self.pulls().any(|p| p.merged.is_some()) => Err(other),
+            None => Ok(false),
         }
+    }
+
+    /// The PR that this landing is of. One that names no PR is of a merge that is
+    /// known, or else of the PR that is followed, if that is at its head. The head
+    /// of a PR that gave way to another says nothing.
+    fn of_landing(&self, l: &Landing) -> Option<&Pull> {
+        if let Some(n) = l.pr {
+            return self.pulls().find(|p| p.number == n);
+        }
+        let mut merged = self.pulls().filter(|p| p.merged.is_some()).peekable();
+        if merged.peek().is_some() {
+            return merged.find(|p| p.at_head(l));
+        }
+        self.pull.as_ref().filter(|p| p.at_head(l))
     }
 
     /// Keep a landing until the forge states the head that it names.
@@ -538,19 +541,6 @@ impl History {
         Ok(self.former.remove(&o.number))
     }
 
-    /// The PR that this landing is of, as `lands` takes it.
-    fn of_landing(&self, l: &Landing) -> Option<&Pull> {
-        if let Some(n) = l.pr {
-            return self.pulls().find(|p| p.number == n);
-        }
-        let mut merged = self.pulls().filter(|p| p.merged.is_some()).peekable();
-        if merged.peek().is_some() {
-            return merged.find(|p| p.merged.as_ref() == Some(&l.head));
-        }
-        let pull = self.pull.as_ref();
-        pull.filter(|p| p.current().head == Some(&l.head))
-    }
-
     /// Whether this landing is from before its PR opened again in the lifetime
     /// that `began` there, as far as the forge's events show by now.
     pub fn before_return(&self, at: At, l: &Landing, began: At) -> bool {
@@ -562,7 +552,7 @@ impl History {
 
     /// An event can show an earlier opening of a PR, or change which PR a landing
     /// is of. Keep apart what is from before the opening, and take back what is
-    /// not. True if one moved.
+    /// not. True if one moved, which says nothing of what lands.
     pub fn sort_landings(&mut self, began: At) -> bool {
         let mut moved = false;
         for (at, l) in self.landings.all() {
@@ -573,9 +563,9 @@ impl History {
             }
         }
         for (at, l) in self.former_landings.all() {
-            let pull = self.of_landing(&l);
-            let back = pull.is_some_and(|p| self.returned.contains(&p.number));
-            if back && !self.before_return(at, &l, began) {
+            // It can come to match a PR that is new in this lifetime, too.
+            let known = self.of_landing(&l).is_some() && !began.newer(&at);
+            if known && !self.before_return(at, &l, began) {
                 self.former_landings.remove(at, &l);
                 self.landings.keep(at, l);
                 moved = true;

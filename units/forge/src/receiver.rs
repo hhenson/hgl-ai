@@ -56,6 +56,9 @@ pub struct Config {
     source_wait: String,
     #[serde(default = "two_seconds")]
     hub_wait: String,
+    /// Number of unit/platform pairs whose evidence is read together.
+    #[serde(default = "gate_parallelism")]
+    gate_parallelism: std::num::NonZeroUsize,
     /// How long the whole check may take, with the locks that it takes. Once it
     /// has passed only Git's own commit is left, and nothing interrupts that.
     /// A question waits no longer than this for a branch that moves.
@@ -64,6 +67,13 @@ pub struct Config {
     /// After Git's commit: how long each lock may take to say that it was kept.
     #[serde(default = "two_seconds")]
     answer_wait: String,
+    /// Per-read ceilings for unit train inputs, in bytes.
+    #[serde(default = "one_mib")]
+    max_gate_file_bytes: usize,
+    #[serde(default = "one_mib")]
+    max_gate_diff_bytes: usize,
+    #[serde(default = "four_mib")]
+    max_gate_tree_bytes: usize,
     /// The root-owned landing settings, where they are on this host.
     #[serde(default)]
     landing_settings: Option<PathBuf>,
@@ -85,6 +95,15 @@ fn main_branch() -> String {
 }
 fn schema() -> Vec<i64> {
     vec![305]
+}
+fn gate_parallelism() -> std::num::NonZeroUsize {
+    std::num::NonZeroUsize::new(8).unwrap()
+}
+fn one_mib() -> usize {
+    1 << 20
+}
+fn four_mib() -> usize {
+    4 << 20
 }
 fn two_seconds() -> String {
     "2s".into()
@@ -114,6 +133,9 @@ impl Config {
         }
         ensure!(
             cfg.lander > 0
+                && cfg.max_gate_file_bytes > 0
+                && cfg.max_gate_diff_bytes > 0
+                && cfg.max_gate_tree_bytes > 0
                 && !cfg.main.is_empty()
                 && !cfg.schema.is_empty()
                 && cfg.repositories.is_absolute()
@@ -257,12 +279,20 @@ impl Place {
     }
 }
 
-/// Without the file on this host the lander's own read stands.
-fn settings_unchanged(settings: &str, cfg: &Config) -> Result<()> {
+fn checked_settings(settings: &str, file: &Path) -> Result<Vec<u8>> {
     use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(file)?;
+    ensure!(
+        hex::encode(Sha256::digest(&bytes)) == settings,
+        "the landing settings changed"
+    );
+    Ok(bytes)
+}
+
+/// Only the older versions can rely on the lander's own read.
+fn settings_unchanged(settings: &str, cfg: &Config) -> Result<()> {
     if let Some(file) = &cfg.landing_settings {
-        let now = hex::encode(Sha256::digest(std::fs::read(file)?));
-        ensure!(now == settings, "the landing settings changed");
+        checked_settings(settings, file)?;
     }
     Ok(())
 }
@@ -494,7 +524,7 @@ fn admit(place: &Place, cfg: &Config, all: &[Update]) -> Result<Option<hold::Req
             "the attempt binds no events"
         );
     }
-    land.verify(main)?;
+    land.verify(main, &dir, cfg)?;
     let cfg = cfg.clone();
     Ok(Some(hold::Request {
         cfg,

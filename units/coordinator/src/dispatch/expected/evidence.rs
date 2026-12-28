@@ -95,9 +95,6 @@ pub(in crate::dispatch) async fn observe(hub: &dyn Hub, m: &Message) -> Result<(
     for tick in evicted {
         let mut unread = false;
         for job in &jobs {
-            if kept.began.contains(&job.producer()) {
-                continue;
-            }
             match job.pass(hub, &tick, now).await {
                 Ok(Some(_)) => {
                     kept.began.insert(job.producer());

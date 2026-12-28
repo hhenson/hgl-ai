@@ -1171,6 +1171,10 @@ async fn recheck_and_rules_share_one_resume_even_on_a_refused_bind() {
                 .iter()
                 .any(|m| m.body["cause"] == "progress" && m.body["state"] == "open")
         );
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["tasks_in_hand"] = json!(2);
+        })
+        .await;
         let next = work_events(&p, "evt.coordinator.decision").remove(1);
         assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
         assert_eq!(bind_requests(&p).len(), 2);
@@ -1356,8 +1360,117 @@ async fn recheck_retires_capacity_when_the_bridge_refuses_a_free_place() {
 }
 
 #[tokio::test]
+async fn an_effort_offer_fits_the_bridge_and_a_refusal_tries_the_next_effort() {
+    let (mut p, unit, ctx, mut m) = setup().await;
+    inject(&p, &mut m);
+    fold(&p, &m).await;
+    let expected = example("bridge/req.bridge.bind.v1.examples/ok/effort.json");
+    let expected = &expected["body"];
+    let rules_example = example("rules/doc.rules.v2.examples/ok/mix-effort.json");
+    let efforts = &rules_example["mix"][0]["models"];
+    let offers: Vec<_> = [0, 1]
+        .into_iter()
+        .map(|i| {
+            json!({
+                "model": expected["model"],
+                "accounts": [expected["account"]],
+                "effort": efforts[i]["effort"],
+            })
+        })
+        .collect();
+    revise(&p, "rules", "doc.rules.rules", |rules| {
+        rules["mix"][0]["models"] = json!(offers);
+    })
+    .await;
+    p.fixtures = p
+        .fixtures
+        .reply("req.bridge.bind.v1", Reply::refused("tree in use"));
+    let answering = p.answer_requests(&unit).await;
+    let result = dispatch().handle(&ctx, &m).await;
+    assert_eq!(
+        result,
+        Handled::Refused("tree in use (requested effort xhigh)".into())
+    );
+    let first = bind_requests(&p).remove(0).body;
+    for field in ["number", "account", "model", "host", "effort"] {
+        assert_eq!(first[field], expected[field], "{field}");
+    }
+    assert_eq!(first["worker"]["role"], expected["worker"]["role"]);
+    assert!(answering.findings().is_empty());
+    drop(answering);
+
+    p.fixtures = p.fixtures.reply("req.bridge.bind.v1", Reply::done());
+    let answering = p.answer_requests(&unit).await;
+    let refused = p
+        .hub
+        .stored()
+        .into_iter()
+        .map(|s| s.decode().unwrap())
+        .find(|m| m.body["rule"] == "queue-bind-refused")
+        .unwrap();
+    assert_eq!(
+        refused.body["reason"],
+        "bind refused: tree in use (requested effort xhigh)"
+    );
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &refused).await, Handled::Done);
+    }
+    let requests = bind_requests(&p);
+    assert_eq!(requests.len(), 2);
+    let second = &requests[1].body;
+    assert_eq!(second["account"], first["account"]);
+    assert_eq!(second["model"], first["model"]);
+    assert_eq!(second["effort"], efforts[1]["effort"]);
+    assert_eq!(assigned(&p), [FIRST]);
+    assert!(answering.findings().is_empty());
+    assert!(p.check_published(&unit).is_empty());
+}
+
+#[tokio::test]
+async fn replay_of_a_parked_fallback_does_not_bind_when_room_opens() {
+    let (mut p, unit, ctx, mut m) = setup().await;
+    inject(&p, &mut m);
+    fold(&p, &m).await;
+    p.fixtures = p
+        .fixtures
+        .reply("req.bridge.bind.v1", Reply::refused("tree in use"));
+    let answering = p.answer_requests(&unit).await;
+    assert!(matches!(
+        dispatch().handle(&ctx, &m).await,
+        Handled::Refused(_)
+    ));
+    drop(answering);
+    let refused = p
+        .hub
+        .stored()
+        .into_iter()
+        .map(|s| s.decode().unwrap())
+        .find(|m| m.body["rule"] == "queue-bind-refused")
+        .unwrap();
+    roomy(&p, 0).await;
+    assert_eq!(dispatch().handle(&ctx, &refused).await, Handled::Done);
+    assert_eq!(waits_for(&p), [Value::Null, json!("hold")]);
+
+    roomy(&p, 1).await;
+    p.fixtures = p.fixtures.reply("req.bridge.bind.v1", Reply::done());
+    let answering = p.answer_requests(&unit).await;
+    assert_eq!(dispatch().handle(&ctx, &refused).await, Handled::Done);
+    assert_eq!(bind_requests(&p).len(), 1);
+    assert!(assigned(&p).is_empty());
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
 async fn repeated_bind_refusals_are_no_progress() {
     let (mut p, unit, ctx, m) = setup().await;
+    revise(&p, "rules", "doc.rules.rules", |rules| {
+        rules["mix"][0]["models"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        rules["mix"][0]["models"][0]["accounts"] = json!(["claude-a"]);
+    })
+    .await;
     p.fixtures = p
         .fixtures
         .reply("req.bridge.bind.v1", Reply::refused("tree in use"));
@@ -1376,7 +1489,17 @@ async fn repeated_bind_refusals_are_no_progress() {
         revise(&p, "state", "doc.state.task.ready", |_| ()).await;
         p.clock.advance(chrono::Duration::seconds(60));
     }
-    assert!(refused_offers(&p).len() > 1);
+    assert!(!refused_offers(&p).is_empty());
+    let mut seen = std::collections::BTreeSet::new();
+    for request in bind_requests(&p) {
+        let body = request.body;
+        assert!(seen.insert((
+            body["host"].to_string(),
+            body["account"].to_string(),
+            body["model"].to_string(),
+            body["effort"].to_string(),
+        )));
+    }
     let alerts = work_events(&p, "evt.coordinator.alert");
     assert_eq!(alerts.len(), 1, "{alerts:?}");
     assert_eq!(alerts[0].body["cause"], "progress");
@@ -1386,6 +1509,13 @@ async fn repeated_bind_refusals_are_no_progress() {
 #[tokio::test]
 async fn a_wait_first_seen_with_an_offer_under_way_counts_from_then() {
     let (mut p, unit, ctx, m) = setup().await;
+    // One account alone, so that the bind has no other to go to.
+    revise(&p, "rules", "doc.rules.rules", |rules| {
+        let models = &mut rules["mix"][0]["models"];
+        models.as_array_mut().unwrap().truncate(1);
+        models[0]["accounts"] = json!(["claude-a"]);
+    })
+    .await;
     p.fixtures = p
         .fixtures
         .reply("req.bridge.bind.v1", Reply::refused("tree in use"));

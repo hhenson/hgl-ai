@@ -424,6 +424,15 @@ pub(super) enum Lands {
     Refused(&'static str),
 }
 
+/// What became of the landings that waited.
+#[derive(PartialEq)]
+pub(super) enum Taken {
+    /// None is settled. One is counted for this lifetime now, or not any more.
+    Sorted,
+    /// One of them ended the task, corrected its end or was refused.
+    Settled,
+}
+
 impl Row {
     /// An issue opened again after the end starts the next lifetime, in
     /// whatever order the two come. A landing is itself the end. Otherwise
@@ -547,10 +556,11 @@ impl Row {
 impl Journal {
     /// Take up the landings that waited for the forge, now that this event is
     /// folded. The first that holds ends the task, or corrects its end. The
-    /// caller saves the row. True if it changed.
-    pub(super) async fn take_landings(&mut self, hub: &dyn Hub, by: At) -> Result<bool> {
+    /// caller saves the row. `None` if nothing changed.
+    pub(super) async fn take_landings(&mut self, hub: &dyn Hub, by: At) -> Result<Option<Taken>> {
         let began = self.row.closing.began();
-        let mut changed = self.row.review.sort_landings(began);
+        let moved = self.row.review.sort_landings(began);
+        let mut settled = false;
         for (at, l) in self.row.review.held() {
             if self.row.work.ended && !self.row.closing.unlanded() {
                 break;
@@ -568,9 +578,13 @@ impl Journal {
                     crate::wake::unlanded(hub, &self.row.task, at.seq, why).await?;
                 }
             }
-            changed = true;
+            settled = true;
         }
-        Ok(changed)
+        Ok(if settled {
+            Some(Taken::Settled)
+        } else {
+            moved.then_some(Taken::Sorted)
+        })
     }
 
     /// End the row's task: the place of the landing or closure, and of the

@@ -695,6 +695,14 @@ impl Pull {
         o.shows().is_some_and(|open| self.mark(o.at(), open))
     }
 
+    /// Whether the landing is at the head that merged, or else at the present one.
+    pub fn at_head(&self, l: &Landing) -> bool {
+        match &self.merged {
+            Some(head) => *head == l.head,
+            None => self.current().head == Some(&l.head),
+        }
+    }
+
     /// Closed, not opened again since, and not merged. The forge states a
     /// merge onto main as one, and never as a close alone.
     pub fn gone(&self) -> bool {

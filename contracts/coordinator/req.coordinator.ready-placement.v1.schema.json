@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "req.coordinator.ready-placement (hgl-ai#6509). A builder asks which host should build and test one Ready. An example is a whole request. No v2 message. The builder copies the task and head into env.about and sends its current eligible hosts. The coordinator ranks them with its live platform weights. It reserves no places. A done reply carries ready-placement-answer.v1. A malformed request or no eligible host gets refused with a reason. The builder checks the answer against the candidates and any platform pin, then rechecks eligibility at delivery. A new snapshot needs a new request id.",
+  "type": "object",
+  "required": ["candidates"],
+  "properties": {
+    "author": {
+      "description": "The author's host from the original bridge identity. Prefer it on a tie. It need not be a candidate. Omit when unknown.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+    },
+    "platform": {
+      "description": "Only a candidate on this platform may win. Omit when the request leaves the platform open.",
+      "enum": ["linux", "macos", "windows"]
+    },
+    "candidates": {
+      "description": "One entry per live builder and tester pair able to serve this repository and recipe on the same host. The builder checks architecture, SDKs and any host pin before asking. Include full queues. The reader refuses duplicate hosts.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["host", "platform", "build", "test"],
+        "properties": {
+          "host": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,23}$"},
+          "platform": {"$ref": "#/properties/platform"},
+          "build": {
+            "description": "The builder's slots in force, places in use and jobs waiting, as in doc.builder.resources.v1. Used can exceed slots after a reduction.",
+            "type": "object",
+            "required": ["slots", "used", "waiting"],
+            "properties": {
+              "slots": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+              "used": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+              "waiting": {"type": "integer", "minimum": 0, "maximum": 4294967295}
+            }
+          },
+          "test": {
+            "description": "The same counts for this host's tester, as in doc.tester.resources.v1.",
+            "$ref": "#/properties/candidates/items/properties/build"
+          }
+        }
+      }
+    }
+  }
+}

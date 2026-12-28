@@ -19,6 +19,19 @@ const RECIPE: &str = "dddddddddddddddddddddddddddddddddddddddd";
 const SECOND_RECIPE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 pub(crate) const MAIN: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
+pub(crate) const RESTAGED_TIP: &str = "9999999999999999999999999999999999999999";
+
+#[derive(Default, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Train {
+    #[default]
+    Ordinary,
+    Single,
+    Two,
+    WrongFirstTree,
+    Revert,
+    Restaged,
+}
+
 type Run = dyn Fn(&Workspace, &StepSpec, &Path, &Cancel) -> StepRun + Send + Sync;
 
 #[derive(Default)]
@@ -40,6 +53,7 @@ pub(crate) struct Script {
     pub superseded: AtomicBool,
     pub kept_dir: Mutex<Option<String>>,
     pub kit: AtomicBool,
+    pub train: Mutex<Train>,
 }
 
 impl std::fmt::Debug for Script {
@@ -169,6 +183,19 @@ impl Executor for Script {
         let head_recipe = format!("HEAD:{recipe}");
         let unit_tree = format!("040000 tree {unit}\t{dir}");
         let change = format!("A\0{}\0", self.changed_path());
+        let train = *self.train.lock().unwrap();
+        let tip = if train == Train::Restaged {
+            RESTAGED_TIP
+        } else {
+            HEAD
+        };
+        const FIRST_TREE: &str = "4444444444444444444444444444444444444444";
+        const SECOND_TREE: &str = "5555555555555555555555555555555555555555";
+        const SECOND_MERGE: &str = "6666666666666666666666666666666666666666";
+        const UNDO: &str = "7777777777777777777777777777777777777777";
+        const FIRST_MERGE: &str = "1111111111111111111111111111111111111111";
+        const ONE: &str = "2222222222222222222222222222222222222222";
+        const TWO: &str = "3333333333333333333333333333333333333333";
         let tests;
         let text = match args {
             ["show", "HEAD:units/release/release.toml"] => {
@@ -184,8 +211,69 @@ impl Executor for Script {
                 "--format=%H %T",
                 "HEAD",
                 "--",
-            ] => &format!("{HEAD} {TREE}"),
-            ["rev-parse", "HEAD"] | ["log", ..] => HEAD,
+            ] => &format!("{tip} {TREE}"),
+            ["rev-parse", "HEAD"] | ["log", ..] => tip,
+            ["--no-replace-objects", "show", "--no-patch", .., at, "--"] => match (*at, train) {
+                (_, Train::Ordinary) => &format!("{TREE}\0{MAIN}\0ordinary"),
+                (HEAD, Train::Single) => {
+                    &format!("{TREE}\0{MAIN} {ONE}\0Batch: merge #12 at {ONE}")
+                }
+                (FIRST_MERGE, _) => {
+                    &format!("{FIRST_TREE}\0{MAIN} {ONE}\0Batch: merge #11 at {ONE}")
+                }
+                (SECOND_MERGE, Train::Revert) => {
+                    &format!("{SECOND_TREE}\0{FIRST_MERGE} {TWO}\0Batch: merge #13 at {TWO}")
+                }
+                (HEAD, Train::Revert) => {
+                    &format!("{TREE}\0{SECOND_MERGE} {UNDO}\0Batch: merge #12 at {UNDO}")
+                }
+                (at, _) if at == tip => {
+                    &format!("{TREE}\0{FIRST_MERGE} {TWO}\0Batch: merge #12 at {TWO}")
+                }
+                _ => panic!("unexpected train commit {at}"),
+            },
+            [
+                "--no-replace-objects",
+                attr,
+                "merge-tree",
+                "--write-tree",
+                "--no-messages",
+                parent,
+                member,
+            ] => {
+                assert_eq!(*attr, format!("--attr-source={parent}"));
+                match (*parent, *member, train) {
+                    (MAIN, ONE, Train::Single | Train::WrongFirstTree) => TREE,
+                    (MAIN, ONE, _) => FIRST_TREE,
+                    (FIRST_MERGE, TWO, Train::Revert) => SECOND_TREE,
+                    (FIRST_MERGE, TWO, _) | (SECOND_MERGE, UNDO, Train::Revert) => TREE,
+                    _ => panic!("unexpected train parents {parent} {member}"),
+                }
+            }
+            [
+                "--no-replace-objects",
+                "merge-base",
+                "--all",
+                SECOND_MERGE,
+                UNDO,
+            ] => FIRST_MERGE,
+            ["--no-replace-objects", "diff-tree", .., FIRST_MERGE, UNDO]
+            | ["--no-replace-objects", "diff-tree", .., SECOND_MERGE, TREE] => {
+                "D\0units/demo/change\0"
+            }
+            [
+                "--no-replace-objects",
+                "diff-tree",
+                ..,
+                FIRST_MERGE,
+                TREE | SECOND_TREE,
+            ]
+            | ["--no-replace-objects", "diff-tree", .., MAIN, TWO] => "A\0units/second/change\0",
+            ["--no-replace-objects", "diff-tree", .., MAIN, TREE] => match train {
+                Train::Revert => "A\0units/second/change\0",
+                Train::Ordinary | Train::Single => &change,
+                _ => "A\0units/demo/change\0A\0units/second/change\0",
+            },
             ["rev-parse", "HEAD^{tree}"] | ["--no-replace-objects", "write-tree"] => TREE,
             ["rev-parse", "origin/main"] => self.main.lock().unwrap().unwrap_or(MAIN),
             [
@@ -193,13 +281,13 @@ impl Executor for Script {
                 "rev-parse",
                 "--verify",
                 "HEAD^{commit}",
-            ] => HEAD,
+            ] => tip,
             [
                 "--no-replace-objects",
                 "merge-base",
                 "--is-ancestor",
                 _,
-                HEAD,
+                HEAD | RESTAGED_TIP,
             ] => "",
             ["--no-replace-objects", "merge-base", ..] => self.ready_base.unwrap_or(MAIN),
             ["--no-replace-objects", "--no-literal-pathspecs", "diff", ..] => "",
@@ -217,7 +305,7 @@ impl Executor for Script {
                 "--write-tree",
                 "--no-messages",
                 _,
-                HEAD,
+                HEAD | RESTAGED_TIP,
             ] => TREE,
             ["rev-parse", path] if path.ends_with(":units/second/recipe.toml") => SECOND_RECIPE,
             ["cat-file", "blob", SECOND_RECIPE] | ["show", "HEAD:units/second/recipe.toml"] => {

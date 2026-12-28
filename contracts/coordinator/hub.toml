@@ -31,3 +31,8 @@ note = "one more turn for a worker, once for each escalation (hgl-ai#3654)"
 name = "req.coordinator.review"
 senders = ["release"]
 note = "the review of a head that landed without one, for the issue that the release unit filed (hgl-ai#4637); the reply's value is review-answer.v1"
+
+[[request]]
+name = "req.coordinator.ready-placement"
+senders = ["builder"]
+note = "rank eligible hosts for one Ready build and its tests (hgl-ai#6509)"

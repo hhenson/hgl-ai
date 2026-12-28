@@ -533,6 +533,7 @@ impl Handling<'_> {
                     worker,
                     class,
                     choice: Ok(pick),
+                    offer_revision: None,
                 });
                 j.row.spent = Some(spent);
                 *rev = j.save(hub, Some(*rev)).await?;

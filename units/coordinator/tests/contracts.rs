@@ -993,7 +993,13 @@ async fn a_late_retry_refusal_cannot_undo_an_existing_bind() {
 
 #[tokio::test]
 async fn a_fenced_binding_ends_the_retry_without_another_void() {
-    for fence in ["cleared", "other", "later", "void"] {
+    for (fence, rules_refusal) in [
+        ("cleared", false),
+        ("other", false),
+        ("later", false),
+        ("void", false),
+        ("void", true),
+    ] {
         let (mut p, unit, ctx, m) = setup().await;
         let d = dispatch();
         let (result, request) = tokio::join!(d.handle(&ctx, &m), async {
@@ -1005,6 +1011,16 @@ async fn a_fenced_binding_ends_the_retry_without_another_void() {
         assert_eq!(result, Handled::Done);
         let mut binding = request.body;
         let worker = binding.as_object_mut().unwrap().remove("worker").unwrap();
+        let reason = if rules_refusal {
+            format!(
+                "the mix gives {} no {} on {}",
+                worker["role"],
+                binding["model"].as_str().unwrap(),
+                binding["account"].as_str().unwrap()
+            )
+        } else {
+            "late".into()
+        };
         let mut seat = json!({"seat":worker,"repo":worker["repo"],
             "issue":worker["issue"],"bindings":[]});
         if fence == "cleared" {
@@ -1026,15 +1042,15 @@ async fn a_fenced_binding_ends_the_retry_without_another_void() {
             .unwrap();
         p.fixtures = p
             .fixtures
-            .reply("req.bridge.bind.v1", Reply::refused("late"));
+            .reply("req.bridge.bind.v1", Reply::refused(reason.clone()));
         let answering = p.answer_requests(&unit).await;
         assert_eq!(
             d.handle(&ctx, &m).await,
-            Handled::Refused("late".into()),
+            Handled::Refused(reason),
             "{fence}"
         );
         assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
-        assert_eq!(p.hub.stored().len(), 2);
+        assert_eq!(p.hub.stored().len(), 2 + usize::from(rules_refusal));
         let journal = ctx
             .hub
             .doc_get("doc.coordinator.pool")
@@ -1042,6 +1058,10 @@ async fn a_fenced_binding_ends_the_retry_without_another_void() {
             .unwrap()
             .unwrap();
         assert!(journal.value["row"]["pending"].is_null());
+        assert_eq!(
+            journal.value["row"]["refused_offers"].is_array(),
+            rules_refusal
+        );
         assert_eq!(journal.value["reservations"], json!([]));
         assert!(answering.findings().is_empty());
     }
