@@ -799,7 +799,7 @@ async fn a_start_after_a_kill_ends_the_test_that_was_left_before_the_next_one() 
 async fn all_steps_of_a_tester_share_one_weight_that_the_host_file_changes() {
     use hgl_ai_tester::exec::share::{SLICE_ENV, Share};
     use real_cap::{makes_scopes, real_cap, systemctl};
-    use std::{io::BufRead as _, process::Stdio};
+    use std::process::Stdio;
     use tokio::{
         io::AsyncWriteExt as _,
         net::{TcpListener, TcpStream},
@@ -821,6 +821,19 @@ async fn all_steps_of_a_tester_share_one_weight_that_the_host_file_changes() {
         let mut pid = String::new();
         step.read_line(&mut pid).await.unwrap();
         (step, pid.trim().to_owned())
+    }
+    /// Until the program has ended. A thread that waits for it would outlast the guard.
+    async fn exited(daemon: &Daemon) {
+        use std::os::fd::{FromRawFd as _, OwnedFd};
+        let pid = libc::pid_t::try_from(daemon.0.id()).unwrap();
+        // SAFETY: the test has not waited for this child, so the pid is its own.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: a new descriptor that nothing else owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+        let interest = tokio::io::Interest::READABLE;
+        let fd = tokio::io::unix::AsyncFd::with_interest(fd, interest).unwrap();
+        let _ = fd.readable().await.unwrap();
     }
     guarded(async move {
         let contracts = examples::Examples::new();
@@ -892,7 +905,7 @@ async fn all_steps_of_a_tester_share_one_weight_that_the_host_file_changes() {
 
         let share = Share::of(&place("root").join("records"), true);
         let slice = share.slice().unwrap();
-        let weight = |slice: &str| systemctl(&["show", "--property=CPUWeight", "--value", slice]);
+        let weight = async || systemctl(&["show", "--property=CPUWeight", "--value", slice]).await;
         // The slice of all steps, from the cgroup of one.
         let common = |pid: &str| {
             let group = group(pid);
@@ -903,7 +916,7 @@ async fn all_steps_of_a_tester_share_one_weight_that_the_host_file_changes() {
 
         // A command of a builder, by the same cap, in a slice beside that of the steps.
         let beside = slice.replace("hgl_ai_tester_", "hgl_ai_builder_test_");
-        let mut other = Command::new(&cap)
+        let mut other = tokio::process::Command::new(&cap)
             .args([
                 "cap",
                 "64M",
@@ -916,11 +929,12 @@ async fn all_steps_of_a_tester_share_one_weight_that_the_host_file_changes() {
             .env(SLICE_ENV, &beside)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .kill_on_drop(true)
             .spawn()
             .unwrap();
         let mut other_pid = String::new();
-        let mut said = std::io::BufReader::new(other.stdout.take().unwrap());
-        said.read_line(&mut other_pid).unwrap();
+        let mut said = BufReader::new(other.stdout.take().unwrap());
+        said.read_line(&mut other_pid).await.unwrap();
         let other_slice = group(other_pid.trim()).parent().unwrap().to_owned();
         assert!(other_slice.ends_with(&beside), "{other_slice:?}");
 
@@ -945,7 +959,7 @@ async fn all_steps_of_a_tester_share_one_weight_that_the_host_file_changes() {
             other_slice.parent(),
             "not beside the builder"
         );
-        assert_eq!(weight(slice), "100");
+        assert_eq!(weight().await, "100");
         let (mut two, two_pid) = step(&steps).await;
         assert_eq!(common(&two_pid), both);
         assert_ne!(
@@ -953,7 +967,7 @@ async fn all_steps_of_a_tester_share_one_weight_that_the_host_file_changes() {
             group(&two_pid),
             "each has a scope of its own"
         );
-        assert_eq!(weight(slice), "100", "two weigh as one");
+        assert_eq!(weight().await, "100", "two weigh as one");
 
         // While both run.
         let text = fs::read_to_string(place("settings.toml")).unwrap();
@@ -962,7 +976,7 @@ async fn all_steps_of_a_tester_share_one_weight_that_the_host_file_changes() {
         fs::rename(place("new"), place("settings.toml")).unwrap();
         let line = weights.recv().await.unwrap();
         assert!(line.contains("weight=40"), "{line}");
-        assert_eq!(weight(slice), "40");
+        assert_eq!(weight().await, "40");
         assert_eq!(
             (common(&one_pid), common(&two_pid)),
             (both.clone(), both.clone())
@@ -984,9 +998,9 @@ async fn all_steps_of_a_tester_share_one_weight_that_the_host_file_changes() {
         two.write_all(b"go\n").await.unwrap();
         passed(&mut results, BUILDS[0]).await;
         sigterm(&first);
+        exited(&first).await;
         let mut first = first;
-        let ended = tokio::task::spawn_blocking(move || first.0.wait().unwrap());
-        assert!(ended.await.unwrap().success());
+        assert!(first.0.wait().unwrap().success());
 
         // Without a pool cap asks the host for room, and makes a slice of its own in there.
         let more = settings.replace("100", "60");
@@ -1004,14 +1018,14 @@ async fn all_steps_of_a_tester_share_one_weight_that_the_host_file_changes() {
         for _ in 0..2 {
             let (mut step, pid) = step(&steps).await;
             assert_eq!(common(&pid), both);
-            assert_eq!(weight(slice), "60");
+            assert_eq!(weight().await, "60");
             step.write_all(b"go\n").await.unwrap();
         }
         passed(&mut results, BUILDS[1]).await;
 
         drop(other.stdin.take());
-        assert!(other.wait().unwrap().success());
-        systemctl(&["revert", slice]);
+        assert!(other.wait().await.unwrap().success());
+        systemctl(&["revert", slice]).await;
         serving.abort();
         reading.abort();
     })
