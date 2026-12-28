@@ -85,7 +85,8 @@ pub(crate) struct Red {
     /// same members again. So its first builds are extra too.
     #[serde(default)]
     pub charged: bool,
-    /// The requests of the last gate, and which of them was refused for it.
+    /// The requests of the last gate and of those that wait beside it, and which of them was
+    /// refused for it.
     #[serde(default)]
     pub members: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -93,16 +94,22 @@ pub(crate) struct Red {
 }
 
 impl Red {
-    /// Whether this gate follows by itself: nobody joined, and nobody left but by a refusal.
-    fn follows(&self, gate: &TrainGate) -> bool {
-        let next: BTreeSet<_> = gate.members.iter().map(|m| &m.request).collect();
-        let left = |old: &&String| !next.contains(old);
-        next.iter().all(|new| self.members.contains(*new))
-            && self
-                .members
-                .iter()
-                .filter(left)
-                .all(|old| Some(old) == self.back.as_ref())
+    /// Go on to this gate. It follows by itself if nobody joined and nobody left but by a
+    /// refusal. One that waits beside it, as it conflicts with what is left, has not left.
+    fn go_on(&mut self, gate: &TrainGate, queue: &Queue) {
+        let mut next: BTreeSet<_> = gate.members.iter().map(|m| m.request.clone()).collect();
+        let joined = next.iter().any(|new| !self.members.contains(new));
+        let back = self.back.take();
+        let mut left = false;
+        for old in std::mem::take(&mut self.members) {
+            if queue.asks().iter().any(|ask| ask.request == old) {
+                next.insert(old);
+            } else {
+                left |= !next.contains(&old) && Some(&old) != back.as_ref();
+            }
+        }
+        self.charged = !joined && !left;
+        self.members = next;
     }
 }
 
@@ -1030,15 +1037,13 @@ impl Kept {
     }
 
     fn replace_gate(&mut self, gate: Option<TrainGate>) {
-        let charged = self.train_red.as_ref().is_some_and(|red| red.charged);
+        let (_, charged) = self.spent();
         let extra = Cost::of(&self.train_jobs, &self.train_answers, charged).extra();
         if let Some(old) = self.train_gate.clone().filter(|_| extra > 0) {
             self.red(&old).builds += extra;
         }
         if let (Some(red), Some(next)) = (&mut self.train_red, &gate) {
-            red.charged = red.follows(next);
-            red.members = next.members.iter().map(|m| m.request.clone()).collect();
-            red.back = None;
+            red.go_on(next, &self.queue);
         }
         let moved =
             |red: &mut Red| matches!(&gate, Some(g) if g.members[0].staged.main != red.main);
@@ -1046,6 +1051,15 @@ impl Kept {
         self.train_gate = gate;
         self.train_jobs.clear();
         self.train_answers.clear();
+    }
+
+    /// The extra builds before the gate of now, and whether all of its own are. Those of a
+    /// search are, also where an earlier lander saved it without a count.
+    fn spent(&self) -> (usize, bool) {
+        let searched = self.train_gate.as_ref().is_some_and(|g| g.search.is_some());
+        let red = self.train_red.as_ref().map(|red| (red.builds, red.charged));
+        let (builds, charged) = red.unwrap_or_default();
+        (builds, charged || searched)
     }
 
     /// The count of this gate's main, begun here if there is none.
@@ -2275,8 +2289,8 @@ impl Journal {
         &self.kept.train_answers
     }
 
-    pub(crate) fn train_red(&self) -> Option<&Red> {
-        self.kept.train_red.as_ref()
+    pub(crate) fn train_spent(&self) -> (usize, bool) {
+        self.kept.spent()
     }
 
     pub(crate) fn train_jobs(&self) -> &TrainJobs {
@@ -2490,8 +2504,13 @@ impl Journal {
             return Ok(None);
         };
         let mut kept = self.kept.clone();
-        // Its refusal could not be stated, and is not tried again (#4306).
-        kept.refusal = kept.refusal.filter(|r| r.ask != ask);
+        // Its refusal could not be stated, and is not tried again (#4306). What keeps the
+        // visit out is decided all the same, and the refusal has the only copy.
+        if let Some(refusal) = kept.refusal.take_if(|r| r.ask == ask)
+            && let Some(aside) = &refusal.aside
+        {
+            aside.write(self.hub.as_ref()).await?;
+        }
         if ask.under_way {
             // The operator's record tells of it from now on.
             kept.untold = None;

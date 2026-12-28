@@ -22,8 +22,10 @@ pub(super) struct Waits {
     /// The pairs that failed. Empty while something else has to be cleared up first.
     pub(super) failures: Vec<plan::TrainFailure>,
     /// `why` is of a request at fault or of evidence that disagrees. Nothing that the train
-    /// does ends that.
+    /// does ends that, and a failure beside it says nothing for sure.
     pub(super) stuck: bool,
+    /// Some work has not ended.
+    pub(super) running: bool,
 }
 
 /// What the gate of now has to prove, in the order of its targets. A lander before #6624
@@ -96,8 +98,8 @@ impl Tip {
             }
         };
         let (mut found, mut waits) = (Vec::new(), Waits::default());
-        // Each that ended, then the first of what else holds the gate up.
-        let (mut ended, mut stuck, mut held, mut refused) = (Vec::new(), None, None, None);
+        // Each that a person has to see to, then the first of what else holds the gate up.
+        let (mut stuck, mut held, mut refused) = (Vec::new(), None, None);
         for (i, (unit, platform)) in pairs.iter().enumerate() {
             let own = root.as_ref().filter(|_| unit == plan::REPOSITORY);
             let test_recipe = match planned.get(i) {
@@ -137,34 +139,29 @@ impl Tip {
                 Ok(State::Held(why)) => {
                     held.get_or_insert(format!("{name}: {why}"));
                 }
-                Ok(State::Building(_) | State::Testing(_)) => {}
+                Ok(State::Building(_) | State::Testing(_)) => waits.running = true,
                 Ok(State::Pass(_)) => anyhow::bail!("missing train pass revisions"),
                 Err(e) if e.is::<HubError>() => return Err(e),
                 // Its text begins with the platform.
-                Err(e) if plan::is_end(&e) => ended.push(format!("{}{e}", named(unit))),
+                Err(e) if plan::is_end(&e) => stuck.push(format!("{}{e}", named(unit))),
                 Err(e) => match e.downcast::<plan::TrainFailure>() {
-                    Ok(failure) => {
-                        ended.push(failure.to_string());
-                        waits.failures.push(failure);
-                    }
-                    Err(e) => {
-                        stuck.get_or_insert(format!("{name}: {e}"));
-                    }
+                    Ok(failure) => waits.failures.push(failure),
+                    Err(e) => stuck.push(format!("{name}: {e}")),
                 },
             }
         }
         if found.len() < pairs.len() {
-            waits.stuck = stuck.is_some() || (waits.failures.is_empty() && !ended.is_empty());
-            if !ended.is_empty() || stuck.is_some() {
+            waits.stuck = !stuck.is_empty();
+            let failed = waits.failures.iter().map(ToString::to_string);
+            let ended: Vec<_> = stuck.into_iter().chain(failed).collect();
+            if !ended.is_empty() {
                 waits.requests.clear();
             }
-            if stuck.is_some() {
+            if waits.stuck {
                 waits.failures.clear();
             }
-            // What nobody can clear up here comes first, whatever else failed beside it.
-            let ends: Vec<_> = stuck.into_iter().chain(ended).collect();
-            waits.why = (!ends.is_empty())
-                .then(|| ends.join("; "))
+            waits.why = (!ended.is_empty())
+                .then(|| ended.join("; "))
                 .or(held)
                 .or(refused);
             return Ok(Proof::Waiting(waits));

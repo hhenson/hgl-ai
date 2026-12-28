@@ -31,20 +31,27 @@ async fn blame(h: &dyn Hub, gate: &TrainGate, search: &Search) -> Result<String>
         let told = failure.told(&failure.evidence(h).await?);
         why.push(format!("{failure}, {told}"));
     }
-    let before: Vec<_> = gate.members[..search.good]
-        .iter()
-        .map(|m| format!("#{}", m.staged.pr))
-        .collect();
-    let without = match &before[..] {
+    let before = &gate.members[..search.good];
+    let without = match before {
         [] => String::new(),
         _ => format!(
             " (it passes with only the changes before this one, {}: this change fails by \
              itself or together with those)",
-            before.join(", ")
+            some_of(before)
         ),
     };
     let tip = &gate.members[search.bad - 1].staged.merge[..12];
     Ok(format!("on train tip {tip}{without}: {}", why.join(". ")))
+}
+
+/// These changes, on a line that also has to have the failed work: of many, the last ones.
+fn some_of(members: &[Admission]) -> String {
+    let (more, last) = members.split_at(members.len().saturating_sub(8));
+    let last: Vec<_> = last.iter().map(|m| format!("#{}", m.staged.pr)).collect();
+    match more.len() {
+        0 => last.join(", "),
+        n => format!("{n} and {}", last.join(", ")),
+    }
 }
 
 impl Lander {
@@ -66,7 +73,7 @@ impl Lander {
         let repo = &first.repo;
         let enabled = || {
             if train.live {
-                self.check_train_enabled(repo)
+                self.check_train_figures(s, repo)
             } else {
                 Ok(())
             }
@@ -106,6 +113,8 @@ impl Lander {
             .cancellations
             .train_ended(h, repo, gate, &jobs, &replies, stop)
             .await?;
+        // The decision retires these requests, and nothing says later what they cost.
+        let replies = self.mended(s, r, repo, gate).await?;
         let observed: BTreeSet<_> = failures.iter().map(|f| f.failed_id().to_owned()).collect();
         if settled.as_ref() != Some(&observed) {
             train.isolating =
@@ -290,6 +299,25 @@ mod tests {
         }
         gate.search.as_mut().unwrap().failure.platform = "windows-x86_64".into();
         assert!(gate.targets().is_err());
+        Ok(())
+    }
+
+    /// The line of a refusal is cut at the end, and that has the failed work.
+    #[test]
+    fn of_many_earlier_changes_the_last_ones_are_named() -> Result<()> {
+        let (_, _, mut gate) = gated(&["bravo", "alpha"])?;
+        let one = gate.members[0].clone();
+        gate.members = (12_001..12_064)
+            .map(|pr| {
+                let mut member = one.clone();
+                member.staged.pr = pr;
+                member
+            })
+            .collect();
+        assert_eq!(some_of(&gate.members[..2]), "#12001, #12002");
+        let many = some_of(&gate.members);
+        assert!(many.starts_with("55 and #12056, "), "{many}");
+        assert!(many.ends_with(", #12063") && many.len() < 80, "{many}");
         Ok(())
     }
 

@@ -853,26 +853,29 @@ the same `main`, passed. For the first member that is its own build.
 - **Nothing lands from a probe.** What is left always gets a whole gate at its own tip.
 - **Once for each Ready.** `doc.lander.aside.<repo>.<pr>.<visit digest>` follows from the
   decision in the dispatch document, which the lease fences. It is written before the refusal
-  is stated, with the place in EVT, and a later one is never replaced by an earlier one. A new
-  ask at that head is refused again with the same words, on any `main`, without a build. A
-  Ready at that head after that place, of the author or of a topic of the same task, allows
-  one more try, and so does the operator's `hgl-ai coordinator override step REPO#N land`. The
-  same event once more in EVT is no new one. A new push needs neither. `override merge` lands
-  it past the gate.
+  is stated, with the place in EVT, also where that ask is dropped before. A later one is
+  never replaced by an earlier one. A new ask at that head is refused again with the same
+  words, on any `main`, without a build. A Ready at that head after that place, of the author
+  or of a topic of the same task, allows one more try, and so does the operator's
+  `hgl-ai coordinator override step REPO#N land`. The same event once more in EVT is no new
+  one. A new push needs neither. `override merge` lands it past the gate.
 - **Not run is no failure.** That pair alone is asked for again after
   `figures.retry_seconds`, at the same tip, and nobody goes back. Tests that a role asked for
   itself on the same build do not count. If the builder's record names a build as the gate's
   own, that counts, whatever the reply said.
 - **In doubt the train stops.** A request that is itself at fault (`invalid-request`, or
-  refused twice by the builder) is not repeated, and evidence that disagrees sends nobody back. Line 5 and the health check
-  `landing` name it until a member is dropped.
+  refused twice by the builder) is not repeated, and evidence that disagrees sends nobody
+  back, also where another pair failed. Line 5 and the health check `landing` name it until a
+  member is dropped.
 - **`figures.red_builds`** bounds the extra builds on one `main`: probes, repeats from the
   first on, and the gate of what is left after a refusal. `train_red` in the dispatch document
   has the count, over restarts. What does not fit is not sent, not even in part: line 5 and
   the health check say what was spent and what the next step takes. A request that was saved
-  is counted, and is sent. A drop, a higher figure or a move of `main` goes on, and the gate
-  after a drop is not extra. With 0 no member goes back, also not from a search under way: a
-  person drops the one at fault.
+  is counted, and is sent, also beside others that do not fit. While work is under way nobody
+  is called. A drop, a higher figure or a move of `main` goes on, and the gate after a drop is
+  not extra. It is where a member only waits, as it conflicts with what a refusal left. With 0
+  no member goes back, also not from a search under way: a person drops the one at fault. The
+  figure is read again right before a refusal and a send.
 
 The lander cannot ask whether `main` alone is red. If it is, the first member that touches
 the red unit looks at fault, then the next. The figure ends that, and the health check says
