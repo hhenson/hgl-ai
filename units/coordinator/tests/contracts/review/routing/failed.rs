@@ -1416,7 +1416,10 @@ async fn a_second_ready_that_does_not_go_out_is_told_and_not_run_again() {
         let out = (all(&p, "note.sendback").len(), told(&p).len());
         assert_eq!(out, (2, 2));
     }
-    let parts = ["2 times since its last Ready", "override step demo#12 assign"];
+    let parts = [
+        "2 times since its last Ready",
+        "override step demo#12 assign",
+    ];
     no_ready_told(&p, &end, NEXT, &parts);
     assert!(answering.findings().is_empty());
     assert_eq!(p.check_published(&unit), Vec::<String>::new());

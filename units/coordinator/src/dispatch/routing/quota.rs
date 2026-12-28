@@ -314,9 +314,7 @@ impl Row {
     /// that left it, and is in hand. Its review is next, and not the older one.
     fn ready_since(&self, request: &Resent) -> bool {
         self.review.newest_ready().is_some_and(|(at, head)| {
-            at.seq > request.at
-                && request.head.as_deref() != Some(head)
-                && self.in_hand(Some(head))
+            at.seq > request.at && request.head.as_deref() != Some(head) && self.in_hand(Some(head))
         })
     }
 }
