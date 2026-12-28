@@ -57,7 +57,12 @@ async fn a_piece_and_a_log_behind_a_landing_wait_for_no_read_of_each_build() {
 
     let look = memory.gate(&format!("newest:{PREFIX}"));
     inject(decision("landed", issue));
-    look.reached().await;
+    tokio::select! {
+        () = look.reached() => {}
+        s = service.wait(|s| s.stuck.is_some() || s.handled.len() == 2) => {
+            panic!("no look at the held copy: {:?} {:?}", s.stuck, s.handled)
+        }
+    }
     // The end of another task looks for its builds, and removes its place.
     inject(decision("closed", 72));
     let op = memory.connect("operator");
