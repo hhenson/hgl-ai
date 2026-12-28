@@ -7,8 +7,10 @@ use crate::xml;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
     borrow::Cow,
+    collections::VecDeque,
     io::{Read, Seek, SeekFrom},
     ops::Range,
+    sync::{Arc, Mutex},
 };
 
 // Hub reads must be bounded even if a different root reuses the build ID.
@@ -43,6 +45,36 @@ pub(crate) fn read_status<T: serde::de::DeserializeOwned>(
 }
 
 pub const MAX: u64 = 64 << 10;
+
+/// What the last builds asked for have packed, by the ID that was asked for. It never
+/// changes once a build has passed, so the next piece needs no record (hgl-ai#6604).
+pub(crate) struct Recent<T>(Mutex<VecDeque<(String, Arc<T>)>>);
+
+impl<T> Default for Recent<T> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+
+impl<T> Recent<T> {
+    const MOST: usize = 16;
+
+    pub(crate) fn get(&self, id: &str) -> Option<Arc<T>> {
+        let mut builds = self.0.lock().unwrap();
+        let at = builds.iter().position(|(build, _)| build == id)?;
+        let found = builds.remove(at)?;
+        let pack = found.1.clone();
+        builds.push_front(found);
+        Some(pack)
+    }
+
+    pub(crate) fn put(&self, id: &str, pack: Arc<T>) {
+        let mut builds = self.0.lock().unwrap();
+        builds.retain(|(build, _)| build != id);
+        builds.truncate(Self::MOST - 1);
+        builds.push_front((id.to_owned(), pack));
+    }
+}
 
 pub(crate) fn requested_range(bytes: &str) -> Result<(u64, u64), String> {
     let (a, b) = bytes.split_once('-').ok_or("--bytes START-END")?;
@@ -90,6 +122,20 @@ pub(crate) fn masked(source: &str) -> Masked<'_> {
         source,
         sensitive_ranges(&decoded).map(|m| offset(m.start)..offset(m.end)),
     )
+}
+
+#[cfg(test)]
+#[test]
+fn the_builds_asked_for_last_are_kept() {
+    let recent = Recent::default();
+    recent.put("first", Arc::new(0));
+    for n in 1..Recent::<usize>::MOST {
+        recent.put(&n.to_string(), Arc::new(n));
+    }
+    assert_eq!(recent.get("first").as_deref(), Some(&0));
+    recent.put("new", Arc::new(99));
+    assert_eq!(recent.get("first").as_deref(), Some(&0));
+    assert_eq!(recent.get("1"), None);
 }
 
 #[cfg(test)]

@@ -44,6 +44,7 @@ mod store;
 pub mod sys;
 mod tools;
 mod tty;
+mod weight;
 mod window;
 mod worker;
 

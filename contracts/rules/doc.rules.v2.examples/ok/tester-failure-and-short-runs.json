@@ -1,0 +1,24 @@
+{
+  "tester": {
+    "after_failure": {
+      "test-1": "go-on",
+      "test-2": "finish-running",
+      "test-3": "stop"
+    },
+    "after_failure_minutes": {
+      "test-1": 0,
+      "test-2": 5,
+      "test-3": 1440
+    },
+    "short_slots": {
+      "test-1": 0,
+      "test-2": 1,
+      "test-3": 1024
+    },
+    "short_minutes": {
+      "test-1": 0,
+      "test-2": 6,
+      "test-3": 1440
+    }
+  }
+}

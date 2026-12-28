@@ -1,6 +1,7 @@
 #[cfg(target_os = "linux")]
 pub mod admission;
 pub mod container;
+mod cpu;
 mod draining;
 pub mod dry_run;
 pub mod health;
@@ -477,8 +478,20 @@ fn cap_level(id: &str) -> String {
 
 /// Make the slice of an admitted cap, inside the slice this process's caps join. Unlike
 /// [`make_slice`] it is a transient unit: no drop-in is left if this process is killed.
-fn make_cap_slice(id: &str, spec: &CapSpec) -> Option<String> {
-    let parent = container::parent_slice();
+/// That of an author run is in the slice `common` ([`cpu`]), with a weight of its own, so
+/// that the runs in there share evenly.
+fn make_cap_slice(id: &str, spec: &CapSpec, common: Option<&str>) -> Option<String> {
+    let mut limits = vec![
+        ("MemoryMax", spec.mem_bytes.to_string()),
+        ("MemorySwapMax", "0".to_owned()),
+    ];
+    let parent = match common {
+        Some(common) => {
+            limits.push(("CPUWeight", "100".to_owned()));
+            common.to_owned()
+        }
+        None => container::parent_slice(),
+    };
     let name = format!("{}-{}.slice", parent.strip_suffix(".slice")?, cap_level(id));
     let made = valid_slice(&name)
         && run_quiet(
@@ -489,8 +502,9 @@ fn make_cap_slice(id: &str, spec: &CapSpec) -> Option<String> {
                     "org.freedesktop.systemd1.Manager",
                 ])
                 .args(["StartTransientUnit", "ssa(sv)a(sa(sv))", &name, "fail"])
-                .args(["2", "MemoryMax", "t", &spec.mem_bytes.to_string()])
-                .args(["MemorySwapMax", "t", "0", "0"])
+                .arg(limits.len().to_string())
+                .args(limits.iter().flat_map(|(k, v)| [*k, "t", v.as_str()]))
+                .arg("0")
                 .env("XDG_RUNTIME_DIR", runtime_dir()),
             SYSTEMCTL_WAIT,
         );
@@ -1007,6 +1021,17 @@ impl CapCommand {
                         c.pre_exec(move || limit_address_space(limit));
                     }
                 }
+                #[cfg(target_os = "macos")]
+                if let Some(nice) = cpu::author_nice() {
+                    // SAFETY: setpriority is a plain system call. A failure costs only the
+                    // lower priority.
+                    unsafe {
+                        c.pre_exec(move || {
+                            libc::setpriority(libc::PRIO_PROCESS, 0, nice);
+                            Ok(())
+                        });
+                    }
+                }
                 c
             }
         };
@@ -1118,6 +1143,7 @@ impl CapCommand {
             stop: Arc::new(AtomicBool::new(false)),
             slice: own_slice,
             cap_slice: self.cap_slice,
+            author: None,
             pgid,
             session: self.drain_session,
             #[cfg(target_os = "linux")]
@@ -1221,6 +1247,8 @@ pub struct CapChild {
     slice: Option<String>,
     /// The slice of an admitted cap, and [`Admitted::slice_wait`].
     cap_slice: Option<(String, Duration)>,
+    /// That slice is an author's: the common one follows the setting while this runs.
+    author: Option<cpu::AuthorSlice>,
     pgid: Option<u32>,
     /// It leads a session that is a recorded command's container: what is left in it is
     /// signalled when it exits, before it is reaped.
@@ -1827,6 +1855,10 @@ impl CapChild {
                 }
             } else if let Some(status) = self.child.try_wait()? {
                 break status;
+            }
+            // Before the orphans are reaped: it wants the status of its own helper.
+            if let Some(author) = &mut self.author {
+                author.recheck(self.started.elapsed(), scope_cg.as_deref());
             }
             #[cfg(target_os = "linux")]
             if self.subreaper {
@@ -2719,6 +2751,7 @@ fn run_prepared(
     let program = base.get_program();
     let forwarding = Forwarding::install();
     let mut cap_slice = None;
+    let mut author = None;
     let own = match (method, share) {
         (Method::Scope, Some(s)) => Some((s.id.clone(), s.slice_wait)),
         // A cap inside another, or in an admitted step, has a slice only to be recorded.
@@ -2727,7 +2760,9 @@ fn run_prepared(
         _ => None,
     };
     if let Some((id, wait)) = own {
-        let Some(name) = make_cap_slice(&id, spec) else {
+        author = cpu::author_run().then(cpu::AuthorSlice::start);
+        let common = author.as_ref().map(cpu::AuthorSlice::name);
+        let Some(name) = make_cap_slice(&id, spec, common) else {
             if record.is_some() {
                 return Err(not_run("could not make a slice for this cap"));
             }
@@ -2779,6 +2814,7 @@ fn run_prepared(
     }
     child.subreaper = subreaper;
     child.soft = soft.clone();
+    child.author = author;
     #[cfg(target_os = "linux")]
     let refusal = child.refusal.take();
     let outcome = child.wait_with_signals(Some(&RECEIVED))?;

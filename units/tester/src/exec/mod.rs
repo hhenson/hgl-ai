@@ -19,6 +19,8 @@ pub mod own {
 }
 #[cfg(unix)]
 pub mod record;
+#[cfg(unix)]
+pub mod share;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

@@ -54,6 +54,10 @@ with status 125 and an error line, and nothing ran: [When a cap starts](ADMISSIO
 A 125 without a result is v2's alone; a reader of v1 takes it as a failure. Cap provides
 v1 beside v2 until its last reader, installed or kept, has gone (hgl-ai#5003).
 
+All runs of author turns together have one share of the processors, below the builder's.
+`author_cpu_weight` in `[cap]` of the host file sets it, also for runs that have started:
+[How author runs share the processors](PROCESSORS.md).
+
 `--slice-record PATH` (Linux, hgl-ai#6111) tells the caller the control group of the run
 before the command starts. Cap makes the slice, writes `PATH` and only then starts the
 command in it: `{"slice":NAME,"cgroup":PATH,"boot_id":ID}`, the cgroup as below
