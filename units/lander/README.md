@@ -906,9 +906,13 @@ Once, before the first time:
 
 - The versions above are in place, and hgl-ai is served here (`followed` is not set).
 - The Forge receiver has `landing_settings`, `[receiver.hub]` and
-  `judge_repository = "hgl-ai"`. The last alone switches nothing on. Write it and the list
-  below in `[receiver.settings]` of the file of `install landing` too, or its next run
-  takes them out.
+  `judge_repository = "hgl-ai"`. The last alone switches nothing on.
+
+Each list has two places, and **each step below, on and off, changes both**: the live file
+that the step names, and the input file of `install landing`. Its next run writes the live
+ones from there, so a list left on in it comes back after the switch off. There the lander's
+is in `[program.lander.settings]` (also in the file of `install stage`, if that installs the
+lander), and Forge's, with `judge_repository`, in `[receiver.settings]`.
 
 **On**, in this order. A repository listed already stays in the list.
 
@@ -936,6 +940,8 @@ Once, before the first time:
    train_repositories = []
    ```
 
+   The same in `[program.lander.settings]`.
+
    The train does not land any more. Its builds and tests end by themselves, then it gives
    up its place, and every ask that is still open gets a gate of its own. A push under way
    is settled first.
@@ -945,6 +951,8 @@ Once, before the first time:
    ```toml
    unit_train_repositories = []
    ```
+
+   The same in `[receiver.settings]`.
 
 Between the two steps Forge refuses the pushes of the other kind. That loses no ask and no
 gate: the lander tries again, and lands once the second list follows. It does not land
@@ -1474,7 +1482,8 @@ other asks, live changes and bad values in the `settings` health check.
 that is added after the gate.
 
 `ahead/train/` has the shared trains. For a repository with units `units.rs` has the plan, the
-v4 mark, a failed unit with its member dropped, and a restart at each save. `trial.rs` has the
+v4 mark, a failed unit with its member dropped, and a restart after the save of the jobs (`train_sent`)
+and after that of the decision (`attempt`). `trial.rs` has the
 service loop from the switch on to the switch off (#6506): a stack that grows under its gate,
 a `main` moved by hand, a new head, a closed change, and the lists of lander and Forge a step
 apart. `receiver.sh` plays Forge's list, not its proof of the units: the tests of
