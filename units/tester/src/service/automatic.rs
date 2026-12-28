@@ -3,61 +3,66 @@
 //! hub no longer knows the id, that is a new message with a later time (hgl-ai#6295). The
 //! run's id has the time of publication in it, so the first id is kept in a document under
 //! what every publication repeats: the event's id and the build. The id itself stays as
-//! older testers make it, so in a roll both versions claim the same run.
+//! older testers make it, so in a roll both versions claim the same run for the first
+//! delivery. An older tester does not read the document: one that takes a repeated
+//! publication still makes a run of its own.
 //! `again` and `fresh` are requests, and each has an id of its own.
 use super::*;
 use sha2::{Digest, Sha256};
 
-fn name(m: &Message, build: &str) -> String {
-    let of = json!([m.env.id, build]).to_string();
+/// The runs of built events that were there at the start, by the document that binds each.
+/// An older tester wrote no such document.
+pub(super) type Saved = HashMap<String, String>;
+
+fn name(event: &str, build: &str) -> String {
+    let of = json!([event, build]).to_string();
     format!("doc.tester.built.{}", hex::encode(Sha256::digest(of)))
 }
 
-/// The id of the event's run, whichever publication `m` is. The create decides between
-/// testers that read two publications at once. Made again, it changes nothing.
-pub(super) async fn bind(h: &dyn Hub, m: &Message, build: &str) -> Result<String> {
-    let name = name(m, build);
-    if let Some(d) = h.doc_get(&name).await? {
-        return Ok(field(&d.value, "id")?.to_owned());
-    }
-    let id = match earlier(h, m, build).await? {
-        Some(id) => id,
-        None => next_id(m, build),
-    };
-    let bound = json!({"id":id,"event":m.env.id,"build":build});
-    match h.doc_create(&name, bound).await {
-        Ok(_) => Ok(id),
-        Err(e @ HubError::Conflict { .. }) => {
-            let d = h.doc_get(&name).await?.ok_or(e)?;
-            Ok(field(&d.value, "id")?.to_owned())
-        }
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// The run that a tester saved for this event with no such document. No time tells whether
-/// there is one: the hub's clock and the builders' can differ. The hash in the id is the
-/// same for each publication.
-async fn earlier(h: &dyn Hub, m: &Message, build: &str) -> Result<Option<String>> {
-    let end = format!("-{:06x}", hash(m, build));
-    for name in h.doc_keys(PREFIX).await? {
-        if !name.ends_with(&end) {
-            continue;
-        }
-        let Some(d) = h.doc_get(&name).await? else {
-            continue;
-        };
-        let (r, event) = (&d.value, &d.value["asked"]["event"]);
-        if event["id"] == m.env.id
-            && event["build"] == build
+/// `rows` are in the order of their ids, and the first run of an event counts.
+pub(super) fn saved(rows: &[Value]) -> Saved {
+    let mut saved = Saved::new();
+    for r in rows {
+        let event = &r["asked"]["event"];
+        if event["kind"] == "evt.builder.built"
             && ["retry_of", "replaces", "withheld_gate"]
                 .iter()
                 .all(|k| r[*k].is_null())
+            && let (Some(event), Some(build)) = (event["id"].as_str(), event["build"].as_str())
+            && let Some(id) = r["id"].as_str()
         {
-            return Ok(Some(field(r, "id")?.to_owned()));
+            saved.entry(name(event, build)).or_insert(id.into());
         }
     }
-    Ok(None)
+    saved
+}
+
+impl Worker {
+    /// The id of the event's run, whichever publication `m` is. The create decides between
+    /// testers that read two publications at once. Made again, it changes nothing. It reads
+    /// no other run: a run saved after the start has its document, since each tester that
+    /// can run the build gets the event too.
+    pub(super) async fn bind(&self, h: &dyn Hub, m: &Message, build: &str) -> Result<String> {
+        let name = name(&m.env.id, build);
+        if let Some(d) = h.doc_get(&name).await? {
+            return Ok(field(&d.value, "id")?.to_owned());
+        }
+        // A handler used before the start has no snapshot yet.
+        let read = || async { Ok::<_, anyhow::Error>(saved(&records(h).await?)) };
+        let id = match self.unbound.get_or_try_init(read).await?.get(&name) {
+            Some(id) => id.clone(),
+            None => next_id(m, build),
+        };
+        let bound = json!({"id":id,"event":m.env.id,"build":build});
+        match h.doc_create(&name, bound).await {
+            Ok(_) => Ok(id),
+            Err(e @ HubError::Conflict { .. }) => {
+                let d = h.doc_get(&name).await?.ok_or(e)?;
+                Ok(field(&d.value, "id")?.to_owned())
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -175,7 +180,15 @@ mod tests {
             let (mut again, duplicate) = s.publish().await;
             assert!(!duplicate);
             again.env.time = first.env.time + chrono::Duration::hours(hours);
-            s.w.handle(s.h.as_ref(), &again).await.unwrap();
+            // The start reads the runs, and no event lists them again.
+            drop(s.w.prepare(s.h.clone()).await.unwrap());
+            let full = crate::cut::Cut::new(s.h.clone());
+            full.exhaust_next_listing(PREFIX);
+            s.w.handle(full.as_ref(), &again).await.unwrap();
+            assert!(
+                full.doc_keys(PREFIX).await.is_err(),
+                "the event listed the runs"
+            );
             assert_eq!(s.runs().await, [retry, r], "{hours}");
         }
     }
@@ -188,9 +201,11 @@ mod tests {
         let (again, _) = s.publish().await;
         let build = field(&first.body, "id").unwrap();
         // Both find no run and no document. The create of the first is held back.
-        let gate = s.p.hub.gate(&format!("create:{}", name(&first, build)));
-        let one = bind(s.h.as_ref(), &first, build);
-        let two = bind(s.h.as_ref(), &again, build);
+        let gate =
+            s.p.hub
+                .gate(&format!("create:{}", name(&first.env.id, build)));
+        let one = s.w.bind(s.h.as_ref(), &first, build);
+        let two = s.w.bind(s.h.as_ref(), &again, build);
         let (one, two, ()) = tokio::join!(one, two, async {
             gate.reached().await;
             gate.open();
@@ -207,7 +222,7 @@ mod tests {
         other.env.id = "another-event".into();
         let mut ids = BTreeSet::new();
         for (m, build) in [(&m, build), (&other, build), (&m, "20261219-090500-ab12ce")] {
-            ids.insert(bind(s.h.as_ref(), m, build).await.unwrap());
+            ids.insert(s.w.bind(s.h.as_ref(), m, build).await.unwrap());
         }
         assert_eq!(ids.len(), 3, "{ids:?}");
     }

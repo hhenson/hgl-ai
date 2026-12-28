@@ -240,6 +240,16 @@ struct Passed {
     first: Value,
 }
 
+impl Passed {
+    async fn stop(mut self) {
+        self.service.stop().await.unwrap();
+        self.w.shutdown().await;
+        self.server.abort();
+        let errors = self.p.check_published(&self.manifest);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+}
+
 async fn passed_build() -> Passed {
     let e = Examples::new();
     let manifest = UnitToml::load(&e.manifest()).unwrap();
