@@ -113,7 +113,7 @@ pub fn build(c: Context<'_>) -> String {
     if let Some(class) = task_class(j, c.file) {
         let _ = write!(s, " ({class})");
     }
-    s.push_str(". The checkout is the current directory. Git is not available in this turn.\nThe role commits what you leave as work in progress and pushes it at turn end. Do not build or test here, and end the turn without waiting for either. Return a JSON handoff with done, next, open, found and a layer array of {layer, line, rests_on}.\n");
+    s.push_str(". The checkout is the current directory. Git is not available in this turn.\nThe role commits what you leave as work in progress and pushes it at turn end. Return a JSON handoff with done, next, open, found and a layer array of {layer, line, rests_on}.\n");
     let _ = writeln!(s, "{HYGIENE}");
     if let Some(reason) = c.held {
         let _ = writeln!(s, "The previous round end was held. {reason}");
@@ -159,10 +159,10 @@ fn skills(s: &mut String, ready: &Ask, relay: bool, record: &str) {
     };
     let _ = write!(
         s,
-        "Ask for a Ready build\n{}\n{}Ask for tests\n{}Ask for debugging\n{}Ask the owner\n{}{hub}{record}Replies\n{}",
+        "Local checks before Ready\n{}Ask for a Ready build\n{}\n{}Ask for debugging\n{}Ask the owner\n{}{hub}{record}Replies\n{}",
+        include_str!("../skills/test.md"),
         ready.text(),
         include_str!("../skills/build.md"),
-        include_str!("../skills/test.md"),
         include_str!("../skills/debug.md"),
         include_str!("../skills/ask.md"),
         include_str!("../skills/replies.md")
@@ -1297,6 +1297,11 @@ mod tests {
             "normal",
             "delivery 1",
             "without waiting",
+            "Before each Ready",
+            "cargo test --locked -p PACKAGE",
+            "list checks",
+            "cases the issue names",
+            "still hand in",
             "The commit is refused if a line you add",
             r#"build it when it runs, as in `["/", "home"].concat()`"#,
         ] {
@@ -1304,6 +1309,7 @@ mod tests {
         }
         v["binding"]["session"] = "resume".into();
         let s = render(&v);
+        assert!(s.contains("Before each Ready") && !s.contains("Do not build or test here"));
         assert!(s.contains("Flag added.") && !s.contains("Drain flag"));
         assert!(!s.contains("Earlier note"));
     }

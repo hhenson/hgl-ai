@@ -133,6 +133,8 @@ impl Fixture {
         let root = tmp.path().canonicalize().unwrap();
         let src = root.join("work/demo-12/src");
         let forge = root.join("forge.git");
+        // Model the host's scratch separately from the task filesystem.
+        fs::create_dir(root.join("scratch")).unwrap();
         fs::create_dir_all(&src).unwrap();
         fs::create_dir_all(&forge).unwrap();
         let config = root.join("gitconfig");
@@ -340,6 +342,7 @@ exec '{}' --exact role_helper --nocapture 3>&1 >/dev/null"#,
         let mut cmd = Command::new(self.role());
         cmd.args(["roles", "turn", "--request", "request", "--json"])
             .current_dir(&self.root)
+            .env("TMPDIR", self.root.join("scratch"))
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("HGL_AI_TEST_CGROUPS", self.root.join("cgroup"))
             .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
@@ -575,8 +578,38 @@ fn only_agy_gets_a_terminal_in_its_sandbox() {
 }
 
 #[test]
+fn a_redirected_author_target_refuses_the_turn_before_cap() {
+    let f = Fixture::new();
+    let cargo = f.src.parent().unwrap().join("tmp/author-cargo");
+    fs::create_dir_all(&cargo).unwrap();
+    std::os::unix::fs::symlink(f.root.join("scratch"), cargo.join("target")).unwrap();
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "failed", "{r}");
+    assert_eq!(r["failure"]["ending"]["kind"], "start-failed", "{r}");
+    assert!(
+        r["failure"]["ending"]["why"]
+            .as_str()
+            .unwrap()
+            .contains("target"),
+        "{r}"
+    );
+    assert!(f.cap.runs().is_empty() && f.run.runs().is_empty());
+    assert!(find(&r, "req.builder.run").is_none());
+    assert_eq!(f.free.runs().len(), 1);
+}
+
+#[test]
 fn assist_mode_commits_and_pushes_what_a_turn_leaves() {
     let f = Fixture::new();
+    f.adaptor(
+        r#"
+test "$CARGO_HOME" = "$HGL_AI_TASK_DIR/tmp/author-cargo/home"
+test "$CARGO_TARGET_DIR" = "$HGL_AI_TASK_DIR/tmp/author-cargo/target"
+test "$CARGO_BUILD_JOBS" = 4
+test "$RUST_TEST_THREADS" = 4
+echo cached >"$CARGO_TARGET_DIR/kept"
+exec run/program "$@""#,
+    );
     let req = assign();
     let r = f.turn(&req);
     assert_eq!(r["outcome"], "clean", "{r}");
@@ -598,10 +631,15 @@ fn assist_mode_commits_and_pushes_what_a_turn_leaves() {
         .collect::<Vec<_>>();
     assert_eq!(
         writable,
-        json!([f.src, f.root.join("sessions/impl-demo-12.2")])
-            .as_array()
-            .unwrap()
-            .as_slice()
+        json!([
+            f.src,
+            f.root.join("sessions/impl-demo-12.2"),
+            f.root.join("work/demo-12/tmp/author-cargo/home"),
+            f.root.join("work/demo-12/tmp/author-cargo/target")
+        ])
+        .as_array()
+        .unwrap()
+        .as_slice()
     );
     let args = &f.run.runs()[0]["args"];
     assert!(

@@ -1,3 +1,4 @@
-- The unit's release tests follow a Ready build by themselves. Tests that belong to the change are part of it: write them in the checkout.
+- Write tests in the checkout. Before each Ready, run the test programs of each changed crate (`cargo test --locked -p PACKAGE`), the project's list checks and any cases the issue names. Leave the whole workspace to the builder and tester. For `hgl_analyser`, select the programs that cover the change with `--lib` or `--test PROGRAM`.
+- Run Cargo here in the foreground under the turn's existing cap. Keep its job and test thread settings. If the runtime drops `CARGO_HOME`, prefix each Cargo command with `CARGO_HOME="$HGL_AI_TASK_DIR/tmp/author-cargo/home"`. Keep the supplied `CARGO_TARGET_DIR`.
+- Read the results, fix failures you caused and rerun. Say in Ready what passed. If a check is unavailable or you believe a failure is unrelated, still hand in and name the check and reason. Only the builder and tester provide the Ready and gate verdicts.
 - No test writer can be started yet: `hgl-ai note send --kind write-tests` is refused at once.
-- One named test, or a run of your own test, is not available to you. The release tests run what you write.
