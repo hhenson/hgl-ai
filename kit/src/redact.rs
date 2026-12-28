@@ -1094,6 +1094,48 @@ pub fn credentials(s: &str) -> String {
     })
 }
 
+/// The end of a text after which an absolute path can start: a separator, an escaped line
+/// end, a colour, the start of a file URL, or a compiler's option as in `-I/srv/x`. After
+/// anything else it goes on a longer path or a URL.
+static BEFORE_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?:^|[\s"'`(=\[:,;<>{|&@!]|\\[nrt]|\x1b\[[0-9;]*m|\bfile://[^/\s]*"#,
+        r#"|(?:^|[\s"'`(=\[:,;]|\\[nrt])--?[A-Za-z][A-Za-z0-9_-]*)$"#,
+    ))
+    .expect("path start pattern")
+});
+
+/// Rewrite recognized path spans. The caller supplies candidate prefixes and
+/// decides where each span ends and what replaces it.
+pub fn replace_path_matches<'a>(
+    text: &'a str,
+    matches: impl Iterator<Item = Range<usize>>,
+    mut replacement: impl FnMut(Range<usize>) -> Option<(usize, &'a str)>,
+) -> Option<String> {
+    let mut result = String::new();
+    let mut written = 0;
+    // The boundary can look back through a single earlier path in a file URL.
+    let (mut back, mut before) = (0, 0);
+    for span in matches {
+        let start = span.start;
+        let starts = BEFORE_PATH.is_match_at(&text[..start], back);
+        (back, before) = (before, start);
+        if start >= written
+            && starts
+            && let Some((end, name)) = replacement(span)
+        {
+            result.push_str(&text[written..start]);
+            result.push_str(name);
+            written = end;
+        }
+    }
+    if written == 0 {
+        return None;
+    }
+    result.push_str(&text[written..]);
+    Some(result)
+}
+
 /// Byte ranges of known credentials and local home paths in the original text.
 pub fn sensitive_ranges(s: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     spans(&SENSITIVE, s).into_iter()

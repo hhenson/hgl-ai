@@ -1,7 +1,8 @@
 //! Bounded excerpts for failed build and test notes.
 
 use crate::hub::nats::MAX_MESSAGE_BYTES;
-use crate::redact::{credentials, cut, redact};
+use crate::redact::{credentials, redact, replace_path_matches};
+use regex::Regex;
 use serde_json::{Value, json};
 use std::path::{Component, Path};
 
@@ -38,12 +39,15 @@ fn attach_bounded(
     let Ok(encoded) = serde_json::to_vec(body) else {
         return;
     };
-    let room = body_limit.saturating_sub(encoded.len());
-    if room < 6 {
+    let mut room = body_limit
+        .saturating_sub(encoded.len())
+        .saturating_sub(r#","failure_logs":[]"#.len());
+    if room == 0 {
         return;
     }
+    let mut left = limit;
 
-    let mut logs: Vec<_> = body["steps"]
+    let logs: Vec<_> = body["steps"]
         .as_array()
         .into_iter()
         .flatten()
@@ -51,67 +55,104 @@ fn attach_bounded(
         .filter_map(|step| step["name"].as_str())
         .filter_map(|step| {
             let tail = redacted_tail(step).filter(|tail| !tail.is_empty())?;
-            Some((step, tail, String::new()))
+            Some((step, tail))
         })
         .collect();
-    // Reserve the field and every possible row before budgeting escaped text.
-    let empty_rows: Vec<_> = logs
-        .iter()
-        .map(|(step, _, _)| json!({"step": step, "text": ""}))
-        .collect();
-    let Ok(rows) = serde_json::to_vec(&empty_rows) else {
-        return;
+    let diagnostics = || {
+        [&body["errors"], &body["tests"]["failures"]]
+            .into_iter()
+            .flat_map(|rows| rows.as_array().into_iter().flatten())
     };
-    let overhead = r#","failure_logs":"#.len() + rows.len();
-    // A single text byte can take six bytes in JSON.
-    let mut left = limit.min(room.saturating_sub(overhead) / 6);
-    if left == 0 {
-        return;
-    }
-
-    let diagnostics = [&body["errors"], &body["tests"]["failures"]]
-        .into_iter()
-        .flat_map(|rows| rows.as_array().into_iter().flatten());
-
-    // Spend the shared budget on reader-identified diagnostics before any tail.
-    for row in diagnostics {
-        let (Some(step), Some(message)) = (row["step"].as_str(), row["message"].as_str()) else {
+    let count = logs.len();
+    let mut excerpts = Vec::new();
+    for (index, (step, tail)) in logs.into_iter().enumerate() {
+        let remaining = count - index;
+        let empty_row = json!({"step": step, "text": ""});
+        let overhead = serde_json::to_vec(&empty_row).expect("row is JSON").len()
+            + usize::from(!excerpts.is_empty());
+        if left == 0 || room <= overhead {
             continue;
+        }
+        let share = left / remaining;
+        let wire_share = room / remaining;
+        // In a nearly full note, admit a row when it fits in the total room.
+        let wire_share = if wire_share > overhead {
+            wire_share
+        } else {
+            room
         };
-        if let Some((_, _, text)) = logs.iter_mut().find(|(name, _, _)| *name == step)
-            && left > 1
-            && !message.is_empty()
+        let mut budget = TextBudget {
+            bytes: share,
+            wire: wire_share - overhead,
+        };
+        let mut text = String::new();
+        for message in diagnostics()
+            .filter(|row| row["step"].as_str() == Some(step))
+            .filter_map(|row| row["message"].as_str())
+            .filter(|message| !message.is_empty())
         {
-            let message = cut(diagnostic(message, checkout), left - 1);
-            if !message.is_empty() {
-                left -= message.len() + 1;
-                text.push_str(&message);
-                text.push('\n');
+            if budget.bytes < 2 || budget.wire < 3 {
+                break;
             }
+            let message = diagnostic(message, checkout);
+            budget.bytes -= 1;
+            budget.wire -= 2;
+            let end = message
+                .chars()
+                .take_while(|&c| budget.take(c))
+                .map(char::len_utf8)
+                .sum();
+            if end == 0 {
+                budget.bytes += 1;
+                budget.wire += 2;
+                continue;
+            }
+            text.push_str(&message[..end]);
+            text.push('\n');
+        }
+
+        let tail = String::from_utf8_lossy(&tail);
+        let tail_bytes: usize = tail
+            .chars()
+            .rev()
+            .take_while(|&c| budget.take(c))
+            .map(char::len_utf8)
+            .sum();
+        text.push_str(&tail[tail.len() - tail_bytes..]);
+        if !text.is_empty() {
+            left -= text.len();
+            room -= wire_share - budget.wire;
+            excerpts.push(json!({"step": step, "text": text}));
         }
     }
-
-    let count = logs.len();
-    let excerpts: Vec<_> = logs
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, (step, tail, mut text))| {
-            let tail = String::from_utf8_lossy(&tail);
-            let mut start = tail.len().saturating_sub(left / (count - index));
-            while !tail.is_char_boundary(start) {
-                start += 1;
-            }
-            text.push_str(&tail[start..]);
-            left -= tail.len() - start;
-            (!text.is_empty()).then(|| json!({"step": step, "text": text}))
-        })
-        .collect();
     if !excerpts.is_empty() {
         // Include step names, JSON structure and the new body field in the check.
         body["failure_logs"] = excerpts.into();
         if !serde_json::to_vec(body).is_ok_and(|bytes| bytes.len() <= body_limit) {
             body.as_object_mut().unwrap().remove("failure_logs");
         }
+    }
+}
+
+struct TextBudget {
+    bytes: usize,
+    wire: usize,
+}
+
+impl TextBudget {
+    fn take(&mut self, c: char) -> bool {
+        let bytes = c.len_utf8();
+        let wire = match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            '\u{0}'..='\u{1f}' => 6,
+            _ => bytes,
+        };
+        if self.bytes < bytes || self.wire < wire {
+            return false;
+        }
+        self.bytes -= bytes;
+        self.wire -= wire;
+        true
     }
 }
 
@@ -136,7 +177,26 @@ fn diagnostic(message: &str, checkout: Option<&str>) -> String {
 /// home directory. `None` means the reader should use its ordinary masking.
 pub fn repository_line(line: &str, checkout: &str) -> Option<String> {
     let checkout = checkout_prefix(checkout)?;
-    if !line.contains(checkout) {
+    let first = checkout
+        .split(std::path::is_separator)
+        .find(|part| !part.is_empty() && *part != ".")?;
+    if !line.contains(first) {
+        return None;
+    }
+    let separator = if cfg!(windows) { r"[\\/]" } else { "/" };
+    let between = format!(r"{separator}+(?:\.{separator}+)*");
+    let mut pattern = String::new();
+    if checkout.starts_with(std::path::is_separator) {
+        pattern.push_str(&between);
+    }
+    let parts = checkout
+        .split(std::path::is_separator)
+        .filter(|part| !part.is_empty() && *part != ".")
+        .map(regex::escape)
+        .collect::<Vec<_>>();
+    pattern.push_str(&parts.join(&between));
+    let prefix = Regex::new(&pattern).ok()?;
+    if !prefix.is_match(line) {
         return None;
     }
 
@@ -162,37 +222,23 @@ pub fn repository_line(line: &str, checkout: &str) -> Option<String> {
         && location.bytes().all(|byte| byte.is_ascii_digit())
     {
         let result = format!("Diff in {path}:{location}:{newline}");
-        return Some(if result.contains(checkout) {
+        return Some(if prefix.is_match(&result) {
             masked()
         } else {
             result
         });
     }
 
-    let mut result = String::new();
-    let mut written = 0;
-    for (start, _) in line.match_indices(checkout) {
-        if start < written
-            || line[..start]
-                .chars()
-                .next_back()
-                .is_some_and(|c| !c.is_whitespace() && !matches!(c, '\'' | '"' | '(' | '['))
-        {
-            continue;
-        }
-        let rest = &line[start + checkout.len()..];
+    let result = replace_path_matches(line, prefix.find_iter(line).map(|m| m.range()), |span| {
+        let rest = &line[span.end..];
         let end = rest
             .find(|c: char| c.is_whitespace() || matches!(c, ':' | '\'' | '"' | ')' | ']'))
-            .unwrap_or(rest.len());
-        let end = start + checkout.len() + end;
-        if let Some(path) = relative_file(&line[start..end], checkout) {
-            result.push_str(&line[written..start]);
-            result.push_str(path);
-            written = end;
-        }
-    }
-    result.push_str(&line[written..]);
-    Some(if result.contains(checkout) {
+            .map_or(line.len(), |end| span.end + end);
+        let path = relative_file(&line[span.start..end], checkout)?;
+        Some((end, path))
+    })
+    .unwrap_or_else(masked);
+    Some(if prefix.is_match(&result) {
         masked()
     } else {
         result
@@ -302,6 +348,50 @@ mod tests {
             serde_json::to_vec(&note["body"]).unwrap().len() <= MAX_MESSAGE_BYTES - ENVELOPE_BYTES
         );
         assert!(serde_json::to_vec(&note).unwrap().len() <= MAX_MESSAGE_BYTES);
+    }
+
+    #[test]
+    fn a_long_first_diagnostic_leaves_room_for_the_second_step() {
+        let mut body = failed_note();
+        body["errors"][0]["message"] = "x".repeat(DEFAULT_TEXT_BYTES).into();
+        attach_bounded(&mut body, None, DEFAULT_TEXT_BYTES, |_| {
+            Some(b"tail".to_vec())
+        });
+        let logs = body["failure_logs"].as_array().unwrap();
+        assert_eq!(logs.len(), 2);
+        assert_eq!(
+            logs[0]["text"].as_str().unwrap().len(),
+            DEFAULT_TEXT_BYTES / 2
+        );
+        assert_eq!(logs[1]["text"], "assertion failed\ntail");
+    }
+
+    #[test]
+    fn a_single_row_can_fit_when_all_rows_cannot() {
+        let mut body = failed_note();
+        let size = serde_json::to_vec(&body).unwrap().len();
+        body["padding"] = "x"
+            .repeat(MAX_MESSAGE_BYTES - ENVELOPE_BYTES - size - 70)
+            .into();
+        attach_bounded(&mut body, None, DEFAULT_TEXT_BYTES, |_| {
+            Some(b"tail".to_vec())
+        });
+        let logs = body["failure_logs"].as_array().unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0]["step"], "format");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkout_components_can_have_redundant_separators_and_dots() {
+        let checkout = "/srv/work/tree";
+        for path in ["/srv/work/./tree", "/srv//work/tree", checkout] {
+            let line = format!("file={path}/src/lib.rs:17");
+            assert_eq!(
+                repository_line(&line, checkout).as_deref(),
+                Some("file=src/lib.rs:17"),
+            );
+        }
     }
 
     #[test]
