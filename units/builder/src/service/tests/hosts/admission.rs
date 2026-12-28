@@ -320,6 +320,70 @@ impl Admin for Activation {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_sign_tracks_installed_recipes_at_start_and_activation() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, MAC).await;
+    let worker = site.worker.with_admin(Arc::new(Activation));
+    let h = site.h.as_ref();
+    let cfg = &worker.lane.cfg;
+    let installed = |repo: &str, unit: &str, step: &str| {
+        let dir = cfg.installed_recipes(repo);
+        fs::create_dir_all(&dir).unwrap();
+        let text = format!("repo='{repo}'\nunit='{unit}'\n[[step]]\nname='check'\n{step}\n");
+        fs::write(dir.join(unit), text).unwrap();
+    };
+    let home = crate::unit::HOME;
+    installed(home, "demo", "run='true'\nplatforms=['linux']");
+    installed("hgl_std", "repository", "run={linux='true'}");
+    installed("cross", "demo", "run='true'\narch=['x86_64']");
+    let root = cfg.installed_recipes(home);
+    let snapshot = root.join("a".repeat(40));
+    fs::create_dir(&snapshot).unwrap();
+    fs::write(
+        snapshot.join("demo"),
+        RECIPE.replace("repo='demo'", &format!("repo='{home}'")),
+    )
+    .unwrap();
+    fs::write(root.join("other"), RECIPE).unwrap();
+    worker.reconcile_runs(site.h.clone()).await.unwrap();
+    worker.admit();
+    let reported = async || {
+        let key = format!("doc.builder.sign.{MAC}");
+        let sign = h.doc_get(&key).await.unwrap().unwrap().value;
+        let errors = Contracts::built()
+            .unwrap()
+            .check_value("doc.builder.sign.v1", &sign);
+        assert!(errors.is_empty(), "{errors:?}");
+        sign["buildable_repositories"].clone()
+    };
+    worker.beat(h).await.unwrap();
+    assert_eq!(reported().await, json!(["demo"]));
+
+    let mut ask = placement::gate();
+    ask.env.host = Some(MAC.into());
+    ask.body = json!({"way":"recipe","reason":"refresh",
+        "item":{"id":"repository","repo":"hgl_std","host":MAC}});
+    let ov = serde_json::from_value(ask.body.clone()).unwrap();
+    installed("hgl_std", "repository", "run={macos='true'}");
+    worker.way(site.h.clone(), &ask, &ov).await.unwrap();
+    assert_eq!(reported().await, json!(["demo", "hgl_std"]));
+    worker.beat(h).await.unwrap();
+    assert_eq!(reported().await, json!(["demo", "hgl_std"]));
+
+    installed("demo", "demo", "run='true'\nplatforms=['linux']");
+    installed("hgl_std", "repository", "run={linux='true'}");
+    worker.way(site.h.clone(), &ask, &ov).await.unwrap();
+    assert_eq!(reported().await, json!([]));
+
+    installed(home, "demo", "run='true'");
+    installed(home, "other", "run='true'");
+    ask.body["item"] = json!({"id":"demo","host":MAC});
+    let ov = serde_json::from_value(ask.body.clone()).unwrap();
+    worker.way(site.h.clone(), &ask, &ov).await.unwrap();
+    assert_eq!(reported().await, json!([home]));
+}
+
+#[tokio::test(start_paused = true)]
 async fn activation_requires_the_addressed_host_and_only_shares_unit_files() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;

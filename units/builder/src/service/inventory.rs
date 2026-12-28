@@ -21,6 +21,59 @@ fn optional(path: &std::path::Path) -> Result<Option<String>> {
     }
 }
 
+impl Lane {
+    /// Only current installations count. The directories named by commit hold
+    /// snapshots, including recipes that no longer run here.
+    pub(super) fn buildable_repositories(&self) -> Result<BTreeSet<String>> {
+        let home = crate::unit::HOME;
+        let root = self.cfg.installed_recipes(home);
+        let mut repos = BTreeSet::new();
+        if !root.try_exists()? {
+            return Ok(repos);
+        }
+        if self.has_step(home)? {
+            repos.insert(home.to_owned());
+        }
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(repo) = name.to_str().and_then(|n| n.strip_prefix("repo="))
+                && repo != home
+                && hgl_ai_kit::hub::is_repo(repo)
+                && entry.file_type()?.is_dir()
+                && self.has_step(repo)?
+            {
+                repos.insert(repo.to_owned());
+            }
+        }
+        Ok(repos)
+    }
+
+    fn has_step(&self, repo: &str) -> Result<bool> {
+        for entry in fs::read_dir(self.cfg.installed_recipes(repo))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(unit) = name.to_str().filter(|n| crate::recipe::unit_ok(n)) else {
+                continue;
+            };
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let text = fs::read_to_string(entry.path())?;
+            if let Ok(recipe) = crate::Recipe::parse(&text)
+                && recipe.repo == repo
+                && recipe.unit.as_deref() == Some(unit)
+                && recipe.steps.iter().any(|step| {
+                    step.applies(self.exec.platform()) && step.on_arch(Some(&self.arch))
+                })
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 impl Worker {
     pub(super) fn has_package(&self, id: &str) -> bool {
         crate::build::check_build_id(id).is_ok()
@@ -66,6 +119,7 @@ impl Worker {
     }
 
     pub(super) async fn share_placements(&self, h: &dyn Hub, only: Option<&str>) -> Result<()> {
+        self.refresh_repositories(h).await?;
         let root = self.lane.cfg.root.join("placement");
         if !root.is_dir() {
             return Ok(());

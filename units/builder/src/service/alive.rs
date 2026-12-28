@@ -79,6 +79,8 @@ pub(super) async fn drop_old(h: &dyn Hub, host: &str) -> Result<()> {
 pub(super) struct Signs {
     /// The epoch of this start. An earlier start writes no sign over a later one's.
     pub owner: i64,
+    /// Recomputed at startup and on recipe activation, reused on every beat.
+    repositories: Option<BTreeSet<String>>,
     /// The last sign was withdrawn. What still runs here goes on.
     withdrawn: bool,
     /// The interval that was in force for that sign. It may not last for a longer one.
@@ -99,6 +101,7 @@ pub(super) async fn beat(
 
 /// `runs`: whether it can run a build now. One that cannot still answers for its own.
 /// `refuses`: a former command keeps it from making a new checkout.
+#[cfg(test)]
 pub(super) async fn give(
     h: &dyn Hub,
     host: &str,
@@ -107,11 +110,16 @@ pub(super) async fn give(
     runs: bool,
     refuses: bool,
 ) -> Result<()> {
+    let sign = running_sign(host, owner, holds, runs, refuses);
+    owner::post_own(h, &name(host), owner, sign).await
+}
+
+fn running_sign(host: &str, owner: i64, holds: Duration, runs: bool, refuses: bool) -> Value {
     let mut sign = json!({"host":host,"owner":owner,"holds_secs":holds.as_secs(),"runs":runs});
     if refuses {
         sign["refuses"] = true.into();
     }
-    owner::post_own(h, &name(host), owner, sign).await
+    sign
 }
 
 /// The sign of a builder that takes no more requests. It holds no longer, but for `keeps`
@@ -412,13 +420,31 @@ impl Worker {
         self.beats_while_ending(h, &mut changes, true).await;
     }
 
+    /// Serialize scans with sign writes so an earlier activation cannot
+    /// overwrite a newer list. Before admission the first beat publishes it.
+    pub(super) async fn refresh_repositories(&self, h: &dyn Hub) -> Result<()> {
+        let lane = self.lane.clone();
+        let mut signs = self.signs.lock().await;
+        signs.repositories = None;
+        match tokio::task::spawn_blocking(move || lane.buildable_repositories()).await? {
+            Ok(repos) => signs.repositories = Some(repos),
+            Err(error) => tracing::warn!(%error, "cannot list installed build recipes"),
+        }
+        drop(signs);
+        self.beat(h).await
+    }
+
     pub(super) async fn beat(&self, h: &dyn Hub) -> Result<()> {
         let cfg = &self.lane.cfg;
         let signs = self.signs.lock().await;
         if h.host().is_some() && *self.admits.borrow() {
             let holds = cfg.waits.get().alive_for;
             let (runs, refuses) = (self.lane.available(), self.lane.refuses());
-            give(h, &cfg.host, signs.owner, holds, runs, refuses).await?;
+            let mut sign = running_sign(&cfg.host, signs.owner, holds, runs, refuses);
+            if let Some(repos) = &signs.repositories {
+                sign["buildable_repositories"] = json!(repos);
+            }
+            owner::post_own(h, &name(&cfg.host), signs.owner, sign).await?;
         }
         Ok(())
     }

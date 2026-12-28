@@ -693,6 +693,13 @@ While it takes requests, a builder writes `doc.builder.sign.<host>` every
 `refuses` change. Before it stops taking requests it withdraws the sign, so its peers take it
 as away at once. SIGTERM and SIGINT are such a stop: the builder ends after its
 running builds, or at once as a standby ([Running](#running)).
+At startup and after each successful `recipe activate`, the builder lists
+`buildable_repositories` in its sign (#6505). A repository needs one installed
+recipe with a step for the executor's platform and architecture. Snapshots
+do not count. An empty list means none. An absent list means unknown, as
+with an older builder or a failed directory read. Placement still checks
+the requested unit, steps and SDKs.
+
 The sign says how long it holds (`waits.alive_for`) and whether the
 builder can run a build now (`runs`). Its age is by the hub's times alone: a
 reader writes `doc.builder.mark.<its host>` to learn the hub's time. Once
