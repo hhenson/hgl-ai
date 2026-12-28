@@ -829,6 +829,12 @@ fn ready_refuses_a_merge_that_lost_the_tail_of_a_page() {
     fs::write(f.src.join(path), cut).unwrap();
     let merge = push_resolution(&f, &branch, &main);
 
+    // A noisy merge driver must not prevent the replay from returning the conflict.
+    f.git_at(
+        "merge-tree",
+        1,
+        r#"head -c 131072 /dev/zero >&2; exec "$real" "$@""#,
+    );
     f.model(READY);
     let refused = f.turn(&assign());
     assert!(find(&refused, "req.builder.run").is_none(), "{refused}");
