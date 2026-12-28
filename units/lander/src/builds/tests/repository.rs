@@ -490,6 +490,8 @@ async fn a_ready_build_compared_behind_the_staged_main_is_not_used() {
         };
         let gate = plan::Gate {
             ask: &ask,
+            // The pass names none, and counts all the same.
+            life: Some(57),
             staged: &staged,
             unit: g.unit,
             test_recipe: 7,

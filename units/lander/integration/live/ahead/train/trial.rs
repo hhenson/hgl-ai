@@ -2,7 +2,8 @@
 //! loop of the lander, its settings files, real Git, and played forge, builder and tester.
 //! The builder takes the tree from the request alone. The forge keeps its own list.
 use super::super::super::follow::moved;
-use super::super::super::queue_renew::last_of;
+use super::super::super::queue_renew::{held_at, last_of};
+use super::super::super::saved;
 use super::live::{ROSTER, enable, idle, saved_tip};
 use super::units::{FILES, asked_for};
 use super::*;
@@ -313,24 +314,16 @@ async fn a_main_that_moves_before_the_push_gets_a_new_gate() -> Result<()> {
     let (run, _) = on_trains(3).await?;
     let old = requests(&run);
     pass(&run, &old).await?;
-    let point = format!("wrote:{KEY}");
-    let mut gate = run.hub.gate(&point);
-    let hand = async {
-        loop {
-            gate.reached().await;
-            if last_of(&run.hub, KEY)["attempt"].is_object() {
-                break;
-            }
-            let next = run.hub.gate(&point);
-            gate.open();
-            gate = next;
-        }
-        upset(&run, Upset::Main).await.unwrap();
+    let main = {
+        let look = run.until(|hub| gates(hub).len() == 6);
+        tokio::pin!(look);
+        let gate = held_at(&run.hub, look.as_mut(), &format!("wrote:{KEY}"), saved).await;
+        upset(&run, Upset::Main).await?;
+        let main = run.fleet.on(MAIN).await?;
         gate.open();
+        look.await?;
+        main
     };
-    let (ended, ()) = tokio::join!(run.until(|hub| gates(hub).len() == 6), hand);
-    ended?;
-    let main = run.fleet.on(MAIN).await?;
     nothing_landed(&run, &main).await?;
     let next = requests(&run).split_off(3);
     assert!(next.iter().all(|job| job.body["base"] == main));
@@ -384,8 +377,8 @@ async fn the_lists_switch_trains_on_and_off_in_the_middle_of_a_run() -> Result<(
     let base = run.fleet.on(MAIN).await?;
     let train = requests(&run).split_off(6);
     assert_eq!(asked_for(&train), ["checks", "demo", "next"]);
+    // The lander that runs reads the change by itself.
     lander_list(&run, false)?;
-    let run = run.restarted().await?;
     idle(&run).await;
     // The train keeps its place until its work has ended, and then does not land.
     assert_eq!(last_of(&run.hub, ROSTER), json!(["demo"]));
@@ -403,27 +396,39 @@ async fn the_lists_switch_trains_on_and_off_in_the_middle_of_a_run() -> Result<(
         );
     }
     assert_eq!(single.len(), 3);
+    let run = run.restarted().await?;
+    idle(&run).await;
     pass(&run, &single).await?;
     idle(&run).await;
     // Refused likewise.
     assert_eq!(run.fleet.on(MAIN).await?, base);
     let refused = pushes(&run).len();
     assert!(refused > 2);
+    assert_eq!(requests(&run).len(), 12);
     forge_list(&run, false)?;
-    let mut passed = 12;
-    while landings(&run.hub).len() < 6 {
-        run.until(|hub| landings(hub).len() == 6 || gates(hub).len() > passed)
-            .await?;
-        let more = requests(&run).split_off(passed);
-        passed += more.len();
-        pass(&run, &more).await?;
+    // #37 lands on the pass that it has. It changes the checks, so no other pass counts now.
+    run.until(|hub| landings(hub).len() > 3).await?;
+    idle(&run).await;
+    in_order(&run, &base, &[37]).await?;
+    assert_eq!(landings(&run.hub), [34, 35, 36, 37]);
+    let main = run.fleet.on(MAIN).await?;
+    let fresh = requests(&run).split_off(12);
+    assert_eq!(asked_for(&fresh), ["demo", "next"]);
+    for (job, pr) in fresh.iter().zip(38..) {
+        let head = run.fleet.on(&format!("refs/pull/{pr}/head")).await?;
+        assert_eq!(
+            (&job.body["head"], &job.body["base"]),
+            (&json!(head), &json!(main))
+        );
     }
-    let after = pushes(&run).split_off(2);
+    pass(&run, &fresh).await?;
+    run.until(|hub| landings(hub).len() == 6).await?;
+    in_order(&run, &base, &[37, 38, 39]).await?;
+    assert_eq!(requests(&run).len(), 14);
+    let mut after = pushes(&run).split_off(2);
     assert!(after.iter().all(|(v, prs)| *v == 1 && prs.len() == 1));
-    let landed = after[refused - 2..].iter().map(|(_, prs)| prs[0]);
-    assert_eq!(landed.collect::<Vec<_>>(), landings(&run.hub)[3..]);
-    in_order(&run, &base, &landings(&run.hub)[3..]).await?;
-    assert_eq!(landed_set(&run.hub), [34, 35, 36, 37, 38, 39]);
+    let landed = after.split_off(refused - 2);
+    assert_eq!(landed, [(1, vec![37]), (1, vec![38]), (1, vec![39])]);
     assert_eq!(run.fleet.asks().await?, json!([]));
     assert!(stated(&run.hub, REFUSED).is_empty());
     run.running.stop().await?;

@@ -251,6 +251,8 @@ pub fn asked_on(
 
 pub struct Gate<'a> {
     pub ask: &'a LandAsk,
+    /// The life of the task that the entry names ([crate::queue::Queue::life]).
+    pub life: Option<u64>,
     pub staged: &'a Staged,
     pub unit: &'a str,
     /// The revision of the staged merge's `tests.toml`.
@@ -263,7 +265,8 @@ pub struct Gate<'a> {
     pub asked: &'a Asked,
     /// The gates on earlier `main`s. `None`: only one on the staged main counts.
     pub past: Option<&'a Past<'a>>,
-    /// Pre-fetched recorded build IDs for a gate with live admission, shared across targets.
+    /// Pre-fetched recorded build IDs of the ask, shared across targets. A lander that did not
+    /// hear the replies finds the retry that the builder took by them.
     pub recorded: Option<&'a BTreeSet<String>>,
 }
 
@@ -309,13 +312,27 @@ impl Gate<'_> {
     fn request(&self, main: &str, platform: &str, after: &str, units: bool) -> Result<Draft> {
         builder_request(
             self.ask,
-            self.after,
+            (self.after, self.life),
             main,
             self.unit,
             platform,
             after,
             units || self.unit != REPOSITORY,
         )
+    }
+
+    /// [begun_in_another_life] on the staged main. It needs [Self::recorded].
+    pub(crate) async fn begun_in_another_life(
+        &self,
+        hub: &dyn Hub,
+        platform: &str,
+    ) -> Result<bool> {
+        let Some(ids) = self.recorded else {
+            return Ok(false);
+        };
+        let pair = (self.unit, platform);
+        let visit = (self.after, self.life);
+        begun_in_another_life(hub, ids, self.ask, &self.staged.main, pair, visit).await
     }
 
     fn statements<'a>(&'a self, unit: &'a str, kind: &'a str) -> impl Iterator<Item = &'a Value> {
@@ -582,6 +599,7 @@ impl Gate<'_> {
                     main,
                     (self.unit, platform),
                     (self.after, &seen),
+                    self.life,
                 )
                 .await?;
                 match found {
@@ -743,28 +761,18 @@ pub(crate) fn owns_gate(
         && stated(body) == platform
 }
 
-/// The initial request and every retry use the same route and comparison.
-pub(crate) fn builder_request(
+/// The body of a gate request. Without a life it is the one of a lander that knew of none.
+fn body_of(
     ask: &LandAsk,
-    visit_after: u64,
+    id: &str,
     main: &str,
-    unit: &str,
-    platform: &str,
-    after: &str,
+    (unit, platform): (&str, &str),
     full: bool,
-) -> Result<Draft> {
-    let digest = request_digest(
-        (&ask.request, &ask.head),
-        main,
-        unit,
-        platform,
-        after,
-        visit_after,
-    );
-    let id = build_id_of(ask, &digest);
+    life: Option<u64>,
+) -> Result<Value> {
     let (os, arch) = platform.split_once('-').context("invalid platform")?;
     let arch = if arch == "arm64" { "aarch64" } else { arch };
-    let body = json!({
+    let mut body = json!({
         "id":id,
         "repo":ask.repo,
         "head":ask.head,
@@ -778,7 +786,56 @@ pub(crate) fn builder_request(
         "platform":os,
         "arch":arch
     });
-    let tag = ask_tag(ask, visit_after);
+    if let Some(life) = life {
+        body["life"] = json!(life);
+    }
+    Ok(body)
+}
+
+/// The life that a recorded gate request names. The outer `None`: it is no life.
+fn body_life(body: &Value) -> Option<Option<u64>> {
+    match body.get("life") {
+        None => Some(None),
+        Some(life) => life.as_u64().filter(|n| *n > 0).map(Some),
+    }
+}
+
+/// Whether this recorded request is a gate of this entry and visit, in whichever life of the
+/// task. It never says that a request is the one to send again: that needs the same life.
+pub(crate) fn of_entry(request: &Value, ask: &LandAsk, visit_after: u64) -> bool {
+    let id = request["env"]["id"].as_str();
+    let life = body_life(&request["body"]);
+    id.zip(life)
+        .is_some_and(|(id, life)| is_id_of(id, ask, visit_after, life))
+}
+
+/// Whether this is the ID of a gate request of this entry, visit and life.
+pub(crate) fn is_id_of(id: &str, ask: &LandAsk, visit_after: u64, life: Option<u64>) -> bool {
+    id.starts_with(&format!("gate-{}-", ask_tag(ask, visit_after, life)))
+}
+
+/// The initial request and every retry use the same route and comparison.
+pub(crate) fn builder_request(
+    ask: &LandAsk,
+    (visit_after, life): (u64, Option<u64>),
+    main: &str,
+    unit: &str,
+    platform: &str,
+    after: &str,
+    full: bool,
+) -> Result<Draft> {
+    let digest = request_digest(
+        (&ask.request, &ask.head),
+        main,
+        unit,
+        platform,
+        after,
+        visit_after,
+        life,
+    );
+    let id = build_id_of(ask, &digest);
+    let body = body_of(ask, &id, main, (unit, platform), full, life)?;
+    let tag = ask_tag(ask, visit_after, life);
     Ok(Draft::new("req.builder.run", body)
         .v(2)
         .id(format!("gate-{tag}-{}", &digest[..24]))
@@ -792,8 +849,9 @@ pub(crate) fn request_digest(
     platform: &str,
     after: &str,
     visit_after: u64,
+    life: Option<u64>,
 ) -> String {
-    let key = [
+    let mut key = [
         request,
         head,
         main,
@@ -804,6 +862,10 @@ pub(crate) fn request_digest(
         &visit_after.to_string(),
     ]
     .join("\0");
+    // Another body needs another ID. Without a life both are as they always were.
+    if let Some(life) = life {
+        key.push_str(&format!("\0{life}"));
+    }
     format!("{:x}", Sha256::digest(key))
 }
 
@@ -817,17 +879,21 @@ fn build_id_of(ask: &LandAsk, digest: &str) -> String {
 }
 
 /// Stable prefix in `req.builder.run`'s envelope `id` binding every attempt and retry of
-/// `(ask.request, visit_after)` without changing `env.about`.
-pub(crate) fn ask_tag(ask: &LandAsk, visit_after: u64) -> String {
-    request_tag(&ask.request, visit_after)
+/// `(ask.request, visit_after, life)` without changing `env.about`.
+pub(crate) fn ask_tag(ask: &LandAsk, visit_after: u64, life: Option<u64>) -> String {
+    request_tag(&ask.request, visit_after, life)
 }
 
-pub(crate) fn request_tag(request: &str, visit_after: u64) -> String {
-    let key = format!("{request}\0{visit_after}");
+pub(crate) fn request_tag(request: &str, visit_after: u64, life: Option<u64>) -> String {
+    let mut key = format!("{request}\0{visit_after}");
+    if let Some(life) = life {
+        key.push_str(&format!("\0{life}"));
+    }
     format!("{:x}", Sha256::digest(key))[..16].to_owned()
 }
 
-/// Build IDs recorded on the hub with `ask`'s `asked_at` timestamp prefix.
+/// Build IDs recorded on the hub with `ask`'s `asked_at` timestamp prefix. This lists the
+/// whole bucket: a look at many asks uses [recorded_in].
 pub(crate) async fn recorded_for(hub: &dyn Hub, ask: &LandAsk) -> Result<BTreeSet<String>> {
     let stem = format!("{BUILD}.");
     let prefix = format!("{stem}{}-", ask_stamp(ask));
@@ -836,6 +902,18 @@ pub(crate) async fn recorded_for(hub: &dyn Hub, ask: &LandAsk) -> Result<BTreeSe
         .into_iter()
         .filter_map(|key| key.strip_prefix(&stem).map(str::to_owned))
         .collect())
+}
+
+/// [recorded_for], from a copy of the build records.
+pub(crate) fn recorded_in<T>(builds: &BTreeMap<String, T>, ask: &LandAsk) -> BTreeSet<String> {
+    let stem = format!("{BUILD}.");
+    let prefix = format!("{stem}{}-", ask_stamp(ask));
+    builds
+        .range(prefix.clone()..)
+        .map(|(key, _)| key)
+        .take_while(|key| key.starts_with(&prefix))
+        .filter_map(|key| key.strip_prefix(&stem).map(str::to_owned))
+        .collect()
 }
 
 async fn doc_replaced(hub: &dyn Hub, value: &Value) -> Result<bool> {
@@ -863,7 +941,7 @@ const LEGACY_RETRY_CHAIN: usize = 1024;
 /// whose earlier attempt was late or refused and left no build record. First matches the
 /// recorded request identity (`gate-<ask_tag>-...` in `asked.request.env.id`) with no retry
 /// count cap; falls back to the pre-upgrade `gate-<digest>` retry chain for in-flight
-/// builds recorded before an upgrade.
+/// builds recorded before an upgrade. Those name no life, so they are none of a later one.
 async fn find_recorded_retry(
     hub: &dyn Hub,
     recorded_ids: &BTreeSet<String>,
@@ -871,11 +949,12 @@ async fn find_recorded_retry(
     main: &str,
     (unit, platform): (&str, &str),
     (visit_after, skip): (u64, &BTreeSet<String>),
+    life: Option<u64>,
 ) -> Result<Option<(String, Draft)>> {
     if recorded_ids.is_empty() {
         return Ok(None);
     }
-    let req_prefix = format!("gate-{}-", ask_tag(ask, visit_after));
+    let req_prefix = format!("gate-{}-", ask_tag(ask, visit_after, life));
     let mut legacy = BTreeMap::new();
     for id in recorded_ids {
         if skip.contains(id) {
@@ -899,6 +978,7 @@ async fn find_recorded_retry(
             && body["base"] == main
             && body["unit"] == unit
             && stated(body) == platform
+            && body_life(body) == Some(life)
             && body["purpose"].as_str().is_none_or(|p| p == "gate");
         if let Some(req_id) = env["id"].as_str().filter(|s| s.starts_with(&req_prefix)) {
             if !body_matches || doc_replaced(hub, &doc.value).await? {
@@ -922,7 +1002,7 @@ async fn find_recorded_retry(
             legacy.insert(id.clone(), (doc.value, verified));
         }
     }
-    if legacy.is_empty() {
+    if legacy.is_empty() || life.is_some() {
         return Ok(None);
     }
     // Compatibility fallback for in-flight retries recorded with pre-upgrade `gate-<digest>`.
@@ -936,6 +1016,7 @@ async fn find_recorded_retry(
             platform,
             &after,
             visit_after,
+            life,
         );
         let id = build_id_of(ask, &digest);
         if !walked.insert(id.clone()) {
@@ -948,23 +1029,7 @@ async fn find_recorded_retry(
             if env_id.is_none_or(|found| found == legacy_id) {
                 let body = match req["body"].is_object() {
                     true => req["body"].clone(),
-                    false => {
-                        let (os, arch) = platform.split_once('-').context("invalid platform")?;
-                        let arch = if arch == "arm64" { "aarch64" } else { arch };
-                        json!({
-                            "id":id,
-                            "repo":ask.repo,
-                            "head":ask.head,
-                            "base":main,
-                            "issue":ask.pr,
-                            "full":unit != REPOSITORY,
-                            "requester":"lander",
-                            "purpose":"gate",
-                            "unit":unit,
-                            "platform":os,
-                            "arch":arch
-                        })
-                    }
+                    false => body_of(ask, &id, main, (unit, platform), unit != REPOSITORY, None)?,
                 };
                 let draft = Draft::new("req.builder.run", body)
                     .v(2)
@@ -998,6 +1063,7 @@ pub(crate) async fn started_on(
     main: &str,
     (unit, platform): (&str, &str),
     visit_after: u64,
+    life: Option<u64>,
 ) -> Result<bool> {
     let event_for = |id: &str| {
         originals.iter().copied().find(|m| {
@@ -1023,6 +1089,7 @@ pub(crate) async fn started_on(
             platform,
             &after,
             visit_after,
+            life,
         );
         let mut id = build_id_of(ask, &digest);
         if !seen.insert(id.clone()) {
@@ -1036,6 +1103,7 @@ pub(crate) async fn started_on(
                 main,
                 (unit, platform),
                 (visit_after, &seen),
+                life,
             )
             .await?;
             let Some((retry_id, _)) = found else {
@@ -1062,6 +1130,46 @@ pub(crate) async fn started_on(
         }
         return Ok(true);
     }
+}
+
+/// Whether the builder has work of this gate that was asked for in another life of the task.
+/// The gate of this life is asked for all the same, and a pass of either counts, but the
+/// entry has begun.
+pub(crate) async fn begun_in_another_life(
+    hub: &dyn Hub,
+    recorded_ids: &BTreeSet<String>,
+    ask: &LandAsk,
+    main: &str,
+    (unit, platform): (&str, &str),
+    (visit_after, life): (u64, Option<u64>),
+) -> Result<bool> {
+    // An entry never loses its life, so without one there is no other.
+    if life.is_none() {
+        return Ok(false);
+    }
+    for id in recorded_ids {
+        let Some(doc) = hub.doc_get(&format!("{BUILD}.{id}")).await? else {
+            continue;
+        };
+        let request = &doc.value["asked"]["request"];
+        let body = &request["body"];
+        let has_work = matches!(
+            doc.value["status"].as_str(),
+            Some("queued" | "running" | "pass")
+        );
+        if has_work
+            && of_entry(request, ask, visit_after)
+            && body_life(body) != Some(life)
+            && body["head"] == ask.head
+            && body["base"] == main
+            && body["unit"] == unit
+            && stated(body) == platform
+            && !doc_replaced(hub, &doc.value).await?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) async fn recorded(hub: &dyn Hub, build: &str) -> Result<bool> {
@@ -1140,7 +1248,7 @@ fn unasked(platform: &str, what: &str, reason: &str) -> anyhow::Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn paths(names: &[&str]) -> BTreeSet<String> {
@@ -1399,6 +1507,7 @@ mod tests {
         let gate_in = |visit: u64, main: &str, platform: &str, after: &str| {
             Gate {
                 ask: &ask,
+                life: None,
                 staged: &staged(main),
                 unit: "tree",
                 test_recipe: 1,
@@ -1460,6 +1569,7 @@ mod tests {
             let originals = [built];
             let gate = Gate {
                 ask: &ask,
+                life: None,
                 staged: &staged,
                 unit: "tree",
                 test_recipe: 1,
@@ -1509,6 +1619,7 @@ mod tests {
         let state = async |asked: &Asked| {
             let gate = Gate {
                 ask: &ask,
+                life: None,
                 staged: &staged,
                 unit: "tree",
                 test_recipe: 1,
@@ -1624,6 +1735,7 @@ mod tests {
             .context("missing completion")?;
         let gate = Gate {
             ask: &ask,
+            life: None,
             staged: &staged,
             unit: "tree",
             test_recipe: 1,
@@ -1641,18 +1753,18 @@ mod tests {
         let ids = recorded_for(&hub, &ask).await?;
         let known = (&[][..], &ids);
         let pair = ("tree", "linux-x86_64");
-        assert!(started_on(&hub, known, &ask, &staged.main, pair, 0).await?);
+        assert!(started_on(&hub, known, &ask, &staged.main, pair, 0, None).await?);
         let moved_main = "e".repeat(40);
-        assert!(!started_on(&hub, known, &ask, &moved_main, pair, 0).await?);
+        assert!(!started_on(&hub, known, &ask, &moved_main, pair, 0, None).await?);
         let newer_head = LandAsk {
             head: "f".repeat(40),
             ..ask.clone()
         };
-        assert!(!started_on(&hub, known, &newer_head, &staged.main, pair, 0).await?);
+        assert!(!started_on(&hub, known, &newer_head, &staged.main, pair, 0, None).await?);
         Ok(())
     }
 
-    fn staged_ask() -> Result<(LandAsk, Staged)> {
+    pub(crate) fn staged_ask() -> Result<(LandAsk, Staged)> {
         let ask: LandAsk = serde_json::from_value(json!({"repo":"demo","pr":34,"issue":12,
             "head":"a".repeat(40),"asked_at":"20261218T000000Z","request":"land-1",
             "revision":1}))?;
@@ -1666,9 +1778,14 @@ mod tests {
         Ok((ask, staged))
     }
 
-    fn empty_tree_gate<'a>(ask: &'a LandAsk, staged: &'a Staged, asked: &'a Asked) -> Gate<'a> {
+    pub(crate) fn empty_tree_gate<'a>(
+        ask: &'a LandAsk,
+        staged: &'a Staged,
+        asked: &'a Asked,
+    ) -> Gate<'a> {
         Gate {
             ask,
+            life: None,
             staged,
             unit: "tree",
             test_recipe: 1,
@@ -1679,6 +1796,89 @@ mod tests {
             past: None,
             recorded: None,
         }
+    }
+
+    /// hgl-ai#5194. Without a life each ID stays as a lander before this one made it.
+    #[tokio::test]
+    async fn each_life_has_its_own_requests_and_none_answers_for_another() -> Result<()> {
+        let (ask, staged) = staged_ask()?;
+        let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        memory.unit("builder", "builder", false);
+        let (hub, builder) = (memory.connect("lander"), memory.connect("builder"));
+        let (asked, platform) = (Asked::new(), "linux-x86_64");
+        let gate = |life: Option<u64>| Gate {
+            life,
+            ..empty_tree_gate(&ask, &staged, &asked)
+        };
+        let request = |life| gate(life).request(&staged.main, platform, "", false);
+        let first = request(None)?;
+        assert_eq!(
+            first.id.as_deref(),
+            Some("gate-f4efecd6a2d9caac-d797428312eadc250f30329e")
+        );
+        assert_eq!(first.body["id"], "20261218-000000-d79742");
+        assert!(first.body.get("life").is_none());
+        let (old, new) = (request(Some(42))?, request(Some(57))?);
+        for (draft, life) in [(&old, 42), (&new, 57)] {
+            assert!(crate::schema::accepts("req.builder.run.v2", &draft.body));
+            assert_eq!(draft.body["life"], life);
+        }
+        let ids = [&first, &old, &new].map(|d| (d.id.clone(), d.body["id"].to_string()));
+        for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+            assert_ne!(ids[a].0, ids[b].0);
+            assert_ne!(ids[a].1, ids[b].1);
+        }
+
+        // 42 runs when 57 joins. A restarted lander finds each only under its own life.
+        let (env, body) = old.clone().stamp("lander", hub.clock().as_ref());
+        let id = body["id"].as_str().unwrap().to_owned();
+        let mut row = body.clone();
+        row["status"] = json!("running");
+        row["asked"] = json!({"request":{"env":env,"body":body}});
+        builder
+            .doc_create(&format!("{BUILD}.{id}"), row.clone())
+            .await?;
+        let recorded = recorded_for(&hub, &ask).await?;
+        let known = (&[][..], &recorded);
+        let pair = ("tree", platform);
+        for (life, runs) in [(None, false), (Some(42), true), (Some(57), false)] {
+            assert_eq!(
+                started_on(&hub, known, &ask, &staged.main, pair, 0, life).await?,
+                runs,
+                "{life:?}"
+            );
+            let mut gate = gate(life);
+            gate.recorded = Some(&recorded);
+            match gate.state(&hub, platform).await? {
+                State::Unheard(again) => {
+                    assert!(runs, "{life:?}");
+                    assert_eq!((&again.id, &again.body), (&old.id, &old.body));
+                }
+                State::Open(_) => assert!(!runs, "{life:?}"),
+                _ => panic!("{life:?}"),
+            }
+        }
+        let mut later = gate(Some(57));
+        later.recorded = Some(&recorded);
+        assert!(later.begun_in_another_life(&hub, platform).await?);
+        assert!(!later.begun_in_another_life(&hub, "macos-arm64").await?);
+        later.after = 9;
+        assert!(!later.begun_in_another_life(&hub, platform).await?);
+
+        // The end of the older one ends no gate of the later life.
+        row["reason"] = json!("removed");
+        let sent = builder
+            .publish(Draft::new("evt.builder.not_run", row))
+            .await?;
+        let event = hub.read_at(&sent.place).await?.unwrap();
+        let originals = [&event];
+        for (life, over) in [(Some(42), true), (Some(57), false)] {
+            let mut gate = gate(life);
+            gate.originals = &originals;
+            let state = gate.state(&hub, platform).await;
+            assert_eq!(state.is_err_and(|e| ends_ask(&e)), over, "{life:?}");
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1827,6 +2027,57 @@ mod tests {
         Ok(())
     }
 
+    /// hgl-ai#5194: the first request of life 57 came too late, and the builder recorded its
+    /// retry. A restarted lander knows neither reply, and replays the retry by its record.
+    #[tokio::test]
+    async fn a_restart_replays_the_recorded_retry_of_the_same_life() -> Result<()> {
+        let (ask, staged) = staged_ask()?;
+        let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        memory.unit("builder", "builder", false);
+        let (hub, builder) = (memory.connect("lander"), memory.connect("builder"));
+        let platform = "linux-x86_64";
+        let gate = |life, asked, recorded| Gate {
+            life,
+            recorded,
+            ..empty_tree_gate(&ask, &staged, asked)
+        };
+        let none = Asked::new();
+        let first = gate(Some(57), &none, None).request(&staged.main, platform, "", false)?;
+        let again = hub.clock().now();
+        let late = (ask.request.clone(), Told::Late { again });
+        let late = Asked::from([(first.id.clone().unwrap(), late)]);
+        let State::Open(retry) = gate(Some(57), &late, None).state(&hub, platform).await? else {
+            panic!("no retry of a late request");
+        };
+        assert_ne!(retry.id, first.id);
+        assert_eq!(retry.body["life"], 57);
+        let (env, body) = retry.clone().stamp("lander", hub.clock().as_ref());
+        let mut row = body.clone();
+        row["status"] = json!("running");
+        row["asked"] = json!({"request":{"env":env,"body":body}});
+        let key = format!("{BUILD}.{}", row["id"].as_str().unwrap());
+        builder.doc_create(&key, row).await?;
+
+        let recorded = recorded_for(&hub, &ask).await?;
+        for life in [Some(57), Some(42), None] {
+            match gate(life, &none, Some(&recorded))
+                .state(&hub, platform)
+                .await?
+            {
+                State::Unheard(replay) => {
+                    assert_eq!(life, Some(57));
+                    assert_eq!((&replay.id, &replay.body), (&retry.id, &retry.body));
+                }
+                State::Open(fresh) => {
+                    assert_ne!(life, Some(57));
+                    assert_ne!(fresh.id, retry.id);
+                }
+                _ => panic!("{life:?}"),
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn legacy_retry_beyond_chain_errors_instead_of_treating_gate_fresh() -> Result<()> {
         let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
@@ -1854,6 +2105,7 @@ mod tests {
                 "linux-x86_64",
                 &after,
                 0,
+                None,
             );
             after = build_id_of(&ask, &digest);
         }
@@ -1899,9 +2151,10 @@ mod tests {
         assert!(recorded.contains("20261218-000000-000001"));
         assert!(recorded.contains("20261218-000000-000002"));
         let known = (&[][..], &recorded);
-        assert!(!started_on(&lander, known, &ask, &main, pair, 0).await?);
+        assert!(!started_on(&lander, known, &ask, &main, pair, 0, None).await?);
         let gate = Gate {
             ask: &ask,
+            life: None,
             staged: &staged,
             unit: "contracts",
             test_recipe: 1,
@@ -1943,6 +2196,7 @@ mod tests {
 
         let gate = Gate {
             ask: &ask,
+            life: None,
             staged: &staged,
             unit: "contracts",
             test_recipe: 1,
@@ -1956,14 +2210,14 @@ mod tests {
         let e = gate.state(&lander, "linux-x86_64").await.err().unwrap();
         assert!(e.to_string().contains("cannot verify legacy"), "{e}");
         let known = (&[][..], &recorded);
-        let e = started_on(&lander, known, &ask, &main, pair, 0)
+        let e = started_on(&lander, known, &ask, &main, pair, 0, None)
             .await
             .unwrap_err();
         assert!(e.to_string().contains("cannot verify legacy"), "{e}");
 
         // A failed legacy build beyond the chain cutoff does not block a fresh gate.
         builder.doc_update(&key, doc("fail"), rev).await?;
-        assert!(!started_on(&lander, known, &ask, &main, pair, 0).await?);
+        assert!(!started_on(&lander, known, &ask, &main, pair, 0, None).await?);
         let state = gate.state(&lander, "linux-x86_64").await?;
         assert!(matches!(state, State::Open(_)));
         Ok(())

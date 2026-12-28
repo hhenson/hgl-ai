@@ -59,13 +59,15 @@ impl Tip {
         let after = gate.after();
         let root = self
             .root
-            .map(|(change, _)| change.for_train(plan::ask_tag(&ask, after)));
+            .map(|(change, _)| change.for_train(plan::ask_tag(&ask, after, None)));
         let (mut found, mut waits) = (Vec::new(), Waits::default());
         // Each that ended, then the first of what else holds the gate up.
         let (mut ended, mut stuck, mut held, mut refused) = (Vec::new(), None, None, None);
         for ((target, platform), (test_recipe, _)) in pairs.into_iter().zip(planned) {
             let pair = plan::Gate {
                 ask: &ask,
+                // The members can be of tasks in several lives.
+                life: None,
                 staged: &self.staged,
                 unit: &target.unit,
                 test_recipe: *test_recipe,

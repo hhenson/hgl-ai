@@ -140,7 +140,8 @@ impl Tip {
             for platform in &target.platforms {
                 let draft = plan::builder_request(
                     &ask,
-                    after,
+                    // The members can be of tasks in several lives.
+                    (after, None),
                     &self.staged.main,
                     &target.unit,
                     platform,

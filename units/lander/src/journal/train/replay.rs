@@ -262,6 +262,7 @@ async fn a_job_belongs_to_its_pair_even_when_two_units_have_the_same_platform() 
     let hub = memory.connect("lander");
     let request = |asked| crate::plan::Gate {
         ask: &ask,
+        life: None,
         staged: &staged,
         unit: "bravo",
         test_recipe: 1,
@@ -355,7 +356,7 @@ fn repository_requests_and_pre_upgrade_jobs_keep_their_identity() -> Result<()> 
     gate.platforms = vec!["linux-x86_64".into()];
     let old = "train-32acaa6e21094daf96621a50aaebcac468947a2471d9096270992c2cbc316393";
     assert_eq!(gate.request()?, old);
-    let tag = crate::plan::request_tag(old, gate.after());
+    let tag = crate::plan::request_tag(old, gate.after(), None);
     let id = format!("gate-{tag}-ab0001000000000000000000");
     let raw = json!({"train_gate":gate,"train_jobs":{(id.clone()):{
         "build":"20261222-120000-ab0001","platform":"linux-x86_64","until":Time::UNIX_EPOCH

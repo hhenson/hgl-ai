@@ -66,6 +66,16 @@ pub fn check(m: &Message) -> Result<()> {
     let about = env.about.as_ref();
     let same_repo = about.is_some_and(|a| a.repo.as_deref() == b["repo"].as_str());
     let same_head = about.is_some_and(|a| a.head.as_deref() == b["head"].as_str());
+    if b.get("ready_alternatives").is_some() {
+        ensure!(
+            b["purpose"] == "ready"
+                && b["unit"] != "repository"
+                && b["host"].is_null()
+                && b["platform"].is_string()
+                && b["arch"].is_string(),
+            "Ready alternatives require an unpinned unit with a default platform and architecture"
+        );
+    }
     ensure!(
         b["notify_parts"].is_null(),
         "only the bridge names a worker or topic"
@@ -266,6 +276,7 @@ pub(crate) fn same_ask(a: &Value, b: &Value) -> bool {
             "unit",
             "platform",
             "arch",
+            "ready_alternatives",
             "host",
             "for",
             "test",

@@ -9,12 +9,12 @@ use crate::{
 use hgl_ai_kit::{Level, State, hub::memory::Stored};
 use sha2::{Digest, Sha256};
 
-pub(super) const U: u64 = 73;
+pub(in crate::review::routing) const U: u64 = 73;
 const CLOSED_AT: &str = "2026-12-20T09:00:00Z";
 
 /// demo#40 of the task demo#12 has landed at HEAD, and U is open. A family of
 /// gpt wrote the change.
-pub(super) async fn setup_landed() -> (Player, UnitToml, Ctx) {
+pub(in crate::review::routing) async fn setup_landed() -> (Player, UnitToml, Ctx) {
     setup_with(14, Vec::new()).await
 }
 
@@ -124,7 +124,7 @@ fn issue_of(p: &Player, number: u64, kind: &str) -> Message {
     m
 }
 
-pub(super) fn wanted(id: &str, edit: impl FnOnce(&mut Value)) -> Message {
+pub(in crate::review::routing) fn wanted(id: &str, edit: impl FnOnce(&mut Value)) -> Message {
     let mut e = json!({
         "env":{"id":id,"kind":"req.coordinator.review","v":1,"time":"20261224T130000Z",
             "sender":"release","until":"20261224T130100Z",

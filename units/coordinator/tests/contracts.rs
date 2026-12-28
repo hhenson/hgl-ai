@@ -1305,20 +1305,16 @@ async fn a_turn_completed_during_skip_retries_only_a_voided_bind() {
         } else {
             latest.place.seq
         };
-        for (subject, id) in [
-            (
-                "evt.coordinator.decision".to_owned(),
-                format!("route-{trigger}"),
-            ),
-            (IMPL_INBOX.to_owned(), format!("assign-{trigger}")),
-        ] {
-            let ids: Vec<_> = log
-                .iter()
-                .filter(|s| s.subject == subject)
-                .map(|s| s.decode().unwrap().env.id)
-                .collect();
-            assert_eq!(ids, [id]);
-        }
+        // One of each, whose IDs have the same part of their own.
+        let own = |subject: &str, kind: &str| {
+            let sent = log.iter().filter(|s| s.subject == subject);
+            let ids: Vec<_> = sent.map(|s| s.decode().unwrap().env.id).collect();
+            assert_eq!(ids.len(), 1, "{ids:?}");
+            let own = ids[0].strip_prefix(&format!("{kind}-{trigger}-"));
+            own.unwrap().to_owned()
+        };
+        let decided = own("evt.coordinator.decision", "route");
+        assert_eq!(decided, own(IMPL_INBOX, "assign"));
     }
 }
 
@@ -1444,7 +1440,8 @@ async fn a_second_wait_during_skip_recovers_a_label_between_turn_ends() {
     assert_eq!(pool.value["row"]["work"]["labels_at"], skipped.place.seq);
     let log = p.hub.stored();
     let note = log.last().unwrap().decode().unwrap();
-    assert_eq!(note.env.id, format!("assign-{}", second.place.seq));
+    let id = format!("assign-{}-", second.place.seq);
+    assert!(note.env.id.starts_with(&id), "{}", note.env.id);
 }
 
 #[tokio::test]
@@ -1977,6 +1974,8 @@ mod late_state;
 mod question;
 #[path = "contracts/reads.rs"]
 mod reads;
+#[path = "contracts/remade.rs"]
+mod remade;
 #[path = "contracts/review.rs"]
 mod review;
 #[path = "contracts/room.rs"]

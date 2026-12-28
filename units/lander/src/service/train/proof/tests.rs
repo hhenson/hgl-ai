@@ -486,7 +486,7 @@ async fn only_what_this_gate_sent_proves_it() -> Result<()> {
     let base = &scene.gate.members[0].staged.main;
     let retry = plan::builder_request(
         &ask,
-        scene.gate.after(),
+        (scene.gate.after(), None),
         base,
         "bravo",
         "linux-x86_64",

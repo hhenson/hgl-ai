@@ -903,3 +903,63 @@ async fn a_closure_frees_no_place_of_a_fence_or_of_a_live_retry() {
         assert!(why.contains(expected), "{why}");
     }
 }
+
+/// A peer that rescues another retry has read the holder as pending. The holder is fenced or
+/// passes, and the task is closed and given out again, before the peer looks at the task.
+#[tokio::test(start_paused = true)]
+async fn a_fence_or_a_result_from_before_a_closure_keeps_its_place_from_a_stale_read() {
+    for fenced in [true, false] {
+        let mut two = Two::new();
+        let (a, peer) = two.tester("host-a", linux(), &[("host-b", mac())]);
+        let (b, owner) = two.tester("host-b", mac(), &[("host-a", linux())]);
+        let (c, stale) = two.tester("host-c", linux(), &[("host-b", mac())]);
+        let (t, id) = not_run_once(&two, &owner, &b).await;
+        let ids = ["again-1", "again-2"].map(|request| again(&two, &id, request));
+        for (m, _) in &ids {
+            accepts(&owner, &b, m).await;
+        }
+        let [holder, other] = ids.map(|(_, id)| id);
+        let row = get(b.as_ref(), &holder).await.unwrap().value;
+        let claimed = owner.jobs.claim_ready(b.as_ref(), &row).await.unwrap();
+        assert_eq!(claimed, None);
+        two.p.clock.advance(chrono::Duration::seconds(300));
+
+        // The gate holds what it has read.
+        let reads = two.p.hub.gate(&format!("get:{}", key(&holder)));
+        let rescue = rescues(&stale, &c, &key(&other));
+        reads.reached().await;
+        if fenced {
+            let name = key(&holder);
+            peer.jobs.rescue_one(a.as_ref(), &name).await.unwrap();
+        } else {
+            passes(&owner, &b, &holder).await;
+        }
+        let settled = get(b.as_ref(), &holder).await.unwrap().value;
+        assert_eq!(settled["ready_rebuild"] == true, fenced, "{settled}");
+        assert_eq!(settled["status"] == "pass", !fenced, "{settled}");
+        let close = closes(&two, &t);
+        peer.jobs.handle(a.as_ref(), &close).await.unwrap();
+        closing::open_again(a.as_ref(), &t, 2).await.unwrap();
+        reads.open();
+        rescue.await.unwrap().unwrap();
+
+        let slot = b.doc_get(&ready::slot(&row)).await.unwrap().unwrap().value;
+        assert_eq!(slot["run"], holder);
+        let why = owner.jobs.ready_taken(b.as_ref(), &row).await.unwrap();
+        let expected = if fenced {
+            "fenced for rebuild"
+        } else {
+            "has a result"
+        };
+        assert!(
+            why.as_ref().is_some_and(|w| w.contains(expected)),
+            "{why:?}"
+        );
+        if fenced {
+            let (m, _) = again(&two, &id, "again-3");
+            let reply = owner.request(&ctx(&b), &m).await;
+            assert_eq!(reply.state, State::Refused);
+            assert!(reply.reason.unwrap().contains("rebuild"));
+        }
+    }
+}

@@ -420,10 +420,9 @@ impl Worker {
         let name = claim_doc(id);
         if h.doc_get(&name).await?.is_none() {
             let selected = if let Some(old) = h.doc_get(&key(id)).await? {
-                ensure!(
-                    old.value["asked"] == asked && old.value["landing"] == issue,
-                    "artifact id already taken"
-                );
+                // The caller goes on to the next ID, at each delivery the same one.
+                ensure!(old.value["asked"] == asked, IdTaken);
+                ensure!(old.value["landing"] == issue, "artifact of another landing");
                 Some(field(&old.value, "host")?.to_owned())
             } else {
                 self.select(h.as_ref(), asked_body(&asked), None, None)
@@ -458,6 +457,19 @@ impl Worker {
                 claim.value["asked"] == *asked && claim.value["landing"] == issue,
                 "artifact id collision"
             );
+            // The ID may have been kept for another build before this claim was there. Nobody
+            // has begun this one then: each looks here first.
+            let row = json!({"id":id,"asked":asked});
+            let record = h.doc_get(&key(id)).await?;
+            let other = record.is_some_and(|d| d.value["asked"] != *asked);
+            if other || !ids::keeps(h.as_ref(), &row).await? {
+                ids::withdraw(h.as_ref(), &row).await?;
+                match h.doc_delete(name, claim.revision).await {
+                    Ok(()) => return Err(IdTaken.into()),
+                    Err(HubError::Conflict { .. }) => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
             let owner = field(&claim.value, "host")?;
             if let Some(row) = claim.value.get("submission") {
                 ensure!(
@@ -480,10 +492,10 @@ impl Worker {
                 );
             }
             if let Some(d) = h.doc_get(&key(id)).await? {
-                ensure!(
-                    d.value["asked"] == *asked && d.value["landing"] == issue,
-                    "artifact id already taken"
-                );
+                if d.value["asked"] != *asked {
+                    continue;
+                }
+                ensure!(d.value["landing"] == issue, "artifact of another landing");
                 if d.value["host"] != claim.value["host"]
                     && h.doc_get(name)
                         .await?
@@ -618,13 +630,18 @@ impl Worker {
         };
         for name in names {
             let result = async {
-                let d = h.doc_get(&name).await?.context("lost artifact claim")?;
+                // It went back, as its ID is another build's. The landing makes a new one.
+                let Some(d) = h.doc_get(&name).await? else {
+                    return Ok(());
+                };
                 let issue = d.value["landing"].as_u64().context("missing landing")?;
                 self.submit_owned(h.clone(), &name, &d.value["asked"], issue)
                     .await
             }
             .await;
-            if let Err(error) = result {
+            if let Err(error) = result
+                && !error.is::<IdTaken>()
+            {
                 tracing::warn!(%name,%error,"artifact submission needs retry");
                 self.retry_claim(&name);
             }
@@ -647,12 +664,28 @@ impl Worker {
                 .as_ref()
                 .map(|r| r.value.clone())
                 .unwrap_or_else(|| json!({"repo":repo,"issue":issue}));
+            // A task that was opened again ends again, also after the cleanup of its first life.
+            let ended = row["ended_seq"].as_u64().max(part["ended_seq"].as_u64());
             if row["done"] == true || row["waiting_for_salvage"] == true {
-                return Ok(());
+                if row["ended_seq"].as_u64() == ended {
+                    return Ok(());
+                }
+                row["ended_seq"] = ended.into();
+                match h
+                    .doc_update(&name, row, old.context("lost landing")?.revision)
+                    .await
+                {
+                    Ok(_) => return Ok(()),
+                    Err(HubError::Conflict { .. }) => continue,
+                    Err(e) => return Err(e.into()),
+                }
             }
             row.as_object_mut()
                 .context("bad landing record")?
                 .extend(part.as_object().unwrap().clone());
+            if ended.is_some() {
+                row["ended_seq"] = ended.into();
+            }
             let wrote = match old {
                 Some(d) => h.doc_update(&name, row, d.revision).await,
                 None => h.doc_create(&name, row).await,
@@ -669,17 +702,23 @@ impl Worker {
     }
 
     /// Whether the task of the build `r` has ended, so that this builder's own cleanup would
-    /// have ended the build. A landed artifact outlasts its task, and an ask that names a
-    /// life is of a task that was opened again.
+    /// have ended the build. A landed artifact outlasts its task. An ask that names a life is
+    /// of a task that was opened again, by the event at that place in EVT: only an end after
+    /// that place is the end of that life.
     pub(super) async fn task_over(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
         let Some(issue) = task_issue(r).filter(|_| r["landing"].is_null()) else {
             return Ok(false);
         };
-        if !asked_body(&r["asked"])["life"].is_null() {
-            return Ok(false);
-        }
         let row = h.doc_get(&landing(h, field(r, "repo")?, issue)).await?;
-        Ok(row.is_some_and(|d| d.value["ended"] == true))
+        let Some(row) = row.filter(|d| d.value["ended"] == true) else {
+            return Ok(false);
+        };
+        let life = &asked_body(&r["asked"])["life"];
+        Ok(life.is_null()
+            || row.value["ended_seq"]
+                .as_u64()
+                .zip(life.as_u64())
+                .is_some_and(|(ended, life)| ended > life))
     }
 
     /// Resume the saved landings. A listing that fails is tried again, also at the start.

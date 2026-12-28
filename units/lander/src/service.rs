@@ -12,8 +12,8 @@ use crate::{
     history::{self, History, Remade, View, is_fact, is_news},
     hygiene,
     journal::{
-        Asked, Gate, GateUnit, Journal, NotRenewed, Renewal, Renewed, Saved, Stuck, Unread,
-        UnreadDrop, Works, left,
+        Asked, Gate, GateUnit, Journal, NotRenewed, Renewal, Renewed, Saved, SentGate, Stuck,
+        Unread, UnreadDrop, Works, left,
     },
     landing::{MAIN, Remotes, Stage, Staged, pull_ref},
     loss::{self, Lost},
@@ -129,11 +129,18 @@ struct Lane {
     stuck: Option<String>,
     /// Who brought the owner's word for an ask, and its thread.
     words: BTreeMap<String, String>,
+    /// The life of the task that an ask names, where it is not the first.
+    lives: BTreeMap<String, u64>,
+    /// The gate requests whose builds may not be recorded yet, as the journal has them.
+    sent: Vec<SentGate>,
     /// The main of each gate, as the journal has it.
     gates: Vec<AskedOn>,
     /// The asks with a gate request that the builder refused or did not answer. One stays
     /// here while any of its gates waits to be asked for again.
     untaken: BTreeSet<String>,
+    /// Where the builder took a gate of an ask (`request`, `main`). Such an ask is under way,
+    /// also while another platform of it is in `untaken`.
+    taken: BTreeSet<(String, String)>,
     /// Wide (`kit` or `contracts`) asks confirmed to have an active begun gate on `main`
     /// at the last look (`request -> main`).
     wide_begun: BTreeMap<String, String>,
@@ -179,8 +186,11 @@ impl Lane {
             unproven: BTreeMap::new(),
             stuck: None,
             words: BTreeMap::new(),
+            lives: BTreeMap::new(),
+            sent: Vec::new(),
             gates: Vec::new(),
             untaken: BTreeSet::new(),
+            taken: BTreeSet::new(),
             wide_begun: BTreeMap::new(),
             wide_idle: BTreeSet::new(),
             pending_gates: Vec::new(),
@@ -198,6 +208,17 @@ impl Lane {
         }
     }
 
+    /// Whether a saved gate of this ask is under way, so that it keeps its order. A gate that
+    /// is `pending` is not, nor is an ask of which the builder took nothing.
+    fn under_way(&self, request: &str) -> bool {
+        let taken = |row: &AskedOn| {
+            let at = (row.request.clone(), row.main.clone());
+            !self.untaken.contains(request) || self.taken.contains(&at)
+        };
+        let mut own = self.gates.iter().filter(|row| row.request == request);
+        !self.wide_idle.contains(request) && own.any(|row| !row.pending && taken(row))
+    }
+
     /// Each commit that a merge is known to have left as `main`. Forge tells of this
     /// lander's last landing a little later.
     fn known_mains(&self) -> BTreeSet<&str> {
@@ -205,6 +226,13 @@ impl Lane {
         let own = own.chain(&self.mirrored).map(String::as_str);
         self.mains.known().chain(own).collect()
     }
+}
+
+/// The lander's own gates, as a new head of a pull request has to know them.
+#[derive(Clone, Copy)]
+struct Own<'a> {
+    train_tip: Option<&'a str>,
+    sent: &'a [SentGate],
 }
 
 /// In the health check, before the reason.
@@ -1521,7 +1549,10 @@ impl Lander {
             let queue = journal.queue();
             let word = |a: &LandAsk| Some((a.request.clone(), queue.word(&a.request)?));
             lane.words = queue.asks().iter().filter_map(word).collect();
+            let life = |a: &LandAsk| Some((a.request.clone(), queue.life(&a.request)?));
+            lane.lives = queue.asks().iter().filter_map(life).collect();
             lane.gates = journal.gates().to_vec();
+            lane.sent = journal.sent().to_vec();
             lane.train_tip = journal.train_gate().map(|g| g.tip().merge.clone());
             // Each with its place, which one that is over still counts for.
             let of = queue.asks().len();
@@ -1559,6 +1590,10 @@ impl Lander {
                     }
                     self.let_go(&lane.repo, &mut slot).await;
                     drop(slot);
+                    let own = Own {
+                        train_tip: lane.train_tip.as_deref(),
+                        sent: &lane.sent,
+                    };
                     // It can take long. A head pushed meanwhile is noted all the
                     // same, or its evidence would not count afterwards.
                     if waits
@@ -1569,7 +1604,7 @@ impl Lander {
                                 remotes,
                                 &asks,
                                 &s.figures,
-                                lane.train_tip.as_deref(),
+                                own,
                                 &mut BTreeSet::new(),
                             )
                             .await
@@ -1636,6 +1671,7 @@ impl Lander {
         lane.told.retain(|request, _| open(request));
         lane.unproven.retain(|request, _| open(request));
         lane.untaken.retain(open);
+        lane.taken.retain(|(request, _)| open(request));
         lane.wide_begun.retain(|request, _| open(request));
         lane.wide_idle.retain(open);
         for gates in &mut lane.pending_gates {
@@ -1647,6 +1683,10 @@ impl Lander {
         // As soon as a head is known: evidence counts only from here on.
         let selected = s.train_repositories.contains(&lane.repo);
         let mut refused_visits = BTreeSet::new();
+        let own = Own {
+            train_tip: lane.train_tip.as_deref(),
+            sent: &lane.sent,
+        };
         let mut unseen = self
             .see(
                 &mut lane.visits,
@@ -1654,7 +1694,7 @@ impl Lander {
                 remotes,
                 &asks,
                 &s.figures,
-                lane.train_tip.as_deref(),
+                own,
                 &mut refused_visits,
             )
             .await;
@@ -1976,7 +2016,8 @@ impl Lander {
         if let Some(ids) = lane.gate_records.lock().expect("recorded").get(&stamp) {
             return Ok(ids.clone());
         }
-        let ids = plan::recorded_for(self.hub.as_ref(), ask).await?;
+        let hub = self.hub.as_ref();
+        let ids = self.cancellations.recorded_for(hub, ask).await?;
         lane.gate_records
             .lock()
             .expect("recorded")
@@ -1985,8 +2026,8 @@ impl Lander {
     }
 
     /// Before `stack::order`, restore or promote `AskedOn` rows for any fresh ask that already
-    /// has recorded or built work on `main` (after a stop between builder acceptance and
-    /// `record_dispatched_gates`, or after delayed builder admission).
+    /// has recorded or built work on `main`, in whichever life of its task (after a stop between
+    /// builder acceptance and `record_dispatched_gates`, or after delayed builder admission).
     async fn reconcile_gates(
         &self,
         lane: &mut Lane,
@@ -2044,9 +2085,14 @@ impl Lander {
             let hub = self.hub.as_ref();
             let recorded_ids = self.recorded_for_ask(lane, ask).await?;
             let known = (originals.as_slice(), &recorded_ids);
+            let life = lane.lives.get(&ask.request).copied();
+            let visit = (visit_after, life);
             for (unit, platform) in &targets {
                 let pair = (unit.as_str(), platform.as_str());
-                if plan::started_on(hub, known, ask, main, pair, visit_after).await? {
+                if plan::started_on(hub, known, ask, main, pair, visit_after, life).await?
+                    || plan::begun_in_another_life(hub, &recorded_ids, ask, main, pair, visit)
+                        .await?
+                {
                     started = true;
                     break;
                 }
@@ -2118,14 +2164,7 @@ impl Lander {
         let requests: Vec<_> = asks.iter().map(|(ask, _)| ask.request.as_str()).collect();
         let mut live = BTreeSet::new();
         for request in &requests {
-            // An untaken ask or one with only `pending` rows is not under way.
-            let own_live = lane
-                .gates
-                .iter()
-                .any(|row| row.request == *request && !row.pending);
-            let idle =
-                !own_live || lane.untaken.contains(*request) || lane.wide_idle.contains(*request);
-            let mut counts = !idle;
+            let mut counts = lane.under_way(request);
             for row in lane.gates.iter().filter(|row| row.request == *request) {
                 // What it would be asked for on now: `main` with those under it that are
                 // still to land. One that landed is in `main`.
@@ -2224,7 +2263,7 @@ impl Lander {
         remotes: &Remotes,
         asks: &[(LandAsk, (usize, usize))],
         figures: &Figures,
-        train_tip: Option<&str>,
+        own: Own<'_>,
         unanswered: &mut BTreeSet<u64>,
     ) -> Result<()> {
         let known = self.visits(seen, repo).await?.pulls();
@@ -2248,9 +2287,7 @@ impl Lander {
             }
             let queued = asks.iter().any(|(ask, _)| ask.pr == pr);
             if !known.refused(pr, told, &evt) {
-                let asked = self
-                    .asked(seen, repo, remotes, (pr, &[]), told, train_tip)
-                    .await;
+                let asked = self.asked(seen, repo, remotes, (pr, &[]), told, own).await;
                 let Err(mut e) = asked else { continue };
                 // Without a receiver the others need no question.
                 let receiver = remotes.identity().await?;
@@ -2266,7 +2303,7 @@ impl Lander {
                     if !queued {
                         continue;
                     }
-                    let retry = self.asked(seen, repo, remotes, (pr, &[]), told, train_tip);
+                    let retry = self.asked(seen, repo, remotes, (pr, &[]), told, own);
                     let Err(err) = retry.await else { continue };
                     let no = err.downcast_ref::<NoAnswer>();
                     if no.is_some_and(NoAnswer::missing_repository) {
@@ -2320,7 +2357,7 @@ impl Lander {
         remotes: &Remotes,
         about: (u64, &[u64]),
         told: u64,
-        train_tip: Option<&str>,
+        own: Own<'_>,
     ) -> Result<(String, Asked)> {
         let answer = remotes.ask(Some(about)).await?;
         let source = answer.source.context("the receiver named no source")?;
@@ -2334,7 +2371,7 @@ impl Lander {
                     self.hub.as_ref(),
                     repo,
                     about.0,
-                    (&source.head, train_tip),
+                    (&source.head, own.train_tip, own.sent),
                     &facts,
                     &self.settings.current().figures,
                 )
@@ -2379,6 +2416,10 @@ impl Lander {
         let full = s.full(&ask.repo);
         let (issues, own) = risk::issues(self.hub.as_ref(), &ask.repo, &full, ask.pr).await?;
         let named: Vec<_> = own.into_iter().collect();
+        let own = Own {
+            train_tip: lane.train_tip.as_deref(),
+            sent: &lane.sent,
+        };
         let asked = match self
             .asked(
                 &mut lane.visits,
@@ -2386,7 +2427,7 @@ impl Lander {
                 remotes,
                 (ask.pr, &named),
                 0,
-                lane.train_tip.as_deref(),
+                own,
             )
             .await
         {
@@ -2520,6 +2561,12 @@ impl Lander {
         // A wide ask whose gate has already begun (work running or a proof passed on this main)
         // may finish even after `wide.hours` ends or `wide.at_once` falls.
         let begun = judged.running || !judged.work.is_empty();
+        if judged.running {
+            // After a restart no reply tells of it.
+            let rows = lane.gates.iter().filter(|row| row.request == ask.request);
+            let at = rows.map(|row| (row.request.clone(), row.main.clone()));
+            lane.taken.extend(at);
+        }
         let fresh_repository = plan::whole(&judged.rows) && !begun && !judged.gate_failed;
         if fresh_repository
             && judged.standing.end().is_none()
@@ -3111,7 +3158,7 @@ impl Lander {
         ws: &GitWorkspace,
         gate: plan::Gate<'_>,
         above: &Above,
-        own: &[AskedOn],
+        (own, sent): (&[AskedOn], &[SentGate]),
         j: &mut Judged,
     ) -> Result<()> {
         j.on_top = true;
@@ -3156,7 +3203,7 @@ impl Lander {
                         }
                         stop |= self
                             .cancellations
-                            .failed(self.hub.as_ref(), &gate, platform, &settings, true)
+                            .failed(self.hub.as_ref(), (&gate, sent), platform, &settings, true)
                             .await?;
                     } else {
                         stop = true;
@@ -3217,10 +3264,6 @@ impl Lander {
             plan::REPOSITORY => Some(Change::read(&remotes.ws, staged).await?),
             _ => None,
         };
-        let recorded_ids = match plan::is_area(&changed.unit) || plan::whole(&j.rows) {
-            true => Some(self.recorded_for_ask(lane, ask).await?),
-            false => None,
-        };
         let required = |unit: &str, recipe: Option<String>| {
             recipe.with_context(|| match plan::is_area(unit) {
                 true => format!("main has no reviewed plan of the tests of {unit}"),
@@ -3235,7 +3278,11 @@ impl Lander {
             j.stands = true;
             return Ok(());
         }
+        // After a restart these alone tell which retry the builder took.
+        let recorded_ids = self.recorded_for_ask(lane, ask).await?;
         let many = targets.len() > 1;
+        let life = lane.lives.get(&ask.request).copied();
+        let sent = lane.sent.as_slice();
         let (mut waits, mut whole) = (Vec::new(), true);
         let mut ended = None;
         let settings = self.settings.current();
@@ -3244,6 +3291,7 @@ impl Lander {
             let recipe = required(unit, recipe)?;
             let gate = plan::Gate {
                 ask,
+                life,
                 staged,
                 unit,
                 test_recipe: plan::recipe_rev(recipe.as_bytes()),
@@ -3252,7 +3300,7 @@ impl Lander {
                 after,
                 asked: &lane.asked,
                 past: Some(past),
-                recorded: recorded_ids.as_ref(),
+                recorded: Some(&recorded_ids),
             };
             // Such a change has one target.
             if let Some(above) = above {
@@ -3271,7 +3319,13 @@ impl Lander {
                         Err(e) => {
                             if e.downcast_ref::<Unmet>().is_some_and(Unmet::gate_failed) {
                                 self.cancellations
-                                    .failed(self.hub.as_ref(), &gate, platform, &settings, false)
+                                    .failed(
+                                        self.hub.as_ref(),
+                                        (&gate, sent),
+                                        platform,
+                                        &settings,
+                                        false,
+                                    )
                                     .await?;
                             }
                             return Err(e);
@@ -3288,7 +3342,8 @@ impl Lander {
                     (j.work, j.stands) = (works, stands);
                     return Ok(());
                 }
-                return Box::pin(self.gate_above(&remotes.ws, gate, above, past.own(), j)).await;
+                let own = (past.own(), sent);
+                return Box::pin(self.gate_above(&remotes.ws, gate, above, own, j)).await;
             }
             for platform in &target.platforms {
                 let on = match many {
@@ -3308,7 +3363,13 @@ impl Lander {
                         if failed && settings.gate.stop_on_failure {
                             j.unplanned();
                             self.cancellations
-                                .failed(self.hub.as_ref(), &gate, platform, &settings, false)
+                                .failed(
+                                    self.hub.as_ref(),
+                                    (&gate, sent),
+                                    platform,
+                                    &settings,
+                                    false,
+                                )
                                 .await?;
                             return Err(e);
                         }
@@ -3332,6 +3393,19 @@ impl Lander {
                         continue;
                     }
                 };
+                // It has begun: neither the hours nor the figures of new gates hold it.
+                if matches!(state, State::Open(_) | State::Held(_)) {
+                    match gate
+                        .begun_in_another_life(self.hub.as_ref(), platform)
+                        .await
+                    {
+                        Ok(begun) => j.running |= begun,
+                        Err(e) => {
+                            j.unplanned();
+                            return Err(e);
+                        }
+                    }
+                }
                 waits.extend(j.note((unit, platform), &on, state, &past()));
             }
         }
@@ -3494,8 +3568,9 @@ impl Lander {
                 hgl_ai_kit::clock::whole_second_up(self.now() + seconds(s.figures.ask_seconds));
             let answers = join_all(pairs.into_iter().map(|(asking, fresh_rows)| async move {
                 let each = asking.requests.into_iter().map(|request| async move {
-                    let build = request.body["id"].as_str().map(str::to_owned);
-                    (build, self.send(s, request, until).await)
+                    let text = |key: &str| request.body[key].as_str().map(str::to_owned);
+                    let (build, base) = (text("id"), text("base"));
+                    (build, base, self.send(s, request, until).await)
                 });
                 (
                     asking.ask,
@@ -3514,12 +3589,13 @@ impl Lander {
                 let mut accepted = false;
                 let mut timed_out = false;
                 let mut untaken = false;
-                for (build, answer) in answers {
+                for (build, base, answer) in answers {
+                    let mut took = false;
                     match answer {
                         Ok((id, told)) => {
                             let why = match &told {
                                 Told::Accepted => {
-                                    accepted = true;
+                                    took = true;
                                     None
                                 }
                                 Told::Late { .. } => Some(plan::LATE.to_owned()),
@@ -3537,7 +3613,7 @@ impl Lander {
                                 None => Ok(false),
                             };
                             match recorded {
-                                Ok(true) => accepted = true,
+                                Ok(true) => took = true,
                                 Ok(false) => {
                                     untaken = true;
                                     if fresh {
@@ -3555,6 +3631,10 @@ impl Lander {
                             }
                             failed = Some(e);
                         }
+                    }
+                    if let Some(base) = base.filter(|_| took) {
+                        accepted = true;
+                        lane.taken.insert((ask.request.clone(), base));
                     }
                 }
                 if accepted {
@@ -3685,14 +3765,47 @@ impl Lander {
                     )?);
                 }
             }
-            journal.promote_gates(gates).await
+            let hub = self.hub.as_ref();
+            let mut sent = Vec::new();
+            for asking in open.iter() {
+                for request in &asking.requests {
+                    let row = SentGate::of(&asking.ask, request)?;
+                    // One more row does no harm, so what cannot be read counts as not there.
+                    if !plan::recorded(hub, &row.build).await.unwrap_or(false) {
+                        sent.push(row);
+                    }
+                }
+            }
+            let mut over = BTreeSet::new();
+            for row in journal.sent().iter().filter(|row| !sent.contains(row)) {
+                if self.is_over(lane, row).await {
+                    over.insert(row.build.clone());
+                }
+            }
+            journal.send_gates(gates, sent, &over).await
         };
         if let Err(e) = saved.await {
             self.let_go(&lane.repo, &mut slot).await;
             return Err(e);
         }
         lane.gates = journal.gates().to_vec();
+        lane.sent = journal.sent().to_vec();
         Ok(!open.is_empty())
+    }
+
+    /// Whether nothing is left to stop by this row alone: the builder recorded the build or did
+    /// not take it, it is stopped, or its pull request is over.
+    async fn is_over(&self, lane: &Lane, row: &SentGate) -> bool {
+        let told = lane.asked.get(&row.request).map(|(_, told)| told);
+        let pulls = lane.visits.as_ref().map(Visits::pulls);
+        if matches!(told, Some(Told::Late { .. } | Told::Refused { .. }))
+            || pulls.is_some_and(|pulls| !pulls.contains(&row.pr))
+        {
+            return true;
+        }
+        let hub = self.hub.as_ref();
+        plan::recorded(hub, &row.build).await.unwrap_or(false)
+            || cancel::is_stopped(hub, &row.build).await.unwrap_or(false)
     }
 
     async fn send(&self, s: &Settings, request: Draft, until: Time) -> Result<(String, Told)> {
