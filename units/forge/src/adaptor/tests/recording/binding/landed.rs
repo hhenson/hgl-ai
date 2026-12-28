@@ -1442,8 +1442,10 @@ async fn another_landing_close_does_not_confirm_a_failed_settlement() {
     let writer = rig.forge(|f| f.actor);
     let closes = &rig.ingress.landings.closes;
     let another = async || {
-        let turn = closes.turn(hub, repo, 41).await;
-        turn.claim(writer, "another", 120, None).await
+        let turn = closes.turn(hub, repo, 41, 120).await;
+        let claimed = turn.claim(writer, "another", None).await;
+        turn.ended("another", true).await;
+        claimed
     };
     // The close that was refused could still arrive, for all that the other knows.
     assert!(another().await.unwrap_err().contains("can still arrive"));
@@ -1461,7 +1463,6 @@ async fn another_landing_close_does_not_confirm_a_failed_settlement() {
     });
     // Somebody opened it again, so the other has its close and this one is still to come.
     assert_eq!(another().await, Ok(false));
-    rig.clock.advance(chrono::Duration::seconds(120));
     rig.restart().await;
     rig.forge(|f| {
         assert_eq!(f.extra_issues[&41]["state"], "closed");
@@ -1503,9 +1504,10 @@ async fn a_close_belongs_to_the_last_claim_before_it() {
     let row = |id: u64, kind: &str, user: u64, at: &str| json!({"id":id,"type":kind,"user":{"id":user},"created_at":at});
     let show = |rows: Value| rig.forge(|f| f.extra_timeline.insert(41, rows));
     let closed = async |by: &str, seen| {
-        rig.clock.advance(chrono::Duration::seconds(120));
-        let turn = closes.turn(hub, repo, 41).await;
-        !turn.claim(writer, by, 120, seen).await.unwrap()
+        let turn = closes.turn(hub, repo, 41, 120).await;
+        let claimed = turn.claim(writer, by, seen).await.unwrap();
+        turn.ended(by, true).await;
+        !claimed
     };
     let early = row(1, "close", writer, "2026-01-01T00:00:00Z");
     show(json!([early]));
@@ -1524,4 +1526,56 @@ async fn a_close_belongs_to_the_last_claim_before_it() {
     assert!(closed("first", None).await);
     show(json!([early, other, late]));
     assert!(!closed("first", None).await, "the close of the second");
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_other_claims_an_issue_while_a_close_can_still_arrive() {
+    let rig = Rig::bound().await;
+    let hub = rig.ingress.hub.as_ref();
+    let repo = rig.ingress.repos.values().next().unwrap();
+    let writer = rig.forge(|f| f.actor);
+    let closes = &rig.ingress.landings.closes;
+    let wait = |s| rig.clock.advance(chrono::Duration::seconds(s));
+    let turn = async || closes.turn(hub, repo, 41, 120).await;
+    let claim = async |by: &str| turn().await.claim(writer, by, None).await;
+    let refused =
+        |claimed: std::result::Result<bool, String>| claimed.unwrap_err().contains("still arrive");
+
+    // The time counts from the end of the request, however late it was sent.
+    let first = turn().await;
+    assert_eq!(first.claim(writer, "a", None).await, Ok(true));
+    wait(500);
+    first.ended("a", false).await;
+    drop(first);
+    wait(119);
+    assert!(refused(claim("b").await));
+    // One that looked at the issue before the time was over looks again.
+    let early = turn().await;
+    wait(1);
+    assert!(refused(early.claim(writer, "b", None).await));
+    drop(early);
+    assert_eq!(claim("b").await, Ok(true));
+
+    // The end of that one was not saved: the time counts from when the next finds it so.
+    wait(500);
+    assert!(refused(claim("c").await));
+    wait(119);
+    assert!(refused(claim("c").await));
+    wait(1);
+    let third = turn().await;
+    assert_eq!(third.claim(writer, "c", None).await, Ok(true));
+    third.ended("c", false).await;
+    // An answer to its next try says nothing of the first.
+    wait(30);
+    assert_eq!(third.claim(writer, "c", None).await, Ok(true));
+    third.ended("c", true).await;
+    drop(third);
+    assert!(refused(claim("d").await));
+    wait(90);
+    let fourth = turn().await;
+    assert_eq!(fourth.claim(writer, "d", None).await, Ok(true));
+    // With an answer to all that it sent nobody waits.
+    fourth.ended("d", true).await;
+    drop(fourth);
+    assert_eq!(claim("e").await, Ok(true));
 }

@@ -121,7 +121,9 @@ are left out. Each target that is left out is named, and so is the step that gat
 it.
 
 - **The change:** rule 1. The change that adds the script is exempt. A change to
-  `ci/v3-*` or `rust-toolchain.toml` gates every target.
+  `ci/v3-*` or `rust-toolchain.toml` gates every target. A batch gates what each
+  member touches, also where a later one restores it. With no commit since the
+  merge base nothing is judged, whatever the working copy holds.
 - **The compiler:** where the tree has `rust-toolchain.toml`, the run states the `rustc` in
   force and refuses one that is not of the series that the file names (hgl-ai#3907).
 - **Lock files:** rule 3, for each package that the run gates, by

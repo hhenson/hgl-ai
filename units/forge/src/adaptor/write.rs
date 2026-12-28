@@ -466,7 +466,13 @@ async fn attempt(
     }
     // Before it looks at the issue: a landing can be closing it now.
     let turn = match asked.op {
-        Op::Close { number, .. } => Some(ingress.landings.closes.turn(hub, repo, number).await),
+        Op::Close { number, .. } => Some(
+            ingress
+                .landings
+                .closes
+                .turn(hub, repo, number, ingress.writes.settle_s())
+                .await,
+        ),
         _ => None,
     };
     let clock = hub.clock();
@@ -548,12 +554,11 @@ async fn attempt(
             .max(ingress.writes.figures.now().0.skew_s);
         saved.record.skew_s = Some(effective_skew);
         target.skew = chrono::Duration::seconds(effective_skew.into());
-        if let Some(turn) = &turn
-            && saved.record.commented
-        {
-            let settle_s = ingress.writes.settle_s();
+        // Its comment comes first, and needs no claim.
+        let turn = turn.as_ref().filter(|_| saved.record.commented);
+        if let Some(turn) = turn {
             let seen = Some((plan.after, target.before(target.begun)));
-            let claimed = turn.claim(target.writer, &saved.name, settle_s, seen).await;
+            let claimed = turn.claim(target.writer, &saved.name, seen).await;
             claimed.map_err(Stop::Again)?;
         }
         let earlier = saved.record.sent.take();
@@ -570,7 +575,12 @@ async fn attempt(
         });
         saved.save().await?;
         let sent_at = clock.now();
-        let answer = match target.send(&plan).await {
+        let sending = target.send(&plan).await;
+        if let Some(turn) = turn {
+            let done = matches!(sending, Ok(Sending::Made(_)));
+            turn.ended(&saved.name, done).await;
+        }
+        let answer = match sending {
             Ok(Sending::Made(answer)) => answer,
             Ok(Sending::Declined) => {
                 return saved.settle(asked, json!({"outcome":"declined"})).await;

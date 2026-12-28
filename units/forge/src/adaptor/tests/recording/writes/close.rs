@@ -482,8 +482,8 @@ async fn a_close_that_waits_for_a_landings_does_not_take_it_for_its_own() {
     let repo = rig.ingress.repos.values().next().unwrap();
     let closes = &rig.ingress.landings.closes;
     // A landing has its turn, and the issue is open.
-    let landing = closes.turn(hub, repo, 12).await;
-    assert_eq!(landing.claim(WRITER, "landing", 120, None).await, Ok(true));
+    let landing = closes.turn(hub, repo, 12, 120).await;
+    assert_eq!(landing.claim(WRITER, "landing", None).await, Ok(true));
     let mut asked = rig.begin(rig.v3("a", &close("k")));
     let reads = rig.board(|b| b.reads.len());
     assert!(poll(&mut asked).is_none());
@@ -491,15 +491,16 @@ async fn a_close_that_waits_for_a_landings_does_not_take_it_for_its_own() {
     let read = rig.board(|b| b.reads[reads..].to_vec());
     assert!(!read.iter().any(|r| r.starts_with("issues/12")), "{read:?}");
     assert_eq!(rig.writes(), Vec::<String>::new());
-    // The landing closes it and loses its result, and somebody opens it again.
+    // The landing closes it and has no answer, and somebody opens it again.
     rig.board(|b| {
         b.record(12, json!({"type":"close"}));
         b.record(12, json!({"type":"reopen"}));
     });
+    landing.ended("landing", false).await;
     drop(landing);
     assert!(is_closed(&rig.end(asked)));
     assert_eq!(rig.writes(), BOTH);
     assert!(rig.waited() >= 120, "{}", rig.waited());
-    let landing = closes.turn(hub, repo, 12).await;
-    assert_eq!(landing.claim(WRITER, "landing", 120, None).await, Ok(false));
+    let landing = closes.turn(hub, repo, 12, 120).await;
+    assert_eq!(landing.claim(WRITER, "landing", None).await, Ok(false));
 }

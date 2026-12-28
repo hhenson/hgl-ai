@@ -728,7 +728,11 @@ async fn close_task(
     const ISSUE: &str = "the issue could not be read";
     let api = repo.repo_api(&repo.repo).map_err(|e| e.to_string())?;
     let path = format!("{api}/issues/{issue}");
-    let turn = ingress.landings.closes.turn(hub, repo, issue).await;
+    let turn = ingress
+        .landings
+        .closes
+        .turn(hub, repo, issue, ingress.writes.settle_s())
+        .await;
     let row = repo.get_opt("issue", &path, MAX_JSON).await;
     let Some(row) = row.map_err(|_| ISSUE)? else {
         tracing::warn!(pr=%landed.name(), issue, "the issue of a landing is gone from the forge");
@@ -752,9 +756,10 @@ async fn close_task(
         }
         let by = landed.key();
         // Else this landing closed it, and somebody opened it again.
-        let settle_s = ingress.writes.settle_s();
-        if turn.claim(writer, &by, settle_s, None).await? {
-            shut(repo, &path, &format!("issue #{issue}"), held).await?;
+        if turn.claim(writer, &by, None).await? {
+            let shut = shut(repo, &path, &format!("issue #{issue}"), held).await;
+            turn.ended(&by, shut.is_ok()).await;
+            shut?;
         }
     }
     Ok(Task::Closed)
@@ -778,7 +783,11 @@ async fn settle_extra(
     }
     let api = repo.repo_api(&repo.repo).map_err(|err| err.to_string())?;
     let path = format!("{api}/issues/{issue}");
-    let turn = ingress.landings.closes.turn(hub, repo, issue).await;
+    let turn = ingress
+        .landings
+        .closes
+        .turn(hub, repo, issue, ingress.writes.settle_s())
+        .await;
     let row = repo
         .get_opt("issue to settle", &path, MAX_JSON)
         .await
@@ -808,9 +817,11 @@ async fn settle_extra(
     )
     .await?;
     // Else this landing closed it, and somebody opened it again.
-    let settle_s = ingress.writes.settle_s();
-    if turn.claim(writer, &landed.key(), settle_s, None).await? {
-        shut(repo, &path, &format!("issue #{issue}"), held).await?;
+    let by = landed.key();
+    if turn.claim(writer, &by, None).await? {
+        let shut = shut(repo, &path, &format!("issue #{issue}"), held).await;
+        turn.ended(&by, shut.is_ok()).await;
+        shut?;
     }
     finish_extra(hub, &key).await
 }

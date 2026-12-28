@@ -535,8 +535,10 @@ the task waits for a new Ready.
   issue, a landing or a `close_issue`, first claims it in `doc.forge.closes.*`, with its
   place in the issue's timeline. After a stop that shows whose close it was: a landing
   does not close again what it closed and a person opened since. They take turns at an
-  issue. A close with no answer can still arrive, so another operation closes the issue
-  only `settle_s` of `[forge.write]` after the last claim.
+  issue. A close with no answer can still arrive for `settle_s` of `[forge.write]` after
+  its request ended. Another operation claims the issue only after a look at it that
+  began later than that. If the end was not saved, the time counts from when the other
+  operation finds that.
 - At the start, before the scan of the open items, it reads the landings that EVT got
   since the last one that it saved or the last start, whichever is later
   (`doc.forge.landings` has the place), and closes them. Else the

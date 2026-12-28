@@ -16,6 +16,9 @@ case "$*" in
   *'--bin v3-recipe -- '*)
     args=$*
     printf '%s\n' "${args%% --bin *}" >>"$LOG.runner"
+    case "${FAKE_RUNNER:+fake} $*" in
+      'fake '*' -- --program '*) echo "$FAKE_RUNNER"; exit ;;
+    esac
     exec "$REAL_CARGO" "$@" ;;
   *'--bin v3-recipe') exec "$REAL_CARGO" "$@" ;;
   'check --all-targets --all-features --locked')
@@ -170,6 +173,57 @@ kit: cargo test --locked --no-fail-fast --features integration
 first: cargo test --locked --no-fail-fast --features integration
 other: cargo test --locked --no-fail-fast --features integration
 EXPECTED
+# With a configured target Cargo puts the runner elsewhere: one left in `debug/` never runs
+# (#3554). The target directory is this case's own, and the build directory the caller's.
+mkdir -p "$work/hosted/debug"
+printf '#!/bin/sh\necho "an old runner"\nexit 1\n' >"$work/hosted/debug/v3-recipe"
+chmod +x "$work/hosted/debug/v3-recipe"
+(CARGO_BUILD_TARGET=$(rustc -vV | sed -n 's/^host: //p')
+CARGO_BUILD_BUILD_DIR=${CARGO_BUILD_BUILD_DIR:-$CARGO_TARGET_DIR} CARGO_TARGET_DIR=$work/hosted
+export CARGO_BUILD_TARGET CARGO_BUILD_BUILD_DIR CARGO_TARGET_DIR
+gate --integration first) >"$work/out" 2>&1 || { cat "$work/out"; exit 1; }
+grep -x 'first: cargo test --locked --no-fail-fast --features integration' "$LOG"
+# A runner that exits 0 and runs no recipe is no pass: an empty file, and one that does nothing.
+: >"$work/empty"
+printf '#!/bin/sh\nexit 0\n' >"$work/idle"
+chmod +x "$work/empty" "$work/idle"
+for fake in empty idle; do
+  (FAKE_RUNNER=$work/$fake && export FAKE_RUNNER &&
+    reject 'FAIL units/first: the runner did not finish the recipe' --integration first)
+  test ! -s "$LOG"
+done
+# The program's path is read from Cargo's whole message stream. The scratch path holds a quote.
+export RUNNER_MANIFEST="$work/repo/$runner/Cargo.toml"
+program() {
+  "$REAL_CARGO" run --quiet --offline --locked --manifest-path "$RUNNER_MANIFEST" --bin v3-recipe -- \
+    --program "$1" "$2"
+}
+artifact() {
+  printf '{"reason":"compiler-artifact","manifest_path":"%s","target":{"kind":["%s"],"name":"%s"},"executable":"%s"}\n' \
+    "$(printf '%s' "$1" | sed 's/["\\]/\\&/g')" "$2" "$3" "$4"
+}
+finished='{"reason":"build-finished","success":true}'
+wanted=$(artifact "$RUNNER_MANIFEST" bin v3-recipe '/a\tb\"c')
+{
+  artifact "$RUNNER_MANIFEST" bin other /other
+  artifact "$RUNNER_MANIFEST" test v3-recipe /test
+  artifact "$work/repo/units/first/Cargo.toml" bin v3-recipe /first
+  printf '%s\n' "$wanted" "$finished"
+} >"$work/messages"
+program v3-recipe "$RUNNER_MANIFEST" <"$work/messages" >"$work/out"
+printf '/a\tb"c\n' | cmp - "$work/out"
+misread() {
+  expected=$1
+  shift
+  printf '%s\n' "$@" >"$work/messages"
+  if program v3-recipe "$RUNNER_MANIFEST" <"$work/messages" >"$work/out" 2>&1; then exit 1; fi
+  grep -F "$expected" "$work/out" || { cat "$work/out"; exit 1; }
+}
+misread 'unreadable Cargo message' "${wanted%?}"
+misread "Cargo's messages end before the build does" "$wanted"
+misread 'the build failed' "$wanted" '{"reason":"build-finished","success":false}'
+misread '0 programs v3-recipe, not one' "$finished"
+misread '2 programs v3-recipe, not one' "$wanted" "$wanted" "$finished"
 # A unit's named programs are built and run by the same recipe expansion.
 cp units/first/integration.toml "$work/first.toml"
 cat >units/first/integration.toml <<EOF_RECIPE
@@ -237,6 +291,8 @@ RECIPE
 (HGL_AI_V3_TEST_SILENCE_SECONDS=300 && export HGL_AI_V3_TEST_SILENCE_SECONDS &&
   reject 'FAIL integration/landing: test lands_a_change' --integration --hub landing)
 grep -F 'FAIL integration/landing: test silent_landing' "$work/out"
+(FAKE_RUNNER=$work/empty && export FAKE_RUNNER &&
+  reject 'FAIL integration/landing: the runner did not finish the recipe' --integration --hub landing)
 rm integration.toml integration/landing/Cargo.toml
 gate --hub
 test ! -s "$LOG"
@@ -504,9 +560,23 @@ for unit in first other; do
     "$unit" >"units/$unit/Cargo.toml"
   echo "fn main() { println!(\"program of $unit\"); }" >"units/$unit/src/main.rs"
 done
-own='"$REAL_CARGO" build --offline && MEET && "$CARGO_TARGET_DIR/debug/same" && echo "compiled in $CARGO_BUILD_BUILD_DIR"'
-meet first "$(echo "$own" | sed 's/MEET/echo go >"$ONE" \&\& read -r x <"$TWO"/')"
-meet other "$(echo "$own" | sed 's/MEET/read -r x <"$ONE" \&\& echo go >"$TWO"/')"
+# The program is where Cargo says, and each lane brings its build's status to the meeting: a
+# failed build ends both lanes, and neither waits for the other (#3554).
+own() {
+  cat <<'STEP'
+"$REAL_CARGO" build --offline --message-format=json-render-diagnostics >"$HGL_AI_BUILD_DIR/built"
+mine=$?
+STEP
+  printf '%s\n' "$1"
+  cat <<'STEP'
+test "$mine $peer" = "0 0" || { echo "the builds ended with $mine and $peer"; exit 1; }
+program=$("$REAL_CARGO" run --quiet --offline --locked --manifest-path "$RUNNER_MANIFEST" --bin v3-recipe -- \
+  --program same Cargo.toml <"$HGL_AI_BUILD_DIR/built") &&
+"$program" && echo "compiled in $CARGO_BUILD_BUILD_DIR"
+STEP
+}
+meet first "$(own 'echo "$mine" >"$ONE"; read -r peer <"$TWO"')"
+meet other "$(own 'read -r peer <"$ONE"; echo "$mine" >"$TWO"')"
 echo '# fixture' >>ci/v3-hub-units.txt
 commit
 (HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD^) HGL_AI_V3_AT_ONCE=2
@@ -517,6 +587,14 @@ for unit in first other; do
   grep -x "program of $unit" "$work/block" || { cat "$work/out"; exit 1; }
 done
 test "$(grep '^compiled in ' "$work/out" | sort -u | wc -l)" -eq 1
+echo 'fn main() { missing() }' >units/other/src/main.rs
+echo '# fixture' >>ci/v3-hub-units.txt
+commit
+(HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD^) HGL_AI_V3_AT_ONCE=2
+export HGL_AI_STRUCTURE_BASE HGL_AI_V3_AT_ONCE
+reject '  units/other: recipe.toml')
+grep -x 'the builds ended with 0 and 101' "$work/out"
+grep -x 'the builds ended with 101 and 0' "$work/out"
 
 # A bad figure gives the default, and says so.
 git restore --source="$good" "$recipe"
