@@ -519,7 +519,12 @@ impl Monitor {
                     if row.parked == Some(For::Room) {
                         let repo = row.repo_full.then(|| row.task.repo.clone());
                         causes.insert(alerts::Alert::Capacity { repo });
-                    } else if row.parked.is_none() {
+                    } else if row.parked.is_none()
+                        || row
+                            .refused_offers
+                            .iter()
+                            .any(|offer| offer.revision.0 == doc.revision)
+                    {
                         // A refusal also writes the task document, so its
                         // time counts only at first.
                         let since = before.unwrap_or(state.created.timestamp());

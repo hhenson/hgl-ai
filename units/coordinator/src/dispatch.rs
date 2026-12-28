@@ -1202,7 +1202,6 @@ impl Handling<'_> {
         // Scoped wakes can be offered again on redelivery, even when the
         // preceding refusal ("yet to clear", for example) had no park word.
         let record_admission = scope.is_some() || journal.row.parked.is_some();
-        let automatic_offer = step.offer_revision.is_some();
         // Both labels and turn ends can arrive while the delivery is
         // skipped. Recheck the queue through the newest such trigger.
         let labels = journal.row.work.labels_at;
@@ -1212,8 +1211,11 @@ impl Handling<'_> {
             // The row keeps a repeated request, and no label makes it anew.
             .filter(|_| step.resent.is_none());
         let held_class = journal.row.work.class;
+        let refused_before = journal.row.refused_offers.len();
         let mut outcome = Box::pin(self.resolve(hub, journal, &mut revision, retry)).await?;
+        let refused_offer = journal.row.refused_offers.len() > refused_before;
         if matches!(outcome, Handled::Refused(_))
+            && !refused_offer
             && let Some(trigger) = retry_at
         {
             // The void is proven. Replace the old reservation and consume
@@ -1235,8 +1237,7 @@ impl Handling<'_> {
         }
         // Save the decision with the removal of the pending step. State
         // also needs a direct refusal when it supersedes a queue park.
-        let record_admission =
-            record_admission || (automatic_offer && journal.row.deferred.is_none());
+        let record_admission = record_admission || refused_offer;
         if let Handled::Refused(why) = &outcome
             && let Some(at) = offer.or(admission.filter(|_| record_admission))
         {
@@ -1639,7 +1640,13 @@ impl Handling<'_> {
                             journal.row.refused_binds.insert(asked.request.clone(), why);
                         } else if step.resent.is_none() {
                             journal.row.wants_room = journal.row.deferred.is_none();
-                            if let Some(revision) = step.offer_revision {
+                            // A fenced request or an active turn says nothing
+                            // about whether the bridge takes this mix choice.
+                            if !retry
+                                && evidence == Evidence::Unknown
+                                && journal.row.deferred.is_none()
+                                && let Some(revision) = step.offer_revision
+                            {
                                 journal.row.refused_offers.push(RefusedOffer {
                                     binding: pick.binding.clone(),
                                     revision,
