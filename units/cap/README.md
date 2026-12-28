@@ -257,8 +257,9 @@ outbound TCP to SSH and the default egress proxy port (3128). The Seatbelt
 fetch profile also denies `.git`, after every grant, and uses a private writable cache.
 Seatbelt profiles cannot nest. When already confined, cap refuses a new
 profile or writable grant before starting the command.
-Every profile denies the keychains and the start of `/usr/bin/security`, which without a
-login keychain opens a dialog on the screen and waits (hgl-ai#6562).
+Every profile denies the keychains and the start of `/usr/bin/security`. Under seat-claude's
+profile, `security add-generic-password` opened a dialog on the screen and waited, for an
+account without a login keychain (hgl-ai#6561). It was not reproduced under cap's profiles.
 
 On macOS cap adds the single-user rules (`profiles/single-user.sb`, for a seat also
 `single-user-seat.sb`) to every profile when `single-user` in its `HOME` is a directory,

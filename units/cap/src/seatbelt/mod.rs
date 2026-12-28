@@ -1008,6 +1008,17 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_query_is_no_answer_about_the_profile() {
+        let op = c"process-exec*";
+        assert!(probe::denied(1, op).unwrap());
+        assert!(!probe::denied(0, op).unwrap());
+        for failed in [-1, 2] {
+            let e = probe::denied(failed, op).unwrap_err().to_string();
+            assert!(e.contains("process-exec*"), "{e}");
+        }
+    }
+
+    #[test]
     fn only_a_refused_start_proves_the_denial() {
         let failed = |code| Err::<(), _>(io::Error::from_raw_os_error(code));
         assert!(probe::start_denied(failed(libc::EPERM)).unwrap());

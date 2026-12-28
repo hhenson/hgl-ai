@@ -32,10 +32,11 @@
   (subpath (string-append (param "SYSTEM_LIBRARY") "/Keychains"))
   (regex (string-append "^/Users/[^/]+" (param "SYSTEM_LIBRARY") "/Keychains(/|$)")))
 
-; For an account without a login keychain the stock tool does not fail under the
-; rules above: it opens a dialog in the session of the person at the screen, and
-; waits (hgl-ai#6561). So it does not start. This stops the tool at its own path
-; only; the rules above hold for a copy of it.
+; The stock tool does not start. Under seat-claude's profile, which has the same
+; keychain rules, `security add-generic-password` did not fail for an account
+; without a login keychain: it opened a dialog in the session of the person at
+; the screen, and waited (hgl-ai#6561). Not reproduced under this profile. This
+; stops the tool at its own path only; the rules above hold for a copy of it.
 (deny process-exec* (literal "/usr/bin/security"))
 
 ; Deny task ports by default. A builder step can opt in to debugging within its own sandbox.

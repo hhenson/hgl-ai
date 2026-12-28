@@ -145,6 +145,23 @@ fn pid_visible(pid: i32) -> bool {
             ) == size
     }
 }
+/// What `sandbox_check` answered about `op`. Anything but 0 and 1 is a failed query, and
+/// says neither that the profile allows it nor that it denies it.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn denied(answer: libc::c_int, op: &std::ffi::CStr) -> io::Result<bool> {
+    match answer {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => {
+            let why = io::Error::last_os_error();
+            Err(io::Error::other(format!(
+                "cannot query Seatbelt for {}: {why}",
+                op.to_string_lossy()
+            )))
+        }
+    }
+}
+
 /// Whether the kernel denies this process `op` on `path`.
 #[cfg(target_os = "macos")]
 fn denies_path(op: &std::ffi::CStr, path: &Path) -> io::Result<bool> {
@@ -152,26 +169,25 @@ fn denies_path(op: &std::ffi::CStr, path: &Path) -> io::Result<bool> {
     use std::os::unix::ffi::OsStrExt;
     let path = CString::new(path.as_os_str().as_bytes())?;
     // SAFETY: `op` is NUL-terminated, and F_PATH requires one live NUL-terminated path.
-    Ok(unsafe { sandbox_check(libc::getpid(), op.as_ptr(), 0x40000001, path.as_ptr()) } == 1)
+    let answer = unsafe { sandbox_check(libc::getpid(), op.as_ptr(), 0x40000001, path.as_ptr()) };
+    denied(answer, op)
 }
 
 #[cfg(target_os = "macos")]
-fn denies_service(service: &std::ffi::CStr) -> bool {
+fn denies_service(service: &std::ffi::CStr) -> io::Result<bool> {
+    let op = c"mach-lookup";
     // SAFETY: F_GLOBAL_NAME takes one live NUL-terminated service name.
-    unsafe {
-        sandbox_check(
-            libc::getpid(),
-            c"mach-lookup".as_ptr(),
-            0x40000002,
-            service.as_ptr(),
-        ) == 1
-    }
+    let answer =
+        unsafe { sandbox_check(libc::getpid(), op.as_ptr(), 0x40000002, service.as_ptr()) };
+    denied(answer, op)
 }
 
 #[cfg(target_os = "macos")]
-fn denies_lsopen() -> bool {
+fn denies_lsopen() -> io::Result<bool> {
+    let op = c"lsopen";
     // SAFETY: lsopen takes no filter argument.
-    unsafe { sandbox_check(libc::getpid(), c"lsopen".as_ptr(), 0x40000000) == 1 }
+    let answer = unsafe { sandbox_check(libc::getpid(), op.as_ptr(), 0x40000000) };
+    denied(answer, op)
 }
 
 /// Whether a start failed as Seatbelt's denial does, with EPERM. A program that is missing
@@ -186,7 +202,7 @@ pub(super) fn start_denied<T>(started: io::Result<T>) -> io::Result<bool> {
 }
 
 /// The profile denies the start of `program`, and the start fails for it. Without that rule
-/// nothing is started: `security` could open a dialog and wait (hgl-ai#6562).
+/// nothing is started: some commands of `security` can open a dialog and wait (hgl-ai#6561).
 #[cfg(target_os = "macos")]
 fn denies_start(program: &Path) -> io::Result<bool> {
     if !denies_path(c"process-exec*", program)? {
@@ -200,6 +216,16 @@ fn denies_start(program: &Path) -> io::Result<bool> {
             .stderr(Stdio::null())
             .status(),
     )
+}
+
+/// The observation `keychain`: this process reads no keychain, reaches none of its services
+/// and cannot start its tool.
+#[cfg(target_os = "macos")]
+pub fn denies_keychain(keychain: &Path) -> io::Result<bool> {
+    Ok(denies_path(c"file-read-data", keychain)?
+        && denies_service(c"com.apple.secd")?
+        && denies_service(c"com.apple.securityd.xpc")?
+        && denies_start(Path::new("/usr/bin/security"))?)
 }
 
 #[cfg(target_os = "macos")]
@@ -234,11 +260,8 @@ pub fn observe(
         is_confined()?,
         denies_path(c"file-read-data", canary)?
             && fs::File::open(canary).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied),
-        denies_lsopen() && denies_service(c"com.apple.coreservices.launchservicesd"),
-        denies_path(c"file-read-data", keychain)?
-            && denies_service(c"com.apple.secd")
-            && denies_service(c"com.apple.securityd.xpc")
-            && denies_start(Path::new("/usr/bin/security"))?,
+        denies_lsopen()? && denies_service(c"com.apple.coreservices.launchservicesd")?,
+        denies_keychain(keychain)?,
         rejected(
             Command::new("/bin/launchctl").args(["print", &format!("gui/{uid}")]),
             &denial,

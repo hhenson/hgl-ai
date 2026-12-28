@@ -1015,6 +1015,40 @@ fn single_user_home(root: &std::path::Path) -> PathBuf {
     home
 }
 
+/// Run `script` under each profile, with `work` writable and as its directory. It gets
+/// `work` as `$WORK` and `params` as its parameters, and has to reach its end.
+#[cfg(target_os = "macos")]
+fn in_every_profile(
+    home: &std::path::Path,
+    work: &std::path::Path,
+    script: &str,
+    params: &[&std::path::Path],
+) {
+    let script = format!("WORK=$1; shift\n{script}\necho ok > \"$WORK/out\"");
+    let work_arg = work.to_str().unwrap();
+    for profile in [
+        "seat",
+        "implementor",
+        "reviewer",
+        "build",
+        "test",
+        "fetch",
+        "source",
+    ] {
+        let mut args = vec!["1G", "--profile", profile, "--writable", work_arg, "--"];
+        args.extend(["/bin/sh", "-ceu", &script, "sh", work_arg]);
+        args.extend(params.iter().map(|p| p.to_str().unwrap()));
+        let out = cap(&args)
+            .env("HOME", home)
+            .current_dir(work)
+            .output()
+            .unwrap();
+        if checked_sandbox_run(&args, &out) {
+            std::fs::remove_file(work.join("out")).unwrap();
+        }
+    }
+}
+
 // What the single-user install asks of cap before it starts a service (hgl-ai#5423).
 #[cfg(target_os = "macos")]
 #[test]
@@ -1029,51 +1063,30 @@ fn a_single_user_stack_hides_its_credential_the_person_and_launchctl() {
 done
 code=0
 /bin/launchctl version >/dev/null 2>&1 || code=$?
-test "$code" = 126 || exit 12
-echo ok > "$WORK/out""#;
-    let script = format!("WORK=$1; shift; {script}");
-    for profile in [
-        "seat",
-        "implementor",
-        "reviewer",
-        "build",
-        "test",
-        "fetch",
-        "source",
-    ] {
-        let (credential, person) = (
-            home.join("single-user/credential"),
-            root.join("person/file"),
-        );
-        let args = [
-            "1G",
-            "--profile",
-            profile,
-            "--writable",
-            work.to_str().unwrap(),
-            "--",
-            "/bin/sh",
-            "-ceu",
-            &script,
-            "sh",
-            work.to_str().unwrap(),
-            credential.to_str().unwrap(),
-            person.to_str().unwrap(),
-        ];
-        let out = cap(&args)
-            .env("HOME", &home)
-            .current_dir(&work)
-            .output()
-            .unwrap();
-        if checked_sandbox_run(&args, &out) {
-            std::fs::remove_file(work.join("out")).unwrap();
-        }
+test "$code" = 126 || exit 12"#;
+    let hidden = [
+        home.join("single-user/credential"),
+        root.join("person/file"),
+    ];
+    in_every_profile(&home, &work, script, &[&hidden[0], &hidden[1]]);
+}
+
+/// The probe's own observation, in a run of [`no_profile_starts_the_keychain_tool`].
+#[cfg(target_os = "macos")]
+#[test]
+fn keychain_probe_helper() {
+    if std::env::var_os("CAP_KEYCHAIN_HELPER").is_some() {
+        // Every Mac has this one.
+        let keychain: PathBuf = ["/Library", "Keychains", "System.keychain"]
+            .iter()
+            .collect();
+        assert!(hgl_ai_cap::seatbelt::probe::denies_keychain(&keychain).unwrap());
     }
 }
 
-// Without a login keychain the tool opens a dialog on the screen and waits (hgl-ai#6562).
-// `help` opens none, so a missing rule fails here without one. A shell gives 126 for a
-// start that is refused, and 127 for a program that is not there.
+// The tool could open a dialog and wait (hgl-ai#6561). `help` opens none, so a missing rule
+// fails here without one. A shell gives 126 for a start that is refused, and 127 for a
+// program that is not there. Then the probe asks the kernel and starts it itself.
 #[cfg(target_os = "macos")]
 #[test]
 fn no_profile_starts_the_keychain_tool() {
@@ -1084,38 +1097,19 @@ fn no_profile_starts_the_keychain_tool() {
     for dir in [&multi, &work] {
         std::fs::create_dir(dir).unwrap();
     }
+    // In `work` each profile can run it.
+    std::fs::copy(std::env::current_exe().unwrap(), work.join("probe")).unwrap();
     let script = r#"test -f /usr/bin/security || exit 11
 code=0
 /usr/bin/security help >/dev/null 2>&1 || code=$?
-test "$code" = 126 || exit 12"#;
+test "$code" = 126 || exit 12
+seen=$(CAP_KEYCHAIN_HELPER=1 "$WORK/probe" --exact keychain_probe_helper 2>&1) || {
+    echo "$seen" >&2
+    exit 13
+}
+case $seen in *"1 passed"*) ;; *) exit 14 ;; esac"#;
     for home in [&multi, &single] {
-        for profile in [
-            "seat",
-            "implementor",
-            "reviewer",
-            "build",
-            "test",
-            "fetch",
-            "source",
-        ] {
-            let args = [
-                "1G",
-                "--profile",
-                profile,
-                "--writable",
-                work.to_str().unwrap(),
-                "--",
-                "/bin/sh",
-                "-ceu",
-                script,
-            ];
-            let out = cap(&args)
-                .env("HOME", home)
-                .current_dir(&work)
-                .output()
-                .unwrap();
-            checked_sandbox_run(&args, &out);
-        }
+        in_every_profile(home, &work, script, &[]);
     }
 }
 
