@@ -320,6 +320,30 @@ async fn partial_or_misplaced_work_does_not_prove_a_pair() -> Result<()> {
         ("no gate of this train's tip", |p| {
             p.built["body"]["superseded_by"] = json!("20261220-090000-ab0010")
         }),
+        // Forge wants the key to be absent. A null is not that.
+        ("no gate of this train's tip", |p| {
+            p.built["body"]["superseded_by"] = Value::Null
+        }),
+        ("no gate of this train's tip", |p| {
+            p.verdict["body"]["superseded_by"] = Value::Null
+        }),
+        ("no gate of this train's tip", |p| {
+            p.built["body"]["replaced"] = Value::Null
+        }),
+        ("no gate of this train's tip", |p| {
+            p.verdict["body"]["replaced"] = Value::Null
+        }),
+        ("no gate of this train's tip", |p| {
+            p.verdict["body"]["without"] = Value::Null
+        }),
+        ("no gate of this train's tip", |p| {
+            p.run["without"] = Value::Null
+        }),
+        ("a verdict states no plan", |p| {
+            p.verdict["body"]["test_plan"] = Value::Null
+        }),
+        ("no full release run", |p| p.run["compared"] = Value::Null),
+        ("no full release run", |p| p.run["test_plan"] = Value::Null),
         ("no gate of this train's tip", |p| {
             p.built["body"]["checkout_sha"] = json!("c".repeat(40))
         }),
@@ -432,6 +456,12 @@ async fn reused_work_counts_only_from_a_gate_of_the_same_tip() -> Result<()> {
         ("different work under reuse", |p| {
             p.run["work_key"] = json!("tests");
             p.more[1].1["work_key"] = json!("other-tests");
+        }),
+        ("no full release run", |p| {
+            p.more[1].1["compared"] = Value::Null
+        }),
+        ("no full release run", |p| {
+            p.more[1].1["test_plan"] = Value::Null
         }),
         ("not built as its request asked", |p| {
             p.more[0].1["asked"]["request"]["body"]["host"] = json!("build-b")
