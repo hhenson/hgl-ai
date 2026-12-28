@@ -71,7 +71,8 @@ pub fn accepts(id: &str, v: &Value) -> bool {
 pub(crate) fn gate_unit(value: &Value) -> bool {
     FILES
         .get("evt.lander.landed.v1")
-        .is_some_and(|root| check(root, &root["properties"]["units"]["items"], value, 0))
+        .and_then(|root| resolve(root, "#/properties/units/items"))
+        .is_some_and(|(root, target)| check(root, target, value, 0))
 }
 fn of_type(t: &Value, v: &Value) -> bool {
     match t.as_str() {
