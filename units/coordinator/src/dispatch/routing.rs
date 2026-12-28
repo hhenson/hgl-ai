@@ -1373,6 +1373,7 @@ impl Handling<'_> {
         let reads = candidate.is_none() && j.row.review.awaits_read();
         let mut signoff = None;
         let mut review = None;
+        let mut keep_review = false;
         let mut sendback = self.standing(hub, &j.row).await?;
         // The head merges after all, so the change goes on as it is.
         sendback = sendback.filter(|back| !j.row.withdrawn(back));
@@ -1661,7 +1662,17 @@ impl Handling<'_> {
             } else if !holds {
                 review = match checked.map_err(Why::from).and_then(|facts| {
                     // What goes back asks for no further review.
-                    if sendback.is_some() && !facts.conflict {
+                    if let Some(back) = &sendback
+                        && !facts.conflict
+                    {
+                        // An architect's objection alone leaves an open review
+                        // in place for the same visit.
+                        keep_review = back.objection.is_some()
+                            && back.told_findings.as_ref().is_some_and(Vec::is_empty)
+                            && back.edits.is_none()
+                            && back.conflict.is_none()
+                            && facts.open_finding.is_none()
+                            && j.row.faults((known, newer)).is_empty();
                         return Ok(None);
                     }
                     if let Some(d) = dispute {
@@ -1808,6 +1819,16 @@ impl Handling<'_> {
                 by = by.or_else(|| open.and_then(|o| o.by.clone()));
             }
             let old = j.row.routing.slot(slot).clone();
+            if reviewing
+                && keep_review
+                && want.is_none()
+                && let Some(order) = &old
+                && order.sent
+                && j.row.reviews_now(order)
+                && !j.row.answered(hub, order).await?
+            {
+                continue;
+            }
             // What was asked for this head stands until the read is there. Else
             // that read would ask the same again (#3738).
             if reads

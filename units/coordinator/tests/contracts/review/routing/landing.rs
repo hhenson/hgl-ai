@@ -140,7 +140,7 @@ fn carries(r: &mut Value) {
     stage["main"] = json!("disjoint");
     stage["carry"] = json!(["merge"]);
 }
-async fn push(ctx: &Ctx, seq: u64) {
+pub(super) async fn push(ctx: &Ctx, seq: u64) {
     give(ctx, &pr(seq, "synchronized", NEXT, Some(12))).await;
     let mut next = writer(seq + 1);
     next.body["id"] = json!("20261220T090000Z-next");
