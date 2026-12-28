@@ -395,6 +395,44 @@ pub(super) fn starts(
         && matches!(author(row, c, pool), Ok(Author::Pin))
 }
 
+/// A failed gate up to this place was not the fault of the change.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Elsewhere {
+    seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<Origin>,
+    /// The operator's request that says so, and no Ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    by: Option<String>,
+}
+
+impl Elsewhere {
+    fn new(at: At, by: Option<String>) -> Self {
+        Self {
+            seq: at.seq,
+            origin: at.origin,
+            by,
+        }
+    }
+}
+
+impl Routing {
+    pub(super) fn elsewhere(&self) -> Option<At> {
+        self.elsewhere.as_ref().map(|e| At {
+            seq: e.seq,
+            origin: e.origin,
+        })
+    }
+
+    /// The step of this request was refused after all.
+    pub(in crate::dispatch) fn not_elsewhere(&mut self, request: &str) {
+        self.elsewhere.take_if(|e| e.by.as_deref() == Some(request));
+    }
+}
+
+/// The rule of a send-back for a failed gate and nothing else.
+const GATE_FAILED: &str = "gate-failed";
+
 /// What to do about this visit's findings, the designer's edits and failed
 /// gates, if it has any.
 pub(super) async fn correct(
@@ -421,7 +459,7 @@ pub(super) async fn correct(
     }
     for (fault, rule, what) in [
         (Fault::Conflict, "merge-conflict", "merge conflict"),
-        (Fault::Gate, "gate-failed", "failed gate"),
+        (Fault::Gate, GATE_FAILED, "failed gate"),
     ] {
         if faults.iter().any(|(_, f)| *f == fault) {
             why.push((rule, what));
@@ -502,6 +540,46 @@ pub(super) async fn correct(
 impl Row {
     /// This visit's faults that still stand. `entry` is as in [`starts`].
     pub(super) fn faults(
+        &self,
+        entry: (Option<(At, &str)>, Option<&str>),
+    ) -> Vec<(Refusal, Fault)> {
+        let mut found = self.found(entry);
+        found.retain(|(r, fault)| *fault == Fault::Conflict || !self.elsewhere(r));
+        found
+    }
+
+    /// Whether somebody has said of this failed gate that its fault was not the
+    /// change's.
+    fn elsewhere(&self, r: &Refusal) -> bool {
+        self.routing
+            .elsewhere()
+            .is_some_and(|at| !r.at().newer(&at))
+    }
+
+    /// Whether a failed gate alone was sent back, and somebody has said since
+    /// that its fault was elsewhere: the author by a Ready at the same head, or
+    /// the operator by a step to land (#6624). Then the landing is asked for
+    /// once more. `later`: the Readies since, each with what it came after.
+    pub(super) fn gate_again(&self, later: &[(At, String)]) -> Option<Elsewhere> {
+        let order = self.routing.sendback.as_ref()?;
+        if order.intent.rule.as_deref() != Some(GATE_FAILED) || !self.visits(order) {
+            return None;
+        }
+        let now = self.review.visit()?;
+        // Also where `main` has moved on since.
+        let faults = self.refusals.faults(&now, None);
+        let mut gates = faults.iter().filter(|(_, f)| *f == Fault::Gate);
+        let failed = gates.next_back()?.0.at();
+        if let Some(by) = self.routing.wants_landing(&now) {
+            return Some(Elsewhere::new(failed, Some(by.into())));
+        }
+        let mut readies = later.iter().filter(|(_, after)| *after == order.id);
+        let ready = readies.find(|(at, _)| at.newer(&failed))?.0;
+        Some(Elsewhere::new(ready, None))
+    }
+
+    /// The same as [`Self::faults`], whatever was said of them since.
+    pub(super) fn found(
         &self,
         (main, newer): (Option<(At, &str)>, Option<&str>),
     ) -> Vec<(Refusal, Fault)> {

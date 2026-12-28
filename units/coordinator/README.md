@@ -963,6 +963,13 @@ evidence for another visit and contradictory answers send nothing back.
 Contradictory answers still go to the controller. A refusal that comes
 before its PR's task is known is kept with the PR until then.
 
+A failed gate can have its fault elsewhere: in `main`, in a host, or in another
+change of a shared train. A Ready at the same head after that refusal says so, and
+so does the operator's `land` step (#6624). Then the send-back ends, also on a later
+`main`, and the landing is asked for once more with the review that it has. If that
+fails too, it goes back again. A send-back that also has findings, edits or a
+conflict stands.
+
 The author is the task's bound implementor, else the control seat whose
 topic the task is. Both get the note first, then the decision that names
 it. A control seat's topic never starts an implementor. A pin worker is
@@ -1573,7 +1580,8 @@ neither mends it.
 | status, or a refusal with `retry` | hold: the lander keeps the ask |
 | `review` refused | review, then a new step on newer evidence |
 | `build_not_run` | a new step when its wait is over, or at once on a newer Ready of this head, a moved `main` or the operator's word. After the last try one `escalate` (see "Work that was not run") |
-| failed gate or conflict | slice 4 sends it back; a new head asks again. If `main` moved first, nothing goes back and a new step gets a fresh gate |
+| failed gate, also of a red shared train | slice 4 sends it back; a new head asks again. So does a newer Ready of this head, or the operator's word: its fault was elsewhere (#6624). Each is one new step. If `main` moved first, nothing goes back and a new step gets a fresh gate |
+| conflict | the same, but only a new head asks again |
 | `stacked`, `WAIT`, `BEHIND` | a new step when `main` moves, and on nothing else; if it names no `main`, one `escalate` |
 | any other refusal | one `escalate`, then a new step on newer evidence or Ready |
 | the request itself refused | one `escalate` at once, then as for any other refusal or when `main` moves |

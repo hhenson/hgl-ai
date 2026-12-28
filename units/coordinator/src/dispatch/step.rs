@@ -493,6 +493,7 @@ impl Handling<'_> {
         let (mut j, rev) = load().await?;
         let now = j.row.review.visit();
         if j.row.routing.unwanted(request, now.as_ref()) {
+            j.row.routing.not_elsewhere(request);
             j.save(hub, rev).await?;
             return refused(
                 "its review or its sign-off no longer holds at this head, or an answer to its \

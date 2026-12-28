@@ -511,7 +511,7 @@ async fn a_later_ready_at_a_sent_back_head_records_its_wait_once() {
         let answering = p.answer_requests(&unit).await;
         play(&ctx, &m).await;
         play(&ctx, &receipt(&asks(&p)[0], 10, NEON, "clean")).await;
-        play(&ctx, &refused(11, "BLOCKED", "checks_failed")).await;
+        play(&ctx, &refused(11, "CONFLICT", "blocked")).await;
         let waits = |p: &Player| {
             let mut said = decisions(p, "park");
             said.retain(|m| m.body["reason"].to_string().contains("sent back by"));

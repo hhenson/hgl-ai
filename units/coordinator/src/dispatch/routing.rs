@@ -77,6 +77,9 @@ pub(super) struct Routing {
     // earlier version still reads the row.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     repeated_in: Vec<Option<Origin>>,
+    // Up to where a failed gate was not the change's fault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    elsewhere: Option<sendback::Elsewhere>,
     // The findings that the author disputes or has disputed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     disputes: Vec<dispute::Dispute>,
@@ -1428,7 +1431,17 @@ impl Handling<'_> {
         // A Ready that can dispute the send-back is kept until its change is
         // judged below. Any other waits for a new head. Say so once for each,
         // so that none vanishes.
-        let later = j.row.routing.take_repeated();
+        let mut later = j.row.routing.take_repeated();
+        if let Some(elsewhere) = j.row.gate_again(&later) {
+            j.row.routing.elsewhere = Some(elsewhere);
+            if let Some(order) = j.row.routing.sendback.take() {
+                later.retain(|(_, after)| *after != order.id);
+                if !order.sent {
+                    j.row.sent_back(&order);
+                }
+            }
+            rev = j.save(hub, Some(rev)).await?;
+        }
         let (kept, waits): (Vec<_>, Vec<_>) = later
             .into_iter()
             .partition(|(_, order)| j.row.disputable(order));
@@ -1878,6 +1891,7 @@ impl Handling<'_> {
                 change: c,
                 ready,
                 newest: newest.or_newer(ready),
+                elsewhere: j.row.routing.elsewhere(),
                 rules: rules_doc.revision,
                 main,
                 known,

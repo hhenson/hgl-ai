@@ -154,7 +154,7 @@ impl Row {
         entry: (Option<(At, &str)>, Option<&str>),
     ) -> Option<Vec<Dispute>> {
         let facts = facts.filter(|f| !f.conflict)?;
-        if !self.faults(entry).is_empty() {
+        if !self.found(entry).is_empty() {
             return None;
         }
         let sent = self.routing.sendback.as_ref();
