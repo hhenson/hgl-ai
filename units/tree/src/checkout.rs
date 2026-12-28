@@ -797,17 +797,18 @@ impl Trees {
             {
                 return Err(owner.busy(&primary.key));
             }
-            Some(primary.dir.join("build"))
+            Some(primary.dir)
         } else {
             None
         };
         mkdir(&dir.join("tmp"))?;
         let prepare = || {
             let build = dir.join("build");
-            if let Some(source) = seed.as_deref()
-                && real_dir(source)?
+            if let Some(primary) = seed.as_deref()
+                && real_dir(&primary.join("build"))?
             {
-                seed_output(source, &build)?;
+                seed_output(&primary.join("build"), &build)?;
+                seed_roots(primary, dir)?;
             } else {
                 mkdir(&build)?
             }
@@ -924,6 +925,36 @@ impl Trees {
 
 pub(crate) fn unpushed() -> TreeError {
     TreeError::BranchBlocked("unpushed commit in checkout or local branch".into())
+}
+
+/// The builder's record of the roots that `build` was made with. The builder judges what it
+/// says, and starts cold without one.
+const BUILD_ROOTS: &str = "tmp/build-generation";
+
+/// Copy the record that describes the seeded output of `primary` into the new checkout
+/// `dir`, whole or not at all: the start of a damaged one could read as valid. One that is
+/// missing or cannot be read stops no checkout.
+fn seed_roots(primary: &Path, dir: &Path) -> Result<()> {
+    match real_dir(&primary.join("tmp")) {
+        Ok(true) => {}
+        Ok(false) => return Ok(()),
+        Err(e) => {
+            tracing::warn!("looking for the build's roots: {e}");
+            return Ok(());
+        }
+    }
+    let source = primary.join(BUILD_ROOTS);
+    let record = match read_record(&source) {
+        Ok(record) => record,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(record = %source.display(), "reading the build's roots: {e}");
+            }
+            return Ok(());
+        }
+    };
+    let target = dir.join(BUILD_ROOTS);
+    std::fs::write(&target, record).map_err(|e| TreeError::io(&target, e))
 }
 
 fn seed_output(source: &Path, target: &Path) -> Result<()> {

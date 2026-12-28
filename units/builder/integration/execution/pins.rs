@@ -51,6 +51,7 @@ impl Pins {
         lane.exec = site.worker.lane.exec.clone();
         lane.arch = site.worker.lane.arch.clone();
         site.worker = Worker::new(lane);
+        site.allow_tests(STD);
 
         let origin = place.path().join(STD);
         let steps = "[[step]]\nname='unit'\nrun='true'\n";

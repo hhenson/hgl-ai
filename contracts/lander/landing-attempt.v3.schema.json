@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "landing-attempt.v3 (hgl-ai#6024): one train whose missing gate proof an operator waived (override.lander.v4 `waive-gate`), in the message of the commit pushed to `refs/lander/mark`. An example is the JSON value following `lander mark` and a blank line. All that landing-attempt.v2 asks of the push, the mark's parent, the merge chain, the members, the locks and the receiver holds here too. Only `by`, the meaning of `tree` and `waiver` differ. Trains by the rules stay v2, and singles, their overrides and fences stay v1. Select by `v` and refuse an unknown version. Deploy the receiver first, then every recovery reader, before enabling v3 writes.",
+  "description": "landing-attempt.v3 (hgl-ai#6024): one train whose missing gate proof an operator waived (override.lander.v4 `waive-gate`), in the message of the commit pushed to `refs/lander/mark`. An example is the JSON value following `lander mark` and a blank line. All that landing-attempt.v2 asks of the push, the mark's parent, the merge chain, the members, the locks and the receiver holds here too. Only `by`, the meaning of `tree` and `waiver` differ. Rules trains use v2 for repository-only gates of multiple members and v4 for repositories with units, including trains of one there. Other singles, individual overrides and fences stay v1. Select by `v` and refuse an unknown version. Deploy the receiver first, then every recovery reader, before enabling v3 writes.",
   "type": "object",
   "properties": {
     "v": {
