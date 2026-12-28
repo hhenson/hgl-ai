@@ -494,20 +494,33 @@ refusal names it too. For a run that waits for another one that is the other's.
 
 ## Retrying failed programs in a packed step
 
-A packed runner can set `env = { HGL_AI_RETRY_PROGRAMS = "1" }` on
-its step in `tests.toml`. For a full attempt it runs all selected programs
-and emits one `hgl-test-program ["crate:program",false]` line per program
-that finished. The Boolean reports whether the program passed. Use unique,
-stable identifiers with up to 128 ASCII letters, digits, underscores,
-colons, dots or hyphens. End the log with `hgl-test-programs-complete N`,
-where `N` counts the selected programs, and exit nonzero for a failure.
+A packed runner can set `env = { HGL_AI_RETRY_PROGRAMS = "1" }` on its
+step in `tests.toml`. The step must use a parser other than `junit` or
+`catch2`.
 
-On an automatic retry the step receives the same command and settings
-with `HGL_AI_RETRY_PROGRAM_IDS` set to a JSON array of the failed
-identifiers. Run only that selection and return a nonzero exit as soon as
-one fails. A passing retry must report every selected program passing and
-end with their count. If the first report is incomplete, or the retry
-cannot establish a pass, the first failure remains available.
+Before starting any program, write the first line
+`hgl-test-programs-plan ["crate:lists","crate:length"]` with the full
+selection calculated from the pack and the step's arguments. Use unique,
+stable identifiers with up to 128 ASCII letters, digits, underscores,
+colons, dots or hyphens. Write one result per completed program, such as
+`hgl-test-program ["crate:lists",false]`. The Boolean reports whether the
+program passed. After every selected program has finished, end with
+`hgl-test-programs-complete N`, where `N` counts the selected programs.
+Exit nonzero if any program failed.
+
+The runner owns these three record prefixes. Capture both stdout and
+stderr from each child program. When forwarding a child line that begins
+with a reserved prefix, prepend `> ` to it. Write the records and forwarded
+child output through the same stream so records have their own lines and
+the plan and completion lines stay in order.
+
+On an automatic retry the same step receives `HGL_AI_RETRY_PROGRAM_IDS`,
+a JSON array of failed identifiers. The encoded array can contain up to
+8192 bytes, including JSON punctuation. Run only that selection and exit
+nonzero as soon as a program fails again. A passing retry must report
+every selected program passing and end with their count. An incomplete
+first report, interrupted retry, or incomplete retry pass leaves the
+first failure in place.
 
 ## Jobs for a test step
 

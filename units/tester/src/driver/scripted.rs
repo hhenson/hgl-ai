@@ -323,15 +323,18 @@ fn packed_retry_keeps_the_first_failure_without_coverage() {
     use crate::driver::test_retry::{IDS, MODE};
 
     let first = concat!(
+        "hgl-test-programs-plan [\"core:lists\",\"sdk:length\",\"sdk:other\"]\n",
         "hgl-test-program [\"core:lists\",false]\n",
         "hgl-test-program [\"sdk:length\",false]\n",
         "hgl-test-program [\"sdk:other\",true]\n",
         "hgl-test-programs-complete 3\n",
     );
-    for (exit, retry, expected) in [
+    for (exit, limit, retry, expected) in [
         (
             0,
+            None,
             concat!(
+                "hgl-test-programs-plan [\"core:lists\",\"sdk:length\"]\n",
                 "hgl-test-program [\"core:lists\",true]\n",
                 "hgl-test-program [\"sdk:length\",true]\n",
                 "hgl-test-programs-complete 2\n",
@@ -340,32 +343,37 @@ fn packed_retry_keeps_the_first_failure_without_coverage() {
         ),
         (
             101,
+            None,
             "hgl-test-program [\"core:lists\",false]\nhgl-test-programs-complete 1\n",
             StepStatus::Fail,
         ),
         (
             0,
-            "hgl-test-program [\"sdk:other\",true]\nhgl-test-programs-complete 1\n",
+            None,
+            "hgl-test-programs-plan [\"sdk:other\"]\nhgl-test-program [\"sdk:other\",true]\nhgl-test-programs-complete 1\n",
             StepStatus::Fail,
         ),
+        (143, Some("time"), "interrupted retry\n", StepStatus::Fail),
+        (137, Some("memory"), "interrupted retry\n", StepStatus::Fail),
     ] {
         let mut build = Build::new(&[("suite", &[])]);
         build.recipe.steps[0].env.insert(MODE.into(), "1".into());
         let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
             let ids = step.env.iter().find(|(k, _)| k == IDS);
-            let (text, exit) = if log.with_file_name("suite@first.log").exists() {
+            let (text, exit, limit) = if log.with_file_name("suite@first.log").exists() {
                 assert_eq!(
                     ids.map(|(_, v)| v.as_str()),
                     Some("[\"core:lists\",\"sdk:length\"]")
                 );
-                (retry, exit)
+                (retry, exit, limit)
             } else {
                 assert!(ids.is_none());
-                (first, 101)
+                (first, 101, None)
             };
             std::fs::write(log, text).unwrap();
             StepRun {
                 exit: Some(exit),
+                limit,
                 ..Default::default()
             }
         });
@@ -373,12 +381,12 @@ fn packed_retry_keeps_the_first_failure_without_coverage() {
         let row = &done.summary.steps[0];
         assert_eq!(row.status, expected);
         assert_eq!(row.flaky, expected == StepStatus::Pass);
-        if exit == 0 && expected == StepStatus::Fail {
+        if (exit == 0 && expected == StepStatus::Fail) || limit.is_some() {
             assert_eq!(row.exit, Some(101));
-            assert_eq!(
-                std::fs::read_to_string(build.opts.log_dir.join("suite.log")).unwrap(),
-                first
-            );
+            assert_eq!(row.limit.as_deref(), limit);
+            let log = std::fs::read_to_string(build.opts.log_dir.join("suite.log")).unwrap();
+            assert!(log.starts_with(first));
+            assert!(!log.contains("interrupted retry"));
         } else {
             assert!(row.first_attempt.is_some());
         }

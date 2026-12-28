@@ -737,7 +737,8 @@ impl StepContext<'_> {
                     .is_none_or(|child| !test_retry::covers(child, expected))
         });
         let refused = selected.is_some() && run.exit.is_none() && !run.unreachable;
-        if stopped || run.exit.is_none() && run.limit.is_some() || unproven_pass || refused {
+        let capped = run.limit.is_some() && (selected.is_some() || run.exit.is_none());
+        if stopped || capped || unproven_pass || refused {
             // The first attempt is the step's result, so STEP.log is its log again.
             if saved && let Err(e) = std::fs::rename(&earlier, self.log(step)) {
                 return first.rotation_failed(
@@ -752,7 +753,7 @@ impl StepContext<'_> {
             }
             let result = &mut first.summary;
             result.limit = run.limit.map(String::from);
-            if stopped || unproven_pass {
+            if stopped || capped || unproven_pass {
                 result.wall_ms = result.wall_ms.saturating_add(run.wall.as_millis() as u64);
             }
             if stopped {
