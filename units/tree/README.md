@@ -36,7 +36,8 @@ sizes are measured after the place lock is released.
 Under the work root, `.tasks/<repo>#N` holds the primary tree and its
 `-test`, `-debug` and `-gate` siblings. Each directory has `src`, `build`
 and `tmp`. The first copy seeds its build directory from the idle build
-output of the primary tree. Main builds use `.main/<repo>`. One bare clone
+output of the primary tree, and takes along the builder's record of the roots
+of that output (`tmp/build-generation`). Main builds use `.main/<repo>`. One bare clone
 serves the repository. Legacy seat directories still list, rebind and remove.
 
 A stable lock serializes changes to the place. `make` and `copy` leave the

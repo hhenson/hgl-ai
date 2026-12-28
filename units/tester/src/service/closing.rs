@@ -39,6 +39,40 @@ pub(super) async fn opened_since(h: &dyn Hub, t: &Value, place: u64) -> Result<b
 }
 
 impl Worker {
+    /// Foreign claims own no output here. Invalidate their revision
+    /// under intake before a later opening can hide the tombstone.
+    pub(super) async fn close_foreign_ready(&self, h: &dyn Hub, t: &Value) -> Result<()> {
+        if h.host().is_none() {
+            return Ok(());
+        }
+        let foreign = |r: &Value| {
+            !self.owns(r)
+                && plan::ready_release(r)
+                && r["closed"] != true
+                && (pending(r) || r["ready_rebuild"] == true)
+                && task(r).as_ref() == Some(t)
+        };
+        for d in self
+            .history(h)
+            .await?
+            .values()
+            .filter(|d| foreign(&d.value))
+        {
+            if self.placed_build(h, &d.value).await?.is_none() {
+                continue;
+            }
+            amend(h, field(&d.value, "id")?, |r| {
+                if !foreign(r) {
+                    return Ok(false);
+                }
+                r["closed"] = true.into();
+                Ok(true)
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Hold intake from the last check of this task through the closure write.
     /// A create or transfer is resolved by a new revision or by the end of
     /// its writer. Neither wait may block intake for unrelated tasks.

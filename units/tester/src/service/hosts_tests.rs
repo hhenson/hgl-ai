@@ -713,9 +713,11 @@ async fn startup_reads_published_runs_once_and_landing_only_visits_its_own_task(
         .await;
     }
     let cut = crate::cut::Cut::new(h.clone());
-    cut.fail_read_after(&key(other), 1);
+    // The start reads the runs together, and neither it nor the landing gets this one alone.
+    cut.fail_next_read(&key(other));
     tester.jobs.start(cut.clone()).await.unwrap();
     tester.jobs.finish_discovery().await;
+    assert_eq!(cut.holds.load(std::sync::atomic::Ordering::SeqCst), 1);
     let mut close = two.example("evt.coordinator.decision.v2", "assign.json");
     close["env"]["about"] = json!({"repo":"hgl-ai","issue":12});
     close["body"]["action"] = "landed".into();
@@ -1614,6 +1616,80 @@ async fn closure_and_restart_remove_former_output_without_touching_the_new_verdi
         }
         assert!(!dir.exists());
         assert!(!lane.cfg.root.join("index").join(OLD).exists());
+        assert_eq!(get(h.as_ref(), OLD).await.unwrap().revision, saved.revision);
+    }
+}
+
+/// hgl-ai#6353: a nightly run moved from `test-a` to `test-b` after it wrote output.
+#[tokio::test(start_paused = true)]
+async fn moved_nightly_output_ages_out_once_the_pass_is_published_and_the_job_drained() {
+    let failed = "20261218-172241-4b5c6d";
+    let unsent = "20261218-172242-4b5c6d";
+    for restart in [false, true] {
+        let mut two = Two::new();
+        let (h, tester) = two.tester("test-a", linux(), &[]);
+        let worker = &tester.jobs;
+        let root = &worker.lane.cfg.root;
+        let mut dirs = Vec::new();
+        for (id, status, published) in [
+            (OLD, "pass", true),
+            (failed, "fail", true),
+            (unsent, "pass", false),
+        ] {
+            two.row(id, "test-b", &linux(), |r| {
+                r["purpose"] = "nightly".into();
+                r["claims"] = json!([{"host":"test-a"}]);
+                r["status"] = status.into();
+                r["published"] = published.into();
+            })
+            .await;
+            let mut local = get(h.as_ref(), id).await.unwrap().value;
+            assert!(task(&local).is_none());
+            local.as_object_mut().unwrap().remove("claims");
+            local["host"] = "test-a".into();
+            dirs.push(worker.lane.take(&local).unwrap());
+        }
+        let saved = get(h.as_ref(), OLD).await.unwrap();
+        let marked = |dir: &std::path::Path| dir.join("published").is_file();
+
+        if restart {
+            worker.start(h.clone()).await.unwrap();
+            wait_cleanup(worker).await;
+            worker.shutdown().await;
+        } else {
+            let cancel = Cancel::default();
+            let (ended, done) = tokio::sync::watch::channel(false);
+            let job = (cancel.clone(), done);
+            worker.active.lock().unwrap().insert(OLD.into(), job);
+            tokio::select! {
+                _ = worker.watch_claims(&h) => panic!("watch ended"),
+                _ = cancelled(&cancel) => {}
+            }
+            assert!(!marked(&dirs[0]), "the job still drains");
+            worker.active.lock().unwrap().remove(OLD);
+            ended.send_replace(true);
+            wait_cleanup(worker).await;
+            for id in [failed, unsent] {
+                worker.clean_with_retry(h.as_ref(), id).await;
+            }
+        }
+        assert!(marked(&dirs[0]));
+        assert!(!marked(&dirs[1]) && !marked(&dirs[2]));
+
+        for n in 0..100 {
+            let dir = root.join("logs").join(format!("20261219-090000-{n:06x}"));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("published"), b"").unwrap();
+        }
+        // The next pass on this host prunes.
+        let newest = "20261219-090001-000000";
+        std::fs::create_dir(root.join("logs").join(newest)).unwrap();
+        lane::age_out(root, newest).unwrap();
+        assert!(!dirs[0].exists());
+        assert!(!root.join("index").join(OLD).exists());
+        for (dir, id) in dirs[1..].iter().zip([failed, unsent]) {
+            assert!(dir.exists() && root.join("index").join(id).is_file());
+        }
         assert_eq!(get(h.as_ref(), OLD).await.unwrap().revision, saved.revision);
     }
 }

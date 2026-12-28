@@ -46,6 +46,18 @@ The kit owns delivery. The hub run document holds the frozen ask and
 result. During `unskip`, the handler queues the run through the kit's
 fenced hub. After a create conflict or lost acknowledgement, event intake
 retries transient reads on the hub clock and checks the saved ask.
+A build event starts one run. `doc.tester.built.*` keeps the run's ID under the
+event's ID and the build, so the event finds its run also when the builder
+publishes it again after the hub's duplicate window (hgl-ai#6295). A run saved
+by an older tester has no such document. Its ID has the time of the first
+publication, which the tester reads from the first event that the hub keeps under
+that ID. That event can be gone, so the tester first looks among the saved runs.
+It holds a copy of them with `Hub::doc_hold`, read in batches at its start. Each
+lookup misses no run saved before it. It reads what was written since, also when
+the last revision read is no longer kept. Only where the kit cannot go on
+(kit/README.md), as after a new connection, does it read all runs again. No clock
+is compared.
+`again` and `fresh` make a run of their own.
 The worker claims the run by ID on its own connection. Restart
 or redelivery picks up a queued run if the handoff was interrupted.
 The admission document points at the run that did the work.
@@ -420,7 +432,10 @@ does not name is unknown there: that host would end its artifacts as not run.
 - A Ready with `ready_placement` on the build runs its automatic release
   test on the same host. Any tester can save that claim. Only its owner
   can execute it. Reuse stays on that host and a failed local file offer
-  never falls back to pack bytes over the hub.
+  never falls back to pack bytes over the hub. Local file offers require
+  Unix. Keep Windows out of placement until it supports local transfer.
+  The claim watch starts work saved by a peer even before the built event
+  reaches the owner. A fence covers every retry of that ask and build.
 - Every tester receives each build event and tick. For other automatic
   runs, among compatible testers,
   placement prefers a live host with a free slot, then lower one-minute load,
@@ -817,7 +832,9 @@ after reassignment. An applied close or landing drains the task's runs and remov
 their directories and index entries, and the task directory once it is empty.
 A run that began after the task was given out again keeps its output
 (hgl-ai#4642). The hub keeps the results.
-Of the runs outside a task the last 100 that passed keep their logs. One that ages out
+Of the runs outside a task the last 100 that passed keep their logs. A former
+owner counts its output of such a run too, once the new owner's pass is published
+and its own job has drained (hgl-ai#6353). One that ages out
 is renamed to `RUN.pruned` first, so that the next prune can finish a removal that a
 stop cut short. A start removes the lock files that no process holds.
 

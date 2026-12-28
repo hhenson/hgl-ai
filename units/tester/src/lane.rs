@@ -1392,6 +1392,24 @@ impl Lane {
     }
 }
 
+/// How many passed runs outside a task keep their output.
+const KEPT: usize = 100;
+/// In a run's directory: its result is sent, so its output can age out.
+const PUBLISHED: &str = "published";
+
+/// Whether a run outside a task has output here that cannot age out yet.
+pub(crate) fn unmarked(root: &Path, id: &str) -> bool {
+    let dir = root.join("logs").join(id);
+    check_build_id(id).is_ok() && dir.is_dir() && !dir.join(PUBLISHED).is_file()
+}
+
+/// Let the output of a published pass outside a task age out.
+pub(crate) fn age_out(root: &Path, id: &str) -> std::io::Result<()> {
+    fs::write(root.join("logs").join(id).join(PUBLISHED), b"")?;
+    prune_logs(root, KEPT);
+    Ok(())
+}
+
 /// Ends the name of a run's directory that is being removed.
 const PRUNED: &str = ".pruned";
 
@@ -1411,7 +1429,7 @@ pub fn prune_logs(root: &Path, keep: usize) {
         if !e.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        if is_run(name) && path.join("published").is_file() {
+        if is_run(name) && path.join(PUBLISHED).is_file() {
             dirs.push(path);
         } else if name.strip_suffix(PRUNED).is_some_and(is_run) {
             remove_pruned(&path);

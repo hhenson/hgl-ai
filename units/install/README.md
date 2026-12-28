@@ -1551,7 +1551,8 @@ tester.
 root has put there. In FILE, the file of the first landing, give `landing.path` and
 `landing.sha256` of the new reviewed rules. Nothing else in it needs to change.
 
-1. It checks the new rules against their contract, the file in force against the
+1. It checks the new rules against their contract, also that each tier path can match
+   a file (`install landing FILE` does too). It checks the file in force against the
    pin, and that each staged reader (lander, coordinator, forge adaptor) names that
    path. Each must run and be enabled, or be stopped. A refusal has changed nothing.
 2. It stops the readers. Then it replaces the file at `policy`, and then the pin.

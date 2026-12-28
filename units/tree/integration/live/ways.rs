@@ -745,8 +745,8 @@ fn a_removal_that_cannot_delete_its_branch() {
         f.free(KEY, turn("impl"));
         let branch = f.root.join("work/clones/demo/refs/heads/q12-fix");
         let lock = branch.with_extension("lock");
-        let file = fs::File::create(&lock).unwrap();
-        let file = held.then_some(file);
+        // A holder keeps it, however old it is.
+        let file = Some(old_lock(&lock)).filter(|_| held);
         stalled(&f, &SALVAGE, Value::Null, REMOVE);
         stalled(&f, &["make"], of(70), REMOVE);
         let gone = f.ok(&SALVAGE, Value::Null);

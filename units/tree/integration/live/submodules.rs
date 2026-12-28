@@ -1040,7 +1040,7 @@ fn the_operator_gets_past_work_in_a_submodule() {
     f.git
         .run(&core, ["config", "include.path", "extra"])
         .unwrap();
-    fs::write(module.join("config.lock"), "").unwrap();
+    drop(old_lock(&module.join("config.lock")));
     let why = w.error(&["remove", KEY], Value::Null, "tree");
     assert!(why.contains("hgl-ai bridge override tree remove"), "{why}");
 
