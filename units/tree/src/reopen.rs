@@ -11,9 +11,10 @@ use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 
 const LIFE: &str = "life.json";
-/// The id of the opening of a place that has no `life.json`, which would say that the place
-/// was opened again. Where both are there, this one is of an earlier opening.
-const OPENING: &str = "opening.json";
+/// The key and the opening of a place that has no `life.json`, which would say that the place
+/// was opened again. Where both are there, this one is of an earlier opening. A task can have
+/// left a file of that name: only one that names the place's key is tree's.
+pub(crate) const OPENING: &str = "opening.json";
 /// The longest reason, as the override contract has it (override.v2).
 const REASON_CHARS: usize = 4096;
 
@@ -61,16 +62,17 @@ fn read(path: &Path) -> Result<Option<Value>> {
     }
 }
 
-/// The id in `opening.json` of the place at `root`. One that is damaged is no id: the next
-/// make or copy draws another, and no removal takes the place by it.
-fn first_opening(root: &Path) -> Result<Option<String>> {
-    let record = match read(&root.join(OPENING)) {
-        Err(TreeError::Invalid(_)) => None,
-        Err(TreeError::Io { source, .. }) if source.kind() == ErrorKind::InvalidData => None,
-        record => record?,
-    };
-    let id = record.and_then(|record| record["id"].as_str().map(str::to_owned));
-    Ok(id.filter(|id| removal_id(id)))
+/// Whether `e` says that what stands there is no record that can be read. Asking again does
+/// not change that, unlike a failure of the disk.
+fn unreadable(e: &TreeError) -> bool {
+    use ErrorKind::{InvalidData, Other, PermissionDenied};
+    match e {
+        TreeError::Invalid(_) => true,
+        TreeError::Io { source, .. } => {
+            matches!(source.kind(), InvalidData | Other | PermissionDenied)
+        }
+        _ => false,
+    }
 }
 
 impl Place {
@@ -271,16 +273,62 @@ impl Place {
     }
 
     /// The id of the present opening of a task's place that stands. `None` where none is on
-    /// record, as in a place from before openings had an id. Requires the place lock.
+    /// record, as in a place from before openings had an id, or in one that lost the record of its
+    /// life. Requires the place lock.
     pub fn opening(&self) -> Result<Option<String>> {
         if self.task.is_none() {
             return Ok(None);
         }
-        let life = self.life()?;
         if self.opened()? {
-            return Ok(life.opening.filter(|id| removal_id(id)));
+            let id = match self.life() {
+                Err(e) if unreadable(&e) => None,
+                life => life?.opening,
+            };
+            return Ok(id.filter(|id| removal_id(id)));
         }
-        first_opening(&self.root)
+        self.first_opening(&self.root)
+    }
+
+    /// The id that tree wrote in `opening.json` of the place, which is at `root` now. It counts
+    /// only in a first life: each later one leaves a trace beside the place.
+    fn first_opening(&self, root: &Path) -> Result<Option<String>> {
+        if there(&self.mark()) || there(&self.numbered()) {
+            return Ok(None);
+        }
+        self.own_opening(root)
+    }
+
+    fn own_opening(&self, root: &Path) -> Result<Option<String>> {
+        let path = root.join(OPENING);
+        if path.symlink_metadata().is_ok_and(|m| !m.is_file()) {
+            return Ok(None);
+        }
+        let record = match read(&path) {
+            Err(e) if unreadable(&e) => None,
+            record => record?,
+        };
+        let own = record.filter(|record| record["key"] == self.place_key());
+        let id = own.and_then(|own| own["opening"].as_str().map(str::to_owned));
+        Ok(id.filter(|id| removal_id(id)))
+    }
+
+    /// Whether `opening.json` in the place is tree's, and no file that a task left.
+    pub(crate) fn owns_opening(&self) -> bool {
+        matches!(self.own_opening(&self.root), Ok(Some(_)))
+    }
+
+    /// Move what a task left at the name of the record to a free name beside it, where a
+    /// removal finds it with the task's other files.
+    fn clear_opening(&self) -> Result<()> {
+        let path = self.root.join(OPENING);
+        if !there(&path) || self.owns_opening() {
+            return Ok(());
+        }
+        let to = (1u64..)
+            .map(|n| self.root.join(format!("{OPENING}.{n}")))
+            .find(|to| !there(to))
+            .expect("a free name");
+        std::fs::rename(&path, &to).map_err(|e| TreeError::io(&path, e))
     }
 
     /// [`Place::opening`], with a new id where none is on record. The place's directory is
@@ -289,13 +337,16 @@ impl Place {
         if let Some(id) = self.opening()? {
             return Ok(id);
         }
+        // A place that lost its life gets no id.
+        let mut now = self.life()?;
         let id = new_id();
         if self.opened()? {
-            let mut now = self.life()?;
             now.opening = Some(id.clone());
             publish(&self.root.join(LIFE), &now)?;
         } else {
-            publish(&self.root.join(OPENING), &json!({"id":id}))?;
+            self.clear_opening()?;
+            let record = json!({"key":self.place_key(),"opening":id});
+            publish(&self.root.join(OPENING), &record)?;
         }
         Ok(id)
     }
@@ -321,7 +372,7 @@ impl Place {
         if there(&life) {
             return valid(&read(&life).ok()??["opening"]);
         }
-        first_opening(&retired).ok()?
+        self.first_opening(&retired).ok()?
     }
 
     fn keep_life(&self, life: &Life) -> Result<()> {

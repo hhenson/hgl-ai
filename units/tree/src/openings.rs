@@ -34,6 +34,11 @@ fn refused(f: &Fixture, flags: &[&str], code: &str) {
     }
 }
 
+/// What tree writes for a first life.
+fn record(id: &str) -> Value {
+    json!({"key":KEY,"opening":id})
+}
+
 /// The mark of a removal that took the opening `id` in life 20.
 fn marked(p: &Place, id: &str) -> Vec<u8> {
     std::fs::remove_dir_all(&p.root).unwrap();
@@ -107,7 +112,7 @@ fn a_place_from_before_openings_gets_one_at_its_next_make() {
     refused(&f, &["--opening", "x"], "other-opening");
     std::fs::write(p.root.join("life.json"), r#"{"life":70,"branch":"topic"}"#).unwrap();
     // An earlier version took over the place of a first life: that id is of the past.
-    std::fs::write(p.root.join("opening.json"), r#"{"id":"x"}"#).unwrap();
+    std::fs::write(p.root.join("opening.json"), record("x").to_string()).unwrap();
     assert_eq!(p.opening().unwrap(), None);
     refused(&f, &["--opening", "x"], "other-opening");
     let id = p.keep_opening().unwrap();
@@ -117,16 +122,67 @@ fn a_place_from_before_openings_gets_one_at_its_next_make() {
     assert_eq!((life.life, life.branch.as_deref()), (70, Some("topic")));
 }
 
+/// A task can have left a file of that name in a place from before openings.
 #[test]
-fn a_damaged_first_opening_is_replaced() {
+fn a_file_that_is_no_record_of_an_opening_stays_as_it_was() {
     let f = fixture();
     let p = stands(&f);
-    for damaged in [&b"{"[..], b"{}", br#"{"id":"a b"}"#, b"\xff"] {
-        std::fs::write(p.root.join("opening.json"), damaged).unwrap();
-        assert_eq!(p.opening().unwrap(), None);
+    let path = p.root.join("opening.json");
+    let theirs = [
+        &b"my notes"[..],
+        b"{}",
+        br#"{"id":"x"}"#,
+        br#"{"key":"test=demo=13","opening":"x"}"#,
+        b"\xff",
+    ];
+    for (n, text) in theirs.into_iter().enumerate() {
+        std::fs::write(&path, text).unwrap();
+        assert!(!p.owns_opening());
         refused(&f, &["--opening", "x"], "other-opening");
+        assert_eq!(std::fs::read(&path).unwrap(), text);
         let id = p.keep_opening().unwrap();
+        assert!(p.owns_opening());
         assert_eq!(p.opening().unwrap(), Some(id));
+        let aside = p.root.join(format!("opening.json.{}", n + 1));
+        assert_eq!(std::fs::read(aside).unwrap(), text);
+    }
+    // Neither is a link or a directory.
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink("elsewhere", &path).unwrap();
+    p.keep_opening().unwrap();
+    assert!(p.root.join("opening.json.6").is_symlink());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    p.keep_opening().unwrap();
+    assert!(p.root.join("opening.json.7").is_dir() && p.owns_opening());
+}
+
+#[test]
+fn a_place_that_lost_its_life_has_no_opening() {
+    for damaged in [false, true] {
+        let f = fixture();
+        let p = stands(&f);
+        let first = p.keep_opening().unwrap();
+        f.trees.admit(&p, Some(71), &user()).unwrap();
+        let second = p.opening().unwrap().unwrap();
+        let life = p.root.join("life.json");
+        if damaged {
+            std::fs::write(&life, "{").unwrap();
+        } else {
+            std::fs::remove_file(&life).unwrap();
+        }
+        // The record of the first opening is still there, and is not taken for the present one.
+        assert!(p.owns_opening());
+        for id in [&first, &second] {
+            refused(&f, &["--opening", id], "other-opening");
+        }
+        assert!(p.keep_opening().is_err());
+        // Without an opening the damage is told.
+        assert!(matches!(
+            remove(&f, &["--life", "71"]),
+            Err(TreeError::Stalled(..))
+        ));
+        assert!(p.dir.join(TASK_FILE).is_file() && !p.mark().exists());
     }
 }
 

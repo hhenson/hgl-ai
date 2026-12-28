@@ -764,3 +764,35 @@ fn a_place_that_is_kept_whole_goes_by_its_opening() {
     assert_eq!(gone["opening"], id);
     assert!(Path::new(gone["salvage"].as_str().unwrap()).is_dir());
 }
+
+/// Review of #6672: a place from before openings can hold a file of the task at the name of
+/// the record. Neither a removal nor the next make loses it.
+#[test]
+fn a_file_of_the_task_at_the_name_of_the_record_is_kept() {
+    for made_again in [false, true] {
+        let f = Fixture::new();
+        let worker = dir(&f.ok(&["make"], make()));
+        f.free(KEY, turn("impl"));
+        let record = worker.with_file_name("opening.json");
+        let notes = r#"{"id":"x"}"#;
+        fs::write(&record, notes).unwrap();
+        f.err(
+            &["remove", KEY, "--opening", "x"],
+            Value::Null,
+            "other-opening",
+        );
+        let name = if made_again {
+            f.ok(&["make"], make());
+            f.free(KEY, turn("impl"));
+            "opening.json.1"
+        } else {
+            "opening.json"
+        };
+        let gone = f.ok(&["remove", KEY], Value::Null);
+        assert_eq!(gone["kept"]["files"], json!([name]));
+        assert_eq!(
+            fs::read_to_string(dir(&gone["kept"]).join(name)).unwrap(),
+            notes
+        );
+    }
+}
