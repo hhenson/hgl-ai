@@ -115,6 +115,7 @@ pub async fn start(
     let running = Service::new("builder", env!("CARGO_PKG_VERSION"), hub.clone())
         .boot(boot, Some(host))
         .read_only(&["log", "artifact"])
+        .concurrent_reads("artifact", 16)
         .start(intake)
         .await?;
     Ok((

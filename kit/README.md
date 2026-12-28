@@ -166,6 +166,12 @@ neither `request-claim` nor `request-host`.
   passed copy names its host, so it is not passed on. An original given again may be answered
   beside its pass, and a pass repeated after the window is one more read.
 
+A service can opt one of these names into concurrent handling with
+`Service::concurrent_reads("artifact", 16)`. Up to sixteen deliveries of that kind can
+run alongside each other and the serial service, from routing through acknowledgement.
+They may finish out of order. Excess deliveries return to the hub for retry after
+`Service::retry`. A graceful stop waits for admitted reads.
+
 Every other request keeps its documents, so name only one that writes nothing.
 For either kind of request, returning `Ok(false)` from `Unit::answer_or_later` gives
 back that delivery for retry after `Service::retry`. The service continues handling

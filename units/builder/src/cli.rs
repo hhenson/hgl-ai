@@ -1015,7 +1015,12 @@ async fn override_host(h: &dyn Hub, body: &Value) -> Result<Option<String>> {
     );
     Ok(Some(host))
 }
-async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>) -> Result<Done> {
+pub(crate) async fn client(
+    h: &dyn Hub,
+    cmd: &str,
+    args: &[String],
+    request: Option<Value>,
+) -> Result<Done> {
     let mut asked = Asked::default();
     let (cmd, request) = if cmd == "recipe" {
         const USAGE: &str = "recipe activate UNIT [--repo REPO] [--host HOST]";

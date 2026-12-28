@@ -252,6 +252,7 @@ pub struct Service {
     filters: Vec<String>,
     ways: Vec<String>,
     read_only: Vec<String>,
+    concurrent: Option<(String, usize)>,
     overrides: Vec<u32>,
     boot: Option<crate::Time>,
     boot_id: Option<String>,
@@ -272,6 +273,7 @@ impl Service {
             filters: Vec::new(),
             ways: Vec::new(),
             read_only: Vec::new(),
+            concurrent: None,
             overrides: vec![V],
             boot: None,
             boot_id: None,
@@ -303,6 +305,14 @@ impl Service {
     /// late refusal preserves a reply already stored for the request.
     pub fn read_only(mut self, requests: &[&str]) -> Self {
         self.read_only = requests.iter().map(|r| (*r).to_owned()).collect();
+        self
+    }
+
+    /// Allow one read-only request kind to run alongside the serial service, including
+    /// routing and settlement. The unit must tolerate concurrent, out-of-order reads.
+    /// Excess deliveries go back for retry. Zero restores serial handling.
+    pub fn concurrent_reads(mut self, name: &str, limit: usize) -> Self {
+        self.concurrent = (limit > 0).then(|| (name.to_owned(), limit));
         self
     }
 
@@ -422,6 +432,10 @@ impl Service {
             alive: trouble.clone(),
             ready,
         });
+        let concurrent = self.concurrent.and_then(|(name, limit)| {
+            (self.read_only.contains(&name) && !matches!(name.as_str(), "health" | "override"))
+                .then(|| (format!("req.{}.{name}", self.unit), limit))
+        });
         let runner = Runner {
             ctx,
             unit,
@@ -466,7 +480,7 @@ impl Service {
                 tokio::select! {
                     biased;
                     () = telling => unreachable!("pending once it is told"),
-                    ended = runner.run(requests, messages) => ended,
+                    ended = runner.run(requests, messages, concurrent) => ended,
                 }
             });
             let returns = Returns::new();
@@ -874,9 +888,77 @@ struct Plan {
 const V: u32 = 1;
 
 impl<U: Unit> Runner<U> {
-    async fn run(mut self, mut requests: Deliveries, mut messages: Deliveries) -> Result<()> {
-        let clock = self.ctx.hub.clock();
+    async fn run(
+        mut self,
+        mut requests: Deliveries,
+        mut messages: Deliveries,
+        concurrent: Option<(String, usize)>,
+    ) -> Result<()> {
         let gate = self.gate.clone();
+        let (kind, limit) = concurrent.unwrap_or_default();
+        let mut reads =
+            futures::stream::FuturesUnordered::<futures::future::BoxFuture<'_, Result<()>>>::new();
+        loop {
+            // Poll reads even during a long serial call or while stop holds the gate.
+            // Keep them in this task for reader returns and cancellation on forced stop.
+            let delivery = {
+                let next = self.serial(&gate, &mut requests, &mut messages, &kind);
+                tokio::pin!(next);
+                loop {
+                    tokio::select! {
+                        // Release completed slots before deciding to return a new read.
+                        biased;
+                        Some(done) = reads.next(), if !reads.is_empty() => done?,
+                        result = &mut next => break result?,
+                    }
+                }
+            };
+            let Some((guard, mut d)) = delivery else {
+                return Ok(());
+            };
+            if reads.len() >= limit {
+                let id = d.message.as_ref().expect("read request").env.id.clone();
+                self.note(|s| s.deferred.push(id));
+                d.nak(self.retry.to_std().unwrap_or_default()).await?;
+                continue;
+            }
+            // A read has its own delivery identity and never handles a stuck event.
+            let mut reader = Runner {
+                ctx: self.ctx.clone(),
+                unit: self.unit.clone(),
+                up: self.up.clone(),
+                ways: Vec::new(),
+                read_only: self.read_only.clone(),
+                overrides: Vec::new(),
+                retry: self.retry,
+                history: self.history,
+                stuck: None,
+                status: self.status.clone(),
+                gate: gate.clone(),
+                alive: self.alive.clone(),
+                not_ready: self.not_ready.clone(),
+                former: self.former.clone(),
+                stop_for: self.stop_for.clone(),
+            };
+            if let Some(hub) = d.instance.take() {
+                reader.ctx.hub = hub;
+            }
+            reads.push(Box::pin(async move {
+                let _unit = guard;
+                reader.request(d).await
+            }));
+        }
+    }
+
+    /// Run serially until a concurrent read arrives or a stream ends.
+    async fn serial<'a>(
+        &mut self,
+        gate: &'a Quiesce,
+        requests: &mut Deliveries,
+        messages: &mut Deliveries,
+        concurrent: &str,
+    ) -> Result<Option<(tokio::sync::RwLockReadGuard<'a, ()>, Delivery)>> {
+        let clock = self.ctx.hub.clock();
         loop {
             let again = self.stuck.as_ref().map(|s| s.again);
             let retry = async {
@@ -890,20 +972,23 @@ impl<U: Unit> Runner<U> {
                     Some(d) => {
                         let _unit = gate.unit().await;
                         let mut d = d?;
+                        if !concurrent.is_empty() && d.message.as_ref().is_ok_and(|m| m.env.kind == concurrent) {
+                            return Ok(Some((_unit, d)));
+                        }
                         let original = d.instance.take().map(|hub| std::mem::replace(&mut self.ctx.hub, hub));
                         self.request(d).await?;
                         if let Some(hub) = original {
                             self.ctx.hub = hub;
                         }
                     }
-                    None => return Ok(()),
+                    None => return Ok(None),
                 },
                 m = messages.next(), if self.stuck.is_none() => match m {
                     Some(d) => {
                         let _unit = gate.unit().await;
                         self.message(d?).await?;
                     }
-                    None => return Ok(()),
+                    None => return Ok(None),
                 },
                 () = retry => {
                     let _unit = gate.unit().await;
@@ -2656,6 +2741,49 @@ mod tests {
         hub.until(|m| m.events(&deferred).contains(&Ev::Ack)).await;
         assert_eq!(hub.events(&deferred), [nak, Ev::Ack]);
         assert_eq!(hub.take_reply(&first).unwrap().body["value"], "defer");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn excess_concurrent_reads_retry_and_stop_waits_for_the_last_answer() {
+        struct Reader;
+
+        #[async_trait]
+        impl Unit for Reader {
+            async fn request(&self, _: &Ctx, msg: &Message) -> Reply {
+                Reply::value(msg.env.id.clone().into())
+            }
+        }
+
+        let (hub, clock) = MemoryHub::scripted();
+        let until = clock.now() + chrono::Duration::minutes(1);
+        let retry = chrono::Duration::seconds(9);
+        let (first, a) = inject_worker_request(&hub, &clock, "first", until);
+        let (second, b) = inject_worker_request(&hub, &clock, "second", until);
+        let held = hub.gate(&format!("answer:{a}"));
+        let last = hub.gate(&format!("answer:{b}"));
+        let running = Service::new("worker", "v1", Arc::new(hub.connect("worker")))
+            .boot(clock.now(), None)
+            .read_only(&["work"])
+            .concurrent_reads("work", 1)
+            .retry(retry)
+            .start(Reader)
+            .await
+            .unwrap();
+        held.reached().await;
+        let nak = Ev::Nak(retry.to_std().unwrap());
+        hub.until(|m| m.events(&second).contains(&nak)).await;
+        assert_eq!(running.status().deferred, ["second"]);
+        assert!(hub.take_reply(&b).is_none());
+        held.open();
+        hub.until(|m| m.events(&first).contains(&Ev::Ack)).await;
+        clock.advance(retry);
+        last.reached().await;
+        let mut stop = Box::pin(running.stop());
+        assert!(stop.as_mut().now_or_never().is_none());
+        last.open();
+        stop.await.unwrap();
+        assert_eq!(hub.events(&second), [nak, Ev::Ack]);
+        assert_eq!(hub.take_reply(&b).unwrap().body["value"], "second");
     }
 
     #[tokio::test]

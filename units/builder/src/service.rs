@@ -257,6 +257,7 @@ impl Builder {
         Service::new("builder", env!("CARGO_PKG_VERSION"), hub)
             .consume(&["evt.lander.landed", "evt.coordinator.decision"])
             .read_only(&["artifact", "log"])
+            .concurrent_reads("artifact", 16)
             // `units/deploy` still sends v2.
             .override_versions(&[2, 3])
             .ways(&[
@@ -2123,14 +2124,22 @@ impl Worker {
                 d.value["status"] == "pass" && leader.value["removed"] != true,
                 "no artifacts"
             );
-            return Ok(Reply::value(crate::log::artifact(
-                &self.lane.cfg.root,
-                &serde_json::from_value(leader.value.clone())?,
-                step.context("no path")?,
-                bytes,
-                local,
-                b["large"] == true,
-            )?));
+            let root = self.lane.cfg.root.clone();
+            let step = step.context("no path")?.to_owned();
+            let bytes = bytes.map(str::to_owned);
+            let large = b["large"] == true;
+            let value = tokio::task::spawn_blocking(move || {
+                crate::log::artifact(
+                    &root,
+                    &serde_json::from_value(leader.value)?,
+                    &step,
+                    bytes.as_deref(),
+                    local,
+                    large,
+                )
+            })
+            .await??;
+            return Ok(Reply::value(value));
         }
         let gone = || -> Result<Reply> {
             let issue = task_issue(&leader.value).context("log unavailable")?;
