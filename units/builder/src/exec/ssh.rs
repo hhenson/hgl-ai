@@ -1538,7 +1538,11 @@ pub async fn supervise(
 #[derive(Clone, PartialEq)]
 enum Orphan {
     /// Unrecorded `Ssh` (existing behavior): a remote shell PID.
-    Pid { pid: u32, runner_tmp: String },
+    Pid {
+        pid: u32,
+        runner_tmp: String,
+    },
+    StepScratch(String),
     /// Recorded `Ssh` (BUILD-19): killed via guarded command.
     Recorded {
         owner: OwnerMarker,
@@ -1555,6 +1559,11 @@ impl Orphan {
     /// Whether it may write outside each of the directories `others`, where tree could make
     /// a checkout.
     fn leaves(&self, others: &[String]) -> bool {
+        if let Self::StepScratch(path) = self {
+            return !others
+                .iter()
+                .any(|other| Path::new(path).starts_with(other));
+        }
         let Self::Recorded {
             roots: Some(roots), ..
         } = self
@@ -1567,6 +1576,9 @@ impl Orphan {
 
     /// Whether it may write in `dir`, or in any checkout for `None`.
     fn touches(&self, dir: Option<&str>) -> bool {
+        if let (Self::StepScratch(path), Some(dir)) = (self, dir) {
+            return Path::new(path).starts_with(dir) || Path::new(dir).starts_with(path);
+        }
         let (
             Self::Recorded {
                 roots: Some(roots),
@@ -1757,6 +1769,7 @@ pub struct ShellExecutor {
     orphans: Mutex<Vec<Orphan>>,
     /// The same for all processes that use this proxy root.
     journal: journal::Journal,
+    settling_orphans: Mutex<()>,
     /// Each remote command is over its time limit (tests).
     expired: AtomicBool,
     /// Bytes of artifacts one step may bring back.
@@ -1803,6 +1816,7 @@ impl ShellExecutor {
             kick: Arc::new(tokio::sync::Notify::new()),
             orphans: Mutex::new(Vec::new()),
             journal: Default::default(),
+            settling_orphans: Mutex::new(()),
             expired: Default::default(),
             recorded: None,
             waits: Default::default(),
@@ -1954,6 +1968,7 @@ impl ShellExecutor {
             kick: Arc::new(tokio::sync::Notify::new()),
             orphans: Mutex::new(Vec::new()),
             journal: Default::default(),
+            settling_orphans: Mutex::new(()),
             expired: Default::default(),
             recorded: None,
             waits: Default::default(),
@@ -2557,6 +2572,10 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
     /// End the orphans that `pick` takes. `Ok` is proof that they have ended.
     fn settle_those(&self, pick: impl Fn(&Orphan) -> bool) -> Result<(), HostError> {
         self.fence_windows_starts(None, Until::default())?;
+        let _settling = self
+            .settling_orphans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut unproven = None;
         // They stay listed while they are killed: a second caller must not read an
         // empty list. A command still running here is not among them.
@@ -2617,8 +2636,11 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         match orphan {
             Orphan::Pid { pid, runner_tmp } => {
                 self.exec_line(&self.dialect.kill_tree(*pid), SHORT)?;
-                self.clean_step_temp(runner_tmp)
+                // A cleanup error must never put a PID that may now be reused back in the queue.
+                self.clean_unrecorded_step(runner_tmp);
+                Ok(())
             }
+            Orphan::StepScratch(path) => self.remove(path),
             Orphan::Recorded {
                 owner,
                 nonce,
@@ -2630,10 +2652,30 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
                     _ => self.kill_recorded_nonce(*owner, nonce),
                 }?;
                 if let Some(path) = runner_tmp {
-                    self.clean_step_temp(path)?;
+                    self.remove_step_scratch(path)?;
                 }
                 Ok(())
             }
+        }
+    }
+
+    fn remove_step_scratch(&self, path: &str) -> Result<(), HostError> {
+        if self
+            .recorded
+            .as_ref()
+            .is_some_and(|rec| rec.superseded.load(Ordering::SeqCst))
+        {
+            return Err(HostError::Failed(
+                "the current remote owner must remove step scratch".into(),
+            ));
+        }
+        self.remove(path)
+    }
+
+    fn clean_unrecorded_step(&self, path: &str) {
+        if let Err(error) = self.remove(path) {
+            tracing::warn!(?error, "remote step scratch cleanup is pending");
+            self.orphans().push(Orphan::StepScratch(path.into()));
         }
     }
 
@@ -3076,7 +3118,8 @@ impl Executor for Ssh {
                 ..Default::default()
             })
         };
-        let runner_tmp = format!("{}/.step-runner-{nonce}", ws.tmp);
+        let runner_tmp = format!("{}/{}", ws.tmp, super::record::runner_name(&nonce));
+        step_roots.push(runner_tmp.clone());
         let mut tracked = recorded.as_ref().map(|(owner, nonce)| {
             self.track(
                 *owner,
@@ -3237,7 +3280,7 @@ impl Executor for Ssh {
                 if let (Some((owner, nonce)), Some(tracked)) = (&recorded, &mut tracked) {
                     match self
                         .kill_recorded_nonce(*owner, nonce)
-                        .and_then(|()| self.clean_step_temp(&runner_tmp))
+                        .and_then(|()| self.remove_step_scratch(&runner_tmp))
                     {
                         Ok(()) => tracked.ended(),
                         // It stays tracked: the checkout is not freed before it is gone.
@@ -3262,18 +3305,6 @@ impl Executor for Ssh {
             std::thread::sleep(Duration::from_millis(50));
         };
         r.ended = Some(chrono::Utc::now());
-        if ack.is_none() && killing.is_some() && !remote_killed {
-            // The pid came with the last output, after the session ended.
-            let p = pid.load(Ordering::SeqCst);
-            if p > 0 {
-                self.end_unrecorded_step(p, &runner_tmp);
-            }
-        }
-        if killing.is_none()
-            && let Some(tracked) = &mut tracked
-        {
-            tracked.answered(status);
-        }
         // Ask at once whether the session dropped, before the remote can come back. A stop
         // ends the question: the step is stopped, its command stays tracked, and nothing
         // is known of the connection.
@@ -3297,6 +3328,25 @@ impl Executor for Ssh {
             let left = wait_until.saturating_duration_since(Instant::now());
             done_rx.recv_timeout(left).is_err()
         });
+        // The PID can arrive while the stdout reader drains, even after ssh exits.
+        if !remote_killed {
+            if let Some(tracked) = &mut tracked {
+                if !output_open
+                    && killing.is_none()
+                    && status.is_some_and(|code| code < 128)
+                    && self.remove_step_scratch(&runner_tmp).is_ok()
+                {
+                    tracked.ended();
+                }
+            } else if killing.is_some() || status.is_none() || lost {
+                let p = pid.load(Ordering::SeqCst);
+                if p > 0 {
+                    self.end_unrecorded_step(p, &runner_tmp);
+                }
+            } else if !output_open {
+                self.clean_unrecorded_step(&runner_tmp);
+            }
+        }
         let cut_off = if output_open {
             format!(
                 "; its output was still open after {}s (waits.step_output)",
@@ -3344,13 +3394,6 @@ impl Executor for Ssh {
                 r.exit = Some(143);
             } else {
                 r.unreachable = true;
-            }
-            let p = pid.load(Ordering::SeqCst);
-            if p > 0 {
-                self.orphans().push(Orphan::Pid {
-                    pid: p,
-                    runner_tmp: runner_tmp.clone(),
-                });
             }
         } else if let Some(why) = remote_owner::parse_fenced(status, &tail) {
             r.error = Some(format!("remote ownership lost: {why}"));
@@ -3698,6 +3741,17 @@ impl Executor for Ssh {
                 // A power loss can leave a record empty or cut off. Its name still has the
                 // nonce, which names its Job Object or the processes that carry it.
                 let torn = parsed.is_none();
+                let runner_name = super::record::runner_name(stem);
+                let runner_tmp = parsed
+                    .as_ref()
+                    .filter(|record| record.what == "step")
+                    .and_then(|record| {
+                        record
+                            .roots
+                            .iter()
+                            .find(|path| Path::new(path).file_name() == Some(runner_name.as_ref()))
+                    })
+                    .cloned();
                 let container = match parsed {
                     Some(record) => record.container,
                     None if !crate::container::valid_nonce(stem) => {
@@ -3781,6 +3835,9 @@ impl Executor for Ssh {
                             owner,
                             &rec_path,
                         );
+                        if let Some(path) = runner_tmp {
+                            self.remove(&path)?;
+                        }
                         let _ = run("removing remote session record", rm, SHORT)?;
                     }
                     _ => {

@@ -111,11 +111,26 @@ fn remote_requires_healthy_commands_and_runs_checks_through_cap_in_the_given_tre
     std::os::unix::fs::symlink(kept.join("src"), home.join("registry/src")).unwrap();
     renew();
     assert_eq!(fs::read_dir(home.join("registry")).unwrap().count(), 1);
+    let runner_path = dir.join("build/runner-path");
+    let cap_wrapper = remote.join("observe-cap");
+    fs::write(
+        &cap_wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$TMPDIR\" > {} || exit 1\nexec {} \"$@\"\n",
+            Dialect::Posix.quote(runner_path.to_str().unwrap()),
+            Dialect::Posix.quote(&cap),
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(&cap_wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let ssh = ssh.with_cap(cap_wrapper.to_str().unwrap());
     let log = proxy.join("step.log");
     let step = StepSpec {
         name: "checks-units".into(),
         script: format!(
-            "echo '{{\"cap\":\"result\"}}' >&2\n{} units",
+            "printf '%s\\n' \"$TMPDIR\" > \"$HGL_AI_BUILD_DIR/recipe-path\"\n\
+             echo '{{\"cap\":\"result\"}}' >&2\n{} units",
             Dialect::Posix.quote(&checks)
         ),
         cwd: ".".into(),
@@ -140,13 +155,20 @@ fn remote_requires_healthy_commands_and_runs_checks_through_cap_in_the_given_tre
         fs::read_to_string(&log).unwrap()
     );
     assert_eq!(run.cap, Some(step.mem_bytes));
-    assert!(fs::read_dir(&ws.tmp).unwrap().all(|entry| {
-        !entry
-            .unwrap()
+    let runner = fs::read_to_string(runner_path).unwrap();
+    let runner = Path::new(runner.trim());
+    let scratch = Path::new(&ws.tmp).canonicalize().unwrap();
+    assert_eq!(runner.parent(), Some(scratch.as_path()));
+    assert!(
+        runner
             .file_name()
+            .unwrap()
             .to_string_lossy()
             .starts_with(".step-runner-")
-    }));
+    );
+    assert!(!runner.exists());
+    let recipe = fs::read_to_string(dir.join("build/recipe-path")).unwrap();
+    assert_eq!(Path::new(recipe.trim()).canonicalize().unwrap(), scratch);
     assert_eq!(
         fs::read_to_string(dir.join("build/checked")).unwrap(),
         "units\n"

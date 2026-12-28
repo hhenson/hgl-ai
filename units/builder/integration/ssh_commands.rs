@@ -427,9 +427,19 @@ fn a_step_whose_kill_fails_stays_tracked() {
     let ssh = remote.ssh(1);
     let settled = || ssh.settle(remote.place.to_str());
 
-    // Control: the kill works.
-    let (nonce, run) = remote.step(&ssh, |_, _, cancel| cancel.cancel());
+    // The runner scratch exists before cancellation and goes with the stopped command.
+    let scratch = |nonce: &str| {
+        remote
+            .place
+            .join("tmp")
+            .join(format!(".step-runner-{nonce}"))
+    };
+    let (nonce, run) = remote.step(&ssh, |nonce, _, cancel| {
+        assert!(scratch(nonce).is_dir());
+        cancel.cancel();
+    });
     assert!(run.stopped && !runs(&nonce), "{run:?}");
+    assert!(!scratch(&nonce).exists());
     settled().unwrap();
 
     remote.set("kill-fails", "all\n");
@@ -443,7 +453,7 @@ fn a_step_whose_kill_fails_stays_tracked() {
     assert_eq!(remote.kills(), 0);
     remote.unset("kill-fails");
     settled().unwrap();
-    assert!(!runs(&nonce));
+    assert!(!runs(&nonce) && !scratch(&nonce).exists());
 }
 
 #[test]

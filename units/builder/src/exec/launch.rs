@@ -192,7 +192,8 @@ pub struct Launch {
     config_dir: Option<PathBuf>,
     diagnostics: Option<PathBuf>,
     // Keep cap's scratch alive through the final sweep.
-    temp: Option<tempfile::TempDir>,
+    temp: Option<PathBuf>,
+    unrecorded_temp: Option<tempfile::TempDir>,
     pub(super) registration: Option<crate::driver::SliceRegistration>,
     /// Where the launcher has its cgroups and its records.
     places: Option<(PathBuf, PathBuf)>,
@@ -339,6 +340,7 @@ impl Launcher {
             config_dir: None,
             diagnostics: None,
             temp: None,
+            unrecorded_temp: None,
             registration: None,
             places: self.recorder.as_ref().and_then(|r| {
                 let cgroups = r.cgroups.clone()?;
@@ -618,8 +620,7 @@ impl Recorder {
     /// a former holder: without the proof that those need, it fences its roots, now and
     /// after a restart.
     fn release(&self, held: Held, ended: bool) {
-        if ended {
-            let _ = held.remove();
+        if ended && held.try_remove().is_ok() {
             return;
         }
         let dead = Arc::new(held.into_dead());
@@ -806,14 +807,24 @@ fn git_config(list: &[u8], network: bool) -> Option<Vec<u8>> {
 
 impl Launch {
     pub(super) fn step_temp(&mut self, scratch: &Path) -> io::Result<()> {
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 
-        self.temp = Some(
-            tempfile::Builder::new()
+        let scratch = scratch.canonicalize()?;
+        let path = if let Some((held, _)) = &mut self.recorded {
+            let path = scratch.join(super::record::runner_name(&held.record().nonce));
+            held.add_runner(&path)?;
+            std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+            path
+        } else {
+            let temp = tempfile::Builder::new()
                 .prefix(".step-runner-")
                 .permissions(std::fs::Permissions::from_mode(0o700))
-                .tempdir_in(scratch.canonicalize()?)?,
-        );
+                .tempdir_in(scratch)?;
+            let path = temp.path().to_owned();
+            self.unrecorded_temp = Some(temp);
+            path
+        };
+        self.temp = Some(path);
         Ok(())
     }
 
@@ -1064,9 +1075,9 @@ impl Launch {
         }
         if let Some(temp) = &self.temp {
             command
-                .env("TMPDIR", temp.path())
-                .env("TMP", temp.path())
-                .env("TEMP", temp.path());
+                .env("TMPDIR", temp)
+                .env("TMP", temp)
+                .env("TEMP", temp);
         }
         let mut gated = gate(&self.tag(&command));
         gated.stdin(Stdio::piped()).stdout(stdout);
@@ -1078,7 +1089,7 @@ impl Launch {
             let mut report = match &self.recorded {
                 Some((held, _)) => held.cap_report()?,
                 None => match &self.temp {
-                    Some(temp) => tempfile::tempfile_in(temp.path())?,
+                    Some(temp) => tempfile::tempfile_in(temp)?,
                     None => tempfile::tempfile()?,
                 },
             };

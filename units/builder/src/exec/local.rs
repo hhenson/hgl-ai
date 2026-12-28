@@ -1416,7 +1416,7 @@ impl HostOps for Local {
 /// Remove the directory `path` and everything below it. A test can leave directories
 /// their owner cannot change (hgl-ai#1594, hgl-ai#1707): this user's directories get
 /// those rights first, and no link is followed.
-fn remove_dir(path: &Path) -> Result<(), HostError> {
+pub(super) fn remove_dir(path: &Path) -> Result<(), HostError> {
     use std::os::unix::ffi::OsStrExt as _;
     let failed =
         |e: &dyn std::fmt::Display| HostError::Failed(format!("removing {}: {e}", path.display()));
