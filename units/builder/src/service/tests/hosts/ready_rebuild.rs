@@ -508,7 +508,7 @@ async fn a_fresh_build_of_the_work_and_the_link_of_a_borrower_meet_at_its_record
 async fn a_fresh_build_that_stopped_halfway_strands_no_ask() {
     for goes_on in [true, false] {
         let (f, mut old, run) = borrowed_here().await;
-        old["freshening"] = "stopped".into();
+        old["replaced"] = json!({"by":SECOND,"override":"stopped"});
         f.save(&old).await;
         assert!(!f.rebuild(&run).await.unwrap());
         if goes_on {
@@ -526,7 +526,6 @@ async fn a_fresh_build_that_stopped_halfway_strands_no_ask() {
         let own = f.now(id(&old)).await;
         assert_eq!(own["replaced"]["ready_run"], run["id"]);
         assert!(own["replaced"]["override"].is_null());
-        assert!(own["freshening"].is_null());
     }
 }
 
@@ -575,41 +574,6 @@ async fn a_linked_build_counts_only_as_the_proved_rebuild() {
     other["builder"] = MAC.into();
     f.fence(&other).await;
     assert!(named().await.is_err());
-}
-
-/// A link that also names a `fresh` is no fence for the asker: it names, makes and starts
-/// nothing, with a record of the successor or without one.
-#[tokio::test(start_paused = true)]
-async fn a_link_with_an_override_too_is_no_link_of_a_fence() {
-    for saved in [true, false] {
-        let f = Fenced::new(here).await;
-        let by = f.link().await;
-        let mut old = f.now(id(&f.old)).await;
-        let mut next = f.old.clone();
-        next["id"] = by.clone().into();
-        next["replaces"] = f.old["id"].clone();
-        next["status"] = "queued".into();
-        if saved {
-            f.save(&next).await;
-        }
-        f.site.worker.admit();
-        offer(&f.memory, LINUX, json!(["demo"]), 0).await;
-        old["replaced"]["override"] = "fresh".into();
-        f.save(&old).await;
-        assert!(f.rebuild(&f.run).await.unwrap());
-        assert_eq!(f.has(&by).await, saved);
-        assert!(f.site.worker.active.lock().unwrap().is_empty());
-        let worker = &f.site.worker;
-        let linked = worker.linked(f.site.h.as_ref(), &old).await;
-        assert!(linked.is_err());
-        let why = worker.stopped(f.site.h.as_ref(), &mut next).await.unwrap();
-        assert_eq!(why.as_deref(), Some(rebuild::UNPROVEN));
-        // The same without the override is the whole proof.
-        old["replaced"].as_object_mut().unwrap().remove("override");
-        f.save(&old).await;
-        let why = worker.stopped(f.site.h.as_ref(), &mut next).await.unwrap();
-        assert!(why.is_none());
-    }
 }
 
 /// The fence wins right after the retry has read a pass.
@@ -888,16 +852,26 @@ async fn a_fence_counts_for_a_plan_that_leaves_out_a_step_by_its_path() {
     }
 }
 
-/// Another build may answer the ask, and ends without a result. Nothing but its end tells
+/// Something else may answer the ask, and ends without a result. Nothing but its end tells
 /// the watcher, and it is no fence.
 #[tokio::test(start_paused = true)]
 async fn a_fence_outlasts_other_work_that_ends_without_a_result() {
-    for status in ["queued", "running"] {
+    for run in [true, false] {
         let f = Fenced::new(|_, _| {}).await;
-        let mut other = f.old.clone();
-        other["id"] = THIRD.into();
-        other["status"] = status.into();
-        f.save(&other).await;
+        let mut other = match run {
+            true => f.other_run("running"),
+            false => {
+                let mut other = f.old.clone();
+                other["id"] = THIRD.into();
+                other["status"] = "running".into();
+                other
+            }
+        };
+        let put = async |r: &Value| match run {
+            true => f.fence(r).await,
+            false => f.save(r).await,
+        };
+        put(&other).await;
         offer(&f.memory, LINUX, json!(["demo"]), 0).await;
         assert!(!f.rebuild(&f.run).await.unwrap());
         assert_eq!(f.now(id(&f.old)).await, f.old);
@@ -908,7 +882,7 @@ async fn a_fence_outlasts_other_work_that_ends_without_a_result() {
             // The watcher runs to its next wait.
             tokio::task::yield_now().await;
             other["status"] = "not-run".into();
-            f.save(&other).await;
+            put(&other).await;
             let mut rows = f.site.h.doc_watch(&key(id(&f.old))).await.unwrap();
             f.clock.advance(chrono::Duration::seconds(31));
             loop {
@@ -999,6 +973,12 @@ async fn a_fence_that_is_not_of_the_whole_release_replaces_nothing() {
         assert!(f.rebuild(&f.run).await.unwrap(), "{what}");
         assert_eq!(f.now(id(&f.old)).await, f.old, "{what}");
     }
+    for status in ["pass", "fail"] {
+        let f = Fenced::new(|_, _| {}).await;
+        f.fence(&f.other_run(status)).await;
+        assert!(f.rebuild(&f.run).await.unwrap(), "{status}");
+        assert_eq!(f.now(id(&f.old)).await, f.old, "{status}");
+    }
     // Work that is not of this unit.
     let f = Fenced::new(|_, _| {}).await;
     let (old, run) = borrower(&f);
@@ -1034,35 +1014,6 @@ async fn a_fence_counts_for_an_ask_that_the_kit_passed() {
         let (got, _) = tokio::join!(f.rebuild(&f.run), answer(&f.memory, LINUX));
         assert!(got.unwrap());
         assert_eq!(f.now(&by).await["asked"], f.old["asked"]);
-    }
-}
-
-/// The fence voids each run of its ask and build, whatever that one says or may still say, so
-/// none of them stands in the way of the rebuild. The result of another build does.
-#[tokio::test(start_paused = true)]
-async fn no_other_run_of_the_same_start_ends_or_delays_a_fence() {
-    for status in ["pass", "fail", "queued", "running", "not-run"] {
-        for told in [Value::Null, json!(true)] {
-            let f = Fenced::new(|_, _| {}).await;
-            let mut other = f.other_run(status);
-            other["published"] = told;
-            other["retry_of"] = "20261228-040000-6509cc".into();
-            f.fence(&other).await;
-            let by = f.link().await;
-            offer(&f.memory, LINUX, json!(["demo"]), 0).await;
-            let (got, _) = tokio::join!(f.rebuild(&f.run), answer(&f.memory, LINUX));
-            assert!(got.unwrap(), "{status}");
-            assert_eq!(f.now(&by).await["replaces"], f.old["id"], "{status}");
-        }
-    }
-    for status in ["pass", "fail"] {
-        let f = Fenced::new(|_, _| {}).await;
-        let mut other = f.old.clone();
-        other["id"] = THIRD.into();
-        other["status"] = status.into();
-        f.save(&other).await;
-        assert!(f.rebuild(&f.run).await.unwrap(), "{status}");
-        assert_eq!(f.now(id(&f.old)).await, f.old, "{status}");
     }
 }
 
@@ -1122,98 +1073,29 @@ async fn no_start_runs_a_linked_build_without_its_proof() {
     }
 }
 
-/// The asker follows a retry only through the rebuild that the pass names, so a retry needs the
-/// proof of that one, whoever asks for it.
-#[tokio::test(start_paused = true)]
-async fn a_retry_of_a_linked_build_starts_only_by_the_proof_of_that_one() {
-    for sender in ["bridge.host-a", "coordinator"] {
-        for (what, proved) in [
-            ("proved", true),
-            ("no pair", false),
-            ("no fence", false),
-            ("unrelated", false),
-            ("a circle", false),
-        ] {
-            let f = Fenced::new(here).await;
-            let by = f.link().await;
-            let mut next = f.old.clone();
-            next["id"] = by.clone().into();
-            next["replaces"] = f.old["id"].clone();
-            next["status"] = "not-run".into();
-            next["published"] = true.into();
-            next["steps"] = json!([]);
-            if what == "no pair" {
-                next.as_object_mut().unwrap().remove("ready_placement");
-            }
-            f.save(&next).await;
-            enable(&f.site);
-            f.site.worker.admit();
-            offer(&f.memory, LINUX, json!(["demo"]), 0).await;
-            // The second one is a retry of a retry.
-            let (h, worker) = (f.site.h.clone(), f.site.worker.clone());
-            let mut of = by.clone();
-            for n in 0..2 {
-                let mut again = either();
-                again.env.kind = "req.builder.again".into();
-                again.env.id = format!("again-{n}");
-                again.env.sender = sender.into();
-                again.body = json!({"id":of});
-                let reply = worker.request(h.clone(), &again).await.unwrap();
-                of = reply.value.unwrap()["id"].as_str().unwrap().to_owned();
-                let name = key(&of);
-                let (got, _) =
-                    tokio::join!(worker.place_accepted(&h, &name), answer(&f.memory, LINUX));
-                assert!(got.unwrap(), "{what}");
-                let mut row = f.now(&of).await;
-                assert_eq!(row["replaces"], f.old["id"]);
-                match what {
-                    "no fence" => {
-                        let mut other = f.run.clone();
-                        other["ready_rebuild"] = false.into();
-                        f.fence(&other).await;
-                    }
-                    "unrelated" => {
-                        row.as_object_mut().unwrap().remove("again_of");
-                    }
-                    "a circle" => row["again_of"] = of.clone().into(),
-                    _ => {}
-                }
-                f.save(&row).await;
-                let why = worker.stopped(h.as_ref(), &mut row).await.unwrap();
-                let wanted = (!proved).then_some(rebuild::UNPROVEN);
-                assert_eq!(why.as_deref(), wanted, "{what} {n} {sender}");
-                row["status"] = "not-run".into();
-                f.save(&row).await;
-            }
-        }
-    }
-}
-
-/// The note on the borrower comes first. A refusal or a start takes it back where the work was
-/// never replaced, and the fence goes on. Where only an answer was lost, nothing waits either.
+/// The mark on the borrower comes first. A refusal or a start takes it back where the work was
+/// never replaced, and the fence goes on. Where only the answer was lost, `fresh` stands.
 #[tokio::test(start_paused = true)]
 async fn a_fresh_build_that_is_refused_halfway_leaves_no_mark() {
-    for how in ["refused", "restart", "lost", "first lost", "first refused"] {
+    for how in ["refused", "restart", "lost"] {
         let (mut f, mut old, run) = borrowed_here().await;
         offer(&f.memory, LINUX, json!(["demo"]), 0).await;
         let (plain, source) = (f.site.h.clone(), key(id(&f.old)));
         match how {
             "restart" => {
-                old["freshening"] = "stopped".into();
+                old["replaced"] = json!({"by":SECOND,"override":"stopped"});
                 f.save(&old).await;
                 let next = Site::new(&f.memory, LINUX).await;
                 next.worker.reconcile_runs(next.h.clone()).await.unwrap();
                 offer(&f.memory, LINUX, json!(["demo"]), 0).await;
             }
             _ => {
-                let fault = if how.ends_with("lost") {
+                let fault = if how == "lost" {
                     Fault::Lost
                 } else {
                     Fault::Away
                 };
-                let first = how.starts_with("first");
-                let of = if first { key(id(&old)) } else { source };
-                f.site.h = Faulty::at(&plain, "put", &of, fault, 1);
+                f.site.h = Faulty::at(&plain, "put", &source, fault, 1);
                 let made = fresh(&f, id(&old)).await;
                 f.site.h = plain;
                 if how == "lost" {
@@ -1227,76 +1109,10 @@ async fn a_fresh_build_that_is_refused_halfway_leaves_no_mark() {
             }
         }
         for r in [&old, &f.old] {
-            let row = f.now(id(r)).await;
-            assert!(row["replaced"].is_null(), "{how}");
-            assert!(row["freshening"].is_null(), "{how}");
+            assert!(f.now(id(r)).await["replaced"].is_null(), "{how}");
         }
         let (got, _) = tokio::join!(f.rebuild(&run), answer(&f.memory, LINUX));
         assert!(got.unwrap(), "{how}");
         assert_eq!(f.now(id(&old)).await["replaced"]["ready_run"], run["id"]);
-    }
-}
-
-/// `replaced` is never cleared, and a tester that sees it keeps the verdict back for good. So
-/// it is there only once the work is replaced, whatever the next write does.
-#[tokio::test(start_paused = true)]
-async fn a_fresh_build_replaces_a_borrower_for_its_readers_only_with_the_work() {
-    for stands in [true, false] {
-        let (f, old, run) = borrowed_here().await;
-        offer(&f.memory, LINUX, json!(["demo"]), 0).await;
-        let gate = f.memory.gate(&format!("put:{}", key(id(&f.old))));
-        if !stands {
-            // It comes to the gate and is refused behind it.
-            f.memory.cut(&key(id(&f.old)), 0);
-        }
-        let reader = async {
-            gate.reached().await;
-            let row = f.now(id(&old)).await;
-            assert!(row["replaced"].is_null());
-            assert!(row["freshening"].is_string());
-            assert!(!f.rebuild(&run).await.unwrap());
-            gate.open();
-        };
-        let (made, ()) = tokio::join!(fresh(&f, id(&old)), reader);
-        assert_eq!(made.is_ok(), stands);
-        let row = f.now(id(&old)).await;
-        assert!(row["freshening"].is_null());
-        assert_eq!(row["replaced"].is_object(), stands);
-    }
-}
-
-/// A start finds the note after the work was replaced. The replacement gets its last ID
-/// first, as another build has taken the one that was saved.
-#[tokio::test(start_paused = true)]
-async fn a_start_makes_a_fresh_build_stand_for_the_borrower_too() {
-    for taken in [false, true] {
-        let (f, mut old, run) = borrowed_here().await;
-        offer(&f.memory, LINUX, json!(["demo"]), 0).await;
-        let mut next = f.old.clone();
-        next["id"] = SECOND.into();
-        next["replaces"] = f.old["id"].clone();
-        next["status"] = "queued".into();
-        let mut source = f.old.clone();
-        source["replaced"] = json!({"by":SECOND,"override":"stopped"});
-        source["replacement"] = next;
-        f.save(&source).await;
-        old["freshening"] = "stopped".into();
-        f.save(&old).await;
-        if taken {
-            let mut other = f.old.clone();
-            other["id"] = SECOND.into();
-            other["asked"]["request"]["env"]["id"] = "another".into();
-            f.save(&other).await;
-        }
-        let start = Site::new(&f.memory, LINUX).await;
-        start.worker.admit();
-        let _busy = start.worker.slots.acquire().await.unwrap();
-        start.worker.reconcile_runs(start.h.clone()).await.unwrap();
-        let by = f.now(id(&f.old)).await["replaced"]["by"].clone();
-        assert_eq!(by != SECOND, taken);
-        let row = f.now(id(&old)).await;
-        assert_eq!(row["replaced"], json!({"by":by,"override":"stopped"}));
-        assert!(row["freshening"].is_null());
-        assert!(f.rebuild(&run).await.unwrap());
     }
 }

@@ -26,20 +26,6 @@ pub(super) fn overridden(r: &Value) -> bool {
     r["replaced"].is_object() && r["replaced"]["ready_run"].is_null()
 }
 
-/// The fenced run for which `r` is replaced, for its own ask. A `fresh` names none, and a link
-/// that says both is no proof of either.
-fn fence_of(r: &Value) -> Option<&str> {
-    let link = &r["replaced"];
-    link["ready_run"]
-        .as_str()
-        .filter(|_| link["override"].is_null())
-}
-
-/// The rebuild that the link of the fenced pass `r` names.
-pub(super) fn rebuild_of(r: &Value) -> Option<&str> {
-    fence_of(r).and_then(|_| r["replaced"]["by"].as_str())
-}
-
 /// Why a build does not start that names a fenced pass without the proof for it.
 pub(super) const UNPROVEN: &str = "invalid Ready successor";
 
@@ -244,9 +230,7 @@ impl Worker {
 
     /// Whether `next` is the rebuild of the linked pass `old`, by the link and by the fence.
     async fn proves(&self, h: &dyn Hub, old: &Value, next: &Value) -> Result<bool> {
-        let Some(fence) = fence_of(old) else {
-            return Ok(false);
-        };
+        let fence = field(&old["replaced"], "ready_run")?;
         let Some(run) = h.doc_get(&format!("{RUNS}{fence}")).await? else {
             return Ok(false);
         };
@@ -257,8 +241,7 @@ impl Worker {
             && self.first_start(h, &run).await?)
     }
 
-    /// Whether the build `r` may start. One that replaces a linked pass is its rebuild or a
-    /// retry of that one, with the whole proof for the rebuild: the asker follows no other.
+    /// Whether the build `r` may start. One that a linked pass names needs the whole proof.
     pub(super) async fn may_replace(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
         let Some(old) = r["replaces"].as_str() else {
             return Ok(true);
@@ -267,25 +250,11 @@ impl Worker {
             return Ok(true);
         };
         let old = old.value;
-        if old["replaced"]["ready_run"].is_null() {
+        // A retry of that rebuild keeps what it replaces, under an ID of its own.
+        if !old["replaced"]["ready_run"].is_string() || old["replaced"]["by"] != r["id"] {
             return Ok(true);
         }
-        // A retry has an ID of its own, and leads back to the rebuild.
-        let (mut next, mut seen) = (r.clone(), BTreeSet::new());
-        while next["id"] != old["replaced"]["by"] {
-            let before = next["again_of"].as_str().map(str::to_owned);
-            let Some(before) = before.filter(|id| seen.insert(id.clone())) else {
-                return Ok(false);
-            };
-            let Some(d) = h.doc_get(&key(&before)).await? else {
-                return Ok(false);
-            };
-            if ["asked", "replaces"].iter().any(|k| next[k] != d.value[k]) {
-                return Ok(false);
-            }
-            next = d.value;
-        }
-        self.proves(h, &old, &next).await
+        self.proves(h, &old, r).await
     }
 
     /// Whether each attempt before the fenced `run` was at the same start and gave no result.
@@ -326,13 +295,10 @@ impl Worker {
             || !self.first_start(h, run).await?
             || pinned(h, &old["asked"]["request"]).await?
             || self.over(h, old).await?.is_some()
-            || !old["replaced"].is_null() && fence_of(old).is_none()
         {
             return Ok(Fence::Over);
         }
-        // Another build can answer the ask. No run of the tests on this one can any more: the
-        // fence voids the result of each, also where it came first.
-        let mut waits = match self.built_since(h, old, None).await? {
+        let mut waits = match self.answered(h, run, old).await? {
             Other::Given => return Ok(Fence::Over),
             Other::Pending => true,
             Other::None => false,
@@ -350,9 +316,11 @@ impl Worker {
             {
                 return Ok(Fence::Over);
             }
-            // A `fresh` of this build is about to replace the work. Where the work has a
-            // rebuild of its own by then, that `fresh` was refused.
-            waits |= old["freshening"].is_string() && source["replaced"].is_null();
+            // A `fresh` of this build says so here before it replaces the work. Where the
+            // work has a rebuild of its own by then, that `fresh` was refused.
+            waits |= overridden(old) && source["replaced"].is_null();
+        } else if overridden(old) {
+            return Ok(Fence::Over);
         }
         let original = field(&old["asked"]["request"]["body"], "id")?;
         if original != id && get(h, original).await?.value["asked"] != old["asked"] {
@@ -362,6 +330,23 @@ impl Worker {
             true => Fence::Waits,
             false => Fence::Stands,
         })
+    }
+
+    /// Whether the ask of `old` has another answer, or may get one: a run for this start of the
+    /// tests, or another build for it. A run that somebody asked for on its own answers that
+    /// request alone.
+    async fn answered(&self, h: &dyn Hub, run: &Value, old: &Value) -> Result<Other> {
+        let runs = self.runs.get_or_try_init(|| h.doc_hold(RUNS)).await?;
+        let runs = runs.newest().await?;
+        let others = runs.values().map(|d| &d.value).filter(|r| {
+            r["build"] == old["id"]
+                && r["id"] != run["id"]
+                && r["kind"] == "release"
+                && r["asked"]["request"].is_null()
+                && r["asked"]["event"]["build"] == old["id"]
+                && r["asked"]["event"]["ask"] == run["asked"]["event"]["ask"]
+        });
+        Ok(best(others).max(self.built_since(h, old, None).await?))
     }
 
     /// Whether another build has the ask of `old` now, but for the one that is to replace it.
@@ -410,7 +395,6 @@ impl Worker {
         if old["replaced"]["ready_run"].is_null() {
             let by = reserve(hub, old, run).await?;
             old["replaced"] = json!({"by":by,"ready_run":run["id"]});
-            old.as_object_mut().unwrap().remove("freshening");
             match hub.doc_update(&d.name, old.clone(), d.revision).await {
                 Ok(_) => {}
                 Err(HubError::Conflict { .. }) => return Ok(false),

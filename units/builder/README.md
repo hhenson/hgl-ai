@@ -718,9 +718,8 @@ checks eligibility again and writes its own start in place of that record.
 Another choice is made only once that host is not eligible. All of this survives
 a restart and a switch change. A stop, the end of its task or `end`, which any
 builder can do, ends it as not run. The event of that end is tried until it is
-sent. A retry of the coordinator that another build has answered with a result
-meanwhile ends without an event. Where the hub does not say whether it took the
-accepted record, the reply waits until it does.
+sent. A retry of the coordinator that another build has answered meanwhile ends
+without an event.
 
 An `again` that is delivered again keeps the time of its first delivery in
 `doc.builder.first-asked.<id>`, and so its build ID. A stop of the former build
@@ -741,17 +740,13 @@ When the tester fences an automatic release after its grace period, the
 original pass keeps its files. Its replacement link commits one rebuild ID, held
 before that. The fence ends that ask alone: work that it shares stands for the
 others. Only a fence of an automatic release run by the whole agreed plan
-counts, also of a retry of one, and with no other build that answers the ask.
-One that may still answer is waited for. No other run of the tests on the fenced
-build counts, with a result or without: the fence voids them. `fresh` of a build
-that has such a link is refused. `fresh` of the work that it shares keeps the link
-as the answer. `fresh` of a build that shares work first notes itself there in
-`freshening`, which holds up the fence and which no reader goes by. `replaced`
-follows once the work is replaced. If it is not, the refusal or the next start
-takes the note back. A linked rebuild starts only with the proof of its target,
-its asker, its pair and the fence, however it came into the queue. A retry of it
-needs the same proof, and `again_of` has to lead back to it. A link that also has
-an `override` proves nothing.
+counts, also of a retry of one, and with no other answer to the ask. Other work
+that may still answer is waited for. A run that somebody asked the tester for is
+no such work. `fresh` of a build that has such a link is refused. `fresh` of the
+work that it shares keeps the link as the answer. `fresh` of a build that shares
+work marks that build first. If the work is then not replaced, the refusal or the
+next start takes the mark back. A linked rebuild starts only with the proof of its
+target, its asker, its pair and the fence, however it came into the queue.
 Builders follow tester records from startup and retry missing successors
 at `look_retry` until a live pair can rebuild under the original request. A
 stop or the end of the task ends it. An ask that names a life of its task ends
