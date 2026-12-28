@@ -70,6 +70,11 @@ sends `note.test` once, as `test-RUN` with the original ask in
 `about.ask`, also after reuse,
 `again`, `fresh` or a restart. A run that did not run sends no note.
 
+Failed test notes carry redacted excerpts from available failed step logs.
+Set `HGL_AI_FAILURE_LOG_BYTES` in the tester service environment to change
+the total excerpt budget. The default is 24 KiB, and 0 omits excerpts. The
+message size limit can reduce the available budget.
+
 The result event of an `again` names the run that it retries in `retry_of`. If
 that run came from `fresh`, or retries one that did, `replaces` names the
 verdict that `fresh` put out of force. `note.test` has no `retry_of`, and has

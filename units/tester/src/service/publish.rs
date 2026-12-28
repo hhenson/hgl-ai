@@ -184,6 +184,19 @@ pub(super) async fn settle(worker: &Worker, h: &dyn Hub, r: &Value) -> Result<()
             mark(h, id, "sent_verdict").await?;
         }
         if let Some(asker) = &asker {
+            if body["status"] == "fail" && worker.owns(r) {
+                let lane = worker.lane.clone();
+                let run = r.clone();
+                let mut enriched = body.clone();
+                if let Ok(enriched) = tokio::task::spawn_blocking(move || {
+                    lane.attach_failure_logs(&run, &mut enriched);
+                    enriched
+                })
+                .await
+                {
+                    body = enriched;
+                }
+            }
             // Again, as the verdict can be from before a stop.
             if in_force::withheld(worker, h, r).await? {
                 return Ok(());

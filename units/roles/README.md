@@ -81,7 +81,7 @@ the message of what a wait ended names the value. All are durations but
 | `git_busy_tries` | `200` | 1 to 10000 | how often a Git program that another process has open for writing is started |
 | `diagnostic_bytes` | `300` | 100 to 2048 | the bytes that a message has at most of what Git said of a failure |
 | `turn_gib` | `16` | 2 to 512 | the memory limit of one turn in GiB, with all that it starts; cap counts it whole against `total_gib` of all caps on the host |
-| `clone_url` | none | an address with `{repo}` | where the forge has a repository, to read the context layers and records from; it holds no credential |
+| `clone_url` | `[tree] clone_url` in the same host file | an address with `{repo}` | where the forge has a repository, to read the context layers and records from; it holds no credential |
 | `record_repos` | none | a list of names | the repositories that `hgl-ai record` reads beside the turn's own |
 | `record_bytes` | `24576` | 1024 to 1048576 | the bytes that `hgl-ai record` prints at most of a file |
 | `record_answer` | `60s` | 5 s to 10 min | for the forge to give `hgl-ai record` its file |
@@ -1043,8 +1043,8 @@ prompt (#5108, `src/base.rs`): the core, the project's, the role's.
 `context.core` and `context.layers.ROLE` of `doc.rules` place the core's and the role's.
 ROLE is the `role` of the request, such as `implementor`. The project's is `AGENTS.md` in
 the task's repository. The role reads the rules itself, before `prepared`: a worker's run
-may not. `clone_url` of `[roles]` in the host file is the forge's address. The
-layers of one repository come with one fetch; a session that goes on looks at the tip first.
+may not. Roles uses `[roles] clone_url` or falls back to `[tree] clone_url` in the same host
+file. The layers of one repository come with one fetch. A session that goes on looks at the tip first.
 
 A new session has each layer at its commit in the request's `layers`, else at the tip of
 `main`. The prompt names the blob and not the commit, so that a landing which leaves a layer

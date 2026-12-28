@@ -1,7 +1,7 @@
 //! An architect's objection at a head goes back to the author, and a new
 //! sign-off request at that head names it (#6103).
 use super::super::landing::{
-    asked, give,
+    asked, give, push,
     restored::{kept, remake, unmark},
 };
 use super::disputes::{WORDS, answer, said, waits};
@@ -68,6 +68,123 @@ async fn reviewed() -> (Player, UnitToml, Ctx, Answering) {
     give(&ctx, &answer(&p, &asks(&p)[0], "review", NEON, "clean")).await;
     assert_eq!((requests(&p).len(), asked(&p).len()), (1, 0));
     (p, unit, ctx, answering)
+}
+
+#[tokio::test]
+async fn disputing_an_objection_keeps_the_review_that_is_out() {
+    for reorder in [false, true] {
+        let (mut p, unit, ctx, _) = setup_route(14, true, true).await;
+        upgrade(&p, 20);
+        let _a = p.answer_requests(&unit).await;
+        give(&ctx, &said(&p, "ready-1", HEAD, "Ready")).await;
+        let notes = asks(&p);
+        assert_eq!(notes.len(), 1);
+        let original = &notes[0];
+
+        give(&ctx, &objects(&p, "objection-1")).await;
+        assert_eq!(all(&p, "note.sendback").len(), 1);
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            if reorder {
+                r["review"]["rule"][0]["path"]
+                    .as_array_mut()
+                    .unwrap()
+                    .swap(0, 1);
+            }
+        })
+        .await;
+        let mut rules = changed(0);
+        rules.env.id = "rules-refreshed".into();
+        inject(&p, &mut rules);
+        give(&ctx, &rules).await;
+        assert_eq!(asks(&p).len(), 1);
+        give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
+        assert_eq!(
+            (asks(&p).len(), requests(&p).len()),
+            (1, 2),
+            "reorder={reorder}"
+        );
+
+        give(&ctx, &signs(&p, "signed")).await;
+        assert!(asked(&p).is_empty());
+        give(&ctx, &answer(&p, original, "review-1", NEON, "clean")).await;
+        assert_eq!((asks(&p).len(), asked(&p).len()), (1, 1));
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn a_dispute_replaces_a_review_the_new_policy_cannot_use() {
+    let (mut p, unit, ctx, _) = setup_route(14, true, true).await;
+    upgrade(&p, 20);
+    let _a = p.answer_requests(&unit).await;
+    give(&ctx, &said(&p, "ready-1", HEAD, "Ready")).await;
+    assert_eq!(asks(&p).len(), 1);
+    give(&ctx, &objects(&p, "objection-1")).await;
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["review"]["rule"][0]["path"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+    })
+    .await;
+    let mut rules = changed(0);
+    rules.env.id = "rules-require-sol".into();
+    inject(&p, &mut rules);
+    give(&ctx, &rules).await;
+    assert_eq!(asks(&p).len(), 1);
+
+    give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
+    assert_eq!(asks(&p).len(), 2);
+    assert_eq!(decisions(&p, "review")[1].body["binding"]["model"], SOL);
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_new_head_replaces_the_review_kept_during_an_objection() {
+    let (mut p, unit, ctx, _) = setup_route(14, true, true).await;
+    upgrade(&p, 20);
+    let _a = p.answer_requests(&unit).await;
+    give(&ctx, &said(&p, "ready-1", HEAD, "Ready")).await;
+    let notes = asks(&p);
+    assert_eq!(notes.len(), 1);
+    give(&ctx, &objects(&p, "objection-1")).await;
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+
+    push(&ctx, 50).await;
+    let notes = asks(&p);
+    assert_eq!(notes.len(), 2);
+    assert_eq!(
+        notes[1].env.about.as_ref().unwrap().head.as_deref(),
+        Some(NEXT)
+    );
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn findings_end_the_review_kept_during_an_objection() {
+    let (mut p, unit, ctx, _) = setup_route(14, true, true).await;
+    upgrade(&p, 20);
+    let _a = p.answer_requests(&unit).await;
+    give(&ctx, &said(&p, "ready-1", HEAD, "Ready")).await;
+    let notes = asks(&p);
+    assert_eq!(notes.len(), 1);
+    let objection = objects(&p, "objection-1");
+    give(&ctx, &objection).await;
+    remade(&p, objection.place.seq);
+    give(&ctx, &answer(&p, &notes[0], "finding", NEON, "findings")).await;
+    assert_eq!(asks(&p).len(), 1);
+
+    give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
+    let backs = all(&p, "note.sendback");
+    assert_eq!((backs.len(), asks(&p).len()), (2, 1));
+    assert!(text(&backs[1]).contains("review findings"));
+
+    give(&ctx, &said(&p, "ready-3", HEAD, WORDS)).await;
+    assert_eq!(asks(&p).len(), 2);
+    assert!(asked(&p).is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
 #[tokio::test]
