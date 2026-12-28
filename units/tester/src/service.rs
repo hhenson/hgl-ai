@@ -769,7 +769,7 @@ impl Worker {
                     if let Err(e) = self.retire_return(id) {
                         tracing::warn!(%id, %e, "could not retire former queue return");
                     }
-                    if task(r).is_some() {
+                    if task(r).is_some() || self.left_behind(r) {
                         self.schedule_cleanup(&h, id);
                     }
                 }
@@ -1805,10 +1805,7 @@ impl Worker {
         let prune = task(&r).is_none() && r["status"] == "pass" && r["taking"] == true;
         announce(self, h, r).await?;
         if prune {
-            let logs = self.lane.cfg.root.join("logs");
-            if std::fs::write(logs.join(id).join("published"), b"").is_ok() {
-                lane::prune_logs(&self.lane.cfg.root, 100);
-            }
+            let _ = lane::age_out(&self.lane.cfg.root, id);
         }
         Ok(())
     }
@@ -1817,6 +1814,21 @@ impl Worker {
             && r["claims"]
                 .as_array()
                 .is_some_and(|rows| rows.iter().any(|row| self.owns(row)))
+    }
+
+    /// A run outside a task that another host took over and passed. Its result is sent,
+    /// so what an earlier attempt left here is no longer evidence.
+    fn superseded(&self, r: &Value) -> bool {
+        self.former(r) && task(r).is_none() && r["published"] == true && r["status"] == "pass"
+    }
+
+    /// Whether this host still runs such a run, or has output of it that cannot age out.
+    fn left_behind(&self, r: &Value) -> bool {
+        self.superseded(r)
+            && field(r, "id").is_ok_and(|id| {
+                self.active.lock().unwrap().contains_key(id)
+                    || lane::unmarked(&self.lane.cfg.root, id)
+            })
     }
 
     // Keep one retry loop per run across watch reconnects. A failed removal
@@ -1879,6 +1891,21 @@ impl Worker {
             let name = t.to_string();
             self.remove_local(t, vec![id.into()]).await?;
             self.intake.lock().await.forget(&name, id);
+        } else if self.left_behind(r) {
+            let id = field(r, "id")?.to_owned();
+            self.stop_local(&id).await;
+            let held = self.root_cleanup.clone().lock_owned().await;
+            ensure!(!self.lane.launcher.fenced(), RECOVERY);
+            let root = self.lane.cfg.root.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let _held = held;
+                // The job can have ended before it made any output.
+                if lane::unmarked(&root, &id) {
+                    lane::age_out(&root, &id)?;
+                }
+                Ok(())
+            })
+            .await??;
         }
         Ok(())
     }

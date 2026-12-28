@@ -2555,6 +2555,25 @@ mod tests {
         );
     }
 
+    /// hgl-ai#5971: only the default gives way to the memory budget.
+    #[test]
+    fn an_explicit_count_is_never_lowered_to_the_memory_budget() {
+        const TWO: &str = "memory_per_job_mib=512\njob_budget_mib=1024";
+        let mut rules = Rules::of(0);
+        assert_eq!(rules.jobs_for(&step(TWO), 16), Ok(2));
+        // The recipe's own check refuses these two earlier.
+        let (mut new, mut old) = (step(TWO), step(TWO));
+        new.jobs = Some(8);
+        old.min_jobs = Some(8);
+        for work in [new, old] {
+            let refused = rules.jobs_for(&work, 16).unwrap_err();
+            assert!(refused.contains("requests 8 jobs"), "{refused}");
+        }
+        let work = step(TWO);
+        rules.jobs_by_step = std::collections::BTreeMap::from([(work.name.clone(), 8)]).into();
+        assert!(rules.jobs_for(&work, 16).is_err());
+    }
+
     #[test]
     fn eight_jobs_wait_when_free_memory_would_only_cover_three() {
         const G: u64 = 1 << 30;
