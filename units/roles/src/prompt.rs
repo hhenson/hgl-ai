@@ -1299,6 +1299,8 @@ mod tests {
             "without waiting",
             "Before each Ready",
             "cargo test --locked -p PACKAGE",
+            "Where the project calls for a selection",
+            "--test PROGRAM",
             "list checks",
             "cases the issue names",
             "still hand in",
