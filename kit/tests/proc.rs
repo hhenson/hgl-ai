@@ -120,6 +120,34 @@ fn seen(pid: i32) -> String {
     format!("{pid}: lookup {lookup}, group {group:?}")
 }
 
+/// A child that runs until its stdin closes.
+fn running_cat() -> std::process::Child {
+    std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// End a [`running_cat`] and wait until it has ended. It is left to be collected by the
+/// caller.
+fn end_uncollected(child: &mut std::process::Child) {
+    drop(child.stdin.take());
+    loop {
+        // SAFETY: a zeroed siginfo_t is valid and waitid only writes it.
+        let ended = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let flags = libc::WEXITED | libc::WNOWAIT;
+            libc::waitid(libc::P_PID, child.id(), &mut info, flags)
+        };
+        if ended == 0 {
+            return;
+        }
+        // Only a signal that interrupted the wait makes it again.
+        let e = std::io::Error::last_os_error();
+        assert_eq!(e.kind(), std::io::ErrorKind::Interrupted, "{e}");
+    }
+}
+
 const PARENT: &str = "KIT_PROC_PARENT";
 
 /// Not a test: with [`PARENT`] set, the parent of a `cat`, which it ends on the first line
@@ -131,21 +159,10 @@ fn parent_that_collects_late() {
         return;
     }
     let mut told = std::io::stdin().lines();
-    let mut child = std::process::Command::new("cat")
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = running_cat();
     tell_test(&child.id().to_string());
     told.next();
-    drop(child.stdin.take());
-    // SAFETY: a zeroed siginfo_t is valid and waitid only writes it; WNOWAIT leaves the
-    // child to be collected below.
-    let ended = unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        let flags = libc::WEXITED | libc::WNOWAIT;
-        libc::waitid(libc::P_PID, child.id(), &mut info, flags)
-    };
-    assert_eq!(ended, 0);
+    end_uncollected(&mut child);
     tell_test("ended");
     told.next();
     child.wait().unwrap();
@@ -194,21 +211,10 @@ fn one_that_another_process_has_not_collected_is_not_alive() {
 /// until then (hgl-ai#3479).
 #[test]
 fn one_that_ended_and_is_not_collected_is_not_alive() {
-    let mut child = std::process::Command::new("cat")
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = running_cat();
     let pid = i32::try_from(child.id()).unwrap();
     assert!(alive(pid));
-    drop(child.stdin.take());
-    // SAFETY: a zeroed siginfo_t is valid and waitid only writes it; WNOWAIT leaves the
-    // child to be collected below.
-    let ended = unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        let flags = libc::WEXITED | libc::WNOWAIT;
-        libc::waitid(libc::P_PID, child.id(), &mut info, flags)
-    };
-    assert_eq!(ended, 0);
+    end_uncollected(&mut child);
     // SAFETY: signal 0 checks existence only.
     assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
     assert!(!alive(pid));
@@ -225,10 +231,7 @@ fn one_that_ended_and_is_not_collected_is_not_alive() {
 #[test]
 fn a_denied_lookup_is_not_an_ended_process() {
     use hgl_ai_kit::adaptor::proc::testing::lookup;
-    let mut child = std::process::Command::new("cat")
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = running_cat();
     let pid = i32::try_from(child.id()).unwrap();
     // Under the single-user Seatbelt profile the lookup says `denied` of every process: what
     // it says is then no part of the test, which goes by the other calls alone.
@@ -242,19 +245,7 @@ fn a_denied_lookup_is_not_an_ended_process() {
     assert!(unseen(
         i32::try_from(std::os::unix::process::parent_id()).unwrap()
     ));
-    drop(child.stdin.take());
-    // SAFETY: a zeroed siginfo_t is valid and waitid only writes it; WNOWAIT leaves the
-    // child to be collected below.
-    let ended = unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        libc::waitid(
-            libc::P_PID,
-            child.id(),
-            &mut info,
-            libc::WEXITED | libc::WNOWAIT,
-        )
-    };
-    assert_eq!(ended, 0);
+    end_uncollected(&mut child);
     says("zombie");
     assert!(!unseen(pid) && !alive(pid));
     child.wait().unwrap();
