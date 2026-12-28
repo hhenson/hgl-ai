@@ -23,7 +23,17 @@ pub(crate) struct Batch {
     pub tip: String,
     pub tree: String,
     pub members: Vec<Member>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<Vec<GatePass>>,
     pub evidence: Bounds,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GatePass {
+    pub unit: String,
+    pub platform: String,
+    pub build: u64,
+    pub verdict: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,7 +66,7 @@ impl Mark {
                 );
                 Ok(Self::Single(serde_json::from_value(value)?))
             }
-            Some(2) => Ok(Self::Train(Train::read(value)?)),
+            Some(2 | 4) => Ok(Self::Train(Train::read(value)?)),
             _ => anyhow::bail!("unknown landing attempt version"),
         }
     }
@@ -65,15 +75,24 @@ impl Mark {
 impl Train {
     pub(crate) fn message(&self) -> Result<String> {
         let value = serde_json::to_value(self)?;
-        Self::read(value.clone())?;
+        ensure!(Self::read(value.clone())? == *self, "wrong gate version");
         Ok(format!("{TITLE}\n\n{value}\n"))
     }
 
-    pub(crate) fn read(value: Value) -> Result<Self> {
-        ensure!(
-            schema::accepts("landing-attempt.v2", &value),
-            "invalid train mark"
-        );
+    pub(crate) fn read(mut value: Value) -> Result<Self> {
+        let (schema, minimum) = match value["v"].as_u64() {
+            Some(2) => ("landing-attempt.v2", 2),
+            Some(4) => ("landing-attempt.v4", 1),
+            _ => anyhow::bail!("unknown train version"),
+        };
+        ensure!(schema::accepts(schema, &value), "invalid train mark");
+        // An unknown v2 extension cannot turn a repository gate into a unit gate.
+        if value["v"] == 2 {
+            value["land"]
+                .as_object_mut()
+                .context("missing train")?
+                .remove("gate");
+        }
         let train: Self = serde_json::from_value(value)?;
         let land = &train.land;
         let mut prs = BTreeSet::new();
@@ -83,8 +102,8 @@ impl Train {
             "duplicate train merge"
         );
         ensure!(
-            land.members.len() >= 2 && land.members.iter().all(|m| prs.insert(m.pr)),
-            "a train needs at least two distinct pull requests and no repeats"
+            land.members.len() >= minimum && land.members.iter().all(|m| prs.insert(m.pr)),
+            "a train needs at least {minimum} pull requests and no repeats"
         );
         ensure!(
             land.members.last().is_some_and(|m| m.merge == land.tip),
@@ -97,7 +116,57 @@ impl Train {
                 .any(|b| b.stream == "EVT" && b.subject == "evt.roles.receipt"),
             "the train binds no receipt events"
         );
+        if let Some(gate) = &land.gate {
+            train.check_gate(gate)?;
+        }
         Ok(train)
+    }
+
+    pub(crate) fn visit_bound(&self) -> Result<&Bound> {
+        let mut bounds = self
+            .land
+            .evidence
+            .hub
+            .iter()
+            .filter(|b| b.stream == "EVT" && b.subject == "evt.forge.pr");
+        let bound = bounds.next().context("train lacks the Forge event bound")?;
+        ensure!(bounds.next().is_none(), "ambiguous Forge event bound");
+        Ok(bound)
+    }
+
+    // The accepted mark is all renewal may have. Never combine places from
+    // different histories or accept a place beyond the saved subject bound.
+    fn check_gate(&self, gate: &[GatePass]) -> Result<()> {
+        let created = self.visit_bound()?.created;
+        let events = self.land.evidence.hub.iter().filter(|b| b.stream == "EVT");
+        let (mut builds, mut verdicts) = (0, 0);
+        for bound in events {
+            ensure!(bound.created == created, "different event streams");
+            match bound.subject.as_str() {
+                "evt.builder.built" => builds = builds.max(bound.after),
+                "evt.tester.verdict" => verdicts = verdicts.max(bound.after),
+                _ => {}
+            }
+        }
+        let mut pairs = BTreeSet::new();
+        let mut places = BTreeSet::new();
+        for pass in gate {
+            ensure!(
+                pairs.insert((&pass.unit, &pass.platform)),
+                "duplicate train target"
+            );
+            ensure!(
+                pass.build < pass.verdict
+                    && places.insert(pass.build)
+                    && places.insert(pass.verdict),
+                "repeated or unordered gate evidence"
+            );
+            ensure!(
+                pass.build <= builds && pass.verdict <= verdicts,
+                "unbound gate evidence"
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn steps(&self) -> impl Iterator<Item = (&str, &Member)> {

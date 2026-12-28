@@ -792,7 +792,14 @@ For two or more members, one v2 mark binds the earliest bound per hub
 subject and each member's Forge answer. A single push advances the mark
 and moves main from the published base to the tip. One member uses v1.
 
-Recovery reads both mark versions. A saved train uses the final PR as
+Recovery also reads accepted v4 rules trains, including a train of one
+(#6506). Check the gate pairs and event places against the mark's bounds.
+When renewing from Git, use each merge's own first-parent changes and
+the platforms in the accepted gate. A wide proof alone announces no
+change to a unit. A v4 member always carries the remaining suffix when
+there are later members. Dispatch still writes v1 and v2.
+
+A saved train uses the final PR as
 its active queue entry and pins the earlier asks with their reviews.
 Until publication finishes, the dispatch must match the pinned gate.
 If either half is lost, queue renewal checks the whole mark in Git.

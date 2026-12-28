@@ -11,18 +11,30 @@ pub(crate) fn landed_id(repo: &str, pr: u64, merge: &str) -> String {
     format!("merged-{}", &digest[..24])
 }
 
-pub(super) fn visit_bound(train: &attempt::Train) -> Result<&attempt::Bound> {
-    let mut bounds = train
-        .land
-        .evidence
-        .hub
-        .iter()
-        .filter(|b| b.stream == "EVT" && b.subject == "evt.forge.pr");
-    let Some(bound) = bounds.next() else {
-        anyhow::bail!("train lacks the Forge event bound")
+/// Only a member that changed a deployable unit announces it. Wide proofs
+/// also name untouched units. Read platforms from the push, never today's settings.
+pub(super) fn changed(
+    train: &attempt::Train,
+    files: &std::collections::BTreeSet<String>,
+) -> Result<Option<Vec<super::GateUnit>>> {
+    let Some(gate) = &train.land.gate else {
+        return Ok(None);
     };
-    ensure!(bounds.next().is_none(), "ambiguous Forge event bound");
-    Ok(bound)
+    let units = crate::plan::units(files);
+    ensure!(units.len() <= 1, "multiple units in a train member");
+    units
+        .into_iter()
+        .map(|unit| {
+            let platforms: Vec<_> = gate
+                .iter()
+                .filter(|p| p.unit == unit)
+                .map(|p| p.platform.clone())
+                .collect();
+            ensure!(!platforms.is_empty(), "changed unit absent from train gate");
+            Ok(super::GateUnit { unit, platforms })
+        })
+        .collect::<Result<_>>()
+        .map(Some)
 }
 
 /// The identity comes from the atomic mark. The entry and task must
@@ -32,7 +44,7 @@ pub(super) fn remaining<'a>(
     index: usize,
     entries: impl Iterator<Item = (Option<u64>, Option<&'a str>)>,
 ) -> Result<Value> {
-    let bound = visit_bound(train)?;
+    let bound = train.visit_bound()?;
     let suffix = &train.land.members[index + 1..];
     let mut members = Vec::new();
     for (member, (issue, request)) in suffix.iter().zip(entries) {
@@ -175,6 +187,45 @@ mod tests {
         review_judge::{Judgement, Taken},
     };
     use hgl_ai_kit::{Message, Place, Time};
+
+    #[test]
+    fn replay_uses_each_members_change_and_the_original_visit_bound() -> Result<()> {
+        let mut mark: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/lander/landing-attempt.v4.examples/ok/units.json"
+        ))?;
+        mark["land"]["evidence"]["hub"][6]["after"] = json!(4090);
+        let train = attempt::Train::read(mark)?;
+        let files =
+            |paths: &[&str]| changed(&train, &paths.iter().map(|s| s.to_string()).collect());
+        assert_eq!(
+            json!(files(&["units/alpha/code"])?),
+            json!([{"unit":"alpha","platforms":["linux-x86_64","macos-arm64"]}])
+        );
+        assert_eq!(
+            json!(files(&["units/bravo/code"])?),
+            json!([{"unit":"bravo","platforms":["linux-x86_64"]}])
+        );
+        for paths in [
+            &["kit/Cargo.lock", "units/alpha/Cargo.lock"][..],
+            &["contracts/schema"],
+            &["README"],
+            &[],
+        ] {
+            assert_eq!(files(paths)?, Some(vec![]));
+        }
+        assert!(files(&["units/missing/code"]).is_err());
+        assert!(files(&["units/alpha/code", "units/bravo/code"]).is_err());
+        let later = remaining(&train, 0, [(Some(9), Some("ask-14"))].into_iter())?;
+        assert_eq!(
+            later,
+            json!({
+                "created":"2026-12-20T04:15:30.123456789Z","after":4090,
+                "members":[{"pr":14,"head":"d".repeat(40),"merge_commit":"e".repeat(40),
+                    "issue":9,"request":"ask-14"}]
+            })
+        );
+        Ok(())
+    }
 
     /// The record of a request with a repository and an ID of the greatest length.
     #[test]
