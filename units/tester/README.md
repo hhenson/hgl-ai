@@ -622,22 +622,29 @@ available, or the earlier request holding it up.
 
 ## The processor share of the steps
 
-`cpu_weight` in `[tester]` of the host file (1 to 10000, default 100) is how much of busy
-processors the steps get (hgl-ai#6635). Nothing is counted, reserved or queued by it, and
-processors that nobody else wants go to the steps whatever it is.
+`cpu_weight` in `[tester]` of the host file (1 to 10000, default 100) is the weight of the
+steps where processors are contended (hgl-ai#6635). It is a share and no limit: tests still
+slow a build that wants the same processors, and get those that nobody else wants. Nothing is
+counted, reserved or queued by it.
 
 - On Linux all steps are below one slice, `app-hgl_ai_tester_<records>.slice`, or inside the
   slice that the tester itself is in (`HGL_AI_SLICE`). The slice has that CPU weight, so ten
-  steps weigh as much as one against the builder's slice, which has systemd's default of 100.
+  steps weigh as much as one. A weight counts only against what is beside it in the same
+  parent: against the builder's slice, with systemd's default of 100, where both are
+  directly in `app.slice`. If the tester is in a slice of its own, that one's weight
+  decides there, and `cpu_weight` only against what else is inside.
   Each step keeps its own scope in there, with its memory limit and its cleanup.
+- If the name of the slice that the tester is in is too long for one below it, the steps stay
+  in that slice, the setting has no effect, and `health` warns.
 - The running service gives the slice a changed weight, which holds at once for the steps that
   run. It reads the file at least each `rules_retry_seconds`. The weight is a runtime
   property (`systemctl --user set-property --runtime`): the slice keeps it through a restart
   of the tester.
 - macOS has no groups with a weight, nor has a Linux host where cap makes no scopes. There
   each step gets a nice value from the setting when it starts: 0 for 100 or more, 3 for 50,
-  10 for 10, 19 for 1. It counts for each process, so many steps still weigh more than
-  one, and a change holds for the steps that start after it.
+  10 for 10, 19 for 1. A tester that has a higher one itself passes that on, as only root may
+  go below. It counts for each process, so many steps still weigh more than one, and a
+  change holds for the steps that start after it.
 - On Windows the setting has no effect.
 
 The check `steps' CPU weight` of `health` shows what is in force. Where the weight cannot be

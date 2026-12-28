@@ -400,8 +400,7 @@ impl Shown {
             .into_iter()
             .flat_map(|all| all.values())
             .filter(|g| g["profile"] == login && g["runtime"] == binding["runtime"])
-            .filter(|g| g["model"] == *model)
-            .flat_map(|g| bindings::list(g, "limits"))
+            .flat_map(|g| limits_on(g, model))
             .collect();
         let ours = |row: &Value| row["scope"] == "all" || row["scope"] == *model;
         let of_bucket = |b: &Value| {
@@ -555,12 +554,30 @@ impl Seen {
         }
         let left = Left { found, now };
         let model = &binding["model"];
-        for guard in guards.iter().filter(|g| g["model"] == *model) {
-            let most = guard["max_age_s"].as_i64().unwrap_or(0);
-            if old(observed, most) || old(collected, most) {
-                return stale();
-            }
-            left.within(guard, task)?;
+        let (own, others): (Vec<&Value>, Vec<&Value>) =
+            guards.into_iter().partition(|g| g["model"] == *model);
+        let others: Vec<_> = others
+            .into_iter()
+            .filter(|g| limits_on(g, model).next().is_some())
+            .collect();
+        // The model's own guard says how old its figures may be. Without one,
+        // the guards whose limits of all models it is under do.
+        let aged = if own.is_empty() { &others } else { &own };
+        let most = aged
+            .iter()
+            .map(|g| g["max_age_s"].as_i64().unwrap_or(0))
+            .min();
+        if most.is_some_and(|most| old(observed, most) || old(collected, most)) {
+            return stale();
+        }
+        for guard in &own {
+            left.within(guard, model, waives(guard, task))?;
+        }
+        // A waiver is for its guard's model. There it sets aside also the
+        // stops of other guards, whose own waivers do nothing for this model.
+        let waived = own.iter().any(|g| waives(g, task));
+        for guard in &others {
+            left.within(guard, model, waived)?;
         }
         left.any(model)?;
         Ok(fingerprint_of(found))
@@ -610,6 +627,26 @@ fn text(value: &Value) -> &str {
     value.as_str().unwrap_or("nothing")
 }
 
+/// The limits of a login's guard that `model` is under: each one of the model's
+/// own guard, and of another model's those of all models.
+fn limits_on<'a>(guard: &'a Value, model: &'a Value) -> impl Iterator<Item = &'a Value> {
+    let own = guard["model"] == *model;
+    bindings::list(guard, "limits")
+        .iter()
+        .filter(move |l| own || l["scope"] == "all")
+}
+
+/// Whether an owner's waiver of the guard is for the task.
+fn waives(guard: &Value, task: &Value) -> bool {
+    let repo = |v: &Value| v["repo"].as_str().map(str::to_ascii_lowercase);
+    bindings::list(guard, "waivers").iter().any(|w| {
+        w["account"] == guard["account"]
+            && !task.is_null()
+            && w["task"]["issue"] == task["issue"]
+            && repo(&w["task"]) == repo(task)
+    })
+}
+
 /// What a reading says is left. The windows and their stops are the rules'.
 struct Left<'a> {
     found: &'a Value,
@@ -651,17 +688,10 @@ impl Left<'_> {
         )))
     }
 
-    /// The windows that a guard names. An owner's waiver for the task sets
-    /// aside the guard's own stops, and never a spent window.
-    fn within(&self, guard: &Value, task: &Value) -> Result<(), Bar> {
-        let repo = |v: &Value| v["repo"].as_str().map(str::to_ascii_lowercase);
-        let waived = bindings::list(guard, "waivers").iter().any(|w| {
-            w["account"] == guard["account"]
-                && !task.is_null()
-                && w["task"]["issue"] == task["issue"]
-                && repo(&w["task"]) == repo(task)
-        });
-        for limit in bindings::list(guard, "limits") {
+    /// The windows that a guard names for `model`. An owner's waiver for the
+    /// task sets aside the stops, and never a spent window.
+    fn within(&self, guard: &Value, model: &Value, waived: bool) -> Result<(), Bar> {
+        for limit in limits_on(guard, model) {
             self.exhausted(&limit["scope"])?;
             let mut named = bindings::list(self.found, "buckets")
                 .iter()

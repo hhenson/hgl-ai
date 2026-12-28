@@ -1,6 +1,8 @@
 //! The processor share of the steps (hgl-ai#6635). Where cap makes scopes, all steps of this
 //! tester are below one slice, whose CPU weight is `cpu_weight` however many run. Elsewhere,
 //! as on macOS, no group has a weight: each step starts with a nice value for it.
+#[cfg(target_os = "linux")]
+use hgl_ai_kit::slice_record::valid_slice;
 use sha2::{Digest as _, Sha256};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -15,6 +17,9 @@ type Setter = Box<dyn Fn(&str, u32) -> io::Result<()> + Send + Sync>;
 
 pub struct Share {
     slice: Option<String>,
+    /// Cap makes scopes, but the name of the slice that the tester is in leaves no room for
+    /// one below it. The steps stay in that one: its limits hold for them.
+    no_room: bool,
     set: Setter,
     now: Mutex<Now>,
 }
@@ -38,12 +43,20 @@ impl Share {
     pub fn of(dir: &Path, scopes: bool) -> Self {
         let outer = std::env::var(SLICE_ENV).ok();
         let slice = scopes.then(|| slice_name(dir, outer.as_deref())).flatten();
-        Self::with(slice, Box::new(set_property))
+        let no_room = scopes && slice.is_none();
+        if no_room {
+            tracing::warn!("{NO_ROOM}, so cpu_weight has no effect");
+        }
+        Self {
+            no_room,
+            ..Self::with(slice, Box::new(set_property))
+        }
     }
 
     fn with(slice: Option<String>, set: Setter) -> Self {
         Self {
             slice,
+            no_room: false,
             set,
             now: Mutex::default(),
         }
@@ -80,7 +93,32 @@ impl Share {
                 }
             }
         };
-        *self.now.lock().unwrap_or_else(PoisonError::into_inner) = now;
+        self.keep(now);
+    }
+
+    /// The nice value for a new step by this weight. None where the steps have a slice.
+    pub(super) fn nice(&self, weight: u32) -> Option<i32> {
+        (self.slice.is_none() && !self.no_room).then(|| nice(weight))
+    }
+
+    /// Give the process `pid`, a child that has started nothing yet, this nice value, which
+    /// all that it starts then has too. One that is as low already stays as it is, as only
+    /// root may raise it. A failure keeps no step from running.
+    pub(super) fn lower(&self, pid: u32, nice: i32) {
+        let before = self.now();
+        let failed = match nice > own_nice() {
+            true => set_nice(pid, nice).err().map(|e| e.to_string()),
+            false => None,
+        };
+        if let Some(why) = &failed
+            && before.failed.as_ref() != Some(why)
+        {
+            tracing::warn!(nice, %why, "a step keeps the priority of the tester");
+        }
+        self.keep(Now {
+            weight: None,
+            failed,
+        });
     }
 
     /// How the steps share the processors, for those who ask the running service.
@@ -88,14 +126,28 @@ impl Share {
     pub(crate) fn check(&self, weight: u32) -> hgl_ai_kit::Check {
         use hgl_ai_kit::Check;
         const NAME: &str = "steps' CPU weight";
+        if self.no_room {
+            return Check::warn(
+                NAME,
+                format!("{weight} has no effect: {NO_ROOM}"),
+                "start the tester in a slice with a shorter name",
+            );
+        }
+        let now = self.now();
         let Some(slice) = &self.slice else {
-            let nice = nice(weight);
+            if let Some(why) = now.failed {
+                return Check::warn(
+                    NAME,
+                    format!("{weight}: the last step kept the tester's priority: {why}"),
+                    "see why the tester's account may not lower a priority",
+                );
+            }
+            let nice = nice(weight).max(own_nice());
             return Check::ok(
                 NAME,
                 format!("{weight}: no slices here, so each new step has nice {nice}"),
             );
         };
-        let now = self.now();
         match (now.failed, now.weight) {
             (Some(why), _) => Check::warn(
                 NAME,
@@ -111,7 +163,13 @@ impl Share {
         let now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
         now.clone()
     }
+
+    fn keep(&self, now: Now) {
+        *self.now.lock().unwrap_or_else(PoisonError::into_inner) = now;
+    }
 }
+
+const NO_ROOM: &str = "the name of the tester's own slice leaves no room for one of the steps";
 
 /// The slice of the tester that records in `dir`, the same after a restart. systemd puts
 /// `a-b.slice` in `a.slice`. `None` where cap would not take the name.
@@ -124,21 +182,37 @@ fn slice_name(dir: &Path, outer: Option<&str>) -> Option<String> {
     Some(format!("{outer}-hgl_ai_tester_{tag}.slice")).filter(|name| valid_slice(name))
 }
 
-/// Whether cap takes this name for its slice. It ignores any other, and uses its default.
-fn valid_slice(name: &str) -> bool {
-    let of_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':');
-    name.len() <= 255
-        && name.len() > ".slice".len()
-        && name.ends_with(".slice")
-        && !name.starts_with('-')
-        && name.chars().all(of_name)
+/// Only Linux has slices.
+#[cfg(not(target_os = "linux"))]
+fn valid_slice(_: &str) -> bool {
+    false
 }
 
 /// The nice value nearest to `weight`: 0 for 100, and one more for each fifth less, as Linux
 /// weighs it. A weight above 100 gives 0, as only root may go below.
-pub(crate) fn nice(weight: u32) -> i32 {
+fn nice(weight: u32) -> i32 {
     let steps = (100.0 / f64::from(weight.max(1))).ln() / 1.25_f64.ln();
     steps.round().clamp(0.0, 19.0) as i32
+}
+
+/// The nice value of the tester, which a child begins with.
+pub(crate) fn own_nice() -> i32 {
+    // SAFETY: it only reads. For the caller itself it cannot fail. The type of the first
+    // argument is the system's.
+    #[allow(clippy::unnecessary_cast)]
+    unsafe {
+        libc::getpriority(libc::PRIO_PROCESS as _, 0)
+    }
+}
+
+fn set_nice(pid: u32, nice: i32) -> io::Result<()> {
+    // SAFETY: a system call on numbers.
+    #[allow(clippy::unnecessary_cast)]
+    let done = unsafe { libc::setpriority(libc::PRIO_PROCESS as _, pid, nice) };
+    match done {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 /// A drop-in until the user's systemd or the host ends: systemd need not have the slice
@@ -167,6 +241,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_tester_has_one_slice_inside_the_one_it_is_in() {
         let (a, b) = (Path::new("a/records"), Path::new("b/records"));
@@ -217,9 +292,42 @@ mod tests {
     fn without_a_slice_the_weight_is_a_nice_value() {
         let share = Share::with(None, Box::new(|_, _| panic!("no slice to set")));
         share.apply(50);
-        assert!(share.check(50).line().contains("nice 3"));
+        assert_eq!(share.nice(50), Some(3));
+        let shown = format!("nice {}", 3.max(own_nice()));
+        assert!(share.check(50).line().ends_with(&shown));
         for (weight, value) in [(10000, 0), (100, 0), (80, 1), (50, 3), (10, 10), (1, 19)] {
             assert_eq!(nice(weight), value, "{weight}");
         }
+    }
+
+    #[test]
+    fn a_slice_that_leaves_no_room_is_told_and_gives_no_nice_value() {
+        let share = Share {
+            no_room: true,
+            ..Share::with(None, Box::new(|_, _| panic!("no slice to set")))
+        };
+        share.apply(50);
+        assert_eq!((share.slice(), share.nice(50)), (None, None));
+        let line = share.check(50).line();
+        assert!(
+            line.starts_with("warn") && line.contains("no room"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_priority_that_cannot_be_lowered_is_told() {
+        let share = Share::with(None, Box::new(|_, _| panic!("no slice to set")));
+        // No process has this number.
+        share.lower(i32::MAX as u32, own_nice() + 1);
+        assert!(
+            share
+                .check(50)
+                .line()
+                .contains("kept the tester's priority")
+        );
+        // One that is low enough already needs nothing.
+        share.lower(i32::MAX as u32, own_nice());
+        assert!(share.check(50).line().starts_with("ok"));
     }
 }

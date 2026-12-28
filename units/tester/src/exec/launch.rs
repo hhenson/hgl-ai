@@ -9,7 +9,7 @@ use crate::cap::{CapSpec, Method};
 use crate::container::{self, NONCE_ENV};
 
 use super::record::{Container, Held, Record, Records};
-use super::share::{self, SLICE_ENV, Share};
+use super::share::{SLICE_ENV, Share};
 use super::{Cancel, StepRun};
 
 impl Method {
@@ -284,8 +284,9 @@ pub struct Launch {
     pub(super) registration: Option<crate::driver::SliceRegistration>,
     /// The slice of all steps, in which cap makes the scope of this one.
     slice: Option<String>,
-    /// How far below the tester's own priority the command runs, without such a slice.
-    nice: i32,
+    share: Arc<Share>,
+    /// The nice value of the command, where the steps have no such slice.
+    nice: Option<i32>,
 }
 /// What a takeover found in the records of former holders.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -411,10 +412,8 @@ impl Launcher {
             temp: None,
             registration: None,
             slice: self.share.slice().map(str::to_owned),
-            nice: match (&self.weight, self.share.slice()) {
-                (Some(weight), None) => share::nice(weight()),
-                _ => 0,
-            },
+            nice: self.weight.as_ref().and_then(|w| self.share.nice(w())),
+            share: self.share.clone(),
         })
     }
     /// A session around cap cannot prove anything about its inner command.
@@ -697,18 +696,14 @@ impl Launch {
         }
         let mut gated = gate(&self.tag(&command));
         gated.stdin(Stdio::piped()).stdout(Stdio::piped());
-        let nice = self.nice;
-        // SAFETY: setsid and nice are only system calls, async signal safe.
+        // SAFETY: setsid is async signal safe and has no arguments.
         unsafe {
-            gated.pre_exec(move || {
+            gated.pre_exec(|| {
                 if libc::setsid() < 0 {
-                    return Err(io::Error::last_os_error());
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
                 }
-                // All that the command starts has it too. Going down is always allowed.
-                if nice > 0 {
-                    libc::nice(nice);
-                }
-                Ok(())
             });
         }
         let mut cpu = None;
@@ -731,6 +726,10 @@ impl Launch {
             }
             let mut child = start_child(&mut gated)?;
             drop(gated);
+            // The gate waits for its permit, so cap and the step begin with it.
+            if let Some(nice) = self.nice {
+                self.share.lower(child.id(), nice);
+            }
             let Some(leader) = self.permit_gate(&mut child, cancel)? else {
                 r.stopped = true;
                 return Ok(());

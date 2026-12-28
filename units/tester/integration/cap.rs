@@ -2,49 +2,17 @@
 //! `units/cap`, which a pack does not hold, so `tests.toml` has no step for this program:
 //! the integration tier runs it from a checkout (hgl-ai#3597).
 #![cfg(all(feature = "integration", target_os = "linux"))]
-use hgl_ai_tester::exec::{
-    launch::{PROFILE, packed::ARG},
-    share::{SLICE_ENV, Share},
-};
+use hgl_ai_tester::exec::launch::{PROFILE, packed::ARG};
 use serde_json::Value;
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::Write,
     os::unix::{fs::PermissionsExt, net::UnixListener},
     path::Path,
     process::{Command, Stdio},
-    sync::OnceLock,
 };
 
-/// A build directory of its own, as the builder's test of this cap has: Cargo's settings
-/// for this test would rebuild shared dependencies (hgl-ai#3474), and `units/cli` also
-/// builds a program named `hgl-ai` (hgl-ai#3445).
-fn real_cap() -> String {
-    static CAP: OnceLock<String> = OnceLock::new();
-    CAP.get_or_init(|| {
-        let test = std::env::current_exe().unwrap();
-        let own = test.parent().unwrap().join("real-cap");
-        let out = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-            .args(["build", "--locked", "--bin", "hgl-ai"])
-            .args(["--message-format=json", "--manifest-path"])
-            .arg("../cap/Cargo.toml")
-            .env("CARGO_TARGET_DIR", &own)
-            .env("CARGO_BUILD_BUILD_DIR", &own)
-            .output()
-            .unwrap();
-        let why = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "{why}");
-        // With a target triple set, the program is not in `debug/`. Cargo says where.
-        let cap = String::from_utf8(out.stdout)
-            .unwrap()
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .find_map(|v| Some(v["executable"].as_str()?.to_owned()))
-            .unwrap();
-        assert!(Path::new(&cap).starts_with(&own), "{cap}");
-        cap
-    })
-    .clone()
-}
+mod real_cap;
+use real_cap::real_cap;
 
 #[test]
 fn real_cap_knows_the_profile_of_a_step_and_lets_it_only_read_an_sdk() {
@@ -218,65 +186,4 @@ fn packed_normal_exit_137_near_the_peak_is_not_a_sigkill() {
         let started = reporter.starts_with("started\nrc 137\n");
         assert!(started, "{name}@{peak}: {reporter}");
     }
-}
-
-/// `systemctl --user` with `args`: what it prints, or `None` where it fails.
-fn systemctl(args: &[&str]) -> Option<String> {
-    let out = Command::new("systemctl").arg("--user").args(args).output();
-    let out = out.ok().filter(|out| out.status.success())?;
-    Some(String::from_utf8(out.stdout).unwrap().trim().to_owned())
-}
-
-/// Needs the user's systemd (hgl-ai#6635).
-#[test]
-fn one_or_more_steps_share_one_slice_whose_weight_changes_while_they_run() {
-    if systemctl(&["show-environment"]).is_none() {
-        eprintln!("not run: no systemd of this user");
-        return;
-    }
-    let program = real_cap();
-    let dir = tempfile::tempdir().unwrap();
-    let share = Share::of(&dir.path().join("records"), true);
-    let slice = share.slice().unwrap();
-    let weight = || systemctl(&["show", "--property=CPUWeight", "--value", slice]).unwrap();
-    // It says where it is, and runs until its input ends.
-    let start = || {
-        let mut child = Command::new(&program)
-            .args(["cap", "64M", "--", "/bin/sh", "-c"])
-            .arg("grep ^0:: /proc/self/cgroup; read -r end; exit 0")
-            .env("HGL_AI_STEP_POOLED", "1")
-            .env(SLICE_ENV, slice)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut group = String::new();
-        let mut out = BufReader::new(child.stdout.take().unwrap());
-        out.read_line(&mut group).unwrap();
-        (child, out, group.trim().to_owned())
-    };
-    share.apply(100);
-    let (mut first, _first_out, one) = start();
-    assert_eq!(weight(), "100");
-    let (mut second, _second_out, two) = start();
-    let parent = |group: &str| {
-        let (parent, scope) = group.rsplit_once('/').unwrap();
-        assert!(scope.ends_with(".scope"), "{group}");
-        assert!(parent.ends_with(&format!("/{slice}")), "{group}");
-        parent.to_owned()
-    };
-    assert_eq!(parent(&one), parent(&two));
-    assert_ne!(one, two);
-    assert_eq!(weight(), "100");
-    share.apply(40);
-    assert_eq!(weight(), "40");
-    // The end of one leaves the other and the slice.
-    drop(first.stdin.take());
-    assert!(first.wait().unwrap().success());
-    assert!(second.try_wait().unwrap().is_none());
-    assert_eq!(weight(), "40");
-    drop(second.stdin.take());
-    assert!(second.wait().unwrap().success());
-    systemctl(&["stop", slice]);
-    systemctl(&["revert", slice]);
 }

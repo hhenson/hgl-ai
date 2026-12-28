@@ -121,9 +121,6 @@ impl Unit for Late {
             None => self.answer(ctx, m, reply).await.map(|()| true),
         }
     }
-    fn late_request(&self, m: &Message) -> Option<Reply> {
-        self.builder.get()?.late_request(m)
-    }
     async fn way(&self, ctx: &Ctx, m: &Message, ov: &Override) -> WayOutcome {
         match self.builder.get() {
             Some(builder) => builder.way(ctx, m, ov).await,

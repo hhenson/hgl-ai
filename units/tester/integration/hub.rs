@@ -23,6 +23,8 @@ use tokio::{
 #[allow(dead_code)]
 #[path = "../tests/support/examples.rs"]
 mod examples;
+#[cfg(target_os = "linux")]
+mod real_cap;
 
 /// A hang guard only. Every wait is on an event of the hub.
 const GUARD: std::time::Duration = std::time::Duration::from_secs(180);
@@ -786,6 +788,232 @@ async fn a_start_after_a_kill_ends_the_test_that_was_left_before_the_next_one() 
         site.running().await;
         site.go();
         passed(&mut site.results, BUILDS[1]).await;
+    })
+    .await;
+}
+
+/// hgl-ai#6635: the service, the real cap and the user's systemd. Its steps weigh as one
+/// beside a builder's, and a change of the host file reaches the steps that run.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn all_steps_of_a_tester_share_one_weight_that_the_host_file_changes() {
+    use hgl_ai_tester::exec::share::{SLICE_ENV, Share};
+    use real_cap::{makes_scopes, real_cap, systemctl};
+    use std::{io::BufRead as _, process::Stdio};
+    use tokio::{
+        io::AsyncWriteExt as _,
+        net::{TcpListener, TcpStream},
+    };
+
+    let cap = real_cap();
+    if !makes_scopes(&cap) {
+        eprintln!("not run: cap makes no scopes for steps here");
+        return;
+    }
+    /// The cgroup of the process, below the root of all.
+    fn group(pid: &str) -> PathBuf {
+        let text = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+        text.trim().strip_prefix("0::").unwrap().into()
+    }
+    /// The next step that runs: it says its process, and ends once it is told to.
+    async fn step(steps: &TcpListener) -> (BufReader<TcpStream>, String) {
+        let mut step = BufReader::new(steps.accept().await.unwrap().0);
+        let mut pid = String::new();
+        step.read_line(&mut pid).await.unwrap();
+        (step, pid.trim().to_owned())
+    }
+    guarded(async move {
+        let contracts = examples::Examples::new();
+        let [root] = contracts.roots();
+        let layout = Layout::read(&root).unwrap();
+        let live = LaidOut::start(&layout, &["tester", "builder", "operator"]).await;
+        let example = |path: &str| -> Value {
+            serde_json::from_slice(&fs::read(root.join("builder").join(path)).unwrap()).unwrap()
+        };
+        let event = example("evt.builder.built.v1.examples/ok/gate-task.json");
+        let record = example("doc.builder.build.v2.examples/ok/gate-pass-replaced.json");
+
+        let dir = tempfile::tempdir().unwrap();
+        let place = |name: &str| dir.path().join(name);
+        let script = |name: &str, text: String| {
+            fs::write(place(name), text).unwrap();
+            fs::set_permissions(place(name), fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // In the place of the double.
+        script("cap", format!("#!/bin/sh\nexec '{cap}' cap \"$@\"\n"));
+        // It logs each weight that it has set.
+        let real = program();
+        let logs = "NO_COLOR=1 HGL_AI_LOG=warn,hgl_ai_tester=info";
+        script(
+            "tester",
+            format!("#!/bin/sh\n{logs} exec '{}' \"$@\"\n", real.display()),
+        );
+        let path = std::ffi::CString::new(place("log").to_str().unwrap()).unwrap();
+        // SAFETY: a valid path that ends in NUL.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let log = pipe::OpenOptions::new()
+            .open_receiver(place("log"))
+            .unwrap();
+        // Held open, so that the log goes on from one tester to the next.
+        let _log = fs::OpenOptions::new()
+            .write(true)
+            .open(place("log"))
+            .unwrap();
+        let (tell, mut weights) = tokio::sync::mpsc::unbounded_channel();
+        let reading = tokio::spawn(async move {
+            let mut lines = BufReader::new(log).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                eprintln!("{line}");
+                if line.contains("CPU weight of the steps") {
+                    let _ = tell.send(line);
+                }
+            }
+        });
+
+        let steps = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = steps.local_addr().unwrap().port();
+        let check = format!(
+            "#!/bin/bash\nexec 3<>/dev/tcp/127.0.0.1/{port} || exit 1\necho $$ >&3\n\
+             read -r -u 3 line\necho 'test packed ... ok'\n"
+        );
+        let mut recipe = "repo='demo'\nunit='builder'\n".to_owned();
+        for name in ["one", "two"] {
+            recipe.push_str(&format!(
+                "[[step]]\nname='{name}'\nrun='tests/check'\nparser='cargo'\n\
+                 cargo_group='{name}'\nparallel_safe=true\nmemcap_gb=1\n"
+            ));
+        }
+        let pack = [(PACK[0].0, recipe), (PACK[1].0, check)];
+        let builder = Arc::new(live.connect("builder", Arc::new(UtcClock)).await.unwrap());
+        let serving = tokio::spawn(serve_artifacts(builder.clone(), pack));
+        let operator = live.connect("operator", Arc::new(UtcClock)).await.unwrap();
+        let kinds = ["evt.tester.verdict", "evt.tester.not_run"].map(String::from);
+        let mut results = operator.consume("results", &kinds).await.unwrap();
+
+        let share = Share::of(&place("root").join("records"), true);
+        let slice = share.slice().unwrap();
+        let weight = |slice: &str| systemctl(&["show", "--property=CPUWeight", "--value", slice]);
+        // The slice of all steps, from the cgroup of one.
+        let common = |pid: &str| {
+            let group = group(pid);
+            let at = group.ancestors().find(|at| at.ends_with(slice));
+            at.unwrap_or_else(|| panic!("{group:?} is not in {slice}"))
+                .to_owned()
+        };
+
+        // A command of a builder, by the same cap, in a slice beside that of the steps.
+        let beside = slice.replace("hgl_ai_tester_", "hgl_ai_builder_test_");
+        let mut other = Command::new(&cap)
+            .args([
+                "cap",
+                "64M",
+                "--",
+                "/bin/sh",
+                "-c",
+                "echo $$; read -r end; exit 0",
+            ])
+            .env("HGL_AI_STEP_POOLED", "1")
+            .env(SLICE_ENV, &beside)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut other_pid = String::new();
+        let mut said = std::io::BufReader::new(other.stdout.take().unwrap());
+        said.read_line(&mut other_pid).unwrap();
+        let other_slice = group(other_pid.trim()).parent().unwrap().to_owned();
+        assert!(other_slice.ends_with(&beside), "{other_slice:?}");
+
+        let settings = "cpu_weight = 100\nrules_retry_seconds = 1\n";
+        let pool = "[tester.resources]\nconcurrency = 1\nstep_reserve_gib = 0\n";
+        let more = format!("{settings}{pool}");
+        let first = daemon_of(
+            &place("tester"),
+            &live,
+            "tester",
+            "test-a",
+            dir.path(),
+            &more,
+        );
+        let line = weights.recv().await.unwrap();
+        assert!(line.contains("weight=100"), "{line}");
+        build(&builder, &event, &record, BUILDS[0]).await;
+        let (mut one, one_pid) = step(&steps).await;
+        let both = common(&one_pid);
+        assert_eq!(
+            both.parent(),
+            other_slice.parent(),
+            "not beside the builder"
+        );
+        assert_eq!(weight(slice), "100");
+        let (mut two, two_pid) = step(&steps).await;
+        assert_eq!(common(&two_pid), both);
+        assert_ne!(
+            group(&one_pid),
+            group(&two_pid),
+            "each has a scope of its own"
+        );
+        assert_eq!(weight(slice), "100", "two weigh as one");
+
+        // While both run.
+        let text = fs::read_to_string(place("settings.toml")).unwrap();
+        let text = text.replace("cpu_weight = 100", "cpu_weight = 40");
+        fs::write(place("new"), text).unwrap();
+        fs::rename(place("new"), place("settings.toml")).unwrap();
+        let line = weights.recv().await.unwrap();
+        assert!(line.contains("weight=40"), "{line}");
+        assert_eq!(weight(slice), "40");
+        assert_eq!(
+            (common(&one_pid), common(&two_pid)),
+            (both.clone(), both.clone())
+        );
+        let kernel = |group: &Path| {
+            let below = group.strip_prefix("/").unwrap();
+            fs::read_to_string(Path::new("/sys/fs/cgroup").join(below).join("cpu.weight"))
+        };
+        // Where the user's systemd may use the CPU controller.
+        match (kernel(&both), kernel(&other_slice)) {
+            (Ok(steps), Ok(other)) => assert_eq!((steps.trim(), other.trim()), ("40", "100")),
+            none => eprintln!("the kernel's weights are not compared: {none:?}"),
+        }
+
+        // The end of one leaves the other and the slice.
+        one.write_all(b"go\n").await.unwrap();
+        assert_eq!(one.read_line(&mut String::new()).await.unwrap(), 0);
+        assert_eq!(common(&two_pid), both);
+        two.write_all(b"go\n").await.unwrap();
+        passed(&mut results, BUILDS[0]).await;
+        sigterm(&first);
+        let mut first = first;
+        let ended = tokio::task::spawn_blocking(move || first.0.wait().unwrap());
+        assert!(ended.await.unwrap().success());
+
+        // Without a pool cap asks the host for room, and makes a slice of its own in there.
+        let more = settings.replace("100", "60");
+        let _second = daemon_of(
+            &place("tester"),
+            &live,
+            "tester",
+            "test-a",
+            dir.path(),
+            &more,
+        );
+        let line = weights.recv().await.unwrap();
+        assert!(line.contains("weight=60"), "{line}");
+        build(&builder, &event, &record, BUILDS[1]).await;
+        for _ in 0..2 {
+            let (mut step, pid) = step(&steps).await;
+            assert_eq!(common(&pid), both);
+            assert_eq!(weight(slice), "60");
+            step.write_all(b"go\n").await.unwrap();
+        }
+        passed(&mut results, BUILDS[1]).await;
+
+        drop(other.stdin.take());
+        assert!(other.wait().unwrap().success());
+        systemctl(&["revert", slice]);
+        serving.abort();
+        reading.abort();
     })
     .await;
 }
