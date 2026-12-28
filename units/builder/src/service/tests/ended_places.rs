@@ -556,6 +556,8 @@ async fn a_closure_counts_only_in_the_first_evt_or_after_another_end_in_this_one
         for (remade, before) in [(false, false), (true, false), (true, true)] {
             let site = Ended::new().await;
             if remade {
+                // Else the new EVT is dated after the events that it takes now.
+                site.clock.advance(chrono::Duration::seconds(2));
                 site.memory.remake_stream("EVT");
             }
             if before {
