@@ -45,7 +45,7 @@ use std::{
 };
 
 /// The Ready reuse policy a stored `ready_key` was written under.
-const READY_POLICY: &str = "ready.v4";
+const READY_POLICY: &str = "ready.v5";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Settings {
@@ -1247,9 +1247,12 @@ impl Lane {
         let judge = (repo == crate::unit::HOME)
             .then(|| self.judge(&ws, main, programs))
             .transpose()?;
-        if let Some(judge) = judge.as_ref().filter(|_| proof) {
-            self.check_target(&ws, (unit, purpose), main, &tree, judge)?;
-        }
+        let train = if let Some(judge) = judge.as_ref().filter(|_| proof) {
+            let tip = (purpose == "gate" && sha == head).then_some((head, meta.issue));
+            self.check_target(&ws, (unit, purpose), main, &tree, judge, tip)?
+        } else {
+            false
+        };
         let version = self.version(&ws.src, &crate::unit::dir(unit))?;
         let files = (purpose == "artifact")
             .then(|| self.landed_files(&ws.src, unit, head))
@@ -1373,6 +1376,10 @@ impl Lane {
         let mut inputs = json!({"tree":tree,"left_out":left_out,"recipe":recipe_rev,
             "checks":judge.as_ref().map(|j| &j.identity),
             "kit":self.git(&ws.src,&["ls-tree","HEAD","--","kit"])?});
+        // checks change judges the merge chain, even a member undone at the tip.
+        if train {
+            inputs["train"] = json!({"base":main, "tip":head});
+        }
         // The stamp is an input too, so that no program without it, or with
         // another one, answers this build.
         let stamp = stamped(repo, purpose).then(|| version.clone());
@@ -1414,6 +1421,7 @@ impl Lane {
             whole.bind_proof(&mut inputs, meta.base_sha.as_deref(), id);
         }
         let ready_key = if purpose == "ready"
+            && (repo != crate::unit::HOME || !self.batch_tip(&ws.src, head)?)
             && compare::ready_reusable(&recipe, &ws)
             && whole.as_ref().is_none_or(|w| w.compared.is_some())
             && self

@@ -26,6 +26,8 @@ macro_rules! demand {
     };
 }
 
+mod train;
+
 /// The one target of a change, from the exit and the result of `checks change`.
 fn primary(exit: Option<i32>, result: &Value) -> Result<String, WrongTarget> {
     let why = result["findings"][0]["message"].as_str();
@@ -143,9 +145,8 @@ impl Lane {
         Ok(out.stdout)
     }
 
-    /// Refuse a proof of `unit` that is not one of this change: `head` as it is on the
-    /// base that the gate names, or where a Ready branch left `main`. A change of the kit
-    /// has a gate for each unit too, and nothing else has a second target.
+    /// Return whether the checks depend on a proved train. A Ready build
+    /// always has a single target, even if its head claims a batch.
     pub(super) fn check_target(
         &self,
         ws: &Workspace,
@@ -153,22 +154,38 @@ impl Lane {
         main: &str,
         tree: &str,
         judge: &super::checks::Judge,
-    ) -> Result<()> {
+        tip: Option<(&str, Option<u64>)>,
+    ) -> Result<bool> {
         let base = self.branched_at(ws, main)?;
-        let request = self.change(&ws.src, &base, tree)?;
-        let (exit, result) = self.checks_change(ws, &judge.path, &request)?;
-        // The operator can set a landed program aside, by its version.
-        let of = primary(exit, &result)
-            .map_err(|WrongTarget(why)| WrongTarget(format!("{why} (by {})", judge.name)))?;
+        let target = |from: &str, to: &str| -> Result<String> {
+            let request = self.change(&ws.src, from, to)?;
+            let (exit, result) = self.checks_change(ws, &judge.path, &request)?;
+            primary(exit, &result).map_err(|WrongTarget(why)| {
+                WrongTarget(format!("{why} (by {})", judge.name)).into()
+            })
+        };
+        let train = match tip {
+            Some((head, pr)) => self.train_targets(&ws.src, &base, head, pr, target)?,
+            None => None,
+        };
+        let is_train = train.is_some();
+        let targets = match train {
+            Some(targets) => targets,
+            None => BTreeSet::from([target(&base, tree)?]),
+        };
+        if targets.contains(unit) {
+            return Ok(is_train);
+        }
         let member = purpose == "gate"
-            && of == KIT
+            && targets.contains(KIT)
             && unit != REPOSITORY
             && !unit::is_area(unit)
             && self.on_main(&ws.src, unit, main)?;
-        if of != unit && !member {
+        if !member {
+            let of = targets.into_iter().collect::<Vec<_>>().join(", ");
             return Err(WrongTarget(format!("the change is one of {of}, not of {unit}")).into());
         }
-        Ok(())
+        Ok(is_train)
     }
 
     /// The change between two trees as `cmd.checks.change.v1` takes it. Git names every

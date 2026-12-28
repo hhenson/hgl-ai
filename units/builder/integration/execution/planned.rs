@@ -72,8 +72,15 @@ impl Executor for FailGit {
     fn index_tree(&self, src: &str, repo: &str) -> Result<Out, HostError> {
         self.inner.index_tree(src, repo)
     }
-    fn merge_tree(&self, src: &str, repo: &str, start: &str, head: &str) -> Result<Out, HostError> {
-        self.inner.merge_tree(src, repo, start, head)
+    fn merge_tree(
+        &self,
+        src: &str,
+        repo: &str,
+        start: &str,
+        head: &str,
+        attributes: Option<&str>,
+    ) -> Result<Out, HostError> {
+        self.inner.merge_tree(src, repo, start, head, attributes)
     }
     fn fetch_main(&self, src: &str, repo: &str, cancel: &Cancel) -> Result<(), HostError> {
         self.inner.fetch_main(src, repo, cancel)

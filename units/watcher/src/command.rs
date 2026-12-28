@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use anyhow::{Result, anyhow};
 use hgl_ai_kit::Hub;
-use hgl_ai_kit::command::{Done, Usage, WithValue};
+use hgl_ai_kit::command::{self, Command, Ctx, Done, Usage, WithValue};
 use serde_json::{Value, json};
 
 use crate::disk::{self, LARGEST};
@@ -25,6 +25,34 @@ pub fn parse(args: &[&str]) -> Result<Action> {
         ["check"] => Ok(Action::Check),
         _ => Err(Usage(USAGE.into()).into()),
     }
+}
+
+/// `hgl-ai watcher health`: what the kit's own `health` gives for `cmd`, as its result. The
+/// kit's `main` has read the arguments, and it prints this.
+pub fn grouped_health(cmd: &dyn Command, ctx: &Ctx) -> Result<Done> {
+    if ctx.request.is_some() {
+        return Err(Usage("watcher takes no --request".into()).into());
+    }
+    let args: Vec<String> = ctx.json.then(|| "--json".to_owned()).into_iter().collect();
+    let mut bare = ctx.clone();
+    bare.args = vec!["health".into()];
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let stdin = &mut std::io::empty();
+    let code = command::run_parsed(cmd, &args, Ok(bare), stdin, &mut out, &mut err);
+    let text = String::from_utf8(out)?;
+    let value = match ctx.json {
+        true => serde_json::from_str(&text)?,
+        false => json!({}),
+    };
+    if code == command::EXIT_OK {
+        return Ok(Done::new(value, text));
+    }
+    let err = String::from_utf8(err)?;
+    let why = err.trim_end();
+    let why = why
+        .strip_prefix(&format!("{}: ", cmd.unit()))
+        .unwrap_or(why);
+    Err(WithValue::new(anyhow!("{why}"), value).text(text).into())
 }
 
 /// `hgl-ai watcher check`: run every check once and print what a tick would publish,

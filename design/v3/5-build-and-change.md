@@ -54,18 +54,20 @@ spelling is settled with the contracts (hgl-ai#2386).
 
 ## Where a unit is built and tested
 
-The owner, 2026-12-18: an implementor never builds directly, a task's tree is its build
-tree and keeps its build cache, and building and testing are two jobs.
+An implementor may build and test its change with Cargo before it pushes
+(hgl-ai#6517). Cargo home and target stay beside the checkout in the task's place,
+apart from the builder's output, until the tree is removed. The turn's cap covers
+this work. It takes no place from the builder or tester. Only their results count
+for Ready and landing.
 
-1. **Every build goes through a builder.** No agent runs a compiler. A build that a role
-   asks for runs on the builder of the role's own host, unless the role names another
+1. **A role asks a builder** on its own host unless the role names another
    platform or host. A custom build goes to the builder of the build that it tests. A
    build for a gate, a release or an artifact is of a commit, on a builder of each
    platform asked.
 2. **The task's tree is the build tree.** A task has one tree on a host. The agent works
    in it, a reviewer reads it in its turn and the builder builds in it, so the code is
    checked out once. Every turn ends with a commit and a push by the role, so the tree
-   is clean at a pushed head between turns, and a build is of a commit that the forge
+   is clean at a pushed head between turns, and the builder builds a commit that the forge
    holds (the owner, 2026-12-19, hgl-ai#2445). On a host where
    the task is not worked, the builder's builds of it run in one tree as well. The trees of
    a repository on a host share their git objects. The owner agreed one tree for each
@@ -90,10 +92,10 @@ tree and keeps its build cache, and building and testing are two jobs.
 6. **The tester tests the artifacts.** It does not need the source, and it has hosts and
    limits of its own. It compiles nothing: code that a test needs is compiled by the builder,
    against the unit's artifacts.
-7. **Testing is of two kinds.** Release testing follows the unit's `tests.toml`, whole,
-   and gives the verdict. Custom testing is asked for by an implementor or a reviewer
-   while a feature is developed: scripts, or code compiled against the standard
-   artifacts. It gives a summary and no verdict.
+7. **The tester runs two kinds of tests.** Release testing follows the unit's whole
+   `tests.toml` and gives the verdict. An implementor or reviewer may ask for scripts
+   or code compiled against the standard artifacts while developing a feature.
+   These custom tests give a summary and no verdict.
 
 ## What a unit's gate runs
 

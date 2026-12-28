@@ -1,0 +1,37 @@
+{
+  "v": 1,
+  "id": "20261228-051300-6509bb",
+  "repo": "demo",
+  "head": "f7d2e4f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d",
+  "host": "host-b",
+  "platform": "macos",
+  "arch": "aarch64",
+  "executor": "local",
+  "recipe_rev": 7,
+  "started_at": "20261228T051300Z",
+  "log_dir": "",
+  "status": "not-run",
+  "steps": [],
+  "build": "20261228-051000-6509ba",
+  "builder": "host-b",
+  "full": true,
+  "kind": "release",
+  "purpose": "ready",
+  "unit": "demo",
+  "notify_parts": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 72},
+  "asked": {
+    "event": {
+      "kind": "evt.builder.built",
+      "id": "built-ready-rebuild",
+      "build": "20261228-051000-6509ba",
+      "purpose": "ready",
+      "unit": "demo",
+      "worktree_trigger": "full",
+      "notify_parts": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 72},
+      "ask": "ask-ready-rebuild"
+    }
+  },
+  "ended_at": "20261228T051955Z",
+  "reason": "The tester on host-b is absent after grace.",
+  "ready_rebuild": true
+}
