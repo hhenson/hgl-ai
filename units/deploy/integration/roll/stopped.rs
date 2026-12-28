@@ -130,12 +130,15 @@ async fn at_sigterm_a_stop_for_a_replaced_binary_gets_the_same_limit() {
     std::fs::rename(&next, &link).unwrap();
     loop {
         let line = log.next_line().await.unwrap().expect("the service ended");
-        if line.contains("the binary was replaced") {
+        // Said in the poll that begins to wait for the signal.
+        if line.contains("with no limit until SIGTERM") {
             break;
         }
     }
     held.stop_for_1s();
     held.sigterm();
-    held.exits_0().await;
+    // Read on: a full pipe would hold up the service.
+    let rest = async { while log.next_line().await.unwrap().is_some() {} };
+    tokio::join!(held.exits_0(), rest);
     held.given_back().await;
 }

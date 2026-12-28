@@ -97,6 +97,7 @@ async fn run(options: Options, args: &[String]) -> Result<Done> {
                     // The service manager can ask while the last message is finished:
                     // from then on that message has `[kit] stop_for`.
                     let signal = async {
+                        tracing::info!("stopping for the replaced binary, with no limit until SIGTERM");
                         term.recv().await;
                         asked = true;
                     };
