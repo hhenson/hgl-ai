@@ -94,19 +94,25 @@ fn readable(fd: RawFd, end: Instant) -> io::Result<bool> {
     }
 }
 
-/// The adaptor's next line, `None` at the end of its output. With a `limit` the whole
-/// line has to come within it, so that a part of one holds nobody up.
-fn line<R: Read + AsRawFd>(
+/// The wait for more output of the adaptor, which ends at `limit` from now.
+fn within<R: AsRawFd>(limit: Duration) -> impl FnMut(&R) -> Result<()> {
+    let end = Instant::now() + limit;
+    move |output| {
+        ensure!(readable(output.as_raw_fd(), end)?, late(limit));
+        Ok(())
+    }
+}
+
+/// The adaptor's next line, `None` at the end of its output. `wait` comes before each
+/// read, so one with a limit also ends a line that does not go on.
+fn line<R: Read>(
     reader: &mut BufReader<R>,
-    limit: Option<Duration>,
+    mut wait: impl FnMut(&R) -> Result<()>,
 ) -> Result<Option<Value>> {
-    let end = limit.map(|limit| (limit, Instant::now() + limit));
     let mut buf = vec![];
     loop {
-        if let Some((limit, end)) = end
-            && reader.buffer().is_empty()
-        {
-            ensure!(readable(reader.get_ref().as_raw_fd(), end)?, late(limit));
+        if reader.buffer().is_empty() {
+            wait(reader.get_ref())?;
         }
         let more = match reader.fill_buf() {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -181,35 +187,66 @@ fn echoes(text: &str, secret: &str) -> bool {
     text.windows(size).any(|piece| pieces.contains(piece))
 }
 
-/// A URL, also without its scheme, or a mail address. The name of a host alone is none.
+/// A URL, also without its scheme, a mail address, this host or an IPv4 address. The name
+/// of another host alone is none.
 static ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?i)://|\bhttps?:|\S@\S",
-        r"|(?:\b(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]+|\blocalhost|\b\d{1,3}(?:\.\d{1,3}){3}",
-        r"|\[[0-9a-f:]+\])(?::\d|[/?#%])",
+        r"(?i)://|\bhttps?:|\S@\S|\blocalhost\b|\b\d{1,3}(?:\.\d{1,3}){3}\b",
+        r"|\b(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]+(?::\d|[/?#%])",
     ))
     .expect("address pattern")
 });
 
+fn has_address(text: &str) -> bool {
+    let ipv6 = |word: &str| {
+        // A colon after it can be the sentence's.
+        [word, word.trim_end_matches(['.', ':'])]
+            .iter()
+            .any(|word| word.parse::<std::net::Ipv6Addr>().is_ok())
+    };
+    ADDRESS.is_match(text)
+        || text
+            .split(|c: char| !(c.is_ascii_hexdigit() || c == ':' || c == '.'))
+            .any(ipv6)
+}
+
+/// Parts of a sign-in address that are the protocol's own words, not of this sign-in.
+const PROTOCOL: [&str; 3] = [
+    "code=true",
+    "response_type=code",
+    "code_challenge_method=S256",
+];
+
 /// Whether `text` has the address that the person was shown, without its scheme, or a
-/// value of its query.
+/// value of its query, however short.
 fn has_issued(text: &str, address: &str) -> bool {
     let Ok(url) = url::Url::parse(address) else {
         return true;
     };
-    let text = plain(text);
-    let has = |part: &str| {
-        let part = plain(part);
-        !part.is_empty() && text.contains(&part)
+    let letters = plain(text);
+    let has = |part: &str| match plain(part) {
+        // Of signs alone.
+        empty if empty.is_empty() => !part.is_empty() && text.contains(part),
+        part => letters.contains(&part),
     };
-    // A short value, as in `code=true`, is a word of its own without its name.
-    let long = |value: &str| plain(value).chars().count() >= 8;
+    // As written and decoded. A part without a value is one itself.
+    let value = |pair: &str| {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        has(if value.is_empty() { name } else { value })
+    };
     has(address.strip_prefix("https://").unwrap_or(address))
-        || url.fragment().is_some_and(|f| long(f) && has(f))
-        || url.query_pairs().any(|(name, value)| {
-            !plain(&value).is_empty()
-                && (has(&format!("{name}{value}")) || (long(&value) && has(&value)))
-        })
+        || url.fragment().is_some_and(has)
+        || url
+            .query()
+            .unwrap_or_default()
+            .split('&')
+            .filter(|pair| !PROTOCOL.contains(pair))
+            .any(|pair| {
+                value(pair)
+                    || url::form_urlencoded::parse(pair.as_bytes()).any(|(name, decoded)| {
+                        has(if decoded.is_empty() { &name } else { &decoded })
+                    })
+            })
 }
 
 /// What to say of a failed result: its reason, or only that the login was refused where
@@ -219,7 +256,7 @@ fn refusal(result: &Value, address: Option<&str>, codes: &[String]) -> String {
     let why = result["error"].as_str().unwrap_or_default();
     let safe = !why.trim().is_empty()
         && redact::is_plain(why)
-        && !ADDRESS.is_match(why)
+        && !has_address(why)
         && !address.is_some_and(|address| has_issued(why, address))
         && redact::credentials(why) == why
         && !codes.iter().any(|code| echoes(why, code));
@@ -249,7 +286,7 @@ fn interact(cmd: Cmd, account: &str, pasted: bool, limit: Duration) -> Result<()
         let mut reader = BufReader::new(child.stdout.take().unwrap());
         let mut codes = vec![];
         let mut issued = None;
-        let mut result = line(&mut reader, None)?.context("no login result")?;
+        let mut result = line(&mut reader, |_| Ok(()))?.context("no login result")?;
         if result["line"] == "code" {
             let address = result["address"].as_str().context("missing address")?;
             ensure!(
@@ -298,10 +335,10 @@ fn interact(cmd: Cmd, account: &str, pasted: bool, limit: Duration) -> Result<()
                 // What woke the paste may be a part of a line, and the adaptor may wait
                 // for its input to end.
                 drop(child.stdin.take());
-                result = line(&mut reader, Some(limit))?.context("adaptor cancelled login")?;
+                result = line(&mut reader, within(limit))?.context("adaptor cancelled login")?;
                 ensure!(failed(&result), "adaptor cancelled login");
             } else {
-                result = line(&mut reader, None)?.context("no sign-in result")?;
+                result = line(&mut reader, |_| Ok(()))?.context("no sign-in result")?;
             }
         }
         let signed_in = crate::reader::accepts(
@@ -315,8 +352,12 @@ fn interact(cmd: Cmd, account: &str, pasted: bool, limit: Duration) -> Result<()
         ensure!(signed_in || failed(&result), REFUSED);
         // No code is wanted any more. The result is the last line.
         drop(child.stdin.take());
-        let limit = (!signed_in).then_some(limit);
-        ensure!(line(&mut reader, limit)?.is_none(), REFUSED);
+        let more = if signed_in {
+            line(&mut reader, |_| Ok(()))?
+        } else {
+            line(&mut reader, within(limit))?
+        };
+        ensure!(more.is_none(), REFUSED);
         Ok((!signed_in).then(|| refusal(&result, issued.as_deref(), &codes)))
     })();
     if r.is_err() {
@@ -519,7 +560,8 @@ mod tests {
 
     #[test]
     fn no_address_is_shown_with_or_without_its_scheme() {
-        let issued = "https://login.example/authorize?code=true&state=opaque&challenge=k3Jd82hQ";
+        let issued = "https://login.example/authorize?code=true&response_type=code\
+                      &state=opaque&challenge=k3Jd82hQ&nonce=K3jd82&next=a%2Fb";
         let say = |why: &str| refusal(&json!({"error": why}), Some(issued), &[]);
         for why in [
             "open https://login.example/authorize",
@@ -532,6 +574,14 @@ mod tests {
             "bad state: opaque",
             "bad challenge k3Jd82hQ",
             "no seat for person@mail.example",
+            "invalid callback value K3jd82",
+            "invalid callback value a/b",
+            "invalid callback value a%2Fb",
+            "callback failed at 127.0.0.1",
+            "callback failed at 127.0.0.1: refused",
+            "callback failed at ::1",
+            "callback failed at [fe80::1]: refused",
+            "callback failed at localhost",
         ] {
             assert_eq!(say(why), REFUSED, "{why:?}");
         }
@@ -545,19 +595,29 @@ mod tests {
     }
 
     #[test]
-    fn a_part_of_a_line_is_not_waited_for_without_end() {
-        let (output, mut adaptor) = io::pipe().unwrap();
-        let mut reader = BufReader::new(output);
-        adaptor.write_all(b"{\"error\":\"no\"}\n{\"err").unwrap();
-        let now = Some(Duration::ZERO);
+    fn each_read_of_a_line_is_waited_for_and_the_wait_can_end_it() {
+        let parts = || {
+            let first = &b"{\"error\":"[..];
+            BufReader::new(first.chain(&b"\"no\"}\n"[..]))
+        };
+        let mut waits = 0;
+        let whole = line(&mut parts(), |_| {
+            waits += 1;
+            Ok(())
+        });
+        assert_eq!(whole.unwrap(), Some(json!({"error": "no"})));
+        assert_eq!(waits, 2);
+        // The first part is there, and the rest does not come.
+        let mut left = 1;
+        let error = line(&mut parts(), |_| {
+            ensure!(left > 0, late(Duration::from_secs(60)));
+            left -= 1;
+            Ok(())
+        });
         assert_eq!(
-            line(&mut reader, now).unwrap(),
-            Some(json!({"error": "no"}))
+            error.unwrap_err().to_string(),
+            "adaptor did not end its login within 60 s (limits.command_seconds)"
         );
-        let error = line(&mut reader, now).unwrap_err().to_string();
-        assert!(error.contains("limits.command_seconds"), "{error}");
-        drop(adaptor);
-        assert_eq!(line(&mut reader, now).unwrap(), None);
     }
 
     #[test]
