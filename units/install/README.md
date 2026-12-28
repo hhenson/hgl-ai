@@ -1200,8 +1200,18 @@ noticed.
   window runs, so name `week`. A full `5h` window stops the login anyway.
   If it lists a week of the model's own, such as `fable`, name that too: only the
   guard makes it count.
-- A guard's stops and age count for its `model` alone, so a login that runs two
-  models has two guards.
+- A limit of scope `all` counts for every model of the login, whichever `model`
+  its guard names. Where several guards limit the same `all` window, the lowest
+  `stop_at_pct` holds. So one guard is enough to stop the whole account, also
+  for a login that runs two models. A limit of a narrower scope counts for the
+  guard's `model` alone.
+- `max_age_s` is how old the login's figures may be. A model with a guard of its
+  own keeps to that guard's age. A model without one takes the lowest age of the
+  login's guards that have a limit of scope `all`.
+- Give a second model a guard of its own where it needs a narrower limit or
+  another age. If one login has `all` `week` at 90 in the guard of `model-a` and
+  at 80 in that of `model-b`, both models stop at 80, and each keeps to the age
+  of its own guard.
 - After a change of account the login takes no turn until its guard has the new
   fingerprint. That counts from the bridge's next reading of the login. Until then
   it can still take one, so hold the login first.
