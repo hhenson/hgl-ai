@@ -15,15 +15,57 @@ fn name(event: &str, build: &str) -> String {
     format!("doc.tester.built.{}", hex::encode(Sha256::digest(of)))
 }
 
-/// Whether the event `id` of `build` started the run `r`, and no request did.
-fn started(r: &Value, id: &str, build: &str) -> bool {
+/// The document that binds the run `r`, if an event started it and no request did.
+fn binding(r: &Value) -> Option<String> {
     let event = &r["asked"]["event"];
-    event["kind"] == "evt.builder.built"
-        && event["id"] == id
-        && event["build"] == build
+    let own = event["kind"] == "evt.builder.built"
         && ["retry_of", "replaces", "withheld_gate"]
             .iter()
-            .all(|k| r[*k].is_null())
+            .all(|k| r[*k].is_null());
+    own.then(|| Some(name(event["id"].as_str()?, event["build"].as_str()?)))?
+}
+
+/// The automatic runs that the hub had at one moment. What a run was asked never changes,
+/// so each run is read once, however often it is written.
+#[derive(Default)]
+pub(super) struct Index {
+    /// The hub's time just before its runs were last listed.
+    listed: Option<hgl_ai_kit::Time>,
+    known: std::collections::HashSet<String>,
+    /// The first run of each event, by the document that would bind it.
+    runs: HashMap<String, String>,
+}
+
+impl Index {
+    pub(super) fn learn(&mut self, rows: &[Value]) {
+        for r in rows {
+            if let Some(id) = r["id"].as_str() {
+                self.add(key(id), id, r);
+            }
+        }
+    }
+
+    fn add(&mut self, name: String, id: &str, r: &Value) {
+        if self.known.insert(name)
+            && let Some(binding) = binding(r)
+        {
+            let first = self.runs.entry(binding).or_insert_with(|| id.into());
+            if id < first.as_str() {
+                *first = id.into();
+            }
+        }
+    }
+
+    /// Whether the runs that it has are enough for `m`. The hub takes a repeated id again
+    /// only after its duplicate window. So if it took `m` within that window after the
+    /// listing, a first publication came before the listing. Both times are the hub's.
+    /// Half the window leaves a peer the other half to save the run of a publication that
+    /// came just before the listing.
+    fn covers(&self, m: &Message) -> bool {
+        let half = chrono::Duration::hours(12);
+        let times = self.listed.zip(m.accepted_at());
+        times.is_some_and(|(listed, taken)| taken < listed + half)
+    }
 }
 
 impl Worker {
@@ -34,7 +76,7 @@ impl Worker {
         if let Some(d) = h.doc_get(&name).await? {
             return Ok(field(&d.value, "id")?.to_owned());
         }
-        let id = match self.unbound(h, &m.env.id, build).await? {
+        let id = match self.unbound(h, m, build).await? {
             Some(id) => id,
             None => next_id(m, build),
         };
@@ -51,14 +93,23 @@ impl Worker {
 
     /// The event's run where no document binds it: an older tester saved it, before this
     /// one started or since. A peer can have done so while this one was cut off, and the
-    /// first publication can be gone from the hub by now. So the hub is asked each time.
-    async fn unbound(&self, h: &dyn Hub, event: &str, build: &str) -> Result<Option<String>> {
-        let held = self.history.get_or_try_init(|| h.doc_hold(PREFIX)).await?;
-        let runs = held.newest().await?;
-        // In the order of their ids: the first run of an event counts.
-        let run = runs.values().find(|d| started(&d.value, event, build));
-        run.map(|d| Ok(field(&d.value, "id")?.to_owned()))
-            .transpose()
+    /// first publication can be gone from the hub by now. So the runs are listed again, but
+    /// at most once for all events of half a duplicate window, and only new ones are read.
+    async fn unbound(&self, h: &dyn Hub, m: &Message, build: &str) -> Result<Option<String>> {
+        let mut index = self.unbound.lock().await;
+        if !index.covers(m) {
+            let now = self.hub_now(h).await?;
+            for name in h.doc_keys(PREFIX).await? {
+                if !index.known.contains(&name)
+                    && let Some(d) = h.doc_get(&name).await?
+                {
+                    let id = name.strip_prefix(PREFIX).unwrap_or(&name).to_owned();
+                    index.add(name, &id, &d.value);
+                }
+            }
+            index.listed = Some(now);
+        }
+        Ok(index.runs.get(&name(&m.env.id, build)).cloned())
     }
 }
 
@@ -108,6 +159,12 @@ mod tests {
             let sent = self.p.connect("builder").publish(draft).await.unwrap();
             let last = self.p.hub.stored().pop().unwrap().decode().unwrap();
             (last, sent.duplicate)
+        }
+        /// The first publication of another build's event.
+        async fn publish_another(&mut self, n: usize) -> Message {
+            self.built["env"]["id"] = format!("another-{n}").into();
+            self.built["body"]["id"] = format!("20261219-090600-00000{n}").into();
+            self.publish().await.0
         }
         fn forget(&self) {
             let window = chrono::Duration::from_std(DUPLICATE_WINDOW).unwrap();
@@ -164,11 +221,11 @@ mod tests {
             let (first, _) = s.publish().await;
             let old = next_id(&first, field(&first.body, "id").unwrap());
             let r = plan::event(s.h.as_ref(), "test-a", &old, &first, &first.body).unwrap();
-            // The worker has started and has seen the runs before an older peer saves this one.
+            // The worker has started and has listed the runs before an older peer saves this one.
             drop(s.w.prepare(s.h.clone()).await.unwrap());
-            let seen =
-                s.w.unbound(s.h.as_ref(), &first.env.id, "20261219-090500-ab12cd");
-            assert_eq!(seen.await.unwrap(), None);
+            let build = field(&first.body, "id").unwrap();
+            let seen = s.w.unbound(s.h.as_ref(), &first, build).await.unwrap();
+            assert_eq!(seen, None);
             // A retry of it holds the same event, and is not the event's own run.
             let hash = old.rsplit_once('-').unwrap().1;
             let mut retry = r.clone();
@@ -182,16 +239,45 @@ mod tests {
             let (mut again, duplicate) = s.publish().await;
             assert!(!duplicate);
             again.env.time = first.env.time + chrono::Duration::hours(hours);
-            // No event lists the runs.
-            let full = crate::cut::Cut::new(s.h.clone());
-            full.exhaust_next_listing(PREFIX);
-            s.w.handle(full.as_ref(), &again).await.unwrap();
-            assert!(
-                full.doc_keys(PREFIX).await.is_err(),
-                "the event listed the runs"
-            );
+            s.w.handle(s.h.as_ref(), &again).await.unwrap();
             assert_eq!(s.runs().await, [retry, r], "{hours}");
         }
+    }
+
+    /// Runs that go on, and new builds, bring no other listing and no other read of a run.
+    #[tokio::test(start_paused = true)]
+    async fn events_of_half_a_window_share_one_listing_and_a_known_run_is_not_read_again() {
+        let mut s = site();
+        let (first, _) = s.publish().await;
+        let old = next_id(&first, field(&first.body, "id").unwrap());
+        let r = plan::event(s.h.as_ref(), "test-a", &old, &first, &first.body).unwrap();
+        s.h.doc_create(&key(&old), r).await.unwrap();
+        drop(s.w.prepare(s.h.clone()).await.unwrap());
+        let cut = crate::cut::Cut::new(s.h.clone());
+        let one = s.publish_another(1).await;
+        let two = s.publish_another(2).await;
+        s.w.handle(cut.as_ref(), &one).await.unwrap();
+        // More revisions than the hub keeps of a document.
+        for n in 0..6 {
+            let change = |r: &mut Value| {
+                r["kept"] = n.into();
+                Ok(true)
+            };
+            amend(s.h.as_ref(), &old, change).await.unwrap();
+        }
+        cut.exhaust_next_listing(PREFIX);
+        s.w.handle(cut.as_ref(), &two).await.unwrap();
+        let unspent = cut.doc_keys(PREFIX).await;
+        assert!(unspent.is_err(), "the second event listed the runs");
+
+        // The next listing brings the two new runs, and leaves the known one alone.
+        s.forget();
+        let three = s.publish_another(3).await;
+        cut.fail_next_read(&key(&old));
+        s.w.handle(cut.as_ref(), &three).await.unwrap();
+        assert_eq!(s.w.unbound.lock().await.known.len(), 3);
+        let unspent = cut.doc_get(&key(&old)).await;
+        assert!(unspent.is_err(), "the known run was read again");
     }
 
     #[tokio::test(start_paused = true)]
