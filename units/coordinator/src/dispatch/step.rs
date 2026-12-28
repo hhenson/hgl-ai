@@ -780,6 +780,7 @@ impl Handling<'_> {
                 worker,
                 class,
                 choice: Ok(pick),
+                offer_revision: None,
             });
         }
         let step = Stepped {

@@ -19,6 +19,7 @@ const LIMIT: u64 = 64 << 10;
 struct Command {
     roots: Option<Vec<String>>,
     clone: Option<String>,
+    runner_tmp: Option<String>,
 }
 
 /// Without a directory it keeps nothing.
@@ -76,6 +77,7 @@ impl Journal {
                 nonce,
                 roots,
                 clone,
+                runner_tmp,
             },
         ) = (&self.dir, orphan)
         else {
@@ -88,6 +90,7 @@ impl Journal {
         let command = Command {
             roots: roots.clone(),
             clone: clone.clone(),
+            runner_tmp: runner_tmp.clone(),
         };
         // Whole and locked before it has its name, so nobody reads it as a lost one.
         let mut new = tempfile::NamedTempFile::new_in(dir)?;
@@ -128,12 +131,17 @@ impl Journal {
             // A damaged one may have started and may write anywhere.
             let command = held.read(LIMIT).ok();
             let command = command.and_then(|text| serde_json::from_str::<Command>(&text).ok());
-            let Command { roots, clone } = command.unwrap_or_default();
+            let Command {
+                roots,
+                clone,
+                runner_tmp,
+            } = command.unwrap_or_default();
             lost.push(Orphan::Recorded {
                 owner,
                 nonce: nonce.into(),
                 roots,
                 clone,
+                runner_tmp,
             });
         }
         Ok(lost)
@@ -167,6 +175,7 @@ mod tests {
             nonce: nonce.into(),
             roots: Some(vec!["/work/src".into()]),
             clone: Some("/work/clone".into()),
+            runner_tmp: Some(format!("/work/scratch/.step-runner-{nonce}")),
         };
         assert!(other.lost().unwrap().is_empty());
         let entry = mine.begin(&command).unwrap().unwrap();
@@ -187,6 +196,7 @@ mod tests {
                 nonce: nonce.into(),
                 roots: None,
                 clone: None,
+                runner_tmp: None,
             };
             assert!(mine.lost().unwrap() == [anywhere]);
         }

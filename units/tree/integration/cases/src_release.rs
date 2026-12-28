@@ -331,9 +331,18 @@ mod integration {
             .run(&f.seed, ["push", "--quiet", "origin", "main"])
             .unwrap();
         let tree = f.make(LOST);
+        // The gate gets the build output with the builder's record of it.
+        let seeded = [("build/out", "warm"), ("tmp/build-generation", "roots")];
+        for (name, text) in seeded {
+            std::fs::write(tree.join(name), text).unwrap();
+        }
         let ask = json!({"task":{"repo":"demo","issue":12},"purpose":"gate","user":build(),
             "merge":{"head":head,"base":base}});
-        f.trees.take(&ask, true).unwrap();
+        let made = f.trees.take(&ask, true).unwrap();
+        let copy = Path::new(made["dir"].as_str().unwrap());
+        for (name, text) in seeded {
+            assert_eq!(std::fs::read_to_string(copy.join(name)).unwrap(), text);
+        }
         let gate = format!("{KEY}=gate");
         assert_eq!(f.release(&gate, ID).unwrap()["user"], build());
         assert_eq!(code(f.release(&gate, ID)).0, "not-held");

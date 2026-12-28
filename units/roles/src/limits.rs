@@ -188,6 +188,19 @@ pub const TURN_GIB: Count = Count {
     least: 2,
     most: 512,
 };
+/// Parallelism inside the implementor's existing turn cap (#6517).
+pub const CARGO_BUILD_JOBS: Count = Count {
+    name: "cargo_build_jobs",
+    default: 4,
+    least: 1,
+    most: 256,
+};
+pub const RUST_TEST_THREADS: Count = Count {
+    name: "rust_test_threads",
+    default: 4,
+    least: 1,
+    most: 256,
+};
 /// The bytes that `hgl-ai record` prints at most of a file. An agent's tool cuts what a
 /// command prints at about 30,000, and the last line has to be seen.
 pub const RECORD_BYTES: Count = Count {
@@ -203,7 +216,14 @@ pub const ASK_WORDS: Count = Count {
     least: 10,
     most: 2000,
 };
-const COUNTS: [&Count; 10] = [
+/// Unexpected main lines a merge may remove from one file at Ready.
+pub const MERGE_LOST_LINES: Count = Count {
+    name: "merge_lost_lines",
+    default: 20,
+    least: 0,
+    most: i64::MAX as u64,
+};
+const COUNTS: [&Count; 13] = [
     &BUNDLE_LEAST,
     &BUNDLE_MOST,
     &COMMENT_BYTES,
@@ -212,8 +232,11 @@ const COUNTS: [&Count; 10] = [
     &GIT_BUSY_TRIES,
     &DIAGNOSTIC_BYTES,
     &TURN_GIB,
+    &CARGO_BUILD_JOBS,
+    &RUST_TEST_THREADS,
     &RECORD_BYTES,
     &ASK_WORDS,
+    &MERGE_LOST_LINES,
 ];
 
 /// Counts that a kept file of an earlier version may have. The coordinator acts on them now

@@ -473,17 +473,8 @@ mod tests {
             )
         );
         // The Git directory of the bootstrap is on that path too.
-        let parent = home.path.parent().context("parent")?;
-        let git = parent.join("git-tools");
-        fs::create_dir_all(&git)?;
+        let git = home.git_tools()?;
         put(&git.join("hgl-one"), "", 0o755)?;
-        let bin = home.path.join("toolchain/bin");
-        let launcher = format!(
-            "#!/bin/sh -p\nservice_path={}:{}:{SYSTEM_PATH}\n",
-            bin.display(),
-            git.display()
-        );
-        put(&parent.join("launch-builder"), &launcher, 0o755)?;
         assert_eq!(path(&host), host.service_path(), "it has no git");
         put(&git.join("git"), "", 0o755)?;
         let (h, git) = (home.path.display(), git.display());
