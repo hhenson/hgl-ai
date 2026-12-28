@@ -5,7 +5,9 @@ use crate::journal::{Admission, MemberCheck, TrainGate, TrainWork};
 pub(super) mod capacity;
 mod formation;
 mod isolate;
+mod proof;
 use formation::Tip;
+use proof::Proof;
 
 enum Progress {
     Waiting,
@@ -30,6 +32,8 @@ pub(super) struct Train {
     plan_only: bool,
     planned: Vec<(u64, Draft)>,
     targets: Vec<GateUnit>,
+    /// Of each unit and platform of `targets`, once all of them passed.
+    proofs: Vec<crate::builds::DispatchPass>,
     gate: bool,
     dispatch: bool,
     active: usize,
@@ -37,6 +41,8 @@ pub(super) struct Train {
     pub(super) again: bool,
     draining: Option<String>,
     isolating: Option<String>,
+    /// Why a pass of a unit train does not count.
+    refused: Option<String>,
 }
 
 impl Train {
@@ -170,6 +176,8 @@ impl Train {
             } else {
                 "waiting for the train gate"
             };
+            let refused = self.refused.iter().filter(|_| index < self.active);
+            let why = refused.fold(why.to_owned(), |why, refused| format!("{why}: {refused}"));
             standing.replace(5, on(5, why));
         }
         let line = format!(
@@ -288,6 +296,20 @@ impl Lander {
             )
             .await?
             .planned)
+    }
+
+    /// The EVT places of the build and the verdict of each pair, once the whole unit gate
+    /// passed. It writes what [Self::preview_unit_plan] does.
+    #[cfg(feature = "integration")]
+    pub async fn preview_unit_proof(&self, repo: &str) -> Result<Option<Vec<(u64, u64)>>> {
+        let train = Train {
+            gate: true,
+            plan_only: true,
+            ..Train::default()
+        };
+        let train = self.preview(repo, train).await?;
+        let places = train.proofs.iter().map(|p| (p.build, p.verdict)).collect();
+        Ok(train.passed.then_some(places))
     }
 
     #[cfg(feature = "integration")]
@@ -527,12 +549,29 @@ impl Lander {
             train.active = gate.members.len();
         }
         if let Some(gate) = gate.as_ref().filter(|g| g.unit_train())
-            && let Some(tip) = plans.last()
+            && let Some(tip) = plans.pop()
         {
             let remote = lane.remotes.as_ref().context("no Git remotes")?;
             (train.targets, train.planned) = tip
                 .unit_plan(gate, async |files| remote.ws.texts(files).await)
                 .await?;
+            // Only the saved gate owns the jobs. A new one has sent nothing yet.
+            if active.as_ref() == Some(gate) {
+                let view = &candidates.last().context("empty train")?.view;
+                let originals =
+                    complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
+                let hub = self.hub.as_ref();
+                match tip
+                    .prove(hub, gate, &train.planned, &jobs, &originals)
+                    .await?
+                {
+                    Proof::Passed(passes) => {
+                        train.passed = true;
+                        train.proofs = passes;
+                    }
+                    Proof::Waiting(why) => train.refused = why,
+                }
+            }
         }
         if let Some(first) = train.members.first() {
             let remote = lane.remotes.as_ref().context("no Git remotes")?;

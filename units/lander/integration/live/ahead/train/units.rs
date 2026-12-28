@@ -78,3 +78,95 @@ async fn asks_after_the_gate_is_pinned_wait_for_the_next_train() -> Result<()> {
     run.running.stop().await?;
     Ok(())
 }
+
+/// The request as the hub would carry it. Live sends of a unit train are off.
+fn sent(draft: &Draft) -> Result<Message> {
+    let mut request: Value = serde_json::from_str(include_str!(
+        "../../../../../../contracts/builder/req.builder.run.v2.examples/ok/gate.json"
+    ))?;
+    request["env"]["id"] = json!(draft.id);
+    request["env"]["about"] = json!(draft.about);
+    request["body"] = draft.body.clone();
+    let place = hgl_ai_kit::Place::new("REQ", 1);
+    Message::decode(&serde_json::to_vec(&request)?, place).map_err(anyhow::Error::msg)
+}
+
+#[tokio::test]
+async fn a_unit_gate_is_proved_once_each_pair_passed() -> Result<()> {
+    use super::super::super::queue_renew::edit;
+    let rig = rig_with(&CHECKS, &[(FILES[0], "2\n")]).await?;
+    let set = set_up(rig, Work::Silent, 6).await?;
+    let (run, _) = split_asks(set, &FILES[..3], "", 3, None).await?;
+    caught_up(&run).await?;
+    let main = run.fleet.on(MAIN).await?;
+    let planned = run.lander.preview_unit_plan("demo").await?;
+    let requests: Vec<_> = planned
+        .iter()
+        .map(|(_, draft)| sent(draft))
+        .collect::<Result<_>>()?;
+    // What the dispatch writer is to save before it sends.
+    let jobs: Value = requests
+        .iter()
+        .map(|m| {
+            let platform = format!("{}-{}", str_of(m, "platform"), str_of(m, "arch"));
+            let job = json!({
+                "unit":m.body["unit"],
+                "build":m.body["id"],
+                "platform":platform.replace("aarch64", "arm64"),
+                "until":"1970-01-01T01:00:00Z"
+            });
+            (m.env.id.clone(), job)
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into();
+    let (_, pinned) = edit(&run.fleet, |raw| {
+        raw["train_jobs"] = jobs.clone();
+        raw["train_sent"] = json!({"train_gate":raw["train_gate"], "train_jobs":jobs});
+    })
+    .await?;
+    let run = run.restarted().await?;
+    let tree = pinned["train_gate"]["members"][2]["staged"]["tree"]
+        .as_str()
+        .unwrap();
+    let on_line_5 = |pr| {
+        let status = told(&run.hub, pr).pop().unwrap();
+        row(&status, 5).1.to_owned()
+    };
+
+    let (last, first) = requests.split_last().unwrap();
+    answer_jobs(&run, first, tree, Work::Pass).await?;
+    assert_eq!(run.lander.preview_unit_proof("demo").await?, None);
+    assert_eq!(on_line_5(34), "waiting for the train gate");
+
+    // A pass of the ordinary gate, whose record does not say that its tests were whole.
+    answer_jobs(&run, std::slice::from_ref(last), tree, Work::Pass).await?;
+    let builder = run.fleet.hub("builder");
+    let key = format!("doc.builder.build.{}", str_of(last, "id"));
+    let whole = builder.doc_get(&key).await?.unwrap();
+    let mut partial = whole.value.clone();
+    partial.as_object_mut().unwrap().remove("test");
+    let revision = builder.doc_update(&key, partial, whole.revision).await?;
+    assert_eq!(run.lander.preview_unit_proof("demo").await?, None);
+    let why = on_line_5(34);
+    assert!(why.contains("does not cover the whole gate"), "{why}");
+
+    builder.doc_update(&key, whole.value, revision).await?;
+    let places = run.lander.preview_unit_proof("demo").await?.unwrap();
+    let of = |kind| stated(&run.hub, kind).into_iter().map(|m| m.place.seq);
+    let expected: Vec<_> = of("evt.builder.built")
+        .zip(of("evt.tester.verdict"))
+        .collect();
+    assert_eq!(places, expected);
+    assert_eq!(places.len(), planned.len());
+
+    assert!(gates(&run.hub).is_empty());
+    assert!(landings(&run.hub).is_empty());
+    assert!(attempts(&run.fleet.rig.primary).is_empty());
+    assert_eq!(run.fleet.on(MAIN).await?, main);
+    run.running.stop().await?;
+    Ok(())
+}
+
+fn str_of<'a>(m: &'a Message, key: &str) -> &'a str {
+    m.body[key].as_str().unwrap()
+}
