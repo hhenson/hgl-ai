@@ -7,78 +7,14 @@
 //! delivery. An older tester does not read the document: one that takes a repeated
 //! publication still makes a run of its own.
 //!
-//! A run of an older tester has no document. [`Runs`] knows those. No clock is compared.
+//! A run of an older tester has no document, and is looked for among the saved runs. No
+//! clock is compared.
 //!
 //! `again` and `fresh` are requests, and each has an id of its own.
 use super::*;
-use hgl_ai_kit::Revisions;
 use sha2::{Digest, Sha256};
 
 const BUILT: &str = "evt.builder.built";
-/// All documents of the testers: the runs, and the mark that shows how far they are read.
-const DOCS: &str = "doc.tester.";
-
-/// The runs that build events started, whichever tester saved them and however late. One
-/// watch gives them as they are written. It goes on from the last revision it gave, so only
-/// the first read is of all documents.
-#[derive(Default)]
-pub(super) struct Runs {
-    watch: Option<Revisions>,
-    /// The run's id, under the name of the document that binds it.
-    ids: HashMap<String, String>,
-}
-
-impl Runs {
-    /// Read all that was written before this call.
-    pub(super) async fn catch_up(&mut self, w: &Worker, h: &dyn Hub) -> Result<()> {
-        let began = self.watch.is_some();
-        match self.read(w, h).await {
-            // The watch ended, as where the bucket was made again. A new one reads it all.
-            Err(_) if began && self.watch.is_none() => self.read(w, h).await,
-            read => read,
-        }
-    }
-
-    async fn read(&mut self, w: &Worker, h: &dyn Hub) -> Result<()> {
-        if self.watch.is_none() {
-            self.ids.clear();
-            self.watch = Some(h.doc_watch_all(DOCS).await?);
-        }
-        // The watch gives writes in their order. Once it gives the mark, or a later write,
-        // it has given all before the mark.
-        let mark = w.mark(h).await?;
-        let watch = self.watch.as_mut().context("no watch")?;
-        let mut failed = None;
-        loop {
-            match watch.next().await {
-                Some(Ok(d)) => {
-                    if d.name.starts_with(PREFIX)
-                        && let Some(bound) = binding(&d.value)
-                    {
-                        let id = field(&d.value, "id")?;
-                        // Of several, the first: the ids begin with the time.
-                        let kept = self.ids.entry(bound).or_insert_with(|| id.to_owned());
-                        if id < kept.as_str() {
-                            *kept = id.to_owned();
-                        }
-                    }
-                    if d.revision.0 >= mark.0 {
-                        return Ok(());
-                    }
-                }
-                // One document that cannot be read does not end the watch.
-                Some(Err(e)) => failed = Some(e),
-                None => {
-                    self.watch = None;
-                    return Err(match failed {
-                        Some(e) => e.into(),
-                        None => anyhow::anyhow!("the watch of {DOCS} ended"),
-                    });
-                }
-            }
-        }
-    }
-}
 
 fn name(event: &str, build: &str) -> String {
     let of = json!([event, build]).to_string();
@@ -96,6 +32,13 @@ fn binding(r: &Value) -> Option<String> {
 }
 
 impl Worker {
+    /// Every run that is saved now. The first read is of all, in batches. A later one is of
+    /// what was written since, or of all where the kit cannot show that it goes on.
+    pub(super) async fn history(&self, h: &dyn Hub) -> Result<hgl_ai_kit::HeldDocs> {
+        let held = self.history.get_or_try_init(|| h.doc_hold(PREFIX)).await?;
+        Ok(held.newest().await?)
+    }
+
     /// The id of the event's run, whichever publication `m` is. The create decides between
     /// testers that read two publications at once. Made again, it changes nothing.
     pub(super) async fn bind(&self, h: &dyn Hub, m: &Message, build: &str) -> Result<String> {
@@ -125,17 +68,17 @@ impl Worker {
             Err(HubError::Denied { .. }) => None,
             Err(e) => return Err(e.into()),
         };
-        let mut runs = self.automatic.lock().await;
-        runs.catch_up(self, h).await?;
+        let id = next_id(m, build);
+        // The hash is the same for each publication. The oldest run comes first.
+        let hash = &id[15..];
+        let runs = self.history(h).await?;
+        let mut of = runs.iter().filter(|(name, _)| name.ends_with(hash));
         // The first copy that is kept can itself be a repeat, so a saved run goes first.
-        if let Some(id) = runs.ids.get(bound) {
-            return Ok(id.clone());
+        if let Some((_, d)) = of.find(|(_, d)| binding(&d.value).as_deref() == Some(bound)) {
+            return Ok(field(&d.value, "id")?.to_owned());
         }
         let same = |f: &Message| f.env.kind == m.env.kind && f.body["id"] == build;
-        Ok(next_id(
-            first.as_ref().filter(|f| same(f)).unwrap_or(m),
-            build,
-        ))
+        Ok(first.filter(same).map_or(id, |f| next_id(&f, build)))
     }
 }
 
@@ -320,24 +263,31 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_backlog_opens_one_watch_and_lists_nothing() {
+    async fn a_start_and_a_backlog_read_many_saved_runs_once() {
         let mut s = site();
-        let mut backlog = Vec::new();
-        for n in 0..300 {
-            s.built["env"]["id"] = format!("result-{n}").into();
-            backlog.push(s.publish().await.0);
+        let (first, _) = s.publish().await;
+        let build = field(&first.body, "id").unwrap();
+        let old = next_id(&first, build);
+        let mut r = plan::event(s.h.as_ref(), "test-b", &old, &first, &first.body).unwrap();
+        r["status"] = "pass".into();
+        r["published"] = true.into();
+        for n in 0..1000 {
+            let id = format!("20261201-000000-{n:06x}");
+            r["id"] = id.clone().into();
+            r["asked"]["event"]["id"] = format!("result-old-{n}").into();
+            s.h.doc_create(&key(&id), r.clone()).await.unwrap();
         }
-        s.p.clock.advance(chrono::Duration::days(13));
-        // `Cut` refuses a read of the events one by one.
+        // `Cut` refuses a read of the events one by one, and here a list of the runs.
         let cut = crate::cut::Cut::new(s.h.clone());
         cut.exhaust_next_listing(PREFIX);
-        let build = field(&backlog[0].body, "id").unwrap();
-        for m in backlog.iter().rev() {
-            let id = s.w.bind(cut.as_ref(), m, build).await.unwrap();
-            assert_eq!(id, next_id(m, build));
+        drop(s.w.prepare(cut.clone()).await.unwrap());
+        for n in 0..100 {
+            s.built["env"]["id"] = format!("result-{n}").into();
+            let m = s.publish().await.0;
+            let id = s.w.bind(cut.as_ref(), &m, build).await.unwrap();
+            assert_eq!(id, next_id(&m, build));
         }
-        let watches = cut.prefix_watches.load(std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(watches, 1);
+        assert_eq!(cut.holds.load(std::sync::atomic::Ordering::SeqCst), 1);
         let unspent = cut.doc_keys(PREFIX).await;
         assert!(unspent.is_err(), "the runs were listed");
     }

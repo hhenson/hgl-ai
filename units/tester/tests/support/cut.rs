@@ -3,8 +3,8 @@
 use async_trait::async_trait;
 use futures::StreamExt;
 use hgl_ai_kit::{
-    Answer, Clock, Deliveries, Doc, Draft, Hub, HubError, Message, Place, Revision, Revisions,
-    Seat, SendReceipt, StreamState, Time, hub::Result,
+    Answer, Clock, Deliveries, Doc, Draft, Held, Hub, HubError, Message, Place, Revision,
+    Revisions, Seat, SendReceipt, StreamState, Time, hub::Result,
 };
 use serde_json::Value;
 use std::sync::{
@@ -22,7 +22,7 @@ pub(crate) struct Cut {
     watch_setup: Mutex<Option<oneshot::Receiver<()>>>,
     pub setup_pending: Notify,
     full_list: Mutex<Option<String>>,
-    pub prefix_watches: AtomicUsize,
+    pub holds: AtomicUsize,
     delayed: Mutex<Option<(String, oneshot::Sender<Value>)>>,
     readback: Mutex<Option<String>>,
     lose_update: Mutex<Option<String>>,
@@ -57,7 +57,7 @@ impl Cut {
             watch_setup: Mutex::default(),
             setup_pending: Notify::new(),
             full_list: Mutex::default(),
-            prefix_watches: AtomicUsize::new(0),
+            holds: AtomicUsize::new(0),
             delayed: Mutex::default(),
             readback: Mutex::default(),
             lose_update: Mutex::default(),
@@ -372,9 +372,9 @@ impl Hub for Cut {
         }
         Ok(rows)
     }
-    async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {
-        self.prefix_watches.fetch_add(1, Ordering::SeqCst);
-        self.hub.doc_watch_all(prefix).await
+    async fn doc_hold(&self, prefix: &str) -> Result<Held> {
+        self.holds.fetch_add(1, Ordering::SeqCst);
+        self.hub.doc_hold(prefix).await
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         if self

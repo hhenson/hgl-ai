@@ -27,25 +27,14 @@ pub(super) async fn committed(h: &dyn Hub, r: &Value, id: &str, way: &str) -> Re
 impl Worker {
     /// The hub's time now, from a write of this tester.
     pub(super) async fn hub_now(&self, h: &dyn Hub) -> Result<Time> {
-        self.mark(h).await?;
-        let mark = h.doc_get(&self.mark_name()).await?;
-        Ok(mark.context("lost own mark")?.created)
-    }
-
-    fn mark_name(&self) -> String {
-        format!("doc.tester.mark.{}", self.lane.cfg.host)
-    }
-
-    /// Write this tester's mark. Each write to the bucket before it has a lower revision.
-    pub(super) async fn mark(&self, h: &dyn Hub) -> Result<Revision> {
-        let name = self.mark_name();
+        let name = format!("doc.tester.mark.{}", self.lane.cfg.host);
         loop {
             let written = match h.doc_get(&name).await? {
                 None => h.doc_create(&name, json!({})).await,
                 Some(d) => h.doc_update(&name, json!({}), d.revision).await,
             };
             match written {
-                Ok(revision) => return Ok(revision),
+                Ok(_) => return Ok(h.doc_get(&name).await?.context("lost own mark")?.created),
                 Err(HubError::Conflict { .. }) => {}
                 Err(e) => return Err(e.into()),
             }
