@@ -3,6 +3,10 @@ use hgl_ai_kit::hub::memory::Gate;
 
 async fn placed(two: &Two) -> (Message, String) {
     let build = two.example("doc.builder.build.v2", "ready-placed.json");
+    built(two, build).await
+}
+
+async fn built(two: &Two, build: Value) -> (Message, String) {
     let id = field(&build, "id").unwrap();
     let mut event = two.example("evt.builder.built.v2", "ready-worker.json");
     event["env"]["about"] = build["asked"]["request"]["env"]["about"].clone();
@@ -257,6 +261,52 @@ async fn a_placed_ready_fence_excludes_another_retry_of_the_original() {
         get(b.as_ref(), OLD).await.unwrap().value["status"],
         "not-run"
     );
+}
+
+/// Two asks have one pack, and its tester is away. The builder has already put another
+/// build in the place of the first one when the second is looked at.
+#[tokio::test(start_paused = true)]
+async fn a_build_replaced_for_its_own_ask_alone_does_not_end_the_run_of_a_borrower() {
+    let cases = [
+        ("another-ask", "ready_run", true),
+        ("another-ask", "override", false),
+        ("ask-ready-placed", "ready_run", false),
+    ];
+    for (ask, link, counts) in cases {
+        let mut two = Two::new();
+        let (a, peer) = two.tester("host-a", linux(), &[("host-b", mac())]);
+        let (b, owner) = two.tester("host-b", mac(), &[("host-a", linux())]);
+        let (m, first) = placed(&two).await;
+        let mut borrower = m.body.clone();
+        for k in ["asked", "ready_placement"] {
+            borrower[k] = two.example("doc.builder.build.v2", "ready-placed.json")[k].clone();
+        }
+        borrower["reused"] = json!({"from":m.body["id"],"host":"host-b","how":"pass"});
+        borrower["id"] = "20261228-060000-abcdef".into();
+        borrower["asked"]["request"]["env"]["id"] = ask.into();
+        let (other, second) = built(&two, borrower).await;
+        for m in [&m, &other] {
+            peer.jobs.handle(a.as_ref(), m).await.unwrap();
+        }
+        two.p.clock.advance(chrono::Duration::seconds(300));
+        peer.jobs.rescue_one(a.as_ref(), &key(&first)).await.unwrap();
+        let fenced = get(a.as_ref(), &first).await.unwrap().value;
+        assert_eq!(fenced["ready_rebuild"], true);
+        let builder = two.p.connect("builder");
+        let name = format!("{}{}", lane::BUILDS, field(&m.body, "id").unwrap());
+        let mut made = builder.doc_get(&name).await.unwrap().unwrap();
+        made.value["replaced"] = json!({"by":"20261228-070000-abcdef",link:first});
+        let at = made.revision;
+        builder.doc_update(&name, made.value, at).await.unwrap();
+
+        let row = get(b.as_ref(), &second).await.unwrap().value;
+        let build = owner.jobs.build_of(b.as_ref(), &row).await;
+        assert_eq!(build.is_ok(), counts, "{ask}: {build:?}");
+        peer.jobs.rescue_one(a.as_ref(), &key(&second)).await.unwrap();
+        let row = get(a.as_ref(), &second).await.unwrap().value;
+        assert_eq!(row["status"], "not-run");
+        assert_eq!(row["ready_rebuild"] == true, counts, "{ask}: {row}");
+    }
 }
 
 const RETRY: &str = "20261218-172241-4b5c6d";
@@ -522,9 +572,48 @@ async fn published(h: &Bus, id: &str) -> Value {
     }
 }
 
-/// The closer has looked for claims. A peer then makes one for an owner that is away, and
-/// the task is given out again before the closer looks a second time. The closer does
-/// that, or stops for good.
+/// A claim is made after the closer's first look, and the task is given out again before its
+/// second. The closer stands there. Its handle and its gate come with what `claim` gives.
+async fn claimed_between_looks<T>(
+    two: &Two,
+    (closer, c): (&Tester, &Bus),
+    t: &Value,
+    claim: impl Future<Output = T>,
+) -> (T, tokio::task::JoinHandle<Result<()>>, Gate) {
+    let tombstone = two.p.hub.gate(&format!("create:{}", closing::closed(t)));
+    let close = handles(closer, c, &closes(two, t));
+    tombstone.reached().await;
+    let claimed = claim.await;
+    let looks = two.p.hub.gate(&format!("newest:{PREFIX}"));
+    tombstone.open();
+    let looks = closing_at(two, c, t, looks, true).await;
+    closing::open_again(c.as_ref(), t, 2).await.unwrap();
+    (claimed, close, looks)
+}
+
+/// The closer stops for good.
+async fn stops(close: tokio::task::JoinHandle<Result<()>>, looks: Gate) {
+    close.abort();
+    assert!(close.await.unwrap_err().is_cancelled());
+    looks.open();
+}
+
+/// `again` of the run `id`, by a request of its own. The new run's ID comes with it.
+fn again(two: &Two, id: &str, request: &str) -> (Message, String) {
+    let mut m = two.example("req.tester.again.v1", "coordinator.json");
+    m["body"]["id"] = id.into();
+    m["env"]["id"] = request.into();
+    let m = message(&m);
+    let next = next_id(&m, "again");
+    (m, next)
+}
+
+async fn accepts(owner: &Tester, h: &Bus, m: &Message) {
+    let reply = owner.request(&ctx(h), m).await;
+    assert_eq!(reply.state, State::Accepted, "{:?}", reply.reason);
+}
+
+/// A peer makes the claim, for an owner that is away. The closer looks again, or stops.
 #[tokio::test(start_paused = true)]
 async fn a_claim_from_before_a_closure_never_starts_once_the_task_is_given_out_again() {
     for looks_again in [true, false] {
@@ -534,21 +623,15 @@ async fn a_claim_from_before_a_closure_never_starts_once_the_task_is_given_out_a
         let (c, closer) = two.tester("host-c", linux(), &[("host-b", mac())]);
         let (m, id) = placed(&two).await;
         let t = closing::decided(&m).unwrap();
-        let tombstone = two.p.hub.gate(&format!("create:{}", closing::closed(&t)));
-        let close = handles(&closer, &c, &closes(&two, &t));
-        tombstone.reached().await;
-        peer.jobs.handle(a.as_ref(), &m).await.unwrap();
-        let looks = two.p.hub.gate(&format!("newest:{PREFIX}"));
-        tombstone.open();
-        let looks = closing_at(&two, &a, &t, looks, true).await;
-        closing::open_again(a.as_ref(), &t, 2).await.unwrap();
+        let claim = peer.jobs.handle(a.as_ref(), &m);
+        let (claimed, close, looks) =
+            claimed_between_looks(&two, (&closer, &c), &t, claim).await;
+        claimed.unwrap();
         if looks_again {
             looks.open();
             close.await.unwrap().unwrap();
         } else {
-            close.abort();
-            assert!(close.await.unwrap_err().is_cancelled());
-            looks.open();
+            stops(close, looks).await;
         }
 
         owner.jobs.start(b.clone()).await.unwrap();
@@ -563,11 +646,8 @@ async fn a_claim_from_before_a_closure_never_starts_once_the_task_is_given_out_a
         assert!(row["ready_rebuild"].is_null(), "{row}");
 
         // The same Ready, asked for since.
-        let mut again = two.example("req.tester.again.v1", "coordinator.json");
-        again["body"]["id"] = id.into();
-        let reply = owner.request(&ctx(&b), &message(&again)).await;
-        assert_eq!(reply.state, State::Accepted, "{:?}", reply.reason);
-        let next = field(&reply.value.unwrap(), "id").unwrap().to_owned();
+        let (m, next) = again(&two, &id, "again-1");
+        accepts(&owner, &b, &m).await;
         published(&b, &next).await;
         assert_eq!(begun(&two), [next]);
         owner.jobs.shutdown().await;
@@ -582,17 +662,10 @@ async fn a_claim_from_before_a_closure_asks_for_no_rebuild_once_the_task_is_give
     let (c, closer) = two.tester("host-c", linux(), &[("host-b", mac())]);
     let (m, id) = placed(&two).await;
     let t = closing::decided(&m).unwrap();
-    let tombstone = two.p.hub.gate(&format!("create:{}", closing::closed(&t)));
-    let close = handles(&closer, &c, &closes(&two, &t));
-    tombstone.reached().await;
-    peer.jobs.handle(a.as_ref(), &m).await.unwrap();
-    let looks = two.p.hub.gate(&format!("newest:{PREFIX}"));
-    tombstone.open();
-    let looks = closing_at(&two, &a, &t, looks, true).await;
-    closing::open_again(a.as_ref(), &t, 2).await.unwrap();
-    close.abort();
-    assert!(close.await.unwrap_err().is_cancelled());
-    looks.open();
+    let claim = peer.jobs.handle(a.as_ref(), &m);
+    let (claimed, close, looks) = claimed_between_looks(&two, (&closer, &c), &t, claim).await;
+    claimed.unwrap();
+    stops(close, looks).await;
     two.p.clock.advance(chrono::Duration::seconds(300));
     peer.jobs.rescue_one(a.as_ref(), &key(&id)).await.unwrap();
     let row = get(a.as_ref(), &id).await.unwrap().value;
@@ -675,4 +748,136 @@ async fn a_fresh_run_of_a_task_that_was_given_out_again_starts() {
     let start = owner.jobs.begin(b.as_ref(), &next, None).await.unwrap();
     assert_eq!(start.unwrap().value["status"], "running");
     assert_eq!(begun(&two), [next]);
+}
+
+/// The placed Ready ended without a run, so that it can be asked for again.
+async fn not_run_once(two: &Two, owner: &Tester, h: &Bus) -> (Value, String) {
+    let (m, id) = placed(two).await;
+    owner.jobs.handle(h.as_ref(), &m).await.unwrap();
+    amend(h.as_ref(), &id, |r| {
+        r["status"] = "not-run".into();
+        r["published"] = true.into();
+        Ok(true)
+    })
+    .await
+    .unwrap();
+    (closing::decided(&m).unwrap(), id)
+}
+
+/// A retry looked at its task, which is closed and given out again before the retry takes
+/// the place of its Ready. Another one is asked for since. The closer marks the first one,
+/// or stops before that.
+#[tokio::test(start_paused = true)]
+async fn a_retry_from_before_a_closure_keeps_no_later_one_out() {
+    for looks_again in [true, false] {
+        let mut two = Two::new();
+        let (b, owner) = two.tester("host-b", mac(), &[("host-a", linux())]);
+        let (c, closer) = two.tester("host-c", linux(), &[("host-b", mac())]);
+        let (t, id) = not_run_once(&two, &owner, &b).await;
+        let slot = ready::slot(&get(b.as_ref(), &id).await.unwrap().value);
+        owner.jobs.start(b.clone()).await.unwrap();
+        let takes = two.p.hub.gate(&format!("create:{slot}"));
+        let (m, old) = again(&two, &id, "again-1");
+        let claim = async {
+            accepts(&owner, &b, &m).await;
+            takes.reached().await;
+        };
+        let ((), close, looks) = claimed_between_looks(&two, (&closer, &c), &t, claim).await;
+        if looks_again {
+            looks.open();
+            close.await.unwrap().unwrap();
+        } else {
+            stops(close, looks).await;
+        }
+        let row = get(b.as_ref(), &old).await.unwrap().value;
+        assert_eq!(row["closed"] == true, looks_again);
+
+        let (m, new) = again(&two, &id, "again-2");
+        let follows = two.p.hub.gate(&format!("create:{slot}"));
+        accepts(&owner, &b, &m).await;
+        follows.reached().await;
+        // The old one has the place, and does not settle yet.
+        let settles = two.p.hub.gate(&format!("put:{}", key(&old)));
+        takes.open();
+        settles.reached().await;
+        let holder = b.doc_get(&slot).await.unwrap().unwrap().value;
+        assert_eq!(holder["run"], old);
+        follows.open();
+        published(&b, &new).await;
+        assert_eq!(begun(&two), std::slice::from_ref(&new));
+        settles.open();
+        assert_eq!(published(&b, &old).await["not_run_cause"], "ended");
+        assert_eq!(begun(&two), [new]);
+        owner.jobs.shutdown().await;
+    }
+}
+
+/// The closer stopped before it marked the old retry, whose owner was away. A peer ends
+/// that one, and has not written it yet.
+#[tokio::test(start_paused = true)]
+async fn the_rescue_of_a_retry_from_before_a_closure_keeps_no_later_one_out() {
+    let mut two = Two::new();
+    let (a, peer) = two.tester("host-a", linux(), &[("host-b", mac())]);
+    let (b, owner) = two.tester("host-b", mac(), &[("host-a", linux())]);
+    let (c, closer) = two.tester("host-c", linux(), &[("host-b", mac())]);
+    let (t, id) = not_run_once(&two, &owner, &b).await;
+    let (m, old) = again(&two, &id, "again-1");
+    let claim = accepts(&owner, &b, &m);
+    let ((), close, looks) = claimed_between_looks(&two, (&closer, &c), &t, claim).await;
+    stops(close, looks).await;
+    let (m, new) = again(&two, &id, "again-2");
+    accepts(&owner, &b, &m).await;
+    two.p.clock.advance(chrono::Duration::seconds(300));
+    let ends = two.p.hub.gate(&format!("put:{}", key(&old)));
+    let rescue = rescues(&peer, &a, &key(&old));
+    ends.reached().await;
+    let slot = ready::slot(&get(a.as_ref(), &old).await.unwrap().value);
+    assert!(a.doc_get(&slot).await.unwrap().is_none());
+    let (cancel, started) = (Cancel::default(), AtomicBool::new(false));
+    let run = owner.jobs.run_job(b.clone(), &new, &cancel, &started).await;
+    run.unwrap();
+    assert_eq!(begun(&two), [new]);
+    ends.open();
+    rescue.await.unwrap().unwrap();
+    let row = get(a.as_ref(), &old).await.unwrap().value;
+    assert_eq!(row["not_run_cause"], "ended", "{row}");
+    assert!(row["ready_rebuild"].is_null(), "{row}");
+}
+
+/// A retry that was fenced, or that still waits, keeps its place in the open task.
+#[tokio::test(start_paused = true)]
+async fn a_closure_frees_no_place_of_a_fence_or_of_a_live_retry() {
+    for fenced in [true, false] {
+        let mut two = Two::new();
+        let (a, peer) = two.tester("host-a", linux(), &[("host-b", mac())]);
+        let (b, owner) = two.tester("host-b", mac(), &[("host-a", linux())]);
+        let (t, id) = not_run_once(&two, &owner, &b).await;
+        let ids = ["again-1", "again-2"].map(|request| again(&two, &id, request));
+        let closed = async || {
+            let close = closes(&two, &t);
+            peer.jobs.handle(a.as_ref(), &close).await.unwrap();
+            closing::open_again(a.as_ref(), &t, 2).await.unwrap();
+        };
+        if !fenced {
+            closed().await;
+        }
+        for (m, _) in &ids {
+            accepts(&owner, &b, m).await;
+        }
+        let [holder, other] = ids.map(|(_, id)| id);
+        let row = get(b.as_ref(), &holder).await.unwrap().value;
+        assert_eq!(owner.jobs.claim_ready(b.as_ref(), &row).await.unwrap(), None);
+        if fenced {
+            two.p.clock.advance(chrono::Duration::seconds(300));
+            let name = key(&holder);
+            peer.jobs.rescue_one(a.as_ref(), &name).await.unwrap();
+            closed().await;
+            let row = get(a.as_ref(), &holder).await.unwrap().value;
+            assert_eq!((&row["ready_rebuild"], &row["closed"]), (&json!(true), &json!(true)));
+        }
+        let row = get(b.as_ref(), &other).await.unwrap().value;
+        let why = owner.jobs.claim_ready(b.as_ref(), &row).await.unwrap().unwrap();
+        let expected = if fenced { "fenced for rebuild" } else { "is not over" };
+        assert!(why.contains(expected), "{why}");
+    }
 }
