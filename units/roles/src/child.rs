@@ -140,16 +140,10 @@ async fn run<F: Future<Output = io::Result<Output>>>(
     // Unpolled during the reap: the leader stays unwaited, so its group id stays its own.
     let done = read(child);
     tokio::pin!(done);
-    let limits = Limits::read(&stop.env);
-    let longest = limit.map(|wait| limits.get(wait)).unwrap_or_default();
     let why = tokio::select! {
         biased;
         out = &mut done => return out.map(Ok),
-        () = stop.asked() => "stopped by a controller's end".to_string(),
-        () = tokio::time::sleep(longest), if limit.is_some() => {
-            let shown = limit.map(|wait| limits.shown(wait)).unwrap_or_default();
-            format!("no answer within {}s: {shown}", longest.as_secs())
-        }
+        why = over(stop, limit) => why,
     };
     let limits = Limits::read(&stop.env);
     reap(
@@ -159,6 +153,20 @@ async fn run<F: Future<Output = io::Result<Output>>>(
     )
     .await;
     Ok(Err(why))
+}
+
+/// Why a child that gives no answer is ended, once it is time for that.
+pub(crate) async fn over(stop: &Stop, limit: Option<&Wait>) -> String {
+    let limits = Limits::read(&stop.env);
+    let longest = limit.map(|wait| limits.get(wait)).unwrap_or_default();
+    tokio::select! {
+        biased;
+        () = stop.asked() => "stopped by a controller's end".to_string(),
+        () = tokio::time::sleep(longest), if limit.is_some() => {
+            let shown = limit.map(|wait| limits.shown(wait)).unwrap_or_default();
+            format!("no answer within {}s: {shown}", longest.as_secs())
+        }
+    }
 }
 
 #[cfg(test)]

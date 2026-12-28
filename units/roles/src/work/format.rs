@@ -203,6 +203,7 @@ impl<'a> Formatter<'a> {
 /// either restored the original or reported where it is held.
 pub(super) const ORIGINAL: &str = "HGL_AI_RUSTFMT_ORIGINAL";
 const ARCHIVE_PREFIX: &str = "hgl-ai-rustfmt-original-";
+const KEPT_AS: &str = "rustfmt kept an original in the Git directory as ";
 const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
@@ -218,7 +219,8 @@ pub(super) struct Recovery {
 
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "rustfmt original of {path} changed during replacement and is kept at {saved}; restore those edits before committing"
+    "rustfmt original of {path} changed during replacement and is kept as {name} at {saved}; restore those edits before committing",
+    name = .saved.file_name().unwrap_or_default().display()
 )]
 struct ChangedOriginal {
     path: String,
@@ -274,20 +276,34 @@ pub(super) fn recover(
         None
     };
     if let Some(at) = &archived {
-        let notice = crate::redact::single_line(
-            &format!(
-                "rustfmt kept the original of {} at {}",
-                whole(&saved.path),
-                at.display()
-            ),
-            usize::MAX,
-        );
+        let notice = kept_notice(&saved.path, at);
         tracing::warn!("{notice}");
         rec.pending_format_archives.push(notice);
     }
     rec.formatting = None;
     write_work(dir, rec)?;
     Ok(archived)
+}
+
+/// The archive's name comes first and apart from its path: a home path is masked to its
+/// end, and nothing before the name can take it into a mask (hgl-ai#6432).
+fn kept_notice(path: &[u8], at: &Path) -> String {
+    let name = at.file_name().unwrap_or_default().display();
+    let text = format!(
+        "{KEPT_AS}{name}: it was {}, at {}",
+        whole(path),
+        at.display()
+    );
+    crate::redact::single_line(&text, usize::MAX)
+}
+
+/// The archive that a notice names. An earlier version had the name at the end alone.
+fn archive_id(notice: &str) -> Option<uuid::Uuid> {
+    let id = match notice.strip_prefix(KEPT_AS) {
+        Some(rest) => rest.strip_prefix(ARCHIVE_PREFIX)?.split_once(':')?.0,
+        None => notice.rsplit_once(ARCHIVE_PREFIX)?.1,
+    };
+    uuid::Uuid::parse_str(id).ok()
 }
 
 /// Finish the unlink if the formatter stopped between linking its original and
@@ -381,15 +397,11 @@ pub(super) fn render_diagnostics(
     notices.retain(|notice| {
         let shortened;
         let line = if notice.len() > DIAGNOSTIC_LIMIT {
-            let Some((_, id)) = notice.rsplit_once(ARCHIVE_PREFIX) else {
+            let Some(id) = archive_id(notice) else {
                 return true;
             };
-            let Ok(id) = uuid::Uuid::parse_str(id) else {
-                return true;
-            };
-            shortened = format!(
-                "rustfmt kept an original in the Git directory as {ARCHIVE_PREFIX}{id}. The work journal has the full source and archive paths."
-            );
+            shortened =
+                format!("{KEPT_AS}{ARCHIVE_PREFIX}{id}. The work journal has the full notice.");
             shortened.as_str()
         } else {
             notice.as_str()
@@ -616,21 +628,80 @@ fn ready_budget_leaves_complete_archive_notices_pending() {
     assert!(notices.is_empty());
 }
 
+/// hgl-ai#6432: a home path is masked to its end, and the archive's name with it.
 #[cfg(test)]
 #[test]
-fn an_oversized_notice_reports_its_archive_name_and_keeps_the_full_mapping() {
-    let archive = format!("{ARCHIVE_PREFIX}{}", "b1483ca6-5c7a-4b68-b72b-4da66625a45d");
-    let original = format!(
-        "rustfmt kept the original of {} at {archive}",
-        "dir/".repeat(600)
+fn each_kept_original_is_named_in_order_below_a_home_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    // Built when it runs, so that this source holds no such path.
+    let dir = temp.path().join(["home", "someone"].join("/"));
+    let (src, git_dir) = (dir.join("src"), dir.join("src/.git"));
+    std::fs::create_dir_all(&git_dir).unwrap();
+    let secret = "token=abcdefgh";
+    let mut rec = WorkRecord::default();
+    let mut names = Vec::new();
+    for (n, source) in ["a.rs", "b.rs", &format!("{secret}.rs")].iter().enumerate() {
+        // Something else has the place of the original, so it is archived.
+        std::fs::write(src.join(source), "newer\n").unwrap();
+        std::fs::write(git_dir.join(ORIGINAL), format!("original {n}\n")).unwrap();
+        rec.formatting = Some(Recovery {
+            path: source.as_bytes().to_vec(),
+            parent: parent_id(&fstat(std::fs::File::open(&src).unwrap()).unwrap()),
+            archive: None,
+        });
+        write_work(&dir, &rec).unwrap();
+        // Each is a turn of its own, which reads the journal again.
+        rec = super::read_work(&dir).unwrap();
+        let at = recover(&src, &dir, &git_dir, &mut rec).unwrap().unwrap();
+        names.push(at.file_name().unwrap().to_str().unwrap().to_owned());
+    }
+
+    let mut rec = super::read_work(&dir).unwrap();
+    assert_eq!(rec.pending_format_archives.len(), names.len());
+    for (notice, name) in rec.pending_format_archives.iter().zip(&names) {
+        assert!(notice.contains(name.as_str()), "{notice}");
+        assert!(!notice.contains("someone"), "{notice}");
+        assert!(!notice.contains("abcdefgh"), "{notice}");
+        assert_eq!(archive_id(notice), archive_id(&format!(" {name}")));
+    }
+    let told = render_diagnostics(
+        &mut rec.pending_format_archives,
+        &mut rec.long_format_archives,
+        "a later error".into(),
     );
-    let mut notices = vec![original.clone()];
-    let mut long_archives = Vec::new();
-    let diagnostics = render_diagnostics(&mut notices, &mut long_archives, String::new());
-    assert!(diagnostics.contains(&archive), "{diagnostics}");
-    assert!(diagnostics.len() <= DIAGNOSTIC_LIMIT);
-    assert_eq!(long_archives, [original]);
-    assert!(notices.is_empty());
+    let lines: Vec<_> = told.lines().collect();
+    assert_eq!(lines.len(), names.len() + 1, "{told}");
+    for (line, name) in lines.iter().zip(&names) {
+        assert!(line.contains(name.as_str()), "{told}");
+    }
+    assert!(rec.pending_format_archives.is_empty());
+    for (n, name) in names.iter().enumerate() {
+        let kept = std::fs::read_to_string(git_dir.join(name)).unwrap();
+        assert_eq!(kept, format!("original {n}\n"));
+    }
+}
+
+/// The name is found where this version has it and where an earlier one had it.
+#[cfg(test)]
+#[test]
+fn an_oversized_notice_of_either_form_keeps_its_name() {
+    let id = "b1483ca6-5c7a-4b68-b72b-4da66625a45d";
+    let other = "00000000-5c7a-4b68-b72b-4da66625a45d";
+    let archive = format!("{ARCHIVE_PREFIX}{id}");
+    // The source can have such a name too.
+    let source = format!("{}{ARCHIVE_PREFIX}{other}", "dir/".repeat(600));
+    let at = Path::new("/srv/x/.git").join(&archive);
+    for notice in [
+        kept_notice(source.as_bytes(), &at),
+        format!("rustfmt kept the original of {source} at {}", at.display()),
+    ] {
+        let mut notices = vec![notice.clone()];
+        let mut long = Vec::new();
+        let told = render_diagnostics(&mut notices, &mut long, String::new());
+        assert!(told.contains(&archive) && !told.contains(other), "{told}");
+        assert!(told.len() <= DIAGNOSTIC_LIMIT && notices.is_empty());
+        assert_eq!(long, [notice]);
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
