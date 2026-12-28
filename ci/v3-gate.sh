@@ -199,6 +199,36 @@ checks() {
     fail "units/checks: $1"
 }
 
+# The commits of $1 that the base lacks, along the first parents: each with its subject.
+chain_of() {
+  git rev-list --first-parent --no-commit-header --format='%H %s' "$base..$1" >"$scratch/chain" ||
+    die "cannot read the commits of $1"
+}
+claims_batch() { matches -Eq '^[0-9a-f]+ Batch( .*)?: merge #[0-9]+( at .*)?$' "$scratch/chain"; }
+# Adds what each member of a batch changes to $scratch/changed.z: a later member may restore
+# what an earlier one edits, and the sum then shows neither (hgl-ai#3210). A batch is read as
+# units/checks/src/batch.rs reads it. `checks change` proves the claim before anything is
+# built, so a false one is refused, and only adds targets until then.
+add_member_paths() {
+  chain_of HEAD
+  if ! claims_batch; then
+    # A gate build's own merge of the change onto the base is over the batch's tip.
+    parents=$(git rev-list --no-walk --no-commit-header --format=%P HEAD) ||
+      die "cannot read the parents of HEAD"
+    case $parents in
+      "$base "*' '*) return ;;
+      "$base "*) chain_of "${parents#* }" ;;
+      *) return ;;
+    esac
+    claims_batch || return 0
+  fi
+  while read -r commit _; do
+    git diff --name-only -z --no-renames "$commit^1" "$commit" >>"$scratch/changed.z" ||
+      die "cannot compare $commit with its first parent"
+  done <"$scratch/chain"
+  say "a batch: the paths of each member count, also where a later one restores them"
+}
+
 contracts=0
 kit=0
 base=
@@ -258,11 +288,19 @@ else
   fi
   base=$(git merge-base HEAD "$ref") && [ -n "$base" ] ||
     die "cannot find the merge base of HEAD and $ref; name a target"
+  head=$(git rev-parse --verify 'HEAD^{commit}') || die "cannot read HEAD"
+  if [ "$head" = "$base" ]; then
+    # No commit is no change. `checks change` would judge the working copy in its place.
+    say "nothing changed against $base"
+    exit 0
+  fi
   git diff --name-only -z --no-renames "$base" HEAD >"$scratch/changed.z" ||
     die "cannot compare HEAD with $base"
+  # Without units/checks no batch is proved, and the script's own rule takes one area.
+  [ -z "$checked" ] || add_member_paths
   lines_of "$scratch/changed.z" "$scratch/changed"
   if [ ! -s "$scratch/changed" ]; then
-    # The members of a batch may cancel out, and each must still keep the change rule.
+    # Commits that cancel out must still keep the change rule.
     [ -z "$checked" ] || checks change --base "$base"
     stop_on_failure
     say "nothing changed against $base"
@@ -820,9 +858,14 @@ programs=$programs/v3-targets
 runner=
 if [ "$integration" = 1 ] && [ -n "$gated${landing#0}" ] && [ -f ci/v3-recipe.rs ]; then
   prepare_runner
-  CARGO_TARGET_DIR=${programs%/v3-targets} cargo build --quiet --locked --manifest-path "$runner/Cargo.toml" --bin v3-recipe ||
+  CARGO_TARGET_DIR=${programs%/v3-targets} cargo build --quiet --locked --manifest-path "$runner/Cargo.toml" \
+    --message-format=json-render-diagnostics --bin v3-recipe >"$scratch/runner.json" ||
     die "cannot build the integration recipe runner"
-  runner=${programs%/v3-targets}/debug/v3-recipe
+  # Cargo says where the program is: with a configured target it is in no `debug/` of the
+  # target directory, where an older one may be left (hgl-ai#3554).
+  runner=$(LC_ALL=C sed -nE '/"executable":"/{s/^.*"executable":"(([^"\\]|\\.)*)".*$/\1/;s/\\(["\\])/\1/g;p;}' \
+    "$scratch/runner.json") && [ -f "$runner" ] && [ -x "$runner" ] ||
+    die "Cargo named no integration recipe runner"
 fi
 [ -z "$recipes" ] && [ "$pack" = 0 ] || prepare_runner
 if [ "$pack" = 1 ]; then

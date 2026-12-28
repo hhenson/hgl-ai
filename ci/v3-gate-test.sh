@@ -170,6 +170,16 @@ kit: cargo test --locked --no-fail-fast --features integration
 first: cargo test --locked --no-fail-fast --features integration
 other: cargo test --locked --no-fail-fast --features integration
 EXPECTED
+# With a configured target Cargo puts the runner elsewhere: one left in `debug/` never runs (#3554).
+old=$CARGO_TARGET_DIR/debug/v3-recipe
+mkdir -p "${old%/*}"
+rm -f "$old" # It is a hard link to what Cargo keeps.
+printf '#!/bin/sh\necho "an old runner"\nexit 1\n' >"$old"
+chmod +x "$old"
+(CARGO_BUILD_TARGET=$(rustc -vV | sed -n 's/^host: //p') && export CARGO_BUILD_TARGET &&
+  gate --integration first) >"$work/out" 2>&1 || { cat "$work/out"; exit 1; }
+grep -x 'first: cargo test --locked --no-fail-fast --features integration' "$LOG"
+rm "$old"
 # A unit's named programs are built and run by the same recipe expansion.
 cp units/first/integration.toml "$work/first.toml"
 cat >units/first/integration.toml <<EOF_RECIPE
@@ -504,9 +514,26 @@ for unit in first other; do
     "$unit" >"units/$unit/Cargo.toml"
   echo "fn main() { println!(\"program of $unit\"); }" >"units/$unit/src/main.rs"
 done
-own='"$REAL_CARGO" build --offline && MEET && "$CARGO_TARGET_DIR/debug/same" && echo "compiled in $CARGO_BUILD_BUILD_DIR"'
-meet first "$(echo "$own" | sed 's/MEET/echo go >"$ONE" \&\& read -r x <"$TWO"/')"
-meet other "$(echo "$own" | sed 's/MEET/read -r x <"$ONE" \&\& echo go >"$TWO"/')"
+# The program is where Cargo says, and each lane brings its build's status to the meeting: a
+# failed build ends both lanes, and neither waits for the other (#3554).
+cat >"$work/bin/built" <<'STUB'
+#!/bin/sh
+LC_ALL=C sed -nE '/"executable":"/{s/^.*"executable":"(([^"\\]|\\.)*)".*$/\1/;s/\\(["\\])/\1/g;p;}' "$1"
+STUB
+chmod +x "$work/bin/built"
+own() {
+  cat <<'STEP'
+"$REAL_CARGO" build --offline --message-format=json-render-diagnostics >"$HGL_AI_BUILD_DIR/built"
+mine=$?
+STEP
+  printf '%s\n' "$1"
+  cat <<'STEP'
+test "$mine $peer" = "0 0" || { echo "the builds ended with $mine and $peer"; exit 1; }
+"$(built "$HGL_AI_BUILD_DIR/built")" && echo "compiled in $CARGO_BUILD_BUILD_DIR"
+STEP
+}
+meet first "$(own 'echo "$mine" >"$ONE"; read -r peer <"$TWO"')"
+meet other "$(own 'read -r peer <"$ONE"; echo "$mine" >"$TWO"')"
 echo '# fixture' >>ci/v3-hub-units.txt
 commit
 (HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD^) HGL_AI_V3_AT_ONCE=2
@@ -517,6 +544,14 @@ for unit in first other; do
   grep -x "program of $unit" "$work/block" || { cat "$work/out"; exit 1; }
 done
 test "$(grep '^compiled in ' "$work/out" | sort -u | wc -l)" -eq 1
+echo 'fn main() { missing() }' >units/other/src/main.rs
+echo '# fixture' >>ci/v3-hub-units.txt
+commit
+(HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD^) HGL_AI_V3_AT_ONCE=2
+export HGL_AI_STRUCTURE_BASE HGL_AI_V3_AT_ONCE
+reject '  units/other: recipe.toml')
+grep -x 'the builds ended with 0 and 101' "$work/out"
+grep -x 'the builds ended with 101 and 0' "$work/out"
 
 # A bad figure gives the default, and says so.
 git restore --source="$good" "$recipe"

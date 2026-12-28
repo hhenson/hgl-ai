@@ -753,6 +753,65 @@ fn a_change_with_no_net_diff_is_still_judged_by_the_checks_unit() {
     }
 }
 
+/// A batch gates what each member touches, also where a later member restores it
+/// (hgl-ai#3210), and under a gate build's own merge too.
+#[test]
+fn a_batch_gates_what_its_members_touch_and_restore() {
+    let gate = Gate::new();
+    gate.change(&[("units/checks/Cargo.toml", "[package]\n[workspace]\n")]);
+    gate.set_origin_main();
+    let base = gate.rev("HEAD");
+    let git = |args: &[&str]| gate.repo.git(args);
+    git(&["checkout", "-q", "-b", "edits", &base]);
+    gate.change(&[("units/tree/src/lib.rs", "// change\n")]);
+    git(&["checkout", "-q", "-b", "restores"]);
+    gate.change(&[("units/tree/src/lib.rs", "")]);
+    git(&["checkout", "-q", "-b", "cap", &base]);
+    gate.change(&[("units/cap/src/lib.rs", "// change\n")]);
+    let merge = |message: &str, head: &str| {
+        git(&["merge", "-q", "--no-ff", "--no-edit", "-m", message, head]);
+    };
+    for (members, gates) in [
+        (&["edits", "restores"][..], "gates: units/tree\n"),
+        (
+            &["edits", "cap", "restores"],
+            "gates: units/cap units/tree\n",
+        ),
+    ] {
+        git(&["checkout", "-q", "--detach", &base]);
+        for (i, member) in members.iter().enumerate() {
+            merge(&format!("Batch 7: merge #{}", i + 1), member);
+        }
+        let batch = gate.rev("HEAD");
+        assert_output(gate.run(&[]), 0, &[gates]);
+        git(&["checkout", "-q", "--detach", &base]);
+        merge("Build merge of the batch onto main", &batch);
+        assert_output(gate.run(&[]), 0, &[gates]);
+        // The proof of the batch is the checks unit's: refused, it builds nothing.
+        gate.stub("cargo", "case \"$*\" in *' change '*) exit 1;; esac");
+        assert_output(gate.run(&[]), 1, &["FAIL units/checks: change"]);
+        assert!(!gate.log().contains("cargo test"));
+        gate.stub("cargo", "");
+    }
+    gate.wrap("git", "rev-list*) exit 128 ;;");
+    assert_output(gate.run(&[]), 1, &["FAIL cannot read the commits of HEAD"]);
+    assert_eq!(gate.log(), "");
+}
+
+/// With no commit there is no change, whatever the working copy holds (hgl-ai#3210).
+#[test]
+fn uncommitted_edits_are_no_change() {
+    let gate = Gate::new();
+    gate.change(&[("units/checks/Cargo.toml", "[package]\n[workspace]\n")]);
+    gate.set_origin_main();
+    gate.repo.write("kit/src/lib.rs", "// local\n");
+    gate.repo.write("units/tree/src/lib.rs", "// local\n");
+    for args in [&[][..], &["--hub"]] {
+        assert_output(gate.run(args), 0, &["nothing changed against"]);
+        assert_eq!(gate.log(), "", "{args:?}");
+    }
+}
+
 /// With units/checks, a run that gates no package still runs cargo for the unit's
 /// checks, so a missing cargo fails by name before anything runs.
 #[test]
