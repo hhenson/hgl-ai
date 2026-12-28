@@ -68,10 +68,12 @@ One loop for each repository of the landing settings, beside the kit's service:
    in flight (#6385). For a given ID, takeover and completion both write
    against the revision of the queued or running record. If takeover wins,
    the old write fails. If completion wins, the record can no longer move.
-   The builder publishes only after saving the result, and the tester reads
-   the saved outcome again before announcing it. Delayed delivery therefore
-   still reports the winning outcome. A peer can even report “not run” for
-   an absent host without changing the host in the record.
+   Both services publish only committed outcomes, so delayed delivery still
+   reports the winning outcome. A peer can report “not run” for an absent
+   host without changing the host in the record. The tester's `complete`
+   rereads the record before announcing the result. When a peer ends a run
+   for an absent tester, [`end_of_gone`](../tester/src/service/gone.rs)
+   announces the value it just committed and rereads the record afterward.
 
    See `take_over` in [builder](../builder/src/service/absent.rs) and
    `finish` in [its service](../builder/src/service.rs), and `rescue_one` in

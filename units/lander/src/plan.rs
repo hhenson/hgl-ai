@@ -1571,8 +1571,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn a_peer_can_report_not_run_for_an_absent_host() -> Result<()> {
+    fn staged_ask() -> Result<(LandAsk, Staged)> {
         let ask: LandAsk = serde_json::from_value(json!({"repo":"demo","pr":34,"issue":12,
             "head":"a".repeat(40),"asked_at":"20261218T000000Z","request":"land-1",
             "revision":1}))?;
@@ -1583,24 +1582,35 @@ mod tests {
             tree: "c".repeat(40),
             merge: "d".repeat(40),
         };
+        Ok((ask, staged))
+    }
+
+    fn empty_tree_gate<'a>(ask: &'a LandAsk, staged: &'a Staged, asked: &'a Asked) -> Gate<'a> {
+        Gate {
+            ask,
+            staged,
+            unit: "tree",
+            test_recipe: 1,
+            change: None,
+            originals: &[],
+            after: 0,
+            asked,
+            past: None,
+            recorded: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_peer_can_report_not_run_for_an_absent_host() -> Result<()> {
+        let (ask, staged) = staged_ask()?;
         for what in ["build", "tests"] {
             let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
             for unit in ["builder", "tester"] {
                 memory.unit(unit, unit, true);
             }
             let hub = memory.connect("lander");
-            let mut gate = Gate {
-                ask: &ask,
-                staged: &staged,
-                unit: "tree",
-                test_recipe: 1,
-                change: None,
-                originals: &[],
-                after: 0,
-                asked: &Asked::new(),
-                past: None,
-                recorded: None,
-            };
+            let asked = Asked::new();
+            let mut gate = empty_tree_gate(&ask, &staged, &asked);
             let platform = "linux-x86_64";
             let mut build = gate.request(&staged.main, platform, "")?.body;
             let id = build["id"].as_str().unwrap().to_owned();
@@ -1665,29 +1675,9 @@ mod tests {
             for unit in ["builder", "tester"] {
                 hub.unit(unit, unit, hosts);
             }
-            let ask: LandAsk = serde_json::from_value(json!({"repo":"demo","pr":34,"issue":12,
-                "head":"a".repeat(40),"asked_at":"20261218T000000Z","request":"land-1",
-                "revision":1}))?;
-            let staged = Staged {
-                pr: 34,
-                main: "b".repeat(40),
-                head: ask.head.clone(),
-                tree: "c".repeat(40),
-                merge: "d".repeat(40),
-            };
+            let (ask, staged) = staged_ask()?;
             let asked = Asked::new();
-            let mut gate = Gate {
-                ask: &ask,
-                staged: &staged,
-                unit: "tree",
-                test_recipe: 1,
-                change: None,
-                originals: &[],
-                after: 0,
-                asked: &asked,
-                past: None,
-                recorded: None,
-            };
+            let mut gate = empty_tree_gate(&ask, &staged, &asked);
             let State::Open(first) = gate.state(&hub.connect("lander"), "linux-x86_64").await?
             else {
                 panic!("no request");
