@@ -9,44 +9,23 @@ use std::collections::BTreeMap;
 
 impl Worker {
     pub(super) async fn placed_build(&self, h: &dyn Hub, r: &Value) -> Result<Option<Value>> {
+        let Some(build) = self.placement(h, r).await? else {
+            return Ok(None);
+        };
+        self.lane.check_build(&build.name, &build.value)?;
+        Ok(Some(build.value))
+    }
+
+    /// The build of `r` as it is saved, if `r` is its placed Ready.
+    pub(super) async fn placement(&self, h: &dyn Hub, r: &Value) -> Result<Option<Doc>> {
         if !plan::ready_release(r) {
             return Ok(None);
         }
         let name = format!("{}{}", lane::BUILDS, field(r, "build")?);
-        let Some(build) = h.doc_get(&name).await? else {
-            return Ok(None);
-        };
-        if !plan::placed_ready(r, &build.value) {
-            return Ok(None);
-        }
-        self.lane.check_build(&name, &build.value)?;
-        Ok(Some(build.value))
+        let build = h.doc_get(&name).await?;
+        Ok(build.filter(|b| plan::placed_ready(r, &b.value)))
     }
 
-    /// The fence belongs to the original ask and build. A retry has
-    /// another run id, and a borrower of the pack has another build.
-    pub(super) async fn fenced(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
-        if !plan::ready_release(r) {
-            return Ok(false);
-        }
-        let ask = &r["asked"]["event"]["ask"];
-        Ok(self.history(h).await?.values().any(|d| {
-            let other = &d.value;
-            other["ready_rebuild"] == true
-                && other["build"] == r["build"]
-                && other["asked"]["event"]["ask"] == *ask
-        }))
-    }
-
-    pub(super) async fn check_repeat(&self, h: &dyn Hub, r: &Value) -> Result<()> {
-        ensure!(r["ready_rebuild"] != true, "Ready fenced for rebuild");
-        if let Some(build) = self.placed_build(h, r).await? {
-            ensure!(!self.fenced(h, r).await?, "Ready fenced for rebuild");
-            self.lane.check_placement(r, &build)?;
-            self.lane.in_force(h, &build).await?;
-        }
-        Ok(())
-    }
     /// Runs are found by the host that they name, so it has to be the one
     /// that the hub proves.
     pub(crate) fn check_identity(&self, h: &dyn Hub) -> Result<()> {

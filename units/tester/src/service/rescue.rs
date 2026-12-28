@@ -172,7 +172,8 @@ impl Worker {
             || r["replaced"].is_object()
             || cancel::reason(h, r).await?.is_some()
             || in_force::why(h, r, &Value::Null).await?.is_some()
-            || closing::is_closed(h, &task).await?;
+            || self.claim_ready(h, r).await?.is_some()
+            || !closing::stays_open(h, &task).await?;
         let mut next = r.clone();
         line::clear(&mut next);
         next.as_object_mut().unwrap().remove("fetching");

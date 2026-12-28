@@ -687,7 +687,7 @@ async fn the_log_of_a_run_is_gone_only_with_the_life_of_its_task() {
         reply.value.is_some_and(|v| v["gone"] == "with-task")
     };
     assert!(!answers(OLD).await);
-    closing::close(h.as_ref(), &t, 5).await.unwrap();
+    tester.jobs.close_task(h.as_ref(), &t, 5).await.unwrap();
     assert!(answers(OLD).await && answers(former).await);
     closing::open_again(h.as_ref(), &t, 8).await.unwrap();
     assert!(!answers(OLD).await);
@@ -1707,7 +1707,7 @@ async fn reconnect_rescues_another_run_while_a_closed_attempt_drains() {
         let job = (cancel.clone(), done);
         worker.active.lock().unwrap().insert(OLD.into(), job);
 
-        closing::close(h.as_ref(), &t, 5).await.unwrap();
+        tester.jobs.close_task(h.as_ref(), &t, 5).await.unwrap();
         closing::open_again(h.as_ref(), &t, 8).await.unwrap();
         let later = "20261219-090000-00000b";
         local["id"] = later.into();

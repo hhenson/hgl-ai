@@ -436,6 +436,9 @@ does not name is unknown there: that host would end its artifacts as not run.
   Unix. Keep Windows out of placement until it supports local transfer.
   The claim watch starts work saved by a peer even before the built event
   reaches the owner. A fence covers every retry of that ask and build.
+  `doc.tester.ready.*` names the one live run of each ask and build. Only
+  that run can start, state a result or be fenced. Another retry takes its
+  place once it has ended with no fence and no result in force.
 - Every tester receives each build event and tick. For other automatic
   runs, among compatible testers,
   placement prefers a live host with a free slot, then lower one-minute load,
@@ -483,7 +486,10 @@ For a placed Ready the same grace applies. A peer on any platform can
 end the pending run at its current revision with `ready_rebuild`. A later
 result or `again` cannot revive it. Builder follows that record to rebuild
 elsewhere under the original ask. A closed, cancelled or replaced run
-does not call for a rebuild.
+does not call for a rebuild. A closure marks the claims of all testers
+before its tombstone, so a fence that is being written loses. A marked
+claim ends without a start, also once the task is given out again. A claim
+made since then is left alone.
 
 On ordinary takeover the run keeps its ID, original ask, retry links and start notification. Its
 `claims` list records previous owners, revisions, states and transfer times.

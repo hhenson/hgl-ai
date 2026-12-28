@@ -156,6 +156,9 @@ impl Worker {
                     "run is still in force{}",
                     past(&old)
                 );
+                if let Some(why) = self.ready_taken(h, &old).await? {
+                    bail!(why);
+                }
                 let mut r = plan::repeat(h, &self.lane.cfg.host, &next_id(m, "again"), &old);
                 if m.env.sender == "coordinator" {
                     if let Some(reason) = cancel::reason(h, &old).await? {

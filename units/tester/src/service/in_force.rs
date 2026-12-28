@@ -103,6 +103,7 @@ pub(super) async fn withheld(worker: &Worker, h: &dyn Hub, r: &Value) -> Result<
     } else {
         None
     };
+    let fence = worker.fenced(h, r).await?;
     // Read last and anew: `fresh` can have written it since `r` was read.
     let own = get(h, id).await?.value;
     let replaced = !own["replaced"].is_null();
@@ -118,6 +119,7 @@ pub(super) async fn withheld(worker: &Worker, h: &dyn Hub, r: &Value) -> Result<
     }
     let Some(why) = build
         .or(source)
+        .or_else(|| fence.then(|| "its Ready is fenced for a rebuild".into()))
         .or_else(|| replaced.then(|| "the test run is replaced".into()))
     else {
         return Ok(false);
