@@ -205,6 +205,10 @@ static ABSOLUTE_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
 static QUOTED_TEXT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#""([^"\r\n]*)"|'([^'\r\n]*)'"#).expect("quoted path pattern"));
 
+// An explicit file field can carry punctuation that otherwise separates tokens.
+static FILE_FIELD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\bfile=([^\s"'\x60\x1b]+)"#).expect("file path field"));
+
 fn formatter_path(line: &str) -> Option<(&str, &str)> {
     let (path, location) = line
         .strip_prefix("Diff in ")?
@@ -222,6 +226,9 @@ fn absolute_parent_path(path: &str) -> bool {
 
 fn has_absolute_parent_path(line: &str) -> bool {
     formatter_path(line).is_some_and(|(path, _)| absolute_parent_path(path))
+        || FILE_FIELD
+            .captures_iter(line)
+            .any(|field| absolute_parent_path(&field[1]))
         || QUOTED_TEXT.captures_iter(line).any(|quoted| {
             quoted
                 .get(1)
@@ -488,6 +495,7 @@ mod tests {
         let checkout = CheckoutPaths::new("/srv/work/tree").unwrap();
         for line in [
             "file=/srv/work/other/../tree/src/lib.rs:17\n",
+            "file=/srv/work/other,dir/../tree/src/lib.rs:17\n",
             "-I/srv/work/other/../tree/src/lib.rs\n",
             "\x1b[31m/srv/work/other/../tree/src/lib.rs\x1b[0m\n",
             "open \"/srv/work/other dir/../tree/src/lib.rs\"\n",
@@ -507,6 +515,7 @@ mod tests {
         for line in [
             r#"+ const TEXT: &str = include_str!("fixtures/../shared.txt");"#,
             "compare /tmp/output with fixtures/../shared.txt",
+            "file=/srv/work/other,dir compare fixtures/../shared.txt",
         ] {
             assert_eq!(checkout.repository_line(line), None);
         }

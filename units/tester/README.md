@@ -195,8 +195,9 @@ At the program's end each one left gets one attempt, all of them within
 outcome or stop the program.
 
 Each run saves its outcome before releasing its workspace. Failed sends retry on
-the hub clock. Restart restores a saved final summary, finishes pending
-sends and ends interrupted work as not run. A recorded task closure
+the hub clock. A stop waits for a send under way before it releases
+`tester.lock`, and leaves later retries to the next start. Restart restores
+a saved final summary, finishes pending sends and ends interrupted work as not run. A recorded task closure
 also ends pending runs during recovery or publication retry. Recovery waits for cap's
 private result when the test may have started. Before authorizing the
 test, the launcher atomically replaces the setup record. A surviving
