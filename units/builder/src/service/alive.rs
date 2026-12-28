@@ -80,7 +80,9 @@ pub(super) struct Signs {
     /// The epoch of this start. An earlier start writes no sign over a later one's.
     pub owner: i64,
     /// Recomputed at startup and on recipe activation, reused on every beat.
-    repositories: Option<BTreeSet<String>>,
+    installed: Option<inventory::Installed>,
+    /// The peers can read these recipes by the document of this start.
+    shared: bool,
     /// Only the latest activation may finish updating the inventory.
     scan: u64,
     /// The last sign was withdrawn. What still runs here goes on.
@@ -427,11 +429,11 @@ impl Worker {
     pub(super) async fn refresh_repositories(
         &self,
         h: &dyn Hub,
-        scan: impl Future<Output = Result<BTreeSet<String>>>,
+        scan: impl Future<Output = Result<inventory::Installed>>,
     ) {
         let generation = {
             let mut signs = self.signs.lock().await;
-            signs.repositories = None;
+            signs.installed = None;
             signs.scan += 1;
             signs.scan
         };
@@ -441,7 +443,10 @@ impl Worker {
             return;
         }
         match result {
-            Ok(repos) => signs.repositories = Some(repos),
+            Ok(installed) => {
+                signs.installed = Some(installed);
+                signs.shared = false;
+            }
             Err(error) => tracing::warn!(%error, "cannot list installed build recipes"),
         }
         drop(signs);
@@ -452,13 +457,26 @@ impl Worker {
 
     pub(super) async fn beat(&self, h: &dyn Hub) -> Result<()> {
         let cfg = &self.lane.cfg;
-        let signs = self.signs.lock().await;
+        let mut signs = self.signs.lock().await;
+        let signs = &mut *signs;
         if h.host().is_some() && *self.admits.borrow() {
             let holds = cfg.waits.get().alive_for;
             let (runs, refuses) = (self.lane.available(), self.lane.refuses());
             let mut sign = running_sign(&cfg.host, signs.owner, holds, runs, refuses);
-            if let Some(repos) = &signs.repositories {
-                sign["buildable_repositories"] = json!(repos);
+            // The recipes first: a repository in the sign says that they can be read. The sign
+            // itself does not wait for them.
+            if let Some(installed) = &signs.installed {
+                if !signs.shared {
+                    let share = inventory::share_installed(h, &cfg.host, signs.owner, installed);
+                    match share.await {
+                        Ok(()) => signs.shared = true,
+                        Err(error) => tracing::warn!(%error, "cannot list the recipes here"),
+                    }
+                }
+                if signs.shared {
+                    let repos: Vec<_> = installed.keys().collect();
+                    sign["buildable_repositories"] = json!(repos);
+                }
             }
             owner::post_own(h, &name(&cfg.host), signs.owner, sign).await?;
         }

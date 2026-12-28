@@ -1888,6 +1888,7 @@ fetch_main      10m
 kept_retry      30s
 look_retry      30s
 owner_retry     30s
+ready_ask       30s
 remote_grace    10s
 reply_kept      30s
 reread          30s

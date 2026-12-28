@@ -9,11 +9,14 @@ use crate::{
 };
 
 const NOT_ELIGIBLE: &str = "builder no longer eligible: ask for a new build";
+pub(super) const NO_PAIR: &str = "no eligible Ready builder and tester";
 
 enum Target<'a> {
     Request(Option<&'a str>),
     // A build that moves, as a request, with what its former attempt chose from main.
     Moved(Option<&'a str>, &'a Value),
+    // A Ready on this host alone, by the recipe that is installed there.
+    Pair(&'a str, &'a Value, &'a crate::Recipe),
     // An election is provisional until the owner commits the submission.
     Claim(&'a str),
     // The kit passed the request to this builder. It stays unless another has more packages.
@@ -75,6 +78,14 @@ fn prefer_able(rows: &mut Vec<BuilderRecord>, refusing: &BTreeSet<String>, passe
         let equal = |r: &BuilderRecord| r.platform == row.platform && r.arch == row.arch;
         !refuses(row) || passed == Some(row.label.as_str()) || !able.iter().any(equal)
     });
+}
+
+/// Whether a step that `recipe` has for the builder `row` takes a name that is reserved for
+/// the generated checks. The checkout refuses it.
+fn takes_reserved(recipe: &crate::Recipe, row: &BuilderRecord) -> bool {
+    recipe.steps.iter().any(|step| {
+        reserved_check(step) && step.applies(row.platform) && step.on_arch(row.arch.as_deref())
+    })
 }
 
 /// The state that the operator gave the builder of `host`.
@@ -260,7 +271,10 @@ impl Worker {
     /// Whether every package that the release `r` with the ask `b` needs is known and here.
     async fn has_inputs(&self, h: &dyn Hub, b: &Value, r: &Value) -> Result<bool> {
         let resolved = absent::resolved(r);
-        let packages = self.placement_data_at(h, b, &resolved).await?.packages;
+        let packages = self
+            .placement_data_at(h, b, &resolved, None)
+            .await?
+            .packages;
         let platform = format!("{}-{}", self.lane.exec.platform().as_str(), self.lane.arch);
         let Some(required) = packages[platform].as_object() else {
             return Ok(false);
@@ -331,7 +345,9 @@ impl Worker {
                     .is_none_or(|a| Some(a) == r.arch.as_deref())
         });
         let addressed = |row: &BuilderRecord| match target {
-            Target::Request(Some(host)) | Target::Moved(Some(host), _) => row.label == host,
+            Target::Request(Some(host)) | Target::Moved(Some(host), _) | Target::Pair(host, ..) => {
+                row.label == host
+            }
             _ => true,
         };
         let live = |row: &BuilderRecord| row.reachable;
@@ -341,15 +357,16 @@ impl Worker {
         if rows.is_empty() || destination.is_none() && rows.iter().any(live) {
             return Ok(Placement::Unsupported);
         }
-        let resolved = match target {
-            Target::Moved(_, resolved) => resolved,
-            _ => &Value::Null,
+        let (resolved, installed) = match target {
+            Target::Moved(_, resolved) => (resolved, None),
+            Target::Pair(_, resolved, recipe) => (resolved, Some(recipe)),
+            _ => (&Value::Null, None),
         };
         let inventory::PlacementData {
             mut recipe,
             packages,
             pending_omissions,
-        } = self.placement_data_at(h, b, resolved).await?;
+        } = self.placement_data_at(h, b, resolved, installed).await?;
         let trigger = request::trigger(b);
         let steps: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
         let checks = b["repo"] == "hgl-ai";
@@ -415,16 +432,8 @@ impl Worker {
         // Prefer a conflict-free plan only among eligible hosts. If none
         // is clean, checkout reports the reserved name. A delivery address
         // must not change that choice during admission or retry.
-        let conflicts = |row: &BuilderRecord| {
-            checks
-                && recipe.as_ref().is_some_and(|r| {
-                    r.steps.iter().any(|step| {
-                        reserved_check(step)
-                            && step.applies(row.platform)
-                            && step.on_arch(row.arch.as_deref())
-                    })
-                })
-        };
+        let conflicts =
+            |row: &BuilderRecord| checks && recipe.as_ref().is_some_and(|r| takes_reserved(r, row));
         let all_conflict = rows.iter().all(conflicts);
         rows.retain(|row| addressed(row) && (all_conflict || !conflicts(row)));
         if rows.is_empty() {
@@ -703,8 +712,9 @@ impl Worker {
             if let Some(existing) = h.doc_get(&key(id)).await? {
                 return Ok(Some(field(&existing.value, "host")?.into()));
             }
-            if self.place_ready(m, &m.body) {
-                return self.route_ready(h, m, &m.to_json()).await.map(Some);
+            let request = m.to_json();
+            if self.place_ready(h, m, &request).await? {
+                return self.route_ready(h, m, &request).await.map(Some);
             }
             let task = m
                 .env
@@ -734,7 +744,12 @@ impl Worker {
             }
             if self.placed_anew(h, &old).await? {
                 let ask = &old["asked"];
-                if self.place_ready(m, asked_body(ask)) {
+                if self.place_ready(h, m, &ask["request"]).await? {
+                    // The coordinator serves no request while it waits for this answer. So
+                    // this one is accepted first and placed after it ([`Worker::place_later`]).
+                    if m.env.sender == "coordinator" {
+                        return Ok(None);
+                    }
                     return self.route_ready(h, m, &ask["request"]).await.map(Some);
                 }
                 return self

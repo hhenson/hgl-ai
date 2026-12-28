@@ -51,7 +51,8 @@ impl Worker {
         Ok(place_retry(r)
             || (r["status"] == "not-run"
                 && r["purpose"] == "ready"
-                && self.lane.cfg.waits.get().ready_placement)
+                && self.lane.cfg.waits.get().ready_placement
+                && !routing::ready::pinned(h, &r["asked"]["request"]).await?)
             || r["status"] == "not-run" && self.is_gone(h, field(r, "host")?).await?)
     }
 

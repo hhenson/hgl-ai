@@ -3,18 +3,20 @@
 //! write of the record decides: it is for the revision that the peer read, so of two peers
 //! one gets it, and every later write of the former builder fails. That builder may come
 //! back at any time. It then stops its attempt and frees the checkout.
+use super::routing::ready::For;
 use super::*;
 use hgl_ai_kit::clock::Time;
 use std::time::Duration;
 
 /// What to keep of a build that starts anew elsewhere, besides what was asked. The rest is
 /// of the former attempt.
-const KEPT: [&str; 7] = [
+const KEPT: [&str; 8] = [
     "started_at",
     "landing",
     "landing_seq",
     "retry_of",
     "automatic_retry",
+    "again_of",
     "without",
     "replaces",
 ];
@@ -205,11 +207,14 @@ impl Worker {
         let mut r = self.initial(hub, id, row["asked"].clone());
         if !over && row["ready_placement"].is_string() {
             let request = &row["asked"]["request"];
-            let choice = self.choose_ready(hub, request, &resolved).await?;
+            let choice = self
+                .choose_ready(hub, request, &resolved, For::Recovery, None)
+                .await?;
             if choice["host"] != here {
                 return Ok(());
             }
-            self.verify_ready(hub, &request["body"], &resolved).await?;
+            self.verify_ready(hub, &request["body"], &resolved, For::Recovery)
+                .await?;
             r["ready_placement"] = choice["reason"].clone();
         } else if !over {
             match self.takeover(hub, &row, None).await? {

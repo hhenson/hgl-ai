@@ -35,6 +35,7 @@ mod gone;
 mod handover;
 mod inventory;
 mod landing;
+mod later;
 pub(crate) use landing::{CLAIMS, claim_doc};
 mod owner;
 pub(crate) use crate::waits::follow_waits;
@@ -195,7 +196,9 @@ async fn free_id(h: &dyn Hub, old: &str) -> Result<String> {
         let hash = crate::lane::digest(format!("{old}:stamp:{n}").as_bytes());
         let time = h.clock().now().format("%Y%m%d-%H%M%S");
         let id = format!("{time}-{:06x}", hash & 0xffffff);
-        if h.doc_get(&key(&id)).await?.is_none() {
+        if h.doc_get(&key(&id)).await?.is_none()
+            && !rebuild::kept_for_another(h, &json!({"id":id})).await?
+        {
             return Ok(id);
         }
         n += 1;
@@ -430,6 +433,8 @@ pub struct Worker {
     admin: Arc<dyn Admin>,
     history: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     artifact_claims: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
+    /// The testers' runs, once one of them has fenced a build.
+    runs: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     active: Arc<Mutex<HashMap<String, Cancel>>>,
     slots: queue::Places,
     /// From taking the checkout through its verified release, even across
@@ -489,6 +494,7 @@ impl Worker {
             admin: lane.clone(),
             history: Default::default(),
             artifact_claims: Default::default(),
+            runs: Default::default(),
             lane,
             active: Default::default(),
             slots: queue::Places::new(slots),
@@ -550,9 +556,22 @@ impl Worker {
             value: Some(json!({"id":id})),
             ..Reply::accepted()
         };
+        if rebuild::kept_for_another(h.as_ref(), &r).await? {
+            self.withdraw_build(h.as_ref(), &r).await?;
+            return Err(IdTaken.into());
+        }
         match h.doc_create(&key(id), r.clone()).await {
-            Ok(_) if r["status"] == "queued" => self.start_queued(h, id).await?,
-            Ok(_) => publish(h.as_ref(), &r, &self.lane).await?,
+            Ok(_) => {
+                // Again: it may have been kept meanwhile, for a build that found no record.
+                if rebuild::kept_for_another(h.as_ref(), &r).await? {
+                    self.withdraw_build(h.as_ref(), &r).await?;
+                    return Err(IdTaken.into());
+                }
+                match r["status"] == "queued" {
+                    true => self.start_queued(h, id).await?,
+                    false => publish(h.as_ref(), &r, &self.lane).await?,
+                }
+            }
             Err(HubError::Conflict { .. }) => {
                 let old = get(h.as_ref(), id).await?;
                 if !same_build(&old.value, &r, &self.lane.cfg.host) {
@@ -570,6 +589,24 @@ impl Worker {
             Err(e) => return Err(e.into()),
         }
         Ok(reply)
+    }
+    /// Take back the queued record of `r`, whose ID is kept for another build. It has not
+    /// started: that needs the same look before.
+    async fn withdraw_build(&self, h: &dyn Hub, r: &Value) -> Result<()> {
+        let name = key(field(r, "id")?);
+        while let Some(d) = h.doc_get(&name).await?
+            && d.value["replaces"] == r["replaces"]
+            && d.value["asked"] == r["asked"]
+            && d.value["host"] == self.lane.cfg.host
+            && d.value["status"] == "queued"
+        {
+            match h.doc_delete(&name, d.revision).await {
+                Ok(()) => break,
+                Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
     }
     /// Start a build whose queued record is on the hub, or wake the successor for it.
     /// A successor that came after this look at the owner finds the record in the queue.
@@ -955,6 +992,10 @@ impl Worker {
         let Some((mut d, end_asked)) = self.take_queued(h.as_ref(), id, cancel).await? else {
             return Ok(());
         };
+        // Its submission stopped before it could look.
+        if rebuild::kept_for_another(h.as_ref(), &d.value).await? {
+            return self.withdraw_build(h.as_ref(), &d.value).await;
+        }
         if end_asked {
             // Its end was asked for while another builder had it, which gave it back. The
             // record first: whoever finds the wish ends the build.
@@ -2198,8 +2239,9 @@ impl Worker {
             _ => None,
         };
         let id = made.unwrap_or_else(|| next_id(m, way));
-        self.again_as(h, m, old, way, id).await
+        self.again_as(h, m, old, way, id, None).await
     }
+    /// `choice`: the coordinator's for this builder, where it was asked before.
     async fn again_as(
         &self,
         h: Bus,
@@ -2207,12 +2249,34 @@ impl Worker {
         old: &Value,
         way: &str,
         id: String,
+        choice: Option<&Value>,
     ) -> Result<Reply> {
+        // One revision decides whether another build may start: a fence of the tester can come
+        // at any time, and is no leave for that. Only a placed Ready gets one.
+        let now = match old["ready_placement"].is_string() {
+            true => Some(get(h.as_ref(), field(old, "id")?).await?),
+            false => None,
+        };
+        let old = now.as_ref().map_or(old, |d| &d.value);
+        if way == "again" && old["replaced"]["ready_run"].is_string() {
+            let by = rebuild::linked(h.as_ref(), old).await?;
+            return Ok(Reply {
+                value: Some(json!({"id":by})),
+                ..Reply::accepted()
+            });
+        }
         let mut r = self.initial(h.as_ref(), &id, old["asked"].clone());
-        let mut leader = get(h.as_ref(), work(old)).await?;
+        let mut leader = match &now {
+            Some(d) if work(old) == old["id"] => d.clone(),
+            _ => get(h.as_ref(), work(old)).await?,
+        };
+        let asks_again = way == "again" && m.env.kind == "req.builder.again";
         ensure!(
             leader.value["host"] == self.lane.cfg.host
-                || (way == "again" && self.placed_anew(h.as_ref(), old).await?),
+                || way == "again"
+                    && (choice.is_some()
+                        || asks_again && self.committed(h.as_ref(), m).await?.is_some()
+                        || self.placed_anew(h.as_ref(), old).await?),
             "the builder of {} has this work; if it will not come back, ask for a new build",
             field(&leader.value, "host")?
         );
@@ -2228,6 +2292,9 @@ impl Worker {
                 }
                 r["automatic_retry"] = true.into();
             }
+            if old["purpose"] == "ready" {
+                r["again_of"] = old["id"].clone();
+            }
             if old["replaces"].is_string() {
                 r["replaces"] = old["replaces"].clone();
             }
@@ -2237,13 +2304,17 @@ impl Worker {
         }
         // Only this build itself, saved by an earlier delivery, was looked at before.
         let saved = h.doc_get(&key(&id)).await?;
-        if saved.is_none_or(|s| !same_build(&s.value, &r, &self.lane.cfg.host))
-            && (way != "again"
-                || m.env.kind != "req.builder.again"
-                || !self.admit_ready(h.as_ref(), m, &mut r).await?)
-        {
+        if saved.is_some_and(|s| same_build(&s.value, &r, &self.lane.cfg.host)) {
+            // Submitted again as it is.
+        } else if let Some(choice) = choice {
+            let b = asked_body(&r["asked"]);
+            self.verify_ready(h.as_ref(), b, &Value::Null, ready::For::Recovery)
+                .await?;
+            r["ready_placement"] = choice["reason"].clone();
+        } else if !asks_again || !self.admit_ready(h.as_ref(), m, &mut r).await? {
             if old["ready_placement"].is_string() && m.env.kind != "req.builder.again" {
-                self.verify_ready(h.as_ref(), asked_body(&r["asked"]), &Value::Null)
+                let b = asked_body(&r["asked"]);
+                self.verify_ready(h.as_ref(), b, &Value::Null, ready::For::Same)
                     .await?;
                 r["ready_placement"] = "fresh build on the original artifact host".into();
             } else {
@@ -2304,8 +2375,8 @@ impl Worker {
             _ => ensure!(
                 !pending(old)
                     && (!judged(old)
-                        || old["replaced"].is_object()
-                        || leader.value["replaced"].is_object()),
+                        || rebuild::overridden(old)
+                        || rebuild::overridden(&leader.value)),
                 "build is still in force; `hgl-ai build override fresh {} --reason TEXT` replaces it",
                 field(old, "id")?
             ),
@@ -2356,12 +2427,18 @@ impl Worker {
             work(r) == work(old) && r["id"] != old["id"] && judged(r) && r["gone"] != true
         }) {
             let id = field(&r, "id")?;
+            // Its tester's fence has a rebuild under way, which uses no former result.
+            if r["replaced"]["ready_run"].is_string() {
+                answers.push(field(&r["replaced"], "by")?.to_owned());
+                continue;
+            }
             if r["host"] != self.lane.cfg.host {
                 left.push(id.to_owned());
                 continue;
             }
             let by = next(&r);
-            match self.again_as(h.clone(), m, &r, "again", by.clone()).await {
+            let again = self.again_as(h.clone(), m, &r, "again", by.clone(), None);
+            match again.await {
                 Ok(_) => answers.push(by),
                 Err(error) => {
                     tracing::warn!(%id, %error, "a build is not answered again");
@@ -2464,21 +2541,16 @@ impl Worker {
             }
             "req.builder.again" => {
                 let doc = get(h.as_ref(), field(&m.body, "id")?).await?;
-                if doc.value["replaced"]["ready_run"].is_string() {
-                    let by = field(&doc.value["replaced"], "by")?;
-                    let next = get(h.as_ref(), by).await?;
-                    ensure!(
-                        next.value["replaces"] == doc.value["id"]
-                            && next.value["asked"] == doc.value["asked"],
-                        "invalid Ready successor"
-                    );
-                    return Ok(Reply {
-                        value: Some(json!({"id":by})),
-                        ..Reply::accepted()
-                    });
-                }
-                if !self.placed_anew(h.as_ref(), &doc.value).await? {
-                    self.owner_here(h.as_ref(), m).await?;
+                let fenced = doc.value["replaced"]["ready_run"].is_string();
+                if !fenced {
+                    if let Some(reply) = self.place_later(h.as_ref(), m, &doc.value).await? {
+                        return Ok(reply);
+                    }
+                    if self.committed(h.as_ref(), m).await?.is_none()
+                        && !self.placed_anew(h.as_ref(), &doc.value).await?
+                    {
+                        self.owner_here(h.as_ref(), m).await?;
+                    }
                 }
                 self.again(h, m, &doc.value, "again").await
             }
@@ -2545,9 +2617,9 @@ impl Worker {
             let repo = task.repo.as_deref().context("missing repo")?;
             let issue = task.issue.context("no issue")?;
             let end = if b["action"] == "closed" {
-                json!({"ended":true,"builds":[]})
+                json!({"ended":true,"ended_seq":m.place.seq,"builds":[]})
             } else {
-                json!({"ended":true})
+                json!({"ended":true,"ended_seq":m.place.seq})
             };
             self.record_landing(h.as_ref(), repo, issue, end).await?;
         }

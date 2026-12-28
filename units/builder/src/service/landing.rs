@@ -647,12 +647,28 @@ impl Worker {
                 .as_ref()
                 .map(|r| r.value.clone())
                 .unwrap_or_else(|| json!({"repo":repo,"issue":issue}));
+            // A task that was opened again ends again, also after the cleanup of its first life.
+            let ended = row["ended_seq"].as_u64().max(part["ended_seq"].as_u64());
             if row["done"] == true || row["waiting_for_salvage"] == true {
-                return Ok(());
+                if row["ended_seq"].as_u64() == ended {
+                    return Ok(());
+                }
+                row["ended_seq"] = ended.into();
+                match h
+                    .doc_update(&name, row, old.context("lost landing")?.revision)
+                    .await
+                {
+                    Ok(_) => return Ok(()),
+                    Err(HubError::Conflict { .. }) => continue,
+                    Err(e) => return Err(e.into()),
+                }
             }
             row.as_object_mut()
                 .context("bad landing record")?
                 .extend(part.as_object().unwrap().clone());
+            if ended.is_some() {
+                row["ended_seq"] = ended.into();
+            }
             let wrote = match old {
                 Some(d) => h.doc_update(&name, row, d.revision).await,
                 None => h.doc_create(&name, row).await,
@@ -669,17 +685,23 @@ impl Worker {
     }
 
     /// Whether the task of the build `r` has ended, so that this builder's own cleanup would
-    /// have ended the build. A landed artifact outlasts its task, and an ask that names a
-    /// life is of a task that was opened again.
+    /// have ended the build. A landed artifact outlasts its task. An ask that names a life is
+    /// of a task that was opened again, by the event at that place in EVT: only an end after
+    /// that place is the end of that life.
     pub(super) async fn task_over(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
         let Some(issue) = task_issue(r).filter(|_| r["landing"].is_null()) else {
             return Ok(false);
         };
-        if !asked_body(&r["asked"])["life"].is_null() {
-            return Ok(false);
-        }
         let row = h.doc_get(&landing(h, field(r, "repo")?, issue)).await?;
-        Ok(row.is_some_and(|d| d.value["ended"] == true))
+        let Some(row) = row.filter(|d| d.value["ended"] == true) else {
+            return Ok(false);
+        };
+        let life = &asked_body(&r["asked"])["life"];
+        Ok(life.is_null()
+            || row.value["ended_seq"]
+                .as_u64()
+                .zip(life.as_u64())
+                .is_some_and(|(ended, life)| ended > life))
     }
 
     /// Resume the saved landings. A listing that fails is tried again, also at the start.

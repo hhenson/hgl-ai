@@ -172,6 +172,7 @@ it, and why its table was refused, or the full JSON document with
 | Key | Default | Range | What it is |
 | --- | --- | --- | --- |
 | `reread` | `30s` | 1 s to 1 h | between two reads of this table |
+| `ready_ask` | `30s` | 1 s to 5 min | for the coordinator's choice of a Ready's host ([Placement](#placement)); the asker's own deadline ends it earlier |
 | `kept_retry` | `30s` | 1 s to 1 h | between two tries to free a checkout that a remote command may still write |
 | `owner_retry` | `30s` | 1 s to 1 h | between two tries to take a queued build, or to state what it waits for, after the hub did not answer |
 | `build_limit` | `0s` | 0 s to 7 days | from taking a slot to the result, including preparation, steps, packing and cleanup. Zero uses ten times the usual duration, with a 15 minute minimum. A change counts from the original start. |
@@ -696,15 +697,35 @@ Explicit hosts keep their route. A platform pin limits the candidates.
 Otherwise the default and the other complete pairs offered by Roles are
 eligible. A repository build with no platform uses the recipe's targets.
 
-Each candidate needs a current sign listing the repository, a live tester
-on the same host and both queue snapshots. Full queues count. The coordinator
-chooses without reserving a place. The destination checks eligibility again
-and records the reason alongside the host. That decision stays with the
-build through a switch change. After `absent_for`, a takeover chooses again.
+Each candidate needs a current sign listing the repository, the unit's own
+recipe on that host with a step for its target, a live tester there (by the
+tester's `alive.v1`, `silent_after` included) and both queue snapshots.
+`doc.builder.recipes.<host>` lists each host's recipes by digest, with the
+texts in `doc.builder.recipe-text.<digest>`. Full queues count. A draining
+pair is only the fallback. A pair whose plan takes a reserved check name is
+left out if another offered pair has none.
+
+The coordinator chooses without reserving a place. The kit commits the host
+after that, so `doc.builder.ready-choice.<kind>.<id>.<n>` keeps one choice and
+reason for its choice number `n`. The destination takes only the choice of the
+committed route and checks eligibility again. That decision stays with the
+build through a switch change. An `again` keeps a host that the first asker
+named, but not one that the kit passed the ask to.
+
+The coordinator serves no request while it waits for an answer. So its own
+`again` is accepted first, in `doc.builder.ready-again.<id>`, and placed after
+the answer, also after a restart. After `absent_for`, a takeover chooses again.
+A takeover, a rebuild and an accepted `again` go to active pairs only.
+
 When the tester fences an automatic release after its grace period, the
-original pass keeps its files. Its replacement link commits one rebuild ID.
+original pass keeps its files. Its replacement link commits one rebuild ID,
+which `doc.builder.reserved.<id>` keeps from every other build before that. The
+fence ends that ask alone: work that it shares stands for the others. Only a
+fence of a whole automatic release run counts, with no other answer to the ask.
 Builders follow tester records from startup and retry missing successors
-at `look_retry` until a live pair can rebuild under the original request.
+at `look_retry` until a live pair can rebuild under the original request. A
+stop or the end of the task ends it. An ask that names a life of its task ends
+with a close after that place in EVT.
 
 While it takes requests, a builder writes `doc.builder.sign.<host>` every
 `waits.alive_every`, and at once when its waits, its remote executor or

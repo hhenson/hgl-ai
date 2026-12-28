@@ -403,7 +403,8 @@ async fn a_slow_inventory_scan_allows_beats_newer_scans_and_withdrawal() {
     let slow = worker.refresh_repositories(h, async {
         started.send(()).unwrap();
         released.await.unwrap();
-        Ok(BTreeSet::from(["old".to_owned()]))
+        let units = BTreeMap::from([("demo".to_owned(), RECIPE.to_owned())]);
+        Ok(BTreeMap::from([("old".to_owned(), units)]))
     });
     let during = async {
         scanning.await.unwrap();
