@@ -267,6 +267,74 @@ fn the_window_is_that_of_the_cause_and_the_stops_are_always_there() {
     assert_eq!(f.model("a", "balanced")["stops"][1], Value::Null);
 }
 
+fn guard(model: &str, scope: &str, stop: u8) -> Value {
+    json!({"runtime":"codex","profile":"a","model":model,"account":"0123456789ab",
+        "max_age_s":1800,"limits":[{"scope":scope,"window":"week","stop_at_pct":stop}]})
+}
+
+fn guards(all: Value) -> Policy {
+    serde_json::from_value(json!({ "guards": all })).unwrap()
+}
+
+#[test]
+fn a_stop_of_the_whole_account_stops_every_model_of_it() {
+    let mut f = two_models();
+    f.rules.usage_dispatch = guards(json!({"a":guard("balanced", "all", 22)}));
+    f.week(21., Some(LATER));
+    assert!(f.select(1, "impl").is_ok());
+    f.week(22., Some(LATER));
+    let why = f.select(1, "impl").unwrap_err();
+    assert!(
+        why.contains("all week is 22% used (rotation limit 22%)"),
+        "{why}"
+    );
+    states(&f.state("a"), "stop", Some(LATER));
+    for model in ["balanced", "frontier"] {
+        let state = f.model("a", model);
+        states(&state, "stop", Some(LATER));
+        assert_eq!(state["stops"][0]["stop_at_pct"], 22.0, "{model}");
+    }
+
+    // A narrow limit beside it keeps to the guard's own model.
+    let mut both = guard("balanced", "all", 22);
+    let narrow = json!({"scope":"balanced","window":"week","stop_at_pct":50});
+    both["limits"].as_array_mut().unwrap().push(narrow);
+    f.rules.usage_dispatch = guards(json!({"a":both}));
+    f.usage[0].buckets.push(Bucket {
+        scope: "balanced".into(),
+        window: "week".into(),
+        used_pct: 50.,
+        resets_at: Some(LATER.into()),
+    });
+    for model in ["balanced", "frontier"] {
+        states(&f.model("a", model), "stop", Some(LATER));
+    }
+    f.week(21., Some(LATER));
+    let state = f.model("a", "balanced");
+    states(&state, "stop", Some(LATER));
+    assert_eq!(state["scope"], "balanced");
+    let state = f.model("a", "frontier");
+    assert_eq!(state["open"], true);
+    let all = json!([{"scope":"all","window":"week","stop_at_pct":22.0}]);
+    assert_eq!(state["stops"], all);
+    f.usage[0].buckets.pop();
+    f.week(22., Some(LATER));
+
+    // One guard for each model, as the rules had to be: the lowest stop counts.
+    f.rules.usage_dispatch = guards(json!({"a":guard("balanced", "all", 22),
+        "b":guard("frontier", "all", 50)}));
+    states(&f.model("a", "frontier"), "stop", Some(LATER));
+    f.week(21., Some(LATER));
+    assert!(f.select(1, "impl").is_ok());
+
+    // A model with no guard of its own takes the age of the account's.
+    f.rules.usage_dispatch = guards(json!({"a":guard("balanced", "all", 22)}));
+    let mut pool = f.pool();
+    pool.now += chrono::Duration::seconds(1801);
+    let state = json!(pool.accounts())["a"]["models"]["frontier"].clone();
+    assert_eq!(state["detail"], "usage reading is stale");
+}
+
 /// `a` offers two models.
 fn two_models() -> Fixture {
     let mut f = alone(&["a"]);
@@ -279,8 +347,14 @@ fn two_models() -> Fixture {
 #[test]
 fn one_open_model_opens_the_account_and_else_the_first_to_work_again_counts() {
     let mut f = two_models();
-    f.rotation();
-    f.week(90., Some(LATER));
+    f.rules.usage_dispatch = guards(json!({"a":guard("balanced", "balanced", 85)}));
+    f.usage[0].buckets.push(Bucket {
+        scope: "balanced".into(),
+        window: "week".into(),
+        used_pct: 90.,
+        resets_at: Some(LATER.into()),
+    });
+    // A limit of a narrower scope keeps to its model.
     assert_eq!(f.select(1, "impl").unwrap().model.unwrap(), "frontier");
     let state = f.state("a");
     assert_eq!(state["open"], true);

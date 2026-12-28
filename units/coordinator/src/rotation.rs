@@ -59,6 +59,14 @@ pub struct Guard {
     max_age_s: i64,
     limits: Vec<Limit>,
 }
+impl Guard {
+    /// The limits that count for this model: all of them for the guard's own,
+    /// and for another those of the whole account (#6621).
+    fn limits(&self, model: &str) -> impl Iterator<Item = &Limit> {
+        let own = self.model == model;
+        self.limits.iter().filter(move |l| own || l.scope == "all")
+    }
+}
 #[derive(Debug, Deserialize)]
 struct Limit {
     scope: String,
@@ -205,9 +213,10 @@ impl Policy {
             .filter(move |g| g.profile == login && g.runtime == runtime)
     }
 
+    /// The guards that have a limit for this model.
     fn guards(&self, login: &str, runtime: &str, model: &str) -> impl Iterator<Item = &Guard> {
         self.login_guards(login, runtime)
-            .filter(move |g| g.model == model)
+            .filter(move |g| g.limits(model).next().is_some())
     }
 
     /// The rules' own stop figure of each window, the lowest where two guards
@@ -219,7 +228,8 @@ impl Policy {
         model: &str,
     ) -> BTreeMap<(&str, &str), f64> {
         let mut stops = BTreeMap::new();
-        for limit in self.guards(login, runtime, model).flat_map(|g| &g.limits) {
+        let guards = self.guards(login, runtime, model);
+        for limit in guards.flat_map(|g| g.limits(model)) {
             if let Some(stop) = limit.stop_at_pct {
                 let window = (limit.scope.as_str(), limit.window.as_str());
                 let lowest = stops.entry(window).or_insert(stop);
@@ -304,14 +314,20 @@ impl Rules {
             add_spent(&mut found, spent);
         }
         let before_guards = found.len();
+        // A model with a guard of its own keeps to the age that this one takes.
+        let named = policy
+            .guards(login, &record.runtime, model)
+            .any(|g| g.model == model);
         for guard in policy.guards(login, &record.runtime, model) {
-            if (now - observed).num_seconds() > guard.max_age_s
-                || (now - collected).num_seconds() > guard.max_age_s
+            let aged = !named || guard.model == model;
+            if aged
+                && ((now - observed).num_seconds() > guard.max_age_s
+                    || (now - collected).num_seconds() > guard.max_age_s)
             {
                 found.push(stale());
                 continue;
             }
-            for limit in &guard.limits {
+            for limit in guard.limits(model) {
                 let own = |b: &&Bucket| b.scope == limit.scope && b.window == limit.window;
                 let buckets: Vec<_> = record.buckets.iter().filter(own).collect();
                 let pct = match used(buckets.iter().map(|b| b.used_pct)) {
@@ -350,7 +366,7 @@ impl Rules {
                 || scope == model
                 || policy
                     .guards(login, &record.runtime, model)
-                    .any(|g| g.limits.iter().any(|l| l.scope == scope))
+                    .any(|g| g.limits(model).any(|l| l.scope == scope))
         };
         let counted: Vec<_> = record
             .buckets
