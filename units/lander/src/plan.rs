@@ -1800,7 +1800,7 @@ pub(crate) mod tests {
             life,
             ..empty_tree_gate(&ask, &staged, &asked)
         };
-        let request = |life| gate(life).request(&staged.main, platform, "");
+        let request = |life| gate(life).request(&staged.main, platform, "", false);
         let first = request(None)?;
         assert_eq!(
             first.id.as_deref(),
@@ -2032,7 +2032,7 @@ pub(crate) mod tests {
             ..empty_tree_gate(&ask, &staged, asked)
         };
         let none = Asked::new();
-        let first = gate(Some(57), &none, None).request(&staged.main, platform, "")?;
+        let first = gate(Some(57), &none, None).request(&staged.main, platform, "", false)?;
         let again = hub.clock().now();
         let late = (ask.request.clone(), Told::Late { again });
         let late = Asked::from([(first.id.clone().unwrap(), late)]);
