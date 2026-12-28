@@ -881,7 +881,6 @@ impl Lander {
     ) -> Result<plan::Asked> {
         let mut slot = r.slot.lock().await;
         let journal = self.journal(&mut slot, repo, &s.figures).await?;
-        journal.refresh().await?;
         self.mend_answers(journal, repo, active).await?;
         Ok(journal.train_answers().clone())
     }
@@ -908,10 +907,11 @@ impl Lander {
                 own.insert(id.clone(), (owner.clone(), plan::Told::Accepted));
             }
         }
-        match own.is_empty() {
-            true => Ok(()),
-            false => journal.save_train_answers(active, own).await,
+        if own.is_empty() {
+            return Ok(());
         }
+        journal.refresh().await?;
+        journal.save_train_answers(active, own).await
     }
 
     /// Keep the tip on the forge, save each job, then send them together.
