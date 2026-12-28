@@ -776,10 +776,9 @@ struct Refusal {
     body: Value,
 }
 
-/// All that one fenced write replaces.
 /// A gate request, saved before it leaves (hgl-ai#5798). It stays when its entry leaves: the
-/// builder can still be admitting it, and then only this names the build that a new head has
-/// to stop.
+/// builder can still be admitting it, and then only this names the build that a new head
+/// or a failed sibling has to stop.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SentGate {
     pub build: String,
@@ -787,24 +786,40 @@ pub(crate) struct SentGate {
     pub request: String,
     pub pr: u64,
     pub head: String,
+    /// The main or the staged merge that it names.
+    pub base: String,
+    /// The life that it names, as its ID binds that too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub life: Option<u64>,
 }
 
 impl SentGate {
     pub(crate) fn of(ask: &LandAsk, request: &Draft) -> Result<Self> {
-        let build = request.body["id"].as_str().context("missing build ID")?;
+        let text = |key: &str| {
+            let text = request.body[key].as_str().map(str::to_owned);
+            text.with_context(|| format!("a gate request without {key}"))
+        };
         Ok(Self {
-            build: build.into(),
+            build: text("id")?,
             request: request.id.clone().context("missing gate ID")?,
             pr: ask.pr,
             head: ask.head.clone(),
+            base: text("base")?,
+            life: request.body["life"].as_u64(),
         })
     }
 
     fn is_sound(&self) -> bool {
-        crate::builds::valid_id(&self.build) && self.pr > 0 && crate::git::full_head(&self.head)
+        crate::builds::valid_id(&self.build)
+            && self.pr > 0
+            && self.life != Some(0)
+            && [&self.head, &self.base]
+                .iter()
+                .all(|sha| crate::git::full_head(sha))
     }
 }
 
+/// All that one fenced write replaces.
 #[derive(Clone)]
 struct Kept {
     queue: Queue,

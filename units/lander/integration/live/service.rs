@@ -183,6 +183,10 @@ pub(super) enum Work {
     /// Holds this unit's requests (no reply, no record yet) until another unit's request
     /// arrives, then finishes recording the held builds as queued after answering the other.
     DelayedRecord(&'static str),
+    /// Gives this unit's requests for the first head no reply until another head asks. `true`:
+    /// their builds are recorded and running all the while. Then those pass first, each is
+    /// tested unless the lander has stopped it, and the other head's builds reuse them.
+    Replaced(&'static str, bool),
     /// Passes all but this target. Its build is recorded, no reply about it can be read,
     /// and it has no verdict. `true`: the build passes.
     Lost(&'static str, bool),
@@ -493,11 +497,19 @@ async fn play_gate(
     let mut requests = builder.requests("builder").await?;
     let mut waiting = Vec::new();
     let mut delayed: Vec<Message> = Vec::new();
+    let mut replaced: Vec<Message> = Vec::new();
     let mut dropped = 0usize;
     let mut slowed = false;
     while let Some(delivery) = requests.next().await {
         let delivery = delivery?;
         let m = delivery.message.clone().unwrap();
+        // It comes too late here: the build goes on to its end.
+        if m.env.kind == "req.builder.cancel" {
+            let body = Reply::accepted().body(&m.env.id);
+            builder.answer(&m, body).await?;
+            delivery.ack().await?;
+            continue;
+        }
         let nth = {
             let mut gates = gates.lock().unwrap();
             gates.push(m.clone());
@@ -518,6 +530,47 @@ async fn play_gate(
             dropped += 1;
             delivery.ack().await?;
             continue;
+        }
+        let mut reused = None;
+        if let Work::Replaced(unit, recorded) = work
+            && m.body["unit"] == unit
+        {
+            let old = replaced.first().map(|old| old.body["head"].clone());
+            if old.is_none_or(|old| old == m.body["head"]) {
+                if !replaced.iter().any(|old| old.body["id"] == m.body["id"]) {
+                    if recorded {
+                        let id = m.body["id"].as_str().unwrap();
+                        let mut running = m.body.clone();
+                        running["host"] = json!("build-a");
+                        running["status"] = json!("running");
+                        running["asked"] = json!({"request":m.to_json()});
+                        let key = format!("doc.builder.build.{id}");
+                        builder.doc_create(&key, running).await?;
+                    }
+                    replaced.push(m);
+                }
+                delivery.ack().await?;
+                continue;
+            }
+            for old in &replaced {
+                let [id, base, head] = ["id", "base", "head"].map(|k| old.body[k].as_str());
+                let (id, base, head) = (id.unwrap(), base.unwrap(), head.unwrap());
+                let key = format!("doc.builder.build.{id}");
+                let built = builder.doc_get(&key).await?;
+                if built.is_some_and(|b| b.value["status"] == "pass") {
+                    continue;
+                }
+                let tree = ws.merge_tree(base, head).await?.unwrap();
+                let stop = tester.doc_get(&format!("doc.lander.cancel.{id}")).await?;
+                let play = match stop {
+                    Some(_) => Work::LateThenBuilt(unit),
+                    None => Work::Pass,
+                };
+                answer_gate(builder.as_ref(), tester.as_ref(), play, old, id, &tree).await?;
+            }
+            let same = |old: &&Message| old.body["platform"] == m.body["platform"];
+            let from = replaced.iter().find(same).expect("the build to reuse");
+            reused = from.body["id"].as_str().map(str::to_owned);
         }
         if matches!(work, Work::DelayedRecord(unit) if m.body["unit"] == unit) {
             let id = m.body["id"].as_str().unwrap().to_owned();
@@ -625,13 +678,14 @@ async fn play_gate(
         builder.answer(&m, body).await?;
         delivery.ack().await?;
         if let Some(tree) = tree {
-            waiting.push((m, id, tree));
+            waiting.push((m, id, tree, reused));
         }
         if matches!(work, Work::Together(all) if nth < all) {
             continue;
         }
-        for (m, id, tree) in waiting.drain(..) {
-            answer_gate(builder.as_ref(), tester.as_ref(), work, &m, &id, &tree).await?;
+        for (m, id, tree, reused) in waiting.drain(..) {
+            let (from, tree) = (reused.as_deref(), tree.as_str());
+            answer_gate_from(builder.as_ref(), tester.as_ref(), work, &m, &id, tree, from).await?;
         }
         for held in delayed.drain(..) {
             let id = held.body["id"].as_str().unwrap().to_owned();
@@ -652,6 +706,19 @@ async fn answer_gate(
     m: &Message,
     id: &str,
     tree: &str,
+) -> Result<()> {
+    answer_gate_from(builder, tester, work, m, id, tree, None).await
+}
+
+/// `from`: the build that this one restates. Its tests are its own.
+async fn answer_gate_from(
+    builder: &dyn Hub,
+    tester: &dyn Hub,
+    work: Work,
+    m: &Message,
+    id: &str,
+    tree: &str,
+    from: Option<&str>,
 ) -> Result<()> {
     let about = m.env.about.clone().unwrap();
     if work == Work::NotRun {
@@ -677,6 +744,9 @@ async fn answer_gate(
     }
     if let Some(host) = builder.host() {
         built["host"] = json!(host);
+    }
+    if let Some(from) = from {
+        built["reused"] = json!({"from":from,"host":built["host"],"how":"pass"});
     }
     if work == Work::LinuxAsX86 {
         built["arch"] = json!("x86_64");

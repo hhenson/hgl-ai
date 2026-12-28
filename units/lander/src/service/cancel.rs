@@ -367,10 +367,28 @@ impl Work {
         Ok(())
     }
 
+    /// The scans see no build that the builder is still admitting. Stop those by their IDs
+    /// before the scan, so that each is either stopped here or in its snapshot.
+    async fn stop_unrecorded(
+        &self,
+        h: &dyn Hub,
+        sent: &[SentGate],
+        reason: &str,
+        matches: impl Fn(&SentGate) -> bool,
+    ) -> Result<()> {
+        for row in sent.iter().filter(|row| matches(row)) {
+            if !plan::recorded(h, &row.build).await? {
+                mark(h, &row.build, reason).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `sent`: the saved requests of the repository.
     pub(super) async fn failed(
         &self,
         h: &dyn Hub,
-        gate: &plan::Gate<'_>,
+        (gate, sent): (&plan::Gate<'_>, &[SentGate]),
         platform: &str,
         settings: &Settings,
         stacked: bool,
@@ -389,7 +407,14 @@ impl Work {
                 && plan::of_entry(request, ask, gate.after)
                 && (!stacked || request["body"]["base"] == gate.staged.main)
         };
+        let unrecorded = |row: &SentGate| {
+            row.pr == ask.pr
+                && row.head == ask.head
+                && plan::is_id_of(&row.request, ask, gate.after, row.life)
+                && (!stacked || row.base == gate.staged.main)
+        };
         let reason = format!("ended: the gate failed on {platform}");
+        self.stop_unrecorded(h, sent, &reason, unrecorded).await?;
         self.stop(h, &reason, sibling, seconds(settings.figures.ask_seconds))
             .await?;
         Ok(true)
@@ -406,13 +431,8 @@ impl Work {
     ) -> Result<()> {
         ensure!(full_head(head), "invalid replacement head");
         let reason = format!("ended: replaced by {head}");
-        // The scan below sees no build that the builder is still admitting. Stop those by
-        // their IDs before it, so that each is either stopped here or in its snapshot.
-        for row in sent.iter().filter(|s| s.pr == pr && s.head != head) {
-            if !plan::recorded(h, &row.build).await? {
-                mark(h, &row.build, &reason).await?;
-            }
-        }
+        let unrecorded = |row: &SentGate| row.pr == pr && row.head != head;
+        self.stop_unrecorded(h, sent, &reason, unrecorded).await?;
         // Ready requests usually name only the task. Require evidence that
         // their commit actually belonged to this PR. A worker may already be
         // building the next push, which the forge has yet to announce.

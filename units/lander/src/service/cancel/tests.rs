@@ -1,5 +1,15 @@
 use super::*;
+use crate::plan::tests::{empty_tree_gate, staged_ask};
 use hgl_ai_kit::{About, hub::memory::MemoryHub};
+
+fn settings(stop_on_failure: bool) -> Settings {
+    serde_json::from_value(json!({
+        "hub":{"url":"nats://hub","credential":"seed"},"landing":"landing.toml",
+        "full_name":"acme/{repo}","forge":{"url":"forge/{repo}"},"mirror":{"url":"mirror/{repo}"},
+        "gate":{"stop_on_failure":stop_on_failure}
+    }))
+    .unwrap()
+}
 
 fn fleet() -> MemoryHub {
     let (bus, _) = MemoryHub::scripted();
@@ -26,39 +36,16 @@ async fn receive(h: &dyn Hub, unit: &str) -> Result<Message> {
 
 #[tokio::test(start_paused = true)]
 async fn failure_before_the_sibling_passes_stops_its_handoff_unless_disabled() -> Result<()> {
-    let ask: LandAsk = serde_json::from_value(json!({"repo":"demo","pr":34,"issue":12,
-        "head":"a".repeat(40),"asked_at":"20261218T000000Z","request":"land-1","revision":1}))?;
-    let staged = Staged {
-        pr: 34,
-        main: "b".repeat(40),
-        head: ask.head.clone(),
-        tree: "c".repeat(40),
-        merge: "d".repeat(40),
-    };
+    let (ask, staged) = staged_ask()?;
+    let asked = plan::Asked::new();
     for stop in [true, false] {
         let bus = fleet();
         let lander = bus.connect("lander");
         let builder = bus.connect("builder.build-a");
         let replacement = bus.connect("builder.build-b");
-        let settings: Settings = serde_json::from_value(json!({
-            "hub":{"url":"nats://hub","credential":"seed"},"landing":"landing.toml",
-            "full_name":"acme/{repo}","forge":{"url":"forge/{repo}"},"mirror":{"url":"mirror/{repo}"},
-            "gate":{"stop_on_failure":stop}
-        }))?;
+        let settings = settings(stop);
         let work = Work::default();
-        let mut gate = plan::Gate {
-            ask: &ask,
-            life: None,
-            staged: &staged,
-            unit: "tree",
-            test_recipe: 1,
-            change: None,
-            originals: &[],
-            after: 0,
-            asked: &plan::Asked::new(),
-            past: None,
-            recorded: None,
-        };
+        let mut gate = empty_tree_gate(&ask, &staged, &asked);
         let mut builds = Vec::new();
         for (platform, status) in [("macos-arm64", "fail"), ("linux-x86_64", "running")] {
             let State::Open(draft) = gate.state(&lander, platform).await? else {
@@ -90,7 +77,7 @@ async fn failure_before_the_sibling_passes_stops_its_handoff_unless_disabled() -
         gate.originals = &originals;
         let error = gate.state(&lander, "macos-arm64").await.err().unwrap();
         assert!(error.downcast_ref::<Unmet>().unwrap().gate_failed());
-        let cancel = work.failed(&lander, &gate, "macos-arm64", &settings, false);
+        let cancel = work.failed(&lander, (&gate, &[]), "macos-arm64", &settings, false);
         let reason = "ended: the gate failed on macos-arm64";
         if stop {
             let (stopped, m) = tokio::try_join!(cancel, receive(&replacement, "builder"))?;
@@ -116,70 +103,70 @@ async fn failure_before_the_sibling_passes_stops_its_handoff_unless_disabled() -
     Ok(())
 }
 
-/// hgl-ai#5194: gates of an earlier life are of the same entry and visit.
+/// hgl-ai#5194: gates of an earlier life are of the same entry and visit. The builder has yet
+/// to record some of them.
 #[tokio::test(start_paused = true)]
 async fn a_failure_stops_the_siblings_that_each_life_asked_for() -> Result<()> {
-    let ask: LandAsk = serde_json::from_value(json!({"repo":"demo","pr":34,"issue":12,
-        "head":"a".repeat(40),"asked_at":"20261218T000000Z","request":"land-1","revision":1}))?;
-    let staged = Staged {
-        pr: 34,
-        main: "b".repeat(40),
-        head: ask.head.clone(),
-        tree: "c".repeat(40),
-        merge: "d".repeat(40),
+    let (ask, staged) = staged_ask()?;
+    let above = Staged {
+        main: "e".repeat(40),
+        ..staged.clone()
     };
-    let settings: Settings = serde_json::from_value(json!({
-        "hub":{"url":"nats://hub","credential":"seed"},"landing":"landing.toml",
-        "full_name":"acme/{repo}","forge":{"url":"forge/{repo}"},"mirror":{"url":"mirror/{repo}"},
-        "gate":{"stop_on_failure":true}
-    }))?;
+    let other = LandAsk {
+        request: "land-2".into(),
+        ..ask.clone()
+    };
     let asked = plan::Asked::new();
-    let gate = |life, after| plan::Gate {
-        ask: &ask,
-        life,
-        staged: &staged,
-        unit: "tree",
-        test_recipe: 1,
-        change: None,
-        originals: &[],
-        after,
-        asked: &asked,
-        past: None,
-        recorded: None,
-    };
-    let bus = fleet();
-    let lander = bus.connect("lander");
-    let builder = bus.connect("builder.build-a");
-    let mut builds = Vec::new();
-    for (life, after, stops) in [
-        (None, 0, true),
-        (Some(42), 0, true),
-        (Some(57), 0, true),
-        // Of another visit.
-        (Some(42), 9, false),
-    ] {
-        let State::Open(draft) = gate(life, after).state(&lander, "linux-x86_64").await? else {
-            panic!("{life:?} {after}");
+    let settings = settings(true);
+    for (stacked, recorded) in [(false, false), (false, true), (true, false), (true, true)] {
+        let bus = fleet();
+        let lander = bus.connect("lander");
+        let builder = bus.connect("builder.build-a");
+        let mut builds = Vec::new();
+        let mut sent = Vec::new();
+        for (ask, staged, life, after, stops) in [
+            (&ask, &staged, None, 0, true),
+            (&ask, &staged, Some(42), 0, true),
+            (&ask, &staged, Some(57), 0, true),
+            // On another base, of another visit and of another entry.
+            (&ask, &above, Some(42), 0, !stacked),
+            (&ask, &staged, Some(42), 9, false),
+            (&other, &staged, Some(42), 0, false),
+        ] {
+            let gate = plan::Gate {
+                life,
+                after,
+                ..empty_tree_gate(ask, staged, &asked)
+            };
+            let State::Open(draft) = gate.state(&lander, "linux-x86_64").await? else {
+                panic!("{life:?} {after}");
+            };
+            sent.push(SentGate::of(ask, &draft)?);
+            let (env, body) = draft.stamp("lander", lander.clock().as_ref());
+            let id = body["id"].as_str().unwrap().to_owned();
+            if recorded {
+                let mut b = body.clone();
+                b["host"] = "build-a".into();
+                b["status"] = "pass".into();
+                b["asked"] = json!({"request":{"env":env,"body":body}});
+                let key = format!("doc.builder.build.{id}");
+                builder.doc_create(&key, b).await?;
+            }
+            builds.push((id, stops));
+        }
+        let gate = plan::Gate {
+            life: Some(57),
+            ..empty_tree_gate(&ask, &staged, &asked)
         };
-        let (env, body) = draft.stamp("lander", lander.clock().as_ref());
-        let id = body["id"].as_str().unwrap().to_owned();
-        let mut b = body.clone();
-        b["host"] = "build-a".into();
-        b["status"] = "pass".into();
-        b["asked"] = json!({"request":{"env":env,"body":body}});
-        builder
-            .doc_create(&format!("doc.builder.build.{id}"), b)
-            .await?;
-        builds.push((id, stops));
-    }
-    let work = Work::default();
-    let gate = gate(Some(57), 0);
-    assert!(
-        work.failed(&lander, &gate, "macos-arm64", &settings, false)
-            .await?
-    );
-    for (id, stops) in builds {
-        assert_eq!(is_stopped(&lander, &id).await?, stops, "{id}");
+        let work = Work::default();
+        assert!(
+            work.failed(&lander, (&gate, &sent), "macos-arm64", &settings, stacked)
+                .await?
+        );
+        for (n, (id, stops)) in builds.into_iter().enumerate() {
+            let stopped = is_stopped(&lander, &id).await?;
+            assert_eq!(stopped, stops, "{n} stacked={stacked} recorded={recorded}");
+        }
     }
     Ok(())
 }
@@ -241,6 +228,8 @@ async fn another_head_interrupts_the_old_gate_and_ready_but_leaves_manual_work()
             request: format!("gate-{n}"),
             pr,
             head: head.clone(),
+            base: "d".repeat(40),
+            life: None,
         }
     });
     let work = Work::default();

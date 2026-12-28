@@ -293,6 +293,7 @@ struct Judged {
     /// planned does neither.
     on_top: bool,
     change: Option<Changes>,
+    member_paths: Option<crate::tier::MemberPaths>,
     /// The staged merge that its gate is to stand on, with the requests under it.
     base: Option<(String, Vec<String>)>,
     /// A later ask can stand on this one, as far as its gate goes.
@@ -2022,8 +2023,8 @@ impl Lander {
     }
 
     /// Before `stack::order`, restore or promote `AskedOn` rows for any fresh ask that already
-    /// has recorded or built work on `main` (after a stop between builder acceptance and
-    /// `record_dispatched_gates`, or after delayed builder admission).
+    /// has recorded or built work on `main`, in whichever life of its task (after a stop between
+    /// builder acceptance and `record_dispatched_gates`, or after delayed builder admission).
     async fn reconcile_gates(
         &self,
         lane: &mut Lane,
@@ -2081,10 +2082,14 @@ impl Lander {
             let hub = self.hub.as_ref();
             let recorded_ids = self.recorded_for_ask(lane, ask).await?;
             let known = (originals.as_slice(), &recorded_ids);
+            let life = lane.lives.get(&ask.request).copied();
+            let visit = (visit_after, life);
             for (unit, platform) in &targets {
                 let pair = (unit.as_str(), platform.as_str());
-                let life = lane.lives.get(&ask.request).copied();
-                if plan::started_on(hub, known, ask, main, pair, visit_after, life).await? {
+                if plan::started_on(hub, known, ask, main, pair, visit_after, life).await?
+                    || plan::begun_in_another_life(hub, &recorded_ids, ask, main, pair, visit)
+                        .await?
+                {
                     started = true;
                     break;
                 }
@@ -2966,7 +2971,7 @@ impl Lander {
             head: &ask.head,
             main,
         };
-        let paths = match remotes.landing_paths(target, &staged.merge, stage).await {
+        let changes = match remotes.landing_changes(target, &staged.merge, stage).await {
             Ok(paths) => paths,
             Err(e) if e.is::<Unmet>() => {
                 j.standing.take::<()>(1, Err(e));
@@ -2974,6 +2979,7 @@ impl Lander {
             }
             Err(e) => return Err(e),
         };
+        let paths = changes.combined();
         let chosen = match landing_file(s) {
             Ok(file) => choose(ws, &ask.repo, &file, &paths, [main, &staged.merge])
                 .await?
@@ -2996,7 +3002,14 @@ impl Lander {
             staged: &staged,
             checks: s.checks.as_deref(),
         };
-        let gate = match Box::pin(source.targets(&unit)).await {
+        let targets = if lane.train.is_some() && !plan::whole(&j.rows) {
+            let result = source.member_targets(&unit, &changes).await;
+            j.member_paths = Some(changes);
+            result
+        } else {
+            Box::pin(source.targets(&unit)).await
+        };
+        let gate = match targets {
             Ok(targets) => {
                 j.targets = targets;
                 let own = lane.gates.iter().filter(|row| row.request == ask.request);
@@ -3142,7 +3155,7 @@ impl Lander {
         ws: &GitWorkspace,
         gate: plan::Gate<'_>,
         above: &Above,
-        own: &[AskedOn],
+        (own, sent): (&[AskedOn], &[SentGate]),
         j: &mut Judged,
     ) -> Result<()> {
         j.on_top = true;
@@ -3187,7 +3200,7 @@ impl Lander {
                         }
                         stop |= self
                             .cancellations
-                            .failed(self.hub.as_ref(), &gate, platform, &settings, true)
+                            .failed(self.hub.as_ref(), (&gate, sent), platform, &settings, true)
                             .await?;
                     } else {
                         stop = true;
@@ -3248,10 +3261,8 @@ impl Lander {
             plan::REPOSITORY => Some(Change::read(&remotes.ws, staged).await?),
             _ => None,
         };
-        let recorded_ids = match plan::is_area(&changed.unit) || plan::whole(&j.rows) {
-            true => Some(self.recorded_for_ask(lane, ask).await?),
-            false => None,
-        };
+        // After a restart these alone tell which retry the builder took.
+        let recorded_ids = self.recorded_for_ask(lane, ask).await?;
         let required = |unit: &str, recipe: Option<String>| {
             recipe.with_context(|| match plan::is_area(unit) {
                 true => format!("main has no reviewed plan of the tests of {unit}"),
@@ -3268,6 +3279,7 @@ impl Lander {
         }
         let many = targets.len() > 1;
         let life = lane.lives.get(&ask.request).copied();
+        let sent = lane.sent.as_slice();
         let (mut waits, mut whole) = (Vec::new(), true);
         let mut ended = None;
         let settings = self.settings.current();
@@ -3285,7 +3297,7 @@ impl Lander {
                 after,
                 asked: &lane.asked,
                 past: Some(past),
-                recorded: recorded_ids.as_ref(),
+                recorded: Some(&recorded_ids),
             };
             // Such a change has one target.
             if let Some(above) = above {
@@ -3304,7 +3316,13 @@ impl Lander {
                         Err(e) => {
                             if e.downcast_ref::<Unmet>().is_some_and(Unmet::gate_failed) {
                                 self.cancellations
-                                    .failed(self.hub.as_ref(), &gate, platform, &settings, false)
+                                    .failed(
+                                        self.hub.as_ref(),
+                                        (&gate, sent),
+                                        platform,
+                                        &settings,
+                                        false,
+                                    )
                                     .await?;
                             }
                             return Err(e);
@@ -3321,7 +3339,8 @@ impl Lander {
                     (j.work, j.stands) = (works, stands);
                     return Ok(());
                 }
-                return Box::pin(self.gate_above(&remotes.ws, gate, above, past.own(), j)).await;
+                let own = (past.own(), sent);
+                return Box::pin(self.gate_above(&remotes.ws, gate, above, own, j)).await;
             }
             for platform in &target.platforms {
                 let on = match many {
@@ -3341,7 +3360,13 @@ impl Lander {
                         if failed && settings.gate.stop_on_failure {
                             j.unplanned();
                             self.cancellations
-                                .failed(self.hub.as_ref(), &gate, platform, &settings, false)
+                                .failed(
+                                    self.hub.as_ref(),
+                                    (&gate, sent),
+                                    platform,
+                                    &settings,
+                                    false,
+                                )
                                 .await?;
                             return Err(e);
                         }
@@ -4034,6 +4059,7 @@ async fn changed(remotes: &Remotes, s: &Settings, ask: &LandAsk, main: &str) -> 
         .await?;
     ensure!(head.as_ref() == Some(&ask.head), "the head moved");
     let (tree, paths) = remotes.merged_paths(main, &ask.head, Stage::Single).await?;
+    let paths = paths.combined();
     let file = landing_file(s)?;
     let unit = choose(ws, &ask.repo, &file, &paths, [main, &tree]).await??;
     Ok(Changes { unit, paths })

@@ -202,6 +202,20 @@ fn check_scope(scope: &[&str], files: &BTreeSet<String>) -> Result<()> {
     Ok(())
 }
 
+/// Scope covers both comparisons. A train must also prove that each
+/// independently selects the same target and repository trigger.
+pub(crate) struct MemberPaths {
+    pub fork: String,
+    pub branch: BTreeSet<String>,
+    pub merged: BTreeSet<String>,
+}
+
+impl MemberPaths {
+    pub fn combined(&self) -> BTreeSet<String> {
+        &self.branch | &self.merged
+    }
+}
+
 impl Remotes {
     pub(crate) async fn verify_target(
         &self,
@@ -244,6 +258,15 @@ impl Remotes {
         merge: &str,
         stage: Stage<'_>,
     ) -> Result<BTreeSet<String>> {
+        Ok(self.landing_changes(t, merge, stage).await?.combined())
+    }
+
+    pub(crate) async fn landing_changes(
+        &self,
+        t: Target<'_>,
+        merge: &str,
+        stage: Stage<'_>,
+    ) -> Result<MemberPaths> {
         let (tree, paths) = self.merged_paths(t.main, t.head, stage).await?;
         ensure!(
             self.matches_merge(merge, t.main, t.head, &tree).await?,
@@ -258,8 +281,8 @@ impl Remotes {
         main: &str,
         head: &str,
         stage: Stage<'_>,
-    ) -> Result<(String, BTreeSet<String>)> {
-        let (_, mut paths) = carry::comparison(&self.ws, main, head).await?;
+    ) -> Result<(String, MemberPaths)> {
+        let (fork, branch) = carry::comparison(&self.ws, main, head).await?;
         let tree = match stage {
             Stage::Single => self.ws.merge_tree(main, head).await?,
             Stage::Member { .. } => self.ws.batch_tree(main, head).await?,
@@ -268,8 +291,15 @@ impl Remotes {
         // Main can rename a file edited on the branch. Preserve the original
         // name and include the edit's destination, excluding unrelated changes
         // already present on main.
-        paths.extend(carry::files(&self.ws, main, &tree, false).await?);
-        Ok((tree, paths))
+        let merged = carry::files(&self.ws, main, &tree, false).await?;
+        Ok((
+            tree,
+            MemberPaths {
+                fork,
+                branch,
+                merged,
+            },
+        ))
     }
 
     /// Call inside the repository lease, after staging the merge.
