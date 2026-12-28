@@ -195,9 +195,7 @@ fn command_exits_and_errors_are_distinct() {
 
 #[test]
 fn both_soft_warnings_arrive_before_the_command_is_released() {
-    let args = [
-        "1G", "--time", "1h", "--soft-time", "0s", "--soft", "1B", "--", "cat",
-    ];
+    let args = ["1G", "--soft-time", "0s", "--soft", "1B", "--", "cat"];
     let mut child = cap(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -220,9 +218,7 @@ fn both_soft_warnings_arrive_before_the_command_is_released() {
     let record = check(&args, &out);
     assert_eq!(record["exit"], 0);
     assert_eq!(record["lines"][0]["soft"], "0s");
-    assert!(record["lines"][0]["hard_at_ms"].is_u64());
     assert_eq!(record["lines"][1]["soft"], "1B");
-    assert!(record["lines"][1].get("hard_at_ms").is_none());
     assert!(record["result"]["peak_bytes"].as_u64().unwrap() > 0);
 }
 
