@@ -1541,6 +1541,7 @@ enum Orphan {
     Pid {
         pid: u32,
         runner_tmp: String,
+        recipe_end: Arc<OnceLock<(Instant, i32)>>,
     },
     StepScratch(String),
     /// Recorded `Ssh` (BUILD-19): killed via guarded command.
@@ -2652,8 +2653,15 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
     fn kill_orphan(&self, orphan: &Orphan) -> Result<(), HostError> {
         self.reachable()?;
         match orphan {
-            Orphan::Pid { pid, runner_tmp } => {
-                self.exec_line(&self.dialect.kill_tree(*pid), SHORT)?;
+            Orphan::Pid {
+                pid,
+                runner_tmp,
+                recipe_end,
+            } => {
+                // The stderr reader can report completion while this orphan is queued.
+                if recipe_end.get().is_none() {
+                    self.exec_line(&self.dialect.kill_tree(*pid), SHORT)?;
+                }
                 // Retire the PID before doing anything that may fail and be retried.
                 let scratch = Orphan::StepScratch(runner_tmp.clone());
                 {
@@ -2681,7 +2689,12 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         }
     }
 
-    fn end_unrecorded_step(&self, pid: u32, runner_tmp: &str) {
+    fn end_unrecorded_step(
+        &self,
+        pid: u32,
+        runner_tmp: &str,
+        recipe_end: &Arc<OnceLock<(Instant, i32)>>,
+    ) {
         let _settling = self
             .settling_orphans
             .lock()
@@ -2689,6 +2702,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         let orphan = Orphan::Pid {
             pid,
             runner_tmp: runner_tmp.into(),
+            recipe_end: recipe_end.clone(),
         };
         self.orphans().push(orphan.clone());
         if let Err(error) = self.kill_orphan(&orphan) {
@@ -3334,9 +3348,21 @@ impl Executor for Ssh {
             if let Some(remote_pid) = pid.get()
                 && let Some(mut gate) = gate.take()
                 && let Some(remote_pid) = remote_pid
-                && gate.write_all(b"go\n").is_ok()
             {
-                unrecorded_pid = Some(*remote_pid);
+                // The SSH transport was already spawned, but the remote recipe starts here.
+                match launch_in_time(cancel, until, step.time, |_| {
+                    gate.write_all(b"go\n")
+                        .map_err(|e| failed(format!("releasing the remote step: {e}")))?;
+                    Ok((*remote_pid, || {}))
+                }) {
+                    Ok((pid, _permit)) => unrecorded_pid = Some(pid),
+                    Err(run) => {
+                        r.stopped = run.stopped;
+                        r.limit = run.limit;
+                        r.error = run.error;
+                        killing = Some(Instant::now());
+                    }
+                }
             }
             if killing.is_some() && !remote_killed && recipe_end.get().is_none() {
                 if let (Some((owner, nonce)), Some(tracked)) = (&recorded, &mut tracked) {
@@ -3349,7 +3375,7 @@ impl Executor for Ssh {
                     }
                     remote_killed = true;
                 } else if let Some(pid) = unrecorded_pid {
-                    self.end_unrecorded_step(pid, &runner_tmp);
+                    self.end_unrecorded_step(pid, &runner_tmp, &recipe_end);
                     remote_killed = true;
                 }
             }
@@ -3427,7 +3453,7 @@ impl Executor for Ssh {
                 {
                     self.orphans().push(Orphan::StepScratch(runner_tmp.clone()));
                 } else {
-                    self.end_unrecorded_step(pid, &runner_tmp);
+                    self.end_unrecorded_step(pid, &runner_tmp, &recipe_end);
                 }
             }
         }
