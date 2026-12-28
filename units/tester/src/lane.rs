@@ -1073,6 +1073,13 @@ impl Lane {
         let (host, step) = (&self.cfg.host, body["step"].as_str());
         crate::log::saved_redacted(&dir, id, host, step, body["bytes"].as_str())
     }
+    pub(crate) fn attach_failure_logs(&self, r: &Value, body: &mut Value) {
+        if let Ok(Some(dir)) = self.attempt_dir(r)
+            && let Ok(id) = field(r, "id")
+        {
+            crate::log::attach_failure_logs(&dir, id, &self.cfg.host, body);
+        }
+    }
     pub fn remove(&self, t: &Value, ids: &[String]) -> Result<()> {
         // Derive deletion targets from the task and the run records,
         // never the index. A stop can come before the index is written.
@@ -1146,6 +1153,14 @@ impl Lane {
         let mut inputs = BTreeMap::new();
         fetch(h, &b, &root, &mut inputs, cancel, self, &progress).await?;
         let pack = root.join("artifacts/pack");
+        // Keep the actual pack path for notes published after scratch cleanup or restart.
+        if place.is_some()
+            && let Some(checkout) = pack.to_str()
+        {
+            if let Err(e) = fs::write(dir.join(crate::log::CHECKOUT_FILE), checkout) {
+                tracing::warn!(%id, kind = ?e.kind(), "could not save test pack path");
+            }
+        }
         #[cfg(windows)]
         let pack_pin = hgl_ai_kit::windows::Directory::open(&pack, false)?;
         let mut env = vec![
