@@ -6,6 +6,10 @@ use std::{
     path::Path,
 };
 
+#[cfg(feature = "integration")]
+#[path = "src/gate.rs"]
+mod gate;
+
 fn collect(root: &Path, dir: &Path, out: &mut fs::File) -> io::Result<()> {
     let mut entries = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(|e| e.file_name());
@@ -37,18 +41,7 @@ fn proc_suite(out: &Path) -> io::Result<()> {
     const SOURCE: &str = "../../kit/tests/proc.rs";
     println!("cargo:rerun-if-changed={SOURCE}");
     let source = fs::read_to_string(SOURCE)?;
-    // Either form leaves the suite empty without the feature.
-    let (docs, items) = [
-        "#![cfg(all(unix, feature = \"integration\"))]",
-        "#![cfg(feature = \"integration\")]",
-    ]
-    .iter()
-    .find_map(|gate| source.split_once(gate))
-    .expect("expected the kit process suite's integration gate");
-    assert!(
-        docs.lines()
-            .all(|line| line.starts_with("//!") || line.is_empty())
-    );
+    let items = gate::items(&source).expect("expected the kit process suite's integration gate");
     fs::write(out.join("proc.rs"), items)
 }
 
