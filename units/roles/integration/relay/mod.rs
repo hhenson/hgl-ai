@@ -400,20 +400,39 @@ fn a_worker_reads_a_log_through_its_bridge() {
                 assert!(!got.contains(TOKEN) && !got.contains(&bridge));
             }
 
-            let env = held.env.lines().filter_map(|line| line.split_once('='));
-            let command = Command::new(program())
-                .args([
-                    "note",
-                    "send",
-                    "--kind",
-                    "need-log",
-                    target,
-                    "20261218-170511-b07e42",
-                    "--step",
-                    "unit",
-                ])
-                .env_clear()
-                .envs(env)
+            let args = [
+                "note",
+                "send",
+                "--kind",
+                "need-log",
+                target,
+                "20261218-170511-b07e42",
+                "--step",
+                "unit",
+            ];
+            let call = || {
+                let mut command = Command::new(program());
+                command
+                    .args(args)
+                    .env_clear()
+                    .envs(held.env.lines().filter_map(|line| line.split_once('=')));
+                command
+            };
+            let rejected = call()
+                .env_remove("HGL_AI_RELAY")
+                .arg("--json")
+                .output()
+                .unwrap();
+            let result: Value = serde_json::from_slice(&rejected.stdout).unwrap();
+            assert_eq!(
+                result["error"],
+                "need-log prints the log as text. Omit --json."
+            );
+            let record = json!({"args":args,"exit":rejected.status.code(),"result":result});
+            let errors = check("cmd.roles.note-send.v1", &record);
+            assert!(errors.is_empty(), "{errors:?} {record}");
+
+            let command = call()
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()

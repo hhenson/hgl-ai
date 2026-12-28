@@ -150,7 +150,7 @@ fn skills(s: &mut String, ready: &Ask, relay: bool, record: &str) {
         concat!(
             "Read the log of a build or a test run\n",
             include_str!("../skills/logs.md"),
-            "- If a named log is all you need and the command above fails, use `hgl-ai note send --kind need-log --build BUILD` or `hgl-ai note send --kind need-log --run RUN`, with `--step STEP` when needed. The reply gives you the log through the task relay. If that also fails, include the refusal or error in your blocked note.\n",
+            "- If a named log is all you need and the command above fails, use `hgl-ai note send --kind need-log --build BUILD` or `hgl-ai note send --kind need-log --run RUN`, with `--step STEP` when needed. The command prints the log as text through the task relay. If that also fails, include the refusal or error in your blocked note.\n",
             "Look up and propose issues\n",
             include_str!("../skills/issues.md"),
             include_str!("../skills/issue-show.md")

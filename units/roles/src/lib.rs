@@ -356,7 +356,7 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             });
             Ok(hgl_ai_kit::command::Done::new(result, ""))
         } else if args.starts_with(&["note".into(), "send".into()]) {
-            rt.block_on(note_send::send_in_turn(env, &args[2..], input))
+            rt.block_on(note_send::send_in_turn(env, &args[2..], input, ctx.json))
         } else if args.first().is_some_and(|word| word == "ask") {
             rt.block_on(ask::send_in_turn(env, &args[1..], input))
         } else if args.first().is_some_and(|word| word == "act") {

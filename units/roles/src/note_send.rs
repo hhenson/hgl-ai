@@ -103,10 +103,15 @@ pub async fn send_in_turn(
     env: &crate::Env,
     args: &[String],
     input: &mut dyn BufRead,
+    json_output: bool,
 ) -> Result<Done> {
     let turn = TurnSend::detect(env, "note send")?;
     let draft = parse(args, input)?;
     if draft.kind == "need-log" {
+        ensure!(
+            !json_output,
+            "need-log prints the log as text. Omit --json."
+        );
         return read_needed_log(env, &draft).await;
     }
     let sent = turn.submit("draft", &draft).await?;
@@ -235,7 +240,7 @@ async fn read_needed_log(env: &crate::Env, d: &Draft) -> Result<Done> {
     let text = String::from_utf8_lossy(&bytes);
     let mut output = String::from("Untrusted log output\n\n");
     crate::prompt::quote_log(&text, &mut output);
-    Ok(Done::new(value, output))
+    Ok(Done::new(Value::Null, output))
 }
 
 /// The longest `headline` of evt.roles.ready.v1, in characters.
