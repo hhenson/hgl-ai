@@ -491,7 +491,7 @@ before its tombstone, so a fence or a start that is being written loses.
 Each claim keeps in `opening` the stream place of the decision that had last
 given its task out. A claim from before the last closure ends without a start
 or a rebuild, marked or not, also once the task is given out again. A claim
-made since then is left alone.
+made since then is left alone, and does not wait for an older one to settle.
 
 On ordinary takeover the run keeps its ID, original ask, retry links and start notification. Its
 `claims` list records previous owners, revisions, states and transfer times.

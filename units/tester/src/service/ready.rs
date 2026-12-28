@@ -1,15 +1,16 @@
 //! One live run for each placed Ready. The retries of one ask and build have a record
 //! each, whose revisions order nothing between them. So `doc.tester.ready.*` names the
 //! one run that may start, state a result or be fenced for a rebuild. It passes to
-//! another run only once that one has ended, with no fence and no result in force. An
-//! end is final. So while a run is pending and named, its own revision alone decides
-//! between its result and its fence.
+//! another run only once that one has ended, with no fence and no result in force, or is
+//! over with its task. That one neither starts nor is fenced, whenever it settles. An end
+//! is final. So while a run is pending and named, its own revision alone decides between
+//! its result and its fence.
 use super::*;
 
 const FENCED: &str = "Ready fenced for rebuild";
 
 /// The document of the ask and the build of `r`. One that borrows the pack has another.
-fn slot(r: &Value) -> String {
+pub(super) fn slot(r: &Value) -> String {
     let of = json!([r["asked"]["event"]["ask"], r["build"]]).to_string();
     let hash = crate::lane::digest(of.as_bytes());
     format!("doc.tester.ready.{hash:016x}")
@@ -25,6 +26,9 @@ async fn keeps(h: &dyn Hub, id: &str) -> Result<Option<String>> {
         return Ok(Some(FENCED.into()));
     }
     if pending(r) {
+        if r["closed"] == true || closing::ended(h, r).await? {
+            return Ok(None);
+        }
         return Ok(Some(format!(
             "run {id} of this Ready is not over{}",
             past(r)
