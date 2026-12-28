@@ -1987,7 +1987,6 @@ fn codex_reads_only_the_login_linked_from_the_selected_session() {
     }
     for name in [
         "task/source",
-        "binding.json",
         "login/auth.json",
         "login/.credentials.json",
         "login/service.key",
@@ -2043,18 +2042,8 @@ done
             ("seat", &[]),
             ("seat", &["--writable", "test"]),
         ] {
-            // The one-root seat case mirrors the roles triage launch with fixture
-            // paths and a smaller memory reservation.
             let args = [
-                &[
-                    "1G",
-                    "--time",
-                    "7200",
-                    "--soft-time",
-                    "90m",
-                    "--profile",
-                    profile,
-                ],
+                &["1G", "--profile", profile],
                 tree,
                 &[
                     "--writable",
@@ -2062,17 +2051,8 @@ done
                     "--",
                     "./seat-codex",
                     "run",
-                    "--account",
-                    "fixture",
-                    "--serves",
-                    "triage",
-                    "--binding",
-                    "binding.json",
                     "--cwd",
                     "task",
-                    "--model",
-                    "fixture",
-                    "--capture",
                 ],
             ]
             .concat();
