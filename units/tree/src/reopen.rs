@@ -322,7 +322,10 @@ impl Place {
         let id = record["opening"].as_str().filter(|id| removal_id(id));
         // To the letter: a saved answer of `make` has the key and the opening too, and a file
         // with anything more in it can be the only copy of that.
-        let own = id.filter(|id| text == self.opening_record(id).to_string());
+        let own = id.filter(|id| {
+            let whole = self.opening_record(id).to_string();
+            text == whole
+        });
         Ok(own.map(str::to_owned))
     }
 
