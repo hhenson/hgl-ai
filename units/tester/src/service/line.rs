@@ -335,10 +335,19 @@ impl Worker {
         beside(turn.acquire(cancel), aside).await
     }
 
-    /// Tell the line how long the run `r` of the build `b` usually takes here.
+    /// Tell the line how long the run `r` of the build `b` usually takes here. Those
+    /// behind it wait for that, so all of the lookup has one deadline: it ends as
+    /// unknown also while the hub is away.
     pub(super) async fn learn_usual(&self, h: &dyn Hub, r: &Value, b: &Value) {
         let id = r["id"].as_str().unwrap_or_default();
-        let usual = match self.usual(h, id, r, b).await {
+        let clock = h.clock();
+        let end = clock.now() + self.lane.artifact_wait();
+        let found = tokio::select! {
+            biased;
+            found = self.usual(h, id, r, b) => found,
+            () = clock.until(end) => Err(anyhow::anyhow!("not looked up in time")),
+        };
+        let usual = match found {
             Ok(ms) => ms.map_or(Usual::Unknown, Usual::Known),
             Err(e) => {
                 tracing::warn!(%id, %e, "usual length not known, the run counts as long");

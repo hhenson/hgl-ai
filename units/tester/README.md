@@ -558,8 +558,9 @@ then the oldest. An ordinary slot still goes to the first run in the line.
   looked up once, when the run begins to wait.
 - A run without such a pass counts as long, so the first run after a change of its
   `tests.toml` does. So does one whose `tests.toml` the builder does not give.
-- Until a run's time is looked up, no run behind it takes an extra slot. That lasts at
-  most `artifact_wait_seconds` where the builder is silent.
+- Until a run's time is looked up, no run behind it takes an extra slot. The whole
+  lookup, in the hub's records and at the builder, has `artifact_wait_seconds` (default
+  300). After that the run counts as long and those behind it go on.
 - Steps in an extra slot reserve memory like all others. Processors are not counted.
 - `short_slots` 0 turns this off. A run that is in an extra slot by then finishes there.
 

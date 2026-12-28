@@ -863,6 +863,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_ledger_that_is_away_or_silent_holds_the_extra_place_only_to_the_deadline() {
+        for silent in [true, false] {
+            let q = Queue::new(&[("quick", 2)]).await;
+            let (older, older_turn) = q.enters(1, "quick", "gate");
+            let newer = q.waits(2, "quick").await;
+            let ledger = format!("newest:{PREFIX}");
+            if silent {
+                q.site.memory.gate(&ledger);
+            } else {
+                // More than the retries before the deadline.
+                for _ in 0..100 {
+                    q.site.memory.cut(&ledger, 0);
+                }
+            }
+            let lookup = q.learns(&older, SAME);
+            tokio::pin!(lookup);
+            assert!(futures::poll!(&mut lookup).is_pending());
+            q.site.clock.advance(chrono::Duration::seconds(299));
+            assert!(futures::poll!(&mut lookup).is_pending());
+            assert!(!q.starts(&newer), "silent: {silent}");
+            q.site.clock.advance(chrono::Duration::seconds(1));
+            lookup.await;
+            assert!(!q.starts(&older_turn), "silent: {silent}");
+            assert!(q.starts(&newer), "silent: {silent}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn passes_by_another_recipe_say_nothing_about_a_run() {
         let q = Queue::new(&[("quick", 2)]).await;
         let (changed, turn) = q.enters(1, "quick", "ready");
