@@ -1098,6 +1098,12 @@ impl CapCommand {
                 return Err(e);
             }
         };
+        let started = Instant::now();
+        let hard_deadline = self.spec.time.map(|time| HardDeadline {
+            elapsed: time,
+            started,
+            monotonic: monotonic_time().and_then(|start| start.checked_add(time)),
+        });
         let pgid = self.group.then(|| child.id());
         Ok(CapChild {
             child,
@@ -1107,7 +1113,8 @@ impl CapCommand {
             method: self.method,
             report,
             begun: begun.map(|(said, _)| said),
-            started: Instant::now(),
+            started,
+            hard_deadline,
             stop: Arc::new(AtomicBool::new(false)),
             slice: own_slice,
             cap_slice: self.cap_slice,
@@ -1121,6 +1128,47 @@ impl CapCommand {
             exit_limit: procs::macos::EXIT_LIMIT,
         })
     }
+}
+
+#[derive(Clone, Copy)]
+struct HardDeadline {
+    elapsed: Duration,
+    started: Instant,
+    monotonic: Option<Duration>,
+}
+
+impl HardDeadline {
+    fn expired(self, now: Instant) -> bool {
+        if let Some(deadline) = self.monotonic
+            && let Some(current) = monotonic_time()
+        {
+            return current >= deadline;
+        }
+        now - self.started >= self.elapsed
+    }
+
+    fn as_millis(self) -> Option<u64> {
+        self.monotonic?.as_millis().try_into().ok()
+    }
+}
+
+fn monotonic_time() -> Option<Duration> {
+    #[cfg(target_os = "linux")]
+    let clock = libc::CLOCK_MONOTONIC;
+    #[cfg(target_os = "macos")]
+    let clock = libc::CLOCK_UPTIME_RAW;
+    let mut start = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: start is writable and the host supports this clock.
+    if unsafe { libc::clock_gettime(clock, &mut start) } != 0 {
+        return None;
+    }
+    Some(Duration::new(
+        start.tv_sec.try_into().ok()?,
+        start.tv_nsec.try_into().ok()?,
+    ))
 }
 
 fn limit_address_space(bytes: u64) -> io::Result<()> {
@@ -1167,6 +1215,7 @@ pub struct CapChild {
     /// Holds a word once the reporter of a [`CapCommand::tied`] run starts the command.
     begun: Option<io::PipeReader>,
     started: Instant,
+    hard_deadline: Option<HardDeadline>,
     stop: Arc<AtomicBool>,
     /// The turn slice this run made, stopped when it ends.
     slice: Option<String>,
@@ -1410,11 +1459,10 @@ impl CapChild {
         mut pause: impl FnMut(&procs::macos::IncompleteCensus),
         retire: impl FnMut() -> bool,
     ) -> io::Result<(CapOutcome, Duration)> {
-        let started = self.started;
-        let time = self.spec.time;
+        let deadline = self.hard_deadline;
         self.supervise_profile(
             None,
-            |now| time.is_some_and(|t| now - started >= t),
+            |now| deadline.is_some_and(|at| at.expired(now)),
             procs::macos::StepTree::sample,
             figures,
             Some(&mut pause),
@@ -1461,6 +1509,7 @@ impl CapChild {
         let mut next = Instant::now();
         let mut reaped = None;
         let mut delay = false;
+        let hard_at_ms = self.hard_deadline.and_then(HardDeadline::as_millis);
         let (status, cpu) = loop {
             if delay {
                 std::thread::sleep(POLL);
@@ -1511,7 +1560,8 @@ impl CapChild {
                 out.peak_bytes = out.peak_bytes.max(Some(sample.rss));
             }
             if !exited && term.is_none() && !self.stop.load(Ordering::SeqCst) {
-                self.soft.observe(now - self.started, out.peak_bytes);
+                self.soft
+                    .observe(now - self.started, out.peak_bytes, hard_at_ms);
             }
             let elapsed = self.started.elapsed();
             let overdue = kill.overdue(elapsed);
@@ -1669,17 +1719,17 @@ impl CapChild {
     }
 
     fn wait_with_signals(self, signals: Option<&AtomicU32>) -> io::Result<CapOutcome> {
-        let started = self.started;
-        let time = self.spec.time;
-        self.supervise(signals, |now| time.is_some_and(|t| now - started >= t))
+        let deadline = self.hard_deadline;
+        self.supervise(signals, |now| deadline.is_some_and(|at| at.expired(now)))
     }
 
     /// Wait using the caller's hard deadline for the time limit. The TERM grace
     /// and process polling still use the monotonic system clock.
     pub fn wait_with_deadline(
-        self,
+        mut self,
         expired: impl FnMut(Instant) -> bool,
     ) -> io::Result<CapOutcome> {
+        self.hard_deadline = None;
         self.supervise(None, expired)
     }
 
@@ -1737,6 +1787,7 @@ impl CapChild {
         let mut running = self.method == Method::Rlimit;
         // The failed process list that leaves open whether the tree is gone.
         let mut unproven: Option<io::Error> = None;
+        let hard_at_ms = self.hard_deadline.and_then(HardDeadline::as_millis);
         let status = loop {
             if self.method == Method::Scope && scope_cg.is_none() {
                 let slice = self
@@ -1813,14 +1864,16 @@ impl CapChild {
                     .is_some_and(|f| f.as_file().metadata().is_ok_and(|m| m.len() > 0));
             }
             if matches!(phase, Phase::Running) && running {
-                self.soft.observe(now - self.started, None);
+                self.soft
+                    .observe(now - self.started, None, hard_at_ms);
                 if self.soft.memory.is_some()
                     && now >= next_sample
                     && let Some(cg) = &scope_cg
                 {
                     next_sample = now + SAMPLE;
                     peak = peak.max(scope_peak(cg));
-                    self.soft.observe(now - self.started, peak);
+                    self.soft
+                        .observe(now - self.started, peak, hard_at_ms);
                 }
             }
             match phase {
@@ -1839,7 +1892,8 @@ impl CapChild {
                             if rss > 0 {
                                 peak = Some(peak.unwrap_or(0).max(rss));
                             }
-                            self.soft.observe(now - self.started, peak);
+                            self.soft
+                                .observe(now - self.started, peak, hard_at_ms);
                             if rss > self.spec.mem_bytes {
                                 // Like the kernel at a cgroup limit: KILL, no grace. The Kill
                                 // phase repeats it until the tree is gone.

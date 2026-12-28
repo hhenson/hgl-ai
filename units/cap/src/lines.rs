@@ -11,22 +11,42 @@ pub struct SoftLimits {
 }
 
 impl SoftLimits {
-    pub(super) fn observe(&mut self, elapsed: Duration, peak: Option<u64>) {
-        for line in self.crossings(elapsed, peak).into_iter().flatten() {
+    pub(super) fn observe(
+        &mut self,
+        elapsed: Duration,
+        peak: Option<u64>,
+        hard_at_ms: Option<u64>,
+    ) {
+        for line in self
+            .crossings(elapsed, peak, hard_at_ms)
+            .into_iter()
+            .flatten()
+        {
             eprintln!("{line}");
         }
     }
 
     pub(super) fn observe_peak(&mut self, peak: Option<u64>) {
         self.time = None;
-        self.observe(Duration::ZERO, peak);
+        self.observe(Duration::ZERO, peak, None);
     }
 
-    fn crossings(&mut self, elapsed: Duration, peak: Option<u64>) -> [Option<Value>; 2] {
+    fn crossings(
+        &mut self,
+        elapsed: Duration,
+        peak: Option<u64>,
+        hard_at_ms: Option<u64>,
+    ) -> [Option<Value>; 2] {
         [
             self.time
                 .take_if(|(t, _)| elapsed >= *t)
-                .map(|(_, s)| warning("time", s)),
+                .map(|(_, s)| {
+                    let mut line = warning("time", s);
+                    if let Some(at) = hard_at_ms {
+                        line["hard_at_ms"] = json!(at);
+                    }
+                    line
+                }),
             self.memory
                 .take_if(|(n, _)| peak.is_some_and(|p| p >= *n))
                 .map(|(_, s)| warning("memory", s)),
@@ -72,16 +92,35 @@ mod tests {
             memory: Some((512, ".5kiB".into())),
             time: Some((Duration::from_secs(60), "1m".into())),
         };
-        assert_eq!(soft.crossings(Duration::ZERO, Some(511)), [None, None]);
-        let [time, memory] = soft.crossings(Duration::ZERO, Some(512));
-        assert!(time.is_none());
-        assert_eq!(memory.unwrap()["soft"], ".5kiB");
-        let [time, memory] = soft.crossings(Duration::from_secs(60), Some(513));
-        assert!(memory.is_none());
-        assert_eq!(time.unwrap()["soft"], "1m");
         assert_eq!(
-            soft.crossings(Duration::from_secs(70), Some(514)),
+            soft.crossings(Duration::ZERO, Some(511), None),
             [None, None]
         );
+        let [time, memory] = soft.crossings(Duration::ZERO, Some(512), None);
+        assert!(time.is_none());
+        assert_eq!(memory.unwrap()["soft"], ".5kiB");
+        let [time, memory] = soft.crossings(Duration::from_secs(60), Some(513), None);
+        assert!(memory.is_none());
+        let time = time.unwrap();
+        assert_eq!(time["soft"], "1m");
+        assert!(time.get("hard_at_ms").is_none());
+        assert_eq!(
+            soft.crossings(Duration::from_secs(70), Some(514), None),
+            [None, None]
+        );
+    }
+
+    #[test]
+    fn delayed_observation_keeps_the_launch_deadline() {
+        for elapsed in [60, 75] {
+            let mut soft = SoftLimits {
+                time: Some((Duration::from_secs(60), "1m".into())),
+                memory: Some((512, "512B".into())),
+            };
+            let [time, memory] =
+                soft.crossings(Duration::from_secs(elapsed), Some(512), Some(70_000));
+            assert_eq!(time.unwrap()["hard_at_ms"], 70_000);
+            assert!(memory.unwrap().get("hard_at_ms").is_none());
+        }
     }
 }
