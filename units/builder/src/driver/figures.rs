@@ -9,7 +9,7 @@ use std::time::Duration;
 const LIMIT_GIB: u32 = crate::recipe::DEFAULT_MEMCAP_GB as u32;
 
 /// Each figure with its lowest and highest value in the rules document.
-pub(crate) const FIGURES: [(&str, u32, u32); 21] = [
+pub(crate) const FIGURES: [(&str, u32, u32); 23] = [
     ("step_pool_gib", 0, 65_536),
     ("step_reserve_gib", 0, 65_536),
     ("step_idle_min_percent", 1, 100),
@@ -33,6 +33,9 @@ pub(crate) const FIGURES: [(&str, u32, u32); 21] = [
     ("step_poll_ms", 100, 60_000),
     ("step_artifacts_mib", 0, 1 << 20),
     ("step_wait_report_gib", 0, 65_536),
+    // The range of systemd.
+    ("build_cpu_weight", 1, 10_000),
+    ("gate_cpu_weight", 1, 10_000),
 ];
 
 /// The figures in force, as admission uses them.
@@ -84,6 +87,10 @@ pub(crate) struct Rules {
     /// How far a memory figure of the pool, in bytes, moves before a
     /// waiting build shows them again ([`Rules::wait_moved`]).
     pub report_bytes: u64,
+    /// The CPU weights of a build and of a landing's gate ([`super::weights`]). Admission
+    /// does not use them.
+    pub build_cpu_weight: u32,
+    pub gate_cpu_weight: u32,
 }
 
 pub(super) fn above(peak: u64, margin: u32, least_margin: u64) -> u64 {
@@ -118,6 +125,9 @@ impl Rules {
             poll: Duration::from_secs(1),
             artifacts: ARTIFACT_LIMIT,
             report_bytes: 4 << 30,
+            // systemd's own default. All author runs together have 25 (hgl-ai#6632).
+            build_cpu_weight: 100,
+            gate_cpu_weight: 400,
         }
     }
 
@@ -188,6 +198,8 @@ impl Rules {
             artifacts: artifacts(cfg)?,
             report_bytes: (cfg.step_wait_report_gib)
                 .map_or(was.report_bytes, |n| u64::from(n) << 30),
+            build_cpu_weight: cfg.build_cpu_weight.unwrap_or(was.build_cpu_weight),
+            gate_cpu_weight: cfg.gate_cpu_weight.unwrap_or(was.gate_cpu_weight),
         })
     }
 
@@ -252,6 +264,8 @@ impl Rules {
             "step_poll_ms": self.poll.as_millis() as u64,
             "step_artifacts_mib": artifacts_mib(self.artifacts),
             "step_wait_report_gib": self.report_bytes >> 30,
+            "build_cpu_weight": self.build_cpu_weight,
+            "gate_cpu_weight": self.gate_cpu_weight,
         });
         if !self.jobs_by_step.is_empty() {
             report["jobs_by_step"] = json!(&*self.jobs_by_step);
@@ -483,7 +497,7 @@ mod tests {
                 "step_peak_runs":10,"step_peaks_kept":50,"slots":1,"step_jobs":8,
                 "step_max_parallel":8,
                 "step_poll_ms":1000,"step_artifacts_mib":256,
-                "step_wait_report_gib":4})
+                "step_wait_report_gib":4,"build_cpu_weight":100,"gate_cpu_weight":400})
         );
     }
 

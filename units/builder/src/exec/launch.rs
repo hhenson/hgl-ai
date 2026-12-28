@@ -155,6 +155,53 @@ fn stop_slices(names: &[String]) {
     if !stopped.as_ref().is_ok_and(|out| out.status.success()) {
         tracing::warn!(?stopped, "cannot drop the slices of former starts");
     }
+    let weighted = weighted(&runtime_dir().join("systemd/user.control"), names);
+    if weighted.is_empty() {
+        return;
+    }
+    let reverted = Command::new("systemctl")
+        .args(["--user", "revert"])
+        .args(weighted)
+        .env("XDG_RUNTIME_DIR", runtime_dir())
+        .stdin(Stdio::null())
+        .output();
+    if !reverted.as_ref().is_ok_and(|out| out.status.success()) {
+        tracing::warn!(?reverted, "cannot drop the CPU weights of former starts");
+    }
+}
+
+/// Those of `slices`, and of the slices in them, that have settings in `dir`, where the user
+/// manager keeps what `set-property --runtime` sets. They outlast the slice.
+fn weighted(dir: &Path, slices: &[String]) -> Vec<String> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let ours = |name: &str| {
+        slices.iter().any(|slice| {
+            let stem = slice.strip_suffix(".slice").unwrap_or(slice);
+            let rest = name.strip_prefix(stem);
+            rest.is_some_and(|rest| rest == ".slice" || rest.starts_with('-'))
+        })
+    };
+    let slice = |entry: std::fs::DirEntry| {
+        let name = entry.file_name();
+        let name = name.to_str()?.strip_suffix(".d")?;
+        (container::valid_slice(name) && ours(name)).then(|| name.to_owned())
+    };
+    entries.filter_map(slice).collect()
+}
+
+/// Give `slice` this CPU weight, whether it runs already or not. Whether that worked.
+pub(crate) fn set_cpu_weight(slice: &str, weight: u32) -> bool {
+    let set = Command::new("systemctl")
+        .args(["--user", "--runtime", "set-property", slice])
+        .arg(format!("CPUWeight={weight}"))
+        .env("XDG_RUNTIME_DIR", runtime_dir())
+        .stdin(Stdio::null())
+        .output();
+    let worked = set.as_ref().is_ok_and(|out| out.status.success());
+    if !worked {
+        tracing::warn!(slice, weight, ?set, "cannot set a CPU weight");
+    }
+    worked
 }
 
 /// The profiles that this unit asks cap for. A launch takes only one of these, so the
@@ -194,7 +241,9 @@ pub struct Launch {
     // Keep cap's scratch alive through the final sweep.
     temp: Option<PathBuf>,
     unrecorded_temp: Option<tempfile::TempDir>,
-    pub(super) registration: Option<crate::driver::SliceRegistration>,
+    registration: Option<crate::driver::SliceRegistration>,
+    /// The slice of its build, inside the one that the record names.
+    build_slice: Option<String>,
     /// Where the launcher has its cgroups and its records.
     places: Option<(PathBuf, PathBuf)>,
 }
@@ -342,6 +391,7 @@ impl Launcher {
             temp: None,
             unrecorded_temp: None,
             registration: None,
+            build_slice: None,
             places: self.recorder.as_ref().and_then(|r| {
                 let cgroups = r.cgroups.clone()?;
                 Some((cgroups, r.records.dir().to_owned()))
@@ -834,7 +884,20 @@ impl Launch {
             .map(|(h, _)| h.record().nonce.as_str())
     }
 
+    /// The pool has admitted it. In a scope it then runs in the slice of its build. The
+    /// record keeps the slice of this start, which is empty only when that one is.
+    pub(super) fn admitted(&mut self, registration: Option<crate::driver::SliceRegistration>) {
+        self.build_slice = registration
+            .as_ref()
+            .zip(self.slice())
+            .and_then(|(step, start)| step.slice_in(start));
+        self.registration = registration;
+    }
+
     fn slice(&self) -> Option<&str> {
+        if let Some(slice) = &self.build_slice {
+            return Some(slice);
+        }
         self.recorded.as_ref()?.0.record().slice.as_deref()
     }
 
@@ -2415,6 +2478,37 @@ mod tests {
         assert!(own("app-hgl_ai_turn_1.slice").is_some());
         assert_eq!(own("app-a b.slice"), None);
         assert_eq!(own(&format!("{}.slice", "a".repeat(249))), None);
+    }
+
+    #[test]
+    fn the_weights_of_a_dropped_slice_go_with_those_of_its_builds() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "app-b_1.slice.d",
+            "app-b_1-build_0.slice.d",
+            "app-b_12.slice.d",
+            "app-b_2-build_0.slice.d",
+            "app-b_1.slice",
+        ] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let mut found = weighted(dir.path(), &["app-b_1.slice".into()]);
+        found.sort_unstable();
+        assert_eq!(found, ["app-b_1-build_0.slice", "app-b_1.slice"]);
+        assert!(weighted(&dir.path().join("absent"), &found).is_empty());
+    }
+
+    /// The record names the slice of the start, and the command runs in its build's.
+    #[test]
+    fn an_admitted_command_runs_in_the_slice_of_its_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = Launcher::recorded(dir.path().into(), Method::Scope);
+        let mut launch = launcher.start("step", &[], &[]).unwrap();
+        let start = launch.slice().unwrap().to_owned();
+        launch.build_slice = Some("app-b_1-build_0.slice".into());
+        assert_eq!(launch.slice(), Some("app-b_1-build_0.slice"));
+        let (held, _) = launch.recorded.as_ref().unwrap();
+        assert_eq!(held.record().slice.as_deref(), Some(start.as_str()));
     }
 
     /// A cap that the command starts must put its own scope in the same slice.

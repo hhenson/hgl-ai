@@ -690,3 +690,65 @@ fn real_cap_frees_a_checkout_only_when_its_slice_is_empty() {
         assert!(stopped.unwrap().success());
     }
 }
+
+/// hgl-ai#6634: a running step gets another weight, and the start's slice still tells
+/// whether it has ended.
+#[cfg(all(feature = "integration", target_os = "linux"))]
+#[test]
+fn a_running_step_changes_its_cpu_weight_inside_the_slice_of_the_start() {
+    let usable = Command::new("systemd-run")
+        .args(["--user", "--scope", "--quiet", "--collect", "--", "true"])
+        .env("XDG_RUNTIME_DIR", runtime_dir())
+        .output();
+    if !usable.is_ok_and(|out| out.status.success()) {
+        eprintln!("skipped: systemd-run --user --scope is not available here");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = Launcher::recorded(dir.path().join("records"), Method::Scope);
+    let start = launcher.recorder.as_ref().unwrap().slice.clone().unwrap();
+    let build = format!("{}-build_0.slice", start.strip_suffix(".slice").unwrap());
+    let (never, hold) = fifo(dir.path(), "never");
+    // Before the slice is there.
+    assert!(set_cpu_weight(&build, 100));
+    let errors = dir.path().join("stderr");
+    let mut step = Command::new("systemd-run")
+        .args(["--user", "--scope", "--quiet", "--collect"])
+        .arg(format!("--slice={build}"))
+        .args([
+            "--",
+            "/bin/sh",
+            "-c",
+            r#"echo up; read -r _ < "$1""#,
+            "step",
+            &never,
+        ])
+        .env("XDG_RUNTIME_DIR", runtime_dir())
+        .stdout(Stdio::piped())
+        .stderr(std::fs::File::create(&errors).unwrap())
+        .spawn()
+        .unwrap();
+    says_up(&mut step, &errors);
+    let weight = || {
+        let out = Command::new("systemctl")
+            .args(["--user", "show", "--property=CPUWeight", "--value", &build])
+            .env("XDG_RUNTIME_DIR", runtime_dir())
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let root = Path::new(container::CGROUPS);
+    let empty = || container::slice_is_empty(root, &start).unwrap();
+    assert_eq!(weight(), "100");
+    assert!(set_cpu_weight(&start, 400) && set_cpu_weight(&build, 400));
+    assert_eq!(weight(), "400");
+    assert!(step.try_wait().unwrap().is_none() && !empty());
+    drop(hold);
+    step.wait().unwrap();
+    assert!(empty());
+    let settings = runtime_dir().join("systemd/user.control");
+    let names = [start];
+    assert_eq!(weighted(&settings, &names).len(), 2);
+    stop_slices(&names);
+    assert!(weighted(&settings, &names).is_empty());
+}
