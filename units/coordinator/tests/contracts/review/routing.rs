@@ -43,7 +43,7 @@ fn asks(p: &Player) -> Vec<Message> {
 // The upgrade follows every event slice 2 saw: move the hub's own EVT
 // places past the test's chosen places, so the migration decision the
 // next load publishes lands after them.
-fn upgrade(p: &Player, through: u64) {
+pub(crate) fn upgrade(p: &Player, through: u64) {
     let last = || {
         p.hub
             .stored()

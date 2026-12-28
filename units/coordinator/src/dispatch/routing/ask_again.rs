@@ -348,7 +348,7 @@ impl Handling<'_> {
         // A receipt for either note answers a request on record.
         let (w, b) = i.reviewer.as_ref().context("missing reviewer")?;
         row.proofs
-            .sent(seq, order.trigger, &i.head, order.visit(), w, b);
+            .sent(seq, order.cause(), &i.head, order.visit(), w, b);
         if stands {
             row.routing.review = Some(Order {
                 sent: true,
