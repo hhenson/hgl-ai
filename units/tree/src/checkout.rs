@@ -325,6 +325,7 @@ impl Trees {
                 self.checkout(p, task, &ask, reused)?
             };
             result["file"] = json!(file);
+            result["opening"] = p.keep_opening()?.into();
             let saved = p.earlier_saved()?;
             if !saved.is_empty() {
                 result["saved"] = json!(saved);

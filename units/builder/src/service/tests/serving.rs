@@ -2306,7 +2306,7 @@ async fn a_repeat_during_an_adoption_leaves_the_build_to_one_job() {
     let busy = site.worker.slots.acquire().await.unwrap();
     let name = key(FIRST);
     site.h.doc_create(&name, site.ask(FIRST)).await.unwrap();
-    let listed = site.memory.gate(&format!("get:{name}"));
+    let listed = site.memory.gate(&format!("newest:{PREFIX}"));
     let (worker, h) = (site.worker.clone(), site.h.clone());
     let mut adoption = tokio::spawn(async move { worker.adopt(&h).await });
     listed.reached().await;
@@ -2805,11 +2805,44 @@ async fn a_newer_landing_during_a_slot_wait_ends_the_old_build_before_checkout()
     assert!(saved["reason"].as_str().unwrap().contains(FIRST));
     assert!(site.script.tree.lock().unwrap().makes.is_empty());
     assert_eq!(worker.slots.available_permits(), 1);
-    worker
-        .record_landing(h, "demo", 12, json!({"ended":true,"builds":[SECOND]}))
-        .await
-        .unwrap();
+    had_place(h, "host-a", "demo", 12).await;
+    let end = ended_with(h, 9, json!([SECOND])).await;
+    worker.record_landing(h, "demo", 12, end).await.unwrap();
     assert_eq!(site.script.tree.lock().unwrap().removed, ["host-a=demo=12"]);
+}
+
+/// hgl-ai#6654: tree tells the opening once, as it gives the checkout.
+#[tokio::test(start_paused = true)]
+async fn a_build_keeps_the_opening_of_its_place_and_the_end_removes_that_one() {
+    // Also where the checkout is good for nothing.
+    for recipe in [
+        "[[step]]\nname='lint'\nrun='true'\n",
+        "[[step]]\nname='lint'\n",
+    ] {
+        let site = Site::new(recipe).await;
+        let h = site.h.as_ref();
+        site.script.tree.lock().unwrap().checkout["opening"] = "first".into();
+        site.submit(FIRST).await;
+        site.ended(FIRST).await;
+        site.worker.drained().await;
+        let evt = h.stream_state("evt.coordinator.decision").await.unwrap();
+        let had = site.saved(FIRST).await["openings"]["host-a"].clone();
+        assert_eq!(had["id"], "first");
+        assert_eq!(had["evt"], json!(evt.created));
+        assert!(had["seen"].as_u64().unwrap() <= evt.last);
+
+        site.clock.advance(chrono::Duration::seconds(2));
+        let at = (&site.memory, h);
+        let end = decided(at, "closed", ("hgl-ai", 12), evt.last + 1).await;
+        let place = crate::lane::scripted::Place {
+            opening: Some("first".into()),
+            ..Default::default()
+        };
+        site.script.tree.lock().unwrap().place = Some(place);
+        site.worker.handle(site.h.clone(), &end).await.unwrap();
+        assert_eq!(site.script.tree.lock().unwrap().removed, [PLACE]);
+        assert_eq!(site.saved(FIRST).await["gone"], true);
+    }
 }
 
 /// hgl-ai#3465: the kit fences the hub of an unskipped landing once its handler returns,

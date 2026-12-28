@@ -317,7 +317,10 @@ fn the_program_ends_beside_a_cleanup_of_a_lost_build_that_never_returns() {
 async fn the_lock_stays_while_a_landing_removes_a_checkout_also_after_a_second_stop() {
     let site = Site::new(LINT).await;
     let h = site.h.as_ref();
-    let landed = json!({"repo":"hgl-ai","issue":12,"builds":[],"ended":true});
+    had_place(h, "host-a", "hgl-ai", 12).await;
+    let mut landed = ended_with(h, 9, json!([])).await;
+    landed["repo"] = "hgl-ai".into();
+    landed["issue"] = 12.into();
     let landing = "doc.builder.landing.hgl-ai.12";
     h.doc_create(landing, landed).await.unwrap();
     let (begun, begins) = oneshot::channel();
@@ -413,7 +416,7 @@ async fn a_build_takes_no_place_again_once_its_builder_stops() {
     assert_eq!(row["status"], "pass", "{row}");
 }
 
-/// It has read the queue when the stop comes, and goes on before its task is ended.
+/// It is at the queue when the stop comes, and goes on before its task is ended.
 #[tokio::test(start_paused = true)]
 async fn a_late_wake_starts_no_job_once_the_builder_hands_over() {
     let site = Site::new(LINT).await;
@@ -421,7 +424,7 @@ async fn a_late_wake_starts_no_job_once_the_builder_hands_over() {
     h.doc_create(&key(FIRST), site.ask(FIRST)).await.unwrap();
     // A job would write this end at once.
     site.worker.ask_end(h, FIRST).await.unwrap();
-    let read = site.memory.gate(&format!("get:{}", key(FIRST)));
+    let read = site.memory.gate(&format!("newest:{PREFIX}"));
     let (looked, looks) = oneshot::channel();
     let (worker, hub) = (site.worker.clone(), site.h.clone());
     let mut task = tokio::spawn(async move {

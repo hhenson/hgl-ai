@@ -20,6 +20,78 @@ fn record(id: &str, status: &str) -> Value {
     "platform":"linux","arch":"x86_64","executor":"local","status":status,
     "started_at":"20261218T163500Z","log_dir":"","steps":[],"fingerprint":CLAIM})
 }
+/// What the row of a task keeps of an end at the place `seq` of today's EVT, after each build
+/// so far.
+async fn ended(h: &dyn Hub, seq: u64) -> Value {
+    let evt = h.stream_state("evt.coordinator.decision").await.unwrap();
+    let at = "2027-01-01T00:00:00Z".parse().unwrap();
+    let evt = evt.created;
+    landing::Ending { seq, evt, at }.part("end")
+}
+/// [`ended`] of a task with these artifact builds.
+async fn ended_with(h: &dyn Hub, seq: u64, builds: Value) -> Value {
+    let mut end = ended(h, seq).await;
+    end["builds"] = builds;
+    end
+}
+/// The build `r`, to which tree gave the first opening of its task's place.
+async fn placed(h: &dyn Hub, mut r: Value) -> Value {
+    let evt = h.stream_state("evt.coordinator.decision").await.unwrap();
+    let host = r["host"].as_str().unwrap().to_owned();
+    r["openings"][host] = json!({"id":"first","evt":evt.created,"seen":0});
+    r
+}
+/// A build of the task that had its place on `host`, and ended.
+async fn had_place(h: &dyn Hub, host: &str, repo: &str, issue: u64) {
+    let mut r = record("20261201-120000-aaaaaa", "pass");
+    r["repo"] = repo.into();
+    r["issue"] = issue.into();
+    r["host"] = host.into();
+    r["purpose"] = "iterate".into();
+    r["started_at"] = "20261201T120000Z".into();
+    r["published"] = true.into();
+    let r = placed(h, r).await;
+    h.doc_create(&key("20261201-120000-aaaaaa"), r)
+        .await
+        .unwrap();
+}
+/// The decision on the end of a task, by the event at the place `seq` in EVT. That is stored
+/// if EVT is not so far yet.
+async fn decided(
+    (memory, h): (&MemoryHub, &dyn Hub),
+    action: &str,
+    (repo, issue): (&str, u64),
+    seq: u64,
+) -> Message {
+    let last = h.stream_state("evt.coordinator.decision").await.unwrap();
+    if last.last < seq {
+        for _ in last.last + 1..seq {
+            memory.inject("evt.demo.other", b"{}".to_vec());
+        }
+        let (kind, about, body) = match action {
+            "landed" => (
+                "evt.lander.landed",
+                json!({"repo":repo,"issue":issue}),
+                json!({}),
+            ),
+            _ => (
+                "evt.forge.issue",
+                json!({"repo":repo}),
+                json!({"kind":"issue-closed","number":issue,"closed_at":"2026-12-18T00:00:00Z"}),
+            ),
+        };
+        let event = json!({"env":{"id":format!("event-{seq}"),"kind":kind,"v":1,
+            "time":"20261218T000000Z","sender":"forge","about":about},"body":body});
+        let place = memory.inject(kind, event.to_string().into_bytes());
+        assert_eq!(place.seq, seq);
+    }
+    let event = json!({"env":{"id":format!("decision-{seq}"),"kind":"evt.coordinator.decision",
+        "v":2,"time":"20261228T052000Z","sender":"coordinator",
+        "about":{"repo":repo,"issue":issue}},
+        "body":{"action":action,"state":"applied","trigger":seq}});
+    let place = hgl_ai_kit::Place::new("EVT", seq + 1);
+    Message::decode(event.to_string().as_bytes(), place).unwrap()
+}
 fn hub() -> (MemoryHub, Bus) {
     on(MemoryHub::scripted().0)
 }
@@ -1790,7 +1862,7 @@ async fn publication_fills_missing_change_metadata_from_the_build() {
 #[cfg(feature = "integration")]
 async fn check_salvage(contracts: Contracts, action: &str, decision_first: bool, restart: bool) {
     use std::{fs, path::Path};
-    let (_, h) = hub();
+    let (memory, h) = hub();
     let place = tempfile::tempdir().unwrap();
     let root = place.path().canonicalize().unwrap();
     let tree = root.join("tree");
@@ -1814,6 +1886,8 @@ async fn check_salvage(contracts: Contracts, action: &str, decision_first: bool,
     gate["purpose"] = "gate".into();
     gate["asked"]["request"]["env"]["about"] = json!({"repo":"demo","issue":12,"pr":34});
     gate["published"] = true.into();
+    gate["started_at"] = "20261201T120000Z".into();
+    let gate = placed(h.as_ref(), gate).await;
     h.doc_create(&key(FIRST), gate).await.unwrap();
     let artifacts = root.join("artifacts").join(FIRST);
     fs::create_dir_all(&artifacts).unwrap();
@@ -1829,9 +1903,10 @@ async fn check_salvage(contracts: Contracts, action: &str, decision_first: bool,
     play(include_str!(
         "../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/not-on-forge.json"
     ));
-    let decision = json!({"env":{"id":"decision","kind":"evt.coordinator.decision","v":2,
-        "time":"20261218T172001Z","sender":"coordinator","about":{"repo":"demo","issue":12}},
-        "body":{"action":action,"state":"applied","trigger":0,"rule":"end","to":null,"reason":"task ended","candidates":[]}});
+    let mut decision = decided((&memory, h.as_ref()), action, ("demo", 12), 1).await;
+    let more = json!({"rule":"end","to":null,"reason":"task ended","candidates":[]});
+    let body = decision.body.as_object_mut().unwrap();
+    body.extend(more.as_object().unwrap().clone());
     let mut events = vec![decision];
     if action == "landed" {
         let mut landed: Value = serde_json::from_str(include_str!(
@@ -1842,19 +1917,15 @@ async fn check_salvage(contracts: Contracts, action: &str, decision_first: bool,
         landed["env"]["about"]["issue"] = 12.into();
         landed["env"]["about"]["pr"] = 34.into();
         landed["body"]["units"] = json!([]);
-        events.push(landed);
+        let place = hgl_ai_kit::Place::new("EVT", 1);
+        events.push(Message::decode(landed.to_string().as_bytes(), place).unwrap());
         if !decision_first {
             events.reverse();
         }
     }
-    for (i, event) in events.iter().enumerate() {
-        let message = Message::decode(
-            &serde_json::to_vec(event).unwrap(),
-            hgl_ai_kit::Place::new("EVT", i as u64 + 1),
-        )
-        .unwrap();
-        assert_eq!(builder.handle(&ctx, &message).await, Handled::Done);
-        assert_eq!(builder.handle(&ctx, &message).await, Handled::Done);
+    for message in &events {
+        assert_eq!(builder.handle(&ctx, message).await, Handled::Done);
+        assert_eq!(builder.handle(&ctx, message).await, Handled::Done);
     }
     let landing = "doc.builder.landing.demo.12";
     assert_eq!(

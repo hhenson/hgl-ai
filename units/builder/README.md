@@ -225,6 +225,11 @@ The builder keeps what the last 16 builds asked for have packed. So a request fo
 of one of them that names this host comes from the file alone, without a read of the hub's
 records. One that names no host still reads them to find its builder.
 
+A running builder holds a copy of all build records (#6650). Usually a look at it reads only
+the records written since the last one. The first look, and one that cannot go on in the same
+bucket, reads them all in one stream. The kit gives the builder no new request while it
+handles an event, a run or an override, so none of these may read the builds one by one.
+
 `serve` holds `builder.lock` in its `root` for as long as it takes work. It sends
 its `up` and answers `health` at once (#5257): while it holds `builder.lock` and reads
 the working copies and state, its `starting` check says `reads the working copies`, it
@@ -1281,6 +1286,15 @@ each filter given, also a landed artifact that no builder has taken yet, whose s
 `--json` it prints the JSON array of matching records. `--limit N` gives the N newest of
 these by the time in the ID, newest first; without it the order is not fixed. A bad value,
 a repeated flag or an unknown option is a usage error.
+The claim of a landed artifact stays after its build has ended (#6659). `list` without
+`--limit` reads all claims and all builds in one stream each, and waits until both are whole
+or fails. `list --limit` and `resources` go by the names, and look up a claim that has no
+build among them: the list from the newest on until it has N, `resources` all of them, 16 at
+once. One that has a build after all shows that the listing lacks builds, and they read the
+whole as `list` does. A listing that lacks claims, or only builds without a claim, is not
+seen (#6663): `list --limit` can then leave a build out, and `resources` can count too few as
+waiting. A turn's relay has no such stream: there the build itself is asked
+for before an artifact counts as not taken.
 `speed [UNIT]` takes `--repo REPO`, `--unit UNIT`, `--platform PLATFORM` (`linux`,
 `macos`, `windows`, or `<os>-<arch>`) and `--limit N` (#5451). It summarizes matching
 passed builds that were neither reused, replaced nor run with `without`, taking the N
@@ -1358,25 +1372,44 @@ Both versions of the ways are read, 2 and 3, as `units/deploy` sends 2.
 
 ## At task end
 
-At task end the builder runs `tree remove KEY --life N --id ID --json`. `ID` is the id of
-the coordinator's decision that ended the task. `N` is the life that ended: the greatest
-`life` that a build of the task on this host named, of those before the decision's own
-place in EVT, or 0. A life is the place in EVT at which the issue was opened again, so the
-one that ended is before that place and each later one after it. Tree compares `N` with the
-place's life under its lock and leaves a later checkout (`later-life`). So no journal guards
-the removal: an end that comes again, or whose outcome was not saved, finds a later life, or
-its own id on record, and removes nothing (hgl-ai#6654). The end also stops and clears only
-the builds of a life before its place. An ask that names no life counts as the first.
+Tree names the opening of a task's place in each answer to `make` and `copy`. The builder
+keeps it in the build's record under the host (`openings`), with the time at which EVT was
+made and how far EVT was once tree had answered. At task end it runs
+`tree remove KEY --opening OPENING --id ID --json` for each opening on record from before the
+end, the newest first, until one is removed or no place stands. `ID` is the id of the
+coordinator's decision. Tree compares the opening under its lock and leaves another one
+(`other-opening`). So no journal guards the removal: an end that comes again, or whose outcome
+was not saved, finds another opening, or its own id on record (hgl-ai#6654).
 
-These numbers compare only in one EVT. The task's record keeps when EVT was made
-(`ended_evt`). Where that is not today's EVT, or not known, as in a record from before this
-rule, `N` is 0: a place of the first life goes, and one of a numbered life stays for the
-`tree-remove` override. A place of a life that no build here named stays too: a turn took
-it, and the bridge of the host clears it. A task that was opened again and ends again has
-its place removed again.
+The end is the event that the decision names in `trigger`, the landing or the forge's closure.
+The decision itself can come after the task was opened again. The builder reads that event at
+its place in EVT, so it consumes `evt.forge.issue` and `evt.forge.pr`, and does nothing when
+one comes. The task's record keeps the event's place, its time and the time at which EVT was
+made (`ended_seq`, `ended_at`, `ended_evt`). They bound each retry, that after an override too:
+
+- An opening is from before the end if EVT was not at the event's place yet, or was an earlier
+  EVT, when the build recorded it.
+- The end stops and clears the builds that were asked for before it, and none since.
+- A landing and its decision belong together by the landing's place, in either order. The end
+  waits for the artifacts of its own landing, and for those of an end before it that is not
+  carried out.
+- An owed removal is dropped once EVT is another one.
+
+Where nothing proves this, the builder removes nothing. The task's record says why (`left`),
+the log names the place, and it stays for the `tree-remove` override. That is so where:
+
+- the decision names no event, as after the operator's word, or one that EVT no longer has;
+- the end was recorded by an earlier builder and not carried out;
+- EVT was made again after the end;
+- no build has an opening on record from before the end. The build is from before tree told
+  openings, the builder stopped between tree's answer and the record, or the first build of
+  the place was still being prepared at the end.
+
+A place that only a turn had is the bridge's to clear.
 
 If tree reports `not-on-forge`, the builder acknowledges the event and saves the pending
-cleanup. The task's logs and artifacts remain available across restarts.
+cleanup. The task's logs and artifacts remain available across restarts,
+as they do for a place that is left.
 Only the operator's `tree-remove` override passes `--salvage`. It records
 the path tree returns for saved work and finishes pending cleanup, keeping
 any artifacts still used by a successful build of main.

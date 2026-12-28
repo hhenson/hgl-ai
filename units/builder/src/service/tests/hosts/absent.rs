@@ -432,7 +432,10 @@ async fn a_build_whose_task_ends_while_it_moves_does_not_run() {
     let cleanup = async {
         writing.reached().await;
         let place = format!("doc.builder.retire.{MAC}.demo.12");
-        let over = json!({"repo":"demo","issue":12,"ended":true,"builds":[],"done":true});
+        let mut over = ended_with(b.h.as_ref(), 9, json!([])).await;
+        over["repo"] = "demo".into();
+        over["issue"] = 12.into();
+        over["done"] = true.into();
         b.h.doc_create(&place, over).await.unwrap();
         writing.open();
     };
@@ -535,7 +538,9 @@ async fn a_build_that_was_cancelled_or_whose_task_is_over_does_not_run_on_the_pe
             reason
         } else {
             let place = format!("doc.builder.retire.{MAC}.demo.12");
-            let over = json!({"repo":"demo","issue":12,"ended":true});
+            let mut over = ended(b.h.as_ref(), 9).await;
+            over["repo"] = "demo".into();
+            over["issue"] = 12.into();
             b.h.doc_create(&place, over).await.unwrap();
             "its task has ended"
         };

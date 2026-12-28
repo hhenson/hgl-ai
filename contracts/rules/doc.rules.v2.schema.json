@@ -1470,6 +1470,30 @@
         }
       }
     },
+    "roles": {
+      "type": "object",
+      "description": "Added (hgl-ai#6645): figures of the roles by host, that replace those of a host's own file. One is set by `roles.<figure>.<host>`. A host that is not named keeps its own file's figure. They limit what one author's commands start by themselves; nothing counts processors with them or holds a turn back.",
+      "properties": {
+        "cargo_build_jobs": {
+          "type": "object",
+          "description": "How many jobs Cargo runs at once in an implementor's turn (`CARGO_BUILD_JOBS`). Read when a turn starts; one that runs keeps what it has. Absent: `[roles] cargo_build_jobs` of the host file, and 4 without it.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 256
+          }
+        },
+        "rust_test_threads": {
+          "type": "object",
+          "description": "How many tests one test program runs at once in an implementor's turn (`RUST_TEST_THREADS`). Read when a turn starts; one that runs keeps what it has. Absent: `[roles] rust_test_threads` of the host file, and 4 without it.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 256
+          }
+        }
+      }
+    },
     "seat": {
       "type": "array",
       "items": {

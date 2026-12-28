@@ -307,6 +307,7 @@ is a setting in `[deploy.limits]` of the host file:
 | `authorisation_seconds` | 30 | How long the agent's last look at the set authorises the start of the incoming slot of a hand-over, counted from before its save. The agent looks again at its next pass, with no build marked failed, if the start has not reached its worker by then. An end decided after that look counts as an end after the hand-over: the slot is then judged by its health. |
 | `missing_round_seconds` | 900 | A host whose report did not change for so long after a round is gone: health has `missing-round`, it gets no order and its flight can be ended. The larger of the service's figure and the one in the host's report counts. |
 | `fetch_save_seconds` | 60 | While it fetches an artifact, the agent saves its report each time that this has passed. |
+| `fetch_tries` | 3 | How often the agent asks for one piece of an artifact, each time as a new request that waits `ask_seconds`. A silence and a refusal both count. After the last one the order is cancelled, and its reason names the last failure. |
 | `helper_seconds` | 600 | One call of the helper, an install too. Keep it above `manager_seconds` of a user pair. |
 | `inspect_seconds` | 150 | For an inspection before or after an install or after a roll-back, with its retries. They share this one deadline: the agent then stops waiting and the command is cancelled, but its process can take a little longer to be gone. |
 | `inspect_every_seconds`, `inspect_once_seconds` | 5, 15 | Between two of those retries, and the most for one inspection. |

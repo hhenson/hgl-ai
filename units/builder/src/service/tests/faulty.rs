@@ -14,6 +14,8 @@ pub(crate) enum Fault {
     Lost,
     /// The hub rejects the call.
     Invalid,
+    /// A listing ends after its first name, and the caller is not told.
+    Short,
 }
 
 type Pick = dyn Fn(&str, &str, &Value) -> Fault + Send + Sync;
@@ -50,6 +52,18 @@ impl Faulty {
         })
     }
 
+    /// [`Self::picked`] on a hub that gives no held copy, so that builds are read by name.
+    pub(crate) fn unheld(
+        hub: &Bus,
+        pick: impl Fn(&str, &str, &Value) -> Fault + Send + Sync + 'static,
+    ) -> Bus {
+        Arc::new(Self {
+            hub: hub.clone(),
+            pick: Box::new(pick),
+            turn: true,
+        })
+    }
+
     /// The first `times` calls `call` of `name` have `fault`.
     pub(crate) fn at(hub: &Bus, call: &str, name: &str, fault: Fault, times: usize) -> Bus {
         let at = (call.to_owned(), name.to_owned());
@@ -71,8 +85,16 @@ impl Faulty {
         value: &Value,
         done: impl Future<Output = Result<T>> + Send,
     ) -> Result<T> {
-        let fault = (self.pick)(call, name, value);
-        if matches!(fault, Fault::No) {
+        Self::faulted((self.pick)(call, name, value), call, name, done).await
+    }
+
+    async fn faulted<T: Send>(
+        fault: Fault,
+        call: &str,
+        name: &str,
+        done: impl Future<Output = Result<T>> + Send,
+    ) -> Result<T> {
+        if matches!(fault, Fault::No | Fault::Short) {
             return done.await;
         }
         if matches!(fault, Fault::Lost) {
@@ -158,6 +180,10 @@ impl Hub for Faulty {
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
         self.hub.settled(identity, durable, place).await
     }
+    async fn read_at(&self, place: &hgl_ai_kit::Place) -> Result<Option<Message>> {
+        self.call("at", &place.stream, &Value::Null, self.hub.read_at(place))
+            .await
+    }
     async fn stream_state(&self, of: &str) -> Result<hgl_ai_kit::StreamState> {
         self.call("stream", of, &Value::Null, self.hub.stream_state(of))
             .await
@@ -192,11 +218,20 @@ impl Hub for Faulty {
             _ => Err(away("watch", name)),
         }
     }
+    /// The relay of a turn has none.
     async fn doc_hold(&self, prefix: &str) -> Result<hgl_ai_kit::Held> {
+        if self.turn {
+            return Err(HubError::Invalid(format!("hold {prefix}")));
+        }
         self.hub.doc_hold(prefix).await
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
-        self.call("keys", prefix, &Value::Null, self.hub.doc_keys(prefix))
-            .await
+        let fault = (self.pick)("keys", prefix, &Value::Null);
+        let listed = Self::faulted(fault, "keys", prefix, self.hub.doc_keys(prefix));
+        let mut names = listed.await?;
+        if matches!(fault, Fault::Short) {
+            names.truncate(1);
+        }
+        Ok(names)
     }
 }

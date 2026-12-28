@@ -10,8 +10,9 @@ use std::time::Duration;
 
 /// What to keep of a build that starts anew elsewhere, besides what was asked. The rest is
 /// of the former attempt.
-pub(super) const KEPT: [&str; 8] = [
+pub(super) const KEPT: [&str; 9] = [
     "started_at",
+    "openings",
     "landing",
     "landing_seq",
     "retry_of",

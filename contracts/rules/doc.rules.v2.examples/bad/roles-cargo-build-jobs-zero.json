@@ -1,0 +1,7 @@
+{
+  "roles": {
+    "cargo_build_jobs": {
+      "host-1": 0
+    }
+  }
+}

@@ -103,17 +103,26 @@ async fn ask_wait(h: &dyn Hub) -> Duration {
 
 /// `wait` is `ask_seconds` of the limits in force.
 async fn request_reply(h: &dyn Hub, wait: Duration, draft: Draft) -> Result<Reply> {
+    Ok(request_with_id(h, wait, draft).await?.1)
+}
+
+/// The reply, and the ID of the request that it answers.
+async fn request_with_id(h: &dyn Hub, wait: Duration, draft: Draft) -> Result<(String, Reply)> {
     let kind = draft.kind.clone();
     let Answer::Reply(msg) = h.request(draft, h.clock().now() + wait).await? else {
         return Err(NoAnswer(kind).into());
     };
-    let (_, reply) = Reply::of(&msg.body).context("invalid reply")?;
-    Ok(reply)
+    Reply::of(&msg.body).context("invalid reply")
 }
 
 async fn ask(h: &dyn Hub, wait: Duration, draft: Draft) -> Result<Value> {
+    Ok(ask_with_id(h, wait, draft).await?.1)
+}
+
+/// The value of the answer, and the ID of the request that it answers.
+async fn ask_with_id(h: &dyn Hub, wait: Duration, draft: Draft) -> Result<(String, Value)> {
     let kind = draft.kind.clone();
-    let reply = request_reply(h, wait, draft).await?;
+    let (id, reply) = request_with_id(h, wait, draft).await?;
     if reply.state == hgl_ai_kit::State::Refused {
         let why = reply.reason.unwrap_or_else(|| "no reason".into());
         return Err(Refusal(kind, why).into());
@@ -124,7 +133,7 @@ async fn ask(h: &dyn Hub, wait: Duration, draft: Draft) -> Result<Value> {
     {
         return Err(Refusal(kind, "rules revision changed".into()).into());
     }
-    Ok(value)
+    Ok((id, value))
 }
 
 // The contracts that this program was built with, and the IDs in `common` that every

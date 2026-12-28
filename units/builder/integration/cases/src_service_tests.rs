@@ -20,6 +20,7 @@ async fn task_removal_waits_for_the_landed_artifact_and_survives_restart() {
             item["asked"]["request"]["env"]["about"] = json!({"repo":"demo","issue":12,"pr":40});
             item["purpose"] = purpose.into();
             item["published"] = true.into();
+            let item = placed(h.as_ref(), item).await;
             h.doc_create(&key(id), item).await.unwrap();
             fs::create_dir_all(root.join("artifacts").join(id)).unwrap();
         }
@@ -27,7 +28,9 @@ async fn task_removal_waits_for_the_landed_artifact_and_survives_restart() {
         artifact["purpose"] = "artifact".into();
         artifact["landing"] = 12.into();
         let rev = h.doc_create(&key(THIRD), artifact.clone()).await.unwrap();
-        let mut parts = [json!({"builds":[THIRD]}), json!({"ended":true})];
+        let end = ended(h.as_ref(), 9).await;
+        let landed = json!({"builds":[THIRD],"landed_seq":9,"landed_evt":end["ended_evt"]});
+        let mut parts = [landed, end];
         if task_first {
             parts.reverse();
         }
@@ -96,7 +99,7 @@ async fn live_task_end_acknowledges_unpushed_work_and_salvage_completes_cleanup(
 async fn task_end_cleans_up_the_gate_even_if_the_build_finishes_during_cancellation() {
     use std::{fs, path::Path};
     for (action, status) in [("closed", "pass"), ("landed", "fail")] {
-        let (_, h) = hub();
+        let (memory, h) = hub();
         let place = tempfile::tempdir().unwrap();
         let root = place.path().canonicalize().unwrap();
         let tree = root.join("tree");
@@ -109,6 +112,7 @@ async fn task_end_cleans_up_the_gate_even_if_the_build_finishes_during_cancellat
         let worker = Worker::new(Lane::new(cfg).await.unwrap());
         let mut gate = record(FIRST, "running");
         gate["purpose"] = "gate".into();
+        gate["started_at"] = "20261201T120000Z".into();
         gate["issue"] = 40.into();
         gate["asked"]["request"]["env"]["about"] = json!({"repo":"demo","issue":12,"pr":40});
         let mut other = gate.clone();
@@ -117,6 +121,7 @@ async fn task_end_cleans_up_the_gate_even_if_the_build_finishes_during_cancellat
         other["asked"]["request"]["env"]["about"] = json!({"repo":"demo","pr":40});
         assert_eq!(task_issue(&other), Some(40));
         h.doc_create(&key(SECOND), other).await.unwrap();
+        gate = placed(h.as_ref(), gate).await;
         let rev = h.doc_create(&key(FIRST), gate.clone()).await.unwrap();
         fs::create_dir_all(root.join("artifacts").join(FIRST)).unwrap();
         let cancel = Cancel::default();
@@ -125,17 +130,13 @@ async fn task_end_cleans_up_the_gate_even_if_the_build_finishes_during_cancellat
             .lock()
             .unwrap()
             .insert(FIRST.into(), cancel.clone());
-        let event = json!({"env":{"id":"decision","kind":"evt.coordinator.decision","v":2,
-            "time":"20261218T172001Z","sender":"coordinator","about":{"repo":"demo","issue":12,"pr":40}},
-            "body":{"action":action,"state":"applied","trigger":0}});
-        let message = Message::decode(
-            &serde_json::to_vec(&event).unwrap(),
-            hgl_ai_kit::hub::Place::new("EVT", 1),
-        )
-        .unwrap();
+        let at = (&memory, h.as_ref());
+        let message = decided(at, action, ("demo", 12), 1).await;
         if action == "landed" {
+            let evt = h.stream_state("evt.coordinator.decision").await.unwrap();
+            let landed = json!({"builds":[],"landed_seq":1,"landed_evt":evt.created});
             worker
-                .record_landing(h.as_ref(), "demo", 12, json!({"builds":[]}))
+                .record_landing(h.as_ref(), "demo", 12, landed)
                 .await
                 .unwrap();
         }

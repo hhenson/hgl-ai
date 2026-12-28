@@ -325,13 +325,14 @@ impl Worker {
         if self.shutdown.is_cancelled() {
             return Ok(());
         }
-        for r in records(h.as_ref()).await? {
-            let id = field(&r, "id")?;
+        for doc in self.history(h.as_ref()).await?.values() {
+            let r = &doc.value;
+            let id = field(r, "id")?;
             // The same request may come here meanwhile. The job that starts first takes
             // the record.
             if r["host"] == self.lane.cfg.host
                 && r["status"] == "queued"
-                && !accepted::is_unplaced(&r)
+                && !accepted::is_unplaced(r)
             {
                 self.dispatch(h.clone(), id.into());
             }

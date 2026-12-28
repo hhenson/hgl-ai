@@ -182,6 +182,12 @@ impl Gate {
             .git(&["merge", "-q", "--no-edit", "-m", &message, &head]);
     }
 
+    /// Merges `head` as a commit of its own.
+    fn merge(&self, message: &str, head: &str) {
+        self.repo
+            .git(&["merge", "-q", "--no-ff", "--no-edit", "-m", message, head]);
+    }
+
     fn change(&self, files: &[(&str, &str)]) {
         for (path, text) in files {
             self.repo.write(path, text);
@@ -751,6 +757,107 @@ fn a_change_with_no_net_diff_is_still_judged_by_the_checks_unit() {
         gate.stub("cargo", "case \"$*\" in *' change '*) exit 1;; esac");
         assert_output(gate.run(args), 1, &["FAIL units/checks: change"]);
     }
+}
+
+/// A batch gates what each member touches, also where a later member restores it
+/// (hgl-ai#3210), and under a gate build's own merge too.
+#[test]
+fn a_batch_gates_what_its_members_touch_and_restore() {
+    let gate = Gate::new();
+    gate.change(&[("units/checks/Cargo.toml", "[package]\n[workspace]\n")]);
+    gate.set_origin_main();
+    let base = gate.rev("HEAD");
+    let git = |args: &[&str]| gate.repo.git(args);
+    git(&["checkout", "-q", "-b", "edits", &base]);
+    gate.change(&[("units/tree/src/lib.rs", "// change\n")]);
+    git(&["checkout", "-q", "-b", "restores"]);
+    gate.change(&[("units/tree/src/lib.rs", "")]);
+    git(&["checkout", "-q", "-b", "cap", &base]);
+    gate.change(&[("units/cap/src/lib.rs", "// change\n")]);
+    // A number with a plus is a claim to units/checks too.
+    for (claim, members, gates) in [
+        ("#+", &["edits", "restores"][..], "gates: units/tree\n"),
+        (
+            "#",
+            &["edits", "cap", "restores"],
+            "gates: units/cap units/tree\n",
+        ),
+    ] {
+        git(&["checkout", "-q", "--detach", &base]);
+        for (i, member) in members.iter().enumerate() {
+            gate.merge(&format!("Batch 7: merge {claim}{}", i + 1), member);
+        }
+        let batch = gate.rev("HEAD");
+        assert_output(gate.run(&[]), 0, &[gates]);
+        git(&["checkout", "-q", "--detach", &base]);
+        gate.merge("Build merge of the batch onto main", &batch);
+        assert_output(gate.run(&[]), 0, &[gates]);
+        // The proof of the batch is the checks unit's: refused, it builds nothing.
+        gate.stub("cargo", "case \"$*\" in *' change '*) exit 1;; esac");
+        assert_output(gate.run(&[]), 1, &["FAIL units/checks: change"]);
+        assert!(!gate.log().contains("cargo test"));
+        gate.stub("cargo", "");
+    }
+    gate.wrap("git", "rev-list*) exit 128 ;;");
+    assert_output(gate.run(&[]), 1, &["FAIL cannot read the commits of HEAD"]);
+    assert_eq!(gate.log(), "");
+}
+
+/// A submodule that .gitmodules has git ignore still counts, alone and in a batch that
+/// restores it, as units/checks counts it.
+#[test]
+fn an_ignored_submodule_is_a_change_of_its_unit() {
+    let gate = Gate::new();
+    let git = |args: &[&str]| gate.repo.git(args);
+    // An index entry alone: git keeps it while the directory is there and empty.
+    let pin = |commit: &str| {
+        fs::create_dir_all(gate.root.join("units/tree/vendor")).unwrap();
+        let entry = format!("160000,{commit},units/tree/vendor");
+        git(&["update-index", "--add", "--cacheinfo", &entry]);
+        git(&["commit", "-qm", "pin"]);
+    };
+    let old = gate.rev("HEAD");
+    gate.change(&[
+        ("units/checks/Cargo.toml", "[package]\n[workspace]\n"),
+        (
+            ".gitmodules",
+            "[submodule \"vendor\"]\n\tpath = units/tree/vendor\n\turl = ./vendor\n\tignore = all\n",
+        ),
+    ]);
+    let new = gate.rev("HEAD");
+    pin(&old);
+    gate.set_origin_main();
+    let base = gate.rev("HEAD");
+    git(&["checkout", "-q", "-b", "edits"]);
+    pin(&new);
+    assert_output(gate.run(&[]), 0, &["gates: units/tree\n"]);
+    git(&["checkout", "-q", "-b", "restores"]);
+    pin(&old);
+    git(&["checkout", "-q", "--detach", &base]);
+    gate.merge("Batch: merge #1", "edits");
+    gate.merge("Batch: merge #2", "restores");
+    assert_output(gate.run(&[]), 0, &["gates: units/tree\n"]);
+}
+
+/// With no commit there is no change, whatever the working copy holds (hgl-ai#3210).
+#[test]
+fn uncommitted_edits_are_no_change() {
+    let gate = Gate::new();
+    gate.change(&[("units/checks/Cargo.toml", "[package]\n[workspace]\n")]);
+    gate.set_origin_main();
+    gate.repo.write("kit/src/lib.rs", "// local\n");
+    gate.repo.write("units/tree/src/lib.rs", "// local\n");
+    let unchanged = || {
+        for args in [&[][..], &["--hub"]] {
+            assert_output(gate.run(args), 0, &["nothing changed against"]);
+            assert_eq!(gate.log(), "", "{args:?}");
+        }
+    };
+    unchanged();
+    // Staged, also under a name that no unit may have.
+    gate.repo.write("units/bad name/file", "local\n");
+    gate.repo.stage();
+    unchanged();
 }
 
 /// With units/checks, a run that gates no package still runs cargo for the unit's

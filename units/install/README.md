@@ -1200,8 +1200,22 @@ noticed.
   window runs, so name `week`. A full `5h` window stops the login anyway.
   If it lists a week of the model's own, such as `fable`, name that too: only the
   guard makes it count.
-- A guard's stops and age count for its `model` alone, so a login that runs two
-  models has two guards.
+- A limit of scope `all` counts for every model of the login, whichever `model`
+  its guard names. Where several guards limit the same `all` window, the lowest
+  `stop_at_pct` holds. So without a task waiver one guard is enough to stop the
+  whole account, also for a login that runs two models. A limit of a narrower
+  scope counts for the guard's `model` alone.
+- `max_age_s` is the guard's own limit on the age of the login's figures. The
+  bridge's `usage_age_s` limits when they were collected as well. A model with
+  guards of its own keeps to the lowest age of those. A model without one takes
+  the lowest age of the login's guards that have a limit of scope `all`.
+- Give a second model a guard of its own where it needs a narrower limit or
+  another age. If one login has `all` `week` at 90 in the guard of `model-a` and
+  at 80 in that of `model-b`, both models stop at 80 without a task waiver, and
+  each keeps to the age of its own guard.
+- A task waiver counts for the `model` of its guard alone. For that task the
+  bridge sets aside the guard's stops and the `all` stops of other models'
+  guards, but never a spent window. The other models still stop.
 - After a change of account the login takes no turn until its guard has the new
   fingerprint. That counts from the bridge's next reading of the login. Until then
   it can still take one, so hold the login first.

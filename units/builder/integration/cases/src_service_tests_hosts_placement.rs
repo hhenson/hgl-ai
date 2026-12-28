@@ -213,7 +213,7 @@ mod git_cases {
                     .await
                     .unwrap()
                     .unwrap()
-                    .value["builds"],
+                    .value["landings"][0]["builds"],
                 json!([id])
             );
         }
@@ -413,10 +413,9 @@ mod git_cases {
         let producer = next_id(&evt, "demo-linux-x86_64");
         let pack = next_id(&evt, "release-linux-x86_64");
         worker.handle(site.h.clone(), &evt).await.unwrap();
-        worker
-            .record_landing(h, "demo", 1007, json!({"ended":true}))
-            .await
-            .unwrap();
+        had_place(h, LINUX, "demo", 1007).await;
+        let end = ended(h, evt.place.seq).await;
+        worker.record_landing(h, "demo", 1007, end).await.unwrap();
         assert_eq!(get(h, &producer).await.unwrap().value["status"], "queued");
         assert!(h.doc_get(&key(&pack)).await.unwrap().is_none());
         assert!(!site.root.path().join("removed").exists());

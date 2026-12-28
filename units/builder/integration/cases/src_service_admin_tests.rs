@@ -37,31 +37,38 @@ async fn removal_records_the_whole_tree_result_or_refuses_with_its_error() {
         }
     }
     for example in [
-        include_str!("../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/removed.json"),
         include_str!(
-            "../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/later-life-has-the-place.json"
+            "../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/removed-by-its-opening.json"
         ),
-        include_str!("../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/already-gone.json"),
+        include_str!(
+            "../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/gone-by-its-opening.json"
+        ),
+        include_str!(
+            "../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/other-opening-after-a-later-life.json"
+        ),
+        include_str!(
+            "../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/other-opening-after-a-reopening-by-hand.json"
+        ),
         include_str!("../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/in-use.json"),
+        include_str!("../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/not-on-forge.json"),
     ] {
         let ex: Value = serde_json::from_str(example).unwrap();
         fs::write(root.join("remove.json"), ex["result"].to_string()).unwrap();
         fs::write(root.join("remove.exit"), ex["exit"].to_string()).unwrap();
-        let end = crate::lane::End {
-            life: 0,
-            id: Some("end".into()),
-        };
-        let outcome = worker.lane.remove_ended_place("host-a=demo=12", &end);
+        let opening = "01kd9m2v7q4e8r5t6y1w3z0abc";
+        let outcome = worker.lane.remove_opening("host-a=demo=12", opening, "end");
         assert_eq!(
             fs::read_to_string(root.join("removed")).unwrap(),
             "host-a=demo=12\n"
         );
         fs::remove_file(root.join("removed")).unwrap();
-        if ex["result"]["code"] == "in-use" {
-            assert_eq!(outcome.unwrap_err().to_string(), ex["result"]["error"]);
-        } else {
+        match ex["result"]["code"].as_str() {
+            Some("in-use" | "not-on-forge") => {
+                assert_eq!(outcome.unwrap_err().to_string(), ex["result"]["error"]);
+            }
+            Some("other-opening") => assert!(!outcome.unwrap()),
             // A bridge that removed the place first also completed cleanup.
-            outcome.unwrap();
+            _ => assert!(outcome.unwrap()),
         }
     }
 }

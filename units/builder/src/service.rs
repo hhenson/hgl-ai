@@ -5,7 +5,7 @@ use crate::{
     admit,
     build::{BuildStatus, ReuseKind, Summary},
     exec::Cancel,
-    lane::{End, Lane, Prepared, field, gates::Outcome, task_issue},
+    lane::{Lane, Prepared, field, gates::Outcome, task_issue},
     request::{self, asked_body},
     turn::Turn,
 };
@@ -364,7 +364,14 @@ impl Builder {
     }
     pub fn service(hub: Bus) -> Service {
         Service::new("builder", env!("CARGO_PKG_VERSION"), hub)
-            .consume(&["evt.lander.landed", "evt.coordinator.decision"])
+            // The forge's are what a decision names as the end of a task. The builder looks
+            // at them there, and does nothing when one comes.
+            .consume(&[
+                "evt.lander.landed",
+                "evt.coordinator.decision",
+                "evt.forge.issue",
+                "evt.forge.pr",
+            ])
             .read_only(&["artifact", "log"])
             // `units/deploy` still sends v2.
             .override_versions(&[2, 3])
@@ -616,6 +623,10 @@ impl Worker {
             own: Default::default(),
         }
     }
+    /// Every build record as the hub has it now, from a held copy (hgl-ai#6650). Usually this
+    /// reads only the records written since the last look, and none one by one. The first look,
+    /// and one that cannot go on in the same bucket, reads them all in one stream. A change
+    /// copies the map while a caller still has the last one.
     async fn history(&self, h: &dyn Hub) -> Result<hgl_ai_kit::HeldDocs> {
         let held = self.history.get_or_try_init(|| h.doc_hold(PREFIX)).await?;
         Ok(held.newest().await?)
@@ -981,7 +992,8 @@ impl Worker {
         };
         // The new build can end at any time. One list of the records shows it either as
         // still to come or as a package.
-        let rows = records(h).await?;
+        let history = self.history(h).await?;
+        let rows = values(&history);
         let here = self.package(&rows, &d.value, &missing.unit, &missing.version);
         if here.is_none() && self.replaced_among(h, &d.value, &rows).await?.is_none() {
             return Ok(error);
@@ -996,14 +1008,15 @@ impl Worker {
         };
         let (os, arch) = (self.lane.exec.platform(), self.lane.arch.as_str());
         let host = &self.lane.cfg.host;
-        let rows = records(h).await?;
+        let history = self.history(h).await?;
+        let rows = values(&history);
         let mut replaced = false;
         for p in packed {
             let (unit, version) = (field(p, "unit")?, field(p, "version")?);
             let stands = rows.iter().any(|v| {
                 v["unit"] == unit
                     && p["build"] == work(v)
-                    && package_available(rows.iter(), v, r, host, os.as_str(), arch)
+                    && package_available(rows.iter().copied(), v, r, host, os.as_str(), arch)
             });
             if stands {
                 continue;
@@ -1058,6 +1071,9 @@ impl Worker {
         waiting["status"] = "queued".into();
         if !d.value["gate_place"].is_null() {
             waiting["gate_place"] = d.value["gate_place"].clone();
+        }
+        if !d.value["openings"].is_null() {
+            waiting["openings"] = d.value["openings"].clone();
         }
         d.value = waiting;
         self.save(h, d).await?;
@@ -1182,13 +1198,16 @@ impl Worker {
         };
         drop(history);
         self.reserve_checkout(id, main_guard);
-        let mut job = match self.prepare(h.as_ref(), r, &landed, cancel).await {
+        let prepared = self.prepare(h.as_ref(), r, &landed, cancel).await;
+        self.note_opening(h.as_ref(), &mut d).await;
+        let mut job = match prepared {
             Ok(job) => job,
             Err(error) => {
                 let error = self.not_prepared(h.as_ref(), &mut d, waiting, None, error);
                 return Err(error.await?);
             }
         };
+        let r = &mut d.value;
         let mut tree_key = job.tree_key.clone();
         if r["unit"] == "release" {
             r["packed"] = job.packed.clone();
@@ -1278,6 +1297,9 @@ impl Worker {
                     deadline::clear(&mut waiting);
                     waiting["status"] = "queued".into();
                     waiting["gate_place"] = r["gate_place"].clone();
+                    if !r["openings"].is_null() {
+                        waiting["openings"] = r["openings"].clone();
+                    }
                     d.value = waiting;
                     return self.save(h.as_ref(), &mut d).await;
                 }
@@ -1349,7 +1371,10 @@ impl Worker {
                 // The files of a program can have gone in the meantime. Then another one
                 // judges, and the inputs are no longer the same.
                 landed.retain(|program| self.lane.has_checks(program));
-                job = match self.prepare(h.as_ref(), r, &landed, cancel).await {
+                let prepared = self.prepare(h.as_ref(), r, &landed, cancel).await;
+                self.note_opening(h.as_ref(), &mut d).await;
+                let r = &d.value;
+                job = match prepared {
                     Ok(job) => job,
                     Err(error) => {
                         let claim = Some(name.as_str());
@@ -1476,6 +1501,33 @@ impl Worker {
             return self.prepare_packages(h, r, job).await;
         }
         Ok(job)
+    }
+    /// Keep in the build's record which opening of its task's place it was given here, and how
+    /// far EVT was by then: only an event after that can be the end of this opening. The place
+    /// of a build that ends before this is on record may be left to the operator.
+    async fn note_opening(&self, h: &dyn Hub, d: &mut Doc) {
+        let id = d.value["id"].as_str().unwrap_or_default().to_owned();
+        let host = self.lane.cfg.host.as_str();
+        let Some(opening) = self.lane.opening_of(&id) else {
+            return;
+        };
+        // The first look proves the most.
+        if d.value["openings"][host]["id"] == opening {
+            return;
+        }
+        let state = self.insist(h, &id, || async {
+            Ok(h.stream_state("evt.coordinator.decision").await?)
+        });
+        let saved = match state.await {
+            Ok(evt) => {
+                d.value["openings"][host] = json!({"id":opening,"evt":evt.created,"seen":evt.last});
+                self.save(h, d).await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = saved {
+            tracing::warn!(%id, %error, "the opening of the build's place is not saved");
+        }
     }
     fn reserve_checkout(&self, id: &str, checkout: Option<queue::Hold>) {
         if let Some(held) = checkout {
@@ -2052,6 +2104,7 @@ async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<()> {
     let about = change(r);
     for k in [
         "taking_tree",
+        "openings",
         "ready_key",
         "ready_placement",
         "work_key",
@@ -2153,7 +2206,18 @@ async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<()> {
     }
 }
 
+/// Every build record, for a command that looks once: one stream with the values. A running
+/// builder has [`Worker::history`].
 pub async fn records(h: &dyn Hub) -> Result<Vec<Value>> {
+    match h.doc_hold(PREFIX).await {
+        Ok(held) => {
+            let docs = held.newest().await?;
+            return Ok(docs.values().map(|doc| doc.value.clone()).collect());
+        }
+        // The relay of a turn gives one document at a time.
+        Err(HubError::Invalid(_)) => {}
+        Err(e) => return Err(e.into()),
+    }
     let mut out = Vec::new();
     for name in h.doc_keys(PREFIX).await? {
         if let Some(d) = h.doc_get(&name).await? {
@@ -2161,6 +2225,10 @@ pub async fn records(h: &dyn Hub) -> Result<Vec<Value>> {
         }
     }
     Ok(out)
+}
+/// The records of [`Worker::history`], in the order of their IDs.
+fn values(history: &hgl_ai_kit::HeldDocs) -> Vec<&Value> {
+    history.values().map(|doc| &doc.value).collect()
 }
 pub(crate) fn release_units<'a>(list: &'a Value, os: &str, arch: &str) -> Result<Vec<&'a str>> {
     let mut seen = BTreeSet::new();
@@ -2221,17 +2289,17 @@ impl Worker {
     /// The newest package of `unit` at `version` that is here for the release `r`.
     fn package<'a>(
         &self,
-        rows: &'a [Value],
+        rows: &[&'a Value],
         r: &Value,
         unit: &str,
         version: &str,
     ) -> Option<&'a Value> {
         let (os, arch) = (self.lane.exec.platform(), self.lane.arch.as_str());
         let host = &self.lane.cfg.host;
-        rows.iter().rev().find(|v| {
+        rows.iter().copied().rev().find(|v| {
             v["unit"] == unit
                 && v["version"] == version
-                && package_available(rows.iter(), v, r, host, os.as_str(), arch)
+                && package_available(rows.iter().copied(), v, r, host, os.as_str(), arch)
                 && self.has_package(work(v))
         })
     }
@@ -2242,15 +2310,15 @@ impl Worker {
         mut job: Prepared,
     ) -> Result<Prepared> {
         self.refresh_inputs(h, r).await?;
-        let rows = records(h).await?;
+        let history = self.history(h).await?;
         let (worker, input) = (self.clone(), r.clone());
         self.blocking(self.writing(r)?, move || {
-            worker.resolve_packages(&rows, &mut job, &input)?;
+            worker.resolve_packages(&values(&history), &mut job, &input)?;
             Ok(job)
         })
         .await?
     }
-    fn resolve_packages(&self, rows: &[Value], job: &mut Prepared, r: &Value) -> Result<()> {
+    fn resolve_packages(&self, rows: &[&Value], job: &mut Prepared, r: &Value) -> Result<()> {
         let list = self
             .lane
             .git(&job.ws.src, &["show", "HEAD:units/release/release.toml"])?;
@@ -2562,10 +2630,11 @@ impl Worker {
         m: &Message,
         old: &Value,
     ) -> Result<(Vec<String>, Vec<String>)> {
-        let mut rows = records(h.as_ref()).await?;
+        let history = self.history(h.as_ref()).await?;
+        let mut rows = values(&history);
         let next = |r: &Value| next_id(m, &format!("fresh-{}", r["id"]));
         // After a redelivery these are there already.
-        let mut own: BTreeSet<_> = rows.iter().map(next).collect();
+        let mut own: BTreeSet<_> = rows.iter().map(|r| next(r)).collect();
         own.extend(replacement_by(h.as_ref(), m, old).await?);
         rows.retain(|r| {
             r["asked"]["request"].is_object()
@@ -2584,14 +2653,15 @@ impl Worker {
                 "notify",
                 "notify_parts",
             ];
-            let asker = (task_issue(&r), of.map(|k| r[k].to_string()));
+            let asker = (task_issue(r), of.map(|k| r[k].to_string()));
             last.insert(asker, r);
         }
         let (mut answers, mut left) = (Vec::new(), Vec::new());
-        for r in last.into_values().filter(|r| {
+        last.retain(|_, r| {
             work(r) == work(old) && r["id"] != old["id"] && judged(r) && r["gone"] != true
-        }) {
-            let id = field(&r, "id")?;
+        });
+        for r in last.into_values() {
+            let id = field(r, "id")?;
             // Its tester's fence has a rebuild under way, which uses no former result.
             if r["ready_placement"].is_string()
                 && let Some(by) = self.linked_or_kept(h.as_ref(), id).await?
@@ -2603,8 +2673,8 @@ impl Worker {
                 left.push(id.to_owned());
                 continue;
             }
-            let by = next(&r);
-            let again = self.again_as(h.clone(), m, &r, "again", by.clone());
+            let by = next(r);
+            let again = self.again_as(h.clone(), m, r, "again", by.clone());
             match again.await {
                 Ok(_) => answers.push(by),
                 Err(error) => {
@@ -2615,24 +2685,27 @@ impl Worker {
         }
         Ok((answers, left))
     }
-    /// After the end, known by `id`, of the lives of the task that began before the place
-    /// `before` in EVT.
+    /// Whether this host has the build `r`, and it is of the task.
+    fn of_task_here(&self, r: &Value, repo: &str, issue: u64) -> bool {
+        r["repo"] == repo && task_issue(r) == Some(issue) && r["host"] == self.lane.cfg.host
+    }
+    /// Stop what `end`, told by the decision `by`, ends here of the task, and remove its place
+    /// and outputs. Why nothing was removed, if a build had the place and nothing proves that
+    /// it had it before the end.
     async fn remove(
         &self,
         h: &dyn Hub,
         repo: &str,
         issue: u64,
-        before: u64,
-        id: Option<String>,
-    ) -> Result<()> {
-        let rows = records(h).await?;
-        let own = |r: &&Value| {
-            r["repo"] == repo
-                && task_issue(r) == Some(issue)
-                && r["host"] == self.lane.cfg.host
-                && landing::began_before(r, before)
-        };
-        for r in rows.iter().filter(own).filter(|v| pending(v)) {
+        end: &landing::Ending,
+        by: String,
+    ) -> Result<Option<&'static str>> {
+        let history = self.history(h).await?;
+        for doc in history.values() {
+            let r = &doc.value;
+            if !pending(r) || !self.of_task_here(r, repo, issue) || !end.ends(r) {
+                continue;
+            }
             let id = field(r, "id")?;
             // The caller tries again.
             ensure!(
@@ -2641,31 +2714,48 @@ impl Worker {
             );
             self.stop(h, id).await?;
         }
-        let place = format!("{}={repo}={issue}", self.lane.cfg.host);
-        // Tree has the place's life from the builds that took it, so theirs is the one that
-        // ended. A turn on this host can have taken it in a later one: its own end clears it.
-        let life = rows.iter().filter(own).filter_map(landing::life_of).max();
-        let life = life.unwrap_or_default();
-        let (lane, end) = (self.lane.clone(), End { life, id });
-        self.on_checkout(move || lane.remove_ended_place(&place, &end))
+        drop(history);
+        let host = &self.lane.cfg.host;
+        // Also of a build that has moved to another host since.
+        let history = self.history(h).await?;
+        let rows = history.values().map(|doc| &doc.value);
+        let rows = rows.filter(|r| r["repo"] == repo && task_issue(r) == Some(issue));
+        let (openings, unproven) = landing::openings(rows, host, end);
+        drop(history);
+        let place = format!("{host}={repo}={issue}");
+        let lane = self.lane.clone();
+        let gone = self
+            .on_checkout(move || {
+                for opening in &openings {
+                    if lane.remove_opening(&place, opening, &by)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
             .await?;
-        self.drop_task_outputs(h, repo, issue, before).await
+        if !gone && unproven {
+            return Ok(Some(
+                "no build has on record that the place was opened before the end",
+            ));
+        }
+        self.drop_task_outputs(h, repo, issue, end).await?;
+        Ok(None)
     }
-    /// Of the builds of each life of the task that began before the place `before` in EVT.
+    /// Of the builds that `end` ends, and of none that was asked for since.
     async fn drop_task_outputs(
         &self,
         h: &dyn Hub,
         repo: &str,
         issue: u64,
-        before: u64,
+        end: &landing::Ending,
     ) -> Result<()> {
-        let rows = records(h).await?;
-        for r in rows.iter().filter(|r| {
-            r["repo"] == repo
-                && task_issue(r) == Some(issue)
-                && r["host"] == self.lane.cfg.host
-                && landing::began_before(r, before)
-        }) {
+        let history = self.history(h).await?;
+        let rows = values(&history);
+        for r in &rows {
+            if !self.of_task_here(r, repo, issue) || !end.ends(r) {
+                continue;
+            }
             let id = field(r, "id")?;
             let retained = rows
                 .iter()
@@ -2687,8 +2777,8 @@ impl Worker {
             d.value["gone"] = true.into();
             if !retained {
                 d.value["removed"] = true.into();
-                // Thousands of names, which nobody can fetch any more, and each look at
-                // the records reads them all.
+                // Thousands of names, which nobody can fetch any more, and each builder
+                // holds all records.
                 if d.value["unit"].as_str().is_some_and(crate::unit::is_area) {
                     for step in d.value["steps"].as_array_mut().into_iter().flatten() {
                         if let Some(step) = step.as_object_mut() {
@@ -2826,18 +2916,17 @@ impl Worker {
                     builds.push(id);
                 }
             }
-            let part = json!({"builds":builds,"landed_seq":m.place.seq});
-            self.record_landing(h.as_ref(), repo, issue, part).await?;
-        } else if b["state"] == "applied"
+            if let Some(part) = self.landing_part(h.as_ref(), m, builds).await? {
+                self.record_landing(h.as_ref(), repo, issue, part).await?;
+            }
+        } else if m.env.kind == "evt.coordinator.decision"
+            && b["state"] == "applied"
             && matches!(b["action"].as_str(), Some("landed" | "closed"))
         {
             let task = m.env.about.as_ref().context("no task")?;
             let repo = task.repo.as_deref().context("missing repo")?;
             let issue = task.issue.context("no issue")?;
-            let mut end = landing::end_of(h.as_ref(), m).await?;
-            if b["action"] == "closed" {
-                end["builds"] = json!([]);
-            }
+            let end = self.end_part(h.as_ref(), m, repo, issue).await?;
             self.record_landing(h.as_ref(), repo, issue, end).await?;
         }
         Ok(())
@@ -2849,7 +2938,7 @@ impl Worker {
         match ov.way.as_str() {
             "tree-remove" => {
                 let _lock = self.cleanup.lock().await;
-                let rows = records(h.as_ref()).await?;
+                let history = self.history(h.as_ref()).await?;
                 let changed = self.remove_override(item).await?;
                 if let [_, repo, number] =
                     field(item, "id")?.split('=').collect::<Vec<_>>().as_slice()
@@ -2858,15 +2947,16 @@ impl Worker {
                     if self.finish_salvage(h.as_ref(), repo, issue).await? {
                         return Ok(changed);
                     }
-                    for row in rows.iter().filter(|r| {
-                        r["repo"] == *repo
-                            && task_issue(r) == Some(issue)
-                            && r["host"] == self.lane.cfg.host
-                            && r["gone"] != true
-                            // A build that waits for another's result has freed its
-                            // tree. It still writes its answer at the revision it read.
-                            && !pending(r)
-                    }) {
+                    for doc in history.values() {
+                        let row = &doc.value;
+                        // A build that waits for another's result has freed its
+                        // tree. It still writes its answer at the revision it read.
+                        if !self.of_task_here(row, repo, issue)
+                            || row["gone"] == true
+                            || pending(row)
+                        {
+                            continue;
+                        }
                         self.mark_gone(h.as_ref(), field(row, "id")?, true).await?;
                     }
                 }

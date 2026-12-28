@@ -33,9 +33,7 @@ case "$1" in
     fi
     if [ -f "$root/free.exit" ]; then exit "$(cat "$root/free.exit")"; fi ;;
   remove)
-    if [ "$#" = 5 ] && [ "$3" = --life ] && [ "$5" = --json ]; then
-      printf '%s\n' "$2" >> "$root/removed"
-    elif [ "$#" = 7 ] && [ "$3" = --life ] && [ "$5" = --id ] && [ "$7" = --json ]; then
+    if [ "$#" = 7 ] && [ "$3" = --opening ] && [ "$5" = --id ] && [ "$7" = --json ]; then
       printf '%s\n' "$2" >> "$root/removed"
     elif [ "$#" = 4 ] && [ "$3" = --salvage ] && [ "$4" = --json ]; then
       printf '%s %s\n' "$2" "$3" >> "$root/removed"

@@ -131,15 +131,6 @@ impl Drop for Lane {
     }
 }
 
-/// The end of a task, as `tree remove` is told of it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct End {
-    /// The life that ended, 0 for the first.
-    pub life: u64,
-    /// The event of the end: tree carries it out once.
-    pub id: Option<String>,
-}
-
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(crate) struct NotOnForge(String);
@@ -160,6 +151,9 @@ pub struct Lane {
     /// The builds that asked tree for a checkout and have not given it back. tree can
     /// give one that the build then has no workspace for.
     taking: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// What tree named in its answer to the last make or copy for a build, until its record
+    /// has it.
+    openings: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
     /// See [`Lane::free_at`].
     releases: releases::Releases,
     gates: gates::Gates,
@@ -463,6 +457,7 @@ impl Lane {
         let mut lane = Self {
             workspaces: Default::default(),
             taking: Default::default(),
+            openings: Default::default(),
             releases: Default::default(),
             gates: Default::default(),
             returned: Default::default(),
@@ -576,27 +571,28 @@ impl Lane {
         ensure!(exit == Some(0), "tree {cmd}: {}", field(&result, "error")?);
         Ok(result)
     }
-    /// Remove the place that a task had at `end`. Another service can have removed it
-    /// already, and a later life of the task can have opened it again: tree judges that
-    /// under its lock, so this can run again at any time.
-    pub(crate) fn remove_ended_place(&self, place: &str, end: &End) -> Result<()> {
+    /// Remove `place` in the opening `opening`, at the end known by `id`. Tree judges both
+    /// under its lock, so this can run again at any time. False: another opening has it, so
+    /// nothing is left of this one.
+    pub(crate) fn remove_opening(&self, place: &str, opening: &str, id: &str) -> Result<bool> {
         self.settle_place(place)?;
-        let life = end.life.to_string();
-        let mut args = vec![place, "--life", life.as_str()];
-        if let Some(id) = &end.id {
-            args.extend(["--id", id.as_str()]);
-        }
+        let args = [place, "--opening", opening, "--id", id];
         let (exit, result) = self.tree_command("remove", &args, None)?;
         let code = result["code"].as_str().filter(|_| exit == Some(1));
         match (exit, code) {
-            (Some(0), _) | (_, Some("gone")) => Ok(()),
-            (_, Some("later-life")) => {
-                tracing::info!(%place, %life, "a later life than the ended one has the place");
-                Ok(())
+            // Another service can have removed it already.
+            (Some(0), _) | (_, Some("gone")) => Ok(true),
+            (_, Some("other-opening")) => {
+                tracing::info!(%place, %opening, "another opening has the place");
+                Ok(false)
             }
             (_, Some("not-on-forge")) => Err(NotOnForge(field(&result, "error")?.into()).into()),
             _ => bail!("{}", field(&result, "error")?),
         }
+    }
+    /// The opening of its task's place that the build `id` was given here, once.
+    pub(crate) fn opening_of(&self, id: &str) -> Option<String> {
+        self.openings.lock().unwrap().remove(id)
     }
     pub(crate) fn git(&self, src: &str, args: &[&str]) -> Result<String> {
         let out = self
@@ -1046,6 +1042,10 @@ impl Lane {
             }
         };
         ensure!(result["key"] == expected, "tree gave another checkout");
+        if let Some(opening) = result["opening"].as_str().filter(|_| !main) {
+            let mut openings = self.openings.lock().unwrap();
+            openings.insert(id.into(), opening.into());
+        }
         let dir = self.checkout_dir(&result)?;
         // tree has named the place of a new checkout only now.
         self.settle(&dir)?;

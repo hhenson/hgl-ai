@@ -162,6 +162,9 @@ impl Trees {
         if p.task.is_some() && !life.unknown {
             receipt["life"] = ended_life.into();
         }
+        if let Some(opening) = p.opening().ok().flatten() {
+            receipt["opening"] = opening.into();
+        }
         if let Some(id) = ask.id {
             receipt["id"] = id.into();
         }
@@ -300,12 +303,16 @@ impl Trees {
                     let id = journal["result"]["id"].as_str()?;
                     (ours && crate::retire::removal_id(id)).then(|| id.to_owned())
                 });
+                let opening = p.retired_opening();
                 keep_unread(&path, &p.retired())?;
                 let mut result = json!({"key":p.key,"dir":p.root,"branch":life.branch,
                     "local_branch":null,"freed_bytes":0,"trees":[],"salvage":null,
                     "deregistered":false,"marked":p.task.is_some()});
                 if p.task.is_some() && !life.unknown {
                     result["life"] = ended_life.into();
+                }
+                if let Some(opening) = opening {
+                    result["opening"] = opening.into();
                 }
                 if let Some(id) = ask.id {
                     result["id"] = id.into();

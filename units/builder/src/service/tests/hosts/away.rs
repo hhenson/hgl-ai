@@ -411,7 +411,8 @@ async fn a_landed_task_keeps_its_place_until_every_away_builder_is_retired() {
     let (event, _, _) = landing();
     mac.worker.handle(mac.h.clone(), &event).await.unwrap();
     let issue = event.env.about.as_ref().unwrap().issue.unwrap();
-    let over = json!({"ended":true});
+    had_place(h, MAC, "demo", issue).await;
+    let over = ended(h, event.place.seq).await;
     mac.worker
         .record_landing(h, "demo", issue, over)
         .await

@@ -834,7 +834,8 @@ async fn an_accepted_ready_that_is_stopped_ends_with_a_record() {
                     .unwrap();
             }
             "closed" => {
-                let closed = ready_rebuild::decision("closed", 50);
+                let at = (&memory, a.h.as_ref());
+                let closed = decided(at, "closed", ("demo", 72), 50).await;
                 a.worker.handle(a.h.clone(), &closed).await.unwrap();
             }
             _ => {
@@ -951,10 +952,8 @@ async fn an_operators_retry_of_a_stopped_ready_is_placed() {
             .is_none()
     );
     // The end of its task still counts.
-    a.worker
-        .handle(a.h.clone(), &ready_rebuild::decision("closed", 50))
-        .await
-        .unwrap();
+    let closed = decided((&memory, a.h.as_ref()), "closed", ("demo", 72), 50).await;
+    a.worker.handle(a.h.clone(), &closed).await.unwrap();
     assert!(a.worker.over(a.h.as_ref(), &row).await.unwrap().is_some());
 }
 
