@@ -102,6 +102,7 @@ pub fn policy_schema(host: &Host) -> Result<()> {
 fn policy(text: &str, root: &Path) -> Result<()> {
     let table: toml::Table = toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid policy"))?;
     revoked_cutoffs(&table)?;
+    tier_paths(&table)?;
     let mut schemas = Schemas::new(&[root.to_owned()]);
     ensure!(
         schemas
@@ -118,6 +119,7 @@ pub fn reviewed_policy(text: &str) -> Result<toml::Table> {
     let table: toml::Table =
         toml::from_str(text).map_err(|_| anyhow::anyhow!("the landing file is not valid TOML"))?;
     revoked_cutoffs(&table)?;
+    tier_paths(&table)?;
     ensure!(
         crate::reader::accepts("file.lander.landing.v1", &serde_json::to_value(&table)?),
         "the landing file does not match its contract"
@@ -144,6 +146,73 @@ fn revoked_cutoffs(table: &toml::Table) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The reader check of `github.gate.<repo>` (hgl-ai#5202): each tier path can be the path
+/// of a file in Git, or the beginning of one where the key takes a prefix. The readers stop
+/// on another one, so it is refused before it is installed. The schema checks the shapes.
+fn tier_paths(table: &toml::Table) -> Result<()> {
+    let gates = table
+        .get("github")
+        .and_then(|g| g.get("gate"))
+        .and_then(toml::Value::as_table);
+    for (repo, gate) in gates.into_iter().flatten() {
+        let rows = |key: &str| {
+            key.split('.')
+                .try_fold(gate, |at, part| at.get(part))
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+        };
+        let check = |key: &str, value: Option<&toml::Value>, prefix: bool| {
+            let Some(path) = value.and_then(toml::Value::as_str) else {
+                return Ok(());
+            };
+            let kind = if prefix { "prefix" } else { "whole path" };
+            ensure!(
+                clean_path(path.strip_suffix('/').filter(|_| prefix).unwrap_or(path)),
+                "invalid landing policy: {key} of {repo} has {path:?}, a {kind} that matches no file"
+            );
+            Ok(())
+        };
+        for (key, prefix) in [
+            ("tier3_paths", true),
+            ("tier3_new_exceptions", false),
+            ("tier3_raises.sensitive", true),
+            ("tier3_raises.baseline", false),
+        ] {
+            for path in rows(key) {
+                check(key, Some(path), prefix)?;
+            }
+        }
+        for row in rows("tier3_raises.origins") {
+            for name in ["path", "origin"] {
+                check(
+                    &format!("tier3_raises.origins.{name}"),
+                    row.get(name),
+                    false,
+                )?;
+            }
+        }
+        for key in ["tier_paths.tier_two_floor", "tier_paths.docs_or_tests"] {
+            for row in rows(key) {
+                match row.get("kind").and_then(toml::Value::as_str) {
+                    Some("exact") => check(key, row.get("value"), false)?,
+                    Some("prefix") => check(key, row.get("value"), true)?,
+                    // The others are compared with one name, not with a path.
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// As the lander and the forge adaptor take a path of Git.
+fn clean_path(path: &str) -> bool {
+    !path.contains('\\')
+        && !path.chars().any(char::is_control)
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
 fn shared_policy(host: &Host, s: &Settings) -> Result<()> {
@@ -1236,6 +1305,92 @@ mod tests {
         );
         assert!(ok(&inline).is_err());
         ok(&inline.replace("48210.0", "48211")).unwrap();
+    }
+
+    #[test]
+    fn tier_paths_that_match_no_file_are_refused_by_name() {
+        // `@` is the value. The bool says whether the key takes a prefix.
+        let raises = |sensitive: &str, baseline: &str, origins: &str| {
+            format!(
+                "tier3_raises = {{ sensitive = [{sensitive}], baseline = [{baseline}], origins = [{origins}] }}"
+            )
+        };
+        let list = |key: &str, kind: &str| {
+            let row = format!("{{ kind = \"{kind}\", value = @ }}");
+            let (floor, docs) = match key {
+                "tier_two_floor" => (row, String::new()),
+                _ => (String::new(), row),
+            };
+            format!("tier_paths = {{ tier_two_floor = [{floor}], docs_or_tests = [{docs}] }}")
+        };
+        let good = "\"a/b\"";
+        let fields = [
+            ("tier3_paths", true, "tier3_paths = [\"a/\", @]".into()),
+            (
+                "tier3_new_exceptions",
+                false,
+                "tier3_new_exceptions = [\"a/b\", @]".into(),
+            ),
+            ("tier3_raises.sensitive", true, raises("@", good, "")),
+            ("tier3_raises.baseline", false, raises(good, "@", "")),
+            (
+                "tier3_raises.origins.path",
+                false,
+                raises("", "", "{ path = @, origin = \"a/b\" }"),
+            ),
+            (
+                "tier3_raises.origins.origin",
+                false,
+                raises("", "", "{ path = \"a/b\", origin = @ }"),
+            ),
+            (
+                "tier_paths.tier_two_floor",
+                false,
+                list("tier_two_floor", "exact"),
+            ),
+            (
+                "tier_paths.tier_two_floor",
+                true,
+                list("tier_two_floor", "prefix"),
+            ),
+            (
+                "tier_paths.docs_or_tests",
+                false,
+                list("docs_or_tests", "exact"),
+            ),
+            (
+                "tier_paths.docs_or_tests",
+                true,
+                list("docs_or_tests", "prefix"),
+            ),
+        ];
+        for (key, prefix, field) in fields {
+            let text = |value: &str| {
+                let field = field.replace('@', &toml::Value::from(value).to_string());
+                POLICY.replacen("[landing]", &format!("{field}\n[landing]"), 1)
+            };
+            for value in ["Cargo.toml", ".github/CODEOWNERS", "a/..b/c d", "a/b."] {
+                policy(&text(value), contracts()).unwrap_or_else(|e| panic!("{key} {value}: {e}"));
+                reviewed_policy(&text(value)).unwrap_or_else(|e| panic!("{key} {value}: {e}"));
+            }
+            assert_eq!(policy(&text("a/b/"), contracts()).is_ok(), prefix, "{key}");
+            for value in [
+                "", "/", "/a", "a//b", "a//", ".", "./a", "a/./b", "..", "a/../b", "a/..", "a\\b",
+                "a\nb", "a\u{7f}",
+            ] {
+                let refusals = [
+                    policy(&text(value), contracts()).unwrap_err(),
+                    reviewed_policy(&text(value)).unwrap_err(),
+                ];
+                for e in refusals {
+                    let e = e.to_string();
+                    assert!(
+                        e.contains(&format!("{key} of hgl-ai has {value:?}")),
+                        "{key} {value:?}: {e}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

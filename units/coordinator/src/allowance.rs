@@ -199,7 +199,7 @@ pub(crate) fn account(runtime: &str, account: &str) -> String {
 pub(crate) async fn heard(hub: &dyn Hub, reading: &Reading, at: u64) -> Result<bool> {
     let known = update(hub, |known| known.hear(reading, at)).await?;
     let signed = known.logins.get(&reading.login);
-    Ok(signed.is_some_and(|s| s.signed_in && !s.initial && s.at == at && s.observed.is_none()))
+    Ok(signed.is_some_and(|s| s.signed_in && !s.initial && s.at == at))
 }
 
 /// The logins whose newest reading says that they are signed out.

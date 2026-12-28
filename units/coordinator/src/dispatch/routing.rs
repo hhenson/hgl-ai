@@ -352,7 +352,7 @@ struct Intent {
     untold: bool,
     stamp: Option<Value>,
     answered: Option<u64>,
-    // The author's words that go with a later round's request. A second Ready
+    // The author's words that go with a review request. A second Ready
     // at the head does not make another request of it, so no plan has them and
     // no comparison counts them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1412,9 +1412,7 @@ impl Handling<'_> {
         // What usage holds back, while a request waits that ran out of it.
         let mut spent = BTreeSet::new();
         let mut waiting_offers = BTreeMap::new();
-        // The reviewers that this is no first round for, and the place of the
-        // Ready that a review asked for now is for.
-        let mut known_reviewers = BTreeSet::new();
+        // The Ready for this review, including the first round.
         let mut said_at = At::default();
         // The objection that a new sign-off request names, and the Ready that
         // disputes it.
@@ -1543,9 +1541,6 @@ impl Handling<'_> {
                 let own = d.offer(task, &snapshot);
                 spent = rules.spent(&usage, &signed_out, now);
                 spent.retain(|o| own.as_ref() == Some(o));
-            }
-            if let Ok(facts) = &checked {
-                known_reviewers = facts.reviewers();
             }
             // Under any other bar the lander wants no sign-off, so an objection
             // holds nothing.
@@ -1973,8 +1968,6 @@ impl Handling<'_> {
                 let mut want = want;
                 if let Some(i) = &mut want
                     && i.action == "review"
-                    && let Some(Ok(to)) = i.recipient.as_ref().map(Seat::key)
-                    && known_reviewers.contains(&to)
                 {
                     i.words = Some(dispute::words(hub, said_at, &i.head, &tuning).await?);
                 }
