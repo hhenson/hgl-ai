@@ -134,19 +134,6 @@ impl Drop for Lane {
 #[error("{0}")]
 pub(crate) struct NotOnForge(String);
 
-/// Tree keeps the place: a later life of the task has it.
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub(crate) struct LaterLife(pub(crate) String);
-
-/// A tree in the place of a task on this host.
-struct TaskTree {
-    repo: String,
-    issue: u64,
-    life: Option<u64>,
-    used: bool,
-}
-
 struct ListedCheckout {
     key: String,
     dir: Result<String>,
@@ -587,79 +574,10 @@ impl Lane {
     fn listed(&self) -> Result<Value> {
         self.tree("list", &[NO_SIZE], None)
     }
-    /// The trees in the places of tasks on this host: the task, its life and the user.
-    fn task_trees(&self) -> Result<Vec<TaskTree>> {
-        let rows = self.listed()?;
-        let mut trees = Vec::new();
-        for row in rows.as_array().context("invalid tree list")? {
-            let mut parts = field(row, "key")?.split('=');
-            if let (Some(host), Some(repo), Some(issue)) =
-                (parts.next(), parts.next(), parts.next())
-                && host == self.cfg.host
-                && let Ok(issue) = issue.parse::<u64>()
-                && issue < FIRST_POOL_TREE
-            {
-                let used = !row["user"].is_null();
-                trees.push(TaskTree {
-                    repo: repo.to_owned(),
-                    issue,
-                    life: row["life"].as_u64(),
-                    used,
-                });
-            }
-        }
-        Ok(trees)
-    }
-    /// The places of tasks on this host in which no tree has a user, with their lives. One
-    /// whose life tree does not know is left out.
-    pub(crate) fn task_places(&self) -> Result<Vec<crate::service::TaskPlace>> {
-        let mut places = BTreeMap::new();
-        for tree in self.task_trees()? {
-            let life = tree.life.filter(|_| !tree.used);
-            let place = places.entry((tree.repo, tree.issue)).or_insert(life);
-            *place = place.and(life);
-        }
-        Ok(places
-            .into_iter()
-            .filter_map(|((repo, issue), life)| {
-                life.map(|life| crate::service::TaskPlace { repo, issue, life })
-            })
-            .collect())
-    }
-    /// The life that has the task's place on this host; `None`: no tree stands there.
-    pub(crate) fn place_life(&self, repo: &str, issue: u64) -> Result<Option<u64>> {
-        let mut found = None;
-        for tree in self.task_trees()? {
-            if tree.repo == repo && tree.issue == issue {
-                let unknown = || format!("tree knows no life of the place of {repo}#{issue}");
-                found = found.max(Some(tree.life.with_context(unknown)?));
-            }
-        }
-        Ok(found)
-    }
-    /// What tree lists of the whole place `key`: null for no tree, else its `life`, which is
-    /// null for a main tree and where tree does not know it.
-    pub(crate) fn place_listed(&self, key: &str) -> Result<Value> {
-        let rows = self.listed()?;
-        let of_place = |row: &&Value| {
-            let rest = row["key"].as_str().and_then(|k| k.strip_prefix(key));
-            // Of a repository the main tree alone: its tasks have places of their own.
-            rest.is_some_and(|r| r.is_empty() || r.starts_with('=') && key.matches('=').count() > 1)
-        };
-        let mut rows = rows.as_array().context("invalid tree list")?.iter();
-        Ok(rows
-            .find(of_place)
-            .map_or(Value::Null, |row| json!({"life":row["life"]})))
-    }
-    /// At task end another service can have removed the place already. Tree
-    /// removes it only where it is of `life` or an earlier one.
-    pub(crate) fn remove_ended_place(&self, place: &str, life: u64) -> Result<()> {
+    // At task end another service can have removed the place already.
+    pub(crate) fn remove_ended_place(&self, place: &str) -> Result<()> {
         self.settle_place(place)?;
-        let args = [place, "--life", &life.to_string()];
-        let (exit, result) = self.tree_command("remove", &args, None)?;
-        if exit == Some(1) && result["code"] == "later-life" {
-            return Err(LaterLife(field(&result, "error")?.into()).into());
-        }
+        let (exit, result) = self.tree_command("remove", &[place], None)?;
         if exit == Some(1) && result["code"] == "not-on-forge" {
             return Err(NotOnForge(field(&result, "error")?.into()).into());
         }

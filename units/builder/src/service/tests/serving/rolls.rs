@@ -344,10 +344,7 @@ async fn the_lock_stays_while_a_landing_removes_a_checkout_also_after_a_second_s
     assert!(site.script.tree.lock().unwrap().removed.is_empty());
     go.send(()).unwrap();
     ended.await;
-    assert_eq!(
-        site.script.tree.lock().unwrap().removed,
-        [format!("{PLACE} --life 0")]
-    );
+    assert_eq!(site.script.tree.lock().unwrap().removed, [PLACE]);
 }
 
 /// It has let its place go to wait for another build, which gives no result.
@@ -452,7 +449,7 @@ struct Refresh {
 }
 
 impl Admin for Refresh {
-    fn remove_place(&self, _: &str, _: Option<u64>, _: &str) -> Result<Value> {
+    fn remove_place(&self, _: &str) -> Result<Value> {
         unreachable!()
     }
     fn refresh(&self, _: &str, _: &str) -> Result<()> {

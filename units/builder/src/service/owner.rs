@@ -772,7 +772,6 @@ impl Worker {
                 result = fence => result,
                 result = joins => result,
                 result = worker.follow_beside(&h, beside) => result,
-                () = worker.follow_finished(h.as_ref()) => unreachable!("finished tasks are looked for for ever"),
                 () = waits => unreachable!("the waits are read for ever"),
                 () = kept => unreachable!("the kept checkouts are retried for ever"),
                 () = worker.tell_faults(h.as_ref()) => unreachable!("faults are told for ever"),

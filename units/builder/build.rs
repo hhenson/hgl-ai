@@ -45,7 +45,6 @@ fn main() -> io::Result<()> {
         "cap",
         "tree",
         "coordinator",
-        "forge",
         "lander",
         "release",
         "rules",

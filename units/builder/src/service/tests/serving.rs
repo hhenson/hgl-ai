@@ -2809,10 +2809,7 @@ async fn a_newer_landing_during_a_slot_wait_ends_the_old_build_before_checkout()
         .record_landing(h, "demo", 12, json!({"ended":true,"builds":[SECOND]}))
         .await
         .unwrap();
-    assert_eq!(
-        site.script.tree.lock().unwrap().removed,
-        ["host-a=demo=12 --life 0"]
-    );
+    assert_eq!(site.script.tree.lock().unwrap().removed, ["host-a=demo=12"]);
 }
 
 /// hgl-ai#3465: the kit fences the hub of an unskipped landing once its handler returns,

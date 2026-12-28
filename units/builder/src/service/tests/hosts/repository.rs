@@ -60,7 +60,7 @@ async fn a_landing_without_artifacts_frees_the_task_in_either_order() {
             }
             assert_eq!(
                 script.tree.lock().unwrap().removed,
-                [format!("{LINUX}={repo}={issue} --life 0")],
+                [format!("{LINUX}={repo}={issue}")],
                 "{units} {landed_first} {restart}"
             );
             assert!(records(site.h.as_ref()).await.unwrap().is_empty());

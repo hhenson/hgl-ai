@@ -33,8 +33,6 @@ mod deadline;
 pub(crate) use accepted::is_unplaced;
 pub(crate) use alive::stand_in;
 mod fault;
-mod finished;
-pub(crate) use finished::TaskPlace;
 mod gone;
 mod handover;
 mod ids;
@@ -118,18 +116,6 @@ fn retry_of(r: &mut Value, old: &Value) {
         r["retry_of"] = old.get("retry_of").unwrap_or(&old["id"]).clone();
     }
 }
-/// Whether the build `r` was asked for in a later life of its task than `life`.
-fn later_life(r: &Value, life: u64) -> bool {
-    life_of(r) > life
-}
-/// The life of its task that the build `r` was asked for in; 0 where it names none.
-fn life_of(r: &Value) -> u64 {
-    asked_body(&r["asked"])["life"].as_u64().unwrap_or(0)
-}
-/// Nothing says that the life which has the place, or a build, is the one that ended.
-#[derive(Debug, thiserror::Error)]
-#[error("nothing says whether life {0} has ended")]
-struct Unproven(u64);
 /// What the retry `r` of `old`, which `m` asks for, takes over from it.
 fn repeats(r: &mut Value, m: &Message, old: &Value) {
     if m.env.sender == "coordinator" {
@@ -378,12 +364,7 @@ impl Builder {
     }
     pub fn service(hub: Bus) -> Service {
         Service::new("builder", env!("CARGO_PKG_VERSION"), hub)
-            // The closures of issues are read where they stand, and not handled as they come.
-            .consume(&[
-                "evt.lander.landed",
-                "evt.coordinator.decision",
-                "evt.forge.issue",
-            ])
+            .consume(&["evt.lander.landed", "evt.coordinator.decision"])
             .read_only(&["artifact", "log"])
             // `units/deploy` still sends v2.
             .override_versions(&[2, 3])
@@ -575,10 +556,10 @@ pub struct Worker {
     landed: Arc<tokio::sync::Notify>,
     /// A build has met a fault of main to tell.
     faults: Arc<tokio::sync::Notify>,
+    /// One removal at a time.
     cleanup: Arc<tokio::sync::Mutex<()>>,
     /// The overrides whose removals are under way or wait for `cleanup`.
     removing: Arc<Mutex<BTreeSet<String>>>,
-    scan: Arc<tokio::sync::Mutex<finished::Scan>>,
     /// Shared by the threads that work on a checkout for no build. See
     /// [`Worker::on_checkout`].
     checkouts: Arc<tokio::sync::RwLock<()>>,
@@ -643,7 +624,6 @@ impl Worker {
             faults: Default::default(),
             cleanup: Default::default(),
             removing: Default::default(),
-            scan: Default::default(),
             checkouts: Default::default(),
             kept: Default::default(),
             admits: Default::default(),
@@ -1507,13 +1487,6 @@ impl Worker {
             .unwrap()
             .get(field(r, "id")?)
             .is_some_and(queue::Hold::reader);
-        // The end is saved before its cleanup looks for builds to stop. So either that finds
-        // this one, or this one finds the end.
-        ensure!(
-            !self.life_over(h, r).await?,
-            "life {} of the task has ended",
-            life_of(r)
-        );
         self.free_kept(h, Some(&owner::place(r))).await;
         let lane = self.lane.clone();
         let (input, landed, cancel) = (r.clone(), landed.to_vec(), cancel.clone());
@@ -2646,38 +2619,11 @@ impl Worker {
         }
         Ok((answers, left))
     }
-    /// The place in EVT up to which the lives have ended, by a saved `end`; `None` where the
-    /// hub has made another EVT since.
-    async fn cutoff(&self, h: &dyn Hub, end: &Value) -> Result<Option<u64>> {
-        match end["place"].as_u64() {
-            Some(place) if end["evt"] == json!(finished::made(h).await?) => Ok(Some(place)),
-            _ => Ok(None),
-        }
-    }
-    /// Without a sure `end` only the first life is known to have ended. What is of a later
-    /// one stays, builds too.
-    async fn remove(&self, h: &dyn Hub, repo: &str, issue: u64, end: &Value) -> Result<()> {
-        let lane = self.lane.clone();
-        let name = repo.to_owned();
-        let stands = self.on_checkout(move || lane.place_life(&name, issue));
-        let stands = stands.await?;
-        let life = stands.unwrap_or(0);
+    async fn remove(&self, h: &dyn Hub, repo: &str, issue: u64) -> Result<()> {
         let rows = records(h).await?;
-        // Read after the life and the builds, so that all are of one EVT.
-        let cutoff = self.cutoff(h, end).await?;
-        let of_task = |r: &&Value| {
+        let own = |r: &&Value| {
             r["repo"] == repo && task_issue(r) == Some(issue) && r["host"] == self.lane.cfg.host
         };
-        if cutoff.is_none() {
-            let builds = rows.iter().filter(of_task).filter(|r| r["gone"] != true);
-            let last = builds.map(life_of).fold(life, u64::max);
-            ensure!(last == 0, Unproven(last));
-        }
-        let last = cutoff.unwrap_or(0);
-        if life > last {
-            return Err(crate::lane::LaterLife(format!("the place is of life {life}")).into());
-        }
-        let own = |r: &&Value| of_task(r) && !later_life(r, last);
         for r in rows.iter().filter(own).filter(|v| pending(v)) {
             let id = field(r, "id")?;
             // The caller tries again.
@@ -2687,31 +2633,16 @@ impl Worker {
             );
             self.stop(h, id).await?;
         }
-        // By the place's own life, never by the end. After that life tree lets only a later
-        // one in, so what stands there by now is spared, also one of an EVT made since.
-        // `life_over` refuses the builds of the others up to the end.
         let place = format!("{}={repo}={issue}", self.lane.cfg.host);
         let lane = self.lane.clone();
-        self.on_checkout(move || lane.remove_ended_place(&place, life))
+        self.on_checkout(move || lane.remove_ended_place(&place))
             .await?;
-        self.drop_task_outputs(h, repo, issue, end).await
+        self.drop_task_outputs(h, repo, issue).await
     }
-    /// The place is gone.
-    async fn drop_task_outputs(
-        &self,
-        h: &dyn Hub,
-        repo: &str,
-        issue: u64,
-        end: &Value,
-    ) -> Result<()> {
+    async fn drop_task_outputs(&self, h: &dyn Hub, repo: &str, issue: u64) -> Result<()> {
         let rows = records(h).await?;
-        // After the builds, as in `remove`.
-        let end = self.cutoff(h, end).await?.unwrap_or(0);
         for r in rows.iter().filter(|r| {
-            r["repo"] == repo
-                && task_issue(r) == Some(issue)
-                && r["host"] == self.lane.cfg.host
-                && !later_life(r, end)
+            r["repo"] == repo && task_issue(r) == Some(issue) && r["host"] == self.lane.cfg.host
         }) {
             let id = field(r, "id")?;
             let retained = rows
@@ -2818,55 +2749,75 @@ impl Worker {
         self.check_identity(h.as_ref())?;
         let b = &m.body;
         if m.env.kind == "evt.lander.landed" {
+            let main = field(&b["merge"], "resulting_main")?;
             let change = m.env.about.as_ref().context("missing landing")?;
             let repo = change.repo.as_deref().context("no repository")?;
             let issue = change.issue.or(change.pr).context("no landing task")?;
-            let mut artifacts = landing::artifacts(m)?;
+            let mut builds = Vec::new();
+            let mut units: Vec<_> = b["units"].as_array().context("no units")?.iter().collect();
             if h.host().is_some() {
                 // Register all producers before their release, in either delivery order.
-                artifacts.sort_by_key(|a| a.unit == "release");
+                units.sort_by_key(|u| u["unit"] == "release");
             }
-            let (mut builds, mut instead) = (Vec::new(), json!({}));
-            for mut artifact in artifacts {
-                if h.host().is_some() {
-                    // An ID that is held for another build stays that one's, so another
-                    // delivery comes to the same one again.
-                    let mut taken = Vec::new();
-                    for n in 1.. {
-                        let (id, asked) = (artifact.id.clone(), artifact.asked.clone());
-                        let placed = self.place_artifact(h.clone(), &id, issue, asked, m.place.seq);
-                        match placed.await {
-                            Err(error) if error.is::<IdTaken>() => {
-                                taken.push(id);
-                                artifact.renumber(m, n);
-                            }
-                            done => {
-                                done?;
-                                break;
+            for unit in units {
+                let name = field(unit, "unit")?;
+                // Older landings name them. They run nowhere, so there is no artifact.
+                if crate::unit::is_area(name) {
+                    continue;
+                }
+                for platform in unit["platforms"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    let (os, arch) = platform.split_once('-').context("bad platform")?;
+                    let mut id = next_id(m, &format!("{name}-{platform}"));
+                    let asked = |id: &str| {
+                        let arch = if arch == "arm64" { "aarch64" } else { arch };
+                        let body = json!({"repo":repo,"id":id,"unit":name,"head":main,
+                            "purpose":"artifact","platform":os,"arch":arch});
+                        json!({"event":{"kind":m.env.kind,"id":m.env.id,"body":body}})
+                    };
+                    if h.host().is_some() {
+                        // An ID that is held for another build stays that one's, so another
+                        // delivery comes to the same one again.
+                        for n in 1.. {
+                            let placed =
+                                self.place_artifact(h.clone(), &id, issue, asked(&id), m.place.seq);
+                            match placed.await {
+                                Err(error) if error.is::<IdTaken>() => {
+                                    id = next_id(m, &format!("{name}-{platform}-{n}"));
+                                }
+                                done => {
+                                    done?;
+                                    break;
+                                }
                             }
                         }
+                    } else {
+                        let asked = asked(&id);
+                        let mut r = self.initial(h.as_ref(), &id, asked);
+                        r["landing"] = issue.into();
+                        r["landing_seq"] = m.place.seq.into();
+                        self.submit(h.clone(), r).await?;
                     }
-                    for id in taken {
-                        instead[id] = artifact.id.clone().into();
-                    }
-                } else {
-                    let mut r = self.initial(h.as_ref(), &artifact.id, artifact.asked);
-                    r["landing"] = issue.into();
-                    r["landing_seq"] = m.place.seq.into();
-                    self.submit(h.clone(), r).await?;
+                    builds.push(id);
                 }
-                builds.push(artifact.id);
             }
-            let part = json!({"builds":builds,"instead":instead});
-            self.record_landing(h.as_ref(), repo, issue, part).await?;
+            self.record_landing(h.as_ref(), repo, issue, json!({"builds":builds}))
+                .await?;
         } else if b["state"] == "applied"
             && matches!(b["action"].as_str(), Some("landed" | "closed"))
         {
             let task = m.env.about.as_ref().context("no task")?;
             let repo = task.repo.as_deref().context("missing repo")?;
             let issue = task.issue.context("no issue")?;
-            let mut end = finished::ended(h.as_ref(), m, repo, issue).await?;
-            end["ended_seq"] = m.place.seq.into();
+            let end = if b["action"] == "closed" {
+                json!({"ended":true,"ended_seq":m.place.seq,"builds":[]})
+            } else {
+                json!({"ended":true,"ended_seq":m.place.seq})
+            };
             self.record_landing(h.as_ref(), repo, issue, end).await?;
         }
         Ok(())
@@ -2877,8 +2828,8 @@ impl Worker {
         let mut change = Changed::default();
         match ov.way.as_str() {
             "tree-remove" => {
-                let target = self.removal_target(h.as_ref(), m, item).await?;
-                return self.remove_target(h.as_ref(), m, item, &target).await;
+                let _lock = self.cleanup.lock().await;
+                return self.remove_named(h.as_ref(), item).await;
             }
             "settle" => return self.set_aside(h.as_ref(), m, item).await,
             "retire" | "resume" => {

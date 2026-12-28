@@ -390,7 +390,6 @@ async fn a_landed_task_keeps_its_place_until_every_away_builder_is_retired() {
     let (memory, _) = fleet();
     let mut mac = Site::new(&memory, MAC).await;
     let script = Arc::new(crate::lane::scripted::Script::default());
-    script.tree.lock().unwrap().list = Some(json!([]));
     let mut cfg = mac.worker.lane.cfg.clone();
     cfg.script = Some(script.clone());
     let peer = cfg.peers[LINUX].clone();
@@ -428,7 +427,7 @@ async fn a_landed_task_keeps_its_place_until_every_away_builder_is_retired() {
     let row = doc(h, &place).await;
     assert_eq!(row["done"], true, "{row}");
     let gone = script.tree.lock().unwrap().removed.clone();
-    assert_eq!(gone, [format!("{MAC}=demo={issue} --life 0")]);
+    assert_eq!(gone, [format!("{MAC}=demo={issue}")]);
 }
 
 #[tokio::test(start_paused = true)]

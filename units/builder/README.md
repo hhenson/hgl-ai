@@ -1289,53 +1289,20 @@ Both versions of the ways are read, 2 and 3, as `units/deploy` sends 2.
 
 ## At task end
 
-At task end the builder runs `tree remove KEY --life N --json`. If tree reports
+At task end the builder runs `tree remove KEY --json`. If tree reports
 `not-on-forge`, the builder acknowledges the event and saves the pending
 cleanup. The task's logs and artifacts remain available across restarts.
 Only the operator's `tree-remove` override passes `--salvage`. It records
 the path tree returns for saved work and finishes pending cleanup, keeping
 any artifacts still used by a successful build of main.
 
-The events of a task's end only save that it ended. The removal runs beside the
-requests, so no build request and no piece of an artifact waits for it. A `tree-remove`
-runs beside them too, after the removals before it. Its answer comes when the builder is
-asked again, up to 30 seconds after tree is done.
-
-Before it waits, the builder saves in `doc.builder.removal.<request>` the life that tree
-lists for the place. It then gives tree that life and the ID of the request, so a request
-that comes again gets the first answer and takes no later life. Where no tree stood, or
-one without a known life, the builder refuses if another stands there by its turn. It
-also refuses if the task was opened again after the request. The operator then asks anew.
-
-The saved end names the place in `EVT` of the landing or closure that ended the task, and
-when the hub made that `EVT`. The decision has only a number, so the builder reads the
-event there: it has to be the landing or the closure of this task. The builder then reads
-the life of the place from tree's list, and removes the place with that `--life` if the
-life is not after the end. A later life keeps its place and its builds. Where the event is
-not there, or `EVT` was made again since, only the first life is known to have ended: the
-place of another stays (`unproven` in the saved row).
-
-Tree is never given the end itself: it would remove a place that came meanwhile and is of a
-lower life, as in an `EVT` made again. So on a host that had no place of the ended life tree
-knows nothing of it, and the builder itself refuses a build that names a life up to a saved
-end of the same `EVT`.
-
-What ends a later life while the cleanup of an earlier one is not over, or waits for
-`tree-remove`, waits in `next` of the same row. Of several such ends the last one counts,
-with the artifact builds of all of them to wait for, also of one that is told late.
-
-Every 10 minutes the builder also looks for places that no event has ended
-here, as where it did not hear of the end (#6569). It removes one, by the same
-rules, when tree names no user of it, `doc.state.task` has the task closed for an hour
-or more, and `EVT` has
-
-- that closure, by its time, at a place that is not before the place's life;
-- the landing that the document names, which tells the artifact builds to wait for, or
-  the coordinator's decision on that closure that there was none, from up to a day after
-  it. The operator's word names no closure, so it does not count here.
-
-Otherwise the place stays. One reading of `EVT` serves all these places. It takes at most
-4,096 events in one look, and the next look goes on from there.
+The events of a task's end only save what they tell. One removal at a time then runs
+beside the requests, so no build request and no piece of an artifact waits for tree (#6569).
+A removal is by what its row says when it begins (`removing`). What an event tells meanwhile
+is kept in `late`: it counts if the removal fails, and is dropped if it succeeds.
+A `tree-remove` runs beside the requests too, after the removals before it. Its outcome is
+in `doc.builder.removal.<request>`, and its answer comes when the builder is asked again, up
+to 30 seconds after tree is done.
 
 The builder asks `tree list --no-size`: the walk for the sizes takes minutes on a
 host with many checkouts. A tree from before that option is asked without it.

@@ -82,15 +82,6 @@ pub(super) async fn keeps(h: &dyn Hub, r: &Value) -> Result<bool> {
     Ok(true)
 }
 
-/// Whether another build has the ID of `r`, or it is held for one. `r` has `id` and `asked`.
-pub(super) async fn is_taken(h: &dyn Hub, r: &Value) -> Result<bool> {
-    let id = field(r, "id")?;
-    let record = h.doc_get(&key(id)).await?;
-    let kept = h.doc_get(&note(id)).await?;
-    Ok(record.is_some_and(|d| d.value["asked"] != r["asked"])
-        || kept.is_some_and(|d| d.value["held"] == true && d.value["for"] != identity(r)))
-}
-
 /// Whether a build that is still to be made should not begin with `id`.
 pub(super) async fn is_kept(h: &dyn Hub, id: &str) -> Result<bool> {
     Ok(h.doc_get(&note(id)).await?.is_some())
