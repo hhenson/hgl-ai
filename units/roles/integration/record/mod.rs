@@ -160,54 +160,6 @@ fn a_reviewer_s_read_only_turn_opens_a_record() {
 }
 
 #[test]
-fn forge_health_checks_record_and_context_repositories() {
-    let f = Fixture::new();
-    f.layer("rules", "docs/work.md", ["Old.\n", PAGE]);
-    let request = f.root.join("rules.json");
-    fs::write(
-        &request,
-        json!({"context": {
-            "core": {"repo": "rules", "path": "docs/work.md"},
-            "layers": {"reviewer": {"repo": "missing-layer", "path": "review.md"}}
-        }})
-        .to_string(),
-    )
-    .unwrap();
-    let check = || {
-        let out = Command::new(program())
-            .args(["check-forge", "--json", "--request"])
-            .arg(&request)
-            .env("HGL_AI_HOST_FILE", f.root.join("config/hgl-ai/host.toml"))
-            .env("XDG_STATE_HOME", f.root.join("state"))
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
-        serde_json::from_slice::<Value>(&out.stdout).unwrap()
-    };
-    f.host_file("[tree]\n");
-    assert_eq!(
-        check()["checks"][0]["detail"],
-        "clone_url is not set in [roles] or [tree]"
-    );
-
-    f.records("record_repos = [\"rules\", \"missing-record\"]");
-    let report = check();
-    let rows = report["checks"].as_array().unwrap();
-    let checks: Vec<_> = rows
-        .iter()
-        .map(|row| (&row["name"], &row["level"]))
-        .collect();
-    assert_eq!(
-        checks,
-        [
-            (&json!("roles forge missing-layer"), &json!("warn")),
-            (&json!("roles forge missing-record"), &json!("warn")),
-            (&json!("roles forge rules"), &json!("ok")),
-        ]
-    );
-}
-
-#[test]
 fn a_forge_that_gives_no_answer_fails_the_command_and_not_the_turn() {
     let f = Fixture::new();
     f.adaptor("sh before\nexec run/program \"$@\"");

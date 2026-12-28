@@ -154,55 +154,6 @@ pub(crate) fn checks_with(
         .collect()
 }
 
-/// The bridge runs this under the login that reads records and context layers.
-pub(crate) async fn access(env: &Env, ctx: &Ctx, rules: &serde_json::Value) -> Result<Vec<Check>> {
-    let path = ctx.host_file()?;
-    let limits = match limits::inspect_file(&path) {
-        SettingsInspect::Loaded(limits) | SettingsInspect::Absent(limits) => limits,
-        SettingsInspect::Invalid(why) => {
-            return Ok(vec![sanitize_check(Check::warn(
-                "roles forge",
-                why,
-                "correct the host file used by roles",
-            ))]);
-        }
-    };
-    if limits.forge().is_none() {
-        return Ok(vec![Check::warn(
-            "roles forge",
-            "clone_url is not set in [roles] or [tree]",
-            "set clone_url in the host file used by roles",
-        )]);
-    }
-    let context = &rules["context"];
-    let roles = context["layers"]
-        .as_object()
-        .into_iter()
-        .flat_map(|layers| layers.values());
-    let layers = std::iter::once(&context["core"]).chain(roles);
-    let mut repos: BTreeSet<_> = limits.record_repos().map(str::to_owned).collect();
-    repos.extend(layers.filter_map(crate::lines::row).map(|place| place.repo));
-
-    let stop = crate::child::Stop::new(env);
-    let probes = repos.into_iter().map(|repo| {
-        let url = limits.clone_url(&repo).expect("forge address checked");
-        let stop = &stop;
-        async move {
-            let name = format!("roles forge {repo}");
-            // Git may report the URL or credential helper output. Keep both out of doctor.
-            match crate::base::probe_main(&url, stop.clone()).await {
-                Ok(()) => Check::ok(name, "can read main"),
-                _ => Check::warn(
-                    name,
-                    "the seat login could not read main",
-                    "check the repository and the seat login's Git access",
-                ),
-            }
-        }
-    });
-    Ok(futures::future::join_all(probes).await)
-}
-
 fn env_var(env: &Env, key: &str) -> Option<OsString> {
     if env.is_empty() {
         std::env::var_os(key)

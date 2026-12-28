@@ -108,14 +108,6 @@ pub const RECORD_ANSWER: Wait = Wait {
     least: 5,
     most: 600,
 };
-/// Keep the forge probe within the bridge's health reply window.
-pub(crate) const ACCESS_ANSWER: Wait = Wait {
-    name: "forge access probe",
-    default: 5,
-    least: 5,
-    most: 5,
-};
-
 const ALL: [&Wait; 11] = [
     &RUN_GRACE,
     &RUN_KILL_WAIT,

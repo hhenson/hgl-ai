@@ -299,48 +299,6 @@ impl Programs {
         *self.0.lock().unwrap() = ProgramsInner::of(opts);
     }
 
-    pub async fn roles_forge(&self, bus: &Bus) -> Vec<Check> {
-        let program = self.0.lock().unwrap().roles.clone();
-        let run = async {
-            let rules = bus.hub.doc_get(RULES).await;
-            let value = rules
-                .as_ref()
-                .ok()
-                .and_then(|doc| doc.as_ref())
-                .map_or(&Value::Null, |doc| &doc.value["context"]);
-            let file = tempfile::NamedTempFile::new()?;
-            serde_json::to_writer(file.as_file(), &serde_json::json!({"context": value}))?;
-            let output = tokio::process::Command::new(program)
-                .args(["check-forge", "--json", "--request"])
-                .arg(file.path())
-                .stdin(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .output()
-                .await?;
-            ensure!(output.status.success(), "roles forge check failed");
-            let report: Value = serde_json::from_slice(&output.stdout)?;
-            ensure!(report["unit"] == "roles", "foreign health report");
-            let mut checks: Vec<Check> = serde_json::from_value(report["checks"].clone())?;
-            if rules.is_err() {
-                checks.push(Check::warn(
-                    "roles context",
-                    "could not read layer locations from the rules",
-                    "check the bridge's access to the rules document",
-                ));
-            }
-            Ok::<_, anyhow::Error>(checks)
-        };
-        match run.await {
-            Ok(checks) => checks,
-            Err(_) => vec![Check::warn(
-                "roles forge",
-                "the roles forge check did not report",
-                "check that the installed roles program supports the forge check",
-            )],
-        }
-    }
-
     pub fn check(&self) -> Check {
         self.0.lock().unwrap().check()
     }

@@ -1224,10 +1224,6 @@ payload:
 It exits `0` when no check fails, `1` when any check fails, and `2` on usage errors (unexpected
 arguments or `--request`).
 
-The running bridge reports roles forge access in `hgl-ai doctor`. It warns when both
-clone URL settings are missing or when its login cannot read `main` of a repository
-listed in `record_repos` or named by a context layer in the rules.
-
 ## Source
 
 Moved from v2 at `9176d7662c1a0b140d9fd489eb2748e4d367b543` for #2487.

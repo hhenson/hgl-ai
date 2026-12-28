@@ -424,13 +424,6 @@ pub async fn fetch(
     Ok(Fetched { scratch, commit })
 }
 
-/// Check access to the same main that records and layers read.
-pub(crate) async fn probe_main(url: &str, stop: Stop) -> Result<()> {
-    let mut scratch = Scratch::new(stop)?;
-    scratch.trees.git.answer = Some(&crate::limits::ACCESS_ANSWER);
-    scratch.tip(url).await.map(|_| ())
-}
-
 /// A repository that is deleted after the read.
 struct Scratch {
     dir: tempfile::TempDir,
