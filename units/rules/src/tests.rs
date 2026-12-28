@@ -1703,6 +1703,7 @@ async fn a_usage_policy_that_uncovers_a_model_is_stored_with_a_warning() {
 #[tokio::test]
 async fn the_set_command_shows_the_operator_the_warning() {
     let (bus, ctx) = fixture();
+    bus.only("req.rules.set", &["operator"]);
     let service = start(Arc::new(bus.connect("rules"))).await.unwrap();
     let account = login("a", 1, true);
     assert_eq!(Rules.handle(&ctx, &account).await, Handled::Done);

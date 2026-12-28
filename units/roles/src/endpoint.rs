@@ -25,7 +25,7 @@ pub const TOKEN_ENV: &str = "HGL_AI_NOTE_TOKEN";
 const MAX_REQUEST: usize = MAX_NOTE_BYTES * 7 + 64 * 1024;
 const MAX_REPLY: usize = MAX_NOTE_BYTES * 7 + 128 * 1024;
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(60);
-/// For a command that waits while Git merges, or looks up a link of the deputy on the forge,
+/// For a command that waits while Git merges or checks the merges of a Ready, or looks up a link of the deputy on the forge,
 /// or for the rules that an act of the deputy would change.
 /// Once it is gone, no merge begins for it and no message is sent.
 const GIT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -190,7 +190,7 @@ impl Endpoint {
         }
         let (name, value) = operation(request.asked).ok_or(NO_REQUEST)?;
         let sent = match name.as_str() {
-            "draft" => handler.send(given::<Draft>(value)?)?,
+            "draft" => handler.send(given::<Draft>(value)?, gone).await?,
             "ask" => {
                 let words = given::<Words>(value)?;
                 crate::deputy::look(bridge, handler.job, &handler.out, words.thread()).await?;
@@ -235,9 +235,10 @@ pub async fn submit(
         addr.ip().is_loopback(),
         "note send endpoint is not loopback"
     );
+    let request = serde_json::json!({"token":token,name:asked});
+    let longest = longest(name, &request[name]);
     let exchange = async {
         let mut stream = TcpStream::connect(addr).await?;
-        let request = serde_json::json!({"token":token,name:asked});
         let mut encoded = serde_json::to_vec(&request)?;
         encoded.push(b'\n');
         stream.write_all(&encoded).await?;
@@ -255,12 +256,17 @@ pub async fn submit(
             _ => anyhow::bail!("malformed note send answer"),
         }
     };
-    let longest = match name {
+    timeout(longest, exchange).await?
+}
+
+/// How long a command waits for its answer. Of the drafts only a Ready waits for Git.
+fn longest(name: &str, asked: &Value) -> Duration {
+    match name {
         "merge_again" | "ask" | "act" => GIT_TIMEOUT,
+        "draft" if asked["kind"] == "ready" => GIT_TIMEOUT,
         "record" => RECORD_TIMEOUT,
         _ => EXCHANGE_TIMEOUT,
-    };
-    timeout(longest, exchange).await?
+    }
 }
 
 /// Compare the per-turn token without an early exit on a mismatch.
@@ -310,6 +316,14 @@ mod tests {
             r#"{"prepared":null,"read":{}}"#,
         ] {
             assert_eq!(one(bad), None, "{bad}");
+        }
+    }
+    #[test]
+    fn only_a_ready_among_the_drafts_waits_for_git() {
+        let draft = |kind: &str| longest("draft", &serde_json::json!({"kind":kind}));
+        assert_eq!(draft("ready"), GIT_TIMEOUT);
+        for kind in ["receipt", "signoff", "blocked", "done", "report"] {
+            assert_eq!(draft(kind), EXCHANGE_TIMEOUT, "{kind}");
         }
     }
     #[test]

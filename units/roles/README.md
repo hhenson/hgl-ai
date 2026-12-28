@@ -351,6 +351,14 @@ the path, count and first lost main line. To confirm the deletion, copy the
 declaration from the refusal into the Ready body and give the reason. Use one
 `Intentional merge deletion MERGE "PATH": REASON` line per file and merge.
 
+The command makes this check at once, on the head and the body that it was given (#6611).
+Where a merge waits for its commit, it takes the files as they are. It refuses with the
+same text and keeps no Ready, so the author can mend the loss or declare it and ask again in
+that turn. A merge that waits has no commit to name: its MERGE is the commit of main that it
+takes, and that name holds after the commit too. A declaration copied with the escapes of the
+refusal, such as `\"`, holds as well. What the command cannot check, such as with
+the forge away, it leaves to the round end, which checks again in any case.
+
 Ready records a remark when the check cannot determine loss, for example when
 there are multiple merge bases, a file may have been renamed without a
 match, or a Git comparison exceeds 8 MiB of output. A skipped comparison
