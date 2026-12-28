@@ -81,14 +81,6 @@ pub struct Settings {
     pub waits: crate::waits::Live,
 }
 impl Settings {
-    pub(crate) fn work_filesystem(&self) -> Option<hgl_ai_kit::Check> {
-        #[cfg(unix)]
-        if self.remote.is_none() {
-            return hgl_ai_kit::way::root_filesystem("builder work", &self.root, "[builder].root");
-        }
-        None
-    }
-
     /// The directory of the recipes that `recipe activate` installed for `repo`. A unit
     /// can have the same name in two repositories. `=` is in no unit's name.
     pub(crate) fn installed_recipes(&self, repo: &str) -> PathBuf {

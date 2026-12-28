@@ -320,10 +320,7 @@ impl Unit for Tester {
             lane.rustup_check(),
         ];
         #[cfg(unix)]
-        {
-            checks.extend(lane.apple_check());
-            checks.extend(lane.cfg.work_filesystems());
-        }
+        checks.extend(lane.apple_check());
         if self.jobs.serving.lock().unwrap().is_none() {
             checks.push(Check::ok("standby", "no work until the other tester ends"));
         } else {

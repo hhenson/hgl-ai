@@ -513,21 +513,6 @@ impl Check {
     }
 }
 
-/// Warn when a work directory shares the filesystem mounted at `/`.
-#[cfg(unix)]
-pub fn root_filesystem(name: &str, path: &std::path::Path, setting: &str) -> Option<Check> {
-    use std::{fs, os::unix::fs::MetadataExt, path::Path};
-
-    let same_device = fs::metadata(path).ok()?.dev() == fs::metadata(Path::new("/")).ok()?.dev();
-    same_device.then(|| {
-        Check::warn(
-            name,
-            format!("{} is on the same filesystem as /", path.display()),
-            format!("set {setting} to a directory on a separate filesystem"),
-        )
-    })
-}
-
 pub fn any_fail(checks: &[Check]) -> bool {
     checks.iter().any(|c| c.level == Level::Fail)
 }
@@ -718,15 +703,6 @@ fn host_name() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(unix)]
-    #[test]
-    fn a_work_directory_on_the_root_filesystem_warns() {
-        let path = std::path::Path::new("/");
-        let check = root_filesystem("work", path, "root").unwrap();
-        assert_eq!(check.level, Level::Warn);
-        assert_eq!(check.detail, "/ is on the same filesystem as /");
-    }
 
     #[test]
     fn replies_read_back() {

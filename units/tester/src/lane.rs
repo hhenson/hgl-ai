@@ -72,16 +72,6 @@ fn scratch_free_gib() -> u32 {
 }
 impl Settings {
     #[cfg(unix)]
-    pub(crate) fn work_filesystems(&self) -> impl Iterator<Item = hgl_ai_kit::Check> + '_ {
-        [
-            ("tester work", Some(&self.root), "[tester].root"),
-            ("tester scratch", self.scratch.as_ref(), "[tester].scratch"),
-        ]
-        .into_iter()
-        .filter_map(|(name, path, setting)| hgl_ai_kit::way::root_filesystem(name, path?, setting))
-    }
-
-    #[cfg(unix)]
     fn local_builder(&self) -> Option<PathBuf> {
         let root = match &self.builder_root {
             Some(root) => root.clone(),

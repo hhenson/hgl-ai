@@ -47,8 +47,7 @@ impl Command for Build {
                 if cfg.root.is_dir()
                     && (cfg.remote.is_some() || cfg.tree.is_file() && cfg.checks.is_file()) =>
             {
-                let mut checks = vec![Check::ok("builder", &cfg.host)];
-                checks.extend(cfg.work_filesystem());
+                let mut checks = vec![Check::ok("builder", cfg.host)];
                 if cfg!(target_os = "macos") && cfg.remote.is_none() {
                     checks.push(match crate::cache::apple::find() {
                         Ok(tools) => Check::ok("compiler", tools.root.display().to_string()),

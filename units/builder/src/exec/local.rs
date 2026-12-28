@@ -702,7 +702,6 @@ impl Local {
         let mut launch = self
             .launcher
             .start("step", &paths(&roots), &paths(&readable))?;
-        let _temp = launch.step_temp(Path::new(&ws.tmp))?;
         launch.registration = step.slice.clone();
         let cmd = cmd(&mut launch)?;
         let run = if self.platform == Platform::Macos {

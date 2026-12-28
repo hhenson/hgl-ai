@@ -313,18 +313,15 @@ impl Unit for Builder {
     async fn checks(&self, _: &Ctx) -> Vec<hgl_ai_kit::Check> {
         use hgl_ai_kit::Check;
         let lane = &self.jobs.lane;
-        let executor = if self.jobs.shutdown.is_cancelled() || !lane.available() {
-            Check::fail(
+        if self.jobs.shutdown.is_cancelled() || !lane.available() {
+            vec![Check::fail(
                 "executor",
                 "executor unavailable",
                 "check builder service and connection",
-            )
+            )]
         } else {
-            Check::ok("executor", &lane.cfg.host)
-        };
-        let mut checks = vec![executor];
-        checks.extend(lane.cfg.work_filesystem());
-        checks
+            vec![Check::ok("executor", &lane.cfg.host)]
+        }
     }
     async fn request_host(
         &self,
