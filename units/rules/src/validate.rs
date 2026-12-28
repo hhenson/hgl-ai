@@ -238,6 +238,59 @@ fn bindings(doc: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The accounts and models that the mix offers and no usage guard covers, of the accounts
+/// that `asked` takes.
+fn unguarded(doc: &Value, asked: impl Fn(&str) -> bool) -> BTreeSet<(&str, &str)> {
+    let policy: Option<Policy> = doc
+        .get("usage_dispatch")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let mut found = BTreeSet::new();
+    for offer in rows(&doc["mix"]).flat_map(|row| rows(&row["models"])) {
+        let model = text(&offer["model"]);
+        for account in rows(&offer["accounts"]).map(text).filter(|a| asked(a)) {
+            let runtime = text(&doc["accounts"][account]["runtime"]);
+            let covers = |p: &Policy| p.covers(account, runtime, model);
+            if !policy.as_ref().is_some_and(covers) {
+                found.insert((account, model));
+            }
+        }
+    }
+    found
+}
+
+/// The most offers that one answer names.
+const MAX_WARNINGS: usize = 20;
+
+/// What the asker of a valid edit is told, by the keys that it names (hgl-ai#6627). An
+/// edit of the mix or of the usage policy is told of every offer without a guard, one of
+/// an account of that account's. No other key can take a guard from an offer.
+pub fn warnings(doc: &Value, keys: &Value) -> Vec<String> {
+    let keys: Vec<_> = rows(keys).map(text).collect();
+    let whole = keys.iter().any(|key| {
+        *key == "accounts" || matches!(key.split('.').next(), Some("mix" | "usage_dispatch"))
+    });
+    let accounts: BTreeSet<_> = keys
+        .iter()
+        .filter_map(|key| key.strip_prefix("accounts."))
+        .collect();
+    if !whole && accounts.is_empty() {
+        return vec![];
+    }
+    let found = unguarded(doc, |account| whole || accounts.contains(account));
+    let mut lines: Vec<_> = found
+        .iter()
+        .take(MAX_WARNINGS)
+        .map(|(account, model)| {
+            format!("the mix offers account {account} with model {model}: no usage guard")
+        })
+        .collect();
+    if found.len() > MAX_WARNINGS {
+        let more = found.len() - MAX_WARNINGS;
+        lines.push(format!("{more} more offers of the mix have no usage guard"));
+    }
+    lines
+}
+
 /// A builder reads its figures by its host's name, so no builder uses another key.
 /// A stored one stays until its removal and never blocks another edit. A figure that
 /// this version does not know is left alone.
