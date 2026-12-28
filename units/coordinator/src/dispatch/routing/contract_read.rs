@@ -74,6 +74,9 @@ pub(super) struct Read {
 struct Word {
     id: String,
     seq: u64,
+    /// The EVT that `seq` is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<Origin>,
     sender: String,
     text: String,
     /// Whether the whole text says that the change could not be read. Rows from
@@ -86,6 +89,26 @@ struct Word {
 }
 
 impl Word {
+    fn at(&self) -> At {
+        At {
+            seq: self.seq,
+            origin: self.origin,
+        }
+    }
+
+    /// Find its EVT if an earlier version saved it without.
+    async fn date(&mut self, hub: &dyn Hub, task: &Task) -> Result<()> {
+        if self.origin.is_none() {
+            let sender = &self.sender;
+            let same = |m: &Message| {
+                m.env.sender == *sender && matches!(fact(m), Ok(Fact::Said(t, _)) if t == *task)
+            };
+            let found = Origin::of_event(hub, self.seq, &self.id, same).await?;
+            self.origin = Some(found);
+        }
+        Ok(())
+    }
+
     /// Judge an objection of an older row by its event, or where EVT no longer
     /// has that by the bounded line that is left. False if it was judged before.
     async fn classify(&mut self, hub: &dyn Hub) -> Result<bool> {
@@ -130,10 +153,37 @@ pub(super) struct Edits {
 struct End {
     turn: String,
     seq: u64,
+    /// The EVT that `seq` is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<Origin>,
     sender: String,
     host: String,
     outcome: String,
     clean: bool,
+}
+
+impl End {
+    fn at(&self) -> At {
+        At {
+            seq: self.seq,
+            origin: self.origin,
+        }
+    }
+
+    /// Find its EVT if an earlier version saved it without.
+    async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
+        if self.origin.is_none() {
+            let (sender, turn) = (&self.sender, self.turn.as_str());
+            let same = |m: &Message| {
+                m.env.sender == *sender
+                    && m.body["id"] == turn
+                    && matches!(m.body["phase"].as_str(), Some("ended" | "failed"))
+            };
+            let found = Origin::of_place(hub, &["evt.bridge.turn"], self.seq, same).await?;
+            self.origin = Some(found);
+        }
+        Ok(())
+    }
 }
 
 /// What the read says of the last review and the landing.
@@ -270,6 +320,18 @@ impl Read {
         &mut self.order
     }
 
+    /// Find the EVT of what the designer said and of the turn's end, where an
+    /// earlier version saved the place alone.
+    pub(super) async fn date(&mut self, hub: &dyn Hub, task: &Task) -> Result<()> {
+        for word in [&mut self.done, &mut self.objection].into_iter().flatten() {
+            word.date(hub, task).await?;
+        }
+        if let Some(end) = &mut self.end {
+            end.date(hub).await?;
+        }
+        Ok(())
+    }
+
     /// Whether a new request for this pull request comes after a round of its
     /// author.
     fn answered(&self, pr: u64) -> bool {
@@ -321,11 +383,12 @@ impl Read {
             let cutoff = landing.cutoff_below(sender, seq);
             !landing.revoked(sender, seq) && cutoff.is_none_or(|at| at < self.order.trigger)
         };
-        let of_turn = |w: &Word| w.seq < end.seq && w.sender == format!("bridge.{}", end.host);
+        let of_turn =
+            |w: &Word| end.at().newer(&w.at()) && w.sender == format!("bridge.{}", end.host);
         let done = self.done.as_ref().filter(|w| counts(&w.sender, w.seq));
         // Like the lander, let one stand whoever sent it.
         let objection = self.objection.as_ref();
-        let objection = objection.filter(|o| done.is_none_or(|d| d.seq < o.seq));
+        let objection = objection.filter(|o| done.is_none_or(|d| o.at().newer(&d.at())));
         let refused = |why: String| {
             Err(Gate::Refused(match objection {
                 Some(o) => {
@@ -408,7 +471,7 @@ impl Routing {
         };
         if kept
             .as_ref()
-            .is_none_or(|old| old.id != s.id && old.seq < s.seq)
+            .is_none_or(|old| old.id != s.id && s.at().newer(&old.at()))
         {
             let line = crate::redact::line(&s.text);
             *kept = Some(Word {
@@ -417,6 +480,7 @@ impl Routing {
                 text: crate::redact::bound(line, max_bytes),
                 id: s.id,
                 seq: s.seq,
+                origin: s.origin,
                 sender: s.sender,
             });
         }
@@ -444,7 +508,7 @@ impl Routing {
     }
 
     /// Keep the end of the designer's turn that took the request in.
-    pub(in crate::dispatch) fn read_ended(&mut self, m: &Message) {
+    pub(in crate::dispatch) fn read_ended(&mut self, m: &Message, at: At) {
         let b = &m.body;
         let Some(read) = &mut self.read else {
             return;
@@ -463,7 +527,8 @@ impl Routing {
         let text = |k: &str| b[k].as_str().unwrap_or_default().to_owned();
         let end = End {
             turn: text("id"),
-            seq: m.place.seq,
+            seq: at.seq,
+            origin: at.origin,
             sender: m.env.sender.clone(),
             host: text("host"),
             outcome: text("outcome"),
@@ -473,7 +538,7 @@ impl Routing {
         if read
             .end
             .as_ref()
-            .is_none_or(|old| old.turn != end.turn && old.seq < end.seq)
+            .is_none_or(|old| old.turn != end.turn && end.at().newer(&old.at()))
         {
             read.end = Some(end);
         }

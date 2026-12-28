@@ -17,7 +17,7 @@ use crate::{
     unrun::Limits,
 };
 use futures::future::BoxFuture;
-use hgl_ai_kit::{About, Draft, Seat};
+use hgl_ai_kit::{About, Draft, Seat, Time};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::ops::ControlFlow;
@@ -258,6 +258,9 @@ impl Routing {
             }
             self.repeated_in = origins;
         }
+        if let Some(read) = &mut self.read {
+            read.date(hub, task).await?;
+        }
         for d in &mut self.disputes {
             d.date(hub, history, proofs).await?;
         }
@@ -288,13 +291,21 @@ impl Routing {
             .filter_map(|o| Some((o.step()?, o.decision(t))))
     }
 
+    /// Find the EVT of the turn that a reviewer's bind waits for.
+    pub(super) async fn date_wait(&mut self, hub: &dyn Hub, saved: Option<Time>) -> Result<()> {
+        match &mut self.waiting {
+            Some(wait) => wait.date(hub, saved).await,
+            None => Ok(()),
+        }
+    }
+
     /// A send-back whose note may be out with no decision that names it.
     pub(super) fn told(&self) -> Option<&Order> {
         self.sendback.as_ref().filter(|o| !o.sent && o.told_first())
     }
 
-    pub(super) fn complete_turn(&mut self, m: &Message) {
-        if self.waiting.as_ref().is_some_and(|w| w.completed(m)) {
+    pub(super) fn complete_turn(&mut self, m: &Message, at: At) {
+        if self.waiting.as_ref().is_some_and(|w| w.completed(m, at)) {
             self.waiting = None;
             self.blocked = None;
         }
@@ -499,6 +510,11 @@ impl Intent {
 }
 
 impl Order {
+    /// The place of the event that it is made for.
+    fn cause(&self) -> At {
+        At::of(self.trigger, self.trigger_origin)
+    }
+
     /// The place of the Ready that it rests on.
     fn visit(&self) -> At {
         At {
@@ -585,6 +601,7 @@ impl Order {
         self.bind.then(|| Bind {
             id: self.id.clone(),
             trigger: self.trigger,
+            trigger_in: self.trigger_origin,
             worker,
             binding,
             life: None,
@@ -1143,7 +1160,8 @@ impl Handling<'_> {
                 return Ok(changed);
             };
             let mut found = Vec::new();
-            let gap =
+            let today = Origin::today(hub).await?;
+            let gap = if next.evt.is_some_and(|evt| evt.same_evt(&today)) {
                 crate::evt::read_history(hub, next.read, next.cutoff, tuning.history_reads, |m| {
                     if let Ok(Fact::Receipt(t, seen)) = fact(&m)
                         && t == *task
@@ -1151,15 +1169,23 @@ impl Handling<'_> {
                         found.push((m, *seen));
                     }
                 })
-                .await?;
+                .await?
+            } else {
+                // That EVT has gone, with what was not read by then.
+                Some(next.read + 1)
+            };
             // They are judged at once, so they need their EVT now.
             let mut dated = Vec::new();
             for (m, mut seen) in found {
                 seen.origin = Some(crate::evt::Origin::read(hub, &m).await?);
                 dated.push((m.env.id, seen));
             }
+            // An EVT that was made meanwhile can have given any of these places.
+            if !Origin::today(hub).await?.same_evt(&today) {
+                continue;
+            }
             j.row.proofs.folded(
-                next.from,
+                (next.from, next.evt),
                 next.cutoff,
                 gap,
                 dated,
@@ -1293,7 +1319,7 @@ impl Handling<'_> {
         {
             j.row
                 .proofs
-                .sent(seq, order.trigger, &order.intent.head, order.visit(), w, b);
+                .sent(seq, order.cause(), &order.intent.head, order.visit(), w, b);
             order.sent = true;
             true
         } else {
@@ -1310,7 +1336,7 @@ impl Handling<'_> {
             && let Some(note) = order.note(task, self.notes.as_ref())
             && let Some(seq) = published(hub, &note, Some(to)).await?
         {
-            j.row.proofs.requested(seq, order.trigger);
+            j.row.proofs.requested(seq, order.cause());
             order.sent = true;
             rev = j.save(hub, Some(rev)).await?;
         }
@@ -2239,14 +2265,14 @@ impl Handling<'_> {
                 self.notes.send(hub, to, note).await?
             };
             if order.intent.action == "signoff" {
-                j.row.proofs.requested(seq, order.trigger);
+                j.row.proofs.requested(seq, order.cause());
             }
             if order.intent.action == "review"
                 && let Some((w, b)) = &order.intent.reviewer
             {
                 j.row
                     .proofs
-                    .sent(seq, order.trigger, &order.intent.head, order.visit(), w, b)
+                    .sent(seq, order.cause(), &order.intent.head, order.visit(), w, b)
             }
         }
         if order.intent.action == "escalate" && order.intent.waits == Some(For::Family) {

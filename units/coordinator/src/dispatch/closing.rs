@@ -143,6 +143,7 @@ impl Asked {
         Bind {
             id: self.id.clone(),
             trigger: self.trigger,
+            trigger_in: None,
             worker: &self.worker,
             binding: &self.binding,
             life: None,
@@ -669,6 +670,7 @@ impl Journal {
         row.refused_builds = None;
         row.unbuilt = None;
         row.unjudged.clear();
+        row.labels_in = None;
         row.work = Work {
             ended: true,
             prior: std::mem::take(&mut row.work.prior),

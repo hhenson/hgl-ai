@@ -6,10 +6,10 @@
 //! A task that is due a worker before state has its document waits in the
 //! same list, for the document's own fold (#3559). State writes a timeline
 //! before the task's document, so neither stands for the other.
-use crate::{Kept, Live, Task, timeline};
+use crate::{Kept, Live, Task, evt::Origin, timeline};
 use anyhow::Result;
 use futures::{StreamExt, stream::SelectAll};
-use hgl_ai_kit::{About, Check, Draft, Hub, HubError};
+use hgl_ai_kit::{About, Check, Doc, Draft, Hub, HubError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{collections::BTreeMap, sync::Arc};
@@ -40,8 +40,20 @@ impl On {
     }
 
     async fn folded(self, hub: &dyn Hub, task: &Task) -> Result<Option<u64>> {
-        let doc = hub.doc_get(&self.key(task)).await?;
-        Ok(doc.and_then(|d| timeline::folded_in(&d.value)))
+        match hub.doc_get(&self.key(task)).await? {
+            Some(doc) => self.folded_in(hub, &doc).await,
+            None => Ok(None),
+        }
+    }
+
+    /// The place that this document is folded through. State names no EVT with
+    /// it. A task's document from before today's was made says nothing of a
+    /// place there.
+    async fn folded_in(self, hub: &dyn Hub, doc: &Doc) -> Result<Option<u64>> {
+        if self == On::Task && Origin::today(hub).await?.after(doc.created) {
+            return Ok(None);
+        }
+        Ok(timeline::folded_in(&doc.value))
     }
 }
 
@@ -333,8 +345,9 @@ async fn folds(hub: Arc<dyn Hub>) -> Result<()> {
             }
             Some((wait, doc)) = docs.next(), if !docs.is_empty() => {
                 let doc = doc?;
+                let folded = wait.1.folded_in(hub.as_ref(), &doc).await?;
                 if let Some(through) = waits.get(&wait)
-                    && timeline::folded_in(&doc.value).is_some_and(|f| f >= *through)
+                    && folded.is_some_and(|f| f >= *through)
                 {
                     publish(hub.as_ref(), &wait.0, wait.1, *through).await?;
                 }
