@@ -238,21 +238,22 @@ impl Handling<'_> {
                 if !own || head != Some(&r.head) {
                     return Ok(Some("refusal of another task's or head's Ready"));
                 }
-                ready.place.seq
+                At::read(hub, &ready).await?
             }
             // EVT has dropped it. The row still knows the head of the newest.
             None => match newest {
-                Some((at, head)) if head == r.head => at,
+                Some((seq, head)) if head == r.head => At { seq, origin: None },
                 _ => return Ok(None),
             },
         };
         if j.row.closing.stale(at, &Fact::Other)
-            || newest.is_some_and(|(newest, _)| newest > at)
+            || newest.is_some_and(|(newest, _)| newest > at.seq)
             || j.row.unserved.iter().any(|h| h.trigger == trigger)
             || hub.fetch(&id(&task, trigger)).await?.is_some()
         {
             return Ok(None);
         }
+        let at = at.seq;
         let worker = task.worker("impl");
         let bound = r.worker
             && j.taken(hub)

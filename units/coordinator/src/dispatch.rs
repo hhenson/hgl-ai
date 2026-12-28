@@ -426,6 +426,9 @@ impl Row {
             self.refusals.date(hub, own, born).await?;
             self.proofs.date(hub, &self.task, &self.review).await?;
             let (said, history, proofs) = (&self.refusals, &self.review, &self.proofs);
+            self.closing
+                .date(hub, &self.task, &self.review.issue_state)
+                .await?;
             let routing = &mut self.routing;
             routing.date(hub, &self.task, said, history, proofs).await
         })
@@ -884,6 +887,19 @@ async fn reconcile(
         });
     }
     Ok(Evidence::Unknown)
+}
+
+/// A bind that names an effort is done once the worker's document shows that
+/// binding. By another one, or by none yet, no turn may start.
+async fn shown(at: (&dyn Hub, &Reading), step: &Bind<'_>) -> Result<()> {
+    if step.binding.effort.is_some() {
+        let evidence = reconcile(at, step, "", &mut None).await?;
+        ensure!(
+            evidence == Evidence::Written,
+            "waiting for the bridge to show the binding and its effort"
+        );
+    }
+    Ok(())
 }
 
 /// The places taken now, as a decision counts them. This only reads: the
@@ -1566,7 +1582,7 @@ impl Handling<'_> {
             let (reply_id, reply) = Reply::of(&answer.body).context("invalid bridge reply")?;
             ensure!(id == reply_id, "bind reply id mismatch");
             match reply.state {
-                State::Done => (),
+                State::Done => shown((hub, &self.reading), &bind).await?,
                 State::Accepted => bail!("bind not complete"),
                 State::Refused => {
                     let reason = reply.reason.unwrap_or_else(|| "bind refused".into());
@@ -2384,7 +2400,7 @@ impl Handling<'_> {
         };
         let mut staged = None;
         let (fact, task) = match fact {
-            Fact::Landed(l) => match Self::landed_task(hub, m.place.seq, &l).await? {
+            Fact::Landed(l) => match Self::landed_task(hub, At::read(hub, m).await?, &l).await? {
                 Ok(Some(task)) => (Fact::Closed(task.clone(), Some(l)), Some(task)),
                 Ok(None) => (Fact::Other, None),
                 Err(why) => return Ok(Err(why)),
@@ -2598,7 +2614,7 @@ impl Handling<'_> {
     // hand names its PR alone, whose proved binding then gives the task.
     async fn landed_task(
         hub: &dyn Hub,
-        at: u64,
+        at: At,
         l: &crate::events::Landing,
     ) -> Result<Result<Option<Task>, &'static str>> {
         let proved = match l.pr {
@@ -2726,10 +2742,11 @@ impl Handling<'_> {
             let Some(mut rev) = revision else {
                 return Ok(Handled::Done);
             };
+            let at = At::read(hub, m).await?;
             let issue = &mut journal.row.review.issue_state;
             let newer = match fact {
-                Fact::Closed(_, None) => issue.close(trigger, &m.body["closed_at"]),
-                Fact::Reopened(_) => issue.open(trigger),
+                Fact::Closed(_, None) => issue.close(at, &m.body["closed_at"]),
+                Fact::Reopened(_) => issue.open(at),
                 _ => false,
             };
             match fact {
@@ -2742,8 +2759,8 @@ impl Handling<'_> {
                 Fact::Closed(_, Some(l)) if journal.row.corrects(&l) => {
                     match journal.row.lands(hub, &l).await? {
                         Lands::Refused(why) => return Ok(Handled::Refused(why.into())),
-                        Lands::Early => journal.row.review.hold(trigger, l),
-                        Lands::Ends => journal.correct(hub, (trigger, trigger), l).await?,
+                        Lands::Early => journal.row.review.hold(at, l),
+                        Lands::Ends => journal.correct(hub, (at, trigger), l).await?,
                     }
                     rev = journal.save(hub, Some(rev)).await?;
                 }
@@ -2792,7 +2809,8 @@ impl Handling<'_> {
             }
             return Ok(Handled::Done);
         }
-        if journal.row.closing.stale(trigger, &fact) {
+        let at = At::read(hub, m).await?;
+        if journal.row.closing.stale(at, &fact) {
             return Ok(Handled::Done);
         }
         let row = &mut journal.row;
@@ -2832,18 +2850,13 @@ impl Handling<'_> {
                 false
             }
             Fact::Ready(_) => {
-                let origin = crate::evt::Origin::read(hub, m).await?;
-                match row.review.ready(m, origin) {
+                match row.review.ready(m, at) {
                     Err(why) => {
                         journal.save(hub, revision).await?;
                         return Ok(Handled::Refused(why.into()));
                     }
                     Ok(false) => return Ok(Handled::Done),
                     Ok(true) => changed = true,
-                };
-                let at = At {
-                    seq: trigger,
-                    origin: Some(origin),
                 };
                 if let Some(order) = self.told_before(hub, row, m, at).await? {
                     row.routing.repeat(at, order);
@@ -2853,7 +2866,7 @@ impl Handling<'_> {
             Fact::Pull(o) => {
                 let mut staged = initial.context("missing staged PR")?;
                 let pull = if row.closing.retires(Some(o.number)) {
-                    let began = row.closing.started;
+                    let began = row.closing.began();
                     let Some(pull) = row.review.returns(hub, &o, began).await? else {
                         journal.save(hub, revision).await?;
                         return Ok(Handled::Done);
@@ -2884,7 +2897,7 @@ impl Handling<'_> {
                     row.reconcile_pulls(hub).await?;
                 }
                 if !row.work.ended && row.review.over() {
-                    journal.end(hub, (trigger, trigger), None).await?;
+                    journal.end(hub, (at, trigger), None).await?;
                 }
                 false
             }
@@ -2929,34 +2942,34 @@ impl Handling<'_> {
                 false
             }
             Fact::Closed(_, Some(landing)) if row.closing.retires(landing.pr) => {
-                row.review.hold_former(trigger, landing);
+                row.review.hold_former(at, landing);
                 false
             }
             Fact::Closed(_, Some(landing)) => {
                 match row.lands(hub, &landing).await? {
                     Lands::Refused(why) => return Ok(Handled::Refused(why.into())),
                     Lands::Early => {
-                        row.review.hold(trigger, landing);
+                        row.review.hold(at, landing);
                         changed = true;
                     }
                     Lands::Ends => {
-                        journal.end(hub, (trigger, trigger), Some(landing)).await?;
+                        journal.end(hub, (at, trigger), Some(landing)).await?;
                     }
                 }
                 false
             }
             Fact::Closed(_, None) => {
-                changed = row.review.issue_state.close(trigger, &m.body["closed_at"]);
+                changed = row.review.issue_state.close(at, &m.body["closed_at"]);
                 if row.review.over() {
                     changed |= row.reconcile_pulls(hub).await?;
                 }
                 if row.review.over() {
-                    journal.end(hub, (trigger, trigger), None).await?;
+                    journal.end(hub, (at, trigger), None).await?;
                 }
                 false
             }
             Fact::Reopened(_) => {
-                changed = row.review.issue_state.open(trigger);
+                changed = row.review.issue_state.open(at);
                 if !changed {
                     return Ok(Handled::Done);
                 }

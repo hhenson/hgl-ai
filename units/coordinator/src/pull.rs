@@ -5,6 +5,7 @@ use crate::{
     Task,
     events::{Landing, commit, timestamp},
     evt::{At, Origin, in_order},
+    landings::Landings,
     proof::Withheld,
     refusal::Refusals,
 };
@@ -187,10 +188,10 @@ impl Observation {
     pub async fn landed(
         hub: &dyn Hub,
         (repo, pr): (&str, u64),
-        at: u64,
+        at: At,
         l: &Landing,
     ) -> Result<Option<Task>> {
-        let keep = |s: &mut Stage| l.issue.is_none() && s.landings.insert(at, l.clone()).is_none();
+        let keep = |s: &mut Stage| l.issue.is_none() && s.landings.keep(at, l.clone());
         Self::owner(hub, (repo, pr), keep).await
     }
 
@@ -311,8 +312,8 @@ struct Stage {
     #[serde(default)]
     refusals: Refusals,
     // Landings that named the PR alone, by EVT place.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    landings: BTreeMap<u64, Landing>,
+    #[serde(default, skip_serializing_if = "Landings::is_empty")]
+    landings: Landings,
     // Objections of an architect that named the PR alone, by event ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     withheld: BTreeMap<String, Withheld>,
@@ -322,7 +323,7 @@ struct Stage {
 pub(crate) struct Staged {
     pub pull: Pull,
     pub refusals: Refusals,
-    pub landings: BTreeMap<u64, Landing>,
+    pub landings: Landings,
     pub withheld: BTreeMap<String, Withheld>,
 }
 
@@ -332,6 +333,7 @@ impl Staged {
         self.pull.date(hub, repo).await?;
         let born = self.pull.born();
         self.refusals.date(hub, None, |_| born).await?;
+        self.landings.date(hub).await?;
         for (id, said) in &mut self.withheld {
             // It named the pull request alone.
             said.date(hub, id, None).await?;
@@ -667,7 +669,7 @@ impl Pull {
     /// Where a former PR was opened again after `began`. The forge states a
     /// Ready's supplement as an opening, too, so only one that finds the PR
     /// closed is a reopening. One stated after the merge is none.
-    pub fn returned(&self, began: u64) -> Option<u64> {
+    pub fn returned(&self, began: At) -> Option<At> {
         let marks = self.marks();
         if self.merged.is_some() && marks.last().is_some_and(|(_, open)| *open) {
             return None;
@@ -675,7 +677,7 @@ impl Pull {
         let mut was_open = false;
         marks.into_iter().find_map(|(at, open)| {
             let before = std::mem::replace(&mut was_open, open);
-            (open && !before && at.seq > began).then_some(at.seq)
+            (open && !before && at.newer(&began)).then_some(at)
         })
     }
 
@@ -750,11 +752,9 @@ impl Pull {
         self.stamps().first().and_then(|(at, _)| at.origin)
     }
 
-    /// The lowest EVT place that names this PR, of whatever EVT that is.
-    pub fn first(&self) -> u64 {
-        let earlier = self.earlier.iter().map(|(seq, _)| *seq);
-        let all = earlier.chain(self.timeline.keys().copied());
-        all.min().unwrap_or_default()
+    /// The first place that names this PR.
+    pub fn first(&self) -> At {
+        self.stamps().first().map(|(at, _)| *at).unwrap_or_default()
     }
 
     // A skipped push can make even a same-head supplement stale. Cache

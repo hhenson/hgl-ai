@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 /// What a landing's own note says of it.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Landing {
     pub repo: String,
     pub issue: Option<u64>,
@@ -1136,6 +1136,7 @@ impl Bind<'_> {
         let body = request.body.as_object_mut().expect("binding object");
         body.remove("account");
         body.remove("model");
+        body.remove("effort");
         body.remove("again");
         body.remove("life");
         body.remove("over");

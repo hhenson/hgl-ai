@@ -163,6 +163,25 @@ fn scripted_assignment_preferences_and_fallbacks() {
 }
 
 #[test]
+fn a_binding_has_the_effort_of_its_offer_and_keeps_it() {
+    let mut f = fixtures();
+    let w = task(1).worker("debug");
+    f.bound(1, "impl", "a", "balanced");
+    let pick = |f: &Fixture, request| f.pool().recommend(&w, CLASS, request, None).unwrap();
+    assert_eq!(pick(&f, Request::Bind).binding.effort, None);
+    let debug = f.rules.mix.iter_mut().find(|r| r.role == "debug").unwrap();
+    debug.models[0].effort = Some("high".into());
+    let first = pick(&f, Request::Bind).binding;
+    assert_eq!((first.number, first.effort.as_deref()), (1, Some("high")));
+    // It was bound before the offer had one. A new number takes the offer's.
+    f.bound(1, "debug", "b", "frontier");
+    let kept = pick(&f, Request::Bind).binding;
+    assert_eq!((kept.number, kept.effort), (1, None));
+    let next = pick(&f, Request::Rebind).binding;
+    assert_eq!((next.number, next.effort.as_deref()), (2, Some("high")));
+}
+
+#[test]
 fn a_task_counts_once_from_assignment_through_rework_and_landing() {
     let mut f = fixtures();
     f.rules.tasks_in_hand = Some(1);
@@ -201,6 +220,7 @@ fn seven_pending_plus_a_draft_block_the_ninth_but_allow_followups() {
                 host: "a".into(),
                 account: Some("a".into()),
                 model: Some("balanced".into()),
+                effort: None,
             },
         );
         f.snapshot.tasks.entry(task(n)).or_default().class = Some(CLASS);
@@ -299,6 +319,7 @@ fn a_blocked_review_leaves_another_task_room_to_land() {
                 models: vec![Offer {
                     model: model.into(),
                     accounts: vec![login.into()],
+                    effort: None,
                 }],
             });
         }
@@ -357,6 +378,7 @@ fn review_failover_counts_the_slot_it_is_about_to_free() {
             models: vec![Offer {
                 model: model.into(),
                 accounts: vec![login.into()],
+                effort: None,
             }],
         });
     }
@@ -596,6 +618,7 @@ fn a_control_takes_a_place_only_with_a_worker_bound_or_about_to_be() {
         host: "c".into(),
         account: Some("c".into()),
         model: Some("frontier".into()),
+        effort: None,
     };
     f.snapshot
         .pending
@@ -666,6 +689,7 @@ fn a_task_that_waits_for_the_owner_holds_no_place_until_its_answer_is_taken() {
         host: "c".into(),
         account: Some("c".into()),
         model: Some("frontier".into()),
+        effort: None,
     };
     f.snapshot
         .pending
@@ -989,6 +1013,7 @@ fn a_class_upgrade_follows_the_new_mix_even_when_the_old_model_is_available() {
             host: "b".into(),
             account: Some("b".into()),
             model: Some("final".into()),
+            effort: None,
         },
     );
     assert_eq!(upgrade(&f).model.as_deref(), Some("balanced"));
@@ -2047,6 +2072,7 @@ fn a_full_account_refusal_names_bound_and_pending_holders() {
             host: "a".into(),
             account: Some("a".into()),
             model: Some("balanced".into()),
+            effort: None,
         },
     );
     f.snapshot.tasks.entry(task(1)).or_default().class = Some(CLASS);

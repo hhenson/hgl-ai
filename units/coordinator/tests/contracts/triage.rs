@@ -1379,6 +1379,36 @@ async fn expected_work_finds_a_pass_behind_many_later_ticks() {
     assert_eq!(r.standing(), ["overdue"]);
 }
 
+/// The ticks kept no longer reach back to it.
+#[tokio::test]
+async fn expected_work_that_began_before_the_kept_ticks_is_overdue() {
+    let r = Rig::new().await;
+    r.counts().await;
+    let tick = r.counts_tick("0").await;
+    r.save_count("demo", &tick, "failed", 1).await;
+    for n in 1..10 {
+        r.p.clock.advance(chrono::Duration::hours(1));
+        r.counts_tick(&n.to_string()).await;
+    }
+    assert_eq!(r.check_job().await["state"], "overdue");
+    assert_eq!(r.standing(), ["overdue"]);
+}
+
+/// The stop comes after the tick is noted for its pass, and before that is saved.
+#[tokio::test]
+async fn expected_work_whose_pass_was_not_saved_never_started() {
+    let r = Rig::new().await;
+    r.expect_daily().await;
+    let mut tick = r.tick("first");
+    tick.env.time = r.ctx.hub.clock().now();
+    inject(&r.p, &mut tick);
+    cut(&r, DOC, &tick).await;
+    r.p.clock.advance(chrono::Duration::seconds(180));
+    assert_eq!(r.check_job().await["state"], "never_started");
+    r.again(&tick).await;
+    assert_eq!(r.check_job().await["state"], "overdue");
+}
+
 #[tokio::test]
 async fn expected_work_failed_read_keeps_the_last_decision() {
     let r = Rig::new().await;

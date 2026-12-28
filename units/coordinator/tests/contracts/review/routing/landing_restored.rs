@@ -40,7 +40,11 @@ const OLD: [Old; 4] = [Old::Restored, Old::Undated, Old::Saved, Old::Unmarked];
 
 /// Leave the coordinator's rows as an earlier version saved them.
 pub(crate) async fn unmark(ctx: &Ctx) {
-    const ADDED: [&str; 15] = [
+    const ADDED: [&str; 19] = [
+        "opened_in",
+        "closed_in",
+        "started_in",
+        "trigger_in",
         "states_in",
         "files_in",
         "followed_from_in",

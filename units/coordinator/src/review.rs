@@ -2,8 +2,9 @@
 //! Order by the hub's EVT place, not a sender's clock.
 use crate::{
     Assessment, LandingSettings, Requirement, Rules, Task,
-    events::Landing,
+    events::{Fact, Landing, fact},
     evt::{At, Origin},
+    landings::Landings,
     pull::{Current, Observation, Pull},
     writers::Writers,
 };
@@ -25,8 +26,8 @@ pub(crate) struct History {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     former: BTreeMap<u64, Pull>,
     // Landings of those, by EVT place, until the PR's opening is known.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    former_landings: BTreeMap<u64, Landing>,
+    #[serde(default, skip_serializing_if = "Landings::is_empty")]
+    former_landings: Landings,
     // Where a later PR that was followed before this one closed.
     #[serde(default)]
     followed_from: u64,
@@ -34,8 +35,8 @@ pub(crate) struct History {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     followed_from_in: Option<Origin>,
     // Landings at a head that the forge has yet to state, by EVT place.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    landings: BTreeMap<u64, Landing>,
+    #[serde(default, skip_serializing_if = "Landings::is_empty")]
+    landings: Landings,
     issue_labels: Option<Vec<String>>,
     issue_risk_high: bool,
     #[serde(default)]
@@ -48,8 +49,13 @@ pub(crate) struct History {
 /// holds, in whatever order they come.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct IssueState {
-    pub opened: u64,
+    opened: u64,
     closed: u64,
+    // The EVT of each of these places.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opened_in: Option<Origin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    closed_in: Option<Origin>,
     // The forge's own time of that closure, in nanoseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     closed_at: Option<i64>,
@@ -65,23 +71,55 @@ impl IssueState {
     pub fn unknown(&self) -> bool {
         self.opened == 0 && self.closed == 0
     }
+    /// The place of the newest opening.
+    pub fn opened(&self) -> At {
+        At {
+            seq: self.opened,
+            origin: self.opened_in,
+        }
+    }
+    fn closure(&self) -> At {
+        At {
+            seq: self.closed,
+            origin: self.closed_in,
+        }
+    }
     pub fn closed(&self) -> bool {
-        self.closed > self.opened
+        self.closure().newer(&self.opened())
     }
     /// True if this opening is the newest.
-    pub fn open(&mut self, at: u64) -> bool {
-        let newer = at > self.opened;
-        self.opened = self.opened.max(at);
+    pub fn open(&mut self, at: At) -> bool {
+        let newer = at.newer(&self.opened());
+        if newer {
+            (self.opened, self.opened_in) = (at.seq, at.origin);
+        }
         newer
     }
     /// The same of a closure, with the forge's own time of it.
-    pub fn close(&mut self, at: u64, closed_at: &serde_json::Value) -> bool {
-        let newer = at > self.closed;
+    pub fn close(&mut self, at: At, closed_at: &serde_json::Value) -> bool {
+        let newer = at.newer(&self.closure());
         if newer {
-            self.closed = at;
+            (self.closed, self.closed_in) = (at.seq, at.origin);
             self.closed_at = closed_at.as_str().and_then(nanos);
         }
         newer
+    }
+    /// Find the EVT of each place that an earlier version saved without it.
+    async fn date(&mut self, hub: &dyn Hub, task: &Task) -> anyhow::Result<()> {
+        if self.opened > 0 && self.opened_in.is_none() {
+            self.opened_in = Some(opened_at(hub, task, self.opened).await?);
+        }
+        if self.closed > 0 && self.closed_in.is_none() {
+            let known = self.closed_at;
+            let same = |m: &Message| {
+                let at = m.body["closed_at"].as_str().and_then(nanos);
+                matches!(fact(m), Ok(Fact::Closed(t, None)) if t == *task)
+                    && (known.is_none() || known == at)
+            };
+            let found = Origin::of_place(hub, &["evt.forge.issue"], self.closed, same).await?;
+            self.closed_in = Some(found);
+        }
+        Ok(())
     }
     /// Whether it was opened again after this closure, or after a later one.
     pub fn opened_after(&self, closed_at: &str) -> bool {
@@ -89,9 +127,15 @@ impl IssueState {
         !self.closed() && asked.is_some() && self.closed_at >= asked
     }
     /// Whether a closure came after this place.
-    pub fn closed_since(&self, at: u64) -> bool {
-        self.closed > at
+    pub fn closed_since(&self, at: At) -> bool {
+        self.closure().newer(&at)
     }
+}
+
+/// The EVT of an opening of the task's issue that was saved by its place alone.
+pub(crate) async fn opened_at(hub: &dyn Hub, task: &Task, seq: u64) -> anyhow::Result<Origin> {
+    let same = |m: &Message| matches!(fact(m), Ok(Fact::Reopened(t)) if t == *task);
+    Origin::of_place(hub, &["evt.forge.issue"], seq, same).await
 }
 
 /// One stay of a PR at a head.
@@ -361,9 +405,11 @@ impl History {
         self.pulls().map(|p| p.number)
     }
 
-    /// The PRs that were seen before this place.
-    pub fn first_before(&self, at: u64) -> impl Iterator<Item = u64> {
-        let old = self.pulls().filter(move |p| p.first() < at);
+    /// The PRs that were seen before this place, or all.
+    pub fn first_before(&self, at: Option<At>) -> impl Iterator<Item = u64> {
+        let old = self
+            .pulls()
+            .filter(move |p| at.is_none_or(|at| at.newer(&p.first())));
         old.map(|p| p.number)
     }
 
@@ -433,16 +479,17 @@ impl History {
     }
 
     /// Keep a landing until the forge states the head that it names.
-    pub fn hold(&mut self, at: u64, l: Landing) {
-        self.landings.insert(at, l);
+    pub fn hold(&mut self, at: At, l: Landing) {
+        self.landings.keep(at, l);
     }
 
-    pub fn held(&self) -> BTreeMap<u64, Landing> {
-        self.landings.clone()
+    /// Those that are kept, in the order of EVT.
+    pub fn held(&self) -> Vec<(At, Landing)> {
+        self.landings.all()
     }
 
-    pub fn release(&mut self, at: u64) {
-        self.landings.remove(&at);
+    pub fn release(&mut self, at: At, l: &Landing) {
+        self.landings.remove(at, l);
     }
 
     /// Take in a PR that was proved to be the task's while its row was not
@@ -460,8 +507,8 @@ impl History {
 
     /// Keep the landing of a PR of an earlier lifetime. Its opening in this
     /// one can come later.
-    pub fn hold_former(&mut self, at: u64, l: Landing) {
-        self.former_landings.insert(at, l);
+    pub fn hold_former(&mut self, at: At, l: Landing) {
+        self.former_landings.keep(at, l);
     }
 
     /// Take in an event of a PR of an earlier lifetime. Once it is known to
@@ -471,7 +518,7 @@ impl History {
         &mut self,
         hub: &dyn Hub,
         o: &Observation,
-        began: u64,
+        began: At,
     ) -> anyhow::Result<Option<Pull>> {
         let new = || Pull::former(o.number, None);
         let pull = self.former.entry(o.number).or_insert_with(new);
@@ -479,11 +526,11 @@ impl History {
         let Some(opened) = pull.returned(began) else {
             return Ok(None);
         };
-        for (at, l) in std::mem::take(&mut self.former_landings) {
+        for (at, l) in std::mem::take(&mut self.former_landings).all() {
             if l.pr != Some(o.number) {
-                self.former_landings.insert(at, l);
-            } else if at > opened {
-                self.landings.insert(at, l);
+                self.former_landings.keep(at, l);
+            } else if at.newer(&opened) {
+                self.landings.keep(at, l);
             }
         }
         Ok(self.former.remove(&o.number))
@@ -565,8 +612,11 @@ impl History {
     }
 
     /// Find the EVT of each Ready that an earlier version saved without it, and
-    /// of what was seen of each PR.
+    /// of what was seen of the issue, of each PR and of each landing.
     pub async fn date(&mut self, hub: &dyn Hub, task: &Task) -> anyhow::Result<()> {
+        self.issue_state.date(hub, task).await?;
+        self.landings.date(hub).await?;
+        self.former_landings.date(hub).await?;
         let others = self.others.values_mut().chain(self.former.values_mut());
         for pull in self.pull.iter_mut().chain(others) {
             pull.date(hub, &task.repo).await?;
@@ -636,7 +686,7 @@ impl History {
         }
     }
 
-    pub fn ready(&mut self, m: &Message, origin: Origin) -> Result<bool, &'static str> {
+    pub fn ready(&mut self, m: &Message, new: At) -> Result<bool, &'static str> {
         let about = m.env.about.as_ref().unwrap();
         let head = about.head.as_ref().unwrap();
         if !self.seen.insert(m.env.id.clone()) {
@@ -648,18 +698,14 @@ impl History {
             .iter_mut()
             .find(|r| r.pr == about.pr && r.topic == topic)
         {
-            let new = At {
-                seq: m.place.seq,
-                origin: Some(origin),
-            };
             if new.newer(&claim.place()) {
                 (claim.at, claim.origin) = (new.seq, new.origin);
             }
         } else {
             claims.push(Ready {
                 pr: about.pr,
-                at: m.place.seq,
-                origin: Some(origin),
+                at: new.seq,
+                origin: new.origin,
                 topic,
             });
         }

@@ -267,6 +267,11 @@ impl Passes {
     }
 }
 
+/// Whether the pass that this place starts is saved, or a later one.
+pub(super) async fn began(hub: &dyn Hub, repo: &str, place: u64) -> Result<bool> {
+    Ok(Passes::read(hub, repo).await?.0.covers(place))
+}
+
 impl Pass {
     fn note(&self, repo: &str) -> Draft {
         let mut body = json!({"cause":self.cause});

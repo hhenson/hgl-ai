@@ -1422,7 +1422,7 @@ mod reconcile;
 #[path = "landing_restored.rs"]
 pub(super) mod restored;
 #[path = "landing_silence.rs"]
-mod silence;
+pub(super) mod silence;
 #[path = "landing_train.rs"]
 mod train;
 #[path = "landing_unrun.rs"]

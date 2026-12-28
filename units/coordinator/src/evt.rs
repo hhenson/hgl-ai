@@ -150,6 +150,14 @@ pub(crate) struct At {
 }
 
 impl At {
+    /// The place of this event.
+    pub async fn read(hub: &dyn Hub, m: &Message) -> Result<Self> {
+        Ok(Self {
+            seq: m.place.seq,
+            origin: Some(Origin::read(hub, m).await?),
+        })
+    }
+
     /// The order by origin alone.
     pub fn origins(&self, other: &Self) -> Ordering {
         match (&self.origin, &other.origin) {

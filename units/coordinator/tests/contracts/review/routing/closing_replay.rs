@@ -612,3 +612,110 @@ async fn an_old_pr_that_landed_does_not_come_back() {
     assert!(row.choice.is_err());
     assert!(answering.findings().is_empty());
 }
+
+/// A step keeps the life that it was made in, and one that an earlier version saved
+/// names none, whatever the row says by the next try (#5250).
+#[tokio::test]
+async fn a_land_ask_goes_out_again_with_the_life_that_its_step_saved() {
+    use super::super::landing::{
+        asked as landings, give,
+        silence::{tries, unheard},
+    };
+    for marked in [true, false] {
+        let (mut p, unit, ctx, _) = setup_route(14, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        let events = same_pr(&p, closure(), true);
+        fold(&p, &events[6]).await;
+        for m in &events {
+            give(&ctx, m).await;
+        }
+        let life = events[2].place.seq;
+        drop(answering);
+        // The lander is not running.
+        let clean = receipt(&asks(&p)[0], 200, NEON, "clean");
+        unheard(&p, &ctx, &clean).await;
+        assert_eq!(landings(&p)[0].body, json!({"life":life}));
+        revise(&p, "coordinator", "doc.coordinator.pool", |d| {
+            d["row"]["closing"]["started"] = json!(life - 1);
+            if !marked {
+                let land = &mut d["row"]["routing"]["land"];
+                land["request"] = json!("older-ask");
+                land.as_object_mut().unwrap().remove("life");
+            }
+        })
+        .await;
+        for seq in [201, 202] {
+            p.clock.advance(chrono::Duration::seconds(300));
+            unheard(&p, &ctx, &changed(seq)).await;
+        }
+        let ids = tries(&p);
+        assert_eq!(ids.len(), 3, "{marked}");
+        assert_eq!(ids[1], ids[2], "{marked}");
+        assert_eq!(ids[0] == ids[1], marked);
+        let last = landings(&p).pop().unwrap();
+        assert_eq!(last.env.id, ids[2], "{marked}");
+        let body = if marked {
+            json!({"life":life})
+        } else {
+            json!({})
+        };
+        assert_eq!(last.body, body, "{marked}");
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+/// EVT is made again between the end and the opening, whose places are then below
+/// those of the end or the same (#6238).
+#[tokio::test]
+async fn an_opening_in_a_later_evt_starts_a_lifetime_whatever_its_place() {
+    use super::super::landing::restored::{remake, unmark};
+    for (at, marked) in [(20, true), (60, true), (20, false), (60, false)] {
+        let why = format!("{at} {marked}");
+        let (p, _, ctx, _) = setup_route(19, true, false).await;
+        // The PR closes at the place where it opens again.
+        play(&ctx, &pull(at + 2, 40, "pull-request-closed")).await;
+        play(&ctx, &issue(60, "issue-closed")).await;
+        assert!(ended(&ctx).await, "{why}");
+        if !marked {
+            unmark(&ctx).await;
+        }
+        remake(&p);
+        play(&ctx, &issue(at, "issue-opened")).await;
+        assert!(!ended(&ctx).await, "{why}");
+        labels(&p, &ctx, at + 1, "demo", 12, "sensitive").await;
+        play(&ctx, &pr(at + 2, "opened-with-files", HEAD, Some(12))).await;
+        assert_eq!(one(&ctx).await.pr, Some(40), "{why}");
+        // In one EVT the place alone still tells: an older closure ends nothing.
+        play(&ctx, &pull(at + 4, 40, "pull-request-closed")).await;
+        play(&ctx, &issue(at - 1, "issue-closed")).await;
+        assert!(!ended(&ctx).await, "{why}");
+        play(&ctx, &issue(at + 5, "issue-closed")).await;
+        assert!(ended(&ctx).await, "{why}");
+        assert_eq!(decisions(&p, "closed").len(), 1, "{why}");
+    }
+}
+
+/// The landing is of an earlier EVT than the PR's new opening, at a higher place or
+/// at the same one.
+#[tokio::test]
+async fn a_kept_landing_of_an_earlier_evt_does_not_land_a_pr_that_opened_since() {
+    use super::super::landing::restored::{remake, unmark};
+    for (at, marked) in [(80, true), (32, true), (80, false), (32, false)] {
+        let why = format!("{at} {marked}");
+        let (p, _, ctx, _) = setup_route(19, true, false).await;
+        play(&ctx, &pull(20, 40, "pull-request-closed")).await;
+        play(&ctx, &issue(21, "issue-closed")).await;
+        play(&ctx, &issue(30, "issue-opened")).await;
+        play(&ctx, &landed(at, Some(12), Some(40))).await;
+        assert!(!ended(&ctx).await, "{why}");
+        if !marked {
+            unmark(&ctx).await;
+        }
+        remake(&p);
+        play(&ctx, &pr(32, "opened-with-files", HEAD, Some(12))).await;
+        assert!(!ended(&ctx).await, "{why}");
+        play(&ctx, &landed(33, Some(12), Some(40))).await;
+        assert!(ended(&ctx).await, "{why}");
+        assert_eq!(decisions(&p, "landed")[0].body["trigger"], 33, "{why}");
+    }
+}

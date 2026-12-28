@@ -206,7 +206,9 @@ list while the bind of its earlier lifetime has no answer to its void.
 
 Each bind of a task whose issue was opened again after its end has `life`, the
 EVT place of that opening, also for a worker first bound after it (#4450). The
-tree unit refuses the task's place to an earlier life. A void has none.
+tree unit refuses the task's place to an earlier life. A void has none. A land ask
+has the `life` that its step was saved with, on each try (#5250). A step from before
+that names none.
 
 A host in that list takes no new task, so a silent bridge does not fill N. If no
 other account can take the task, its `park` says so with the word `hold`. Only
@@ -751,9 +753,12 @@ Receipts must match the sent request and its historical binding. Compare
 the fixed envelope without the event ID and the complete body for
 checkout conflicts before applying local binding checks. Bound the
 evidence shown in round notes (`round_evidence_bytes`). Only
-the original receipt supplies its effort. Effort-constrained selection
-requires a bound seat event corroborated by bridge history. A fresh binding
-cannot satisfy an effort constraint until #2948. Runtime selectors wait
+the original receipt supplies its effort. A binding has the effort of the offer
+that it was picked by, and keeps it when the offer changes (#6188). So a fresh one
+can meet a stage that asks for an effort. The bind request and its decision state
+it. No note goes out before the worker's document shows that binding with that
+effort. A seat event that states another effort for it, or none, leaves it out. A
+binding without one needs a seat event that states it. Runtime selectors wait
 for runtime evidence that receipt readers can authenticate.
 
 A landing closes its task only when its body holds against
@@ -1434,7 +1439,9 @@ that a request, a send-back or a landing step rests on, the first place of each
 land ask, an operator's drop and an answer that ended an ask (#6119). A refusal
 or a review of an earlier EVT says nothing of a visit that began in a later one.
 The judge of a review knows no EVT. It gets the places as they are while all are
-of one EVT, and else numbers in the same order. What the forge said of a pull
+of one EVT, and else numbers in the same order. The start and the end of a lifetime,
+the openings of its issue and pull requests, and a landing that is kept for one of
+them are ordered so too (#6238). What the forge said of a pull
 request is folded in that order too, and an event keeps its own entry where one of
 a later EVT has the same place.
 

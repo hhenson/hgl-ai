@@ -56,6 +56,17 @@ pub struct Binding {
     pub account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// That of the offer it was picked by. Nothing is inferred for one without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+impl Binding {
+    /// Whether both are of one login and model, whatever their numbers and
+    /// efforts.
+    fn same_place(&self, other: &Self) -> bool {
+        self.host == other.host && self.account == other.account && self.model == other.model
+    }
 }
 
 #[derive(Default, Debug, Deserialize)]
@@ -167,6 +178,7 @@ pub struct Row {
 pub struct Offer {
     pub model: String,
     pub accounts: Vec<String>,
+    pub effort: Option<String>,
 }
 
 #[derive(Default, Debug, Deserialize)]
@@ -612,6 +624,7 @@ impl Pool<'_> {
                     host: host.clone(),
                     account: None,
                     model: None,
+                    effort: None,
                 },
                 aside: Vec::new(),
                 continuity: 0,
@@ -693,6 +706,11 @@ impl Pool<'_> {
                             last.map_or(number, |b| b.number)
                         } else {
                             number
+                        },
+                        // A binding in force keeps its own, whatever is offered now.
+                        effort: match last {
+                            Some(old) if request == Request::Bind => old.effort.clone(),
+                            _ => offer.effort.clone(),
                         },
                     };
                     let mut aside = Vec::new();
@@ -861,11 +879,17 @@ impl Pool<'_> {
         } else {
             Request::Bind
         };
-        let kept = |b: Binding| match current {
-            Some(old) if old.model == b.model && old.account == b.account && old.host == b.host => {
-                old.clone()
+        // The worker's binding goes before a new one of the same place, which
+        // counts only if it is offered at another effort.
+        let mut fit = |b: Binding| -> Result<Binding, String> {
+            if let Some(old) = current.filter(|old| old.same_place(&b)) {
+                match eligible(old) {
+                    Ok(()) => return Ok(old.clone()),
+                    Err(why) if old.effort == b.effort => return Err(why),
+                    Err(_) => (),
+                }
             }
-            _ => b,
+            eligible(&b).map(|()| b)
         };
         let mut local_allowance = false;
         let mut stage_eligible = BTreeSet::new();
@@ -873,9 +897,9 @@ impl Pool<'_> {
             .recommend_filtered(w, class, request, None, |options, passed| {
                 let mut skipped = BTreeSet::new();
                 let mut fits = Vec::new();
-                for b in options.into_iter().map(kept) {
-                    match eligible(&b) {
-                        Ok(()) => {
+                for b in options {
+                    match fit(b) {
+                        Ok(b) => {
                             if let (Some(account), Some(model)) = (&b.account, &b.model) {
                                 stage_eligible.insert(Offered {
                                     account: account.clone(),
@@ -894,9 +918,8 @@ impl Pool<'_> {
                     let Some(b) = p.binding.clone() else {
                         continue;
                     };
-                    let b = kept(b);
-                    match eligible(&b) {
-                        Ok(()) => {
+                    match fit(b) {
+                        Ok(b) => {
                             if p.why.word() == Some(crate::For::Allowance) {
                                 local_allowance = true;
                             }
@@ -1632,6 +1655,7 @@ impl Pool<'_> {
                             host: account.host.clone(),
                             account: Some(login.clone()),
                             model: Some(offer.model.clone()),
+                            effort: offer.effort.clone(),
                         });
                     }
                 }

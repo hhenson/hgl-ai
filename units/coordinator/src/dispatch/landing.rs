@@ -36,6 +36,11 @@ pub(super) struct Land {
     // second id beside it could undo a drop. So it changes only once the
     // lander says that it did not take it and to ask again.
     request: String,
+    // The task's life when the step was made. The kit refuses a request that
+    // comes again with another body, so the step keeps it. None in the first
+    // life, and in a step that an earlier version saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    life: Option<u64>,
     // The request that made the lander's entry, once that is seen. An ask
     // for a listed head changes the entry and keeps its first request.
     entry: Option<String>,
@@ -734,7 +739,11 @@ impl Land {
     }
 
     fn ask(&self, t: &Task) -> Draft {
-        Draft::new("req.lander.land", json!({}))
+        let mut body = json!({});
+        if let Some(life) = self.life {
+            body["life"] = json!(life);
+        }
+        Draft::new("req.lander.land", body)
             .id(&self.request)
             .about(About {
                 step: Some(self.id.clone()),
@@ -1109,6 +1118,7 @@ impl Handling<'_> {
             reason: format!("Ready at {}, tier {}", c.ready_at, c.assessment.tier),
             supersedes,
             request: new_id(),
+            life: row.life(),
             entry: None,
             entry_seen: None,
             prior: same

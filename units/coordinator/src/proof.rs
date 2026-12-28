@@ -877,29 +877,36 @@ impl Proofs {
         }
         let observation = history.and_then(|history| {
             let b = history.current.as_ref()?;
-            if history.cleared
-                || history.observed != Some(b.number)
-                || v["state"] != "bound"
-                || v["role"] != "reviewer"
-                || v["seat"] != worker.parts()
-                || m.env.sender.strip_prefix("bridge.") != Some(&b.host)
-                || v["host"] != b.host
-                || v["account"] != json!(b.account)
-                || v["model"] != json!(b.model)
-                || serde_json::from_value::<Binding>(v["binding"].clone())
-                    .ok()
-                    .as_ref()
-                    != Some(b)
-            {
+            if history.cleared || history.observed != Some(b.number) || v["state"] != "bound" {
                 return None;
             }
-            let family = v["family"].as_str()?;
-            let effort = v["effort"].as_str()?;
+            // The event states the effort beside the binding, not in it.
+            let named = serde_json::from_value::<Binding>(v["binding"].clone());
+            let named = named.map(|named| Binding {
+                effort: b.effort.clone(),
+                ..named
+            });
+            let family = v["family"].as_str();
+            let effort = v["effort"].as_str();
+            let agrees = v["role"] == "reviewer"
+                && v["seat"] == worker.parts()
+                && m.env.sender.strip_prefix("bridge.") == Some(&b.host)
+                && v["host"] == b.host
+                && v["account"] == json!(b.account)
+                && v["model"] == json!(b.model)
+                && named.is_ok_and(|named| named == *b)
+                && family.is_some()
+                && effort.is_some();
+            // Of a binding with an effort, a word that lacks it or says
+            // something else counts against what its document says.
+            if !agrees && b.effort.is_none() {
+                return None;
+            }
             Some(SeatEffort {
                 binding: b.clone(),
-                family: family.into(),
-                effort: effort.into(),
-                conflict: false,
+                family: family.unwrap_or_default().into(),
+                effort: effort.unwrap_or_default().into(),
+                conflict: !agrees || (b.effort.is_some() && b.effort.as_deref() != effort),
             })
         });
         let record = self.observed.entry(worker.role.clone()).or_default();
@@ -909,7 +916,7 @@ impl Proofs {
             && let Some(new) = &observation
             && old.binding == new.binding
         {
-            old.conflict |= old.effort != new.effort || old.family != new.family;
+            old.conflict |= new.conflict || old.effort != new.effort || old.family != new.family;
         }
         if record.at < m.place.seq {
             record.at = m.place.seq;
@@ -925,6 +932,10 @@ impl Proofs {
         }
     }
 
+    /// The effort that a review by this binding would run at. One that is only
+    /// proposed has that of its offer, and one in force that of its document,
+    /// unless an event of its bridge says otherwise. The review itself counts by
+    /// what its receipt says.
     pub fn effort(
         &self,
         w: &Worker,
@@ -932,19 +943,25 @@ impl Proofs {
         family: &str,
         snapshot: &crate::Snapshot,
     ) -> Fact<String> {
+        let unknown = || Fact::Unknown("no matching current bridge seat effort".into());
+        let history = snapshot.workers.get(w).filter(|h| !h.cleared);
+        let bound =
+            history.is_some_and(|h| h.current.as_ref() == Some(b) && h.observed == Some(b.number));
         if let Some(record) = self.observed.get(&w.role)
-            && record.available
-            && let Some(e) = &record.evidence
-            && !e.conflict
-            && &e.binding == b
-            && e.family == family
-            && snapshot.workers.get(w).is_some_and(|h| {
-                !h.cleared && h.observed == Some(b.number) && h.current.as_ref() == Some(b)
-            })
+            && let Some(e) = record.evidence.as_ref().filter(|e| &e.binding == b)
         {
-            Fact::Known(e.effort.clone())
-        } else {
-            Fact::Unknown("no matching current bridge seat effort".into())
+            if e.conflict || e.family != family {
+                return unknown();
+            }
+            if record.available && bound {
+                return Fact::Known(e.effort.clone());
+            }
+        }
+        // A number that is written is of this binding only if it is in force.
+        let taken = history.is_some_and(|h| h.written.contains_key(&b.number));
+        match &b.effort {
+            Some(effort) if bound || !taken => Fact::Known(effort.clone()),
+            _ => unknown(),
         }
     }
 

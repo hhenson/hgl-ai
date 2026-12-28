@@ -232,8 +232,7 @@ async fn report(
                     job.source,
                     job.unit.as_deref().unwrap_or_default()
                 ));
-            let known = state.newest.as_ref().map(|p| p.due);
-            let seen = job.seen(hub, known, at).await.map_err(|_| ());
+            let seen = job.seen(hub, &state, at).await.map_err(|_| ());
             let (state, action) = late::decide(state, seen, at, &set);
             let problem = if conflict {
                 Some("rule")
@@ -499,9 +498,13 @@ impl Monitor {
                     {
                         continue;
                     }
+                    // A refusal also writes the task document, so its time
+                    // counts only at first.
+                    let since = before.unwrap_or(state.created.timestamp());
                     if offered {
-                        // An offer under way is no progress until it binds.
-                        if let Some(since) = before.filter(|_| !paused && !held) {
+                        // An offer under way is no progress until it binds. It
+                        // can be refused, so the time counts from here on.
+                        if !paused && !held {
                             idle.insert(task.clone(), since);
                             if ledger.is_open(&progress_alert) {
                                 causes.insert(progress_alert.clone());
@@ -520,9 +523,6 @@ impl Monitor {
                         let repo = row.repo_full.then(|| row.task.repo.clone());
                         causes.insert(alerts::Alert::Capacity { repo });
                     } else if row.parked.is_none() {
-                        // A refusal also writes the task document, so its
-                        // time counts only at first.
-                        let since = before.unwrap_or(state.created.timestamp());
                         idle.insert(task.clone(), since);
                         if now.timestamp().saturating_sub(since).max(0) as u64 >= progress {
                             causes.insert(progress_alert.clone());

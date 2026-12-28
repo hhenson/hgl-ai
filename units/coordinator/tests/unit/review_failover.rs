@@ -459,6 +459,7 @@ fn offer_roles(f: &mut Fixture, class: Complexity, role: usize, accounts: &[usiz
             .map(|&i| Offer {
                 model: model.into(),
                 accounts: vec![HOSTS[i].into()],
+                effort: None,
             })
             .collect(),
     });

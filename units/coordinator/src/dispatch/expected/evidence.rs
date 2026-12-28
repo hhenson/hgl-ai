@@ -1,6 +1,6 @@
 //! The newest automatic ticks and the passes that they started.
 use super::{
-    late::{Pass, Seen},
+    late::{Pass, Seen, State},
     *,
 };
 use crate::schema::accepts;
@@ -91,8 +91,8 @@ pub(in crate::dispatch) async fn observe(hub: &dyn Hub, m: &Message) -> Result<(
 struct Daily {
     /// The automatic tick that began the last one: its place, schedule and slot.
     began: Option<(u64, String, i64)>,
-    /// By schedule, the newest pass that counts. A schedule is listed once a
-    /// pass of it began.
+    /// By schedule, the newest pass that counts. A schedule is listed just
+    /// before a pass of it begins.
     newest: BTreeMap<String, Option<Pass>>,
 }
 
@@ -144,8 +144,10 @@ pub(in crate::dispatch) async fn ended(
 }
 
 impl Job {
-    /// The newest pass that counts, if it is newer than the one known.
-    pub(super) async fn seen(&self, hub: &dyn Hub, known: Option<i64>, now: i64) -> Result<Seen> {
+    /// The newest pass that counts, if it is newer than the one known, and
+    /// whether any began.
+    pub(super) async fn seen(&self, hub: &dyn Hub, state: &State, now: i64) -> Result<Seen> {
+        let known = state.newest.as_ref().map(|p| p.due);
         let Ticks { ticks } = match hub.doc_get(&ticks_key(&self.schedule)?).await? {
             Some(d) => crate::evidence::decode(hub, d.value).await?,
             None => Ticks::default(),
@@ -155,13 +157,17 @@ impl Job {
             ..Seen::default()
         };
         if self.source == "triage" {
-            let newest = daily(hub, &self.repo)
-                .await?
-                .0
-                .newest
-                .remove(&self.schedule);
-            seen.started = newest.is_some();
-            seen.newest = newest.flatten();
+            let (mut daily, _) = daily(hub, &self.repo).await?;
+            let listed = daily.newest.remove(&self.schedule);
+            // A stop can leave the schedule listed with no pass of its tick.
+            let began = match &daily.began {
+                Some((place, schedule, _)) if *schedule == self.schedule => {
+                    triage::began(hub, &self.repo, *place).await?
+                }
+                _ => true,
+            };
+            seen.started = listed.as_ref().is_some_and(|p| p.is_some() || began);
+            seen.newest = listed.flatten();
             return Ok(seen);
         }
         let unit = self.unit.as_deref().context("missing daily unit")?;
@@ -194,6 +200,20 @@ impl Job {
                     count: serde_json::from_value(end["count"].clone())?,
                 });
                 break;
+            }
+        }
+        if !seen.started && !state.started && !ticks.is_empty() {
+            // The tick of an older pass is not kept, but the pass is.
+            let prefix = format!("{prefix}.");
+            for key in hub.doc_keys(&prefix).await? {
+                let pass = read(hub, &key).await?;
+                if pass["repo"] == self.repo
+                    && pass["tick"].as_str() == key.strip_prefix(&prefix)
+                    && accepts("work-pass.v1", &pass)
+                {
+                    seen.started = true;
+                    break;
+                }
             }
         }
         Ok(seen)
