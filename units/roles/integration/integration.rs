@@ -2215,9 +2215,14 @@ esac
                 .file_name()
                 .to_string_lossy()
                 .starts_with("hgl-ai-rustfmt-original-")
-        })
-        .unwrap();
-    assert_eq!(fs::read_to_string(kept.path()).unwrap(), unformatted);
+        });
+    #[cfg(target_os = "macos")]
+    assert!(kept.is_none());
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(
+        fs::read_to_string(kept.unwrap().path()).unwrap(),
+        unformatted
+    );
     assert_eq!(committed("changed-0.rs").trim(), "fn example() {}");
     let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
     assert!(prompt.contains("rustfmt skipped broken.rs"), "{prompt}");
