@@ -1138,8 +1138,12 @@ pub(super) mod home {
 
     impl Home {
         pub fn new(dirs: &str) -> Result<Self> {
-            // As in a task's directory (hgl-ai#6570).
-            let dir = OwnedDir::new("repo#1-mac")?;
+            Self::within("mac", dirs)
+        }
+
+        /// One in a directory whose name starts with `prefix`.
+        pub fn within(prefix: &str, dirs: &str) -> Result<Self> {
+            let dir = OwnedDir::new(prefix)?;
             let parent = dir.path().canonicalize()?;
             fs::set_permissions(&parent, fs::Permissions::from_mode(0o700))?;
             let path = parent.join("role");

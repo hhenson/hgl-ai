@@ -455,7 +455,8 @@ mod tests {
 
     #[test]
     fn each_missing_tool_is_named_with_what_to_do() -> Result<()> {
-        let home = Home::new(BUILD_DIRS)?;
+        // As in a task's directory (hgl-ai#6570).
+        let home = Home::within("repo#1-mac", BUILD_DIRS)?;
         let host = home.open()?;
         let own = given("tools=['cargo','cargo-clippy','hgl-one','hgl-two']")?;
         let line = || tools(&crate::sys::DryRun, &host, &own).line();
