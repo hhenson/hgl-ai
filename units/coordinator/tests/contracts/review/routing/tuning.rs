@@ -440,6 +440,27 @@ async fn ready_only_ranks_the_builders_current_candidates() {
         Message::decode(&serde_json::to_vec(&input).unwrap(), Place::new("REQ", 1)).unwrap();
     let chosen = async |req: &Message| d.request(&ctx, req).await.value.unwrap();
     assert_eq!(chosen(&req).await["host"], "host-b");
+    for missing in ["about", "repo", "issue", "head"] {
+        let mut incomplete = input.clone();
+        let parent = if missing == "about" {
+            &mut incomplete["env"]
+        } else {
+            &mut incomplete["env"]["about"]
+        };
+        parent.as_object_mut().unwrap().remove(missing).unwrap();
+        let incomplete = Message::decode(
+            &serde_json::to_vec(&incomplete).unwrap(),
+            Place::new("REQ", 1),
+        )
+        .unwrap();
+        let reply = d.request(&ctx, &incomplete).await;
+        assert_eq!(
+            reply.state,
+            hgl_ai_kit::way::State::Refused,
+            "missing {missing}"
+        );
+        assert!(reply.reason.is_some());
+    }
     req.body["platform"] = json!("linux");
     assert_eq!(chosen(&req).await["host"], "host-c");
     req.body.as_object_mut().unwrap().remove("platform");
@@ -461,4 +482,43 @@ async fn ready_only_ranks_the_builders_current_candidates() {
     req.body = input["body"].clone();
     req.env.sender = "bridge.host-c".into();
     assert!(d.request(&ctx, &req).await.value.is_none());
+}
+
+#[tokio::test]
+async fn why_limits_build_reads_independently_of_event_history() {
+    let (p, _, ctx, _) = setup().await;
+    caught_up(&p, 1).await;
+    let task = hgl_ai_coordinator::Task {
+        repo: "demo".into(),
+        issue: 12,
+    };
+    let builder = p.connect("builder.host-b");
+    let mut build = example("builder/doc.builder.build.v2.examples/ok/ready-placed.json");
+    build["notify_parts"]["issue"] = json!(task.issue);
+    build["asked"]["request"]["env"]["about"]["issue"] = json!(task.issue);
+    build["asked"]["request"]["env"]["seat_parts"]["issue"] = json!(task.issue);
+    build["asked"]["request"]["body"]["issue"] = json!(task.issue);
+    for n in 0..8 {
+        let id = format!("20261228-051000-{n:06x}");
+        build["id"] = json!(id);
+        build["asked"]["request"]["env"]["id"] = json!(format!("ask-{n}"));
+        build["asked"]["request"]["body"]["id"] = json!(id);
+        builder
+            .doc_create(&format!("doc.builder.build.{id}"), build.clone())
+            .await
+            .unwrap();
+    }
+    for (history_reads, document_reads) in [(64, 1), (1, 3)] {
+        let tuning = Tuning {
+            history_reads,
+            document_reads,
+            ..Tuning::default()
+        };
+        let hub = Altered::new(&ctx);
+        let (done, _) = hgl_ai_coordinator::why::why(&hub, &task, &tuning)
+            .await
+            .unwrap();
+        assert_eq!(done.value["ready_placements"].as_array().unwrap().len(), 8);
+        assert_eq!(*hub.gets.lock().unwrap(), (0, document_reads));
+    }
 }

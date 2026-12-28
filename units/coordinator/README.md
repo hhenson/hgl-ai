@@ -595,7 +595,8 @@ It prefers hosts with room in both queues, then ranks by the higher of the
 two projected loads relative to capacity and OS weight. It still chooses
 an eligible host when all are busy. A named OS limits the choice.
 
-Only a builder may ask `req.coordinator.ready-placement`. At equal pressure
+Only a builder may ask `req.coordinator.ready-placement`. Its `env.about`
+must name the repository, issue and head. At equal pressure
 prefer fewer waiting jobs, then the author's host, then host name. The
 reply gives the host and reason. It reserves no places. The builder checks
 eligibility again before applying a choice.
@@ -1817,8 +1818,8 @@ it writes nothing. A task is its issue: the PR is shown apart from it.
 
 For each Ready build with a recorded placement, `why` also shows its ID,
 current host and reason. It reads these together from the builder's record
-so that a takeover supersedes the original choice. Looking up placements
-reads the retained build records with the same bound on concurrent reads.
+so that a takeover supersedes the original choice. The command limits
+concurrent build reads by `document_reads` and EVT reads by `history_reads`.
 
 Two kinds of decision record the rules' revision, as `rules rN:` before the
 reason: the orders of review routing (review, signoff, send-back, escalation

@@ -2,7 +2,7 @@
 //! `route list` and `route show`: a task's decisions as they were published.
 //! It reads and never writes. Rules, tasks and seats are not read, so nothing
 //! here can judge a decision again.
-use crate::{Task, redact::line, timeline};
+use crate::{Task, Tuning, redact::line, timeline};
 use anyhow::{Context, Result, bail, ensure};
 use futures::StreamExt;
 use hgl_ai_kit::{
@@ -293,10 +293,9 @@ async fn ready_placements(hub: &dyn Hub, task: &Task, reads: usize) -> Result<Ve
     Ok(rows)
 }
 
-/// The result, and a line for each decision that it could not show. It asks for
-/// this many EVT places at once.
-pub async fn why(hub: &dyn Hub, task: &Task, reads: usize) -> Result<(Done, Vec<String>)> {
-    let Record { decisions, beside } = record(hub, task, reads).await?;
+/// The result, and a line for each decision that it could not show.
+pub async fn why(hub: &dyn Hub, task: &Task, tuning: &Tuning) -> Result<(Done, Vec<String>)> {
+    let Record { decisions, beside } = record(hub, task, tuning.history_reads).await?;
     let blocked = blocked(hub, task).await?;
     let mut out = format!(
         "{}#{}: {} decision(s)\n",
@@ -326,7 +325,7 @@ pub async fn why(hub: &dyn Hub, task: &Task, reads: usize) -> Result<(Done, Vec<
     // No task is taken from a seat in v3: doc.bridge.seat.v2 replaced the
     // document that held a release, and has none.
     let mut value = json!({"task":task,"decisions":decisions,"taken":[],"blocked":blocked});
-    let placements = ready_placements(hub, task, reads).await?;
+    let placements = ready_placements(hub, task, tuning.document_reads).await?;
     if !placements.is_empty() {
         for row in &placements {
             writeln!(

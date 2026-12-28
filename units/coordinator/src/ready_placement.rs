@@ -125,6 +125,14 @@ pub(crate) fn answer(req: &Message, tuning: Tuning) -> Reply {
     {
         return Reply::refused("Ready placement is for the builder");
     }
+    if !req
+        .env
+        .about
+        .as_ref()
+        .is_some_and(|about| about.repo.is_some() && about.issue.is_some() && about.head.is_some())
+    {
+        return Reply::refused("Ready placement requires a repository, issue and head");
+    }
     if !schema::accepts("req.coordinator.ready-placement.v1", &req.body) {
         return Reply::refused("invalid Ready placement input");
     }

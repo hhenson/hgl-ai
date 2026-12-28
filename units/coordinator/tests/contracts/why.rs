@@ -33,8 +33,9 @@ impl command::Command for Why {
             }
             .into());
         }
-        let read = why::why(self.hub.as_ref(), &task, 64);
-        let (done, beside) = self.runtime.block_on(read)?;
+        let (done, beside) =
+            self.runtime
+                .block_on(why::why(self.hub.as_ref(), &task, &Default::default()))?;
         self.beside.replace(beside);
         Ok(done)
     }
