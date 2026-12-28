@@ -34,11 +34,13 @@ async fn ended_with(h: &dyn Hub, seq: u64, builds: Value) -> Value {
     end["builds"] = builds;
     end
 }
-/// The build `r`, to which tree gave the first opening of its task's place.
+/// The build `r`, asked for at the start of EVT, to which tree gave the first opening of its
+/// task's place.
 async fn placed(h: &dyn Hub, mut r: Value) -> Value {
     let evt = h.stream_state("evt.coordinator.decision").await.unwrap();
     let host = r["host"].as_str().unwrap().to_owned();
     r["openings"][host] = json!({"id":"first","evt":evt.created,"seen":0});
+    r["admitted"] = json!({"evt":evt.created,"seen":0});
     r
 }
 /// A build of the task that had its place on `host`, and ended.
@@ -78,7 +80,7 @@ async fn decided(
         let (kind, about, body) = match action {
             "landed" => (
                 "evt.lander.landed",
-                json!({"repo":repo,"issue":issue}),
+                json!({"repo":repo,"issue":issue,"pr":40,"head":"a".repeat(40)}),
                 json!({}),
             ),
             _ => (
@@ -92,9 +94,17 @@ async fn decided(
         let place = memory.inject(kind, event.to_string().into_bytes());
         assert_eq!(place.seq, seq);
     }
+    let mut about = json!({"repo":repo,"issue":issue});
+    if action == "landed" {
+        let place = hgl_ai_kit::Place::new("EVT", seq);
+        let landing = h.read_at(&place).await.unwrap().unwrap();
+        let of = landing.env.about.unwrap();
+        about["pr"] = json!(of.pr);
+        about["head"] = json!(of.head);
+    }
     let event = json!({"env":{"id":format!("decision-{seq}"),"kind":"evt.coordinator.decision",
         "v":2,"time":"20261228T052000Z","sender":"coordinator",
-        "about":{"repo":repo,"issue":issue}},
+        "about":about},
         "body":{"action":action,"state":"applied","trigger":seq}});
     let place = hgl_ai_kit::Place::new("EVT", seq + 1);
     Message::decode(event.to_string().as_bytes(), place).unwrap()

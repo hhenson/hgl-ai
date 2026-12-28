@@ -2814,20 +2814,44 @@ async fn a_newer_landing_during_a_slot_wait_ends_the_old_build_before_checkout()
 /// hgl-ai#6654: tree tells the opening once, as it gives the checkout.
 #[tokio::test(start_paused = true)]
 async fn a_build_keeps_the_opening_of_its_place_and_the_end_removes_that_one() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let sound = "[[step]]\nname='lint'\nrun='true'\n";
     // Also where the checkout is good for nothing.
-    for recipe in [
-        "[[step]]\nname='lint'\nrun='true'\n",
-        "[[step]]\nname='lint'\n",
+    let broken = "[[step]]\nname='lint'\n";
+    for (recipe, lost) in [
+        (sound, false),
+        (sound, true),
+        (broken, false),
+        (broken, true),
     ] {
-        let site = Site::new(recipe).await;
-        let h = site.h.as_ref();
+        let mut site = Site::new(recipe).await;
         site.script.tree.lock().unwrap().checkout["opening"] = "first".into();
-        site.submit(FIRST).await;
-        site.ended(FIRST).await;
+        let fenced = Arc::new(AtomicBool::new(false));
+        let (lane, seen) = (site.worker.lane.clone(), fenced.clone());
+        *site.script.make.lock().unwrap() = Some(Box::new(move || {
+            seen.store(lane.is_fenced(PLACE), SeqCst);
+        }));
+        // The hub takes the first write that has the opening, and its answer is lost.
+        let left = AtomicBool::new(lost);
+        let h = faulty::Faulty::picked(&site.h, move |call, name, value| {
+            let opening = call == "put" && name == key(FIRST) && !value["openings"].is_null();
+            match opening && left.swap(false, SeqCst) {
+                true => faulty::Fault::Lost,
+                false => faulty::Fault::No,
+            }
+        });
+        let ask = site.ask(FIRST);
+        site.worker.submit(h, ask).await.unwrap();
+        let row = site.ended_after_tries(FIRST).await;
+        assert_eq!(row["status"] == "pass", recipe == sound, "{lost}: {row}");
+        assert_ne!(row["reason"], "builder restarted", "{lost}: {row}");
+        assert!(fenced.load(SeqCst));
+        assert!(!site.worker.lane.is_fenced(PLACE));
         site.worker.drained().await;
+        let h = site.h.as_ref();
         let evt = h.stream_state("evt.coordinator.decision").await.unwrap();
         let had = site.saved(FIRST).await["openings"]["host-a"].clone();
-        assert_eq!(had["id"], "first");
+        assert_eq!(had["id"], "first", "{lost}");
         assert_eq!(had["evt"], json!(evt.created));
         assert!(had["seen"].as_u64().unwrap() <= evt.last);
 

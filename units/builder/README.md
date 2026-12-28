@@ -1384,26 +1384,41 @@ was not saved, finds another opening, or its own id on record (hgl-ai#6654).
 The end is the event that the decision names in `trigger`, the landing or the forge's closure.
 The decision itself can come after the task was opened again. The builder reads that event at
 its place in EVT, so it consumes `evt.forge.issue` and `evt.forge.pr`, and does nothing when
-one comes. The task's record keeps the event's place, its time and the time at which EVT was
-made (`ended_seq`, `ended_at`, `ended_evt`). They bound each retry, that after an override too:
+one comes. The decision does not say of which EVT the place is. A landing is the right one if
+its PR and head are the decision's. A closure of a later life counts only if the task's record
+has an end before it in the same EVT. The task's record keeps the event's place, its
+time and the time at which EVT was made (`ended_seq`, `ended_at`, `ended_evt`). They bound each
+retry, that after an override too:
 
 - An opening is from before the end if EVT was not at the event's place yet, or was an earlier
   EVT, when the build recorded it.
-- The end stops and clears the builds that were asked for before it, and none since.
-- A landing and its decision belong together by the landing's place, in either order. The end
-  waits for the artifacts of its own landing, and for those of an end before it that is not
-  carried out.
-- An owed removal is dropped once EVT is another one.
+- The end stops and clears the builds that were asked for before it, and none since. Each
+  build's record keeps how far EVT was at the ask (`admitted`), as no clock but the hub's can
+  tell. A build of an earlier builder has none: it counts if its record was last written before
+  the end.
+- A landing and its decision belong together by the landing's place, in either order, also
+  where the landing names only its PR and is kept under that number (`landed_as`). The end
+  waits for the artifacts of its own landing, and for those of a landing before it that is not
+  worked off (`earlier`), also while the landing itself has not come.
+- An owed removal is dropped once EVT is another one. The builder looks at EVT again right
+  before each removal, after all waits, and until tree has answered makes no checkout for the
+  task. A bridge's own make is not held off: only tree's `in-use` guards it in that moment.
 
 Where nothing proves this, the builder removes nothing. The task's record says why (`left`),
 the log names the place, and it stays for the `tree-remove` override. That is so where:
 
-- the decision names no event, as after the operator's word, or one that EVT no longer has;
+- the decision names no event, as after the operator's word, or one that EVT no longer has or
+  that did not end the task;
+- a later life was closed, and nothing shows that it began in this EVT;
 - the end was recorded by an earlier builder and not carried out;
 - EVT was made again after the end;
-- no build has an opening on record from before the end. The build is from before tree told
-  openings, the builder stopped between tree's answer and the record, or the first build of
-  the place was still being prepared at the end.
+- the place stands in an opening that is not on record, and a build that had the place before
+  the end has none on record either. The build is from before tree told openings, the builder
+  stopped between tree's answer and the record, or the first build of the place was still being
+  prepared at the end.
+
+A record of an end by an earlier builder removes nothing, and still keeps builds of that life
+from starting again.
 
 A place that only a turn had is the bridge's to clear.
 

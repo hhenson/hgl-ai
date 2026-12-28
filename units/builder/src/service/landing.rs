@@ -72,10 +72,13 @@ fn landing(h: &dyn Hub, repo: &str, issue: u64) -> String {
 }
 
 /// Any event names EVT to the hub.
-const EVT: &str = "evt.coordinator.decision";
+pub(super) const EVT: &str = "evt.coordinator.decision";
+
+pub(super) const REMADE: &str = "EVT was made again after the end";
+const UNDATED: &str = "an earlier builder recorded the end, without the event of it";
 
 /// When EVT was made. Places of the EVT of another time do not compare with its own.
-async fn evt_made(h: &dyn Hub) -> Result<hgl_ai_kit::Time> {
+pub(super) async fn evt_made(h: &dyn Hub) -> Result<hgl_ai_kit::Time> {
     Ok(h.stream_state(EVT).await?.created)
 }
 
@@ -90,6 +93,18 @@ pub(crate) struct Ending {
     pub evt: hgl_ai_kit::Time,
     /// When the hub took it.
     pub at: hgl_ai_kit::Time,
+}
+
+/// How far EVT was when the build `r` was asked for, and when that EVT was made. A build from
+/// before builders kept this has none.
+fn admitted(r: &Value) -> Option<(hgl_ai_kit::Time, u64)> {
+    let evt = serde_json::from_value(r["admitted"]["evt"].clone()).ok()?;
+    Some((evt, r["admitted"]["seen"].as_u64()?))
+}
+
+/// The life of its task that the build `r` names.
+fn life(r: &Value) -> Option<u64> {
+    asked_body(&r["asked"])["life"].as_u64()
 }
 
 impl Ending {
@@ -109,11 +124,19 @@ impl Ending {
             "ended_by":by})
     }
 
-    /// Whether the build `r` was asked for before this end. Its stamp has whole seconds.
-    pub(super) fn ends(&self, r: &Value) -> bool {
-        let asked = r["started_at"].as_str();
-        let asked = asked.and_then(hgl_ai_kit::clock::parse_stamp);
-        asked.is_some_and(|t| t + chrono::Duration::seconds(1) <= self.at)
+    /// Whether the build of the record `doc` was asked for before this end. `None`: nothing
+    /// tells, as its builder kept only its own clock's time and has written the record since.
+    pub(super) fn ends(&self, doc: &Doc) -> Option<bool> {
+        // The hub dates both.
+        let before = || (doc.created < self.at).then_some(true);
+        self.ends_stamped(&doc.value).or_else(before)
+    }
+
+    /// The same by the build's own place in the order of EVT.
+    fn ends_stamped(&self, r: &Value) -> Option<bool> {
+        let (evt, seen) = admitted(r)?;
+        let earlier = seen < self.seq && life(r).is_none_or(|life| life < self.seq);
+        Some(evt < self.evt || evt == self.evt && earlier)
     }
 
     /// Whether the opening of a place that a build has on record was there before this end:
@@ -127,44 +150,80 @@ impl Ending {
     }
 }
 
-/// Whether `event` can have ended the task that the decision `m` tells of. `pulls`: the PRs
-/// that builds of the task name.
+/// Whether `event` is the end of the task that the decision `m` tells of. `pulls`: the PRs
+/// that builds of the task name. A PR lands once at a head, so a landing with those of the
+/// decision is the one that it means, in whichever EVT. A closure can come again.
 fn is_end(event: &Message, m: &Message, (repo, issue): (&str, u64), pulls: &BTreeSet<u64>) -> bool {
-    let Some(about) = event.env.about.as_ref() else {
+    let (Some(about), Some(told)) = (event.env.about.as_ref(), m.env.about.as_ref()) else {
         return false;
     };
     if about.repo.as_deref() != Some(repo) {
         return false;
     }
     let landed = m.body["action"] == "landed";
-    let named = m.env.about.as_ref().and_then(|about| about.pr);
-    let of_pull = about
-        .pr
-        .is_some_and(|pr| pr == issue || named == Some(pr) || pulls.contains(&pr));
     let what = event.body["kind"].as_str().unwrap_or_default();
     match event.env.kind.as_str() {
-        "evt.lander.landed" => landed && (about.issue == Some(issue) || of_pull),
+        "evt.lander.landed" => {
+            let named = about.issue.is_none_or(|named| named == issue);
+            let same = about.head.is_some() && about.head == told.head && about.pr == told.pr;
+            landed && same && named && (about.pr.is_some() || about.issue.is_some())
+        }
         "evt.forge.issue" => !landed && what == "issue-closed" && event.body["number"] == issue,
         "evt.forge.pr" => {
-            let over = [
-                "pull-request-closed",
-                "pull-request-merged",
-                "pull-request-read",
-            ];
-            !landed && over.contains(&what) && of_pull
+            let over = ["pull-request-closed", "pull-request-merged"].contains(&what);
+            let ours = |pr| pr == issue || pulls.contains(&pr);
+            !landed && over && about.pr.is_some_and(ours)
         }
         _ => false,
     }
 }
 
+/// Whether the closure `end` can be one that the decision with the id `by` does not mean. The
+/// decision gives the place of its event and not the EVT. If it was cut short and EVT was made
+/// again, another closure of the task can have that place, which ended nothing while a PR was
+/// open. That matters to a later life alone: whichever end is told, the first life is over. An
+/// end before this one in today's EVT, by the `row` of the task, settles it: each life on record
+/// is over by that end, or began after it and so in this EVT.
+fn doubtful(row: Option<&Doc>, docs: &[&Doc], end: &Ending, by: &str) -> bool {
+    let settles = |row: &Doc| {
+        // The decision itself can be on record already.
+        row.value["ended_by"] == by
+            || row.value["ended"] == true
+                && match Ending::of(&row.value) {
+                    Some(had) => had.evt == end.evt,
+                    // An earlier builder did not keep the EVT, and wrote the row in this one.
+                    None => row.created >= end.evt,
+                }
+    };
+    if row.is_some_and(settles) {
+        return false;
+    }
+    docs.iter().any(|doc| {
+        let r = &doc.value;
+        let old = admitted(r).is_some_and(|(evt, _)| evt < end.evt);
+        !old && life(r).is_some_and(|life| life < end.seq)
+    })
+}
+
+/// Whether the landing with this `body` has an artifact to build.
+fn has_artifacts(body: &Value) -> bool {
+    let mut units = body["units"].as_array().into_iter().flatten();
+    units.any(|unit| {
+        let platforms = unit["platforms"].as_array();
+        platforms.is_some_and(|all| !all.is_empty())
+            && !unit["unit"].as_str().is_some_and(crate::unit::is_area)
+    })
+}
+
 /// What the decision `m` says of the end of its task: the event that it names, read at its
-/// place, or why nothing proves when the task ended.
+/// place, with the number under which this builder keeps the artifacts of a landing, or why
+/// nothing proves when the task ended.
 async fn ending(
     h: &dyn Hub,
     m: &Message,
     task: (&str, u64),
     pulls: &BTreeSet<u64>,
-) -> Result<std::result::Result<Ending, &'static str>> {
+) -> Result<std::result::Result<(Ending, Option<u64>), &'static str>> {
     let Some(seq) = m.body["trigger"].as_u64().filter(|seq| *seq > 0) else {
         return Ok(Err("the decision names no event that ended the task"));
     };
@@ -187,7 +246,9 @@ async fn ending(
             "the event that the decision names did not end the task",
         ));
     }
-    Ok(Ok(Ending { seq, evt, at }))
+    let about = event.env.about.as_ref();
+    let number = about.and_then(|about| about.issue.or(about.pr));
+    Ok(Ok((Ending { seq, evt, at }, number)))
 }
 
 fn warn_left(place: &str, why: &str) {
@@ -202,8 +263,8 @@ fn settled(row: &Value) -> bool {
 
 /// `row` with `part`: a landing, an end, or a decision that proves no end. `None`: it says
 /// nothing new. A landing and its end belong together by their place in EVT, in either order.
-/// So the end of a later life waits for the builds of its own landing, and for those that an
-/// open end before it still waits for.
+/// So the end of a later life waits for the builds of its own landing, and for the landings
+/// before it (`earlier`) that are not worked off, also while their builds are not known.
 fn joined(mut row: Value, part: &Value) -> Result<Option<Value>> {
     let had = Ending::of(&row);
     let open = row["ended"] == true && !settled(&row);
@@ -228,35 +289,58 @@ fn joined(mut row: Value, part: &Value) -> Result<Option<Value>> {
         next["repo"] = row["repo"].clone();
         next["issue"] = row["issue"].clone();
         let mut landings = list(&row["landings"]);
-        landings.retain(|l| l["evt"] == json!(end.evt) && l["seq"].as_u64() >= Some(end.seq));
-        if next["builds"].is_null() {
-            let own = landings.iter().find(|l| l["seq"] == end.seq);
-            // An earlier builder kept the landing's half without its place.
-            let old = Some(&row).filter(|row| row["ended"].is_null());
-            if let Some(half) = own.or(old).filter(|half| half["builds"].is_array()) {
-                next["builds"] = half["builds"].clone();
-            }
+        landings.retain(|l| l["evt"] == json!(end.evt));
+        let of = |l: &Value| l["seq"].as_u64().cmp(&Some(end.seq));
+        if next["builds"].is_null()
+            && let Some(own) = landings.iter().find(|l| of(l).is_eq())
+        {
+            next["builds"] = own["builds"].clone();
         }
-        landings.retain(|l| l["seq"] != end.seq);
+        // Their own end has not come, or never does.
+        let mut earlier = landings.clone();
+        earlier.retain(|l| of(l).is_lt());
+        landings.retain(|l| of(l).is_gt());
+        if open {
+            earlier.extend(list(&row["earlier"]));
+            earlier.push(own_landing(&row));
+        } else if row["ended"].is_null() && row["builds"].is_array() {
+            // Kept by an earlier builder, of a landing other than this one.
+            earlier.push(json!({"builds":row["builds"]}));
+        }
+        earlier.retain(|l| l["builds"] != json!([]));
         if !landings.is_empty() {
             next["landings"] = landings.into();
         }
-        if open {
-            let mut earlier = list(&row["earlier"]);
-            earlier.extend(list(&row["builds"]));
-            if !earlier.is_empty() {
-                next["earlier"] = earlier.into();
-            }
+        if !earlier.is_empty() {
+            next["earlier"] = earlier.into();
         }
         row = next;
     } else {
         let (seq, evt) = (&part["landed_seq"], &part["landed_evt"]);
         let own = had.filter(|had| json!(had.evt) == *evt);
         if let Some(end) = own.filter(|end| seq.as_u64() <= Some(end.seq)) {
-            if *seq != end.seq || row["builds"].is_array() {
-                return Ok(None);
+            let builds = part["builds"].clone();
+            if *seq == end.seq {
+                if row["builds"].is_array() {
+                    return Ok(None);
+                }
+                row["builds"] = builds;
+                return Ok(Some(row));
             }
-            row["builds"] = part["builds"].clone();
+            let mut earlier = row["earlier"].as_array().cloned().unwrap_or_default();
+            match earlier
+                .iter_mut()
+                .find(|l| l["seq"] == *seq && l["evt"] == *evt)
+            {
+                Some(known) if known["builds"].is_array() => return Ok(None),
+                Some(known) => known["builds"] = builds,
+                // Its own end comes too late to have the place, which still has to wait.
+                None if open && builds != json!([]) => {
+                    earlier.push(json!({"seq":seq,"evt":evt,"builds":builds}));
+                }
+                None => return Ok(None),
+            }
+            row["earlier"] = earlier.into();
             return Ok(Some(row));
         }
         let mut landings = row["landings"].as_array().cloned().unwrap_or_default();
@@ -270,17 +354,37 @@ fn joined(mut row: Value, part: &Value) -> Result<Option<Value>> {
     Ok(Some(row))
 }
 
-/// The openings of the place that the task had on `host`, by the records `rows` of its
-/// builds: those from before `end`, the newest first, and whether a build that `end` ends
-/// had the place in one that is not proven to be so.
-pub(super) fn openings<'a>(
-    rows: impl Iterator<Item = &'a Value> + Clone,
+/// The landing whose end `row` keeps: its place, the number that its builds have, if that is
+/// not the issue's, and the builds once they are known.
+fn own_landing(row: &Value) -> Value {
+    json!({"seq":row["ended_seq"],"evt":row["ended_evt"],"landed_as":row["landed_as"],
+        "builds":row["builds"]})
+}
+
+/// The records of the builds of a task, on every host.
+pub(super) fn docs_of<'a>(
+    history: &'a hgl_ai_kit::HeldDocs,
+    repo: &str,
+    issue: u64,
+) -> Vec<&'a Doc> {
+    let docs = history.values().map(|doc| &**doc);
+    docs.filter(|doc| doc.value["repo"] == repo && task_issue(&doc.value) == Some(issue))
+        .collect()
+}
+
+/// The openings of the place that the task had on `host`, by the records `docs` of its
+/// builds: those from before `end`, the newest first, and whether a build that had the place
+/// has none of them on record. That is one of `over`, which `end` ends, or one that nothing
+/// dates.
+pub(super) fn openings(
+    docs: &[&Doc],
     host: &str,
     end: &Ending,
+    over: &BTreeSet<String>,
 ) -> (Vec<String>, bool) {
-    let mut before: Vec<_> = rows
-        .clone()
-        .map(|r| &r["openings"][host])
+    let mut before: Vec<_> = docs
+        .iter()
+        .map(|doc| &doc.value["openings"][host])
         .filter(|opening| opening["id"].is_string() && end.follows(opening))
         .collect();
     let evt = |o: &Value| serde_json::from_value::<hgl_ai_kit::Time>(o["evt"].clone()).ok();
@@ -291,12 +395,15 @@ pub(super) fn openings<'a>(
             ids.push(id.into());
         }
     }
-    let mut unproven = rows.filter(|r| end.ends(r) && r["gone"] != true);
-    let unproven = unproven.any(|r| match r["openings"][host]["id"].as_str() {
-        Some(id) => !ids.iter().any(|known| known == id),
-        None => {
-            let had_it = judged(r) || !r["taking_tree"].is_null();
-            ids.is_empty() && r["host"] == host && had_it
+    let unproven = docs.iter().any(|doc| {
+        let r = &doc.value;
+        let ended = r["id"].as_str().is_some_and(|id| over.contains(id));
+        if r["gone"] == true || !ended && end.ends(doc) == Some(false) {
+            return false;
+        }
+        match r["openings"][host]["id"].as_str() {
+            Some(id) => !ids.iter().any(|known| known == id),
+            None => r["host"] == host && (judged(r) || !r["taking_tree"].is_null()),
         }
     });
     (ids, unproven)
@@ -1108,6 +1215,7 @@ impl Worker {
                 .as_ref()
                 .map(|r| r.value.clone())
                 .unwrap_or_else(|| json!({"repo":repo,"issue":issue}));
+            let row = self.placed_half(h, row, &part).await?;
             let Some(row) = joined(row, &part)? else {
                 // The answer to the write can have been lost, with the cleanup still to do.
                 self.attempt_remove(h, &name).await;
@@ -1126,6 +1234,80 @@ impl Worker {
                 Err(e) => return Err(e.into()),
             }
         }
+    }
+
+    /// `row` with the landing's half that an earlier builder kept without its place, under that
+    /// place if it is of the landing that the end `part` names.
+    async fn placed_half(&self, h: &dyn Hub, mut row: Value, part: &Value) -> Result<Value> {
+        if row["ended"].is_null()
+            && let Some(end) = Ending::of(part)
+            && let Some(builds) = row["builds"].as_array()
+            && self.are_of_landing(h, builds, end.seq).await?
+        {
+            let half = json!({"seq":end.seq,"evt":end.evt,"builds":builds});
+            let mut landings = row["landings"].as_array().cloned().unwrap_or_default();
+            landings.push(half);
+            row["landings"] = landings.into();
+            row.as_object_mut()
+                .context("bad landing record")?
+                .remove("builds");
+        }
+        Ok(row)
+    }
+
+    /// Whether `builds` are the artifacts of the landing at the place `seq`: each has its event
+    /// on record, or it has none to build.
+    async fn are_of_landing(&self, h: &dyn Hub, builds: &[Value], seq: u64) -> Result<bool> {
+        let place = hgl_ai_kit::Place::new(hgl_ai_kit::hub::EVENTS, seq);
+        let Some(event) = h.read_at(&place).await? else {
+            return Ok(false);
+        };
+        if event.env.kind != "evt.lander.landed" || builds.is_empty() {
+            return Ok(event.env.kind == "evt.lander.landed" && !has_artifacts(&event.body));
+        }
+        for id in builds {
+            let build = h
+                .doc_get(&key(id.as_str().context("bad artifact id")?))
+                .await?;
+            if !build.is_some_and(|d| d.value["asked"]["event"]["id"] == event.env.id.as_str()) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The builds of a landing that the cleanup of the task `issue` waits for, and the number
+    /// that they have as their landing. `None`: not known yet. A landing that names only its PR
+    /// is kept under that number, whichever issue the coordinator finds it to be of.
+    async fn landing_builds(
+        &self,
+        h: &dyn Hub,
+        (repo, issue): (&str, u64),
+        l: &Value,
+    ) -> Result<Option<(u64, Vec<Value>)>> {
+        let number = l["landed_as"].as_u64().unwrap_or(issue);
+        if let Some(builds) = l["builds"].as_array() {
+            return Ok(Some((number, builds.clone())));
+        }
+        if number == issue {
+            return Ok(None);
+        }
+        let Some(kept) = h.doc_get(&landing(h, repo, number)).await? else {
+            return Ok(None);
+        };
+        let mut halves = kept.value["landings"].as_array().into_iter().flatten();
+        let half = halves.find(|half| half["seq"] == l["seq"] && half["evt"] == l["evt"]);
+        if let Some(builds) = half.and_then(|half| half["builds"].as_array()) {
+            return Ok(Some((number, builds.clone())));
+        }
+        if kept.value["ended"].is_null()
+            && let Some(builds) = kept.value["builds"].as_array()
+            && let Some(seq) = l["seq"].as_u64()
+            && self.are_of_landing(h, builds, seq).await?
+        {
+            return Ok(Some((number, builds.clone())));
+        }
+        Ok(None)
     }
 
     /// The half of a task's row that the handled landing `m` gives, with its artifact `builds`.
@@ -1150,17 +1332,27 @@ impl Worker {
         repo: &str,
         issue: u64,
     ) -> Result<Value> {
+        let row = h.doc_get(&landing(h, repo, issue)).await?;
         let history = self.history(h).await?;
-        let rows = history.values().map(|doc| &doc.value);
-        let rows = rows.filter(|r| r["repo"] == repo && task_issue(r) == Some(issue));
-        let pulls = rows
-            .filter_map(|r| r["asked"]["request"]["env"]["about"]["pr"].as_u64())
+        let docs = docs_of(&history, repo, issue);
+        let pulls = docs
+            .iter()
+            .filter_map(|doc| doc.value["asked"]["request"]["env"]["about"]["pr"].as_u64())
             .collect();
-        Ok(match ending(h, m, (repo, issue), &pulls).await? {
-            Ok(end) => {
+        let closed = m.body["action"] == "closed";
+        let end = match ending(h, m, (repo, issue), &pulls).await? {
+            Ok((end, _)) if closed && doubtful(row.as_ref(), &docs, &end, &m.env.id) => {
+                Err("nothing proves of which EVT the closure is that the decision names")
+            }
+            end => end,
+        };
+        Ok(match end {
+            Ok((end, number)) => {
                 let mut part = end.part(&m.env.id);
-                if m.body["action"] == "closed" {
+                if closed {
                     part["builds"] = json!([]);
+                } else if number != Some(issue) {
+                    part["landed_as"] = json!(number);
                 }
                 part
             }
@@ -1182,14 +1374,19 @@ impl Worker {
             return Ok(false);
         };
         let row = h.doc_get(&landing(h, field(r, "repo")?, issue)).await?;
-        let Some(end) = row.and_then(|d| Ending::of(&d.value)) else {
+        let Some(row) = row.filter(|row| row.value["ended"] == true) else {
             return Ok(false);
         };
-        if end.ends(r) {
+        let of_end = |seq| life(r).is_none_or(|life| life < seq);
+        let Some(end) = Ending::of(&row.value) else {
+            // The row of an earlier builder proves no place to be the one that ended. It still
+            // keeps the work of that life from starting again.
+            return Ok(of_end(row.value["ended_seq"].as_u64().unwrap_or(0)));
+        };
+        if end.ends_stamped(r) == Some(true) {
             return Ok(true);
         }
-        let life = asked_body(&r["asked"])["life"].as_u64();
-        Ok(life.is_none_or(|life| life < end.seq) && evt_made(h).await? == end.evt)
+        Ok(of_end(end.seq) && evt_made(h).await? == end.evt)
     }
 
     /// Resume the saved landings. A listing that fails is tried again, also at the start.
@@ -1279,16 +1476,33 @@ impl Worker {
         if settled(&row.value) {
             return Ok(());
         }
-        let Some(builds) = row.value["builds"].as_array() else {
-            return Ok(());
-        };
         let repo = field(&row.value, "repo")?;
         if row.value["ended"] != true {
             return Ok(());
         }
         let issue = row.value["issue"].as_u64().context("missing issue")?;
+        let end = Ending::of(&row.value);
+        let salvaged = row.value["salvaged"] == true;
+        let mut builds = Vec::new();
+        let own = own_landing(&row.value);
         let earlier = row.value["earlier"].as_array().into_iter().flatten();
-        for id in builds.iter().chain(earlier) {
+        for l in std::iter::once(&own).chain(earlier) {
+            let Some((number, ids)) = self.landing_builds(h, (repo, issue), l).await? else {
+                if salvaged {
+                    continue;
+                }
+                if end.is_none() {
+                    return self.leave_place(h, row, UNDATED).await;
+                }
+                // Only a landing of today's EVT can still come.
+                if l["evt"] != json!(evt_made(h).await?) {
+                    return self.leave_place(h, row, REMADE).await;
+                }
+                return Ok(());
+            };
+            builds.extend(ids.into_iter().map(|id| (number, id)));
+        }
+        for (number, id) in &builds {
             let Some(build) = h
                 .doc_get(&key(id.as_str().context("bad artifact id")?))
                 .await?
@@ -1303,8 +1517,8 @@ impl Worker {
                     .context("lost artifact claim")?;
                 ensure!(
                     claim.value["asked"] == build.value["asked"]
-                        && claim.value["landing"] == issue
-                        && build.value["landing"] == issue,
+                        && claim.value["landing"] == *number
+                        && build.value["landing"] == *number,
                     "wrong landing artifact"
                 );
             }
@@ -1330,22 +1544,20 @@ impl Worker {
                 return Ok(());
             }
         }
-        let end = Ending::of(&row.value);
-        if row.value["salvaged"] == true {
+        if salvaged {
             // The operator had the place removed. A row of an earlier builder does not say
             // which builds were over by then, so theirs stay.
             if let Some(end) = &end {
-                self.drop_task_outputs(h, repo, issue, end).await?;
+                self.drop_task_outputs(h, repo, issue, end, &BTreeSet::new())
+                    .await?;
             }
         } else {
             let Some(end) = end else {
-                let why = "an earlier builder recorded the end, without the event of it";
-                return self.leave_place(h, row, why).await;
+                return self.leave_place(h, row, UNDATED).await;
             };
             // An opening holds in one EVT.
             if evt_made(h).await? != end.evt {
-                let why = "EVT was made again after the end";
-                return self.leave_place(h, row, why).await;
+                return self.leave_place(h, row, REMADE).await;
             }
             let by = field(&row.value, "ended_by")?.to_owned();
             match self.remove(h, repo, issue, &end, by).await {

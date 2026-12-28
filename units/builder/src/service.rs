@@ -5,7 +5,7 @@ use crate::{
     admit,
     build::{BuildStatus, ReuseKind, Summary},
     exec::Cancel,
-    lane::{Lane, Prepared, field, gates::Outcome, task_issue},
+    lane::{Lane, Prepared, Removal, field, gates::Outcome, task_issue},
     request::{self, asked_body},
     turn::Turn,
 };
@@ -658,6 +658,14 @@ impl Worker {
         r["asked"] = asked;
         r
     }
+    /// [`Self::initial`] of a build that is asked for now, with how far EVT is. The end of a
+    /// task is an event, and no clock but the hub's tells which of the two came first.
+    async fn admitted(&self, h: &dyn Hub, id: &str, asked: Value) -> Result<Value> {
+        let evt = h.stream_state(landing::EVT).await?;
+        let mut r = self.initial(h, id, asked);
+        r["admitted"] = json!({"evt":evt.created,"seen":evt.last});
+        Ok(r)
+    }
     async fn submit(&self, h: Bus, r: Value) -> Result<Reply> {
         let id = field(&r, "id")?;
         crate::build::check_build_id(id)?;
@@ -822,6 +830,21 @@ impl Worker {
         ensure!(!self.fenced.is_cancelled(), "successor took over");
         d.revision = h.doc_update(&d.name, d.value.clone(), d.revision).await?;
         Ok(())
+    }
+    /// [`Self::save`], where the write counts also if only its answer was lost: the record
+    /// then says just this. Whoever takes a build over writes something else.
+    async fn save_sure(&self, h: &dyn Hub, d: &mut Doc) -> Result<()> {
+        let Err(error) = self.save(h, d).await else {
+            return Ok(());
+        };
+        if is_away(&error)
+            && let Ok(Some(now)) = h.doc_get(&d.name).await
+            && now.value == d.value
+        {
+            d.revision = now.revision;
+            return Ok(());
+        }
+        Err(error)
     }
     /// Do `step` again while the hub does not take it, as with its storage full: a build
     /// that has ended is not left `running` (hgl-ai#3940). `step` may have taken effect
@@ -988,6 +1011,7 @@ impl Worker {
             return self.put_back(h, d, waiting, claim).await;
         }
         let Some(missing) = error.downcast_ref::<MissingInput>() else {
+            self.save_openings(h, d).await;
             return Ok(error);
         };
         // The new build can end at any time. One list of the records shows it either as
@@ -996,6 +1020,7 @@ impl Worker {
         let rows = values(&history);
         let here = self.package(&rows, &d.value, &missing.unit, &missing.version);
         if here.is_none() && self.replaced_among(h, &d.value, &rows).await?.is_none() {
+            self.save_openings(h, d).await;
             return Ok(error);
         }
         self.queue_again(h, d, waiting, claim).await
@@ -1246,7 +1271,7 @@ impl Worker {
         r["planned"] = json!(job.recipe.steps.iter().map(|s| &s.name).collect::<Vec<_>>());
         let name = job.identity.key();
         r["fingerprint"] = name.clone().into();
-        self.save(h.as_ref(), &mut d).await?;
+        self.save_sure(h.as_ref(), &mut d).await?;
         let r = &mut d.value;
         // A follower holds no execution permit. In particular, it can
         // wait for a fresh build queued behind it on a single-slot lane.
@@ -1502,9 +1527,10 @@ impl Worker {
         }
         Ok(job)
     }
-    /// Keep in the build's record which opening of its task's place it was given here, and how
-    /// far EVT was by then: only an event after that can be the end of this opening. The place
-    /// of a build that ends before this is on record may be left to the operator.
+    /// Note in the build's record which opening of its task's place it was given here, and how
+    /// far EVT was by then: only an event after that can be the end of this opening. The next
+    /// write of the record saves it. The place of a build that ends before that may be left to
+    /// the operator.
     async fn note_opening(&self, h: &dyn Hub, d: &mut Doc) {
         let id = d.value["id"].as_str().unwrap_or_default().to_owned();
         let host = self.lane.cfg.host.as_str();
@@ -1515,17 +1541,37 @@ impl Worker {
         if d.value["openings"][host]["id"] == opening {
             return;
         }
-        let state = self.insist(h, &id, || async {
-            Ok(h.stream_state("evt.coordinator.decision").await?)
-        });
-        let saved = match state.await {
+        let state = self.insist(h, &id, || async { Ok(h.stream_state(landing::EVT).await?) });
+        match state.await {
             Ok(evt) => {
                 d.value["openings"][host] = json!({"id":opening,"evt":evt.created,"seen":evt.last});
-                self.save(h, d).await
             }
-            Err(error) => Err(error),
-        };
-        if let Err(error) = saved {
+            Err(error) => {
+                tracing::warn!(%id, %error, "the opening of the build's place is not known");
+            }
+        }
+    }
+    /// Save the openings of a build that ends with an error, and so writes `d` no more. An
+    /// answer that is lost does not count as a write of somebody else.
+    async fn save_openings(&self, h: &dyn Hub, d: &Doc) {
+        let (id, openings) = (
+            d.value["id"].as_str().unwrap_or_default(),
+            &d.value["openings"],
+        );
+        if openings.is_null() {
+            return;
+        }
+        let saved = self.insist(h, id, || async {
+            let mut now = get(h, id).await?;
+            if now.value["openings"] == *openings {
+                return Ok(());
+            }
+            ensure!(now.revision == d.revision, "the build has another owner");
+            now.value["openings"] = openings.clone();
+            h.doc_update(&now.name, now.value, now.revision).await?;
+            Ok(())
+        });
+        if let Err(error) = saved.await {
             tracing::warn!(%id, %error, "the opening of the build's place is not saved");
         }
     }
@@ -2105,6 +2151,7 @@ async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<()> {
     for k in [
         "taking_tree",
         "openings",
+        "admitted",
         "ready_key",
         "ready_placement",
         "work_key",
@@ -2472,7 +2519,7 @@ impl Worker {
                 ..Reply::accepted()
             });
         }
-        let mut r = self.initial(h.as_ref(), &id, old["asked"].clone());
+        let mut r = self.admitted(h.as_ref(), &id, old["asked"].clone()).await?;
         let leader = match &now {
             Some(d) if work(old) == old["id"] => d.clone(),
             _ => get(h.as_ref(), work(old)).await?,
@@ -2690,8 +2737,8 @@ impl Worker {
         r["repo"] == repo && task_issue(r) == Some(issue) && r["host"] == self.lane.cfg.host
     }
     /// Stop what `end`, told by the decision `by`, ends here of the task, and remove its place
-    /// and outputs. Why nothing was removed, if a build had the place and nothing proves that
-    /// it had it before the end.
+    /// and outputs. Why the place and the outputs stay, if nothing proves that the place is
+    /// the one that ended.
     async fn remove(
         &self,
         h: &dyn Hub,
@@ -2701,12 +2748,17 @@ impl Worker {
         by: String,
     ) -> Result<Option<&'static str>> {
         let history = self.history(h).await?;
-        for doc in history.values() {
-            let r = &doc.value;
-            if !pending(r) || !self.of_task_here(r, repo, issue) || !end.ends(r) {
+        // Before the stops: each writes the record, which can be all that dates a build.
+        let over: BTreeSet<String> = landing::docs_of(&history, repo, issue)
+            .into_iter()
+            .filter(|doc| end.ends(doc) == Some(true))
+            .filter_map(|doc| doc.value["id"].as_str().map(str::to_owned))
+            .collect();
+        for id in &over {
+            let r = &history[&key(id)].value;
+            if !pending(r) || !self.of_task_here(r, repo, issue) {
                 continue;
             }
-            let id = field(r, "id")?;
             // The caller tries again.
             ensure!(
                 !self.not_followed_yet(id),
@@ -2718,48 +2770,85 @@ impl Worker {
         let host = &self.lane.cfg.host;
         // Also of a build that has moved to another host since.
         let history = self.history(h).await?;
-        let rows = history.values().map(|doc| &doc.value);
-        let rows = rows.filter(|r| r["repo"] == repo && task_issue(r) == Some(issue));
-        let (openings, unproven) = landing::openings(rows, host, end);
+        let docs = landing::docs_of(&history, repo, issue);
+        let (openings, unproven) = landing::openings(&docs, host, end, &over);
+        drop(docs);
         drop(history);
         let place = format!("{host}={repo}={issue}");
-        let lane = self.lane.clone();
-        let gone = self
-            .on_checkout(move || {
-                for opening in &openings {
-                    if lane.remove_opening(&place, opening, &by)? {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            })
-            .await?;
-        if !gone && unproven {
-            return Ok(Some(
-                "no build has on record that the place was opened before the end",
-            ));
+        match self.remove_openings(h, place, openings, end, by).await? {
+            Removal::Void => return Ok(Some(landing::REMADE)),
+            Removal::Other if unproven => {
+                return Ok(Some(
+                    "no build has on record that the place was opened before the end",
+                ));
+            }
+            Removal::Gone | Removal::Other => {}
         }
-        self.drop_task_outputs(h, repo, issue, end).await?;
+        self.drop_task_outputs(h, repo, issue, end, &over).await?;
         Ok(None)
     }
-    /// Of the builds that `end` ends, and of none that was asked for since.
+    /// Try each of the openings until the place is gone. An opening holds within one EVT, and
+    /// the checkouts can be a long wait away, so each removal asks for EVT on its own.
+    async fn remove_openings(
+        &self,
+        h: &dyn Hub,
+        place: String,
+        openings: Vec<String>,
+        end: &landing::Ending,
+        by: String,
+    ) -> Result<Removal> {
+        let lane = self.lane.clone();
+        let (ask, mut asks) =
+            tokio::sync::mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<bool>>();
+        let removal = self.on_checkout(move || {
+            for opening in &openings {
+                // Nobody answers once the caller is gone. Then nothing is removed.
+                let holds = || {
+                    let (tell, told) = tokio::sync::oneshot::channel();
+                    ask.send(tell).ok().context("the cleanup has ended")?;
+                    told.blocking_recv().context("EVT is not known")
+                };
+                let removed = lane.remove_opening(&place, opening, &by, holds)?;
+                if removed != Removal::Other {
+                    return Ok(removed);
+                }
+            }
+            Ok(Removal::Other)
+        });
+        tokio::pin!(removal);
+        loop {
+            tokio::select! {
+                removed = &mut removal => return removed,
+                Some(tell) = asks.recv() => {
+                    let holds = landing::evt_made(h).await? == end.evt;
+                    let _ = tell.send(holds);
+                }
+            }
+        }
+    }
+    /// Of the builds that `end` ends, `over` among them, and of none that was asked for since.
     async fn drop_task_outputs(
         &self,
         h: &dyn Hub,
         repo: &str,
         issue: u64,
         end: &landing::Ending,
+        over: &BTreeSet<String>,
     ) -> Result<()> {
         let history = self.history(h).await?;
-        let rows = values(&history);
-        for r in &rows {
-            if !self.of_task_here(r, repo, issue) || !end.ends(r) {
+        for doc in history.values() {
+            let r = &doc.value;
+            if !self.of_task_here(r, repo, issue) {
                 continue;
             }
             let id = field(r, "id")?;
-            let retained = rows
-                .iter()
-                .any(|v| v["purpose"] == "artifact" && v["status"] == "pass" && work(v) == id);
+            if !over.contains(id) && end.ends(doc) != Some(true) {
+                continue;
+            }
+            let retained = history.values().any(|v| {
+                let v = &v.value;
+                v["purpose"] == "artifact" && v["status"] == "pass" && work(v) == id
+            });
             self.mark_gone(h, id, retained).await?;
         }
         Ok(())
@@ -2804,7 +2893,8 @@ impl Worker {
             "req.builder.cancel" => self.cancel_work(h.as_ref(), m).await,
             "req.builder.run" => {
                 let id = field(&m.body, "id")?;
-                let mut r = self.initial(h.as_ref(), id, json!({"request":m.to_json()}));
+                let asked = json!({"request":m.to_json()});
+                let mut r = self.admitted(h.as_ref(), id, asked).await?;
                 if h.host().is_some() {
                     if let Some(reply) = self.accept_ready(h.as_ref(), m, None).await? {
                         return Ok(reply);
@@ -2918,6 +3008,10 @@ impl Worker {
             }
             if let Some(part) = self.landing_part(h.as_ref(), m, builds).await? {
                 self.record_landing(h.as_ref(), repo, issue, part).await?;
+                if change.issue.is_none() {
+                    // The end can be on record under the issue, and wait for this.
+                    self.retry_landing.notify_one();
+                }
             }
         } else if m.env.kind == "evt.coordinator.decision"
             && b["state"] == "applied"

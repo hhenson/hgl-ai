@@ -40,7 +40,7 @@ impl Worker {
             ),
         };
         crate::build::check_build_id(&id)?;
-        let mut r = self.initial(h, &id, asked);
+        let mut r = self.admitted(h, &id, asked).await?;
         if let Some(old) = old {
             repeats(&mut r, m, old);
         }

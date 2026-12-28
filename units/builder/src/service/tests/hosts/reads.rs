@@ -42,16 +42,17 @@ async fn a_piece_and_a_log_behind_a_landing_wait_for_no_read_of_each_build() {
             .inject(&kind, serde_json::to_vec(&event).unwrap())
             .seq
     };
-    let decision = |action: &str, issue: u64, trigger: u64| {
+    let decision = |action: &str, about: Value, trigger: u64| {
         json!({"env":{"id":action,"kind":"evt.coordinator.decision","v":2,
-            "time":"20261228T052000Z","sender":"coordinator","about":{"repo":"demo","issue":issue}},
+            "time":"20261228T052000Z","sender":"coordinator","about":about},
         "body":{"trigger":trigger,"candidates":[],"state":"applied","to":null,"rule":"end",
             "action":action,"reason":"the task ended"}})
     };
 
     let began = clock.now();
     let (landing, id, _) = away::landing();
-    let issue = landing.env.about.as_ref().unwrap().issue.unwrap();
+    let about = landing.env.about.as_ref().unwrap();
+    let about = json!({"repo":"demo","issue":about.issue,"pr":about.pr,"head":about.head});
     let landed = inject(landing.to_json());
     let status = service
         .wait(|s| s.stuck.is_some() || s.handled.len() == 1)
@@ -59,7 +60,7 @@ async fn a_piece_and_a_log_behind_a_landing_wait_for_no_read_of_each_build() {
     assert_eq!(status.stuck, None);
 
     let look = memory.gate(&format!("newest:{PREFIX}"));
-    inject(decision("landed", issue, landed));
+    inject(decision("landed", about, landed));
     tokio::select! {
         () = look.reached() => {}
         s = service.wait(|s| s.stuck.is_some() || s.handled.len() == 2) => {
@@ -72,7 +73,8 @@ async fn a_piece_and_a_log_behind_a_landing_wait_for_no_read_of_each_build() {
         "time":"20261228T051959Z","sender":"forge","about":{"repo":"demo"}},
         "body":{"kind":"issue-closed","number":72,"closed_at":"2026-12-28T05:19:58Z"}}),
     );
-    inject(decision("closed", 72, closed));
+    let about = json!({"repo":"demo","issue":72});
+    inject(decision("closed", about, closed));
     let op = memory.connect("operator");
     let release = async {
         let asked = |kind: &str| memory.stored().iter().any(|m| m.subject == kind);

@@ -606,8 +606,10 @@ mod execution {
             };
             let mut event = landed(&head);
             event.place = memory.inject("evt.lander.landed", event.encode());
+            let of = event.env.about.as_ref().unwrap();
+            let about = json!({"repo":"demo","issue":1007,"pr":of.pr,"head":of.head});
             let decision = json!({"env":{"id":"decision","kind":"evt.coordinator.decision","v":2,
-                "time":"20261218T172001Z","sender":"coordinator","about":{"repo":"demo","issue":1007}},
+                "time":"20261218T172001Z","sender":"coordinator","about":about},
                 "body":{"action":"landed","state":"applied","trigger":event.place.seq,"rule":"end","to":null,"reason":"task ended","candidates":[]}});
             memory.inject(
                 "evt.coordinator.decision",
