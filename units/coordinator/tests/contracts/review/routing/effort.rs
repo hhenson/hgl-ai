@@ -46,18 +46,22 @@ async fn bound_as(
     wrote: impl Fn(&mut Value) -> bool,
 ) -> Handled {
     let d = service();
-    let (done, ()) = tokio::join!(d.handle(ctx, m), async {
-        p.hub.until(|_| !all(p, "req.bridge.bind").is_empty()).await;
-        let request = all(p, "req.bridge.bind").pop().unwrap();
-        let mut written = request.clone();
-        if wrote(&mut written.body) {
-            bridge_wrote(p, &written).await;
-        }
-        let reply = Reply::done().body(&request.env.id);
-        let bridge = p.connect("bridge.host-b");
-        bridge.answer(&request, reply).await.unwrap();
-    });
-    done
+    let handled = d.handle(ctx, m);
+    tokio::pin!(handled);
+    // One that asks for no bind ends here, and leaves no wait for it.
+    tokio::select! {
+        done = &mut handled => return done,
+        () = p.hub.until(|_| !all(p, "req.bridge.bind").is_empty()) => (),
+    }
+    let request = all(p, "req.bridge.bind").pop().unwrap();
+    let mut written = request.clone();
+    if wrote(&mut written.body) {
+        bridge_wrote(p, &written).await;
+    }
+    let reply = Reply::done().body(&request.env.id);
+    let bridge = p.connect("bridge.host-b");
+    bridge.answer(&request, reply).await.unwrap();
+    handled.await
 }
 
 fn seat_says(seq: u64, effort: Option<&str>) -> Message {
@@ -86,7 +90,7 @@ async fn a_fresh_reviewer_at_the_needed_effort_completes_the_review() {
         let (mut p, unit, ctx, m) = due(&offers).await;
         assert_eq!(bound_as(&p, &ctx, &m, |_| true).await, Handled::Done);
         let binds = all(&p, "req.bridge.bind");
-        assert_eq!(binds.len(), 1, "{model}");
+        assert_eq!(binds.len(), 1, "{model} {:?}", decisions(&p, "escalate"));
         assert_eq!(binds[0].body["model"], model);
         assert_eq!(binds[0].body["effort"], "high");
         let reviews = decisions(&p, "review");
@@ -94,6 +98,8 @@ async fn a_fresh_reviewer_at_the_needed_effort_completes_the_review() {
         assert_eq!(reviews[0].body["binding"]["effort"], "high");
         assert_eq!(asks(&p).len(), 1, "{model}");
 
+        // The clean review is followed by a request to the lander.
+        let answering = p.answer_requests(&unit).await;
         let mut bound = seat_says(40, Some("high"));
         bound.body["model"] = json!(model);
         bound.body["binding"]["model"] = json!(model);
@@ -102,6 +108,10 @@ async fn a_fresh_reviewer_at_the_needed_effort_completes_the_review() {
         play(&ctx, &changed(42)).await;
         assert_eq!(asks(&p).len(), 1, "{model}");
         assert!(decisions(&p, "escalate").is_empty(), "{model}");
+        assert_eq!(all(&p, "req.bridge.bind").len(), 1, "{model}");
+        assert_eq!(all(&p, "req.lander.land").len(), 1, "{model}");
+        assert!(answering.findings().is_empty());
+        drop(answering);
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
 }

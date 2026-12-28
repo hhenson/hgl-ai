@@ -49,6 +49,10 @@ pub(crate) const MOST_TREE: usize = 4 << 20;
 /// Largest combined batch of files read together in [GitWorkspace::texts].
 const MOST_BATCH: usize = 8 << 20;
 
+/// As many files as [GitWorkspace::texts] always reads together, whatever their sizes.
+/// What is left of [MOST_BATCH] is for the headers.
+pub(crate) const SURE_BATCH: usize = MOST_BATCH / MOST_BYTES as usize - 1;
+
 /// Safety limit on stdout of any other Git command.
 const MOST_STDOUT: usize = 64 << 20;
 
@@ -1029,6 +1033,8 @@ fn a_file_that_is_too_large_is_refused_by_its_size() {
     assert!(e.is::<crate::standing::Unmet>());
     let why = "the batch of files exceeds 8388608 bytes, and the lander reads 8388608 at most";
     assert_eq!(e.to_string(), why);
+    let sure = format!("blob {MOST_BYTES}\n").repeat(SURE_BATCH);
+    check_sizes(&sure, &many[..SURE_BATCH]).unwrap();
 }
 
 /// The answer of `cat-file --batch` with a type and a size in each header.

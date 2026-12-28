@@ -748,9 +748,9 @@ Keep the newer readers through rollback. Before setting or reverting
    Remove the project from the list before restoring `batch = 1` for
    individual gates. These figures apply across repositories.
 
-Multi-unit gates, local quick checks and a train override accepting an
-external pass or waiver remain separate work. Never substitute individual
-`override merge` pushes for one verified train.
+Live multi-unit gates, local quick checks and a train override accepting
+an external pass or waiver remain separate work. Never substitute
+individual `override merge` pushes for one verified train.
 
 The dispatch journal records
 the first parent, visit and overlapping PRs for each member in `train`.
@@ -797,6 +797,21 @@ member again and checks the revisions behind the shared build and tests.
 For two or more members, one v2 mark binds the earliest bound per hub
 subject and each member's Forge answer. A single push advances the mark
 and moves main from the published base to the tip. One member uses v1.
+
+For a repository with units, `preview_unit_plan` forms the gate. It
+sends no gate request and lands no train. As a whole look it can move
+the mark and the ahead fence, save the journal and publish statuses, so
+run it against isolated peers only. The branch and first-parent changes must agree
+on the target. The kit adds the inventory of that merge. Each active
+member's status shows the ordered union. Later admissions keep their own
+targets and wait for the next gate.
+
+Each pair gets a full request at the tip against published main. Read
+the kit and contracts test plans on published main and other tests at
+the tip. If the gate includes the root, both changes of every member
+must select the same trigger as the comparison with published main.
+Split before a mismatch or a root recipe edit. A root recipe edit
+rides alone.
 
 Recovery also reads accepted v4 rules trains, including a train of one
 (#6506). Check the gate pairs and event places against the mark's bounds.
