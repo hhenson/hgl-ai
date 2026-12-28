@@ -99,21 +99,11 @@ fn unreviewed<'a>(steps: &[Step], own: &'a Files, plan: &Files) -> Option<(Strin
             Run::One(run) => vec![run],
             Run::PerPlatform(runs) => runs.values().collect(),
         };
-        let words = runs.into_iter().flat_map(|run| {
-            run.split(|c: char| !(c.is_ascii_alphanumeric() || "_-./+@%".contains(c)))
-        });
-        words.into_iter().find_map(|word| {
-            let mut parts = Vec::new();
-            for part in step.cwd.split('/').chain(word.split('/')) {
-                match part {
-                    "" | "." => {}
-                    ".." => {
-                        parts.pop();
-                    }
-                    part => parts.push(part),
-                }
-            }
-            let (path, _) = own.get_key_value(&parts.join("/"))?;
+        let mut paths = runs
+            .into_iter()
+            .flat_map(|run| hgl_ai_kit::command_path::candidates(&step.cwd, run));
+        paths.find_map(|name| {
+            let (path, _) = own.get_key_value(&name)?;
             (!plan.contains_key(path)).then(|| (step.name.clone(), path.as_str()))
         })
     })

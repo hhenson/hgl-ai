@@ -33,8 +33,9 @@ impl command::Command for Why {
             }
             .into());
         }
-        let read = why::why(self.hub.as_ref(), &task, 64);
-        let (done, beside) = self.runtime.block_on(read)?;
+        let (done, beside) =
+            self.runtime
+                .block_on(why::why(self.hub.as_ref(), &task, &Default::default()))?;
         self.beside.replace(beside);
         Ok(done)
     }
@@ -139,6 +140,22 @@ fn reasons(result: &Value) -> Vec<&str> {
 #[test]
 fn the_command_answers_the_contract_examples() {
     let rig = Rig::new();
+    let build = example("builder/doc.builder.build.v2.examples/ok/ready-placed.json");
+    let key = format!("doc.builder.build.{}", build["id"].as_str().unwrap());
+    rig.doc("builder.host-b", &key, build);
+    let expected = example(&format!("{EXAMPLES}/ok/ready-placed.json"));
+    let issue = expected["result"]["task"]["issue"].as_u64().unwrap();
+    rig.doc(
+        "state",
+        &format!("doc.state.timeline.demo.{issue}"),
+        json!({"repo":"demo","issue":issue,"rows":[],"folded":{"place":1,"id":"opened"}}),
+    );
+    assert_eq!(rig.json("demo#71"), expected["result"]);
+    let (_, shown, _) = rig.ask(&["why", "demo#71"]);
+    assert!(
+        shown.contains("on host-b") && shown.contains("Both queues"),
+        "{shown}"
+    );
     let mut wanted = Vec::new();
     for name in ["blocked", "taken-for-a-refused-step"] {
         let mut result = example(&format!("{EXAMPLES}/ok/{name}.json"))["result"].take();

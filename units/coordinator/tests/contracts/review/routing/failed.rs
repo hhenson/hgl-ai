@@ -656,7 +656,7 @@ async fn why(p: &Player, ctx: &Ctx, said: &Message) -> String {
     let key = "doc.state.timeline.demo.12";
     state.doc_create(key, doc).await.unwrap();
     let task = serde_json::from_value(json!({"repo":"demo","issue":12})).unwrap();
-    let (done, _) = hgl_ai_coordinator::why::why(ctx.hub.as_ref(), &task, 64)
+    let (done, _) = hgl_ai_coordinator::why::why(ctx.hub.as_ref(), &task, &Default::default())
         .await
         .unwrap();
     done.text

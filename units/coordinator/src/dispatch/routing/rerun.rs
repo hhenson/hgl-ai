@@ -142,6 +142,20 @@ impl Handling<'_> {
         trigger: u64,
         work: NotRun,
     ) -> Result<()> {
+        // Check before touching a newer run's retry on a delayed event.
+        // A fenced release run has no usable local pack on another host.
+        // Its builder owns the linked rebuild, including recovery on restart.
+        if work.test
+            && let Some(run) = hub.doc_get(&format!("{RUNS}{}", work.id)).await?
+            && run.value["ready_rebuild"] == true
+            && run.value["id"] == work.id
+            && run.value["status"] == "not-run"
+            && run.value["purpose"] == "ready"
+            && run.value["kind"] == "release"
+            && run.value["asked"]["event"]["ask"].as_str() == work.ask.as_deref()
+        {
+            return Ok(());
+        }
         let old = row
             .reruns
             .iter()

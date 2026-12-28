@@ -12,13 +12,17 @@ use std::time::Duration;
 /// The limit of a step without `memcap_gb`.
 const LIMIT_GIB: u32 = crate::recipe::DEFAULT_MEMCAP_GB as u32;
 pub(super) const MOST_PEAK_RUNS: u32 = 1000;
+pub(crate) const SHORT_SLOTS: u32 = 1;
+pub(crate) const SHORT_MINUTES: u32 = 6;
 
 /// Each figure that the rules document can set, with its lowest and highest value there.
-pub(crate) const FIGURES: [(&str, u32, u32); 11] = [
+pub(crate) const FIGURES: [(&str, u32, u32); 13] = [
     ("step_pool_gib", 0, 65_536),
     ("step_reserve_gib", 0, 65_536),
     ("step_backfill_seconds", 0, u32::MAX),
     ("slots", 1, u32::MAX),
+    ("short_slots", 0, 1024),
+    ("short_minutes", 0, 1440),
     ("step_jobs", 1, 1024),
     ("step_count_percent", 1, 100),
     ("step_small_mib", 0, 1 << 20),
@@ -51,6 +55,9 @@ pub(crate) struct Rules {
     /// Default job count when the recipe omits it.
     pub jobs: usize,
     pub slots: u32,
+    /// Extra places for runs that usually take at most `short_minutes`.
+    pub short_slots: u32,
+    pub short_minutes: u32,
     pub jobs_by_step: std::sync::Arc<std::collections::BTreeMap<String, u32>>,
     pub count_percent: u32,
     pub small: u64,
@@ -76,6 +83,8 @@ impl Rules {
             backfill: Duration::from_secs(120),
             jobs: 8,
             slots: 1,
+            short_slots: SHORT_SLOTS,
+            short_minutes: SHORT_MINUTES,
             jobs_by_step: Default::default(),
             count_percent: 100,
             small: 1024 << 20,
@@ -112,6 +121,8 @@ impl Rules {
             },
             jobs_by_step: cfg.jobs_by_step.clone().into(),
             slots: cfg.slots.unwrap_or(cfg.concurrency.max(1)),
+            short_slots: cfg.short_slots.unwrap_or(was.short_slots),
+            short_minutes: cfg.short_minutes.unwrap_or(was.short_minutes),
             jobs: cfg.step_jobs.map_or(was.jobs, |n| n as usize),
             count_percent: cfg.step_count_percent.unwrap_or(was.count_percent),
             small: cfg.step_small_mib.map_or(was.small, |n| u64::from(n) << 20),
@@ -162,6 +173,8 @@ impl Rules {
             "step_reserve_gib": gib(self.reserve),
             "step_backfill_seconds": backfill,
             "slots": self.slots,
+            "short_slots": self.short_slots,
+            "short_minutes": self.short_minutes,
             "step_jobs": self.jobs,
             "step_count_percent": self.count_percent,
             "step_small_mib": self.small >> 20,
@@ -417,7 +430,7 @@ mod tests {
             rules.to_string(),
             format!(
                 "step_pool_gib=0 step_reserve_gib={reserve} step_backfill_seconds=120 \
-                 slots=1 step_jobs=8 step_count_percent=100 step_small_mib=1024 step_peak_runs=10 step_peak_margin_percent=10 \
+                 slots=1 short_slots=1 short_minutes=6 step_jobs=8 step_count_percent=100 step_small_mib=1024 step_peak_runs=10 step_peak_margin_percent=10 \
                  step_peak_margin_mib=256 step_unmeasured_gib=32 \
                  step_poll_ms=1000"
             )
@@ -438,6 +451,10 @@ mod tests {
         // The contract can add settings before this reader implements them.
         // Check the bounds of every figure we consume.
         for (name, low, high) in FIGURES {
+            // The contract gets these two in a change of its own (hgl-ai#6528).
+            if matches!(name, "short_slots" | "short_minutes") && !rows.contains_key(name) {
+                continue;
+            }
             let row = &rows[name]["additionalProperties"];
             assert_eq!(row["minimum"], low, "{name}");
             match name {
