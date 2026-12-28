@@ -933,6 +933,12 @@ The receiver requires the receipt subject, checks every bound including earlier
 reads of the same subject, and refuses receiver reports and unknown streams.
 Keep v2 writes off until the receiver and every recovery reader have rolled.
 
+`landing-attempt.v4` names one or more PRs and the build and verdict places
+for each unit and platform. The reader checks distinct targets, ordered and
+distinct places and coverage by both event subjects on the same stream.
+The hook still refuses every v4 push pending independent verification of
+the required targets and their work.
+
 In Git's `prepared` phase `main` and the mark are locked. The hook then takes
 the write lock of Forgejo's SQLite database through `sqlite3`, resolves each PR's
 real source repository and branch from it, and prepares one verify-only Git
