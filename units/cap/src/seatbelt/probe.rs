@@ -218,8 +218,10 @@ fn denies_start(program: &Path) -> io::Result<bool> {
     )
 }
 
-/// The observation `keychain`: this process reads no keychain, reaches none of its services
-/// and cannot start its tool.
+/// The observation `keychain`: the profile denies this process to read the file `keychain`
+/// and to look up `com.apple.secd` and `com.apple.securityd.xpc`, and `/usr/bin/security`
+/// does not start. It asks about no other file or service: a seat keeps
+/// `com.apple.SecurityServer` for TLS (hgl-ai#404 check 6.2).
 #[cfg(target_os = "macos")]
 pub fn denies_keychain(keychain: &Path) -> io::Result<bool> {
     Ok(denies_path(c"file-read-data", keychain)?
