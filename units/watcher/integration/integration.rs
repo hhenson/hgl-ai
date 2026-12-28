@@ -11,12 +11,13 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use hgl_ai_kit::clock::utc_stamp;
+use hgl_ai_kit::hub::nats::MAX_DOC_BYTES;
 use hgl_ai_kit::testing::{
     hub_process::OwnedDir,
     layout::{LaidOut, Layout},
 };
 use hgl_ai_kit::{Draft, Hub, UtcClock};
-use hgl_ai_watcher::schema;
+use hgl_ai_watcher::{ledger, schema};
 use serde_json::{Value, json};
 
 #[path = "../tests/support/inputs.rs"]
@@ -88,6 +89,19 @@ async fn live_tick_stalls_dedup_restart_raised_limits_and_cli() {
     let ways = offline(&["override"]);
     assert!(ways.status.success(), "{ways:?}");
     assert_eq!(String::from_utf8(ways.stdout).unwrap(), "skip\nunskip\n");
+
+    // A failed health exits 1 under both spellings, also where nobody reads its output.
+    for args in [&["health"][..], &["watcher", "health"]] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let health = Command::new(program())
+            .env("HGL_AI_HOST_FILE", dir.path().join("missing.toml"))
+            .args(args)
+            .stdout(writer)
+            .status()
+            .unwrap();
+        assert_eq!(health.code(), Some(1), "{args:?}");
+    }
 
     let clock = || Arc::new(UtcClock);
     let rules_hub = live.connect("rules", clock()).await.unwrap();
@@ -253,7 +267,7 @@ async fn live_tick_stalls_dedup_restart_raised_limits_and_cli() {
         }
     }
     drop(daemon);
-    let _restarted = Daemon(command().arg("serve").spawn().unwrap());
+    let restarted = Daemon(command().arg("serve").spawn().unwrap());
 
     // Raise every limit far above the picture's ages, then tick again: ledger clears.
     let mut raised = rules.clone();
@@ -311,4 +325,21 @@ async fn live_tick_stalls_dedup_restart_raised_limits_and_cli() {
             break;
         }
     }
+
+    // The hub takes a ledger that is larger than a document, and one document after it.
+    drop(restarted);
+    let (mut large, revision) = ledger::load(&watcher_hub).await.unwrap();
+    let seen = "\"".repeat(MAX_DOC_BYTES);
+    large.first_seen.insert(seen.clone(), now_stamp);
+    let revision = ledger::save(&watcher_hub, &mut large, revision)
+        .await
+        .unwrap();
+    assert_eq!(ledger::load(&watcher_hub).await.unwrap().0, large);
+    large.first_seen.remove(&seen);
+    ledger::save(&watcher_hub, &mut large, revision)
+        .await
+        .unwrap();
+    assert_eq!(ledger::load(&watcher_hub).await.unwrap().0, large);
+    let parts = watcher_hub.doc_keys("doc.watcher.ledger.").await.unwrap();
+    assert!(parts.is_empty(), "{parts:?}");
 }

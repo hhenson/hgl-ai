@@ -33,14 +33,18 @@ its id, from before it is published until the hub has it. After a crash the same
 goes out under the same id, also where its condition has cleared or changed by then. The
 hub keeps one event for an id for a day.
 
-What is owed goes out before a round reads the rules or writes anything new. The new
-events of one write take at most a quarter of the largest document, but for a single
-larger one; the others follow in the same round.
+What is owed goes out before a round reads the rules or writes anything new. All events of
+a round are written before the first of them goes out.
 
-A ledger from before the outbox has the id of an unconfirmed event and not its body. While
-the condition is unchanged, the event goes out under that id. Where it has changed or
-cleared at the first round after the upgrade, the body cannot be had again: a changed
-condition is a new event, and the old id is given up.
+A ledger too large for one document is kept as text in `doc.watcher.ledger.<sha256>`, and
+`doc.watcher.ledger` then has only `parts`, their names in order. It goes back to one
+document when it fits.
+
+A ledger from before the outbox has the id of an unconfirmed event and not its body, which
+is lost. While the incident goes on with the same level and work, the present observation
+goes out under that id as the best replacement: its figures, such as `free_gb` and `since`,
+may differ from the first ones. Where the condition has changed or cleared at the first
+round after the upgrade, the old id is given up, and a changed condition is a new event.
 
 ## Ways out
 

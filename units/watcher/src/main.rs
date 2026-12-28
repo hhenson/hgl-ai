@@ -64,6 +64,7 @@ impl command::Command for WatcherCmd {
                 return Err(command::Usage("override takes no --request".into()).into());
             }
             ["override"] => return Ok(way::list()),
+            ["health"] => return cmd::grouped_health(self, ctx),
             ["override", rest @ ..] => Some(way::parse(rest)?),
             _ => None,
         };
@@ -103,18 +104,5 @@ impl command::Command for WatcherCmd {
 }
 
 fn main() -> std::process::ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let Some(health) = cmd::grouped_health(&args) else {
-        return command::main(&WatcherCmd);
-    };
-    hgl_ai_kit::log::init("warn");
-    let code = command::run_parsed(
-        &WatcherCmd,
-        &args,
-        Ok(health),
-        &mut std::io::empty(),
-        &mut command::stdout(),
-        &mut std::io::stderr(),
-    );
-    std::process::ExitCode::from(u8::try_from(code).unwrap_or(1))
+    command::main(&WatcherCmd)
 }

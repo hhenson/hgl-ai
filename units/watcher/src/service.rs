@@ -238,7 +238,7 @@ impl Watcher {
         }
         if !WATCH_SCHEDULES.contains(&schedule) {
             if meta_changed {
-                let _ = ledger::save(hub, &ledger, revision).await?;
+                let _ = ledger::save(hub, &mut ledger, revision).await?;
             }
             return Ok(());
         }

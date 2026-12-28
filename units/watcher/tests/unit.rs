@@ -13,7 +13,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::StreamExt;
 use hgl_ai_kit::clock::{ScriptedClock, parse_stamp, utc_stamp};
 use hgl_ai_kit::hub::memory::MemoryHub;
-use hgl_ai_kit::{Clock, Draft, Hub};
+use hgl_ai_kit::hub::nats::MAX_DOC_BYTES;
+use hgl_ai_kit::{Clock, Draft, Hub, command};
 use hgl_ai_watcher::checks::buildwatch::{BuildCandidate, NotRunCause, candidate};
 use hgl_ai_watcher::checks::idle::{IdleSnapshot, RepoCursor};
 use hgl_ai_watcher::checks::operator::{LandAsk, OperatorInbox, Seen};
@@ -1828,10 +1829,11 @@ async fn an_owed_event_waits_for_no_rules() {
 }
 
 /// A ledger from before the outbox kept the id of an unconfirmed event and not its body.
-/// The id is used while the condition is unchanged; a changed one is a new event.
+/// The id is used while the condition is the same, with the figures of now; a changed one is
+/// a new event.
 #[tokio::test]
 async fn an_unconfirmed_event_from_before_the_outbox_keeps_its_id_while_unchanged() {
-    for (free, same) in [(300, true), (50, false)] {
+    for (free, same) in [(300, true), (290, true), (50, false)] {
         let (mem, clock) = MemoryHub::scripted();
         let hub = mem.connect("watcher");
         mem.cut("evt.watcher.stall", 0);
@@ -1848,34 +1850,100 @@ async fn an_unconfirmed_event_from_before_the_outbox_keeps_its_id_while_unchange
     }
 }
 
-/// More new events than one write may hold go out in several, each event once.
+/// A ledger that is larger than a document, with the disk stalls of three hosts, which are
+/// due again at once.
+fn oversized(hub: &dyn Hub) -> (Ledger, Vec<hgl_ai_watcher::stall::Stall>) {
+    let now = hub.clock().now();
+    let mut l = Ledger::default();
+    l.first_seen
+        .insert("\"ä".repeat(MAX_DOC_BYTES / 2), utc_stamp(now));
+    let stalls = ["host-a", "host-b", "host-c"].map(|host| {
+        let mut stall = disk_stall(300, now);
+        stall.key = format!("disk:{host}");
+        stall.body["host"] = json!(host);
+        stall.repeat_every = Some(TimeDelta::zero());
+        stall
+    });
+    (l, stalls.into())
+}
+
+/// The whole round is kept before any of it goes out, also in a ledger that no document
+/// holds. So events that failed go out when their conditions have cleared.
 #[tokio::test]
-async fn a_round_with_many_events_is_written_in_parts() {
+async fn a_large_round_that_fails_outlives_its_conditions() {
     let (mem, clock) = MemoryHub::scripted();
     let hub = mem.connect("watcher");
-    let one = disk_stall(300, clock.now());
-    let count = ledger::OUTBOX_BYTES / one.body.to_string().len() + 1;
-    let stalls: Vec<_> = (0..count)
-        .map(|n| {
-            let mut stall = one.clone();
-            stall.key = format!("disk:host-{n}");
-            stall.body["host"] = json!(format!("host-{n}"));
-            stall
-        })
-        .collect();
-    let (mut l, rev) = ledger::load(&hub).await.unwrap();
-    let sent = ledger::publish_stalls(&hub, &mut l, rev, &stalls, clock.now(), false).await;
-    assert_eq!(sent.unwrap(), count);
-
-    let owed = owed_by_write(&mem);
-    assert!(owed.iter().filter(|owed| **owed > 0).count() > 1);
-    assert_eq!(owed.iter().sum::<usize>(), count);
-    for write in mem.writes().iter().filter(|w| w.name == LEDGER_KEY) {
-        assert!(write.value["outbox"].to_string().len() <= ledger::OUTBOX_BYTES + 2);
+    let (mut l, stalls) = oversized(&hub);
+    for _ in &stalls {
+        mem.cut("evt.watcher.stall", 0);
     }
-    let ids: BTreeSet<String> = published(&mem).into_iter().map(|(id, _)| id).collect();
-    assert_eq!(ids.len(), count);
-    assert!(l.active.values().all(|fault| fault.notified));
+    let none = hgl_ai_kit::Revision(0);
+    ledger::publish_stalls(&hub, &mut l, none, &stalls, clock.now(), false)
+        .await
+        .unwrap_err();
+    assert!(published(&mem).is_empty());
+    let (mut l, rev) = ledger::load(&hub).await.unwrap();
+    let owed: Vec<_> = l.outbox.iter().map(|p| p.event_id.clone()).collect();
+    assert_eq!(owed.len(), 3);
+
+    let sent = ledger::publish_stalls(&hub, &mut l, rev, &[], clock.now(), false).await;
+    assert_eq!(sent.unwrap(), 3);
+    let ids: Vec<_> = published(&mem).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, owed);
+    let (mut saved, rev) = ledger::load(&hub).await.unwrap();
+    assert_eq!(saved, l);
+    for write in mem.writes() {
+        assert!(write.value.to_string().len() < MAX_DOC_BYTES);
+    }
+
+    // Small again, it is one document, and no part is left.
+    let under = format!("{LEDGER_KEY}.");
+    assert!(!hub.doc_keys(&under).await.unwrap().is_empty());
+    saved.first_seen.clear();
+    ledger::save(&hub, &mut saved, rev).await.unwrap();
+    assert!(hub.doc_keys(&under).await.unwrap().is_empty());
+    assert_eq!(ledger::load(&hub).await.unwrap().0, saved);
+}
+
+/// With `disk_alert_every` at zero each round reports each incident once, and it ends.
+#[tokio::test]
+async fn a_zero_repeat_reports_each_incident_once_a_round() {
+    let (mem, clock) = MemoryHub::scripted();
+    let hub = mem.connect("watcher");
+    let (mut l, stalls) = oversized(&hub);
+    let mut rev = hgl_ai_kit::Revision(0);
+    for round in 1..=2 {
+        let sent = ledger::publish_stalls(&hub, &mut l, rev, &stalls, clock.now(), false).await;
+        assert_eq!(sent.unwrap(), 3);
+        assert_eq!(published(&mem).len(), 3 * round);
+        (l, rev) = ledger::load(&hub).await.unwrap();
+    }
+}
+
+/// A write that stops before the ledger names its parts leaves the last ledger whole. What
+/// it left behind goes with a later write, a day on.
+#[tokio::test]
+async fn a_large_write_that_stops_half_way_leaves_the_last_ledger() {
+    let (mem, clock) = MemoryHub::scripted();
+    let hub = mem.connect("watcher");
+    let (mut l, _) = oversized(&hub);
+    let rev = ledger::save(&hub, &mut l, hgl_ai_kit::Revision(0))
+        .await
+        .unwrap();
+    let under = format!("{LEDGER_KEY}.");
+    let whole = hub.doc_keys(&under).await.unwrap();
+
+    let mut next = l.clone();
+    next.next = 1;
+    mem.cut(LEDGER_KEY, 0);
+    ledger::save(&hub, &mut next, rev).await.unwrap_err();
+    assert!(hub.doc_keys(&under).await.unwrap().len() > whole.len());
+    let (mut l, rev) = ledger::load(&hub).await.unwrap();
+    assert_eq!(l.next, 0);
+
+    clock.advance(TimeDelta::days(1));
+    ledger::save(&hub, &mut l, rev).await.unwrap();
+    assert_eq!(hub.doc_keys(&under).await.unwrap(), whole);
 }
 
 /// A stall that does not pass the contract is refused before it is recorded. It holds back
@@ -1916,25 +1984,61 @@ async fn an_invalid_stall_is_never_owed() {
     assert_eq!(published(&mem).len(), 2);
 }
 
-/// The service's own checks, and the kit's `health` after the group word.
+/// The service's own checks.
 #[tokio::test]
-async fn health_has_the_service_checks_under_both_spellings() {
+async fn health_checks_are_of_the_rules_and_the_ledger() {
     let (mem, _) = MemoryHub::scripted();
     let checks = service::health_checks(&mem.connect("watcher")).await;
     let lines: Vec<String> = checks.iter().map(hgl_ai_kit::Check::line).collect();
     assert_eq!(lines.len(), 2);
     assert!(lines[0].contains("rules"), "{lines:?}");
     assert!(lines[1].contains("ledger"), "{lines:?}");
+}
 
-    let grouped = |args: &[&str]| {
+/// A command whose one check is `check`, with the group word before `health`.
+struct Checked(hgl_ai_kit::Check);
+
+impl command::Command for Checked {
+    fn unit(&self) -> &str {
+        "watcher"
+    }
+
+    fn version(&self) -> &str {
+        "0"
+    }
+
+    fn checks(&self, _: &command::Ctx) -> Vec<hgl_ai_kit::Check> {
+        vec![self.0.clone()]
+    }
+
+    fn run(&self, ctx: &command::Ctx) -> anyhow::Result<command::Done> {
+        cmd::grouped_health(self, ctx)
+    }
+}
+
+/// `watcher health` prints and exits as the kit's bare `health`.
+#[test]
+fn health_is_the_same_under_both_spellings() {
+    let run = |check: &hgl_ai_kit::Check, args: &[&str]| {
         let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
-        cmd::grouped_health(&args)
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let stdin = &mut std::io::empty();
+        let code = command::run(&Checked(check.clone()), &args, stdin, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
     };
-    let ctx = grouped(&["--json", "watcher", "health"]).unwrap();
-    assert!(ctx.json);
-    assert_eq!(ctx.args, ["health"]);
-    for other in [&["health"][..], &["watcher", "check"], &["watcher"]] {
-        assert!(grouped(other).is_none(), "{other:?}");
+    for (check, code) in [
+        (hgl_ai_kit::Check::ok("hub", "it answers"), 0),
+        (hgl_ai_kit::Check::fail("hub", "it is away", "start it"), 1),
+    ] {
+        let bare = run(&check, &["health"]);
+        assert_eq!(bare.0, code);
+        assert_eq!(run(&check, &["watcher", "health"]), bare);
+        let bare = run(&check, &["--json", "health"]);
+        assert_eq!(run(&check, &["--json", "watcher", "health"]), bare);
     }
 }
 
