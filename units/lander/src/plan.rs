@@ -306,36 +306,15 @@ impl Gate<'_> {
     }
 
     fn request(&self, main: &str, platform: &str, after: &str) -> Result<Draft> {
-        let digest = request_digest(
-            (&self.ask.request, &self.ask.head),
+        builder_request(
+            self.ask,
+            self.after,
             main,
             self.unit,
             platform,
             after,
-            self.after,
-        );
-        let id = build_id_of(self.ask, &digest);
-        let (os, arch) = platform.split_once('-').context("invalid platform")?;
-        let arch = if arch == "arm64" { "aarch64" } else { arch };
-        let body = json!({
-            "id":id,
-            "repo":self.ask.repo,
-            "head":self.ask.head,
-            "base":main,
-            "issue":self.ask.pr,
-            // `false` lets the builder leave out steps by their `paths`.
-            "full":self.unit != REPOSITORY,
-            "requester":"lander",
-            "purpose":"gate",
-            "unit":self.unit,
-            "platform":os,
-            "arch":arch
-        });
-        let tag = ask_tag(self.ask, self.after);
-        Ok(Draft::new("req.builder.run", body)
-            .v(2)
-            .id(format!("gate-{tag}-{}", &digest[..24]))
-            .about(self.ask.about()))
+            self.unit != REPOSITORY,
+        )
     }
 
     fn statements<'a>(&'a self, unit: &'a str, kind: &'a str) -> impl Iterator<Item = &'a Value> {
@@ -723,6 +702,48 @@ pub(crate) fn owns_gate(
         && body["unit"] == unit
         && body["id"] == original
         && stated(body) == platform
+}
+
+/// The initial request and every retry use the same route and comparison.
+pub(crate) fn builder_request(
+    ask: &LandAsk,
+    visit_after: u64,
+    main: &str,
+    unit: &str,
+    platform: &str,
+    after: &str,
+    full: bool,
+) -> Result<Draft> {
+    let digest = request_digest(
+        (&ask.request, &ask.head),
+        main,
+        unit,
+        platform,
+        after,
+        visit_after,
+    );
+    let id = build_id_of(ask, &digest);
+    let (os, arch) = platform.split_once('-').context("invalid platform")?;
+    let arch = if arch == "arm64" { "aarch64" } else { arch };
+    let body = json!({
+        "id":id,
+        "repo":ask.repo,
+        "head":ask.head,
+        "base":main,
+        "issue":ask.pr,
+        // `false` lets the builder leave out steps by their `paths`.
+        "full":full,
+        "requester":"lander",
+        "purpose":"gate",
+        "unit":unit,
+        "platform":os,
+        "arch":arch
+    });
+    let tag = ask_tag(ask, visit_after);
+    Ok(Draft::new("req.builder.run", body)
+        .v(2)
+        .id(format!("gate-{tag}-{}", &digest[..24]))
+        .about(ask.about()))
 }
 
 pub(crate) fn request_digest(
