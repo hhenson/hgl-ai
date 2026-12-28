@@ -1076,10 +1076,7 @@ async fn follows(bus: &Bus, of: &str, origin: &Value, work: &Value) -> Result<bo
         let Some(fresh) = record(bus, of, by).await? else {
             continue;
         };
-        if of == BUILDS
-            && replaced.get("ready_run").is_some()
-            && !ready_successor(bus, &at, &fresh).await?
-        {
+        if needs_fence(of, &at, &replaced) && !ready_successor(bus, &at, &fresh).await? {
             return Ok(false);
         }
         if fresh["asked"] == work["asked"] {
@@ -1133,7 +1130,11 @@ async fn replacement(bus: &Bus, of: &str, work: &Value) -> Result<Option<Value>>
         return Ok(None);
     };
     let source = record(bus, of, from).await?;
-    Ok(source.and_then(|source| source.get("replaced").cloned()))
+    // A fenced release supersedes only its own ask, never the work
+    // borrowed by another build. An override still replaces that work.
+    Ok(source
+        .and_then(|source| source.get("replaced").cloned())
+        .filter(|link| of != BUILDS || link["ready_run"].is_null()))
 }
 
 /// The request, or the ask and the build of the event, that `record` is of.
@@ -1175,6 +1176,11 @@ async fn sole(bus: &Bus, of: &str, work: &Value) -> Result<bool> {
         id.map(str::to_owned)
     };
     let others = kindred(bus, of, work).await?;
+    // A retry can have a different run id. A fence voids every result
+    // for this ask and build, including before Builder publishes the link.
+    if of == RUNS && others.iter().any(|r| r["ready_rebuild"] == true) {
+        return Ok(false);
+    }
     for other in others.iter().filter(|r| r["asked"] == work["asked"]) {
         if replacement(bus, of, other).await?.is_some() && !follows(bus, of, other, work).await? {
             return Ok(false);
@@ -1197,9 +1203,12 @@ async fn in_force(bus: &Bus, of: &str, work: &Value) -> Result<bool> {
     let Some(from) = work["reused"]["from"].as_str() else {
         return Ok(true);
     };
-    Ok(record(bus, of, from)
-        .await?
-        .is_some_and(|from| from.get("replaced").is_none()))
+    Ok(record(bus, of, from).await?.is_some_and(|from| {
+        from.get("replaced").is_none()
+            || (of == BUILDS
+                && from["replaced"]["ready_run"].is_string()
+                && from["replaced"]["override"].is_null())
+    }))
 }
 
 /// The ids of the build and test waits that the `assign` `msg` ends, which are
@@ -1298,7 +1307,20 @@ async fn attempts(
     let (mut current, mut gone) = (Vec::new(), Vec::new());
     for r in &found {
         match replacement(bus, of, r).await? {
-            Some(replaced) => gone.push((&r["id"], replaced)),
+            Some(replaced) => {
+                if needs_fence(of, r, &replaced) {
+                    let Some(by) = replaced["by"].as_str() else {
+                        return Ok(Vec::new());
+                    };
+                    let Some(next) = record(bus, of, by).await? else {
+                        return Ok(Vec::new());
+                    };
+                    if !ready_successor(bus, r, &next).await? {
+                        return Ok(Vec::new());
+                    }
+                }
+                gone.push((&r["id"], replaced));
+            }
             None => current.push(r.clone()),
         }
     }
@@ -1434,6 +1456,15 @@ fn on_target(build: &Value, request: &Value) -> bool {
             .all(|key| request.get(*key).is_none_or(|asked| build[*key] == *asked))
 }
 
+fn needs_fence(of: &str, old: &Value, replaced: &Value) -> bool {
+    of == BUILDS
+        && (replaced.get("ready_run").is_some()
+            || (old["purpose"] == "ready"
+                && old["status"] == "pass"
+                && old["ready_placement"].is_string()
+                && replaced["override"].is_null()))
+}
+
 /// Builder may publish the link before the new record. Follow it only
 /// after proving both directions and the tester's irrevocable fence.
 async fn ready_successor(bus: &Bus, old: &Value, next: &Value) -> Result<bool> {
@@ -1446,6 +1477,10 @@ async fn ready_successor(bus: &Bus, old: &Value, next: &Value) -> Result<bool> {
     let request = &old["asked"]["request"];
     let event = &run["asked"]["event"];
     Ok(old["purpose"] == "ready"
+        && [old, next, &run, event].iter().all(|r| {
+            r["notify"] == request["env"]["seat"]
+                && r["notify_parts"] == request["env"]["seat_parts"]
+        })
         && old["status"] == "pass"
         && old["ready_placement"].is_string()
         && next["ready_placement"].is_string()
@@ -1693,10 +1728,17 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
         if !succeeds(bus, BUILDS, &first, &build).await? || !on_target(&build, request) {
             return Ok(None);
         }
-        if build["ready_placement"].is_string() {
-            if body["platform"] != build["platform"]
-                || body["arch"] != build["arch"]
-                || body["host"] != build["host"]
+        let placed = build["ready_placement"].is_string();
+        if (placed || request.get("ready_alternatives").is_some())
+            && ["platform", "arch"]
+                .iter()
+                .any(|k| body[k] != build[k] || run.as_ref().is_some_and(|r| r[k] != build[k]))
+        {
+            return Ok(None);
+        }
+        if placed {
+            if body["host"] != build["host"]
+                || run.as_ref().is_some_and(|r| r["host"] != build["host"])
             {
                 return Ok(None);
             }
@@ -1707,6 +1749,8 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
                         return Ok(None);
                     };
                     if row["reused"]["host"] != build["host"]
+                        || source["reused"].is_object()
+                        || source["ready_rebuild"] == true
                         || !["host", "platform", "arch"]
                             .iter()
                             .all(|k| source[k] == build[k])
@@ -2854,6 +2898,96 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_placed_ready_rejects_an_indirect_pack_and_a_fenced_run_source() {
+        for of_records in [BUILDS, RUNS] {
+            let rig = Rig::new();
+            let mut made = ready_build();
+            made["ready_placement"] = "room".into();
+            let mut good = release(LATER);
+            good["host"] = "build-a".into();
+            let ask = json!({"id":"ask-a","kind":"build","ref":FIRST,"purpose":"ready","expected":"release","head":H1});
+            let row = if of_records == BUILDS {
+                &mut made
+            } else {
+                &mut good
+            };
+            let mut source = row.clone();
+            source["id"] = STRAY.into();
+            if of_records == RUNS {
+                source["asked"]["event"]["ask"] = "other".into();
+            } else {
+                source["asked"]["request"]["env"]["id"] = "other".into();
+            }
+            row["reused"] = json!({"from":STRAY,"host":"build-a","how":"pass"});
+            rig.put(BUILDS, &made).await;
+            rig.put(RUNS, &good).await;
+            rig.put(of_records, &source).await;
+            let msg = of(&good);
+            assert!(rig.proves(&ask, &msg).await.is_some(), "{of_records}");
+            if of_records == BUILDS {
+                source["reused"] =
+                    json!({"from":"20261217-030000-dddddd","host":"other","how":"pass"});
+            } else {
+                source["ready_rebuild"] = true.into();
+                source["status"] = "not-run".into();
+                source.as_object_mut().unwrap().remove("tests");
+            }
+            rig.put(of_records, &source).await;
+            assert!(rig.proves(&ask, &msg).await.is_none(), "{of_records}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_placed_ready_fences_other_retries_before_a_replacement_exists() {
+        let rig = Rig::new();
+        let mut made = ready_build();
+        made["ready_placement"] = "room".into();
+        rig.put(BUILDS, &made).await;
+        let ask = json!({"id":"ask-a","kind":"build","ref":FIRST,"purpose":"ready","expected":"release","head":H1});
+        let mut a = release(LATER);
+        a["host"] = "build-a".into();
+        a["status"] = "not-run".into();
+        a["steps"] = json!([]);
+        a.as_object_mut().unwrap().remove("tests");
+        rig.put(RUNS, &a).await;
+        let mut c = release(STRAY);
+        c["host"] = "build-a".into();
+        c["retry_of"] = LATER.into();
+        rig.put(RUNS, &c).await;
+        let msg = of(&c);
+        let matched = prove(&rig.bus, &desk(), &ask, &msg).await.unwrap().unwrap();
+        let mut b = a;
+        b["id"] = "20261217-030000-dddddd".into();
+        b["retry_of"] = LATER.into();
+        b["ready_rebuild"] = true.into();
+        rig.put(RUNS, &b).await;
+        for wait in [ask, matched] {
+            assert!(rig.proves(&wait, &msg).await.is_none());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_placed_ready_checks_the_actual_pair_even_with_the_switch_off() {
+        let rig = Rig::new();
+        let mut made = ready_build();
+        let b = &mut made["asked"]["request"]["body"];
+        b["platform"] = "linux".into();
+        b["arch"] = "x86_64".into();
+        b["ready_alternatives"] = json!([{"platform":"linux","arch":"aarch64"}]);
+        let mut ask = json!({"id":"ask-a","kind":"build","ref":FIRST});
+        plan(&mut ask, "build", b);
+        rig.put(BUILDS, &made).await;
+        let mut good = release(LATER);
+        rig.put(RUNS, &good).await;
+        assert!(rig.proves(&ask, &of(&good)).await.is_some());
+        let mut missing = good.clone();
+        missing.as_object_mut().unwrap().remove("arch");
+        rig.put(RUNS, &missing).await;
+        good["arch"] = "aarch64".into();
+        assert!(rig.proves(&ask, &of(&good)).await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_placed_ready_only_follows_a_verified_rebuild_after_tester_loss() {
         let rig = Rig::new();
         let mut made = ready_build();
@@ -2893,7 +3027,22 @@ mod tests {
         let wrong = changed(&next, |b| b["replaces"] = json!(LATER));
         rig.put(BUILDS, &wrong).await;
         assert!(rig.proves(&ask, &msg).await.is_none());
+        let stopped = changed(&wrong, |b| b["status"] = "stopped".into());
+        rig.put(BUILDS, &stopped).await;
+        assert!(!over_without_result(&rig.bus, &desk(), &ask).await.unwrap());
         rig.put(BUILDS, &next).await;
+        let no_fence = changed(&made, |b| b["replaced"] = json!({"by":STRAY}));
+        rig.put(BUILDS, &no_fence).await;
+        assert!(rig.proves(&ask, &msg).await.is_none());
+        let foreign = changed(&made, |b| b["notify"] = "other".into());
+        let other = changed(&old, |r| {
+            r["notify"] = "other".into();
+            r["asked"]["event"]["notify"] = "other".into();
+        });
+        rig.put(BUILDS, &foreign).await;
+        rig.put(RUNS, &other).await;
+        assert!(rig.proves(&ask, &msg).await.is_none());
+        rig.put(BUILDS, &made).await;
         old.as_object_mut().unwrap().remove("ready_rebuild");
         rig.put(RUNS, &old).await;
         assert!(rig.proves(&ask, &msg).await.is_none());
