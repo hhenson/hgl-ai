@@ -94,14 +94,20 @@ impl BuildHome {
 /// The bootstrap's audited Git directory, as the workers' launchers take it from the
 /// `PATH` of its own launcher (`mac::environment`).
 fn git_dir(host: &Host) -> Option<String> {
-    let text = fs::read_to_string(host.home.parent()?.join("launch-builder")).ok()?;
+    let launcher = match host.role {
+        crate::client::Role::Build => "launch-builder",
+        crate::client::Role::Seat => "launch-bridge",
+        _ => return None,
+    };
+    let text = fs::read_to_string(host.home.parent()?.join(launcher)).ok()?;
     let path = text.lines().find_map(|l| l.strip_prefix("service_path="))?;
-    let toolchain = host.home.join("toolchain/bin");
-    let dir = path
-        .strip_prefix(toolchain.to_str()?)?
-        .strip_prefix(':')?
-        .strip_suffix(SYSTEM_PATH)?
-        .strip_suffix(':')?;
+    let path = if host.role == crate::client::Role::Build {
+        let toolchain = host.home.join("toolchain/bin");
+        path.strip_prefix(toolchain.to_str()?)?.strip_prefix(':')?
+    } else {
+        path
+    };
+    let dir = path.strip_suffix(SYSTEM_PATH)?.strip_suffix(':')?;
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"_./@+-".contains(&b);
     (dir.starts_with('/')
         && dir != "/usr/bin"
@@ -120,7 +126,7 @@ fn path(host: &Host) -> String {
 }
 
 /// `program` in the environment of those launchers, with `home` for the home.
-fn launched(host: &Host, program: &str, home: &Path) -> Cmd {
+pub(crate) fn launched(host: &Host, program: &str, home: &Path) -> Cmd {
     Cmd::new(program)
         .cwd(home)
         .env("HOME", home.display().to_string())

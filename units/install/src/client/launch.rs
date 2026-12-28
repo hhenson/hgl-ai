@@ -275,7 +275,17 @@ impl Tree {
                 && !self
                     .clone_url
                     .split_once("://")
-                    .is_some_and(|(_, a)| a.split('/').next().is_some_and(|v| v.contains('@'))),
+                    .is_some_and(|(scheme, address)| {
+                        let authority = address.split('/').next().unwrap_or_default();
+                        authority.split_once('@').is_some_and(|(user, host)| {
+                            scheme != "ssh"
+                                || user.is_empty()
+                                || !user
+                                    .bytes()
+                                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                                || host.contains('@')
+                        })
+                    }),
             "invalid public repository template"
         );
         Ok(())

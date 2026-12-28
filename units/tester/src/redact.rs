@@ -1,6 +1,6 @@
 //! How the tester names paths and lays out lines. The masking rule is the kit's.
 
-use hgl_ai_kit::redact::credentials;
+use hgl_ai_kit::redact::{credentials, replace_path_matches};
 pub use hgl_ai_kit::redact::{
     cut, escape, is_credential, is_plain, redact, redact_patch, redact_range, sensitive_ranges,
     single_line,
@@ -10,17 +10,6 @@ use std::sync::LazyLock;
 
 static LOCAL_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(^|[\s"'`(=\[:])/[^/\s"'`<>(),:;][^\s"'`<>(),:;]*"#).expect("path pattern")
-});
-
-/// The end of a text after which an absolute path can start: a separator, an escaped line
-/// end, a colour, the start of a file URL, or a compiler's option as in `-I/srv/x`. After
-/// anything else it goes on a longer path or a URL.
-static BEFORE_PATH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r#"(?:^|[\s"'`(=\[:,;<>{|&@!]|\\[nrt]|\x1b\[[0-9;]*m|\bfile://[^/\s]*"#,
-        r#"|(?:^|[\s"'`(=\[:,;]|\\[nrt])--?[A-Za-z][A-Za-z0-9_-]*)$"#,
-    ))
-    .expect("path start pattern")
 });
 
 /// What follows a whole path, or a whole directory of one: `/srv/x-old` is not `/srv/x`.
@@ -37,28 +26,21 @@ static AFTER_PATH: LazyLock<Regex> = LazyLock::new(|| {
 fn name_paths(s: &str, known: &[(&std::path::Path, &str)]) -> String {
     let mut s = credentials(s);
     for (path, name) in known {
-        let Some(path) = path.to_str().filter(|p| p.starts_with('/') && p.len() > 1) else {
+        let Some(path) = path
+            .to_str()
+            .map(|p| p.trim_end_matches('/'))
+            .filter(|p| p.starts_with('/'))
+        else {
             continue;
         };
-        let path = path.trim_end_matches('/');
-        let mut named = String::new();
-        let mut at = 0;
-        // What lets a path start holds at most one earlier path, in `file://HOST`. So each
-        // look back ends two paths before, and a long list is read a bounded number of times.
-        // It is into the whole text: a cut would look like the start of a word.
-        let (mut back, mut before) = (0, 0);
-        for (from, _) in s.match_indices(path) {
-            let end = from + path.len();
-            let starts = BEFORE_PATH.is_match_at(&s[..from], back);
-            (back, before) = (before, from);
-            if starts && AFTER_PATH.is_match(&s[end..]) {
-                named.push_str(&s[at..from]);
-                named.push_str(name);
-                at = end;
-            }
-        }
-        if at > 0 {
-            named.push_str(&s[at..]);
+        let matches = s
+            .match_indices(path)
+            .map(|(start, _)| start..start + path.len());
+        if let Some(named) = replace_path_matches(&s, matches, |span| {
+            AFTER_PATH
+                .is_match(&s[span.end..])
+                .then_some((span.end, *name))
+        }) {
             s = named;
         }
     }

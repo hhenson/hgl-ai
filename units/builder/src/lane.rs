@@ -1691,6 +1691,12 @@ impl Lane {
     }
 }
 
+#[derive(serde::Serialize, Deserialize)]
+pub(crate) struct LogLocation {
+    pub dir: PathBuf,
+    pub checkout: Option<String>,
+}
+
 impl Lane {
     fn install(&self, dir: &Path, name: &str, data: &[u8]) -> Result<()> {
         fs::create_dir_all(dir)?;
@@ -1700,18 +1706,40 @@ impl Lane {
         Ok(())
     }
     pub fn remember_log(&self, id: &str, path: &Path) -> Result<()> {
+        self.remember_log_at(id, path, None)
+    }
+    pub(crate) fn remember_log_at(
+        &self,
+        id: &str,
+        path: &Path,
+        checkout: Option<&str>,
+    ) -> Result<()> {
         crate::build::check_build_id(id)?;
+        let location = LogLocation {
+            dir: path.to_owned(),
+            checkout: checkout.map(str::to_owned),
+        };
         self.install(
             &self.cfg.root.join("log-index"),
             id,
-            path.to_str().context("invalid log path")?.as_bytes(),
+            &serde_json::to_vec(&location)?,
         )
     }
     pub fn log_dir(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.log_location(id)?.dir)
+    }
+    pub(crate) fn log_location(&self, id: &str) -> Result<LogLocation> {
         crate::build::check_build_id(id)?;
-        Ok(fs::read_to_string(self.cfg.root.join("log-index").join(id))
-            .context("log unavailable")?
-            .into())
+        let saved = fs::read_to_string(self.cfg.root.join("log-index").join(id))
+            .context("log unavailable")?;
+        if saved.starts_with('{') {
+            return Ok(serde_json::from_str(&saved)?);
+        }
+        // Older entries contain only the directory.
+        Ok(LogLocation {
+            dir: saved.into(),
+            checkout: None,
+        })
     }
     pub fn refresh_recipe(&self, repo: &str, unit: &str) -> Result<()> {
         ensure!(crate::recipe::name_ok(unit), "bad unit");

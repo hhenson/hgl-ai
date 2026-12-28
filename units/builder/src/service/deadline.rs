@@ -272,7 +272,7 @@ impl Worker {
             self.check_owner(&d.value)?;
             if !pending(&d.value) {
                 self.keep(h, &d.value).await;
-                return publish(h, &d.value).await;
+                return publish(h, &d.value, &self.lane).await;
             }
             let mut reason = why.to_string();
             if reason != "ended"
