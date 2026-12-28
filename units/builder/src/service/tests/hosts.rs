@@ -11,6 +11,7 @@ mod election;
 pub(super) use crate::examples;
 mod gone;
 mod placement;
+mod ready_placement;
 mod repository;
 
 const RECIPE: &str = "repo='demo'\nunit='demo'\n[[step]]\nname='lint'\nrun='true'\n";

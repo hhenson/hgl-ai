@@ -3,6 +3,16 @@
 use super::*;
 
 pub(super) async fn reason(h: &dyn Hub, r: &Value) -> Result<Option<String>> {
+    if r["ready_placement"].is_string() {
+        let original = field(&r["asked"]["request"]["body"], "id")?;
+        if let Some(reason) = for_id(h, original).await? {
+            return Ok(Some(reason));
+        }
+        if r["id"] == original {
+            return Ok(None);
+        }
+        return for_id(h, field(r, "id")?).await;
+    }
     if !matches!(r["purpose"].as_str(), Some("gate" | "ready"))
         || !r["replaces"].is_null()
         || !r["retry_of"].is_null()
@@ -12,6 +22,10 @@ pub(super) async fn reason(h: &dyn Hub, r: &Value) -> Result<Option<String>> {
         return Ok(None);
     }
     let id = field(r, "id")?;
+    for_id(h, id).await
+}
+
+async fn for_id(h: &dyn Hub, id: &str) -> Result<Option<String>> {
     let Some(d) = h.doc_get(&format!("doc.lander.cancel.{id}")).await? else {
         return Ok(None);
     };

@@ -1332,7 +1332,13 @@ pub fn waits(host: &str, doc: &Value) -> String {
         out.push_str("no waits in force\n");
         return out;
     };
-    let mut entries: Vec<_> = in_force.iter().collect();
+    if let Some(enabled) = in_force.get("ready_placement").and_then(Value::as_bool) {
+        let _ = writeln!(out, "ready_placement = {enabled}");
+    }
+    let mut entries: Vec<_> = in_force
+        .iter()
+        .filter(|(k, _)| k.as_str() != "ready_placement")
+        .collect();
     entries.sort_by_key(|(k, _)| k.as_str());
     let cells: Vec<[String; 2]> = entries
         .into_iter()
@@ -1868,6 +1874,7 @@ demo/tester/macos-aarch64      1  2m05s  2m05s  2m05s  -
         doc["owner"] = json!(1_734_540_000_000_000_000i64);
         let want = "\
 waits on host-a (owner 1734540000000000000)
+ready_placement = false
 WAIT            DURATION
 absent_for      45m
 alive_every     30s

@@ -48,10 +48,11 @@ impl Worker {
     /// Whether `again` places the ended build `r` as a new ask: no builder had it, or the
     /// one that had it is gone.
     pub(super) async fn placed_anew(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
-        Ok(
-            place_retry(r)
-                || r["status"] == "not-run" && self.is_gone(h, field(r, "host")?).await?,
-        )
+        Ok(place_retry(r)
+            || (r["status"] == "not-run"
+                && r["purpose"] == "ready"
+                && self.lane.cfg.waits.get().ready_placement)
+            || r["status"] == "not-run" && self.is_gone(h, field(r, "host")?).await?)
     }
 
     /// Refuse to act for the builder of `host` unless it is gone.

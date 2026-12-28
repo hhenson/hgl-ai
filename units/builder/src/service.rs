@@ -44,6 +44,8 @@ pub(crate) use owner::{restore_waits, waits_doc};
 mod progress;
 use progress::{Row, cut_short, waits_no_more};
 mod queue;
+use routing::ready;
+mod rebuild;
 pub(crate) mod replies;
 pub(crate) mod resources;
 mod routing;
@@ -952,7 +954,9 @@ impl Worker {
         }
         // The cleanup of the task can have looked for its builds here just before this one
         // moved here. A later cleanup finds it.
-        if !d.value["moved"].is_null() && self.task_over(h.as_ref(), &d.value).await? {
+        if (!d.value["moved"].is_null() || d.value["ready_placement"].is_string())
+            && self.task_over(h.as_ref(), &d.value).await?
+        {
             d.value["not_run_cause"] = "ended".into();
             return self.conclude(h.as_ref(), d, Some(absent::TASK_OVER)).await;
         }
@@ -965,11 +969,12 @@ impl Worker {
         let _ending = self.ending.hook(move || stop.cancel());
         let r = &mut d.value;
         let b = asked_body(&r["asked"]);
-        if b["platform"]
-            .as_str()
-            .is_some_and(|p| p != self.lane.exec.platform().as_str())
-            || b["arch"].as_str().is_some_and(|a| a != self.lane.arch)
-            || b["host"].as_str().is_some_and(|a| a != self.lane.cfg.host)
+        if !ready::allows(
+            b,
+            self.lane.exec.platform().as_str(),
+            &self.lane.arch,
+            r["ready_placement"].is_string(),
+        ) || b["host"].as_str().is_some_and(|a| a != self.lane.cfg.host)
         {
             unsupported(h.as_ref(), r);
             return self.conclude(h.as_ref(), d, None).await;
@@ -1747,6 +1752,7 @@ async fn admit_while(
             let mut seen = std::collections::BTreeSet::new();
             while let Some(next) = d.value["replaced"]["by"].as_str()
                 && next != id
+                && d.value["replaced"]["ready_run"].is_null()
             {
                 crate::build::check_build_id(next)?;
                 ensure!(seen.insert(next.to_owned()), "invalid replacement chain");
@@ -1877,6 +1883,7 @@ async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<()> {
     for k in [
         "taking_tree",
         "ready_key",
+        "ready_placement",
         "work_key",
         "checked_base",
         "gate_place",
@@ -2216,9 +2223,19 @@ impl Worker {
         }
         // Only this build itself, saved by an earlier delivery, was looked at before.
         let saved = h.doc_get(&key(&id)).await?;
-        if saved.is_none_or(|s| !same_build(&s.value, &r, &self.lane.cfg.host)) {
-            self.validate_local(h.as_ref(), &r["asked"], r["without"].as_str())
-                .await?;
+        if saved.is_none_or(|s| !same_build(&s.value, &r, &self.lane.cfg.host))
+            && (way != "again"
+                || m.env.kind != "req.builder.again"
+                || !self.admit_ready(h.as_ref(), m, &mut r).await?)
+        {
+            if old["ready_placement"].is_string() && m.env.kind != "req.builder.again" {
+                self.verify_ready(h.as_ref(), asked_body(&r["asked"]), &Value::Null)
+                    .await?;
+                r["ready_placement"] = "fresh build on the original artifact host".into();
+            } else {
+                self.validate_local(h.as_ref(), &r["asked"], r["without"].as_str())
+                    .await?;
+            }
         }
         match way {
             "fresh" => {
@@ -2433,6 +2450,19 @@ impl Worker {
             }
             "req.builder.again" => {
                 let doc = get(h.as_ref(), field(&m.body, "id")?).await?;
+                if doc.value["replaced"]["ready_run"].is_string() {
+                    let by = field(&doc.value["replaced"], "by")?;
+                    let next = get(h.as_ref(), by).await?;
+                    ensure!(
+                        next.value["replaces"] == doc.value["id"]
+                            && next.value["asked"] == doc.value["asked"],
+                        "invalid Ready successor"
+                    );
+                    return Ok(Reply {
+                        value: Some(json!({"id":by})),
+                        ..Reply::accepted()
+                    });
+                }
                 if !self.placed_anew(h.as_ref(), &doc.value).await? {
                     self.owner_here(h.as_ref(), m).await?;
                 }

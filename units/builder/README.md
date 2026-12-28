@@ -688,6 +688,23 @@ from the executor. Drain is a queue fallback. Retired and handing-over
 builders take no new work. Work that only a builder in handover could run ends as
 work whose builder is away does (below): its successor is about to start (#3219).
 
+Set `[builder.waits] ready_placement = true` on participating builders to
+place new Ready requests through the coordinator. This live switch defaults
+to false. Enable it only after Bridge and Roles understand Ready alternatives.
+Explicit hosts keep their route. A platform pin limits the candidates.
+Otherwise the default and the other complete pairs offered by Roles are
+eligible. A repository build with no platform uses the recipe's targets.
+
+Each candidate needs a current sign listing the repository, a live tester
+on the same host and both queue snapshots. Full queues count. The coordinator
+chooses without reserving a place. The destination checks eligibility again
+and records the reason alongside the host. That decision stays with the
+build through a switch change. After `absent_for`, a takeover chooses again.
+When the tester fences an automatic release after its grace period, the
+original pass keeps its files. Its replacement link commits one rebuild ID.
+Builders follow tester records from startup and retry missing successors
+at `look_retry` until a live pair can rebuild under the original request.
+
 While it takes requests, a builder writes `doc.builder.sign.<host>` every
 `waits.alive_every`, and at once when its waits, its remote executor or
 `refuses` change. Before it stops taking requests it withdraws the sign, so its peers take it

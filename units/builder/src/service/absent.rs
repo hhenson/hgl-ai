@@ -84,7 +84,7 @@ impl Worker {
     }
 
     /// Whether a build that is taken over could start here now, but for its turn.
-    async fn takes_over(&self, h: &dyn Hub) -> Result<bool> {
+    pub(super) async fn takes_over(&self, h: &dyn Hub) -> Result<bool> {
         Ok(*self.admits.borrow()
             && !self.starts_none()
             && self.lane.available()
@@ -201,7 +201,17 @@ impl Worker {
             return Ok(());
         }
         let over = self.task_over(hub, &row).await?;
-        if !over {
+        let resolved = resolved(&row);
+        let mut r = self.initial(hub, id, row["asked"].clone());
+        if !over && row["ready_placement"].is_string() {
+            let request = &row["asked"]["request"];
+            let choice = self.choose_ready(hub, request, &resolved).await?;
+            if choice["host"] != here {
+                return Ok(());
+            }
+            self.verify_ready(hub, &request["body"], &resolved).await?;
+            r["ready_placement"] = choice["reason"].clone();
+        } else if !over {
             match self.takeover(hub, &row, None).await? {
                 None => return Ok(()),
                 // Each looks by its own data, so the best one may not see itself as that. A
@@ -214,13 +224,11 @@ impl Worker {
                 return Ok(());
             }
         }
-        let mut r = self.initial(hub, id, row["asked"].clone());
         for k in KEPT {
             if !row[k].is_null() {
                 r[k] = row[k].clone();
             }
         }
-        let resolved = resolved(&row);
         if !resolved.is_null() {
             r["resolved"] = resolved;
         }

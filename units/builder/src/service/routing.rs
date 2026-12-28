@@ -1,7 +1,8 @@
-//! Read-only placement. The kit pins the first decision. At the
+//! Placement. The kit pins the first decision. At the
 //! destination only eligibility matters, even if the load has changed, and
 //! for an artifact whether another builder has more of its packages by now.
 use super::*;
+pub(super) mod ready;
 use crate::{
     lane::{Peer, Settings, reserved_check},
     placement::{BuilderRecord, ChangeSlot, choose_serving, sdk},
@@ -702,6 +703,9 @@ impl Worker {
             if let Some(existing) = h.doc_get(&key(id)).await? {
                 return Ok(Some(field(&existing.value, "host")?.into()));
             }
+            if self.place_ready(m, &m.body) {
+                return self.route_ready(h, m, &m.to_json()).await.map(Some);
+            }
             let task = m
                 .env
                 .about
@@ -725,8 +729,14 @@ impl Worker {
                 return Ok(Some(field(&existing.value, "host")?.into()));
             }
             let old = get(h, id).await?.value;
+            if old["replaced"]["ready_run"].is_string() {
+                return Ok(None);
+            }
             if self.placed_anew(h, &old).await? {
                 let ask = &old["asked"];
+                if self.place_ready(m, asked_body(ask)) {
+                    return self.route_ready(h, m, &ask["request"]).await.map(Some);
+                }
                 return self
                     .select_plan(
                         h,
@@ -754,6 +764,9 @@ impl Worker {
         r: &mut Value,
     ) -> Result<()> {
         let Some(here) = h.host() else { return Ok(()) };
+        if self.admit_ready(h, m, r).await? {
+            return Ok(());
+        }
         self.refresh_inputs(h, &m.body).await?;
         let local = self
             .select_plan(

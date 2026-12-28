@@ -771,6 +771,7 @@ impl Worker {
                 () = worker.follow_kept() => unreachable!("the kept commands are followed for ever"),
                 () = worker.beats(h.as_ref()) => unreachable!("the beats go on for ever"),
                 () = worker.follow_absent(&h) => unreachable!("the others are watched for ever"),
+                () = worker.follow_fences(&h) => unreachable!("the fenced releases are watched for ever"),
             }
         }))
     }
