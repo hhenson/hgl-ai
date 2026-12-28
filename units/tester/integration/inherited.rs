@@ -32,7 +32,8 @@ fn drive(recipe: &str, script: &str) -> (tempfile::TempDir, crate::build::Summar
 #[cfg(target_os = "linux")]
 #[test]
 fn step_and_packed_parent_use_run_scratch() {
-    let recipe = "repo='fixture'\n[[step]]\nname='probe'\nrun='tests/check'\n";
+    let recipe = "repo='fixture'\n[env]\ntmp='wrong'\nTEMP='wrong'\n\
+                  [[step]]\nname='probe'\nrun='tests/check'\n";
     for exit in [0, 3] {
         let script = format!(
             r#"#!/bin/sh
@@ -40,6 +41,8 @@ set -eu
 parent=$(tr '\000' '\n' <"/proc/$PPID/environ" | sed -n 's/^TMPDIR=//p')
 test -d "$parent"
 test -d "$TMPDIR"
+test "$TMP" = "$TMPDIR"
+test "$TEMP" = "$TMPDIR"
 printf 'step-tmp=%s\nparent-tmp=%s\n' "$TMPDIR" "$parent"
 exit {exit}
 "#

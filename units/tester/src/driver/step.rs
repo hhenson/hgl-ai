@@ -309,6 +309,8 @@ impl StepContext<'_> {
         let scratch = crate::exec::step_tmp(&self.scratch_root, index);
         let paths = [
             ("TMPDIR".to_owned(), scratch.clone()),
+            ("TMP".to_owned(), scratch.clone()),
+            ("TEMP".to_owned(), scratch.clone()),
             ("HOME".to_owned(), crate::exec::step_home(&scratch)),
         ];
         let reserved = |key: &str| paths.iter().any(|(k, _)| key.eq_ignore_ascii_case(k));

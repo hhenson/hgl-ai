@@ -275,8 +275,8 @@ pub struct Launch {
     /// The command may open a pseudo-terminal.
     pub(super) terminal: bool,
     diagnostics: Option<PathBuf>,
-    /// Private temporary directory owned by the step caller until cap exits.
-    pub(super) temp: Option<PathBuf>,
+    /// Private temporary directory retained with the workspace if cap cannot prove drainage.
+    pub(super) temp: Option<tempfile::TempDir>,
     pub(super) registration: Option<crate::driver::SliceRegistration>,
 }
 /// What a takeover found in the records of former holders.
@@ -664,9 +664,9 @@ impl Launch {
         }
         if let Some(temp) = &self.temp {
             command
-                .env("TMPDIR", temp)
-                .env("TMP", temp)
-                .env("TEMP", temp);
+                .env("TMPDIR", temp.path())
+                .env("TMP", temp.path())
+                .env("TEMP", temp.path());
         }
         let mut gated = gate(&self.tag(&command));
         gated.stdin(Stdio::piped()).stdout(Stdio::piped());
@@ -688,7 +688,7 @@ impl Launch {
             let evidence = if let Some((held, _)) = &self.recorded {
                 std::fs::File::create_new(held.evidence())?
             } else if let Some(temp) = &self.temp {
-                tempfile::tempfile_in(temp)?
+                tempfile::tempfile_in(temp.path())?
             } else {
                 tempfile::tempfile()?
             };
@@ -889,6 +889,11 @@ impl Launch {
             record.container,
             Container::Cap { .. } | Container::CapSetup | Container::Gate
         ) {
+            // The recorded container may still use the directory. Recovery keeps
+            // the run's scratch until it can prove the container has ended.
+            if let Some(temp) = self.temp.take() {
+                let _ = temp.keep();
+            }
             self.fenced
                 .store(true, std::sync::atomic::Ordering::Release);
             return;
