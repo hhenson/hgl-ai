@@ -22,6 +22,10 @@ pub(crate) struct Proofs {
     requests: BTreeMap<u64, Request>,
     #[serde(default)]
     observed: BTreeMap<String, EffortHistory>,
+    // Each role and binding number for which a bound event did not state the
+    // effort of the bridge's document. No later event or binding ends it.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    contradicted: BTreeSet<(String, u64)>,
     conflict: bool,
     // Contradictory reviewer answers block the review stage for their PR
     // and head, on every visit, but leave an independent architect signoff
@@ -861,6 +865,19 @@ impl Proofs {
     pub fn seat(&mut self, m: &Message, worker: &Worker, history: Option<&crate::History>) {
         // A proposed number cannot become evidence later when a bind writes.
         let v = &m.body;
+        // Also of a binding that another has followed: a receipt of its turns
+        // can still come.
+        if v["state"] == "bound"
+            && v["role"] == "reviewer"
+            && let Some(b) = v["binding"]["number"]
+                .as_u64()
+                .and_then(|n| history?.written.get(&n))
+            && v["host"] == b.host
+            && m.env.sender.strip_prefix("bridge.") == Some(&b.host)
+            && v["effort"].as_str() != b.effort.as_deref()
+        {
+            self.contradicted.insert((worker.role.clone(), b.number));
+        }
         // Activity does not change a binding. A release is for one
         // particular copy, often the predecessor on another host.
         let current = history.and_then(|h| h.current.as_ref());
@@ -903,7 +920,7 @@ impl Proofs {
                 binding: b.clone(),
                 family: family.into(),
                 effort: effort.into(),
-                conflict: b.effort.as_deref().is_some_and(|bound| bound != effort),
+                conflict: b.effort.as_deref() != Some(effort),
             })
         });
         let record = self.observed.entry(worker.role.clone()).or_default();
@@ -932,9 +949,29 @@ impl Proofs {
         }
     }
 
-    /// The effort that the bridge acknowledged for the binding in force: what
-    /// its seat event states, or its document until that event is here. An
-    /// event that contradicts the document leaves the effort unknown.
+    /// The effort of this binding by the bridge's document, unless an event of
+    /// the bridge said otherwise.
+    fn bound_effort<'a>(&self, w: &Worker, b: &'a Binding) -> Option<&'a String> {
+        let contradicted = self.contradicted.contains(&(w.role.clone(), b.number))
+            || self
+                .observed
+                .get(&w.role)
+                .and_then(|r| r.evidence.as_ref())
+                .is_some_and(|e| e.binding == *b && e.conflict);
+        b.effort.as_ref().filter(|_| !contradicted)
+    }
+
+    /// Whether this binding is in force and not released, at an effort that the
+    /// bridge acknowledged.
+    pub fn holds(&self, w: &Worker, b: &Binding, snapshot: &crate::Snapshot) -> bool {
+        self.bound_effort(w, b).is_some()
+            && snapshot.workers.get(w).is_some_and(|h| {
+                !h.cleared && h.observed == Some(b.number) && h.current.as_ref() == Some(b)
+            })
+    }
+
+    /// The effort that the bridge acknowledged for the binding in force. Its
+    /// document has it, and its seat event has to agree once that is here.
     pub fn effort(
         &self,
         w: &Worker,
@@ -942,26 +979,36 @@ impl Proofs {
         family: &str,
         snapshot: &crate::Snapshot,
     ) -> Fact<String> {
-        let in_force = snapshot.workers.get(w).is_some_and(|h| {
-            !h.cleared && h.observed == Some(b.number) && h.current.as_ref() == Some(b)
-        });
         let stated = self.observed.get(&w.role).filter(|r| {
             r.number == Some(b.number) || r.evidence.as_ref().is_some_and(|e| e.binding == *b)
         });
-        let effort = match stated {
-            Some(record) => record
-                .evidence
-                .as_ref()
-                .filter(|e| {
-                    record.available && !e.conflict && e.binding == *b && e.family == family
+        let agrees = stated.is_none_or(|r| {
+            r.available
+                && r.evidence.as_ref().is_some_and(|e| {
+                    e.binding == *b && e.family == family && Some(&e.effort) == b.effort.as_ref()
                 })
-                .map(|e| &e.effort),
-            None => b.effort.as_ref(),
+        });
+        self.bound_effort(w, b)
+            .filter(|_| agrees && self.holds(w, b, snapshot))
+            .map_or_else(
+                || Fact::Unknown("no matching current bridge seat effort".into()),
+                |effort| Fact::Known(effort.clone()),
+            )
+    }
+
+    /// The effort that a receipt states, where the binding that its request was
+    /// sent to ran at that same effort.
+    fn receipt_effort(&self, s: &Seen) -> Fact<String> {
+        let Some(stated) = &s.effort else {
+            return Fact::Unknown("not recorded".into());
         };
-        effort.filter(|_| in_force).map_or_else(
-            || Fact::Unknown("no matching current bridge seat effort".into()),
-            |effort| Fact::Known(effort.clone()),
-        )
+        let request = s.request.and_then(|q| self.requests.get(&q));
+        let bound = request.and_then(|r| self.bound_effort(&r.worker, &r.binding));
+        if bound == Some(stated) {
+            Fact::Known(stated.clone())
+        } else {
+            Fact::Unknown(format!("the receipt's {stated} is not that of its binding"))
+        }
     }
 
     /// With `carry`, also judge what the lander may count (#2409): receipts
@@ -1006,10 +1053,7 @@ impl Proofs {
             seat,
             family: s.family.clone(),
             model: s.model.clone(),
-            effort: s
-                .effort
-                .clone()
-                .map_or_else(|| Fact::Unknown("not recorded".into()), Fact::Known),
+            effort: self.receipt_effort(s),
             runtime: Fact::Unknown("not recorded by receipt".into()),
             verdict: s.verdict.clone(),
             // A later writing turn revokes stage credit, while the

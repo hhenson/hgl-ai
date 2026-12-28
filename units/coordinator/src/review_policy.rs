@@ -558,6 +558,11 @@ impl Policy {
             ReviewerRef::Inline(r) => Some(r),
         }
     }
+
+    /// Whether this stage takes a receipt by its effort.
+    pub fn needs_effort(&self, stage: &Stage) -> bool {
+        self.reviewer(stage).is_some_and(|r| r.effort.is_some())
+    }
 }
 
 /// Every place the schema has a table holds a table: `reviewers` and each group, each

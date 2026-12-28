@@ -340,6 +340,10 @@ impl Handling<'_> {
                 let why = "the reviewer has answered the request that it repeats";
                 return Ok(Handled::Refused(why.into()));
             }
+            if !self.holds_effort(hub, &row.proofs, order).await? {
+                let why = "the reviewer is no longer bound at the effort that its stage needs";
+                return Ok(Handled::Refused(why.into()));
+            }
         }
         let seq = self.tell(hub, &row.task, order).await?;
         if row.work.ended {

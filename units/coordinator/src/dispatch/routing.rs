@@ -52,6 +52,9 @@ enum Delivery {
     /// No bind was made: why the bridge refused it, or nothing if its number
     /// was made void.
     Refused(String),
+    /// The reviewer is no longer bound at the effort that its stage needs.
+    /// Nothing was sent, and another pick is due.
+    Superseded,
 }
 
 /// The kit refuses a request with this reason if it came after its time. Then
@@ -347,6 +350,9 @@ struct Intent {
     // The worker this step binds or reuses: a reviewer, or the implementor
     // that takes over a pin update.
     reviewer: Option<(Worker, Binding)>,
+    // The stage takes a reviewer by its effort.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    needs_effort: bool,
     // The rule behind a send-back, and the note's whole text. Later evidence
     // for the same head must not change a note that may already be out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -464,6 +470,7 @@ impl Intent {
             missing: None,
             waits: None,
             reviewer: None,
+            needs_effort: false,
             rule: None,
             text: None,
             conflict: None,
@@ -588,6 +595,7 @@ impl Order {
                 let mut old = old.planned();
                 // An earlier version saved less of what the note is for.
                 old.objected = old.objected.or_else(|| want.objected.clone());
+                old.needs_effort = want.needs_effort;
                 // The text says which findings those are.
                 old.told_findings.clone_from(&want.told_findings);
                 if let (Some(clash), Some(new)) = (&mut old.clash, &want.clash) {
@@ -867,6 +875,7 @@ fn plan_item(
                     ask.answered = ask.answered.filter(|request| *request > through);
                 }
                 ask.reviewer = Some((w, b));
+                ask.needs_effort = doc.rows().is_ok_and(|p| p.needs_effort(row_stage));
                 ask.stamp = Some(checked.stamp(&seat, c, &row.task));
                 Ok(Some(ask))
             },
@@ -1958,6 +1967,7 @@ impl Handling<'_> {
             }
             let order = if same {
                 let mut order = old.unwrap();
+                order.intent.needs_effort = want.as_ref().is_some_and(|i| i.needs_effort);
                 // An unpublished pick can be authorized again under the new
                 // revision. Preserve its id for any in-flight bridge bind.
                 if (order.revision != rules_doc.revision || by.is_some())
@@ -2091,6 +2101,8 @@ impl Handling<'_> {
                     }
                 }
                 Delivery::Pending => continue,
+                // The order stays, so that the next pick supersedes it.
+                Delivery::Superseded => return Ok(ControlFlow::Continue(())),
                 Delivery::Refused(why) => {
                     *j.row.routing.slot(slot) = None;
                     // The bridge judged no bind, so the operator's step stands.
@@ -2173,6 +2185,25 @@ impl Handling<'_> {
                 .retain(|(w, held)| w != step.worker || held != b);
         }
         Ok(evidence)
+    }
+
+    /// Whether a review that needs an effort still has its reviewer at it. A
+    /// bind that was written once can have been followed by another.
+    async fn holds_effort(&self, hub: &dyn Hub, proofs: &Proofs, order: &Order) -> Result<bool> {
+        let intent = &order.intent;
+        let Some((w, b)) = intent.reviewer.as_ref().filter(|_| intent.needs_effort) else {
+            return Ok(true);
+        };
+        let mut now = Snapshot::default();
+        if let Some(doc) = closing::worker_doc(hub, w).await? {
+            now.seat(doc)?;
+        }
+        let holds = proofs.holds(w, b, &now);
+        if !holds {
+            // The next pick has to see what is bound now.
+            self.reading.end();
+        }
+        Ok(holds)
     }
 
     async fn deliver(
@@ -2282,6 +2313,9 @@ impl Handling<'_> {
             if order.bind {
                 j.row.routing.waiting = None;
             }
+            if !self.holds_effort(hub, &j.row.proofs, order).await? {
+                return Ok(Delivery::Superseded);
+            }
             check(*rev).await?;
             hub.publish(decision).await?;
         }
@@ -2293,6 +2327,10 @@ impl Handling<'_> {
             let seq = if let Some(seq) = published(hub, &note, Some(to)).await? {
                 seq
             } else {
+                // The binding can have changed since the decision went out.
+                if !self.holds_effort(hub, &j.row.proofs, order).await? {
+                    return Ok(Delivery::Superseded);
+                }
                 self.notes.send(hub, to, note).await?
             };
             if order.intent.action == "signoff" {

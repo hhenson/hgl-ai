@@ -2,6 +2,8 @@
 //! (#6188).
 use super::*;
 
+const SEAT: &str = "doc.bridge.seat.worker.review.demo.12";
+
 /// The shape of the rules that `examples/v3-core` has for Core.
 fn high_only() -> Value {
     let path = |id: &str, model: &str| {
@@ -45,7 +47,16 @@ async fn bound_as(
     m: &Message,
     wrote: impl Fn(&mut Value) -> bool,
 ) -> Handled {
-    let d = service();
+    bound_by(&service(), p, ctx, m, wrote).await
+}
+
+async fn bound_by(
+    d: &Dispatch,
+    p: &Player,
+    ctx: &Ctx,
+    m: &Message,
+    wrote: impl Fn(&mut Value) -> bool,
+) -> Handled {
     let handled = d.handle(ctx, m);
     tokio::pin!(handled);
     // One that asks for no bind ends here, and leaves no wait for it.
@@ -175,23 +186,154 @@ async fn the_seat_event_can_confirm_or_contradict_the_bound_effort() {
 
 #[tokio::test]
 async fn a_reviewer_bound_without_the_effort_gets_a_new_binding() {
-    let (p, unit, ctx, m) = due(&[(ASTRA, Some("high"))]).await;
-    let bound = seat_says(40, Some("high")).body;
-    let seat = &bound["seat"];
-    p.connect("bridge.host-b")
-        .doc_create(
-            "doc.bridge.seat.worker.review.demo.12",
-            json!({"seat":seat,"repo":"demo","issue":12,"bindings":[bound["binding"]]}),
-        )
-        .await
-        .unwrap();
-    let _answering = p.answer_requests(&unit).await;
-    // This bridge writes nothing, so no review goes out.
-    let done = service().handle(&ctx, &m).await;
-    assert!(matches!(done, Handled::Stuck(_)), "{done:?}");
-    let binds = all(&p, "req.bridge.bind");
-    assert_eq!(binds[0].body["number"], 2);
-    assert_eq!(binds[0].body["account"], "codex-b");
-    assert_eq!(binds[0].body["effort"], "high");
-    assert!(asks(&p).is_empty());
+    // An event that states the effort does not put it in the document, by which
+    // a turn is started.
+    for said in [false, true] {
+        let (p, unit, ctx, m) = due(&[(ASTRA, Some("high"))]).await;
+        let bound = seat_says(6, Some("high"));
+        let seat = &bound.body["seat"];
+        p.connect("bridge.host-b")
+            .doc_create(
+                SEAT,
+                json!({"seat":seat,"repo":"demo","issue":12,
+                    "bindings":[bound.body["binding"]]}),
+            )
+            .await
+            .unwrap();
+        if said {
+            play(&ctx, &bound).await;
+        }
+        let _answering = p.answer_requests(&unit).await;
+        // This bridge writes nothing, so no review goes out.
+        let done = service().handle(&ctx, &m).await;
+        assert!(matches!(done, Handled::Stuck(_)), "{done:?}");
+        let binds = all(&p, "req.bridge.bind");
+        assert_eq!(binds[0].body["number"], 2, "{said}");
+        assert_eq!(binds[0].body["account"], "codex-b");
+        assert_eq!(binds[0].body["effort"], "high");
+        assert!(asks(&p).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_receipt_counts_only_at_the_effort_that_its_binding_had() {
+    for (needed, said, receipt_says, counts) in [
+        (true, Some("high"), "high", true),
+        // Also where the stage takes either.
+        (true, Some("high"), "xhigh", false),
+        (true, Some("medium"), "high", false),
+        (true, None, "high", false),
+        // A stage that needs no effort works without one.
+        (false, Some("medium"), "high", true),
+    ] {
+        let case = format!("{needed} {said:?} {receipt_says}");
+        let (p, unit, ctx, m) = due(&[(ASTRA, Some("high"))]).await;
+        if !needed {
+            revise(&p, "rules", "doc.rules.rules", |r| {
+                for path in r["review"]["rule"][0]["path"].as_array_mut().unwrap() {
+                    let reviewer = path["stage"][0]["reviewer"].as_object_mut().unwrap();
+                    reviewer.remove("effort");
+                }
+            })
+            .await;
+        }
+        assert_eq!(bound_as(&p, &ctx, &m, |_| true).await, Handled::Done);
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &seat_says(40, said)).await;
+        let mut reply = receipt(&asks(&p)[0], 41, ASTRA, "clean");
+        reply.body["receipt_effort"] = json!(receipt_says);
+        play(&ctx, &reply).await;
+        let landings = all(&p, "req.lander.land").len();
+        assert_eq!(landings, usize::from(counts), "{case}");
+        assert!(answering.findings().is_empty(), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn what_was_said_of_an_earlier_binding_still_bars_its_receipt() {
+    for contradicted in [false, true] {
+        let (p, unit, ctx, m) = due(&[(ASTRA, Some("high"))]).await;
+        assert_eq!(bound_as(&p, &ctx, &m, |_| true).await, Handled::Done);
+        let answering = p.answer_requests(&unit).await;
+        // The reviewer is bound anew before the event of its first binding.
+        let mut next = seat_says(39, Some("high"));
+        next.body["binding"]["number"] = json!(2);
+        revise(&p, "bridge.host-b", SEAT, |d| {
+            d["bindings"].as_array_mut().unwrap().push(stored(&next));
+        })
+        .await;
+        play(&ctx, &next).await;
+        if contradicted {
+            play(&ctx, &seat_says(40, Some("medium"))).await;
+        }
+        let first = receipt(&asks(&p)[0], 41, ASTRA, "clean");
+        play(&ctx, &first).await;
+        let landings = all(&p, "req.lander.land").len();
+        assert_eq!(landings, usize::from(!contradicted), "{contradicted}");
+        assert!(answering.findings().is_empty());
+    }
+}
+
+/// Another binding follows the one that was asked for, before its note is out:
+/// at once, or after a cut that left the decision alone.
+#[tokio::test]
+async fn a_superseded_binding_gets_no_note_and_the_next_pick_does() {
+    for cut in [false, true] {
+        let (p, _, ctx, m) = due(&[(ASTRA, Some("high"))]).await;
+        let mut medium = seat_says(39, Some("medium"));
+        medium.body["binding"]["number"] = json!(2);
+        let rebind = || {
+            revise(&p, "bridge.host-b", SEAT, |d| {
+                d["bindings"].as_array_mut().unwrap().push(stored(&medium));
+            })
+        };
+        if cut {
+            let inner = Dispatch {
+                notes: Arc::new(CutDelivery),
+                ..service()
+            };
+            let done = bound_by(&inner, &p, &ctx, &m, |_| true).await;
+            assert!(matches!(done, Handled::Stuck(_)), "{done:?}");
+            assert_eq!(decisions(&p, "review").len(), 1);
+            rebind().await;
+        }
+        let bridge = async {
+            for n in 1 + usize::from(cut)..=2 {
+                p.hub.until(|_| all(&p, "req.bridge.bind").len() >= n).await;
+                let request = all(&p, "req.bridge.bind").remove(n - 1);
+                if n == 1 {
+                    bridge_wrote(&p, &request).await;
+                    rebind().await;
+                } else {
+                    let mut binding = request.body.clone();
+                    binding.as_object_mut().unwrap().remove("worker");
+                    revise(&p, "bridge.host-b", SEAT, |d| {
+                        d["bindings"].as_array_mut().unwrap().push(binding);
+                    })
+                    .await;
+                }
+                let reply = Reply::done().body(&request.env.id);
+                let bridge = p.connect("bridge.host-b");
+                bridge.answer(&request, reply).await.unwrap();
+            }
+            std::future::pending::<()>().await;
+        };
+        let d = service();
+        let done = tokio::select! {
+            done = d.handle(&ctx, &m) => done,
+            () = bridge => unreachable!(),
+        };
+        assert_eq!(done, Handled::Done, "{cut}");
+        let binds = all(&p, "req.bridge.bind");
+        assert_eq!(binds.len(), 2, "{cut}");
+        assert_eq!(binds[1].body["number"], 3, "{cut}");
+        assert_eq!(binds[1].body["effort"], "high", "{cut}");
+        let reviews = decisions(&p, "review");
+        assert_eq!(reviews.len(), 2, "{cut}");
+        assert_eq!(reviews[1].body["supersedes"], reviews[0].env.id, "{cut}");
+        let notes = asks(&p);
+        assert_eq!(notes.len(), 1, "{cut}");
+        let step = notes[0].env.about.as_ref().unwrap().step.as_ref();
+        assert_eq!(step, Some(&reviews[1].env.id), "{cut}");
+    }
 }
