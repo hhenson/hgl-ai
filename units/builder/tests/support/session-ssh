@@ -31,6 +31,7 @@ fi
 case $* in *' dd if='*) [ ! -e "$state/copy-fails" ] || exit 255 ;; esac
 case $* in
   *'hgl-ai-boot '*) exit 0 ;;
+  *'hgl-ai-pid '*) [ ! -e "$state/step-start-fails" ] || exit 255 ;;
   *' kill-record '*)
     echo kill >> "$state/kills"
     # The nonces whose kill fails, or hangs, one a line; `all` for each.
@@ -76,6 +77,9 @@ else
 fi
 wait "$!"
 code=$?
+case $* in
+  *'hgl-ai-step-ended '*) [ ! -e "$state/step-exit-lost" ] || exit 255 ;;
+esac
 # A command killed by a signal has no exit code, and ssh reports a lost session.
 if [ "$code" -gt 128 ] && [ "$code" -le 192 ]; then code=255; fi
 exit "$code"

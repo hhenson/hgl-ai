@@ -528,14 +528,25 @@ pub(super) fn step_runner_setup(path: &str) -> String {
     )
 }
 
-pub(super) fn step_marker(nonce: &str, event: &str) -> String {
-    format!("hgl-ai-step-{event} {nonce}\n")
+pub(super) fn step_end_prefix(nonce: &str) -> String {
+    format!("hgl-ai-step-ended {nonce} ")
 }
 
-pub(super) fn report_step(nonce: &str, event: &str) -> String {
+pub(super) fn report_step_end(nonce: &str) -> String {
+    format!(
+        "printf '%s%s\\n' {} \"$rc\" >&2\n",
+        Dialect::Posix.quote(&step_end_prefix(nonce))
+    )
+}
+
+pub(super) fn step_cleaned_marker(nonce: &str) -> String {
+    format!("hgl-ai-step-cleaned {nonce}\n")
+}
+
+pub(super) fn report_step_cleaned(nonce: &str) -> String {
     format!(
         "printf '%s\\n' {} >&2\n",
-        Dialect::Posix.quote(step_marker(nonce, event).trim_end()),
+        Dialect::Posix.quote(step_cleaned_marker(nonce).trim_end()),
     )
 }
 
@@ -586,13 +597,13 @@ pub fn recorded_command(
             let (run, ended, cleanup, confirmed) = match step_runner_path(what, nonce, roots) {
                 Some(path) => (
                     format!("({}/bin/sh -c \"$1\")", step_runner_setup(path)),
-                    report_step(nonce, "ended"),
+                    report_step_end(nonce),
                     format!(
                         "if [ \"$(hgl_hi \"$odir\")\" != \"$3\" ] || \
                          ! ({}) >/dev/null 2>&1; then exit \"$rc\"; fi\n",
                         dialect.remove(path),
                     ),
-                    report_step(nonce, "cleaned"),
+                    report_step_cleaned(nonce),
                 ),
                 None => (
                     "/bin/sh -c \"$1\"".into(),
@@ -743,6 +754,25 @@ pub fn highest_owner(dialect: Dialect, work_dir: &str) -> Result<RemoteCmd, Stri
     }
 }
 
+const POSIX_PATH_ABSENT: &str = r#"hgl_path_absent() {
+  path=$1
+  while [ -n "$path" ]; do
+    case $path in */*) parent="${path%/*}" ;; *) parent=. ;; esac
+    hgl_absent "${parent:-/}" "${path##*/}" && return 0
+    [ "$parent" != . ] || break
+    path=$parent
+  done
+  return 1
+}
+"#;
+
+pub(super) fn step_scratch_absent(path: &str) -> String {
+    format!(
+        "{POSIX_LIST_FNS}{POSIX_PATH_ABSENT}hgl_path_absent {}",
+        Dialect::Posix.quote(path),
+    )
+}
+
 /// Print `gone HIGHEST` if the record of the POSIX command `nonce` of `owner` is proven not
 /// to be there, else `kept HIGHEST`. The marker is read first: a command that records after
 /// a higher one is there runs nothing. Only a whole listing without the name is proof: of
@@ -761,16 +791,7 @@ pub(super) fn former_record(
     format!(
         "{POSIX_HIGHEST_FN}\
 {POSIX_LIST_FNS}\
-hgl_path_absent() {{\n\
-  path=$1\n\
-  while [ -n \"$path\" ]; do\n\
-    case $path in */*) parent=\"${{path%/*}}\" ;; *) parent=. ;; esac\n\
-    hgl_absent \"${{parent:-/}}\" \"${{path##*/}}\" && return 0\n\
-    [ \"$parent\" != . ] || break\n\
-    path=$parent\n\
-  done\n\
-  return 1\n\
-}}\n\
+{POSIX_PATH_ABSENT}\
 work={work}\n\
 own={own}\n\
 hi=$(hgl_hi \"$work/owner\")\n\

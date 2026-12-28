@@ -1539,7 +1539,7 @@ pub async fn supervise(
 enum Orphan {
     /// Unrecorded SSH shell. Its PID can arrive after the output drain deadline.
     Pid {
-        pid: Arc<OnceLock<u32>>,
+        pid: Arc<OnceLock<Option<u32>>>,
         runner_tmp: String,
     },
     StepScratch(String),
@@ -2653,9 +2653,21 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         self.reachable()?;
         match orphan {
             Orphan::Pid { pid, runner_tmp } => {
-                let pid = pid.get().ok_or_else(|| {
-                    HostError::Failed(format!("waiting for the remote PID for {runner_tmp}"))
-                })?;
+                let Some(pid) = pid.get() else {
+                    return Err(HostError::Failed(format!(
+                        "waiting for the remote PID for {runner_tmp}"
+                    )));
+                };
+                let Some(pid) = pid else {
+                    let out = self.exec(&remote_owner::step_scratch_absent(runner_tmp), SHORT)?;
+                    return if out.ok {
+                        Ok(())
+                    } else {
+                        Err(HostError::Failed(format!(
+                            "remote PID unavailable and scratch absence unproven for {runner_tmp}"
+                        )))
+                    };
+                };
                 self.exec_line(&self.dialect.kill_tree(*pid), SHORT)?;
                 // Retire the PID before doing anything that may fail and be retried.
                 let scratch = Orphan::StepScratch(runner_tmp.clone());
@@ -2684,7 +2696,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         }
     }
 
-    fn end_unrecorded_step(&self, pid: &Arc<OnceLock<u32>>, runner_tmp: &str) {
+    fn end_unrecorded_step(&self, pid: &Arc<OnceLock<Option<u32>>>, runner_tmp: &str) {
         let _settling = self
             .settling_orphans
             .lock()
@@ -3165,8 +3177,8 @@ impl Executor for Ssh {
                             let setup = remote_owner::step_runner_setup(&runner_tmp);
                             let payload = self.dialect.quote(&payload);
                             let cleanup = self.dialect.remove(&runner_tmp);
-                            let ended = remote_owner::report_step(&nonce, "ended");
-                            let cleaned = remote_owner::report_step(&nonce, "cleaned");
+                            let ended = remote_owner::report_step_end(&nonce);
+                            let cleaned = remote_owner::report_step_cleaned(&nonce);
                             let wrapper = format!(
                                 "{pid}({setup}/bin/sh -c {payload})\nrc=$?\n{ended}\
                                  if ({cleanup}) >/dev/null 2>&1; then\n{cleaned}fi\nexit \"$rc\""
@@ -3220,8 +3232,8 @@ impl Executor for Ssh {
         }
         let pid = Arc::new(OnceLock::new());
         let recipe_end = Arc::new(OnceLock::new());
-        let ended_marker = remote_owner::step_marker(&nonce, "ended");
-        let cleaned_marker = remote_owner::step_marker(&nonce, "cleaned");
+        let ended_marker = remote_owner::step_end_prefix(&nonce);
+        let cleaned_marker = remote_owner::step_cleaned_marker(&nonce);
         let stderr_tail = Arc::new(Mutex::new(Vec::<u8>::new()));
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         if let Some(out) = child.stdout.take() {
@@ -3231,20 +3243,22 @@ impl Executor for Ssh {
                 if strip_pid {
                     let mut rd = BufReader::new(out);
                     let mut first = Vec::new();
-                    if rd.read_until(b'\n', &mut first).is_ok() {
+                    let remote_pid = if rd.read_until(b'\n', &mut first).is_ok() {
                         match first.strip_prefix(PID_MARK) {
-                            Some(rest) => {
-                                if let Ok(n) = String::from_utf8_lossy(rest).trim().parse::<u32>()
-                                    && n != 0
-                                {
-                                    let _ = pid.set(n);
-                                }
-                            }
-                            None => {
+                            Some(rest) if first.ends_with(b"\n") => String::from_utf8_lossy(rest)
+                                .trim()
+                                .parse::<u32>()
+                                .ok()
+                                .filter(|&n| n != 0),
+                            _ => {
                                 let _ = file.lock().map(|mut f| f.write_all(&first));
+                                None
                             }
                         }
-                    }
+                    } else {
+                        None
+                    };
+                    let _ = pid.set(remote_pid);
                     copy(rd, &file);
                 } else {
                     copy(out, &file);
@@ -3268,6 +3282,7 @@ impl Executor for Ssh {
         let startup_deadline = started + PS_BOOTSTRAP_TIMEOUT.min(step.time);
         let mut startup_timed_out = false;
         let mut killing: Option<Instant> = None;
+        let mut cleanup_expired = false;
         // The remote tree's kill was sent (or handed to cleanup); its pid (or record) may
         // arrive after the stop, so it is looked for through the grace.
         let mut remote_killed = false;
@@ -3295,6 +3310,19 @@ impl Executor for Ssh {
                 let _ = child.wait();
                 break None;
             }
+            // After cap reports its exit, only the wrapper's cleanup remains.
+            if killing.is_none()
+                && let Some((ended, _)) = recipe_end.get()
+            {
+                if now.saturating_duration_since(*ended) >= SHORT {
+                    cleanup_expired = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
             if killing.is_none() && (stop.load(Ordering::SeqCst) || now >= deadline) {
                 if stop.load(Ordering::SeqCst) {
                     r.stopped = true;
@@ -3320,7 +3348,7 @@ impl Executor for Ssh {
                         }
                     }
                     remote_killed = true;
-                } else if pid.get().is_some() {
+                } else if matches!(pid.get(), Some(Some(_))) {
                     self.end_unrecorded_step(&pid, &runner_tmp);
                     remote_killed = true;
                 }
@@ -3342,9 +3370,6 @@ impl Executor for Ssh {
             killing.is_none() && status == Some(SSH_FAILED) && conn.lost_until(generation, asked);
         let stopped_asking = lost && asked.stopped();
         let dropped = lost && !stopped_asking;
-        if stopped_asking {
-            r.stopped = true;
-        }
         if dropped {
             conn.mark_down("the connection dropped during a step");
             self.kick.notify_one();
@@ -3363,15 +3388,28 @@ impl Executor for Ssh {
             Some(tail) => (tail, true),
             None => (tail.as_str(), false),
         };
-        let payload_ended = tail.ends_with(&ended_marker);
-        let tail = tail.strip_suffix(&ended_marker).unwrap_or(tail);
+        let tail = tail
+            .rsplit_once(&ended_marker)
+            .filter(|(_, code)| {
+                code.strip_suffix('\n')
+                    .is_some_and(|code| code.parse::<u8>().is_ok())
+            })
+            .map_or(tail, |(report, _)| report);
+        let completion = recipe_end.get().copied();
         if !remote_killed {
             if let Some(tracked) = &mut tracked {
-                if cleaned {
+                if self.dialect == Dialect::PowerShell && killing.is_none() {
+                    tracked.answered(status);
+                } else if cleaned {
                     tracked.ended();
                 }
             } else if !cleaned {
-                if !payload_ended && (killing.is_some() || status.is_none_or(|code| code >= 128)) {
+                if cleanup_expired {
+                    self.orphans().push(Orphan::Pid {
+                        pid: pid.clone(),
+                        runner_tmp: runner_tmp.clone(),
+                    });
+                } else if killing.is_some() || status.is_none_or(|code| code >= 128) {
                     // Keep the reader's PID cell even when it has not received the first line.
                     self.end_unrecorded_step(&pid, &runner_tmp);
                 } else {
@@ -3396,10 +3434,8 @@ impl Executor for Ssh {
             Some(ack) => ack.get().copied(),
         };
         r.wall = r.launched.map_or(Duration::ZERO, |at| {
-            recipe_end
-                .get()
-                .copied()
-                .unwrap_or(transport_end)
+            completion
+                .map_or(transport_end, |(ended, _)| ended)
                 .saturating_duration_since(at)
         });
         r.exit = Some(status.unwrap_or(128 + 9));
@@ -3425,15 +3461,16 @@ impl Executor for Ssh {
             ));
         } else if killing.is_some() {
             r.exit = Some(if r.limit.is_some() { 124 } else { 143 });
-        } else if lost {
+        } else if lost && completion.is_none() {
             if stopped_asking {
+                r.stopped = true;
                 r.exit = Some(143);
             } else {
                 r.unreachable = true;
             }
         } else if let Some(why) = remote_owner::parse_fenced(status, tail) {
             r.error = Some(format!("remote ownership lost: {why}"));
-        } else if let Some(code) = status {
+        } else if let Some(code) = completion.map(|(_, code)| code).or(status) {
             r.cap = Some(step.mem_bytes);
             if let Err(e) = super::launch::remote_reply(&mut r, code, tail.as_bytes()) {
                 r.error = Some(format!("remote cap: {e}{cut_off}"));
@@ -4013,7 +4050,7 @@ fn copy_with_tail(
     tail: &Mutex<Vec<u8>>,
     ack: Option<&OnceLock<Instant>>,
     ended_marker: &str,
-    recipe_end: &OnceLock<Instant>,
+    recipe_end: &OnceLock<(Instant, i32)>,
 ) {
     const KEEP: usize = 65538;
     pump_output(r, ack, |chunk| {
@@ -4025,13 +4062,19 @@ fn copy_with_tail(
             let excess = (t.len() + chunk.len()).saturating_sub(KEEP);
             t.drain(..excess);
             t.extend_from_slice(chunk);
-            let overlap = chunk.len() + ended_marker.len() - 1;
-            if recipe_end.get().is_none()
-                && t[t.len().saturating_sub(overlap)..]
+            if recipe_end.get().is_none() {
+                let overlap = chunk.len() + ended_marker.len() + 4;
+                let suffix = &t[t.len().saturating_sub(overlap)..];
+                if let Some(start) = suffix
                     .windows(ended_marker.len())
-                    .any(|window| window == ended_marker.as_bytes())
-            {
-                let _ = recipe_end.set(Instant::now());
+                    .position(|window| window == ended_marker.as_bytes())
+                    && let Some(end) = suffix[start..].iter().position(|&byte| byte == b'\n')
+                    && let Ok(code) =
+                        std::str::from_utf8(&suffix[start + ended_marker.len()..start + end])
+                    && let Ok(code) = code.parse::<u8>()
+                {
+                    let _ = recipe_end.set((Instant::now(), i32::from(code)));
+                }
             }
         }
     });

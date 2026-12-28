@@ -74,6 +74,10 @@ impl Remote {
     }
 
     fn unowned_with(&self, waits: Live) -> Ssh {
+        self.unrecorded(waits).recorded()
+    }
+
+    fn unrecorded(&self, waits: Live) -> Ssh {
         let proxy = self.root.join("proxy");
         let alias = self.root.to_str().unwrap();
         let conn = Conn::direct(
@@ -94,7 +98,6 @@ impl Remote {
         )
         .with_cap(&self.path("cap"))
         .with_waits(waits)
-        .recorded()
     }
 
     fn ssh(&self, owner: i128) -> Ssh {
@@ -422,6 +425,24 @@ fn a_stop_or_the_time_limit_ends_the_setup_of_a_step() {
 }
 
 #[test]
+fn an_ssh_disconnect_before_the_unrecorded_shell_starts_does_not_hold_cleanup() {
+    let remote = Remote::new();
+    let ssh = remote.unrecorded(Live::of(remote.root.join("host.toml")));
+    remote.set("step-start-fails", "");
+    let ws = remote.workspace();
+    let log = remote.root.join("unrecorded-step.log");
+    let step = StepSpec {
+        script: "exit 23".into(),
+        ..remote.waiting_step()
+    };
+    let run = ssh.run_step(&ws, &step, &log, &Cancel::default());
+    assert!(run.unreachable, "{run:?}");
+    assert_eq!(fs::read_dir(&ws.tmp).unwrap().count(), 0);
+    ssh.settle(None).unwrap();
+    assert!(!ssh.unsettled());
+}
+
+#[test]
 fn a_step_whose_kill_fails_stays_tracked() {
     let remote = Remote::new();
     let ssh = remote.ssh(1);
@@ -459,7 +480,12 @@ fn a_step_whose_kill_fails_stays_tracked() {
 #[test]
 fn a_successor_recovers_step_scratch_after_the_former_owner_cannot_remove_it() {
     let remote = Remote::new();
-    let old = remote.ssh(1);
+    let old = Remote::owned(
+        remote
+            .unowned()
+            .with_journal(remote.root.join("old-journal")),
+        1,
+    );
     let tools = remote.root.join("step-cleanup-tools");
     fs::create_dir(&tools).unwrap();
     executable(
@@ -476,7 +502,9 @@ exec /bin/rm "$@"
         ..remote.waiting_step()
     };
     let log = remote.root.join("completed-step.log");
+    remote.set("step-exit-lost", "");
     let run = old.run_step(&ws, &step, &log, &Cancel::default());
+    remote.unset("step-exit-lost");
     assert_eq!(run.exit, Some(23), "{run:?}");
     let (cancelled, run) = remote.step(&old, |_, _, cancel| cancel.cancel());
     assert!(run.stopped && !runs(&cancelled), "{run:?}");
@@ -520,10 +548,9 @@ exec /bin/rm "$@"
     fs::remove_dir_all(tools).unwrap();
     let _successor = remote.ssh(2);
     assert_eq!((runner_dirs(), command_records()), (0, 0));
+    assert!(old.unsettled());
     old.settle(None).unwrap();
-    remote.kills();
-    old.settle(None).unwrap();
-    assert_eq!(remote.kills(), 0);
+    assert!(!old.unsettled());
 }
 
 #[test]
