@@ -1,5 +1,25 @@
 use super::*;
 
+/// Dropping preparation interrupts hub retries. A blocking local copy keeps
+/// its progress sender until it stops using the files that cleanup removes.
+pub(super) async fn stop_fetch(fetch: &Cancel, mut updates: tokio::sync::watch::Receiver<Value>) {
+    fetch.cancel();
+    while updates.changed().await.is_ok() {}
+}
+
+#[tokio::test(start_paused = true)]
+async fn cleanup_waits_for_the_cancelled_local_copy_to_release_its_sender() {
+    let fetch = Cancel::default();
+    let (copy, updates) = tokio::sync::watch::channel(Value::Null);
+    copy.send_replace(json!({"file":1,"files":2}));
+    let stopping = stop_fetch(&fetch, updates);
+    tokio::pin!(stopping);
+    assert!(futures::poll!(&mut stopping).is_pending());
+    assert!(fetch.is_cancelled());
+    drop(copy);
+    stopping.await;
+}
+
 /// Publish the latest file and byte counts at most once a second. Preparation
 /// never waits for this. Its next revision clears the last report.
 pub(super) async fn fetching(
@@ -227,6 +247,7 @@ impl Worker {
         let recipe = job.meta.recipe_rev;
         let (rows, stated) = tokio::sync::watch::channel(None);
         let own = self.lane.clone();
+        let line = self.line.clone();
         let running = tokio::task::spawn_blocking(move || {
             let mut running = BTreeSet::<String>::new();
             let mut first = true;
@@ -253,6 +274,9 @@ impl Worker {
                     changes.push(None)
                 }
                 changes.extend(running.difference(&now).map(|_| now.first().cloned()));
+                if now.difference(&running).next().is_some() {
+                    line.send_modify(|line| line.starts += 1);
+                }
                 changes.extend(now.difference(&running).map(|v| Some(v.clone())));
                 // Suites that end without a start change the count alone.
                 if changes.is_empty() && left != stated {

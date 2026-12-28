@@ -39,9 +39,7 @@ fn attach_bounded(
         return;
     };
     let room = body_limit.saturating_sub(encoded.len());
-    // A single text byte can take six bytes in JSON.
-    let mut left = limit.min(room / 6);
-    if left == 0 {
+    if room < 6 {
         return;
     }
 
@@ -56,6 +54,21 @@ fn attach_bounded(
             Some((step, tail, String::new()))
         })
         .collect();
+    // Reserve the field and every possible row before budgeting escaped text.
+    let empty_rows: Vec<_> = logs
+        .iter()
+        .map(|(step, _, _)| json!({"step": step, "text": ""}))
+        .collect();
+    let Ok(rows) = serde_json::to_vec(&empty_rows) else {
+        return;
+    };
+    let overhead = r#","failure_logs":"#.len() + rows.len();
+    // A single text byte can take six bytes in JSON.
+    let mut left = limit.min(room.saturating_sub(overhead) / 6);
+    if left == 0 {
+        return;
+    }
+
     let diagnostics = [&body["errors"], &body["tests"]["failures"]]
         .into_iter()
         .flat_map(|rows| rows.as_array().into_iter().flatten());
@@ -281,7 +294,13 @@ mod tests {
         attach_bounded(&mut note["body"], None, DEFAULT_TEXT_BYTES, |_| {
             Some(vec![0])
         });
-        assert!(note["body"]["failure_logs"].is_array());
+        let excerpts = note["body"]["failure_logs"].as_array().unwrap();
+        let text = excerpts[0]["text"].as_str().unwrap();
+        assert!(text.starts_with("\0"));
+        assert!(text.len() < DEFAULT_TEXT_BYTES);
+        assert!(
+            serde_json::to_vec(&note["body"]).unwrap().len() <= MAX_MESSAGE_BYTES - ENVELOPE_BYTES
+        );
         assert!(serde_json::to_vec(&note).unwrap().len() <= MAX_MESSAGE_BYTES);
     }
 

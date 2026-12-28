@@ -4,7 +4,7 @@ use crate::{
     build::{Platform, StepStatus, check_build_id, check_repo, new_build_id},
     lane::{Lane, Settings},
     lock::FileLock,
-    service::{Tester, Worker, records, resources::IN_FORCE, way_out},
+    service::{Tester, Worker, records, resources, resources::IN_FORCE, way_out},
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -222,14 +222,14 @@ pub async fn serve_lane(
     std::fs::create_dir_all(&cfg.root)?;
     let path = cfg.root.join("tester.lock");
     let mut lock = FileLock::try_lock(&path)?;
+    let mut standby = lock.is_none();
     let host = cfg.host.clone();
     let worker = Worker::new(lane(cfg)?);
     let served: Result<()> = async {
         let (hub, open) = if lock.is_some() {
             // A start waits for a cap that an earlier process left.
-            tokio::select! {
-                started = begin(&worker, &h) => started?,
-                Some(()) = stops.next() => return Ok(()),
+            if !begin_unless_stopped(&worker, &h, next_stop(&mut stops)).await? {
+                return Ok(());
             }
             (h.clone(), None)
         } else {
@@ -244,9 +244,17 @@ pub async fn serve_lane(
         if let Some(id) = way::boot_id() {
             service = service.boot_id(&id);
         }
-        let mut running = service
-            .start(Tester::new(contracts, worker.clone()))
-            .await?;
+        // Recovery can already be fetching while the kit opens its streams.
+        // Before start returns there is no runner to stop.
+        let mut running = tokio::select! {
+            biased;
+            Some(()) = stops.next() => {
+                worker.quiesce();
+                drain(&worker, next_stop(&mut stops)).await;
+                return Ok(());
+            }
+            up = service.start(Tester::new(contracts, worker.clone())) => up?,
+        };
         if let Some(open) = open {
             let begun = tokio::select! {
                 biased;
@@ -255,6 +263,7 @@ pub async fn serve_lane(
             };
             match begun {
                 Ok(true) => {
+                    standby = false;
                     open.send_replace(true);
                 }
                 Ok(false) => return Ok(running.stop().await?),
@@ -265,9 +274,9 @@ pub async fn serve_lane(
             }
         }
         tokio::select! {
-            // Closing the runner's status channel wakes this wait.
-            _ = running.wait(|_| false) => running.join().await?,
+            biased;
             Some(()) = stops.next() => finish(&worker, running, &mut stops).await?,
+            _ = running.wait(|_| false) => running.join().await?,
         }
         Ok(())
     }
@@ -276,6 +285,14 @@ pub async fn serve_lane(
     // including takeover and scratch cleanup from an interrupted start.
     worker.shutdown().await;
     drop(lock);
+    if standby {
+        use futures::FutureExt;
+        // Never wait for a second hub read on exit. An uncleared lease expires.
+        let clear = resources::standby(h.as_ref(), &worker.lane, false);
+        if let Some(Err(e)) = clear.now_or_never() {
+            tracing::warn!(%e, "could not clear standby");
+        }
+    }
     progress();
     served?;
     display(json!({"stopped":true}))
@@ -290,14 +307,37 @@ pub(crate) async fn take_over(
     lock: &mut Option<FileLock>,
     grant: impl Future<Output = std::io::Result<FileLock>>,
 ) -> Result<bool> {
-    use futures::FutureExt;
     let stop = next_stop(stops);
     tokio::pin!(stop);
     tokio::select! {
         biased;
         () = &mut stop => return Ok(false),
         guard = grant => *lock = Some(guard?),
+        () = resources::waiting(h.as_ref(), &worker.lane) => unreachable!(),
     }
+    tokio::select! {
+        biased;
+        () = &mut stop => return Ok(false),
+        cleared = resources::standby(h.as_ref(), &worker.lane, false) => {
+            if let Err(e) = cleared {
+                tracing::warn!(%e, "could not clear standby");
+            }
+        }
+    }
+    let active = begin_unless_stopped(worker, h, stop).await?;
+    if active {
+        tracing::info!("the other tester has ended: taking work");
+    }
+    Ok(active)
+}
+
+pub(crate) async fn begin_unless_stopped(
+    worker: &Worker,
+    h: &Arc<dyn Hub>,
+    stop: impl Future<Output = ()>,
+) -> Result<bool> {
+    use futures::FutureExt;
+    tokio::pin!(stop);
     let activate = tokio::select! {
         biased;
         () = &mut stop => return Ok(false),
@@ -307,13 +347,12 @@ pub(crate) async fn take_over(
         return Ok(false);
     }
     activate();
-    tracing::info!("the other tester has ended: taking work");
     Ok(true)
 }
 
+#[cfg(test)]
 pub(crate) async fn begin(worker: &Worker, h: &Arc<dyn Hub>) -> Result<()> {
-    let activate = prepare(worker, h).await?;
-    activate();
+    begin_unless_stopped(worker, h, std::future::pending()).await?;
     Ok(())
 }
 
@@ -343,6 +382,11 @@ async fn finish(
     if let Err(error) = &stopped {
         tracing::error!(%error, "the service failed as it stopped");
     }
+    drain(worker, again).await;
+    Ok(stopped?)
+}
+
+async fn drain(worker: &Worker, again: impl Future<Output = ()>) {
     let left = worker.at_work();
     if !left.is_empty() {
         tracing::info!(runs = %left.join(" "), "the exit waits for these");
@@ -350,9 +394,8 @@ async fn finish(
     tokio::select! {
         biased;
         () = worker.drained() => {}
-        () = &mut again => tracing::warn!("stopped again: ending what still runs"),
+        () = again => tracing::warn!("stopped again: ending what still runs"),
     }
-    Ok(stopped?)
 }
 
 async fn next_stop(stops: &mut (impl Stream<Item = ()> + Unpin)) {
@@ -914,9 +957,12 @@ pub(crate) async fn client(
                 let doc = h.doc_get(&name).await?;
                 let mut row = doc.with_context(|| format!("no {name}"))?.value;
                 if let Some(host) = name.strip_prefix(IN_FORCE)
-                    && let Some(load) = crate::service::resources::load(h, host).await
+                    && let Some(load) = resources::load(h, host).await
                 {
                     row["load"] = json!(load);
+                }
+                if let Some(reason) = resources::handover(h, &mut row).await {
+                    row["reason"] = reason.into();
                 }
                 rows.push(row);
             }
@@ -931,6 +977,17 @@ pub(crate) async fn client(
                 .await?
                 .context("unknown run")?
                 .value;
+            if matches!(r["status"].as_str(), Some("queued" | "running"))
+                && let Some(host) = r["host"].as_str()
+                && let Ok(Some(mut row)) = h.doc_get(&format!("{IN_FORCE}{host}")).await
+                && let Some(reason) = resources::handover(h, &mut row.value).await
+            {
+                if r["status"] == "queued" {
+                    r["reason"] = reason.clone().into();
+                    r.as_object_mut().unwrap().remove("queue_position");
+                }
+                r["handover"] = reason.into();
+            }
             let mut s: crate::build::Summary = serde_json::from_value(r.clone())?;
             s.wall_ms = s.wall_ms_at(h.clock().now());
             let way = way_out(&r);

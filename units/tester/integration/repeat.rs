@@ -36,6 +36,14 @@ async fn pack_with(
     p: &Player,
     own: BTreeMap<String, Vec<u8>>,
 ) -> (Value, tokio::task::JoinHandle<()>) {
+    let (built, files) = pack_files(p, own).await;
+    (built, builder(p, files).await)
+}
+
+async fn pack_files(
+    p: &Player,
+    own: BTreeMap<String, Vec<u8>>,
+) -> (Value, BTreeMap<String, Vec<u8>>) {
     let recipe = b"repo='demo'
 unit='builder'
 [[step]]
@@ -68,8 +76,7 @@ parser='cargo'
         )
         .await
         .unwrap();
-    let files = files.into_iter().chain(own).collect();
-    (built, builder(p, files).await)
+    (built, files.into_iter().chain(own).collect())
 }
 
 async fn start(p: &Player, e: &Examples, dir: &Path) -> (Worker, Running) {

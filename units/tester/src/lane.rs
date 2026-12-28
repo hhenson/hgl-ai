@@ -34,10 +34,17 @@ mod memory_disk;
 pub(crate) mod scratch;
 use followed::{Followed, InForce};
 
+fn queue_stall_seconds() -> u32 {
+    180
+}
+
 #[derive(Deserialize)]
 pub struct Settings {
     pub host: String,
     pub root: PathBuf,
+    /// Alert when a queued test has free capacity but no step starts.
+    #[serde(default = "queue_stall_seconds")]
+    pub queue_stall_seconds: u32,
     /// The local builder's service root, set independently of any file offer.
     pub builder_root: Option<PathBuf>,
     #[serde(flatten)]
@@ -493,7 +500,8 @@ async fn fetch(
                     );
                     progress.bytes(0, size);
                     let (to, guard, report) = (target.clone(), cancel.clone(), progress.clone());
-                    // Join even on cancellation. Cleanup must not race a copy in flight.
+                    // Keep report inside the blocking task. On handover its
+                    // sender keeps cleanup waiting even if the join is dropped.
                     match tokio::task::spawn_blocking(move || source.copy(&to, &guard, &report))
                         .await?
                     {
@@ -1091,10 +1099,12 @@ impl Lane {
         }
         ensure!(index.symlink_metadata()?.is_dir(), "invalid run index");
         for id in ids {
-            if let Err(e) = fs::remove_file(index.join(id))
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(e.into());
+            for path in [index.join(id), index.join(format!("{id}.return"))] {
+                if let Err(e) = fs::remove_file(path)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(e.into());
+                }
             }
         }
         Ok(())
@@ -1593,12 +1603,14 @@ fn task_cleanup_is_scoped_even_with_a_missing_or_misdirected_index() {
         .take(&run("20261218-172235-9c04ee", "demo", 13))
         .unwrap();
     let index = root.path().join("index");
-    fs::remove_file(index.join(&ids[0])).unwrap();
+    let marker = index.join(format!("{}.return", ids[0]));
+    fs::rename(index.join(&ids[0]), &marker).unwrap();
     fs::write(index.join(&ids[1]), serde_json::to_vec(&other).unwrap()).unwrap();
     let task = task(&first).unwrap();
     // A run that is not named keeps its output.
     lane.remove(&task, &ids[..1]).unwrap();
     assert!(!dir.exists() && second.exists());
+    assert!(!marker.exists());
     for _ in 0..2 {
         lane.remove(&task, &ids).unwrap();
         assert!(!second.exists() && !second.parent().unwrap().exists());

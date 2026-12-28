@@ -25,6 +25,9 @@ struct Entry {
 pub(super) struct Line {
     entries: Vec<Entry>,
     slots: u32,
+    pub(super) draining: bool,
+    pub(super) returned: BTreeSet<String>,
+    pub(super) starts: u64,
 }
 
 impl Line {
@@ -32,6 +35,7 @@ impl Line {
         Self {
             entries: Vec::new(),
             slots,
+            ..Self::default()
         }
     }
 
@@ -48,8 +52,16 @@ impl Line {
         (used, self.entries.len() - used)
     }
 
+    pub(super) fn running(&self) -> Vec<&str> {
+        self.entries
+            .iter()
+            .filter(|e| e.at == At::Runs)
+            .map(|e| e.id.as_str())
+            .collect()
+    }
+
     fn take(&mut self, id: &str) -> bool {
-        if self.counts().0 >= self.slots as usize {
+        if self.draining || self.counts().0 >= self.slots as usize {
             return false;
         }
         let Some(next) = self.entries.iter_mut().find(|e| e.at == At::Place) else {
@@ -103,6 +115,8 @@ impl Line {
 
 /// A run in the line, until it is dropped.
 pub(super) struct Turn {
+    // Holding a place does not mean the run has left the durable queue.
+    pub(super) queued: bool,
     pool: Option<Arc<crate::driver::admission::Host>>,
     line: Arc<tokio::sync::watch::Sender<Line>>,
     id: String,
@@ -128,7 +142,12 @@ impl Turn {
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        self.line.send_modify(|line| line.leave(&self.id));
+        self.line.send_modify(|line| {
+            if line.draining && self.queued {
+                line.returned.insert(self.id.clone());
+            }
+            line.leave(&self.id);
+        });
         if let Some(pool) = &self.pool {
             pool.forget_gate(&self.id);
         }
@@ -207,6 +226,7 @@ impl Worker {
         };
         self.line.send_modify(|line| line.insert(entry));
         Turn {
+            queued: true,
             pool: self.lane.pool().cloned(),
             line: self.line.clone(),
             id,
@@ -333,6 +353,26 @@ fn each_run_that_waits_has_its_own_position_and_reason() {
     assert_eq!(of(&line, "c"), Some((1, place.into())));
     let two = line.of("c", "test-a", 2).unwrap().1;
     assert!(two.ends_with("test-a has 2 test runs at a time"), "{two}");
+}
+
+#[test]
+fn a_promoted_gate_cannot_take_a_place_released_during_drain() {
+    let mut line = Line::new(1);
+    for id in ["active", "waiting"] {
+        line.insert(Entry {
+            id: id.into(),
+            gate: false,
+            at: At::Place,
+        });
+        if id == "active" {
+            assert!(line.take(id));
+        }
+    }
+    line.draining = true;
+    assert!(line.promote("waiting"));
+    line.leave("active");
+    assert!(!line.take("waiting"));
+    assert_eq!(line.counts(), (0, 1));
 }
 
 #[test]
