@@ -1,5 +1,6 @@
-//! The proof of a unit train's gate (#6506): one build and one release verdict for each unit
-//! and platform, in the order of the saved gate. Nothing less may become a v4 decision.
+//! The gate of a unit train (#6506): one build and one release verdict for each unit and
+//! platform, in the order of the saved gate. Nothing less may become a v4 decision. A pair
+//! without them says what is to be sent for it, or why nothing is.
 use super::*;
 use crate::{builds::DispatchPass, journal::Work};
 
@@ -9,18 +10,26 @@ mod tests;
 pub(super) enum Proof {
     /// One for each pair of the gate, in its order.
     Passed(Vec<DispatchPass>),
-    /// With why a pass that is there does not count, if one is.
-    Waiting(Option<String>),
+    Waiting(Waits),
+}
+
+/// What a gate without its whole proof waits for.
+#[derive(Default)]
+pub(super) struct Waits {
+    /// Empty while a pair cannot pass: the train then waits for a member to be dropped.
+    pub(super) requests: Vec<Draft>,
+    pub(super) why: Option<String>,
 }
 
 impl Tip {
-    /// `jobs`: what the saved `gate` sent. `planned` is [Tip::unit_plan] of the same gate.
+    /// `jobs`: what the saved `gate` sent, and `asked` the replies to that. `planned` is
+    /// [Tip::unit_plan] of the same gate.
     pub(super) async fn prove(
         self,
         hub: &dyn Hub,
         gate: &TrainGate,
         planned: &[(u64, Draft)],
-        jobs: &crate::journal::TrainJobs,
+        (jobs, asked): (&crate::journal::TrainJobs, &plan::Asked),
         originals: &[&Message],
     ) -> Result<Proof> {
         gate.check_jobs(jobs)?;
@@ -41,17 +50,15 @@ impl Tip {
                     }),
             "unit gate differs from its plan"
         );
-        if jobs.is_empty() {
-            return Ok(Proof::Waiting(None));
-        }
         let mut ask = self.ask;
         ask.request = gate.request()?;
         let after = gate.after();
         let root = self
             .root
             .map(|(change, _)| change.for_train(plan::ask_tag(&ask, after)));
-        let asked = plan::Asked::new();
-        let (mut found, mut refused, mut whole) = (Vec::new(), None, true);
+        let (mut found, mut waits) = (Vec::new(), Waits::default());
+        // Each that ended, then the first of what else holds the gate up.
+        let (mut ended, mut stuck, mut held, mut refused) = (Vec::new(), None, None, None);
         for ((target, platform), (test_recipe, _)) in pairs.into_iter().zip(planned) {
             let pair = plan::Gate {
                 ask: &ask,
@@ -61,27 +68,51 @@ impl Tip {
                 change: root.as_ref().filter(|_| target.unit == plan::REPOSITORY),
                 originals,
                 after,
-                asked: &asked,
+                asked,
                 past: None,
                 recorded: None,
             };
-            match pair.unit_pass(hub, platform, jobs).await? {
-                Ok(pass) => found.push((&target.unit, pass)),
-                Err(why) => {
-                    whole = false;
-                    // The newest build says the most.
-                    if let Some((id, why)) = why.last_key_value() {
-                        let on = format!("{} {platform}: {id}: {why}", target.unit);
-                        refused.get_or_insert(on);
-                    }
+            let unit = &target.unit;
+            let refusals = match pair.unit_pass(hub, platform, jobs).await? {
+                Ok(pass) => {
+                    found.push((unit, pass));
+                    continue;
+                }
+                Err(refusals) => refusals,
+            };
+            // The newest build says the most.
+            if let Some((id, why)) = refusals.last_key_value() {
+                refused.get_or_insert(format!("{unit} {platform}: {id}: {why}"));
+            }
+            match pair.pending(hub, platform, &refusals, true).await {
+                Ok(State::Open(draft) | State::Unheard(draft)) => waits.requests.push(*draft),
+                Ok(State::Held(why)) => {
+                    held.get_or_insert(format!("{unit} {platform}: {why}"));
+                }
+                Ok(State::Building(_) | State::Testing(_)) => {}
+                Ok(State::Pass(_)) => anyhow::bail!("missing train pass revisions"),
+                Err(e) if e.is::<HubError>() => return Err(e),
+                // Its text begins with the platform.
+                Err(e) if plan::is_end(&e) => ended.push(format!("{unit} {e}")),
+                Err(e) => {
+                    stuck.get_or_insert(format!("{unit} {platform}: {e}"));
                 }
             }
         }
-        if !whole {
-            return Ok(Proof::Waiting(refused));
+        if found.len() < planned.len() {
+            if !ended.is_empty() || stuck.is_some() {
+                waits.requests.clear();
+            }
+            waits.why = (!ended.is_empty())
+                .then(|| ended.join("; "))
+                .or(stuck)
+                .or(held)
+                .or(refused);
+            return Ok(Proof::Waiting(waits));
         }
         if let Err(why) = distinct(&found) {
-            return Ok(Proof::Waiting(Some(format!("{why:#}"))));
+            waits.why = Some(format!("{why:#}"));
+            return Ok(Proof::Waiting(waits));
         }
         Ok(Proof::Passed(
             found.into_iter().map(|(_, (_, pass))| pass).collect(),

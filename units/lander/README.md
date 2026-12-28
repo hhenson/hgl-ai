@@ -712,9 +712,12 @@ chosen gate (not in a `repository`-only repository, which has no separate units)
 
 ### Shared trains (#6010)
 
-Off by default. Only a repository with the sole gate target `repository`
-can opt in. Roll Forge's v2 receiver, Tree on every builder, Rules,
-Coordinator and all Lander recovery readers before enabling the writer.
+Off by default. A repository with the sole gate target `repository` lands
+its trains by v2 marks, one with units by v4 marks. Roll Forge's receiver
+of that version, Tree on every builder, Rules, Coordinator and all Lander
+recovery readers before enabling the writer. For units also list the
+repository in Forge's `[receiver].unit_train_repositories`, in the same
+drained change: Forge refuses the marks of the other kind.
 Keep the newer readers through rollback. Before setting or reverting
 `train_main`, follow [the Rules procedure](../rules/README.md#switch-the-train-review-base).
 
@@ -748,8 +751,8 @@ Keep the newer readers through rollback. Before setting or reverting
    Remove the project from the list before restoring `batch = 1` for
    individual gates. These figures apply across repositories.
 
-Live multi-unit gates, local quick checks and a train override accepting
-an external pass or waiver remain separate work. Never substitute
+Local quick checks and a train override accepting an external pass or
+waiver remain separate work. Never substitute
 individual `override merge` pushes for one verified train.
 
 The dispatch journal records
@@ -797,16 +800,17 @@ member again and checks the revisions behind the shared build and tests.
 For two or more members, one v2 mark binds the earliest bound per hub
 subject and each member's Forge answer. A single push advances the mark
 and moves main from the published base to the tip. One member uses v1.
+With units it is a v4 mark, also for one member, and names the build and
+the verdict of each unit and platform of the gate. Each member proves its
+own targets by that shared gate.
 
-For a repository with units, `preview_unit_plan` forms the gate. It
-sends no gate request and lands no train. As a whole look it can move
-the mark and the ahead fence, save the journal and publish statuses, so
-run it against isolated peers only. The branch and first-parent changes must agree
+In a repository with units the branch and first-parent changes must agree
 on the target. The kit adds the inventory of that merge. Each active
 member's status shows the ordered union. Later admissions keep their own
 targets and wait for the next gate.
 
-Each pair gets a full request at the tip against published main. Read
+Each pair gets one full request at the tip against published main, sent,
+saved and retried like those of `repository`. Read
 the kit and contracts test plans on published main and other tests at
 the tip. If the gate includes the root, both changes of every member
 must select the same trigger as the comparison with published main.
@@ -821,15 +825,23 @@ reused work, which have to state the same inputs. Ready work, a prefix's
 gate and a replaced producer do not count, even with the same tree. A
 unit has one build recipe on all its platforms, and no event or record
 proves two pairs. Forge refuses the same at the push. Line 5 says why a
-pass does not count. `preview_unit_proof` shows the event places. Nothing
-sends these requests or writes a v4 decision yet.
+pass does not count.
+
+A unit that failed or was not run narrows nothing. Line 5 of every member
+names it with its platform and work ID, nothing more is sent, and the train
+keeps its place until a member is dropped. The rest then gets a new gate.
+
+`preview_unit_plan` and `preview_unit_proof` show the plan and the event
+places. They send no gate request and land no train. As whole looks they
+can move the mark and the ahead fence, save the journal and publish
+statuses, so run them against isolated peers only.
 
 Recovery also reads accepted v4 rules trains, including a train of one
 (#6506). Check the gate pairs and event places against the mark's bounds.
 When renewing from Git, use each merge's own first-parent changes and
 the platforms in the accepted gate. A wide proof alone announces no
 change to a unit. A v4 member always carries the remaining suffix when
-there are later members. Dispatch still writes v1 and v2.
+there are later members.
 
 The v4 dispatch journal pins each member's targets, starting with the
 changed unit. Keep the first occurrence of each unit and require identical

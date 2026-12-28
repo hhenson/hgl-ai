@@ -305,7 +305,8 @@ impl Gate<'_> {
         })
     }
 
-    fn request(&self, main: &str, platform: &str, after: &str) -> Result<Draft> {
+    /// `units`: of a unit train, which leaves out no step by path.
+    fn request(&self, main: &str, platform: &str, after: &str, units: bool) -> Result<Draft> {
         builder_request(
             self.ask,
             self.after,
@@ -313,7 +314,7 @@ impl Gate<'_> {
             self.unit,
             platform,
             after,
-            self.unit != REPOSITORY,
+            units || self.unit != REPOSITORY,
         )
     }
 
@@ -467,7 +468,8 @@ impl Gate<'_> {
             return Ok(None);
         }
         let tree = base.as_ref().map(|base| base.tree.as_str());
-        match self.work(hub, platform, &main, tree, &refusals).await {
+        let at = (&*main, tree);
+        match self.work(hub, platform, at, &refusals, false).await {
             Err(e) if e.is::<HubError>() || is_end(&e) => Err(e),
             _ => Ok(None),
         }
@@ -477,7 +479,7 @@ impl Gate<'_> {
     pub async fn state(&self, hub: &dyn Hub, platform: &str) -> Result<State> {
         match self.pass(hub, platform, None).await? {
             Ok((work, _)) => Ok(State::Pass(work)),
-            Err(refusals) => self.pending(hub, platform, refusals).await,
+            Err(refusals) => self.pending(hub, platform, &refusals, false).await,
         }
     }
 
@@ -490,7 +492,7 @@ impl Gate<'_> {
         ensure!(self.past.is_none(), "a train needs its own gate");
         match self.pass(hub, platform, None).await? {
             Ok((_, pass)) => Ok(Ok(pass)),
-            Err(refusals) => Ok(Err(self.pending(hub, platform, refusals).await?)),
+            Err(refusals) => Ok(Err(self.pending(hub, platform, &refusals, false).await?)),
         }
     }
 
@@ -505,11 +507,14 @@ impl Gate<'_> {
         self.pass(hub, platform, Some(jobs)).await
     }
 
-    async fn pending(
+    /// What a pair without a pass waits for. `units`: it is of a unit train, which no
+    /// failure narrows.
+    pub(crate) async fn pending(
         &self,
         hub: &dyn Hub,
         platform: &str,
-        refusals: BTreeMap<String, String>,
+        refusals: &BTreeMap<String, String>,
+        units: bool,
     ) -> Result<State> {
         // Asked for on an earlier main, it stays there for as long as that counts.
         let on = |past: &Past<'_>| {
@@ -519,23 +524,16 @@ impl Gate<'_> {
         if let Some(main) = self.past.and_then(on)
             && let Some(base) = self.earlier_main(&main).await
         {
-            let state = self
-                .work(
-                    hub,
-                    platform,
-                    &base.main,
-                    Some(base.tree.as_str()),
-                    &refusals,
-                )
-                .await;
+            let at = (&*base.main, Some(base.tree.as_str()));
+            let state = self.work(hub, platform, at, refusals, units).await;
             // What neither proves the gate nor ends the ask is asked for anew.
             let anew = |e: &anyhow::Error| !e.is::<HubError>() && !is_end(e);
             if !state.as_ref().is_err_and(anew) {
                 return state;
             }
         }
-        self.work(hub, platform, &self.staged.main, None, &refusals)
-            .await
+        let at = (&*self.staged.main, None);
+        self.work(hub, platform, at, refusals, units).await
     }
 
     /// Where the work stands that was asked for on this main. `tree`: what a build on an
@@ -544,17 +542,18 @@ impl Gate<'_> {
         &self,
         hub: &dyn Hub,
         platform: &str,
-        main: &str,
-        tree: Option<&str>,
+        (main, tree): (&str, Option<&str>),
         refusals: &BTreeMap<String, String>,
+        units: bool,
     ) -> Result<State> {
+        let train = self.change.is_some_and(Change::is_train);
         let mut after = String::new();
         let mut seen = BTreeSet::new();
         let mut refused = false;
         let mut held = None;
         let mut no_more_retries = false;
         loop {
-            let mut request = self.request(main, platform, &after)?;
+            let mut request = self.request(main, platform, &after, units)?;
             let mut id = request.body["id"].as_str().expect("build id").to_owned();
             ensure!(seen.insert(id.clone()), "gate work replaced in a circle");
             let has_event = |id: &str| {
@@ -593,9 +592,12 @@ impl Gate<'_> {
             // A damaged negative answer cannot authorize another train
             // build. IdTaken can, even if the foreign build has events.
             let sent = request.id.as_ref().and_then(|id| self.asked.get(id));
-            let owned = if self.change.is_some_and(Change::is_train)
-                && matches!(sent, Some((_, Told::Late { .. } | Told::Refused { .. })))
-            {
+            // Without any answer, it may be such an IdTaken that got lost.
+            let unproved = match sent {
+                None => units,
+                Some((_, told)) => (train || units) && !matches!(told, Told::Accepted),
+            };
+            let owned = if unproved {
                 let original = request.id.as_deref().context("missing train request")?;
                 hub.doc_get(&format!("{BUILD}.{id}")).await?.map(|doc| {
                     doc.value["id"] == id
@@ -612,7 +614,9 @@ impl Gate<'_> {
             } else {
                 None
             };
-            let matches = |b: &&Value| owned != Some(false) && b["id"] == id;
+            // Of a unit train, an event without a record is not its own either.
+            let ours = owned.unwrap_or(!(units && unproved));
+            let matches = |b: &&Value| ours && b["id"] == id;
             // Completion and handoff compete for the same revision before publication.
             // A peer may report either service's saved not-run (README, #6385).
             if let Some(b) = self
@@ -625,7 +629,7 @@ impl Gate<'_> {
                 .statements("builder", "evt.builder.built")
                 .find(matches)
             else {
-                if owned == Some(true) {
+                if owned == Some(true) && sent.is_some() {
                     return Ok(State::Building(id));
                 }
                 match sent.map(|(_, told)| told) {
@@ -664,7 +668,7 @@ impl Gate<'_> {
                 continue;
             }
             if b["status"] != "pass" {
-                if self.change.is_some_and(Change::is_train) {
+                if train && !units {
                     return Err(self.failure(hub, platform, &request, b, None).await?.into());
                 }
                 return Err(failed("build", platform, &id));
@@ -680,7 +684,7 @@ impl Gate<'_> {
                     continue;
                 }
                 if v["word"] != "pass" {
-                    if self.change.is_some_and(Change::is_train) {
+                    if train && !units {
                         return Err(self
                             .failure(hub, platform, &request, b, Some(v))
                             .await?
@@ -1395,7 +1399,7 @@ mod tests {
                 past: None,
                 recorded: None,
             }
-            .request(&staged(main).main, platform, after)
+            .request(&staged(main).main, platform, after, false)
             .unwrap()
         };
         let gate = |main: &str, platform: &str, after: &str| gate_in(3, main, platform, after);
@@ -1679,7 +1683,7 @@ mod tests {
             let asked = Asked::new();
             let mut gate = empty_tree_gate(&ask, &staged, &asked);
             let platform = "linux-x86_64";
-            let mut build = gate.request(&staged.main, platform, "")?.body;
+            let mut build = gate.request(&staged.main, platform, "", false)?.body;
             let id = build["id"].as_str().unwrap().to_owned();
             build["host"] = json!("build-a");
             let builder = memory.connect("builder.build-a");

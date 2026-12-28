@@ -23,10 +23,6 @@ impl Train {
         planned: usize,
         eligible: bool,
     ) -> Result<bool> {
-        ensure!(
-            !units || (!self.live && !self.dispatch),
-            "unit train dispatch disabled"
-        );
         ensure!(!self.plan_only || units, "expected a repository with units");
         Ok(self.gate && admitted == planned && eligible)
     }

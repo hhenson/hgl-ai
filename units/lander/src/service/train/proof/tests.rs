@@ -1,7 +1,9 @@
 //! Scripted work records of a train of `bravo`, on Linux, then `alpha`, on both platforms.
 use super::*;
+use crate::plan::Told;
 use crate::service::train::formation::tests::{gated, member};
 use hgl_ai_kit::{Place, hub::memory::MemoryHub};
+use std::slice::from_ref;
 
 const PLAN: &str = "[[step]]\nname='unit'\n";
 
@@ -12,6 +14,8 @@ struct Pair {
     build: Value,
     run: Value,
     more: Vec<(&'static str, Value)>,
+    /// How many of the two events were stated.
+    said: usize,
 }
 
 fn drop_key(d: &mut Value, key: &str) {
@@ -74,6 +78,7 @@ impl Pair {
             build,
             run,
             more: Vec::new(),
+            said: 2,
         }
     }
 
@@ -114,6 +119,7 @@ struct Scene {
     gate: TrainGate,
     planned: Vec<(u64, Draft)>,
     jobs: crate::journal::TrainJobs,
+    asked: plan::Asked,
     pairs: Vec<Pair>,
 }
 
@@ -155,6 +161,7 @@ impl Scene {
             gate,
             planned,
             jobs,
+            asked: plan::Asked::new(),
             pairs,
         })
     }
@@ -183,7 +190,7 @@ impl Scene {
                 let key = format!("doc.{owner}.{kind}.{}", doc["id"].as_str().unwrap());
                 hub.connect(owner).doc_create(&key, doc.clone()).await?;
             }
-            for event in [&pair.built, &pair.verdict] {
+            for event in [&pair.built, &pair.verdict].into_iter().take(pair.said) {
                 let place = Place::new("EVT", 101 + events.len() as u64);
                 let event = Message::decode(&serde_json::to_vec(event)?, place);
                 events.push(event.map_err(anyhow::Error::msg)?);
@@ -191,23 +198,39 @@ impl Scene {
         }
         let originals: Vec<_> = events.iter().collect();
         let lander = hub.connect("lander");
-        tip.prove(&lander, &self.gate, &self.planned, &self.jobs, &originals)
+        let saved = (&self.jobs, &self.asked);
+        tip.prove(&lander, &self.gate, &self.planned, saved, &originals)
             .await
     }
 
     async fn passes(&self) -> Vec<DispatchPass> {
         match self.prove().await.unwrap() {
             Proof::Passed(passes) => passes,
-            Proof::Waiting(why) => panic!("{why:?}"),
+            Proof::Waiting(waits) => panic!("{:?}", waits.why),
         }
     }
 
     async fn refused(&self, expected: &str) {
+        let why = self.waits().await.why;
+        let why = why.unwrap_or_else(|| panic!("no reason, not {expected}"));
+        assert!(why.contains(expected), "{why}, not {expected}");
+    }
+
+    async fn waits(&self) -> Waits {
         match self.prove().await.unwrap() {
-            Proof::Waiting(Some(why)) => assert!(why.contains(expected), "{why}, not {expected}"),
-            Proof::Waiting(None) => panic!("no reason, not {expected}"),
-            Proof::Passed(_) => panic!("passed, not {expected}"),
+            Proof::Waiting(waits) => waits,
+            Proof::Passed(_) => panic!("passed"),
         }
+    }
+
+    /// The builder and the tester did nothing, and the builder's replies are these.
+    fn unanswered(mut self, told: &[Told]) -> Result<Self> {
+        self.pairs.clear();
+        let owner = self.gate.request()?;
+        let ids = self.planned.iter().map(|(_, job)| job.id.clone().unwrap());
+        let replies = told.iter().map(|told| (owner.clone(), told.clone()));
+        self.asked = ids.zip(replies).collect();
+        Ok(self)
     }
 }
 
@@ -226,12 +249,189 @@ async fn two_units_on_one_platform_and_one_on_two_are_each_proved_in_order() -> 
         ];
         assert_eq!(keys, expected);
     }
-    // One pair is missing, and nothing says why. Nor does a gate that sent nothing.
-    let last = scene.pairs.pop();
-    assert!(matches!(scene.prove().await?, Proof::Waiting(None)));
-    scene.pairs.extend(last);
-    scene.jobs.clear();
-    assert!(matches!(scene.prove().await?, Proof::Waiting(None)));
+    // One pair is missing, and nothing says why.
+    scene.pairs.pop();
+    assert_eq!(scene.waits().await.why, None);
+    Ok(())
+}
+
+fn ids(jobs: &[Draft]) -> Vec<&str> {
+    jobs.iter().map(|job| job.id.as_deref().unwrap()).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_pair_is_sent_once_and_again_under_its_own_id_until_it_is_answered() -> Result<()> {
+    let mut scene = Scene::new().await?.unanswered(&[])?;
+    let planned: Vec<_> = scene.planned.iter().map(|(_, job)| job.clone()).collect();
+    // The jobs are saved before they leave. A stop between the two changes no request.
+    let jobs = std::mem::take(&mut scene.jobs);
+    let first = scene.waits().await;
+    assert_eq!((ids(&first.requests), first.why), (ids(&planned), None));
+    scene.jobs = jobs;
+    let resent = scene.waits().await;
+    assert_eq!(ids(&resent.requests), ids(&planned));
+    for (one, other) in resent.requests.iter().zip(&planned) {
+        assert_eq!(one.body, other.body);
+    }
+
+    // Also with the root, whose own gate leaves out steps by path. So does each retry.
+    let units = ["bravo", plan::REPOSITORY];
+    let scene = Scene::of(&units).await?.unanswered(&[])?;
+    let sent = scene.waits().await.requests;
+    assert_eq!(sent.len(), scene.planned.len());
+    for (one, (_, other)) in sent.iter().zip(&scene.planned) {
+        assert_eq!((&one.id, &one.body), (&other.id, &other.body));
+    }
+    let late = Told::Late {
+        again: Time::UNIX_EPOCH,
+    };
+    let scene = scene.unanswered(&vec![late; sent.len()])?;
+    let retries = scene.waits().await.requests;
+    assert_eq!(retries.len(), sent.len());
+    for (retry, (_, first)) in retries.iter().zip(&scene.planned) {
+        let mut expected = first.body.clone();
+        assert_ne!(retry.body["id"], expected["id"]);
+        expected["id"] = retry.body["id"].clone();
+        assert_eq!(retry.body, expected);
+    }
+
+    // The builder recorded the last one, and its reply was lost.
+    let mut scene = Scene::new()
+        .await?
+        .unanswered(&[Told::Accepted, Told::Accepted])?;
+    let (revision, last) = scene.planned[2].clone();
+    let mut pair = Pair::of(&scene.gate.tip().tree, revision, &last);
+    pair.build["status"] = json!("running");
+    pair.said = 0;
+    scene.pairs.push(pair);
+    assert_eq!(ids(&scene.waits().await.requests), ids(&planned[2..]));
+    let all = [Told::Accepted, Told::Accepted, Told::Accepted];
+    let scene = Scene::new().await?.unanswered(&all)?;
+    let waits = scene.waits().await;
+    assert!(waits.requests.is_empty() && waits.why.is_none());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_not_taken_is_sent_again_under_an_id_that_the_gate_owns() -> Result<()> {
+    let now = MemoryHub::scripted().0.connect("lander").clock().now();
+    let refused = |again| Told::Refused {
+        why: "no room".into(),
+        again,
+    };
+    let later = now + chrono::Duration::seconds(60);
+    let scene = Scene::new().await?;
+    let scene = scene.unanswered(&[Told::Accepted, refused(later), Told::Accepted])?;
+    let waits = scene.waits().await;
+    assert!(waits.requests.is_empty());
+    assert_eq!(waits.why.as_deref(), Some("alpha linux-x86_64: no room"));
+
+    let scene = Scene::new().await?;
+    let mut scene = scene.unanswered(&[Told::Accepted, refused(now), Told::Accepted])?;
+    let waits = scene.waits().await;
+    let [retry] = &waits.requests[..] else {
+        panic!("{} requests", waits.requests.len());
+    };
+    assert_eq!(retry.body["unit"], "alpha");
+    assert_ne!(retry.id, scene.planned[1].1.id);
+    scene.jobs.insert(retry.id.clone().unwrap(), job(retry));
+    scene.gate.check_jobs(&scene.jobs)?;
+    // Refused twice, it is about the request.
+    let owner = scene.gate.request()?;
+    let id = retry.id.clone().unwrap();
+    scene.asked.insert(id, (owner, refused(now)));
+    let waits = scene.waits().await;
+    assert!(waits.requests.is_empty());
+    let why = waits.why.unwrap();
+    assert_eq!(why, "alpha linux-x86_64: build not run: no room");
+    Ok(())
+}
+
+/// A refusal that the record contradicts asks for no second build. A build of another
+/// request that has the ID does not stop the retry.
+#[tokio::test(start_paused = true)]
+async fn a_refused_reply_counts_only_while_the_gate_has_no_build_of_it() -> Result<()> {
+    let refused = Told::Refused {
+        why: "no room".into(),
+        again: Time::UNIX_EPOCH,
+    };
+    let scene = Scene::new().await?;
+    let mut scene = scene.unanswered(&[Told::Accepted, refused, Told::Accepted])?;
+    let (revision, own) = scene.planned[1].clone();
+    let mut pair = Pair::of(&scene.gate.tip().tree, revision, &own);
+    pair.build["status"] = json!("running");
+    pair.said = 0;
+    scene.pairs.push(pair);
+    let waits = scene.waits().await;
+    assert!(waits.requests.is_empty() && waits.why.is_none());
+
+    // It even ended, and its failure is not this gate's.
+    let pair = &mut scene.pairs[0];
+    pair.build["asked"]["request"]["env"]["id"] = json!("gate-of-another");
+    pair.builds("status", json!("fail"));
+    pair.said = 1;
+    let retry = scene.waits().await.requests;
+    assert_eq!(retry.len(), 1);
+    assert_ne!(retry[0].id, own.id);
+
+    // Nor is it while the reply is lost, whichever way that build ended. The same request
+    // gets the reply again, and then the retry goes out.
+    let reply = scene.asked.remove(own.id.as_ref().unwrap()).unwrap();
+    for (kind, v) in [("evt.builder.built", 2), ("evt.builder.not_run", 1)] {
+        let pair = &mut scene.pairs[0];
+        pair.built["env"]["kind"] = json!(kind);
+        pair.built["env"]["v"] = json!(v);
+        pair.built["body"]["reason"] = json!("no builder for this platform");
+        let waits = scene.waits().await;
+        assert_eq!(
+            (ids(&waits.requests), waits.why),
+            (ids(from_ref(&own)), None)
+        );
+    }
+    // An event whose build has no record says nothing of whose it was.
+    let id = scene.pairs[0].build["id"].take();
+    scene.pairs[0].build["id"] = json!("20261220-080000-ab0009");
+    let waits = scene.waits().await;
+    assert_eq!(ids(&waits.requests), ids(from_ref(&own)));
+    assert_eq!(waits.why, None);
+    scene.pairs[0].build["id"] = id;
+    scene.asked.insert(own.id.clone().unwrap(), reply);
+    assert_eq!(ids(&scene.waits().await.requests), ids(&retry));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pair_that_failed_or_was_not_run_is_named_and_stops_every_send() -> Result<()> {
+    let mut scene = Scene::new().await?;
+    let failed = &mut scene.pairs[0];
+    failed.builds("status", json!("fail"));
+    failed.said = 1;
+    let build = failed.build["id"].as_str().unwrap().to_owned();
+    let tests = &mut scene.pairs[2];
+    for body in [&mut tests.verdict["body"], &mut tests.run] {
+        body["status"] = json!("fail");
+    }
+    tests.verdict["body"]["word"] = json!("fail");
+    let run = tests.run["id"].as_str().unwrap().to_owned();
+    // The request of the middle one is still to be sent.
+    scene.pairs.remove(1);
+    let waits = scene.waits().await;
+    assert!(waits.requests.is_empty());
+    let why = format!(
+        "bravo linux-x86_64: build failed: {build}; alpha macos-arm64: tests failed: {run}"
+    );
+    assert_eq!(waits.why, Some(why));
+
+    let mut scene = Scene::new().await?;
+    let pair = &mut scene.pairs[1];
+    pair.said = 1;
+    pair.built["env"]["kind"] = json!("evt.builder.not_run");
+    pair.built["env"]["v"] = json!(1);
+    pair.built["body"]["reason"] = json!("no builder for this platform");
+    let waits = scene.waits().await;
+    assert!(waits.requests.is_empty());
+    let why = "alpha linux-x86_64: build not run: no builder for this platform";
+    assert_eq!(waits.why.as_deref(), Some(why));
     Ok(())
 }
 

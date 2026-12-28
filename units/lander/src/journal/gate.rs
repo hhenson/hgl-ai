@@ -198,17 +198,9 @@ impl Decision {
         let targets = self.targets.iter();
         let each = targets.flat_map(|t| t.platforms.iter().map(move |p| (&t.unit, p)));
         each.zip(self.passes.iter().zip(&self.bases))
-            .map(|((unit, platform), (pass, base))| Proved {
-                unit: unit.clone(),
-                platform: platform.clone(),
-                build: pass.build,
-                verdict: pass.verdict,
-                main: base.as_ref().map(|base| base.main.clone()),
-                records: pass
-                    .records
-                    .iter()
-                    .map(|(key, revision)| (key.clone(), revision.0))
-                    .collect(),
+            .map(|((unit, platform), (pass, base))| {
+                let main = base.as_ref().map(|base| base.main.clone());
+                Proved::of(unit, platform, pass, main)
             })
             .collect()
     }
@@ -637,25 +629,8 @@ impl Gate<'_> {
             Stage::Member { .. } => match train {
                 None => Err(on(5, "waiting for the train gate")),
                 Some(work) => {
-                    let source = Source {
-                        ws: &remote.ws,
-                        file: &file,
-                        repo: target.repo,
-                        staged,
-                        checks: self.checks,
-                    };
-                    Box::pin(source.targets(self.unit))
+                    self.member_passes(remote, target, staged, &file, stage, work)
                         .await
-                        .and_then(|targets| {
-                            ensure!(
-                                targets == [work.unit.clone()]
-                                    && work.unit.unit == plan::REPOSITORY
-                                    && work.passes.len() == work.unit.platforms.len()
-                                    && !work.passes.is_empty(),
-                                "train gate plan changed"
-                            );
-                            Ok((targets, work.passes.clone(), vec![None; work.passes.len()]))
-                        })
                 }
             },
         };
@@ -881,6 +856,35 @@ impl Gate<'_> {
         )
         .await?;
         Ok(build(&on_main, &mains).with_unread_bases(&own))
+    }
+
+    /// Work out again what this member has to prove, and take it from the shared gate.
+    async fn member_passes(
+        &self,
+        remote: &Remotes,
+        target: Target<'_>,
+        staged: &Staged,
+        file: &Value,
+        stage: Stage<'_>,
+        work: &super::TrainWork,
+    ) -> Result<(Vec<GateUnit>, Vec<DispatchPass>, Vec<Option<Base>>)> {
+        let source = Source {
+            ws: &remote.ws,
+            file,
+            repo: target.repo,
+            staged,
+            checks: self.checks,
+        };
+        let targets = if plan::whole(plan::rows(file, target.repo)) {
+            Box::pin(source.targets(self.unit)).await?
+        } else {
+            let paths = remote.landing_changes(target, &staged.merge, stage).await?;
+            Box::pin(source.member_targets(self.unit, &paths)).await?
+        };
+        let (pinned, passes) = work.of(staged)?;
+        ensure!(targets == pinned, "train gate plan changed");
+        let bases = vec![None; passes.len()];
+        Ok((targets, passes, bases))
     }
 
     #[allow(clippy::too_many_arguments)]
