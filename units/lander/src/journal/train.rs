@@ -33,6 +33,10 @@ impl SavedTrain {
         let train = &self.attempt;
         attempt::Train::read(json!(train))?;
         ensure!(
+            train.v == 2 && train.land.gate.is_none(),
+            "unsupported saved gate"
+        );
+        ensure!(
             self.aside.as_ref().is_none_or(
                 |by| hub::is_id(by) && matches!(record.state, State::Landed | State::Finished)
             ) && train.nonce == record.nonce
@@ -411,7 +415,8 @@ impl TrainGate {
     }
 
     pub(super) fn matches_mark(&self, train: &attempt::Train) -> bool {
-        self.search.is_none()
+        train.v == 2
+            && self.search.is_none()
             && self.members.len() == train.land.members.len()
             && self.tip().tree == train.land.tree
             && self
@@ -777,6 +782,7 @@ impl Journal {
                     tip: tip.merge.clone(),
                     tree: tip.tree.clone(),
                     members: entries,
+                    gate: None,
                     evidence: combined(evidence)?,
                 },
             };
