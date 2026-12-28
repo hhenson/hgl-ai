@@ -460,7 +460,12 @@ async fn a_handover_through_serve_keeps_one_root_and_one_ledger() {
     let h = site.h.as_ref();
     let serve = || {
         let cfg = site.worker.lane.cfg.clone();
-        crate::cli::serve(site.h.clone(), cfg, futures::stream::pending())
+        crate::cli::serve(
+            site.h.clone(),
+            cfg,
+            futures::stream::pending(),
+            Default::default(),
+        )
     };
     let reserved = |row: &Value| {
         assert_eq!(row["status"], "pass", "{row}");
@@ -560,7 +565,12 @@ async fn a_second_stop_ends_the_running_build_and_leaves_the_queued_one() {
     }
     let (stop, stops) = futures::channel::mpsc::unbounded();
     let cfg = site.worker.lane.cfg.clone();
-    let mut served = std::pin::pin!(crate::cli::serve(site.h.clone(), cfg, stops));
+    let mut served = std::pin::pin!(crate::cli::serve(
+        site.h.clone(),
+        cfg,
+        stops,
+        Default::default()
+    ));
 
     tokio::select! {
         ended = &mut served => panic!("{:?}", ended.err()),
@@ -599,7 +609,12 @@ async fn a_start_that_fails_lets_the_build_that_it_began_finish() {
     site.memory.cut(&key(SECOND), 0);
     let cfg = site.worker.lane.cfg.clone();
     let lock = cfg.root.join("builder.lock");
-    let served = crate::cli::serve(site.h.clone(), cfg, futures::stream::pending());
+    let served = crate::cli::serve(
+        site.h.clone(),
+        cfg,
+        futures::stream::pending(),
+        Default::default(),
+    );
     let mut served = std::pin::pin!(served);
 
     tokio::select! {
@@ -2201,15 +2216,27 @@ async fn a_failed_sweep_beside_one_that_freed_the_checkout_leaves_no_live_file()
         () = update.reached() => {}
         () = &mut first => panic!("the sweep wrote no record"),
     }
-    let writer = worker.slots.releasing(FIRST).await.unwrap();
-    let recovery = worker.live.recovery(FIRST).unwrap();
+    let (entered, listing) = oneshot::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    *site.script.list.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered.send(());
+        let _ = wait.recv();
+    }));
+    let mut second = Box::pin(worker.free_kept(site.h.as_ref(), Some(&place)));
+    tokio::select! {
+        listing = listing => listing.unwrap(),
+        () = &mut second => panic!("the second sweep did not list"),
+    }
     update.open();
     first.await;
     let file = worker.lane.cfg.root.join("live").join(FIRST);
     assert!(worker.kept.has(FIRST) && file.exists());
-    // The second one ends without a result, so the next has to let the build go.
-    drop(recovery);
-    drop(writer);
+    // Its list fails, so the next sweep has to let the build go.
+    site.script.tree.lock().unwrap().list = None;
+    drop(go);
+    second.await;
+    assert!(!worker.slots.writing(FIRST));
+    assert!(worker.kept.has(FIRST) && file.exists());
     site.script.tree.lock().unwrap().list = Some(json!([]));
     worker.free_kept(site.h.as_ref(), Some(&place)).await;
     assert!(!worker.kept.has(FIRST) && !file.exists());

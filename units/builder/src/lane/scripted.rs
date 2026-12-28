@@ -28,6 +28,7 @@ pub(crate) struct Script {
     pub ready_base: Option<&'static str>,
     pub main: Mutex<Option<&'static str>>,
     pub tree: Mutex<Tree>,
+    pub list: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub make: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub pack: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -81,6 +82,12 @@ impl Script {
         args: &[&str],
         input: Option<Value>,
     ) -> Result<(Option<i32>, Value)> {
+        if cmd == "list" {
+            let wait = self.list.lock().unwrap().take();
+            if let Some(wait) = wait {
+                wait();
+            }
+        }
         if cmd == "make" {
             let wait = self.make.lock().unwrap().take();
             if let Some(wait) = wait {

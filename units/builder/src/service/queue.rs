@@ -56,6 +56,8 @@ pub(super) struct Held {
     /// A dropped async waiter does not end its blocking writer.
     /// True for a recovery, which another recovery can wait for.
     writers: BTreeMap<String, bool>,
+    /// Those of them that no stop waits for. See [`Places::leave_writer`].
+    left: BTreeSet<String>,
     /// The last number given to a build.
     last: u64,
     /// Last arrival before recipe refresh began.
@@ -247,6 +249,7 @@ impl Drop for Hold {
             What::Activation => held.activating = None,
             What::Writer(id, tree) => {
                 held.writers.remove(id);
+                held.left.remove(id);
                 if let Some(tree) = tree {
                     held.leave(tree, id);
                 }
@@ -436,6 +439,7 @@ impl Places {
             closed: false,
             trees: Default::default(),
             writers: Default::default(),
+            left: Default::default(),
             last: 0,
             activating: None,
             line: Default::default(),
@@ -680,10 +684,31 @@ impl Places {
         true
     }
 
-    /// Wait until no recovery sweep works on a checkout.
+    /// A stop has given up the writer of the build `id`, if there is one. It keeps its
+    /// hold and the build's file until it returns or the process is gone.
+    pub(super) fn leave_writer(&self, id: &str) {
+        self.0.send_if_modified(|held| {
+            held.writers.contains_key(id) && held.left.insert(id.to_owned())
+        });
+    }
+
+    /// Wait for each writer but those that were left, and say whether there are such.
+    pub(super) async fn written(&self) -> bool {
+        let mut changed = self.0.subscribe();
+        let written = changed
+            .wait_for(|held| held.writers.keys().all(|id| held.left.contains(id)))
+            .await
+            .expect("places alive");
+        !written.writers.is_empty()
+    }
+
+    /// Wait until no recovery sweep works on a checkout, but for one that was left.
     pub(super) async fn swept(&self) {
         let mut changed = self.0.subscribe();
-        let swept = changed.wait_for(|held| !held.writers.values().any(|sweep| *sweep));
+        let swept = changed.wait_for(|held| {
+            let mut writers = held.writers.iter();
+            !writers.any(|(id, sweep)| *sweep && !held.left.contains(id))
+        });
         swept.await.map(drop).expect("places alive");
     }
 
@@ -929,6 +954,11 @@ impl Worker {
     pub(crate) fn end_running(&self) {
         self.close();
         self.ending.cancel();
+    }
+
+    /// The last wait before the exit. `true`: a writer that may never end is left.
+    pub(crate) async fn leaves_writers(&self) -> bool {
+        self.slots.written().await
     }
 
     pub(crate) async fn ended_running(&self) {

@@ -659,7 +659,7 @@ impl Worker {
                     }
                     Err(e) => {
                         tracing::error!(%id,%e,"cannot give back the tree of a lost build");
-                        expired = self.slots.writing(id);
+                        expired = e.is::<deadline::Expired>() && self.slots.writing(id);
                         expired
                     }
                 };
@@ -678,8 +678,11 @@ impl Worker {
             // start here finds the tree. The writer keeps its hold and the build's file.
             let may_stop = unproven && told;
             tokio::select! {
-                () = cancelled(&self.shutdown), if may_stop => return,
-                () = self.slots.writer_done(id), if expired => {}
+                () = cancelled(&self.shutdown), if may_stop => {
+                    self.slots.leave_writer(id);
+                    return;
+                }
+                () = self.slots.writer_done(id), if expired => expired = false,
                 () = self.kept_pause(h) => {}
             }
         }
