@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Level: the model's. The value of doc.builder.sign.<host>, the builder's sign of life. The builder on <host> writes it. The hub's write time is the start of the interval stated by the sign. <host> stands in the key in key-token.v1 form. An example is the document's value. No v2 source.",
+  "description": "The value of doc.builder.sign.<host>, the builder's sign of life. The builder on <host> writes it. The hub's write time is the start of the interval stated by the sign. <host> stands in the key in key-token.v1 form. An example is the document's value. No v2 source.",
   "type": "object",
   "properties": {
     "host": {
@@ -10,7 +10,7 @@
     },
     "owner": {
       "type": "integer",
-      "description": "The epoch of the builder's start. An earlier start cannot replace the sign of a later one."
+      "description": "The builder's start, in nanoseconds since the Unix epoch, always above that of the start before it. An earlier start does not replace the sign of a later one while that holds. After that it may write a withdrawn sign under the later one's number, while builds of its own still run."
     },
     "holds_secs": {
       "type": "integer",

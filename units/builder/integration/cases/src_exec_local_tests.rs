@@ -74,3 +74,69 @@ touch "$TMPDIR/proof""#
     assert!(cmd.status().unwrap().success());
     assert!(tmp.join("proof").is_file());
 }
+
+#[test]
+#[cfg(all(feature = "integration", target_os = "linux"))]
+fn step_and_parent_use_work_scratch_and_runner_scratch_is_removed() {
+    let fixture = tempfile::tempdir().unwrap();
+    let work = fixture.path().canonicalize().unwrap();
+    let [src, build, tmp] = ["src", "build", "scratch"].map(|name| work.join(name));
+    for dir in [&src, &build, &tmp] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let ws = Workspace {
+        src: src.display().to_string(),
+        build: build.display().to_string(),
+        tmp: tmp.display().to_string(),
+        job: Some(work.display().to_string()),
+        clone: None,
+        base_sha: None,
+        slot: true,
+    };
+    let local = Local::new(work.join("builder"), BTreeMap::new(), Git::default());
+    let root = local.prepare_step_dirs(&ws, &[0]).unwrap();
+    let scratch = crate::exec::step_tmp(&root, 0);
+    let log = work.join("step.log");
+    let mut step = StepSpec {
+        name: "scratch".into(),
+        scratch: Some(scratch.clone()),
+        cwd: ".".into(),
+        env: vec![("TMPDIR".into(), "wrong".into())],
+        script: r#"set -e
+printf 'child=%s\n' "$TMPDIR"
+tr '\000' '\n' < "/proc/$PPID/environ" | sed -n 's/^TMPDIR=/parent=/p'
+touch "$TMPDIR/proof"
+"#
+        .into(),
+        mem_bytes: 1 << 30,
+        time: Duration::from_secs(60),
+        address_limit: false,
+        pooled: false,
+        macos_debug: false,
+        cargo: None,
+        track_profile: false,
+        cxx_seed: None,
+        limit_slice: false,
+        slice: None,
+    };
+    let script = step.script.clone();
+    for code in [0, 23] {
+        step.script = format!("{script}exit {code}\n");
+        let run = local.run_step(&ws, &step, &log, &Cancel::default());
+        let output = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(run.exit, Some(code), "{run:?}\n{output}");
+        assert!(
+            output
+                .lines()
+                .any(|line| line == format!("child={scratch}")),
+            "{output}"
+        );
+        let parent = output
+            .lines()
+            .find_map(|line| line.strip_prefix("parent="))
+            .unwrap();
+        let parent = Path::new(parent);
+        assert_eq!(parent.parent(), Some(tmp.as_path()), "{output}");
+        assert!(!parent.exists(), "{output}");
+    }
+}

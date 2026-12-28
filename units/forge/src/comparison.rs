@@ -18,11 +18,11 @@ const DEFAULT_MAX_BOUNDARY: usize = 64;
 pub struct Figures {
     /// Most merge base candidates in `base..head`.
     pub max_boundary: usize,
-    /// Most pages read for the commit range or for a tree listing.
+    /// Most pages per listing or commit replies on the first-parent walk.
     pub max_pages: usize,
     /// Most bytes read in one HTTP reply of a comparison.
     pub max_page_bytes: usize,
-    /// Most bytes read across all pages of the commit range or of a tree listing.
+    /// Most bytes read across a listing or the first-parent walk.
     pub max_bytes: usize,
 }
 
@@ -69,6 +69,13 @@ impl std::fmt::Display for Figures {
 /// The forge answered, and the answer cannot prove the whole comparison.
 fn incomplete(msg: impl Into<String>) -> crate::Error {
     crate::Error::IncompleteComparison(msg.into())
+}
+
+fn first_parent_refusal(reason: &str, label: &str, candidates: &[&str]) -> crate::Error {
+    incomplete(format!(
+        "{reason}. Merge the current base branch into your branch and send Ready again. {label}: {}",
+        candidates.join(", "),
+    ))
 }
 
 /// An HTTP 200 that is not the answer asked for, such as a proxy's error
@@ -224,7 +231,7 @@ impl ForgejoForge {
         Ok(out)
     }
 
-    /// The unique best common ancestor of `base` and `head`, or an incomplete comparison.
+    /// The unique best common ancestor, or the newest best one on the base first-parent line.
     async fn merge_base(
         &self,
         api: &str,
@@ -285,10 +292,129 @@ impl ForgejoForge {
                     .is_ancestor(api, candidate, boundary[best], limits.max_page_bytes)
                     .await?
             {
-                return Err(incomplete("no unique merge base"));
+                return self
+                    .first_parent_merge_base(api, base, &boundary, limits)
+                    .await;
             }
         }
         Ok(boundary[best].to_owned())
+    }
+
+    async fn first_parent_merge_base(
+        &self,
+        api: &str,
+        base: &str,
+        boundary: &[&str],
+        limits: Figures,
+    ) -> Result<String> {
+        // Follow parent links from the fixed base SHA so commit dates cannot affect the choice.
+        let mut commit = base.to_owned();
+        let mut seen = BTreeSet::new();
+        let mut bytes = 0usize;
+        for pages in 0..=limits.max_pages {
+            if boundary.contains(&commit.as_str()) {
+                let mut dominated = false;
+                for &other in boundary {
+                    if other != commit.as_str()
+                        && self
+                            .is_ancestor(api, &commit, other, limits.max_page_bytes)
+                            .await?
+                    {
+                        dominated = true;
+                        break;
+                    }
+                }
+                if !dominated {
+                    return Ok(commit);
+                }
+                // Older first parents are also ancestors of this candidate.
+                break;
+            }
+            if pages == limits.max_pages {
+                return Err(first_parent_refusal(
+                    &format!(
+                        "first-parent walk exceeds [forge.comparison] max_pages ({})",
+                        limits.max_pages,
+                    ),
+                    "boundary candidates",
+                    boundary,
+                ));
+            }
+            if !seen.insert(commit.clone()) {
+                return Err(corrupt("a commit repeats on the first-parent line"));
+            }
+            let url = self.url(&format!(
+                "{api}/git/commits/{commit}?stat=false&verification=false&files=false"
+            ));
+            let reply = self
+                .fetch(&url, http::JSON, limits.max_page_bytes, "comparison commit")
+                .await
+                .map_err(|err| match err {
+                    crate::Error::ResponseTooLarge => first_parent_refusal(
+                        &format!(
+                            "first-parent commit reply exceeds [forge.comparison] max_page_bytes ({})",
+                            limits.max_page_bytes,
+                        ),
+                        "boundary candidates",
+                        boundary,
+                    ),
+                    other => other,
+                })?
+                .ok_or_else(|| corrupt("a first-parent commit is missing"))?;
+            bytes = bytes.saturating_add(reply.body.len());
+            if bytes > limits.max_bytes {
+                return Err(first_parent_refusal(
+                    &format!(
+                        "first-parent walk exceeds [forge.comparison] max_bytes ({})",
+                        limits.max_bytes,
+                    ),
+                    "boundary candidates",
+                    boundary,
+                ));
+            }
+            let row: Value =
+                serde_json::from_str(&reply.body).map_err(|_| corrupt("invalid commit JSON"))?;
+            if sha_at(&row, "/sha") != Some(commit.as_str()) {
+                return Err(corrupt("commit reply names a different commit"));
+            }
+            let parents = parse_parents(&row)
+                .map_err(|_| corrupt("malformed first-parent commit parents"))?;
+            let Some(parent) = parents.into_iter().next() else {
+                break;
+            };
+            commit = parent;
+        }
+        // Keep only maximal candidates. Once a candidate is dominated, any
+        // ancestor it dominated is also dominated by the surviving candidate.
+        let mut best = Vec::new();
+        'candidate: for &candidate in boundary {
+            let mut i = 0;
+            while i < best.len() {
+                let other: &str = best[i];
+                if self
+                    .is_ancestor(api, candidate, other, limits.max_page_bytes)
+                    .await?
+                {
+                    continue 'candidate;
+                }
+                if self
+                    .is_ancestor(api, other, candidate, limits.max_page_bytes)
+                    .await?
+                {
+                    best.swap_remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            best.push(candidate);
+        }
+        best.sort_unstable();
+
+        Err(first_parent_refusal(
+            "no unique merge base and no best candidate on the base branch's first-parent history",
+            "best candidates",
+            &best,
+        ))
     }
 
     /// A complete tree listing at `sha` (recursive or the root only). `Ok(None)` when absent.
