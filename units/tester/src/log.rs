@@ -2,6 +2,9 @@ use crate::build::Summary;
 use crate::parse::xml;
 use crate::redact::{redact_range, sensitive_ranges};
 use anyhow::Context;
+use hgl_ai_kit::failure_log::{self, CheckoutPaths};
+use hgl_ai_kit::redact::credentials;
+use serde_json::Value;
 use std::borrow::Cow;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
@@ -10,6 +13,7 @@ use std::path::{Component, Path};
 pub const MAX: u64 = 64 << 10;
 // Redaction needs the complete source, including the start of a multiline match.
 const MAX_REDACTION_LINE: u64 = 4 << 20;
+pub(crate) const CHECKOUT_FILE: &str = "checkout-path";
 pub(crate) const MAX_STATUS: u64 = 4 << 20;
 
 // The extra component separator of a real artifact path distinguishes it
@@ -32,7 +36,7 @@ pub fn read(
     bytes: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let dir = open_dir(dir).map_err(|e| e.to_string())?;
-    read_in(&dir, summary, step, bytes, false).map_err(|e| e.why)
+    read_in(&dir, summary, step, bytes, LogView::Raw).map_err(|e| e.why)
 }
 
 /// Read a local excerpt for a shared transcript. The original files stay intact.
@@ -43,7 +47,7 @@ pub fn read_redacted(
     bytes: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let dir = open_dir(dir).map_err(|e| e.to_string())?;
-    read_in(&dir, summary, step, bytes, true).map_err(|e| e.why)
+    read_in(&dir, summary, step, bytes, LogView::Shared).map_err(|e| e.why)
 }
 
 /// Read a run under a trusted local root, without following symlinks in the run path.
@@ -68,16 +72,7 @@ pub fn saved_redacted(
     bytes: Option<&str>,
 ) -> anyhow::Result<Vec<u8>> {
     let error = anyhow::Error::msg::<String>;
-    let run = if dir.ends_with(id) {
-        dir
-    } else {
-        dir.parent().context("no run directory")?
-    };
-    anyhow::ensure!(run.ends_with(id), "invalid log directory");
-    let parent = run.parent().context("no log parent")?;
-    let root = open_dir(parent).map_err(|e| error(e.to_string()))?;
-    let relative = dir.strip_prefix(parent)?;
-    let dir = below(&root, relative).map_err(|e| error(e.to_string()))?;
+    let dir = open_attempt(dir, id)?;
     // A range that no log can have is told, whatever is left of the log.
     let gone = |why| match byte_range(bytes, 0) {
         Err(e) => error(e),
@@ -93,7 +88,7 @@ pub fn saved_redacted(
     if summary.id != id || summary.host != host {
         return Err(error("log unavailable".into()));
     }
-    read_in(&dir, &summary, step, bytes, true).map_err(|e| {
+    read_in(&dir, &summary, step, bytes, LogView::Shared).map_err(|e| {
         if let Some(missing) = step.and_then(|step| NoStep::of(&summary, step)) {
             return missing.into();
         }
@@ -102,6 +97,62 @@ pub fn saved_redacted(
             false => error(e.why),
         }
     })
+}
+
+fn open_attempt(dir: &Path, id: &str) -> anyhow::Result<LogDir> {
+    let error = anyhow::Error::msg::<String>;
+    let run = if dir.ends_with(id) {
+        dir
+    } else {
+        dir.parent().context("no run directory")?
+    };
+    anyhow::ensure!(run.ends_with(id), "invalid log directory");
+    let parent = run.parent().context("no log parent")?;
+    let root = open_dir(parent).map_err(|e| error(e.to_string()))?;
+    let relative = dir.strip_prefix(parent)?;
+    below(&root, relative).map_err(|e| error(e.to_string()))
+}
+
+/// Add excerpts from this attempt's final log inventory to the outgoing note.
+pub(crate) fn attach_failure_logs(path: &Path, id: &str, host: &str, body: &mut Value) {
+    let Ok(dir) = open_attempt(path, id) else {
+        return;
+    };
+    let Ok(Some(summary)) = read_status(&dir, None) else {
+        return;
+    };
+    if summary.id != id || summary.host != host || summary.status != crate::build::BuildStatus::Fail
+    {
+        return;
+    }
+
+    let checkout = (|| {
+        let file = open_file(&dir, Path::new(CHECKOUT_FILE)).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut path = String::new();
+        file.take(MAX + 1).read_to_string(&mut path).ok()?;
+        (path.len() as u64 <= MAX).then_some(path)
+    })();
+    let fallback = path.join("work/artifacts/pack");
+    let checkout = checkout.as_deref().or_else(|| fallback.to_str());
+    let paths = checkout.and_then(CheckoutPaths::new);
+    failure_log::attach(body, checkout, |step| {
+        if !summary.steps.iter().any(|row| {
+            row.name == step && row.status == crate::build::StepStatus::Fail && row.log.is_some()
+        }) {
+            return None;
+        }
+        read_in(
+            &dir,
+            &summary,
+            Some(step),
+            None,
+            LogView::Excerpt(paths.as_ref()),
+        )
+        .ok()
+    });
 }
 
 /// A file that the run has by its records is not there, as while its output is removed.
@@ -180,7 +231,13 @@ fn read_saved(
         .ok()
         .flatten()
         .filter(|s| s.id == id && s.host == host)?;
-    Some(read_in(dir, &s, step, bytes, false).map_err(|e| e.why))
+    Some(read_in(dir, &s, step, bytes, LogView::Raw).map_err(|e| e.why))
+}
+
+enum LogView<'a> {
+    Raw,
+    Shared,
+    Excerpt(Option<&'a CheckoutPaths<'a>>),
 }
 
 fn read_in(
@@ -188,7 +245,7 @@ fn read_in(
     summary: &Summary,
     step: Option<&str>,
     bytes: Option<&str>,
-    redact: bool,
+    view: LogView<'_>,
 ) -> Result<Vec<u8>, Unread> {
     let step = match step {
         Some(s) => s,
@@ -272,8 +329,15 @@ fn read_in(
     }
     let len = metadata.len();
     let range = byte_range(bytes, len)?;
-    if redact {
-        return Ok(redacted_reader(f.take(len), range).map_err(|e| e.to_string())?);
+    let redaction = match view {
+        LogView::Raw => None,
+        LogView::Shared => Some((None, false)),
+        LogView::Excerpt(checkout) => Some((checkout, true)),
+    };
+    if let Some((checkout, keep_tail)) = redaction {
+        let mut one = read_redacted_ranges(f.take(len), &[range], checkout, keep_tail)
+            .map_err(|e| e.to_string())?;
+        return Ok(one.swap_remove(0));
     }
     f.seek(SeekFrom::Start(range.start))
         .map_err(|e| e.to_string())?;
@@ -287,13 +351,17 @@ fn read_in(
 // Snapshot length bounds a live read. A private-key block can start far
 // before the requested bytes. Track it while streaming complete lines.
 // A line too large to inspect safely is masked, even across buffers.
-fn redacted_reader(input: impl Read, range: Range<u64>) -> io::Result<Vec<u8>> {
-    let mut one = redacted_ranges(input, std::slice::from_ref(&range))?;
-    Ok(one.swap_remove(0))
-}
-
 /// Several ranges of one input, in one pass. Each gives at most [`MAX`] bytes.
 pub(crate) fn redacted_ranges(input: impl Read, ranges: &[Range<u64>]) -> io::Result<Vec<Vec<u8>>> {
+    read_redacted_ranges(input, ranges, None, false)
+}
+
+fn read_redacted_ranges(
+    input: impl Read,
+    ranges: &[Range<u64>],
+    checkout: Option<&CheckoutPaths<'_>>,
+    keep_tail: bool,
+) -> io::Result<Vec<Vec<u8>>> {
     let mut reader = BufReader::new(input);
     let mut offset = 0u64;
     let mut outputs = vec![Vec::new(); ranges.len()];
@@ -301,7 +369,7 @@ pub(crate) fn redacted_ranges(input: impl Read, ranges: &[Range<u64>]) -> io::Re
     let mut private = false;
     let mut long = false;
     let open = |range: &Range<u64>, output: &Vec<u8>, offset: u64| {
-        offset < range.end && output.len() < MAX as usize
+        offset < range.end && (keep_tail || output.len() < MAX as usize)
     };
     while std::iter::zip(ranges, &outputs).any(|(r, o)| open(r, o, offset)) {
         line.clear();
@@ -352,18 +420,54 @@ pub(crate) fn redacted_ranges(input: impl Read, ranges: &[Range<u64>]) -> io::Re
                 if !private && line[stop - 1] == b'\n' {
                     output.push(b'\n');
                 }
+            } else if let Some(relative) = checkout.and_then(|paths| {
+                let relative = paths.repository_line(&decoded);
+                match &decoded {
+                    Cow::Owned(_) => relative.or_else(|| paths.repository_line(text)),
+                    Cow::Borrowed(_) => relative,
+                }
+            }) {
+                // Both original views must pass credential masking before changing offsets.
+                if start == 0
+                    && stop == n
+                    && credentials(text) == text
+                    && credentials(&decoded) == decoded.as_ref()
+                {
+                    output.extend(redacted_excerpt(&relative, 0..relative.len()));
+                } else {
+                    output.extend_from_slice(b"[redacted]");
+                    if line[stop - 1] == b'\n' {
+                        output.push(b'\n');
+                    }
+                }
             } else {
                 output.extend(redacted_excerpt(text, start..stop));
+            }
+            // Compact in batches so expansion cannot crowd out the end of the log.
+            if keep_tail && output.len() > 2 * MAX as usize {
+                retain_tail(output);
             }
         }
         long = continued;
         offset = end;
     }
     for output in &mut outputs {
-        output.truncate(MAX as usize);
+        if keep_tail {
+            retain_tail(output);
+        } else {
+            output.truncate(MAX as usize);
+        }
     }
     Ok(outputs)
 }
+fn retain_tail(output: &mut Vec<u8>) {
+    let mut start = output.len().saturating_sub(MAX as usize);
+    while output.get(start).is_some_and(|byte| byte & 0xc0 == 0x80) {
+        start += 1;
+    }
+    drop(output.drain(..start));
+}
+
 fn redacted_excerpt(source: &str, range: Range<usize>) -> Vec<u8> {
     // XML reports can be artifacts or can appear inside a step's log.
     let Cow::Owned(decoded) = xml::unescape(source) else {

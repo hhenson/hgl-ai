@@ -107,12 +107,21 @@ pub fn kept(text: &str) -> Result<Kept> {
     toml::from_str(text).map_err(|e| anyhow!("not a kept key: {}", e.message()))
 }
 
-/// Root's directory for v3, and who root is. In a test both are the test's own.
-fn by_root(_home: &Path) -> (std::path::PathBuf, u32) {
+/// The fixture uses the same ownership checks with its own directory and user.
+fn fixture_root(home: &Path) -> (std::path::PathBuf, u32) {
+    (home.join("by-root"), unsafe { libc::geteuid() })
+}
+
+/// Root's directory for v3, and who root is.
+fn by_root(home: &Path) -> (std::path::PathBuf, u32) {
     #[cfg(test)]
-    return (_home.join("by-root"), unsafe { libc::geteuid() });
+    return fixture_root(home);
     #[cfg(not(test))]
-    ("/etc/hgl-v3".into(), 0)
+    if crate::FIXTURE_KEPT_KEYS {
+        fixture_root(home)
+    } else {
+        ("/etc/hgl-v3".into(), 0)
+    }
 }
 
 /// The public key of `principal` for the hub of this home, if the key itself is with a login

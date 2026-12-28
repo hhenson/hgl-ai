@@ -26,8 +26,19 @@ use crate::{
 
 /// A tree of files, by their paths from the repository root with `/`.
 pub trait Source {
-    /// Every file of the tree, sorted.
-    fn paths(&self) -> Result<Vec<String>>;
+    /// Every file of the tree by its exact name.
+    fn path_bytes(&self) -> Result<Vec<Vec<u8>>>;
+    /// Every file of the tree as lossy text, sorted.
+    fn paths(&self) -> Result<Vec<String>> {
+        let mut paths: Vec<_> = self
+            .path_bytes()?
+            .into_iter()
+            .map(|path| String::from_utf8_lossy(&path).into_owned())
+            .collect();
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
     /// A file as raw bytes, or `None` where the tree has none.
     fn read_bytes(&self, path: &str) -> Result<Option<Vec<u8>>>;
     /// A file as text (invalid UTF-8 read lossily), or `None` where the tree has none.
@@ -136,6 +147,16 @@ pub fn git(root: &Path, args: &[&str]) -> Result<String> {
     text(git_output(root, args)?, args)
 }
 
+pub(crate) fn git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    bytes(git_output(root, args)?, args)
+}
+
+pub(crate) fn nul_byte_fields(output: &[u8]) -> impl Iterator<Item = &[u8]> {
+    output
+        .split_inclusive(|&byte| byte == 0)
+        .map(|field| field.strip_suffix(b"\0").unwrap_or(field))
+}
+
 fn text(output: Output, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes(output, args)?).into_owned())
 }
@@ -237,13 +258,9 @@ pub fn nul_fields(output: &str) -> impl Iterator<Item = &str> {
 pub struct Checkout(pub PathBuf);
 
 impl Source for Checkout {
-    fn paths(&self) -> Result<Vec<String>> {
-        let mut paths: Vec<String> = nul_fields(&git(&self.0, &["ls-files", "-z"])?)
-            .map(str::to_owned)
-            .collect();
-        paths.sort();
-        paths.dedup();
-        Ok(paths)
+    fn path_bytes(&self) -> Result<Vec<Vec<u8>>> {
+        let out = git_bytes(&self.0, &["ls-files", "-z"])?;
+        Ok(nul_byte_fields(&out).map(<[u8]>::to_vec).collect())
     }
 
     /// A symlink is read as git stores it, its target's text (a 120000 blob), and never
@@ -342,14 +359,12 @@ pub struct Rev {
 }
 
 impl Source for Rev {
-    fn paths(&self) -> Result<Vec<String>> {
-        let out = git(
+    fn path_bytes(&self) -> Result<Vec<Vec<u8>>> {
+        let out = git_bytes(
             &self.root,
             &["ls-tree", "-r", "-z", "--name-only", &self.commit],
         )?;
-        let mut paths: Vec<String> = nul_fields(&out).map(str::to_owned).collect();
-        paths.sort();
-        Ok(paths)
+        Ok(nul_byte_fields(&out).map(<[u8]>::to_vec).collect())
     }
 
     fn read_bytes(&self, path: &str) -> Result<Option<Vec<u8>>> {
@@ -428,6 +443,10 @@ impl Mem {
 }
 
 impl Source for Mem {
+    fn path_bytes(&self) -> Result<Vec<Vec<u8>>> {
+        Ok(self.0.keys().map(|path| path.as_bytes().to_vec()).collect())
+    }
+
     fn paths(&self) -> Result<Vec<String>> {
         Ok(self.0.keys().cloned().collect())
     }

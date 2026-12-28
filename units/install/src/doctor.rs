@@ -848,6 +848,9 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         checks.extend(main_rules(&system, host, &s.limits));
         checks.extend(crate::worker::checks(&system, host, &s));
     }
+    if host.role != Role::Hub {
+        checks.extend(crate::worker::staged_checks(&system, host, &s));
+    }
     if s.program.contains_key("bridge") {
         checks.extend(crate::isolation::checks(host, &s));
     }
