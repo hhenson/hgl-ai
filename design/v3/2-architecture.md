@@ -638,8 +638,9 @@ This is v3 only. v2 keeps its seats until the switch
 
 Building, testing and debugging are skills as well: text that **roles** gives a seat, so
 that its model knows how to ask for a build, how to write and run a custom test, and how
-to debug. No role compiles or tests in its own turn. A build goes through the **builder**
-and a test through the **tester**. A debugger and a test writer are workers in the
+to debug. Only the implementor may use Cargo in its turn to build and test what it
+changed ([workflow 2](4-workflows.md#2-a-turn)). The **builder** and **tester** still
+supply the proof for Ready and landing. A debugger and a test writer work in the
 task's debug tree and its test tree. v3 only names the three skills, which the owner accepted on
 2026-12-18: their text is written as part of the implementation design.
 
@@ -706,7 +707,7 @@ This table is against the code, not against `design/`. The code has not converge
 | 61 forge methods are visible to policy code. | Only the forge adaptor sees the forge API. The rest read events and documents. |
 | Every command lives in one crate that links 23 others. | Each unit owns its command group. |
 | One recipe of 74 steps. | One short recipe for each unit, in two parts: how it is built, and its release tests. |
-| An agent may compile and test in its own turn, under a cap (`skill/SKILL.md`). The builder builds and tests in one job. | No agent compiles or tests. **builder** builds, in the task's own tree. **tester** tests what was built, with its own resources. |
+| An agent may compile and test in its own turn, under a cap (`skill/SKILL.md`). The builder builds and tests in one job. | Only the implementor may build and test its change in its turn. **builder** builds the pushed head in the task's tree. **tester** tests the artifacts with its own resources. |
 | A feature is one change across 3.1 crates on average. | A feature is one change for each unit, in order. |
 | Named seats stand on a host, each tied to one account and model, whether there is work or not. A reviewer starts fresh each round. | Control seats stand. A worker is bound to its task, on the account and model that the rules choose for it, and is cleared with the task. One reviewer keeps its context for a pull request. |
 | A task's tree, its build directories and its logs are named by the seat or the builder that made them. A reviewer has a checkout of its own. | Everything of a task on a host is in one place, named by the task and cleared with it. One tree, which the task's workers take in turn, and a tree apart for a debug and for tests that change code. |
