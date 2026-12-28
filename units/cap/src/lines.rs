@@ -11,22 +11,38 @@ pub struct SoftLimits {
 }
 
 impl SoftLimits {
-    pub(super) fn observe(&mut self, elapsed: Duration, peak: Option<u64>) {
-        for line in self.crossings(elapsed, peak).into_iter().flatten() {
+    pub(super) fn observe(
+        &mut self,
+        elapsed: Duration,
+        peak: Option<u64>,
+        hard_at: Option<Duration>,
+    ) {
+        for line in self.crossings(elapsed, peak, hard_at).into_iter().flatten() {
             eprintln!("{line}");
         }
     }
 
     pub(super) fn observe_peak(&mut self, peak: Option<u64>) {
         self.time = None;
-        self.observe(Duration::ZERO, peak);
+        self.observe(Duration::ZERO, peak, None);
     }
 
-    fn crossings(&mut self, elapsed: Duration, peak: Option<u64>) -> [Option<Value>; 2] {
+    fn crossings(
+        &mut self,
+        elapsed: Duration,
+        peak: Option<u64>,
+        hard_at: Option<Duration>,
+    ) -> [Option<Value>; 2] {
         [
             self.time
                 .take_if(|(t, _)| elapsed >= *t)
-                .map(|(_, s)| warning("time", s)),
+                .map(|(_, s)| {
+                    let mut line = warning("time", s);
+                    if let Some(ms) = hard_at.and_then(|at| u64::try_from(at.as_millis()).ok()) {
+                        line["hard_at_ms"] = json!(ms);
+                    }
+                    line
+                }),
             self.memory
                 .take_if(|(n, _)| peak.is_some_and(|p| p >= *n))
                 .map(|(_, s)| warning("memory", s)),
@@ -72,16 +88,36 @@ mod tests {
             memory: Some((512, ".5kiB".into())),
             time: Some((Duration::from_secs(60), "1m".into())),
         };
-        assert_eq!(soft.crossings(Duration::ZERO, Some(511)), [None, None]);
-        let [time, memory] = soft.crossings(Duration::ZERO, Some(512));
+        assert_eq!(soft.crossings(Duration::ZERO, Some(511), None), [None, None]);
+        let [time, memory] = soft.crossings(Duration::ZERO, Some(512), None);
         assert!(time.is_none());
         assert_eq!(memory.unwrap()["soft"], ".5kiB");
-        let [time, memory] = soft.crossings(Duration::from_secs(60), Some(513));
+        let [time, memory] = soft.crossings(Duration::from_secs(60), Some(513), None);
         assert!(memory.is_none());
-        assert_eq!(time.unwrap()["soft"], "1m");
+        let time = time.unwrap();
+        assert_eq!(time["soft"], "1m");
+        assert!(time.get("hard_at_ms").is_none());
         assert_eq!(
-            soft.crossings(Duration::from_secs(70), Some(514)),
+            soft.crossings(Duration::from_secs(70), Some(514), None),
             [None, None]
         );
+    }
+
+    #[test]
+    fn time_warning_keeps_the_command_deadline_across_late_observation() {
+        let start = Duration::from_millis(60_123);
+        let hard_at = start.checked_add(Duration::from_secs(7_200));
+        let threshold = Duration::from_secs(5_400);
+        let soft = SoftLimits {
+            memory: None,
+            time: Some((threshold, "90m".into())),
+        };
+        let [on_time, _] = soft.clone().crossings(threshold, None, hard_at);
+        let [delayed, _] = soft
+            .clone()
+            .crossings(threshold + Duration::from_millis(40), None, hard_at);
+        // Once serialized, a pipe reader can receive the same line at any time.
+        assert_eq!(on_time, delayed);
+        assert_eq!(delayed.unwrap()["hard_at_ms"], 7_260_123);
     }
 }
