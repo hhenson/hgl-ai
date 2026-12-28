@@ -771,9 +771,13 @@ impl Handling<'_> {
             j.reserve(&worker, &pick.binding)?;
             j.row.pending = Some(Step {
                 trigger: 0,
+                trigger_in: None,
+                mark: None,
                 completed: None,
+                completed_in: None,
                 incomplete_labels: false,
                 replay: None,
+                delivered_in: None,
                 scope: None,
                 asked: Some(asked.clone()),
                 resent: None,

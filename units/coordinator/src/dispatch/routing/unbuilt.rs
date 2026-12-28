@@ -20,7 +20,33 @@ const BACK: usize = 2;
 pub(in crate::dispatch) struct RefusedBuilds {
     /// The EVT place of the last refusal.
     at: u64,
+    /// The EVT that this place is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<Origin>,
     times: usize,
+}
+
+impl RefusedBuilds {
+    fn at(&self) -> At {
+        At {
+            seq: self.at,
+            origin: self.origin,
+        }
+    }
+
+    /// Find the EVT of the last refusal if an earlier version saved it without.
+    pub(in crate::dispatch) async fn date(&mut self, hub: &dyn Hub, task: &Task) -> Result<()> {
+        if self.at > 0 && self.origin.is_none() {
+            let worker = task.worker("impl");
+            let same = |m: &Message| match fact(m) {
+                Ok(Fact::NotRun(work)) => work.refused_change() && work.worker == worker,
+                _ => false,
+            };
+            let found = Origin::of_place(hub, &["evt.builder.not_run"], self.at, same).await?;
+            self.origin = Some(found);
+        }
+        Ok(())
+    }
 }
 
 /// Kept until its note and its decision are out.
@@ -28,6 +54,13 @@ pub(in crate::dispatch) struct RefusedBuilds {
 pub(in crate::dispatch) struct Unbuilt {
     /// The refusal's EVT place.
     trigger: u64,
+    /// The EVT that this place is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trigger_in: Option<Origin>,
+    /// What tells its IDs from those of a refusal at the same place of another
+    /// EVT. One that an earlier version saved keeps the IDs that it had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mark: Option<String>,
     build: String,
     text: String,
 }
@@ -36,7 +69,8 @@ pub(in crate::dispatch) struct Unbuilt {
 pub(super) struct Refused<'a> {
     pub worker: &'a Worker,
     pub build: &'a str,
-    pub trigger: u64,
+    /// The refusal's EVT place.
+    pub at: At,
     pub head: Option<&'a str>,
     /// Masked and cut.
     pub reason: &'a str,
@@ -53,8 +87,35 @@ pub(super) enum Back {
 }
 
 impl Unbuilt {
+    fn at(&self) -> At {
+        At {
+            seq: self.trigger,
+            origin: self.trigger_in,
+        }
+    }
+
+    /// Find the EVT of its refusal if an earlier version saved it without.
+    pub(in crate::dispatch) async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
+        if self.trigger_in.is_none() {
+            let build = self.build.as_str();
+            let same = |m: &Message| m.body["id"] == build;
+            let kinds = ["evt.builder.not_run"];
+            let found = Origin::of_place(hub, &kinds, self.trigger, same).await?;
+            self.trigger_in = Some(found);
+        }
+        Ok(())
+    }
+
+    fn key_of(trigger: u64, mark: Option<&str>, task: &Task) -> String {
+        let scope = crate::review::scope(task);
+        match mark {
+            Some(mark) => format!("unbuilt-{trigger}-{mark}-{scope}"),
+            None => format!("unbuilt-{trigger}-{scope}"),
+        }
+    }
+
     fn key(&self, task: &Task) -> String {
-        format!("unbuilt-{}-{}", self.trigger, crate::review::scope(task))
+        Self::key_of(self.trigger, self.mark.as_deref(), task)
     }
 
     fn id(&self, task: &Task) -> String {
@@ -103,7 +164,7 @@ impl Unbuilt {
                 && a["ref"].as_str().is_some_and(|id| id > self.build.as_str())
         });
         let passed = row.review.newest_ready();
-        asked || passed.is_some_and(|(at, _)| at.seq > self.trigger)
+        asked || passed.is_some_and(|(at, _)| at.newer(&self.at()))
     }
 }
 
@@ -147,12 +208,13 @@ impl Handling<'_> {
         if history.is_none_or(|h| h.cleared || h.current.is_none()) {
             return Ok(Back::Unbound);
         }
-        let passed = row.review.newest_ready().map(|(at, _)| at.seq);
+        let trigger = r.at.seq;
+        let passed = row.review.newest_ready().map(|(at, _)| at);
         let last = row.refused_builds.get_or_insert_default();
-        if passed.is_some_and(|at| at > last.at) {
+        if passed.is_some_and(|at| at.newer(&last.at())) {
             last.times = 0;
         }
-        last.at = r.trigger;
+        (last.at, last.origin) = (trigger, r.at.origin);
         last.times += 1;
         let times = last.times;
         // A cut one before it still owes its decision.
@@ -169,20 +231,26 @@ impl Handling<'_> {
             r.build
         );
         let item = Item {
-            seq: r.trigger,
-            head: format!("\nThe builder's words at EVT {}:\n", r.trigger),
+            seq: trigger,
+            head: format!("\nThe builder's words at EVT {trigger}:\n"),
             parts: vec![format!("\n{}", quoted(r.reason, usize::MAX))],
         };
         let unbuilt = Unbuilt {
-            trigger: r.trigger,
+            trigger,
+            trigger_in: r.at.origin,
+            mark: r.at.origin.and_then(|origin| origin.mark()),
             build: r.build.into(),
             text: fit(title, &[item], self.tuning.get().sendback_note_bytes),
         };
         // A row that was made anew does not know that it is out.
-        let told = report::id(&row.task, r.trigger);
-        if hub.fetch(&unbuilt.id(&row.task)).await?.is_none() && hub.fetch(&told).await?.is_none() {
-            row.unbuilt = Some(Box::new(unbuilt));
+        let told = report::id(&row.task, trigger);
+        let before = format!("route-{}", Unbuilt::key_of(trigger, None, &row.task));
+        for id in [unbuilt.id(&row.task), before, told] {
+            if hub.fetch(&id).await?.is_some() {
+                return Ok(Back::Kept);
+            }
         }
+        row.unbuilt = Some(Box::new(unbuilt));
         Ok(Back::Kept)
     }
 

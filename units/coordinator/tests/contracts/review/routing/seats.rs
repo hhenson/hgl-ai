@@ -55,6 +55,38 @@ async fn a_statement_that_a_bridge_repeats_costs_one_read() {
     assert!(answering.findings().is_empty());
 }
 
+/// The seat was cleared at 60 of an EVT that has gone since.
+#[tokio::test]
+async fn what_a_seat_says_after_evt_is_remade_counts_from_any_place() {
+    use super::landing::restored::{remake, unmark};
+    for (place, marked) in [(20, true), (20, false), (60, true), (80, true)] {
+        let (p, unit, ctx, m) = setup_route(14, false, false).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &m).await;
+        play(&ctx, &receipt(&asks(&p)[0], 41, SOL, "clean")).await;
+        bound_astra(&p).await;
+        let mut cleared = effort(60, "high");
+        cleared.env.id = "cleared".into();
+        cleared.body["state"] = json!("cleared");
+        cleared.body["pending"] = json!([]);
+        play(&ctx, &cleared).await;
+        // In one EVT the place tells which is the newer.
+        play(&ctx, &effort(59, "high")).await;
+        assert_eq!(asks(&p).len(), 1, "{place} {marked}");
+        if !marked {
+            unmark(&ctx).await;
+        }
+        remake(&p);
+        let mut now = effort(place, "high");
+        now.env.id = "bound-again".into();
+        for _ in 0..2 {
+            play(&ctx, &now).await;
+            assert_eq!(asks(&p).len(), 2, "{place} {marked}");
+        }
+        assert!(answering.findings().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn what_a_seat_that_is_no_reviewer_does_now_costs_nothing() {
     let (_p, _, ctx, _) = setup_route(14, false, false).await;

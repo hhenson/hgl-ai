@@ -15,6 +15,9 @@ const SEEN: &str = "doc.coordinator.seat.";
 struct Seen {
     /// The EVT place of the statement.
     at: u64,
+    /// The EVT that this place is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<Origin>,
     /// The time of the statement.
     time: Time,
     says: Value,
@@ -81,12 +84,21 @@ pub(super) async fn taken_up(hub: &dyn Hub, m: &Message) -> Result<()> {
         return Ok(());
     };
     let old = seen(hub, &w).await?;
-    // One that comes late says nothing of now.
-    if old.as_ref().is_some_and(|(old, _)| old.at >= m.place.seq) {
-        return Ok(());
+    let at = At::read(hub, m).await?;
+    if let Some((old, _)) = &old {
+        let origin = match old.origin {
+            Some(origin) => Some(origin),
+            None => Origin::past_end(hub, old.at).await?,
+        };
+        let seq = old.at;
+        // One that comes late says nothing of now.
+        if !at.newer(&At { seq, origin }) {
+            return Ok(());
+        }
     }
     let now = Seen {
-        at: m.place.seq,
+        at: at.seq,
+        origin: at.origin,
         time: m.env.time,
         says: says(m),
     };

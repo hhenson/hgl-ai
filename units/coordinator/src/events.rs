@@ -1,6 +1,9 @@
 //! Facts for admission. Unknown fields are ignored. Refuse an incomplete
 //! writer stamp before it can change review eligibility.
-use crate::{Complexity, Recommendation, Refusal, Requirement, Task, Worker};
+use crate::{
+    Complexity, Recommendation, Refusal, Requirement, Task, Worker,
+    evt::{At, Origin, unique},
+};
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{
     About, Draft, Message, Seat,
@@ -63,6 +66,8 @@ impl NotRun {
 pub(crate) struct Said {
     pub id: String,
     pub seq: u64,
+    /// The EVT that `seq` is of, once dispatch has read it.
+    pub origin: Option<Origin>,
     pub sender: String,
     pub seat: Seat,
     pub step: String,
@@ -103,6 +108,7 @@ impl Said {
         let said = Self {
             id: m.env.id.clone(),
             seq: m.place.seq,
+            origin: None,
             sender: m.env.sender.clone(),
             seat,
             step: step.clone(),
@@ -114,6 +120,14 @@ impl Said {
             objects,
         };
         Ok(Some((task, said)))
+    }
+
+    /// Its EVT place.
+    pub fn at(&self) -> At {
+        At {
+            seq: self.seq,
+            origin: self.origin,
+        }
     }
 }
 
@@ -793,14 +807,25 @@ pub(crate) type OfferRevision = (hgl_ai_kit::Revision, u64);
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Step {
     pub trigger: u64,
+    // The EVT that this place is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_in: Option<Origin>,
+    // What no other assignment has in its IDs, also one at the same place of
+    // another EVT. One that an earlier version saved keeps the IDs that it had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<String>,
     // Latest matching turn end acknowledged while this bind was uncertain.
     pub completed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_in: Option<Origin>,
     // A reservation still needs its last complete class for capacity
     // planning. An unstarted task cannot use that class after a void.
     #[serde(default)]
     pub incomplete_labels: bool,
     // Original delivery when this step replaces a voided bind.
     pub replay: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_in: Option<Origin>,
     // The task, where another one's event made the room. That event can admit
     // several, each under its own IDs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -992,17 +1017,79 @@ impl AskedBy {
 }
 
 impl Step {
-    pub fn delivery(&self) -> u64 {
-        self.replay.unwrap_or(self.trigger)
+    /// The place of the event that it is made for.
+    pub fn at(&self) -> At {
+        At {
+            seq: self.trigger,
+            origin: self.trigger_in,
+        }
     }
 
-    fn scoped_key(trigger: u64, scope: &str) -> String {
-        format!("{trigger}-{scope}")
+    /// The place of the event whose delivery finishes it.
+    pub fn delivery(&self) -> At {
+        match self.replay {
+            Some(seq) => At {
+                seq,
+                origin: self.delivered_in,
+            },
+            None => self.at(),
+        }
     }
 
-    pub fn offer_id(trigger: u64, task: &Task) -> String {
-        let key = Self::scoped_key(trigger, &crate::review::scope(task));
-        format!("route-{key}")
+    pub fn completed(&self) -> Option<At> {
+        self.completed.map(|seq| At {
+            seq,
+            origin: self.completed_in,
+        })
+    }
+
+    /// Keep this end of a turn, if it is the newest.
+    pub fn complete(&mut self, at: At) {
+        let newest = self.completed().map_or(at, |old| old.or_newer(at));
+        (self.completed, self.completed_in) = (Some(newest.seq), newest.origin);
+    }
+
+    /// Find the EVT of each place that an earlier version saved without it, as
+    /// far as the place alone tells. An operator's step has no place.
+    pub async fn date(&mut self, hub: &dyn hgl_ai_kit::Hub) -> Result<()> {
+        if self.trigger > 0 && self.trigger_in.is_none() {
+            self.trigger_in = Origin::past_end(hub, self.trigger).await?;
+        }
+        if let Some(at) = self.replay.filter(|_| self.delivered_in.is_none()) {
+            self.delivered_in = Origin::past_end(hub, at).await?;
+        }
+        if let Some(at) = self.completed.filter(|_| self.completed_in.is_none()) {
+            self.completed_in = Origin::past_end(hub, at).await?;
+        }
+        Ok(())
+    }
+
+    /// The mark of a new step for the event at this place. An offer of room is
+    /// looked up by its ID when its event comes again, so its mark is the EVT's.
+    pub fn new_mark(at: At, offer: bool) -> Option<String> {
+        if offer {
+            at.origin.and_then(|origin| origin.mark())
+        } else {
+            Some(unique())
+        }
+    }
+
+    fn key_of(trigger: u64, mark: Option<&str>, scope: Option<&str>) -> String {
+        let mut key = trigger.to_string();
+        for part in [mark, scope].into_iter().flatten() {
+            key = format!("{key}-{part}");
+        }
+        key
+    }
+
+    /// The ID that the decision on an offer of room by this event has, and the
+    /// one that an earlier version gave it.
+    pub fn offer_ids(at: At, task: &Task) -> [String; 2] {
+        let scope = crate::review::scope(task);
+        let mark = Self::new_mark(at, true);
+        let own = Self::key_of(at.seq, mark.as_deref(), Some(&scope));
+        let before = Self::key_of(at.seq, None, Some(&scope));
+        [format!("route-{own}"), format!("route-{before}")]
     }
 
     fn key(&self) -> String {
@@ -1012,10 +1099,7 @@ impl Step {
         if let Some(resent) = &self.resent {
             return resent.key(&self.worker.task);
         }
-        match &self.scope {
-            Some(scope) => Self::scoped_key(self.trigger, scope),
-            None => self.trigger.to_string(),
-        }
+        Self::key_of(self.trigger, self.mark.as_deref(), self.scope.as_deref())
     }
 
     pub fn id(&self) -> String {
@@ -1032,6 +1116,7 @@ impl Step {
         Bind {
             id: self.id(),
             trigger: self.trigger,
+            trigger_in: self.trigger_in,
             worker: &self.worker,
             binding: &self.choice.as_ref().unwrap().binding,
             life: None,
@@ -1093,6 +1178,8 @@ impl Step {
 pub(crate) struct Bind<'a> {
     pub id: String,
     pub trigger: u64,
+    /// The EVT that `trigger` is of, if that is known.
+    pub trigger_in: Option<Origin>,
     pub worker: &'a Worker,
     pub binding: &'a crate::Binding,
     /// The EVT place of the event that opened the task's issue again. None in

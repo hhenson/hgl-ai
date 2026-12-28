@@ -718,6 +718,7 @@ mod tests {
         let bind = Bind {
             id: "step-1".into(),
             trigger: 1,
+            trigger_in: None,
             worker: &worker,
             binding: &binding,
             life: None,

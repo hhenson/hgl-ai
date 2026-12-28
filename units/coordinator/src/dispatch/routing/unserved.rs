@@ -19,6 +19,13 @@ pub(super) const ESCALATION: usize = 8192;
 pub(in crate::dispatch) struct HandBack {
     /// The refusal's EVT place.
     trigger: u64,
+    /// The EVT that this place is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trigger_in: Option<Origin>,
+    /// What tells its IDs from those of a refusal at the same place of another
+    /// EVT. One that an earlier version saved keeps the IDs that it had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mark: Option<String>,
     /// The refused Ready's EVT place.
     ready: u64,
     /// The EVT that this place is of.
@@ -32,18 +39,24 @@ pub(in crate::dispatch) struct HandBack {
     text: String,
 }
 
-fn id(task: &Task, trigger: u64) -> String {
-    format!("unserved-{trigger}-{}", crate::review::scope(task))
+/// The decision's ID. An earlier version gave it no `mark`.
+fn id(task: &Task, trigger: u64, mark: Option<&str>) -> String {
+    let scope = crate::review::scope(task);
+    match mark {
+        Some(mark) => format!("unserved-{trigger}-{mark}-{scope}"),
+        None => format!("unserved-{trigger}-{scope}"),
+    }
 }
 
 impl HandBack {
     fn new(
         task: &Task,
-        (trigger, ready): (u64, At),
+        (place, ready): (At, At),
         r: &Unserved,
         (to, again): (Option<Seat>, bool),
         tuning: &Tuning,
     ) -> Self {
+        let trigger = place.seq;
         let shown = |s: &str| quoted(&single_line(s, tuning.lander_text_bytes), usize::MAX);
         let mut parts = vec![format!("\n{}", shown(&r.line))];
         if !r.paths.is_empty() {
@@ -83,6 +96,8 @@ impl HandBack {
         let reason = format!("the forge refused the Ready, {}{who}: {}", r.cause, r.line);
         Self {
             trigger,
+            trigger_in: place.origin,
+            mark: place.origin.and_then(|origin| origin.mark()),
             ready: ready.seq,
             ready_in: ready.origin,
             head: r.head.clone(),
@@ -100,7 +115,16 @@ impl HandBack {
         }
     }
 
-    /// Find the EVT of its Ready if an earlier version saved it without.
+    /// The place of the refusal.
+    fn place(&self) -> At {
+        At {
+            seq: self.trigger,
+            origin: self.trigger_in,
+        }
+    }
+
+    /// Find the EVT of its Ready if an earlier version saved it without, and
+    /// that of the refusal as far as the place alone tells.
     pub(in crate::dispatch) async fn date(
         &mut self,
         hub: &dyn Hub,
@@ -108,6 +132,9 @@ impl HandBack {
     ) -> Result<()> {
         if self.ready_in.is_none() {
             self.ready_in = history.ready_origin(hub, &self.head, self.ready).await?;
+        }
+        if self.trigger_in.is_none() {
+            self.trigger_in = Origin::past_end(hub, self.trigger).await?;
         }
         Ok(())
     }
@@ -128,13 +155,17 @@ impl HandBack {
         }
     }
 
+    fn id(&self, task: &Task) -> String {
+        id(task, self.trigger, self.mark.as_deref())
+    }
+
     fn note_id(&self, task: &Task) -> String {
-        format!("note-{}", id(task, self.trigger))
+        format!("note-{}", self.id(task))
     }
 
     fn addressed(&self, task: &Task, note: Draft) -> Draft {
         note.id(self.note_id(task)).about(About {
-            step: Some(id(task, self.trigger)),
+            step: Some(self.id(task)),
             ..self.about(task)
         })
     }
@@ -155,7 +186,7 @@ impl HandBack {
         }
         Draft::new("evt.coordinator.decision", body)
             .v(2)
-            .id(id(task, self.trigger))
+            .id(self.id(task))
             .about(self.about(task))
     }
 }
@@ -163,7 +194,10 @@ impl HandBack {
 /// The newest Ready that the forge refused, and whether its worker was told.
 #[derive(Serialize, Deserialize)]
 pub(in crate::dispatch) struct RefusedReady {
-    pub at: u64,
+    at: u64,
+    /// The EVT that this place is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<Origin>,
     pub to_worker: bool,
     #[serde(default)]
     head: String,
@@ -172,6 +206,29 @@ pub(in crate::dispatch) struct RefusedReady {
     /// The causes at this head whose note the worker has.
     #[serde(default)]
     causes: BTreeSet<String>,
+}
+
+impl RefusedReady {
+    /// The place of the Ready.
+    pub(super) fn ready(&self) -> At {
+        At {
+            seq: self.at,
+            origin: self.origin,
+        }
+    }
+
+    /// Find the EVT of its Ready if an earlier version saved it without. A row
+    /// that names no head either is compared by the place.
+    pub(in crate::dispatch) async fn date(
+        &mut self,
+        hub: &dyn Hub,
+        history: &History,
+    ) -> Result<()> {
+        if self.origin.is_none() && !self.head.is_empty() {
+            self.origin = history.ready_origin(hub, &self.head, self.at).await?;
+        }
+        Ok(())
+    }
 }
 
 enum Handed {
@@ -190,7 +247,7 @@ impl Row {
     pub(super) async fn drop_unserved_escalations(
         &mut self,
         hub: &dyn Hub,
-        trigger: u64,
+        started: At,
         seat: &Value,
     ) -> Result<()> {
         if *seat != json!(self.task.worker("impl").seat()) {
@@ -199,8 +256,8 @@ impl Row {
         let mut keep = Vec::with_capacity(self.unserved.len());
         for back in std::mem::take(&mut self.unserved) {
             let pending = back.worker().is_none()
-                && back.trigger <= trigger
-                && hub.fetch(&id(&self.task, back.trigger)).await?.is_some();
+                && !back.place().newer(&started)
+                && hub.fetch(&back.id(&self.task)).await?.is_some();
             if !pending {
                 keep.push(back);
             }
@@ -209,31 +266,27 @@ impl Row {
         Ok(())
     }
 
-    /// Whether a later turn of the implementor started after `trigger`, across
+    /// Whether a later turn of the implementor started after this place, across
     /// both newly folded turns and persisted pre-#3677 rows.
-    async fn impl_started_after(&self, hub: &dyn Hub, trigger: u64) -> Result<bool> {
+    async fn impl_started_after(&self, hub: &dyn Hub, place: At) -> Result<bool> {
         if self
             .one_more
-            .impl_started_after(trigger, |id| self.review.writers.has_ended(id))
+            .impl_started_after(place, |id| self.review.writers.has_ended(id))
         {
             return Ok(true);
         }
         let worker = self.task.worker("impl");
         let seat = json!(worker.seat());
-        if self
-            .review
-            .writers
-            .started_after(hub, &seat, trigger)
-            .await?
-        {
+        if self.review.writers.started_after(hub, &seat, place).await? {
             return Ok(true);
         }
         let (rows, _) = crate::timeline::events(hub, &self.task, "evt.bridge.turn").await?;
         for (id, at) in rows {
-            if at > trigger
-                && let Some(m) = hub.fetch(&id).await?
+            if let Some(m) = hub.fetch(&id).await?
+                && m.place.seq == at
                 && m.body["phase"] == "started"
                 && m.body["seat"] == seat
+                && At::read(hub, &m).await?.newer(&place)
             {
                 return Ok(true);
             }
@@ -249,7 +302,7 @@ impl Handling<'_> {
         &self,
         hub: &dyn Hub,
         j: &mut Journal,
-        trigger: u64,
+        place: At,
         r: &Unserved,
     ) -> Result<Option<&'static str>> {
         let task = j.row.task.clone();
@@ -271,10 +324,15 @@ impl Handling<'_> {
         };
         if j.row.closing.stale(at, &Fact::Other)
             || newest.is_some_and(|(newest, _)| newest.newer(&at))
-            || j.row.unserved.iter().any(|h| h.trigger == trigger)
-            || hub.fetch(&id(&task, trigger)).await?.is_some()
+            || j.row.unserved.iter().any(|h| h.place().is(&place))
         {
             return Ok(None);
+        }
+        let mark = place.origin.and_then(|origin| origin.mark());
+        for mark in [mark.as_deref(), None] {
+            if hub.fetch(&id(&task, place.seq, mark)).await?.is_some() {
+                return Ok(None);
+            }
         }
         let worker = task.worker("impl");
         let bound = r.worker
@@ -295,9 +353,10 @@ impl Handling<'_> {
             control(&rules(hub).await?, "controller")
         };
         let to = (to, again);
-        let back = HandBack::new(&task, (trigger, at), r, to, &self.tuning.get());
+        let back = HandBack::new(&task, (place, at), r, to, &self.tuning.get());
         j.row.refused_ready = Some(RefusedReady {
             at: at.seq,
+            origin: at.origin,
             to_worker,
             head: r.head.clone(),
             cause: r.cause.clone(),
@@ -334,7 +393,7 @@ impl Handling<'_> {
                     if told {
                         j.row.last_note = Some(back.note_id(&j.row.task));
                         let refused = j.row.refused_ready.as_mut();
-                        if let Some(r) = refused.filter(|r| r.at == back.ready) {
+                        if let Some(r) = refused.filter(|r| r.ready().is(&back.ready())) {
                             r.causes.insert(r.cause.clone());
                         }
                     }
@@ -389,7 +448,7 @@ impl Handling<'_> {
         let Some(to) = back.to.as_ref().filter(|_| current) else {
             return Ok(Handed::Over(false));
         };
-        if decided && j.row.impl_started_after(hub, back.trigger).await? {
+        if decided && j.row.impl_started_after(hub, back.place()).await? {
             return Ok(Handed::Over(false));
         }
         if control(&rules(hub).await?, "controller").as_ref() != Some(to) {

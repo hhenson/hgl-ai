@@ -196,8 +196,20 @@ pub(crate) struct Unproved {
 #[derive(Default, Debug, Serialize, Deserialize)]
 struct EffortHistory {
     at: u64,
+    /// The EVT that `at` is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<Origin>,
     available: bool,
     evidence: Option<SeatEffort>,
+}
+
+impl EffortHistory {
+    fn at(&self) -> At {
+        At {
+            seq: self.at,
+            origin: self.origin,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -607,6 +619,17 @@ impl Proofs {
         for (id, o) in &mut self.withheld {
             o.date(hub, id, Some(task)).await?;
         }
+        for (role, seen) in &mut self.observed {
+            if seen.at > 0 && seen.origin.is_none() {
+                let worker = task.worker(role);
+                let same = |m: &Message| match crate::events::fact(m) {
+                    Ok(crate::events::Fact::Seat(w)) => w == worker,
+                    _ => false,
+                };
+                let found = Origin::of_place(hub, &["evt.bridge.seat"], seen.at, same).await?;
+                seen.origin = Some(found);
+            }
+        }
         Ok(())
     }
 
@@ -854,7 +877,13 @@ impl Proofs {
         }
     }
 
-    pub fn seat(&mut self, m: &Message, worker: &Worker, history: Option<&crate::History>) {
+    pub fn seat(
+        &mut self,
+        m: &Message,
+        at: At,
+        worker: &Worker,
+        history: Option<&crate::History>,
+    ) {
         // A proposed number cannot become evidence later when a bind writes.
         let v = &m.body;
         // Activity does not change a binding. A release is for one
@@ -911,8 +940,8 @@ impl Proofs {
         {
             old.conflict |= old.effort != new.effort || old.family != new.family;
         }
-        if record.at < m.place.seq {
-            record.at = m.place.seq;
+        if at.newer(&record.at()) {
+            (record.at, record.origin) = (at.seq, at.origin);
             record.available = observation.is_some();
             if let Some(new) = observation
                 && record

@@ -258,6 +258,9 @@ impl Routing {
             }
             self.repeated_in = origins;
         }
+        if let Some(read) = &mut self.read {
+            read.date(hub, task).await?;
+        }
         for d in &mut self.disputes {
             d.date(hub, history, proofs).await?;
         }
@@ -293,8 +296,8 @@ impl Routing {
         self.sendback.as_ref().filter(|o| !o.sent && o.told_first())
     }
 
-    pub(super) fn complete_turn(&mut self, m: &Message) {
-        if self.waiting.as_ref().is_some_and(|w| w.completed(m)) {
+    pub(super) fn complete_turn(&mut self, m: &Message, at: At) {
+        if self.waiting.as_ref().is_some_and(|w| w.completed(m, at)) {
             self.waiting = None;
             self.blocked = None;
         }
@@ -585,6 +588,7 @@ impl Order {
         self.bind.then(|| Bind {
             id: self.id.clone(),
             trigger: self.trigger,
+            trigger_in: self.trigger_origin,
             worker,
             binding,
             life: None,

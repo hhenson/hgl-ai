@@ -174,7 +174,8 @@ impl Row {
         });
         // One that went to the controller is still reviewed if its PR is open.
         let refused = self.refused_ready.as_ref().is_some_and(|r| {
-            r.at >= at && (r.to_worker || self.review.visit().is_none_or(|now| now.head != head))
+            !at.newer(&r.ready())
+                && (r.to_worker || self.review.visit().is_none_or(|now| now.head != head))
         });
         !back && !refused
     }
@@ -508,6 +509,7 @@ impl Handling<'_> {
         m: &Message,
     ) -> Result<()> {
         let trigger = m.place.seq;
+        let at = At::read(hub, m).await?;
         let tuning = self.tuning.get();
         let served = !self.landing.followed(&row.task.repo);
         let started = m.body["phase"] == "started";
@@ -517,10 +519,10 @@ impl Handling<'_> {
             row.reports.retain(|r| {
                 !r.decided || r.trigger > trigger || json!(r.worker.seat()) != m.body["seat"]
             });
-            row.drop_unserved_escalations(hub, trigger, &m.body["seat"])
+            row.drop_unserved_escalations(hub, at, &m.body["seat"])
                 .await?;
         }
-        row.one_more.observe(&row.task, m);
+        row.one_more.observe(&row.task, m, at);
         if !started {
             row.judge_held(m, served, &tuning);
         }
@@ -619,7 +621,7 @@ impl Handling<'_> {
             let to = control(&rules(hub).await?, "controller");
             // The turn can still move the head.
             let waits = matches!(halt, Halt::Blocked);
-            if waits && row.one_more.waits_for_head(&worker, trigger) {
+            if waits && row.one_more.waits_for_head(&worker, at) {
                 held = turn.clone().map(|turn| Held { turn, binding });
             }
             // A failed checkout belongs to the note it took. A queued replacement

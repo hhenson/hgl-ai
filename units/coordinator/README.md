@@ -1466,8 +1466,14 @@ the openings of its issue and pull requests, and a landing that is kept for one 
 them are ordered so too (#6238). A landing from before its pull request opened
 again in this lifetime is of the one before, however late it comes. An event can
 still show an earlier opening, so such a landing is kept and judged again. The
-record of an end and a decision on the review inputs have a part of their own in
-their ID, since a place comes again in a later EVT. State's documents name no EVT.
+record of an end, a decision on the review inputs and an assignment have a part of
+their own in their ID, since a place comes again in a later EVT. An offer of room, a
+refused Ready and a refused Ready build have a part that is of the EVT, so that the
+same event finds them again. What an earlier version saved keeps its ID.
+The issue's labels, what a bridge says of a seat, the implementor's last turn, the
+designer's word on a read and each refusal of a Ready are ordered so too (#6564). A
+label of a later EVT waits for a document of state from after that EVT was made.
+State's documents name no EVT.
 An end takes a pull request off the count that state still shows open only where
 the end is of today's EVT, and the document is older or folded less far. What the
 forge said of a pull

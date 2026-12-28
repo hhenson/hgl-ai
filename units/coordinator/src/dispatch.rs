@@ -233,6 +233,9 @@ struct Row {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     ended_asks: BTreeMap<String, BTreeSet<String>>,
     label_id: Option<String>,
+    // The EVT that the label's place in `work` is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    labels_in: Option<Origin>,
     pending: Option<Step>,
     // A replacement publishes under its new admission trigger. Remember
     // the scoped deliveries it consumed, which have no decision of their own.
@@ -382,11 +385,18 @@ struct Waiting {
     worker: Worker,
     turn: Option<String>,
     after: u64,
+    /// The EVT that this place is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after_in: Option<Origin>,
 }
 
 impl Waiting {
-    fn completed(&self, m: &Message) -> bool {
-        m.place.seq > self.after
+    fn completed(&self, m: &Message, at: At) -> bool {
+        let after = At {
+            seq: self.after,
+            origin: self.after_in,
+        };
+        at.newer(&after)
             && matches!(m.body["phase"].as_str(), Some("ended" | "failed"))
             && self.turn.as_ref().is_none_or(|id| m.body["id"] == *id)
             && m.body["seat"]["kind"] == "worker"
@@ -413,6 +423,7 @@ impl Row {
             closing: Default::default(),
             ended_asks: BTreeMap::new(),
             label_id: None,
+            labels_in: None,
             pending: None,
             replaced_offers: BTreeSet::new(),
             deferred: None,
@@ -465,9 +476,57 @@ impl Row {
             self.closing
                 .date(hub, &self.task, &self.review.issue_state)
                 .await?;
+            self.date_labels(hub).await?;
+            if let Some(refused) = &mut self.refused_ready {
+                refused.date(hub, &self.review).await?;
+            }
+            if let Some(refused) = &mut self.refused_builds {
+                refused.date(hub, &self.task).await?;
+            }
+            if let Some(unbuilt) = &mut self.unbuilt {
+                unbuilt.date(hub).await?;
+            }
+            for rerun in &mut self.reruns {
+                rerun.date(hub).await?;
+            }
+            self.one_more.date(hub).await?;
+            if let Some(step) = &mut self.pending {
+                step.date(hub).await?;
+            }
+            if let Some(wait) = self.deferred.as_mut().filter(|w| w.after_in.is_none()) {
+                wait.after_in = Origin::past_end(hub, wait.after).await?;
+            }
             let routing = &mut self.routing;
             routing.date(hub, &self.task, said, history, proofs).await
         })
+    }
+
+    /// The place of the label in force.
+    fn labelled(&self) -> At {
+        At {
+            seq: self.work.labels_at,
+            origin: self.labels_in,
+        }
+    }
+
+    /// The label at this place is in force now.
+    fn label(&mut self, at: At, id: String) {
+        (self.work.labels_at, self.labels_in) = (at.seq, at.origin);
+        self.label_id = Some(id);
+    }
+
+    /// Find the EVT of the label if an earlier version saved it without.
+    async fn date_labels(&mut self, hub: &dyn Hub) -> Result<()> {
+        if self.work.labels_at > 0
+            && self.labels_in.is_none()
+            && let Some(id) = &self.label_id
+        {
+            let task = &self.task;
+            let same = |m: &Message| matches!(fact(m), Ok(Fact::Labelled(t, _)) if t == *task);
+            let found = Origin::of_event(hub, self.work.labels_at, id, same).await?;
+            self.labels_in = Some(found);
+        }
+        Ok(())
     }
 
     /// State reads the same events and can be behind. That ends by itself, so
@@ -920,6 +979,7 @@ async fn reconcile(
             worker: step.worker.clone(),
             turn: running,
             after: step.trigger,
+            after_in: step.trigger_in,
         });
     }
     Ok(Evidence::Unknown)
@@ -1232,10 +1292,12 @@ impl Handling<'_> {
         let record_admission = scope.is_some() || journal.row.parked.is_some();
         // Both labels and turn ends can arrive while the delivery is
         // skipped. Recheck the queue through the newest such trigger.
-        let labels = journal.row.work.labels_at;
-        let retry_at = step
-            .completed
-            .max((labels > step.trigger).then_some(labels))
+        let labels = journal.row.labelled();
+        let labels = labels.newer(&step.at()).then_some(labels);
+        let retry_at = [step.completed(), labels]
+            .into_iter()
+            .flatten()
+            .reduce(At::or_newer)
             // The row keeps a repeated request, and no label makes it anew.
             .filter(|_| step.resent.is_none());
         let held_class = journal.row.work.class;
@@ -1249,12 +1311,15 @@ impl Handling<'_> {
             // The void is proven. Replace the old reservation and consume
             // the trigger together, before asking for a fresh bind.
             if scope.is_some() && admission.is_some() {
-                journal.row.replaced_offers.insert(replay);
+                journal.row.replaced_offers.insert(replay.seq);
             }
             Box::pin(self.admit(hub, journal, (trigger, false), held_class)).await?;
             outcome = if let Some(next) = &mut journal.row.pending {
-                next.replay = Some(replay);
+                (next.replay, next.delivered_in) = (Some(replay.seq), replay.origin);
                 // It is still for the room, if the first one was.
+                if scope.is_some() {
+                    next.mark = Step::new_mark(next.at(), true);
+                }
                 next.scope = scope;
                 admission = next.admission();
                 revision = journal.save(hub, Some(revision)).await?;
@@ -1343,12 +1408,14 @@ impl Handling<'_> {
             if let Some(d) = hub.doc_get(&closing::doc_key(&w.seat())?).await? {
                 observed.seat(d.value)?;
             }
-            row.proofs.seat(m, &w, observed.workers.get(&w));
+            let at = At::read(hub, m).await?;
+            row.proofs.seat(m, at, &w, observed.workers.get(&w));
             return Ok(());
         }
         if m.env.kind == "evt.builder.not_run" {
             if let Fact::NotRun(work) = fact(m)? {
-                Box::pin(self.not_run(hub, row, m.place.seq, *work)).await?;
+                let at = At::read(hub, m).await?;
+                Box::pin(self.not_run(hub, row, at, *work)).await?;
             }
             return Ok(());
         }
@@ -1910,9 +1977,10 @@ impl Handling<'_> {
         &self,
         hub: &dyn Hub,
         row: &mut Row,
-        (trigger, freed): (u64, bool),
+        (at, freed): (At, bool),
         s: &mut Snapshot,
     ) -> Result<Option<Step>> {
+        let trigger = at.seq;
         if self.landing.followed(&row.task.repo) {
             // Offered with the others once the settings serve it.
             row.wants_room = true;
@@ -1925,10 +1993,13 @@ impl Handling<'_> {
         let due = row.work.labels_at.max(turn);
         let tasks = self.reading.slots(hub, s).await?;
         for doc in tasks.of(&row.task) {
+            // State names no EVT with its place. A document from before that of
+            // the label was made has yet to show it, whatever its place.
+            let before = row.labels_in.is_some_and(|evt| evt.after(doc.created));
             let doc = &doc.value;
             let folded = &doc["folded"];
             let place = folded["place"].as_u64().context("missing state place")?;
-            if place < due {
+            if place < due || before {
                 row.await_state(due);
                 return Ok(None);
             }
@@ -1952,13 +2023,12 @@ impl Handling<'_> {
                 {
                     // A later trigger will handle its own labels. Recover
                     // any intervening label skipped before this turn.
-                    if label.place > trigger.max(known) {
+                    if label.at.seq > trigger.max(known) {
                         return Ok(None);
                     }
-                    row.work.labels_at = label.place;
                     row.work.risk = Requirement::risk(&label.names);
                     row.review.issue(&label.id, label.names, true);
-                    row.label_id = Some(label.id);
+                    row.label(label.at, label.id);
                     row.work.class = label.class;
                 }
             }
@@ -2004,9 +2074,13 @@ impl Handling<'_> {
         });
         Ok(Some(Step {
             trigger,
+            trigger_in: at.origin,
+            mark: Step::new_mark(at, freed),
             completed: None,
+            completed_in: None,
             incomplete_labels: false,
             replay: None,
+            delivered_in: None,
             asked: None,
             resent: None,
             scope: freed.then(|| crate::review::scope(&row.task)),
@@ -2051,6 +2125,7 @@ impl Handling<'_> {
         let Some((mut all, mut revision)) = self.reading.rows(hub).await? else {
             return Ok(());
         };
+        let at = self.place_of(hub, trigger).await?;
         // Work in hand goes before a new task.
         let held = again::held(&BIND, hub).await?;
         let served = |r: &Row| !self.landing.followed(&r.task.repo);
@@ -2108,7 +2183,7 @@ impl Handling<'_> {
             })
             .filter(|r| match &r.pending {
                 // A cut delivery of this same event left it.
-                Some(step) => step.delivery() == trigger,
+                Some(step) => step.delivery().is(&at),
                 None => {
                     let refused = r.unassigned.as_ref();
                     !refused.is_some_and(|u| u.offered && u.at >= trigger)
@@ -2150,7 +2225,7 @@ impl Handling<'_> {
                 && j.row
                     .pending
                     .as_ref()
-                    .is_some_and(|step| step.delivery() != trigger)
+                    .is_some_and(|step| !step.delivery().is(&at))
             {
                 // Another writer owns this bind. Only its own delivery or
                 // existing retry handler may resolve it.
@@ -2178,7 +2253,7 @@ impl Handling<'_> {
                 let class = j.row.work.class;
                 let before = j.row.short.is_some();
                 let Some(in_hand) =
-                    Box::pin(self.admit(hub, &mut j, (trigger, true), class)).await?
+                    Box::pin(self.admit(hub, &mut j, (at, true), class)).await?
                 else {
                     tried(&j.row);
                     continue;
@@ -2282,9 +2357,12 @@ impl Handling<'_> {
 
     /// A park or a refused bind leaves the task waiting for a new offer.
     /// The row keeps only the last refusal, so check both published IDs.
-    async fn offer_decided(hub: &dyn Hub, task: &Task, trigger: u64) -> Result<bool> {
+    async fn offer_decided(hub: &dyn Hub, task: &Task, at: At) -> Result<bool> {
+        let trigger = at.seq;
+        let [own, before] = Step::offer_ids(at, task);
         for (id, rule) in [
-            (Step::offer_id(trigger, task), "queue-assign"),
+            (own, "queue-assign"),
+            (before, "queue-assign"),
             crate::wake::refused_offer(task, trigger),
         ] {
             let Some(m) = hub.fetch(&id).await? else {
@@ -2312,14 +2390,15 @@ impl Handling<'_> {
         &self,
         hub: &dyn Hub,
         journal: &mut Journal,
-        (trigger, freed): (u64, bool),
+        (at, freed): (At, bool),
         previous_class: Option<Complexity>,
     ) -> Result<Option<usize>> {
+        let trigger = at.seq;
         // Room offers, state wakes and cleared workers all use a scoped ID.
         // Pending steps go straight to finish.
         if freed
             && (journal.row.replaced_offers.contains(&trigger)
-                || Self::offer_decided(hub, &journal.row.task, trigger).await?)
+                || Self::offer_decided(hub, &journal.row.task, at).await?)
         {
             return Ok(None);
         }
@@ -2341,9 +2420,7 @@ impl Handling<'_> {
                 self.read_later(hub, &row.task, trigger, &unread).await?;
             } else if row.work.class.is_some() || trigger > row.work.labels_at {
                 // A skipped relabel before a turn end can restore the class.
-                let step = self
-                    .ready(hub, row, (trigger, freed), &mut snapshot)
-                    .await?;
+                let step = self.ready(hub, row, (at, freed), &mut snapshot).await?;
                 if step.as_ref().is_some_and(|s| s.choice.is_ok()) && !journal.fresh() {
                     self.reading.end();
                     continue;
@@ -2453,6 +2530,7 @@ impl Handling<'_> {
             Fact::Receipt(_, seen) => Some(&mut seen.origin),
             Fact::Withheld(_, said) => Some(&mut said.origin),
             Fact::Pull(o) => Some(&mut o.origin),
+            Fact::Said(_, said) => Some(&mut said.origin),
             _ => None,
         };
         if let Some(origin) = origin {
@@ -2829,12 +2907,12 @@ impl Handling<'_> {
         // A skipped bind, or one with no answer, still reserves room. Only
         // its own redelivery or `bind_again` retries it, so unrelated tasks
         // and completions can proceed.
-        if journal
-            .row
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.delivery() == trigger)
-        {
+        // Another event can have its place in an EVT that was made again.
+        let own = match journal.row.pending.as_ref().map(Step::delivery) {
+            Some(delivery) if delivery.seq == trigger => delivery.is(&At::read(hub, m).await?),
+            _ => false,
+        };
+        if own {
             // Fence a concurrent first refusal before another request can
             // be in flight. On replay the previous outcome is unknown.
             let revision = journal.save(hub, revision).await?;
@@ -2966,7 +3044,7 @@ impl Handling<'_> {
                 false
             }
             Fact::Unserved(_, refusal) => {
-                let why = self.unserved(hub, &mut journal, trigger, &refusal).await?;
+                let why = self.unserved(hub, &mut journal, at, &refusal).await?;
                 if let Some(why) = why {
                     return Ok(Handled::Refused(why.into()));
                 }
@@ -3042,8 +3120,8 @@ impl Handling<'_> {
                 false
             }
             Fact::Turn(task) => {
-                row.routing.complete_turn(m);
-                row.routing.read_ended(m);
+                row.routing.complete_turn(m, at);
+                row.routing.read_ended(m, at);
                 changed = row.review.writers.record(m)?;
                 let mut snapshot = Snapshot::default();
                 snapshot.record_turn(&m.body)?;
@@ -3051,9 +3129,10 @@ impl Handling<'_> {
                     row.work.writers.extend(history.writers);
                 }
                 self.judge_or_keep(hub, row, m).await?;
-                let completed = row.deferred.as_ref().is_some_and(|wait| wait.completed(m));
+                let wait = row.deferred.as_ref();
+                let completed = wait.is_some_and(|wait| wait.completed(m, at));
                 if completed && let Some(step) = &mut row.pending {
-                    step.completed = step.completed.max(Some(trigger));
+                    step.complete(at);
                     row.deferred = None;
                     false
                 } else {
@@ -3121,7 +3200,7 @@ impl Handling<'_> {
                 false
             }
             Fact::NotRun(work) => {
-                Box::pin(self.not_run(hub, row, trigger, *work)).await?;
+                Box::pin(self.not_run(hub, row, at, *work)).await?;
                 false
             }
             Fact::Said(_, said) => {
@@ -3135,7 +3214,7 @@ impl Handling<'_> {
             Fact::Labelled(_, _) if row.review.seen(&m.env.id) => {
                 return Ok(Handled::Done);
             }
-            Fact::Labelled(_, _) if trigger <= row.work.labels_at => {
+            Fact::Labelled(_, _) if !at.newer(&row.labelled()) => {
                 row.review.issue(
                     &m.env.id,
                     serde_json::from_value(m.body["names"].clone())?,
@@ -3145,7 +3224,7 @@ impl Handling<'_> {
                 false
             }
             Fact::Labelled(_, class) => {
-                row.work.labels_at = trigger;
+                row.label(at, m.env.id.clone());
                 row.work.risk = Requirement::risk(&serde_json::from_value::<Vec<String>>(
                     m.body["names"].clone(),
                 )?);
@@ -3156,7 +3235,6 @@ impl Handling<'_> {
                     true,
                 );
                 row.work.class = class;
-                row.label_id = Some(m.env.id.clone());
                 if let Some(step) = &mut row.pending {
                     // A label cannot displace the pending step or its wait.
                     // Keep the last complete class only for a possible write.
@@ -3204,7 +3282,7 @@ impl Handling<'_> {
             // The room is offered once, when all is folded.
             journal.row.wants_room = true;
         } else if attempt {
-            attempt = Box::pin(self.admit(hub, &mut journal, (trigger, woken), previous_class))
+            attempt = Box::pin(self.admit(hub, &mut journal, (at, woken), previous_class))
                 .await?
                 .is_some();
         }
@@ -3242,7 +3320,7 @@ impl Handling<'_> {
             .row
             .pending
             .as_ref()
-            .is_some_and(|p| p.delivery() == trigger)
+            .is_some_and(|p| p.delivery().is(&at))
         {
             let done = self.try_finish(hub, &mut journal, revision, false, None, trigger);
             // With no answer the event is done, and the bind is tried again.

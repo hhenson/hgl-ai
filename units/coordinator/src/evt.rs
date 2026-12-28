@@ -118,6 +118,19 @@ impl Origin {
         self.created.is_some_and(|created| at >= created)
     }
 
+    /// Whether its EVT is known to be made after this time.
+    pub fn after(&self, at: Time) -> bool {
+        self.created.is_some_and(|created| at < created)
+    }
+
+    /// What tells the IDs of this EVT from those of any other, the same at each
+    /// reading. A redelivery finds by it what was sent. None if nothing tells
+    /// which EVT it is.
+    pub fn mark(&self) -> Option<String> {
+        let at = self.created.or(self.taken)?;
+        Some(format!("{:x}", at.timestamp_micros()))
+    }
+
     /// Whether both are known to be of one EVT.
     pub fn same_evt(&self, other: &Self) -> bool {
         self.created.is_some() && self.created == other.created
@@ -373,6 +386,17 @@ mod tests {
         for other in [at(53, Some(100), Some(110)), gone, at(52, Some(0), None)] {
             assert!(!old.is(&other) && !other.is(&old));
         }
+    }
+
+    #[test]
+    fn the_mark_of_an_evt_is_the_same_at_each_reading_and_no_others() {
+        let mark = |created, taken| at(1, created, taken).origin.unwrap().mark();
+        let fresh = mark(Some(100), Some(110));
+        assert!(fresh.is_some());
+        assert_eq!(fresh, mark(Some(100), None));
+        assert_ne!(fresh, mark(Some(0), Some(50)));
+        assert_ne!(fresh, mark(None, Some(50)));
+        assert_eq!(mark(None, None), None);
     }
 
     #[test]

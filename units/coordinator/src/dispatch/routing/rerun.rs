@@ -28,6 +28,9 @@ pub(in crate::dispatch) struct Rerun {
     /// The newest build or run that was not run, and its event's EVT place.
     id: String,
     trigger: u64,
+    /// The EVT that this place is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trigger_in: Option<Origin>,
     /// Explicit predecessor for a test retry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retry_of: Option<String>,
@@ -53,12 +56,35 @@ enum Next {
 }
 
 impl Rerun {
+    fn at(&self) -> At {
+        At {
+            seq: self.trigger,
+            origin: self.trigger_in,
+        }
+    }
+
+    /// Find the EVT of its event if an earlier version saved it without.
+    pub(in crate::dispatch) async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
+        if self.trigger_in.is_none() {
+            let kind = if self.test {
+                "evt.tester.not_run"
+            } else {
+                "evt.builder.not_run"
+            };
+            let id = self.id.as_str();
+            let same = |m: &Message| m.body["id"] == id;
+            let found = Origin::of_place(hub, &[kind], self.trigger, same).await?;
+            self.trigger_in = Some(found);
+        }
+        Ok(())
+    }
+
     /// It as a Ready build that the builder refused.
     fn refused(&self) -> Refused<'_> {
         Refused {
             worker: &self.worker,
             build: &self.id,
-            trigger: self.trigger,
+            at: self.at(),
             head: self.head.as_deref(),
             reason: &self.reason,
         }
@@ -139,7 +165,7 @@ impl Handling<'_> {
         &self,
         hub: &dyn Hub,
         row: &mut Row,
-        trigger: u64,
+        at: At,
         work: NotRun,
     ) -> Result<()> {
         // Check before touching a newer run's retry on a delayed event.
@@ -163,7 +189,7 @@ impl Handling<'_> {
         let mut done = 0;
         if let Some(old) = old {
             let r = &row.reruns[old];
-            if r.id == work.id || r.trigger >= trigger {
+            if r.id == work.id || !at.newer(&r.at()) {
                 return Ok(());
             }
             if r.test && r.predecessors(hub).await?.contains(&work.id) {
@@ -185,7 +211,8 @@ impl Handling<'_> {
             worker: work.worker,
             test: work.test,
             id: work.id,
-            trigger,
+            trigger: at.seq,
+            trigger_in: at.origin,
             retry_of: work.retry_of,
             head: work.head,
             reason: single_line(&work.reason, tuning.lander_text_bytes),

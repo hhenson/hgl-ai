@@ -239,6 +239,48 @@ async fn one_request_goes_out_and_the_last_review_follows_the_read() {
     }
 }
 
+/// The designer's word is at 60 of an EVT that has gone since.
+#[tokio::test]
+async fn what_the_designer_says_is_put_in_order_across_a_remade_evt() {
+    use super::landing::restored::{remake, unmark};
+    for (objects, place, marked) in [
+        (false, 20, true),
+        (false, 20, false),
+        (false, 60, true),
+        (true, 20, true),
+        (true, 60, true),
+        (true, 60, false),
+    ] {
+        let (p, unit, ctx, m) = contract(19).await;
+        let answering = p.answer_requests(&unit).await;
+        give(&ctx, &m).await;
+        give(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
+        let note = requests(&p).remove(0);
+        let mut old = word(&note, 60, objects);
+        old.env.id = "word-1".into();
+        give(&ctx, &old).await;
+        if !marked {
+            unmark(&ctx).await;
+        }
+        remake(&p);
+        if objects {
+            // A later done of the same turn lifts what it said.
+            let mut done = word(&note, place, false);
+            done.env.id = "word-2".into();
+            give(&ctx, &done).await;
+        }
+        assert_eq!(asks(&p).len(), 1, "{objects} {place} {marked}");
+        let mut end = ended(&note, place + 1);
+        end.env.id = "designer-ended".into();
+        for _ in 0..2 {
+            give(&ctx, &end).await;
+            assert_eq!(asks(&p).len(), 2, "{objects} {place} {marked}");
+        }
+        assert!(all(&p, "note.sendback").is_empty());
+        assert!(answering.findings().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn a_single_stage_waits_for_the_read() {
     let (mut p, unit, ctx, m) = contract(14).await;

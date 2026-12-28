@@ -679,6 +679,14 @@ pub(super) fn unfit(m: &mut Message) {
     m.body["reason"] = json!(REFUSAL);
 }
 
+/// The same for a Ready of another ask.
+fn unfit_of(n: usize) -> impl FnOnce(&mut Message) {
+    move |m| {
+        m.env.about.as_mut().unwrap().ask = Some(format!("ask-{n}"));
+        unfit(m);
+    }
+}
+
 /// Its implementor alone is told, once for each refused Ready.
 fn back(p: &Player, times: usize) {
     let steps = decisions(p, "assign");
@@ -928,6 +936,72 @@ async fn the_third_refused_ready_in_a_row_goes_to_the_controller() {
             assert!(reason(&said[0]).contains(part), "{}", reason(&said[0]));
         }
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+/// A Ready of a later EVT passed since, below the place of the last refusal or
+/// right before it, so that the next one is the first in a row.
+#[tokio::test]
+async fn a_ready_of_a_later_evt_starts_the_count_of_refused_ones_anew() {
+    use super::super::landing::restored::{remake, unmark};
+    let work = Work { test: false };
+    for (lower, marked) in [(true, true), (true, false), (false, true)] {
+        let (p, _, ctx) = coding().await;
+        upgrade(&p, 60);
+        let mut last = 0;
+        for n in 0..2 {
+            let m = work.ends(&p, n, unfit_of(n)).await;
+            last = m.place.seq;
+            play(&ctx, &m).await;
+            back(&p, n + 1);
+            over(&p, all(&p, "note.assign").last().unwrap()).await;
+        }
+        if !marked {
+            unmark(&ctx).await;
+        }
+        remake(&p);
+        upgrade(&p, if lower { 20 } else { last - 3 });
+        let mut passed = ready(0, HEAD, None);
+        passed.env.id = "ready-passed".into();
+        inject(&p, &mut passed);
+        let next = work.ends(&p, 2, unfit_of(2)).await;
+        assert_eq!(next.place.seq == last, !lower);
+        for m in [&passed, &next, &next] {
+            play(&ctx, m).await;
+        }
+        // The decisions of the EVT before have gone with it, and no note has.
+        let notes = all(&p, "note.assign");
+        assert_eq!(notes.len(), 3, "{lower} {marked}");
+        let ids: BTreeSet<_> = notes.iter().map(|m| &m.env.id).collect();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(decisions(&p, "assign").len(), 1, "{lower} {marked}");
+        assert!(told(&p).is_empty(), "{lower} {marked}");
+    }
+}
+
+/// The refusal still waits for the end of a turn as the next Ready passes.
+#[tokio::test]
+async fn a_ready_of_a_later_evt_takes_back_a_kept_refusal() {
+    use super::super::landing::restored::{remake, unmark};
+    let work = Work { test: false };
+    for marked in [true, false] {
+        let (p, _, ctx) = coding().await;
+        upgrade(&p, 60);
+        in_turn(&p, Some("one")).await;
+        play(&ctx, &work.ends(&p, 0, unfit).await).await;
+        back(&p, 0);
+        if !marked {
+            unmark(&ctx).await;
+        }
+        remake(&p);
+        upgrade(&p, 20);
+        let mut passed = ready(0, HEAD, None);
+        passed.env.id = "ready-passed".into();
+        inject(&p, &mut passed);
+        play(&ctx, &passed).await;
+        in_turn(&p, None).await;
+        play(&ctx, &turn(&p, "ended", "one", |_| ())).await;
+        back(&p, 0);
     }
 }
 

@@ -3,6 +3,7 @@
 use crate::{
     Complexity, Task,
     events::{Fact, fact},
+    evt::At,
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::Hub;
@@ -123,7 +124,7 @@ pub(crate) async fn whole(hub: &dyn Hub, task: &Task) -> Result<Option<Line>> {
 }
 
 pub(crate) struct Label {
-    pub place: u64,
+    pub at: At,
     pub id: String,
     pub class: Option<Complexity>,
     pub names: Vec<String>,
@@ -183,7 +184,7 @@ pub(crate) async fn labels(
         );
         if let Fact::Labelled(_, class) = fact(&m)? {
             found.push(Label {
-                place: event.place,
+                at: At::read(hub, &m).await?,
                 id: event.id.clone(),
                 names: serde_json::from_value(m.body["names"].clone())?,
                 class,

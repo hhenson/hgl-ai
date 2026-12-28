@@ -55,19 +55,63 @@ pub(in crate::dispatch) struct OneMore {
     /// ended its turn.
     head: Option<String>,
     head_at: u64,
+    /// The EVT that this place is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head_in: Option<Origin>,
     /// The implementor's last turn that could write, and the EVT place that
     /// showed it, also where it stated no head. A round end alone and a turn
     /// that was not prepared write nothing. None in a row from before this was
     /// kept.
     turn: Option<(u64, String)>,
-    /// The highest EVT place of a `started` turn of the implementor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_in: Option<Origin>,
+    /// The newest EVT place of a `started` turn of the implementor.
     #[serde(default)]
     started_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    started_in: Option<Origin>,
 }
 
 impl OneMore {
+    fn head_place(&self) -> At {
+        At {
+            seq: self.head_at,
+            origin: self.head_in,
+        }
+    }
+
+    fn turn_place(&self) -> At {
+        At {
+            seq: self.turn.as_ref().map_or(0, |(at, _)| *at),
+            origin: self.turn_in,
+        }
+    }
+
+    fn started_place(&self) -> At {
+        At {
+            seq: self.started_at,
+            origin: self.started_in,
+        }
+    }
+
+    /// Find the EVT of each place that an earlier version saved without it, as
+    /// far as the place alone tells.
+    pub(in crate::dispatch) async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
+        let turn = self.turn_place().seq;
+        for (at, origin) in [
+            (self.head_at, &mut self.head_in),
+            (turn, &mut self.turn_in),
+            (self.started_at, &mut self.started_in),
+        ] {
+            if at > 0 && origin.is_none() {
+                *origin = Origin::past_end(hub, at).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Take in a turn of one of the task's workers.
-    pub(super) fn observe(&mut self, task: &Task, m: &Message) {
+    pub(super) fn observe(&mut self, task: &Task, m: &Message, at: At) {
         let b = &m.body;
         if m.env.kind != "evt.bridge.turn" {
             return;
@@ -82,12 +126,14 @@ impl OneMore {
         }
         if implementor
             && b["can_write"] == true
-            && last.is_none_or(|(at, _)| *at < m.place.seq)
+            && at.newer(&self.turn_place())
             && let Some(turn) = b["id"].as_str()
         {
-            self.turn = Some((m.place.seq, turn.to_owned()));
+            self.turn = Some((at.seq, turn.to_owned()));
+            self.turn_in = at.origin;
         }
-        if implementor && self.head_at < m.place.seq {
+        let newer = implementor && at.newer(&self.head_place());
+        if newer {
             // Where the turn before it ended: the head of a turn that was given
             // while that could not be read.
             let known = b["start_head"].as_str().or_else(|| b["end_head"].as_str());
@@ -106,14 +152,11 @@ impl OneMore {
                     self.stalls
                         .retain(|s| s.trigger > m.place.seq || json!(s.worker.seat()) != b["seat"]);
                 }
-                if implementor {
-                    self.started_at = self.started_at.max(m.place.seq);
+                if implementor && at.newer(&self.started_place()) {
+                    (self.started_at, self.started_in) = (at.seq, at.origin);
                 }
-                if implementor
-                    && self.head_at < m.place.seq
-                    && let Some(head) = b["start_head"].as_str()
-                {
-                    self.head_at = m.place.seq;
+                if newer && let Some(head) = b["start_head"].as_str() {
+                    (self.head_at, self.head_in) = (at.seq, at.origin);
                     self.head = Some(head.to_owned());
                 }
             }
@@ -121,11 +164,9 @@ impl OneMore {
             // place, also against its own `start_head`: its round end can have
             // been stated before it. One that was not prepared moves nothing.
             Some("ended" | "failed" | "round-end-done")
-                if implementor
-                    && self.head_at < m.place.seq
-                    && !(not_run(b) && b["end_head"].is_null()) =>
+                if newer && !(not_run(b) && b["end_head"].is_null()) =>
             {
-                self.head_at = m.place.seq;
+                (self.head_at, self.head_in) = (at.seq, at.origin);
                 if let Some(head) = b["end_head"].as_str() {
                     self.head = Some(head.to_owned());
                 } else if self.head.is_none() {
@@ -147,9 +188,9 @@ impl OneMore {
 
     /// Whether what a worker says at this place, in a turn that is not over, is
     /// judged only once that turn's end gives its head.
-    pub(super) fn waits_for_head(&self, worker: &Worker, at: u64) -> bool {
+    pub(super) fn waits_for_head(&self, worker: &Worker, at: At) -> bool {
         let given = self.given.iter().any(|g| g.role == worker.role);
-        worker.role == "impl" && given && self.head_at < at
+        worker.role == "impl" && given && at.newer(&self.head_place())
     }
 
     /// The decision of the first turn given that this picks.
@@ -170,19 +211,20 @@ impl OneMore {
         self.given.retain(|g| g.request != request);
     }
 
-    /// Whether the implementor started a turn after `trigger`, by this row's
+    /// Whether the implementor started a turn after this place, by this row's
     /// recorded start or by an open writing turn from an older row.
     pub(super) fn impl_started_after(
         &self,
-        trigger: u64,
+        place: At,
         has_ended: impl FnOnce(&str) -> bool,
     ) -> bool {
-        if self.started_at > trigger {
+        if self.started_place().newer(&place) {
             return true;
         }
+        let later = self.turn_place().newer(&place);
         self.turn
             .as_ref()
-            .is_some_and(|(at, id)| *at > trigger && !has_ended(id))
+            .is_some_and(|(_, id)| later && !has_ended(id))
     }
 }
 

@@ -40,7 +40,7 @@ const OLD: [Old; 4] = [Old::Restored, Old::Undated, Old::Saved, Old::Unmarked];
 
 /// Leave the coordinator's rows as an earlier version saved them.
 pub(crate) async fn unmark(ctx: &Ctx) {
-    const ADDED: [&str; 22] = [
+    const ADDED: [&str; 28] = [
         "gone_in",
         "replay_in",
         "ready_in",
@@ -63,6 +63,12 @@ pub(crate) async fn unmark(ctx: &Ctx) {
         "visit_origin",
         "trigger_origin",
         "objected",
+        "labels_in",
+        "after_in",
+        "completed_in",
+        "delivered_in",
+        "head_in",
+        "turn_in",
     ];
     fn strip(v: &mut Value) {
         match v {
