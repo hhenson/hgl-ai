@@ -2857,13 +2857,16 @@ async fn a_build_keeps_the_opening_of_its_place_and_the_end_removes_that_one() {
 
         site.clock.advance(chrono::Duration::seconds(2));
         let at = (&site.memory, h);
-        let end = decided(at, "closed", ("hgl-ai", 12), evt.last + 1).await;
+        let end = decided(at, "landed", ("hgl-ai", 12), evt.last + 1).await;
         let place = crate::lane::scripted::Place {
             opening: Some("first".into()),
             ..Default::default()
         };
         site.script.tree.lock().unwrap().place = Some(place);
         site.worker.handle(site.h.clone(), &end).await.unwrap();
+        let part = json!({"builds":[],"landed_seq":evt.last + 1,"landed_evt":evt.created});
+        let landed = site.worker.record_landing(h, "hgl-ai", 12, part);
+        landed.await.unwrap();
         assert_eq!(site.script.tree.lock().unwrap().removed, [PLACE]);
         assert_eq!(site.saved(FIRST).await["gone"], true);
     }

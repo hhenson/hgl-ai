@@ -819,6 +819,11 @@ async fn an_accepted_ready_that_is_stopped_ends_with_a_record() {
         let mut ask = either();
         ask.body["issue"] = 72.into();
         ask.env.about.as_mut().unwrap().issue = Some(72);
+        if how == "closed" {
+            // Its second life, as only an end after another one counts without a landing.
+            ended_once((&memory, a.h.as_ref()), ("demo", 72)).await;
+            ask.body["life"] = 2.into();
+        }
         accept(&a, &ask).await.unwrap();
         // The pair is gone since.
         offer(&memory, LINUX, json!([]), 0).await;
@@ -935,6 +940,9 @@ async fn an_operators_retry_of_a_stopped_ready_is_placed() {
     let mut ask = either();
     ask.body["issue"] = 72.into();
     ask.env.about.as_mut().unwrap().issue = Some(72);
+    // Its second life, as only an end after another one counts without a landing.
+    ended_once((&memory, a.h.as_ref()), ("demo", 72)).await;
+    ask.body["life"] = 2.into();
     unrun(&a, FIRST, &ask).await;
     let why = mark(&memory, FIRST).await["reason"].clone();
     let refused = accept(&a, &retry(FIRST, "coordinator")).await.unwrap_err();

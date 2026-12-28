@@ -64,6 +64,20 @@ fn pass_place(memory: &MemoryHub) {
         "time":"20261218T000000Z","sender":"demo"},"body":{}});
     memory.inject("evt.demo.other", event.to_string().into_bytes());
 }
+/// The task ended before, at the next place of EVT, and that is cleared. Only so does its next
+/// closure count.
+async fn ended_once((memory, h): (&MemoryHub, &dyn Hub), (repo, issue): (&str, u64)) {
+    pass_place(memory);
+    let evt = h.stream_state("evt.coordinator.decision").await.unwrap();
+    let (seq, evt, at) = (evt.last, evt.created, h.clock().now());
+    let mut row = landing::Ending { seq, evt, at }.part("before");
+    row["repo"] = repo.into();
+    row["issue"] = issue.into();
+    row["builds"] = json!([]);
+    row["done"] = true.into();
+    let name = landing::landing(h, repo, issue);
+    h.doc_create(&name, row).await.unwrap();
+}
 /// The decision on the end of a task, by the event at the place `seq` in EVT. That is stored
 /// if EVT is not so far yet.
 async fn decided(
@@ -1880,6 +1894,9 @@ async fn publication_fills_missing_change_metadata_from_the_build() {
 async fn check_salvage(contracts: Contracts, action: &str, decision_first: bool, restart: bool) {
     use std::{fs, path::Path};
     let (memory, h) = hub();
+    if action == "closed" {
+        ended_once((&memory, h.as_ref()), ("demo", 12)).await;
+    }
     let place = tempfile::tempdir().unwrap();
     let root = place.path().canonicalize().unwrap();
     let tree = root.join("tree");
@@ -1920,7 +1937,8 @@ async fn check_salvage(contracts: Contracts, action: &str, decision_first: bool,
     play(include_str!(
         "../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/not-on-forge.json"
     ));
-    let mut decision = decided((&memory, h.as_ref()), action, ("demo", 12), 1).await;
+    let next = if action == "closed" { 2 } else { 1 };
+    let mut decision = decided((&memory, h.as_ref()), action, ("demo", 12), next).await;
     let more = json!({"rule":"end","to":null,"reason":"task ended","candidates":[]});
     let body = decision.body.as_object_mut().unwrap();
     body.extend(more.as_object().unwrap().clone());

@@ -700,13 +700,14 @@ async fn a_stop_follows_automatic_builds_and_no_retry_of_an_operator() {
 async fn a_task_that_was_opened_again_ends_again() {
     let f = Fenced::new(|old, _| old["asked"]["request"]["body"]["life"] = 100.into()).await;
     let (h, worker) = (&f.site.h, &f.site.worker);
+    ended_once((&f.memory, h.as_ref()), ("demo", 72)).await;
     let closed = async |seq| {
         let at = (&f.memory, h.as_ref());
         decided(at, "closed", ("demo", 72), seq).await
     };
     let over = async || worker.task_over(h.as_ref(), &f.old).await.unwrap();
     assert!(!over().await);
-    // The end of its first life, whose cleanup is done.
+    // The end of a former life, whose cleanup is done.
     worker.handle(h.clone(), &closed(50).await).await.unwrap();
     let place = format!("doc.builder.retire.{LINUX}.demo.72");
     let mut row = h.doc_get(&place).await.unwrap().unwrap().value;
@@ -752,10 +753,8 @@ async fn a_rebuild_looks_again_for_a_stop_after_the_wait_for_its_turn() {
             let name = format!("doc.lander.cancel.{pass}");
             lander.doc_create(&name, mark).await.unwrap();
         } else {
-            let place = format!("doc.builder.retire.{LINUX}.demo.72");
-            let row = json!({"repo":"demo","issue":72,"ended":true,"ended_seq":50,"done":true});
-            owner::replace(h.as_ref(), &place, row).await.unwrap();
             let at = (&f.memory, h.as_ref());
+            ended_once(at, ("demo", 72)).await;
             let closed = decided(at, "closed", ("demo", 72), 150).await;
             worker.handle(h.clone(), &closed).await.unwrap();
         }

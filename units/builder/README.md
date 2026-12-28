@@ -1385,9 +1385,10 @@ The end is the event that the decision names in `trigger`, the landing or the fo
 The decision itself can come after the task was opened again. The builder reads that event at
 its place in EVT, so it consumes `evt.forge.issue` and `evt.forge.pr`, and does nothing when
 one comes. The decision does not say of which EVT the place is. A landing is the right one if
-its PR and head are the decision's. A closure counts if EVT is no younger than the builder's
-bucket, as an installation makes EVT first, so this one was never made again. In an EVT that was,
-it counts only if the task's record has an end before it in the same EVT (hgl-ai#6678).
+its PR and head are the decision's. A closure counts only if the task's record has an end before
+it in the same EVT: the coordinator tells of each end before the task can have another, so this
+one is of that EVT too. So the first closure of a task without a landing is the operator's to
+clear, and does not stop its builds, until the decision names the EVT (hgl-ai#6678).
 
 The task's record keeps the event's place, its time and the time at which EVT was made
 (`ended_seq`, `ended_at`, `ended_evt`). They bound each retry, that after an override too:
@@ -1404,9 +1405,15 @@ The task's record keeps the event's place, its time and the time at which EVT wa
   worked off (`earlier`), also while the landing itself has not come.
 - An owed removal is dropped once EVT is another one. The builder looks at EVT again right
   before each removal, after all waits, and until tree has answered makes no checkout for the
-  task. A bridge's own make is not held off: only tree's `in-use` guards it in that moment.
+  task.
 
-Where nothing proves this, the builder removes nothing. The task's record says why (`left`),
+**Make EVT again only while every builder and every bridge is stopped.** The builder's look at
+EVT and tree's removal are two steps, and tree does not know EVT. If EVT were made again between
+them, a bridge could take the place and let it go at the same life number. Tree would keep the
+opening, and remove a checkout that was opened again. With all of them stopped, a tree command
+that was issued is over before EVT changes, and no bridge can take the place in between.
+
+Where nothing proves which checkout has ended, the builder removes nothing. The task's record says why (`left`),
 the log names the place, and it stays for the `tree-remove` override. That is so where:
 
 - the decision names no event, as after the operator's word, or one that EVT no longer has or

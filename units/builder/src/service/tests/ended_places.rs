@@ -39,6 +39,14 @@ impl Ended {
         site
     }
 
+    /// [`Self::new`], for a task that ended before in this EVT, so that its closure counts.
+    async fn again() -> Self {
+        let site = Self::new().await;
+        ended_once((&site.memory, site.h.as_ref()), ("demo", 12)).await;
+        site.clock.advance(chrono::Duration::seconds(2));
+        site
+    }
+
     fn open(&self, opening: &str) {
         let mut tree = self.script.tree.lock().unwrap();
         tree.place.as_mut().unwrap().opening = Some(opening.into());
@@ -156,10 +164,10 @@ async fn an_end_that_comes_again_leaves_the_checkout_that_was_opened_since() {
     ] {
         // Opened again by a later life, or by hand in the same one.
         for life in [Some(52), None] {
-            let site = Ended::new().await;
+            let site = Ended::again().await;
             site.build(FIRST, "pass", None, Some("first")).await;
             let end = site.end("closed", 50).await;
-            let away = Faulty::at(&site.h, "create", ROW, fault, 1);
+            let away = Faulty::at(&site.h, "put", ROW, fault, 1);
             site.worker.handle(away, &end).await.unwrap_err();
             assert_eq!(site.place(), stands("first", 0));
 
@@ -186,14 +194,19 @@ async fn an_unsaved_outcome_removes_no_second_checkout() {
         (true, Some(52)),
         (true, None),
     ] {
-        let site = Ended::new().await;
+        let site = Ended::again().await;
         site.build(FIRST, "pass", None, Some("first")).await;
         if gone {
             let mut tree = site.script.tree.lock().unwrap();
             tree.place.as_mut().unwrap().opening = None;
         }
         let end = site.end("closed", 50).await;
-        let away = Faulty::at(&site.h, "put", ROW, Fault::Away, 1);
+        let away = Faulty::picked(&site.h, |call, name, value| {
+            match (call, name) == ("put", ROW) && value["done"] == true {
+                true => Fault::Away,
+                false => Fault::No,
+            }
+        });
         site.worker.handle(away, &end).await.unwrap();
         let removals = usize::from(!gone);
         assert_eq!(site.place(), (None, removals));
@@ -239,7 +252,7 @@ async fn a_decision_after_the_next_opening_ends_only_what_was_before_the_landing
 /// Nothing but tree can compare the opening with the one that stands at the removal.
 #[tokio::test(start_paused = true)]
 async fn a_checkout_that_is_opened_during_the_cleanup_stays() {
-    let site = Ended::new().await;
+    let site = Ended::again().await;
     site.build(FIRST, "pass", None, Some("first")).await;
     let end = site.end("closed", 50).await;
     let script = Arc::downgrade(&site.script);
@@ -257,7 +270,7 @@ async fn a_checkout_that_is_opened_during_the_cleanup_stays() {
 /// end at 60, and an opening of life 100 is earlier than an end at 40.
 #[tokio::test(start_paused = true)]
 async fn an_end_and_an_opening_of_two_evts_are_not_compared_by_place() {
-    let site = Ended::new().await;
+    let site = Ended::again().await;
     site.build(FIRST, "pass", None, Some("first")).await;
     let end = site.end("closed", 60).await;
     site.handle(&end).await;
@@ -289,10 +302,10 @@ async fn an_end_and_an_opening_of_two_evts_are_not_compared_by_place() {
 
 #[tokio::test(start_paused = true)]
 async fn an_owed_removal_is_dropped_once_evt_is_another_one() {
-    let site = Ended::new().await;
+    let site = Ended::again().await;
     site.build(FIRST, "pass", None, Some("first")).await;
     let end = site.end("closed", 60).await;
-    let away = Faulty::at(&site.h, "create", ROW, Fault::Lost, 1);
+    let away = Faulty::at(&site.h, "put", ROW, Fault::Lost, 1);
     site.worker.handle(away, &end).await.unwrap_err();
     site.memory.remake_stream("EVT");
     for _ in 0..2 {
@@ -316,7 +329,7 @@ async fn an_owed_removal_is_dropped_once_evt_is_another_one() {
 async fn a_second_end_waits_for_the_artifacts_of_its_own_landing() {
     for remade in [false, true] {
         for landing_first in [false, true] {
-            let site = Ended::new().await;
+            let site = Ended::again().await;
             let h = site.h.as_ref();
             site.build(FIRST, "pass", None, Some("first")).await;
             let first = site.end("closed", 50).await;
@@ -371,7 +384,7 @@ async fn a_second_end_waits_for_the_artifacts_of_its_own_landing() {
 /// comes in the next life.
 #[tokio::test(start_paused = true)]
 async fn a_salvage_that_is_finished_late_clears_no_later_build() {
-    let site = Ended::new().await;
+    let site = Ended::again().await;
     site.build(FIRST, "pass", None, Some("first")).await;
     let tree = |unpushed: bool| {
         let mut tree = site.script.tree.lock().unwrap();
@@ -404,7 +417,7 @@ async fn an_end_that_nothing_proves_is_left_to_the_operator() {
     // The operator's word names no event. Others name one of another task, or one that comes
     // after them, as after EVT was made again.
     for trigger in [0, 49, 90] {
-        let site = Ended::new().await;
+        let site = Ended::again().await;
         site.build(FIRST, "running", None, Some("first")).await;
         let mut end = site.end("closed", 50).await;
         end.body["trigger"] = trigger.into();
@@ -434,7 +447,7 @@ async fn an_end_that_nothing_proves_is_left_to_the_operator() {
 #[tokio::test(start_paused = true)]
 async fn a_place_without_a_proven_opening_is_left_until_the_operator_has_it_removed() {
     for late in [false, true] {
-        let site = Ended::new().await;
+        let site = Ended::again().await;
         site.build(FIRST, "pass", None, None).await;
         let end = site.end("closed", 50).await;
         if late {
@@ -462,7 +475,7 @@ async fn a_place_without_a_proven_opening_is_left_until_the_operator_has_it_remo
 /// Its record goes with it, and the place stays behind.
 #[tokio::test(start_paused = true)]
 async fn the_place_of_a_build_that_moved_to_another_host_goes_too() {
-    let site = Ended::new().await;
+    let site = Ended::again().await;
     site.build(FIRST, "pass", None, Some("first")).await;
     let mut first = get(site.h.as_ref(), FIRST).await.unwrap();
     first.value["host"] = "host-b".into();
@@ -480,7 +493,7 @@ async fn the_place_of_a_build_that_moved_to_another_host_goes_too() {
 async fn each_removal_looks_at_evt_again_and_keeps_new_builds_off_the_place() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
     for remade in [false, true] {
-        let site = Ended::new().await;
+        let site = Ended::again().await;
         site.build(FIRST, "pass", None, Some("first")).await;
         let end = site.end("closed", 50).await;
         let fenced = Arc::new(AtomicBool::new(false));
@@ -530,7 +543,7 @@ async fn an_event_that_only_has_the_place_of_the_end_ends_nothing() {
             json!({"units":[]}),
         ),
     ] {
-        let site = Ended::new().await;
+        let site = Ended::again().await;
         site.build(FIRST, "running", None, Some("first")).await;
         site.change(FIRST, |r| {
             r["asked"]["request"]["env"]["about"]["pr"] = 40.into()
@@ -549,40 +562,73 @@ async fn an_event_that_only_has_the_place_of_the_end_ends_nothing() {
 }
 
 /// The decision on a closure in the EVT before was cut short. The issue is closed again at the
-/// very place in this one, with its PR still open. Builds name no life after a reopening by hand.
+/// very place in this one, with its PR still open. The builder's bucket can be made again too,
+/// so its age proves nothing. Builds name no life after a reopening by hand.
 #[tokio::test(start_paused = true)]
-async fn a_closure_counts_only_in_the_first_evt_or_after_another_end_in_this_one() {
+async fn a_closure_counts_only_after_another_end_in_the_same_evt() {
+    let cases: [&[&str]; 4] = [
+        &[],
+        &["EVT"],
+        &["KV_doc_builder"],
+        &["EVT", "KV_doc_builder"],
+    ];
     for life in [None, Some(20)] {
-        for (remade, before) in [(false, false), (true, false), (true, true)] {
-            let site = Ended::new().await;
-            if remade {
-                // Else the new EVT is dated after the events that it takes now.
-                site.clock.advance(chrono::Duration::seconds(2));
-                site.memory.remake_stream("EVT");
-            }
-            if before {
-                let landed = site.end("landed", 10).await;
-                site.handle(&landed).await;
-                site.land(12, 10, json!([])).await;
-                assert_eq!(site.row().await["done"], true);
-            }
-            site.event(40, "evt.demo.other", Value::Null, json!({}))
-                .await;
-            site.build(FIRST, "pass", life, Some("first")).await;
-            let end = site.end("closed", 50).await;
-            for _ in 0..2 {
-                site.handle(&end).await;
-            }
-            let row = site.row().await;
-            if remade && !before {
-                assert_eq!(site.place(), stands("first", 0), "{life:?}");
-                assert!(row["left"].is_string(), "{row}");
-                assert!(site.saved(FIRST).await["gone"].is_null());
-            } else {
-                assert_eq!(site.place(), (None, 1), "{life:?} {remade}");
-                assert!(row["left"].is_null() && row["done"] == true, "{row}");
+        for remade in cases {
+            for before in [false, true] {
+                let site = Ended::new().await;
+                for stream in remade {
+                    // Else the new EVT is dated after the events that it takes now.
+                    site.clock.advance(chrono::Duration::seconds(2));
+                    site.memory.remake_stream(stream);
+                }
+                if before {
+                    let landed = site.end("landed", 10).await;
+                    site.handle(&landed).await;
+                    site.land(12, 10, json!([])).await;
+                    assert_eq!(site.row().await["done"], true);
+                }
+                site.event(40, "evt.demo.other", Value::Null, json!({}))
+                    .await;
+                site.build(FIRST, "pass", life, Some("first")).await;
+                let end = site.end("closed", 50).await;
+                for _ in 0..2 {
+                    site.handle(&end).await;
+                    site.look().await;
+                }
+                let row = site.row().await;
+                if before {
+                    assert_eq!(site.place(), (None, 1), "{life:?} {remade:?}");
+                    assert!(row["left"].is_null() && row["done"] == true, "{row}");
+                } else {
+                    assert_eq!(site.place(), stands("first", 0), "{life:?} {remade:?}");
+                    assert!(row["left"].is_string() && row["done"].is_null(), "{row}");
+                    assert!(site.saved(FIRST).await["gone"].is_null());
+                }
             }
         }
+    }
+}
+
+/// The coordinator had not saved that it told of the end, and tells of it again under the same
+/// ID in the next EVT.
+#[tokio::test(start_paused = true)]
+async fn a_closure_that_is_told_again_in_the_next_evt_ends_nothing_there() {
+    for life in [None, Some(20)] {
+        let site = Ended::again().await;
+        site.build(FIRST, "pass", None, Some("first")).await;
+        let end = site.end("closed", 50).await;
+        site.handle(&end).await;
+        assert_eq!(site.place(), (None, 1));
+        site.memory.remake_stream("EVT");
+        site.clock.advance(chrono::Duration::seconds(2));
+        site.open("second");
+        site.build(SECOND, "running", life, Some("second")).await;
+        let again = site.end("closed", 50).await;
+        assert_eq!(again.env.id, end.env.id);
+        site.handle(&again).await;
+        site.look().await;
+        assert_eq!(site.place(), stands("second", 1), "{life:?}");
+        site.only_first_is_gone().await;
     }
 }
 
@@ -593,7 +639,7 @@ async fn the_order_of_evt_tells_which_builds_an_end_covers() {
         ("20991231T000000Z", "20000101T000000Z"),
         ("20261218T000000Z", "20261218T000000Z"),
     ] {
-        let site = Ended::new().await;
+        let site = Ended::again().await;
         site.build(FIRST, "pass", None, Some("first")).await;
         site.change(FIRST, |r| r["started_at"] = first.into()).await;
         let end = site.end("closed", 50).await;
@@ -620,7 +666,7 @@ async fn the_order_of_evt_tells_which_builds_an_end_covers() {
 #[tokio::test(start_paused = true)]
 async fn a_build_of_an_earlier_builder_is_ended_only_if_its_record_is_older_than_the_end() {
     for touched in [false, true] {
-        let site = Ended::new().await;
+        let site = Ended::again().await;
         site.build(FIRST, "pass", None, Some("first")).await;
         let undate = |r: &mut Value| {
             r.as_object_mut().unwrap().remove("admitted");
@@ -766,7 +812,7 @@ async fn the_row_of_an_earlier_builder_removes_nothing_and_starts_no_old_work() 
 /// The opening of a build that was cleared before says nothing of the one that stands.
 #[tokio::test(start_paused = true)]
 async fn an_older_opening_on_record_does_not_hide_a_missing_one() {
-    let site = Ended::new().await;
+    let site = Ended::again().await;
     site.build(FIRST, "pass", None, Some("first")).await;
     site.change(FIRST, |r| r["gone"] = true.into()).await;
     site.open("second");

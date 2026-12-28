@@ -103,6 +103,9 @@ async fn task_end_cleans_up_the_gate_even_if_the_build_finishes_during_cancellat
     use std::{fs, path::Path};
     for (action, status) in [("closed", "pass"), ("landed", "fail")] {
         let (memory, h) = hub();
+        if action == "closed" {
+            ended_once((&memory, h.as_ref()), ("demo", 12)).await;
+        }
         let place = tempfile::tempdir().unwrap();
         let root = place.path().canonicalize().unwrap();
         let tree = root.join("tree");
@@ -134,7 +137,8 @@ async fn task_end_cleans_up_the_gate_even_if_the_build_finishes_during_cancellat
             .unwrap()
             .insert(FIRST.into(), cancel.clone());
         let at = (&memory, h.as_ref());
-        let message = decided(at, action, ("demo", 12), 1).await;
+        let next = if action == "closed" { 2 } else { 1 };
+        let message = decided(at, action, ("demo", 12), next).await;
         if action == "landed" {
             let evt = h.stream_state("evt.coordinator.decision").await.unwrap();
             let landed = json!({"builds":[],"landed_seq":1,"landed_evt":evt.created});

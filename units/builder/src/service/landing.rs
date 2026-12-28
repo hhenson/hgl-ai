@@ -67,7 +67,7 @@ fn prefix(h: &dyn Hub) -> String {
         None => "doc.builder.landing.".into(),
     }
 }
-fn landing(h: &dyn Hub, repo: &str, issue: u64) -> String {
+pub(super) fn landing(h: &dyn Hub, repo: &str, issue: u64) -> String {
     format!("{}{repo}.{issue}", prefix(h))
 }
 
@@ -75,8 +75,6 @@ fn landing(h: &dyn Hub, repo: &str, issue: u64) -> String {
 pub(super) const EVT: &str = "evt.coordinator.decision";
 
 pub(super) const REMADE: &str = "EVT was made again after the end";
-/// Any document names the builder's bucket.
-const BUCKET: &str = "doc.builder.>";
 const LOST: &str = "a landing is no longer in EVT, and its artifacts are not on record";
 const UNDATED: &str = "an earlier builder recorded the end, without the event of it";
 
@@ -181,18 +179,15 @@ fn is_end(event: &Message, m: &Message, (repo, issue): (&str, u64), pulls: &BTre
     }
 }
 
-/// Whether the closure `end`, which the decision with the id `by` names by its place alone, is
-/// the one that it means. If the decision was cut short and EVT was made again, another closure
-/// of the task can have the place, which ended nothing while a PR was open. `row` is that of the
-/// task so far. The end before this one shows it, if that was in the same EVT. So does the
-/// builder's bucket: an installation makes EVT before any bucket, so an EVT that is no younger
-/// was never made again, and each decision is of it.
-async fn is_of_today(h: &dyn Hub, row: Option<&Doc>, end: &Ending, by: &str) -> Result<bool> {
-    // The decision itself can be on record already.
-    let shown = row.is_some_and(|row| {
-        row.value["ended_by"] == by || Ending::of(&row.value).is_some_and(|had| had.evt == end.evt)
-    });
-    Ok(shown || end.evt <= h.stream_state(BUCKET).await?.created)
+/// Whether the closure `end` is the one that its decision means, which names it by its place
+/// alone. A decision that was saved before EVT was made again can come after, when another
+/// closure of the task has the place, which ended nothing while a PR was open. Only an end on
+/// record from the same EVT shows that this is none: the coordinator tells of each end before
+/// the task can have another, so what comes after that end is of this EVT too. `row` is that of
+/// the task so far. The age of the builder's bucket shows nothing, as it can be made again too.
+fn is_of_today(row: Option<&Doc>, end: &Ending) -> bool {
+    row.and_then(|row| Ending::of(&row.value))
+        .is_some_and(|had| had.evt == end.evt)
 }
 
 /// Until when the end in `row` had come, by the hub. An earlier builder kept no EVT with it, so
@@ -1376,7 +1371,7 @@ impl Worker {
         let mut end = ending(h, m, (repo, issue), &pulls).await?;
         if closed
             && let Ok((told, _)) = end
-            && !is_of_today(h, row.as_ref(), &told, &m.env.id).await?
+            && !is_of_today(row.as_ref(), &told)
         {
             end = Err("nothing proves of which EVT the closure is that the decision names");
         }

@@ -33,6 +33,7 @@ async fn a_piece_and_a_log_behind_a_landing_wait_for_no_read_of_each_build() {
     // The artifact stays in the queue, and its job waits before it looks at other builds.
     site.control("draining").await;
     log_fixture(&site.worker.lane.cfg.root, site.h.as_ref(), b"abcdef").await;
+    ended_once((&memory, site.h.as_ref()), ("demo", 72)).await;
     had_place(site.h.as_ref(), LINUX, "demo", 72).await;
     far(&mut site, &clock).await;
     let mut service = site.serve().await;
