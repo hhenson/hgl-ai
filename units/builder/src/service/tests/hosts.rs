@@ -7,6 +7,7 @@ use std::{fs, path::Path};
 mod absent;
 mod admission;
 mod away;
+mod claims;
 mod election;
 pub(super) use crate::examples;
 mod gone;
