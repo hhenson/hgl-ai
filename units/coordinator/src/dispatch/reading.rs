@@ -418,6 +418,16 @@ impl Reading {
         allowance::since_turns(hub, read.await?.clone()).await
     }
 
+    /// Every build as the hub has it now, or an error: never a part of them.
+    pub(super) async fn builds(&self, hub: &dyn Hub) -> Result<HeldDocs> {
+        Ok(self.kept.sets.builds.newest(hub).await?.1)
+    }
+
+    /// The same of the test runs.
+    pub(super) async fn runs(&self, hub: &dyn Hub) -> Result<HeldDocs> {
+        Ok(self.kept.sets.runs.newest(hub).await?.1)
+    }
+
     /// The task's row, for a step whose journal is loaded.
     pub(super) async fn row(&self, hub: &dyn Hub, task: &Task) -> Result<Arc<Row>> {
         self.kept.row(hub, task).await

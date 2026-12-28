@@ -160,6 +160,10 @@ grows with it, in memory alone: the kit gives a set whole, so the first look aft
 under a prefix passes once over its keys to find what changed. A snapshot has the cleared
 workers only of a task with another worker in force, a reservation or the step itself.
 
+`doc.builder.build.` and `doc.tester.run.` are held too, from the first time that a build or
+test which was not run may be asked for again (#6659). Whether newer work of the same ask is
+on record is judged by all of them or not at all, never by a part of a listing.
+
 ### Room
 
 A pick keeps room for the reviews of the tasks that hold a place, and of the

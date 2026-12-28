@@ -337,6 +337,25 @@ async fn work_that_was_asked_again_by_hand_is_left_alone() {
     }
 }
 
+/// hgl-ai#6659: the newer build comes while the builds are still read.
+#[tokio::test]
+async fn newer_work_in_a_history_that_comes_late_is_not_passed_over() {
+    for work in WORKS {
+        let (p, _, ctx, _a) = answered(&work, runs(&work, 1)).await;
+        play(&ctx, &work.ends(&p, 0, |_| ()).await).await;
+        let look = p.hub.gate("newest:doc.builder.build.");
+        let late = async {
+            look.reached().await;
+            assert!(work.asked(&p).is_empty());
+            Work { test: false }.by_hand(&p, 1).await;
+            look.open();
+        };
+        tokio::join!(after(&p, &ctx, 60, true), late);
+        assert!(work.asked(&p).is_empty());
+        assert!(told(&p).is_empty());
+    }
+}
+
 #[tokio::test]
 async fn a_wait_that_state_does_not_show_yet_is_looked_at_again() {
     let work = Work { test: true };

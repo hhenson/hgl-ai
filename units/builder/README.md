@@ -1287,8 +1287,9 @@ each filter given, also a landed artifact that no builder has taken yet, whose s
 these by the time in the ID, newest first; without it the order is not fixed. A bad value,
 a repeated flag or an unknown option is a usage error.
 The claim of a landed artifact stays after its build has ended. So `list` and `resources`
-take an artifact as not taken only once the hub has no build under its ID, whatever the
-listing of the builds had (#6659).
+read all claims and all builds in one stream each, and wait until both are whole or fail:
+neither shows a state of a history that is still read (#6659). In a turn, whose relay has no
+such stream, they ask for the build itself before they take an artifact as not taken.
 `speed [UNIT]` takes `--repo REPO`, `--unit UNIT`, `--platform PLATFORM` (`linux`,
 `macos`, `windows`, or `<os>-<arch>`) and `--limit N` (#5451). It summarizes matching
 passed builds that were neither reused, replaced nor run with `without`, taking the N
