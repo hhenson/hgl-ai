@@ -612,7 +612,7 @@ impl Gate<'_> {
             let sent = request.id.as_ref().and_then(|id| self.asked.get(id));
             // Without any answer, it may be such an IdTaken that got lost.
             let unproved = match sent {
-                None => units,
+                None => train || units,
                 Some((_, told)) => (train || units) && !matches!(told, Told::Accepted),
             };
             let owned = if unproved {

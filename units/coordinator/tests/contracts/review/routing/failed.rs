@@ -1638,12 +1638,13 @@ async fn a_ready_of_a_new_head_takes_the_place_of_a_repeat_whose_bind_is_open() 
     assert_eq!(silent, Handled::Done);
     let open = quota::binds(&p).pop().unwrap();
     assert_eq!(open.body["account"], "claude-b");
-    let answering = p.answer_requests(&unit).await;
-    next_head(&p, &ctx, Some(next_writer())).await;
+    // Each event of the task asks for the bind again.
+    in_silence(&p, "host-a", next_head(&p, &ctx, Some(next_writer()))).await;
     assert_eq!(all(&p, "note.sendback").len(), 1);
 
     p.clock.advance(chrono::Duration::seconds(300));
     let due = binds_due(&p, &ctx, 1).await.remove(0);
+    let answering = p.answer_requests(&unit).await;
     for _ in 0..2 {
         play(&ctx, &due).await;
         next_is_reviewed(&p, 1);
