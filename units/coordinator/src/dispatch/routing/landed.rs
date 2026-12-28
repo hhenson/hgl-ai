@@ -699,7 +699,7 @@ impl Handling<'_> {
             .await?
         {
             let why = match why.as_str() {
-                "" => "the number of the bind was made void",
+                "" => "the number of the bind was made void, or another bind followed it",
                 why => why,
             };
             return wait(format!("the bridge did not bind the reviewer: {why}"));
@@ -819,8 +819,8 @@ impl Handling<'_> {
                         if landed.writers.contains(family) {
                             return Err(format!("{family} wrote the change"));
                         }
-                        let prospective =
-                            row.prospective_receipt(&key, &w, b, model, family, pool.snapshot);
+                        let effort = row.review_effort(&w, b, family, pool.snapshot, Basis::Offer);
+                        let prospective = Row::prospective_receipt(&key, model, family, effort);
                         refuses(&prospective).map_or(Ok(()), Err)
                     },
                 )?;
@@ -830,6 +830,7 @@ impl Handling<'_> {
                 );
                 let mut ask = Intent::new(&change, "review", Some(seat), reason);
                 ask.reviewer = Some((w, b));
+                ask.needs_effort = Some(doc.rows().is_ok_and(|p| p.needs_effort(stage)));
                 ask.stamp = Some(json!({"round":1}));
                 ask.base = Some(landed.base.clone());
                 ask.words = Some(landed.words.clone());
@@ -930,6 +931,14 @@ impl Handling<'_> {
                     j.row.landed_out();
                 }
                 Ok(())
+            }
+            Delivery::Superseded => {
+                self.retire_unsent(hub, j, rev).await?;
+                let routing = &mut j.row.routing;
+                if routing.landed.as_ref().is_some_and(|l| l.asked.is_none()) {
+                    routing.drop_landed();
+                }
+                Err(String::new())
             }
             Delivery::Refused(why) => {
                 let routing = &mut j.row.routing;

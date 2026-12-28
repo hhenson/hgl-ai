@@ -747,10 +747,12 @@ build counts, with a result or without: the fence voids them. `fresh` of a build
 that has such a link is refused. `fresh` of the work that it shares keeps the link
 as the answer. `fresh` of a build that shares work first notes itself there in
 `freshening`, which holds up the fence and which no reader goes by. `replaced`
-follows once the work is replaced. If it is not, the refusal or the next start
+follows once the work is replaced and that build is submitted, as another one can
+have its ID until then. If the work is not replaced, the refusal or the next start
 takes the note back. A linked rebuild starts only with the proof of its target,
 its asker, its pair and the fence, however it came into the queue. A retry of it
-needs the same proof, and `again_of` has to lead back to it. A link that also has
+needs the same proof, and `again_of` has to lead back to it, from each record to
+the one under that very ID. A link that also has
 an `override` proves nothing.
 Builders follow tester records from startup and retry missing successors
 at `look_retry` until a live pair can rebuild under the original request. A
