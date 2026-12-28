@@ -418,9 +418,47 @@ async fn ready_placement_uses_the_current_os_weights() {
         "candidates": [host("linux", "linux", 0), host("mac", "macos", 1)]
     });
     let before = d.request(&ctx, &request).await;
-    assert_eq!(before.value, Some(json!({"host": "linux"})));
+    let before = before.value.unwrap();
+    assert_eq!(before["host"], "linux");
+    assert!(before["reason"].as_str().unwrap().contains("weight 1"));
 
     file.set("ready_macos_weight = 3");
     let after = d.request(&ctx, &request).await;
-    assert_eq!(after.value, Some(json!({"host": "mac"})));
+    let after = after.value.unwrap();
+    assert_eq!(after["host"], "mac");
+    assert!(after["reason"].as_str().unwrap().contains("weight 3"));
+    assert!(contract::check(&contracts(), "ready-placement-answer.v1", &after).is_empty());
+}
+
+#[tokio::test]
+async fn ready_only_ranks_the_builders_current_candidates() {
+    let (_p, _, ctx, _) = setup_route(19, true, false).await;
+    let d = service();
+    let input =
+        example("coordinator/req.coordinator.ready-placement.v1.examples/ok/three-hosts.json");
+    let mut req =
+        Message::decode(&serde_json::to_vec(&input).unwrap(), Place::new("REQ", 1)).unwrap();
+    let chosen = async |req: &Message| d.request(&ctx, req).await.value.unwrap();
+    assert_eq!(chosen(&req).await["host"], "host-b");
+    req.body["platform"] = json!("linux");
+    assert_eq!(chosen(&req).await["host"], "host-c");
+    req.body.as_object_mut().unwrap().remove("platform");
+    let mut peer = req.body["candidates"][1].clone();
+    peer["host"] = json!("host-c");
+    req.body["candidates"][2] = peer;
+    req.body["author"] = json!("host-c");
+    let tied = chosen(&req).await;
+    assert_eq!(tied["host"], "host-c");
+    assert!(tied["reason"].as_str().unwrap().contains("author"));
+    req.body["candidates"][2]["host"] = json!("host-b");
+    assert!(
+        d.request(&ctx, &req)
+            .await
+            .reason
+            .unwrap()
+            .contains("duplicate")
+    );
+    req.body = input["body"].clone();
+    req.env.sender = "bridge.host-c".into();
+    assert!(d.request(&ctx, &req).await.value.is_none());
 }
