@@ -632,6 +632,21 @@ impl Lane {
         method: Method,
         processors: usize,
     ) -> Result<Self> {
+        Self::with_tools(
+            cfg,
+            method,
+            processors,
+            #[cfg(unix)]
+            crate::exec::apple::Host::default(),
+        )
+    }
+    /// `apple` is asked for its tools here. One that has its answer starts no process.
+    fn with_tools(
+        cfg: Settings,
+        method: Method,
+        processors: usize,
+        #[cfg(unix)] apple: crate::exec::apple::Host,
+    ) -> Result<Self> {
         ensure!(hgl_ai_kit::hub::is_host(&cfg.host), "invalid host");
         #[cfg(windows)]
         ensure!(cfg!(target_arch = "x86_64"), "tester requires Windows x64");
@@ -641,7 +656,7 @@ impl Lane {
         let rustup = cfg.figures.rustup_check(|name| std::env::var(name).ok());
         tracing::info!(check = %rustup.line(), "toolchain of the steps");
         #[cfg(unix)]
-        let apple = Arc::new(crate::exec::apple::Host::default());
+        let apple = Arc::new(apple);
         #[cfg(unix)]
         apple.tools();
         #[cfg(unix)]
@@ -1869,7 +1884,7 @@ fn an_unreadable_saved_result_is_told_by_its_place_only() {
 mod piece_tests {
     use super::*;
     use futures::StreamExt;
-    use hgl_ai_kit::hub::memory::MemoryHub;
+    use hgl_ai_kit::hub::memory::{MemoryClient, MemoryHub};
 
     const BUILD: &str = "20261219-110000-abcdef";
     const PATH: &str = "artifacts/build/tests.tar";
@@ -2093,25 +2108,72 @@ mod piece_tests {
         lane.check_jobs(&recipe).unwrap();
     }
 
+    /// A tester that reads a reused build of one file, and the builder of the work on the
+    /// same host, on a scripted hub. A piece has 60 seconds and two tries.
+    struct Scripted {
+        memory: MemoryHub,
+        clock: hgl_ai_kit::ScriptedClock,
+        builder: MemoryClient,
+        h: MemoryClient,
+        lane: Lane,
+        build: Value,
+        asks: hgl_ai_kit::Deliveries,
+        dir: tempfile::TempDir,
+    }
+
+    impl Scripted {
+        async fn new() -> Self {
+            let (memory, clock) = MemoryHub::scripted();
+            let layout = include_str!("../../../contracts/builder/hub.toml");
+            memory.rights(&toml::from_str(layout).unwrap());
+            memory.unit("tester", "tester", true);
+            let builder = memory.connect(&memory.identity_of("builder", "test-a"));
+            let h = memory.connect(&memory.identity_of("tester", "test-a"));
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = json!({"host":"test-a","root":dir.path().join("tester"),
+                "builder_root":cfg!(windows).then(|| dir.path().join("build")),
+                "artifact_wait_seconds":60,"artifact_tries":2});
+            let lane = Lane::with_tools(
+                serde_json::from_value(cfg).unwrap(),
+                Method::Rlimit,
+                2,
+                #[cfg(unix)]
+                crate::exec::apple::Host::with(Err("not looked for".into())),
+            )
+            .unwrap();
+            // The builder of the work's host alone is given the request.
+            let build = json!({"id":BUILD,"host":"test-b",
+                "reused":{"from":"20261219-100000-abcdef","host":"test-a","how":"pass"},
+                "platform":std::env::consts::OS,"arch":std::env::consts::ARCH,
+                "steps":[{"status":"pass","artifacts":[PATH]}]});
+            let asks = builder.requests("builder").await.unwrap();
+            Self {
+                memory,
+                clock,
+                builder,
+                h,
+                lane,
+                build,
+                asks,
+                dir,
+            }
+        }
+    }
+
     /// hgl-ai#3940
     #[tokio::test(start_paused = true)]
     async fn a_read_names_the_piece_before_it_and_waits_for_a_full_hub_and_its_builder() {
-        let (memory, clock) = MemoryHub::scripted();
-        let layout = include_str!("../../../contracts/builder/hub.toml");
-        memory.rights(&toml::from_str(layout).unwrap());
-        memory.unit("tester", "tester", true);
-        let builder = memory.connect(&memory.identity_of("builder", "test-a"));
-        let h = memory.connect(&memory.identity_of("tester", "test-a"));
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = json!({"host":"test-a","root":dir.path(),
-            "builder_root":cfg!(windows).then(|| dir.path().join("build")),
-            "artifact_wait_seconds":60,"artifact_tries":2});
-        let lane = Lane::new(serde_json::from_value(cfg).unwrap()).unwrap();
-        // The builder of the work's host alone is given the request.
-        let build = json!({"id":BUILD,"host":"test-b",
-            "reused":{"from":"20261219-100000-abcdef","host":"test-a","how":"pass"}});
+        let Scripted {
+            memory,
+            clock,
+            builder,
+            h,
+            lane,
+            build,
+            mut asks,
+            dir: _dir,
+        } = Scripted::new().await;
         let mut pieces = Pieces::of(&h, &lane, &build);
-        let mut asks = builder.requests("builder").await.unwrap();
         let mut ids = Vec::new();
 
         for (piece, silent) in [(0u64, 0), (1, 1)] {
@@ -2184,21 +2246,16 @@ mod piece_tests {
         once: bool,
         plays: &[Play],
     ) -> (Result<(Vec<u8>, [u8; 32])>, Vec<hgl_ai_kit::Message>) {
-        let (memory, clock) = MemoryHub::scripted();
-        let layout = include_str!("../../../contracts/builder/hub.toml");
-        memory.rights(&toml::from_str(layout).unwrap());
-        memory.unit("tester", "tester", true);
-        let builder = memory.connect(&memory.identity_of("builder", "test-a"));
-        let h = memory.connect(&memory.identity_of("tester", "test-a"));
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = json!({"host":"test-a","root":dir.path().join("tester"),
-            "artifact_wait_seconds":60,"artifact_tries":2});
-        let lane = Lane::new(serde_json::from_value(cfg).unwrap()).unwrap();
-        let build = json!({"id":BUILD,"host":"test-b",
-            "reused":{"from":"20261219-100000-abcdef","host":"test-a","how":"pass"},
-            "platform":std::env::consts::OS,"arch":std::env::consts::ARCH,
-            "steps":[{"status":"pass","artifacts":[PATH]}]});
-        let mut asks = builder.requests("builder").await.unwrap();
+        let Scripted {
+            memory: _memory,
+            clock,
+            builder,
+            h,
+            lane,
+            build,
+            mut asks,
+            dir,
+        } = Scripted::new().await;
         let mut asked = Vec::new();
         let serve = async {
             for play in [Play::Bytes].iter().chain(plays) {
