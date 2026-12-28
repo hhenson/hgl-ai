@@ -225,6 +225,10 @@ The builder keeps what the last 16 builds asked for have packed. So a request fo
 of one of them that names this host comes from the file alone, without a read of the hub's
 records. One that names no host still reads them to find its builder.
 
+A running builder holds a copy of all build records and reads only what changed since its
+last look (#6650). The kit gives it no new request while it handles an event, a run or an
+override, so none of these may read the builds one by one.
+
 `serve` holds `builder.lock` in its `root` for as long as it takes work. It sends
 its `up` and answers `health` at once (#5257): while it holds `builder.lock` and reads
 the working copies and state, its `starting` check says `reads the working copies`, it

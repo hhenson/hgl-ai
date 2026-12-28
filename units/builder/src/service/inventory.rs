@@ -151,15 +151,16 @@ impl Worker {
     // The shared placement hook itself must stay read-only.
     pub(super) async fn refresh_inputs(&self, h: &dyn Hub, b: &Value) -> Result<()> {
         if h.host().is_some() && (b["unit"] == "release" || b["purpose"] == "artifact") {
-            for row in records(h).await? {
+            for doc in self.history(h).await?.values() {
+                let row = &doc.value;
                 if row["host"] == self.lane.cfg.host
                     && row["repo"] == b["repo"]
                     && row["purpose"] == "artifact"
                     && row["status"] == "pass"
                     && row["removed"] != true
-                    && row["package_present"] != self.has_package(work(&row))
+                    && row["package_present"] != self.has_package(work(row))
                 {
-                    self.refresh_presence(h, field(&row, "id")?).await?;
+                    self.refresh_presence(h, field(row, "id")?).await?;
                 }
             }
         }

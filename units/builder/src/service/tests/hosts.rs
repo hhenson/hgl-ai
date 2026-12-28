@@ -12,6 +12,7 @@ mod election;
 pub(super) use crate::examples;
 mod gone;
 mod placement;
+mod reads;
 mod ready_placement;
 mod ready_rebuild;
 mod repository;
