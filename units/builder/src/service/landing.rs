@@ -28,6 +28,31 @@ pub(super) struct Artifact {
     pub(super) id: String,
     pub(super) unit: String,
     pub(super) asked: Value,
+    part: String,
+}
+
+impl Artifact {
+    /// Its `n`th ID, where another build has each one before.
+    pub(super) fn renumber(&mut self, m: &Message, n: usize) {
+        self.id = next_id(m, &format!("{}-{n}", self.part));
+        self.asked["event"]["body"]["id"] = self.id.clone().into();
+    }
+}
+
+/// The IDs that the artifacts of the landing `m` have, or get as things are.
+pub(super) async fn artifact_ids(h: &dyn Hub, m: &Message) -> Result<Value> {
+    let mut found = Vec::new();
+    for mut artifact in artifacts(m)? {
+        for n in 1.. {
+            let row = json!({"id":artifact.id,"asked":artifact.asked});
+            if h.host().is_none() || !ids::is_taken(h, &row).await? {
+                break;
+            }
+            artifact.renumber(m, n);
+        }
+        found.push(artifact.id);
+    }
+    Ok(json!(found))
 }
 
 /// The artifacts of the landing `m`, in the order of its units.
@@ -45,13 +70,15 @@ pub(super) fn artifacts(m: &Message) -> Result<Vec<Artifact>> {
         let platforms = unit["platforms"].as_array().into_iter().flatten();
         for platform in platforms.filter_map(Value::as_str) {
             let (os, arch) = platform.split_once('-').context("bad platform")?;
-            let id = next_id(m, &format!("{name}-{platform}"));
+            let part = format!("{name}-{platform}");
+            let id = next_id(m, &part);
             let body = json!({"repo":repo,"id":id,"unit":name,"head":main,"purpose":"artifact","platform":os,"arch":if arch=="arm64"{"aarch64"}else{arch}});
             let asked = json!({"event":{"kind":m.env.kind,"id":m.env.id,"body":body}});
             found.push(Artifact {
                 id,
                 unit: name.to_owned(),
                 asked,
+                part,
             });
         }
     }
@@ -78,6 +105,15 @@ fn extend(row: &mut Value, part: &Value) {
                 all.extend(new);
             }
             _ => row[k] = v.clone(),
+        }
+    }
+}
+
+/// Name the builds of `row` by the IDs that they got `instead`.
+fn rename(row: &mut Value, instead: &Value) {
+    for build in row["builds"].as_array_mut().into_iter().flatten() {
+        if let Some(id) = build.as_str().and_then(|id| instead.get(id)) {
+            *build = id.clone();
         }
     }
 }
@@ -136,8 +172,11 @@ fn renew(row: &mut Value, next: &Value) {
     } else {
         "past"
     };
-    let past = row[ended].take();
+    let (past, seq) = (row[ended].take(), row["ended_seq"].take());
     *row = json!({"repo":row["repo"],"issue":row["issue"]});
+    if seq.is_u64() {
+        row["ended_seq"] = seq;
+    }
     if past.is_object() {
         row["past"] = past;
     }
@@ -551,10 +590,9 @@ impl Worker {
         let name = claim_doc(id);
         if h.doc_get(&name).await?.is_none() {
             let selected = if let Some(old) = h.doc_get(&key(id)).await? {
-                ensure!(
-                    old.value["asked"] == asked && old.value["landing"] == issue,
-                    "artifact id already taken"
-                );
+                // The caller goes on to the next ID, at each delivery the same one.
+                ensure!(old.value["asked"] == asked, IdTaken);
+                ensure!(old.value["landing"] == issue, "artifact of another landing");
                 Some(field(&old.value, "host")?.to_owned())
             } else {
                 self.select(h.as_ref(), asked_body(&asked), None, None)
@@ -589,6 +627,19 @@ impl Worker {
                 claim.value["asked"] == *asked && claim.value["landing"] == issue,
                 "artifact id collision"
             );
+            // The ID may have been kept for another build before this claim was there. Nobody
+            // has begun this one then: each looks here first.
+            let row = json!({"id":id,"asked":asked});
+            let record = h.doc_get(&key(id)).await?;
+            let other = record.is_some_and(|d| d.value["asked"] != *asked);
+            if other || !ids::keeps(h.as_ref(), &row).await? {
+                ids::withdraw(h.as_ref(), &row).await?;
+                match h.doc_delete(name, claim.revision).await {
+                    Ok(()) => return Err(IdTaken.into()),
+                    Err(HubError::Conflict { .. }) => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
             let owner = field(&claim.value, "host")?;
             if let Some(row) = claim.value.get("submission") {
                 ensure!(
@@ -611,10 +662,10 @@ impl Worker {
                 );
             }
             if let Some(d) = h.doc_get(&key(id)).await? {
-                ensure!(
-                    d.value["asked"] == *asked && d.value["landing"] == issue,
-                    "artifact id already taken"
-                );
+                if d.value["asked"] != *asked {
+                    continue;
+                }
+                ensure!(d.value["landing"] == issue, "artifact of another landing");
                 if d.value["host"] != claim.value["host"]
                     && h.doc_get(name)
                         .await?
@@ -749,13 +800,18 @@ impl Worker {
         };
         for name in names {
             let result = async {
-                let d = h.doc_get(&name).await?.context("lost artifact claim")?;
+                // It went back, as its ID is another build's. The landing makes a new one.
+                let Some(d) = h.doc_get(&name).await? else {
+                    return Ok(());
+                };
                 let issue = d.value["landing"].as_u64().context("missing landing")?;
                 self.submit_owned(h.clone(), &name, &d.value["asked"], issue)
                     .await
             }
             .await;
-            if let Err(error) = result {
+            if let Err(error) = result
+                && !error.is::<IdTaken>()
+            {
                 tracing::warn!(%name,%error,"artifact submission needs retry");
                 self.retry_claim(&name);
             }
@@ -779,13 +835,19 @@ impl Worker {
         h: &dyn Hub,
         repo: &str,
         issue: u64,
-        part: Value,
+        mut part: Value,
         stands: bool,
     ) -> Result<()> {
         // Without `cleanup`: a removal under way holds that for as long as it takes, and
         // the service takes no build request until this event is handled (hgl-ai#6569).
         // The removal finds its row changed then, and is tried again.
         let name = landing(h, repo, issue);
+        let instead = part["instead"].take();
+        let ended_seq = part["ended_seq"].as_u64();
+        if let Some(part) = part.as_object_mut() {
+            part.remove("instead");
+            part.remove("ended_seq");
+        }
         loop {
             let old = h.doc_get(&name).await?;
             let had = old.as_ref().map(|r| r.value.clone());
@@ -794,7 +856,17 @@ impl Worker {
                 .map(|r| r.value.clone())
                 .unwrap_or_else(|| json!({"repo":repo,"issue":issue}));
             ensure!(row.is_object(), "bad landing record");
+            // A decision that came first could not know that an artifact got another ID.
+            rename(&mut row, &instead);
+            if let Some(next) = row.get_mut("next") {
+                rename(next, &instead);
+            }
+            // The last end that this host heard of, also where its cleanup is still to come.
+            let ended = row["ended_seq"].as_u64().max(ended_seq);
             join(&mut row, &part, stands);
+            if ended.is_some() {
+                row["ended_seq"] = ended.into();
+            }
             let wrote = match old {
                 Some(d) if had.as_ref() == Some(&row) => Ok(d.revision),
                 Some(d) => h.doc_update(&name, row, d.revision).await,
@@ -826,17 +898,25 @@ impl Worker {
     }
 
     /// Whether the task of the build `r` has ended, so that this builder's own cleanup would
-    /// have ended the build. A landed artifact outlasts its task, and an ask that names a
-    /// life is of a task that was opened again.
+    /// have ended the build. A landed artifact outlasts its task. An ask that names a life is
+    /// of a task that was opened again, by the event at that place in EVT: only an end after
+    /// that place is the end of that life.
     pub(super) async fn task_over(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
         let Some(issue) = task_issue(r).filter(|_| r["landing"].is_null()) else {
             return Ok(false);
         };
-        if !asked_body(&r["asked"])["life"].is_null() {
-            return Ok(false);
-        }
         let row = h.doc_get(&landing(h, field(r, "repo")?, issue)).await?;
-        Ok(row.is_some_and(|d| d.value["ended"] == true))
+        let Some(row) = row.filter(|d| d.value["ended"] == true) else {
+            return Ok(false);
+        };
+        let life = &asked_body(&r["asked"])["life"];
+        let over = life.is_null()
+            || row.value["ended_seq"]
+                .as_u64()
+                .zip(life.as_u64())
+                .is_some_and(|(ended, life)| ended > life);
+        // The end can also be one that no decision told this host.
+        Ok(over || self.life_over(h, r).await?)
     }
 
     /// Whether the life that the build `r` names has ended here. Tree knows it only where it

@@ -515,8 +515,12 @@ async fn a_started_builder_gives_its_sign_of_life_again() {
     let old = beats.next().await.unwrap().unwrap();
     assert!(!seen(h, LINUX).await.answers, "nothing takes its requests");
     site.worker.admit();
-    let first = beats.next().await.unwrap().unwrap();
+    let mut first = beats.next().await.unwrap().unwrap();
     assert!(first.created > old.created && seen(h, LINUX).await.runs);
+    // The next one comes once the peers can read the recipes here.
+    while first.value["buildable_repositories"].is_null() {
+        first = beats.next().await.unwrap().unwrap();
+    }
     // The service's own task runs to its first wait.
     tokio::task::yield_now().await;
     let every = chrono::Duration::from_std(Waits::default().alive_every).unwrap();

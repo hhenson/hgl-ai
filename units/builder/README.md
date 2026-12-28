@@ -172,6 +172,7 @@ it, and why its table was refused, or the full JSON document with
 | Key | Default | Range | What it is |
 | --- | --- | --- | --- |
 | `reread` | `30s` | 1 s to 1 h | between two reads of this table |
+| `ready_ask` | `30s` | 1 s to 5 min | for the coordinator's choice of a Ready's host ([Placement](#placement)); the asker's own deadline ends it earlier |
 | `kept_retry` | `30s` | 1 s to 1 h | between two tries to free a checkout that a remote command may still write |
 | `owner_retry` | `30s` | 1 s to 1 h | between two tries to take a queued build, or to state what it waits for, after the hub did not answer |
 | `build_limit` | `0s` | 0 s to 7 days | from taking a slot to the result, including preparation, steps, packing and cleanup. Zero uses ten times the usual duration, with a 15 minute minimum. A change counts from the original start. |
@@ -689,6 +690,75 @@ from the executor. Drain is a queue fallback. Retired and handing-over
 builders take no new work. Work that only a builder in handover could run ends as
 work whose builder is away does (below): its successor is about to start (#3219).
 
+Set `[builder.waits] ready_placement = true` on participating builders to
+place new Ready requests through the coordinator. This live switch defaults
+to false. Enable it only after Bridge and Roles understand Ready alternatives.
+Explicit hosts keep their route. A platform pin limits the candidates.
+Otherwise the default and the other complete pairs offered by Roles are
+eligible. A repository build with no platform uses the recipe's targets.
+
+Each candidate needs a current sign listing the repository, the unit's own
+recipe on that host with a step for its target, a live tester there (by the
+tester's `alive.v1`, `silent_after` included) and both queue snapshots.
+`doc.builder.recipes.<host>` lists each host's recipes by digest, with the
+texts in `doc.builder.recipe-text.<digest>`. Full queues count. A pair of which
+either half drains is only the fallback. A pair whose plan takes a reserved
+check name is left out if another offered pair has none. Windows is never
+placed: its tester cannot read the files of such a build yet. A Ready for
+Windows alone keeps its former way.
+
+Builder and coordinator each serve one request at a time. So neither waits for
+the other in one: the builder accepts a Ready, or an `again` of one, and
+refuses it at once without a pair. Before it answers, `doc.builder.build.<id>`
+is there, queued at that builder and with `placing`, which no builder starts.
+So the lander's stops, `status` in a turn and every other reader of the builds
+find it. The builder that accepted it then asks the coordinator, or any other
+while that one is away, and saves the choice in `placing.choice`. The chosen host
+checks eligibility again and writes its own start in place of that record.
+Another choice is made only once that host is not eligible. All of this survives
+a restart and a switch change. A stop, the end of its task or `end`, which any
+builder can do, ends it as not run. The event of that end is tried until it is
+sent. A retry of the coordinator that another build has answered with a result
+meanwhile ends without an event. Where the hub does not say whether it took the
+accepted record, the reply waits until it does.
+
+An `again` that is delivered again keeps the time of its first delivery in
+`doc.builder.first-asked.<id>`, and so its build ID. A stop of the former build
+ends a retry of the coordinator, but none that a seat or an operator asks for.
+
+An `again` keeps a host that the first asker named, but not one that the kit
+passed the ask to. After `absent_for`, a takeover chooses again. A takeover, a
+rebuild and an `again` of the coordinator go to active pairs only.
+
+A build ID that is promised before its record is held in
+`doc.builder.reserved.<id>`. It is first wanted, and held once there is neither
+a record nor a landed artifact's claim. Every other build looks for that note
+after its own record or claim: a wanted note goes, and before a held one the
+build goes. A landing then takes its next ID, also once the holder has its
+record.
+
+When the tester fences an automatic release after its grace period, the
+original pass keeps its files. Its replacement link commits one rebuild ID, held
+before that. The fence ends that ask alone: work that it shares stands for the
+others. Only a fence of an automatic release run by the whole agreed plan
+counts, also of a retry of one, and with no other build that answers the ask.
+One that may still answer is waited for. No other run of the tests on the fenced
+build counts, with a result or without: the fence voids them. `fresh` of a build
+that has such a link is refused. `fresh` of the work that it shares keeps the link
+as the answer. `fresh` of a build that shares work first notes itself there in
+`freshening`, which holds up the fence and which no reader goes by. `replaced`
+follows once the work is replaced and that build is submitted, as another one can
+have its ID until then. If the work is not replaced, the refusal or the next start
+takes the note back. A linked rebuild starts only with the proof of its target,
+its asker, its pair and the fence, however it came into the queue. A retry of it
+needs the same proof, and `again_of` has to lead back to it, from each record to
+the one under that very ID. A link that also has
+an `override` proves nothing.
+Builders follow tester records from startup and retry missing successors
+at `look_retry` until a live pair can rebuild under the original request. A
+stop or the end of the task ends it. An ask that names a life of its task ends
+with a close after that place in EVT.
+
 While it takes requests, a builder writes `doc.builder.sign.<host>` every
 `waits.alive_every`, and at once when its waits, its remote executor or
 `refuses` change. Before it stops taking requests it withdraws the sign, so its peers take it
@@ -699,7 +769,8 @@ At startup and after each successful `recipe activate`, the builder lists
 recipe with a step for the executor's platform and architecture. Snapshots
 do not count. An empty list means none. An absent list means unknown, as
 with an older builder, a scan in progress or a failed directory read.
-Scans allow beats and withdrawal. A failed sign write leaves snapshot
+Scans allow beats and withdrawal, and a share of the recipes goes on across
+beats. A failed sign write leaves snapshot
 sharing intact and the next beat retries with the latest list. Placement
 still checks the requested unit, steps and SDKs.
 

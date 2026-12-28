@@ -23,18 +23,21 @@ use std::{
     sync::{Arc, Mutex},
 };
 mod absent;
+mod accepted;
 mod admin;
 mod alive;
 pub use admin::Admin;
 mod beside;
 mod cancel;
 mod deadline;
+pub(crate) use accepted::is_unplaced;
 pub(crate) use alive::stand_in;
 mod fault;
 mod finished;
 pub(crate) use finished::TaskPlace;
 mod gone;
 mod handover;
+mod ids;
 mod inventory;
 mod landing;
 pub(crate) use landing::{CLAIMS, claim_doc};
@@ -46,6 +49,8 @@ pub(crate) use owner::{restore_waits, waits_doc};
 mod progress;
 use progress::{Row, cut_short, waits_no_more};
 mod queue;
+use routing::ready;
+mod rebuild;
 pub(crate) mod replies;
 pub(crate) mod resources;
 mod routing;
@@ -125,6 +130,19 @@ fn life_of(r: &Value) -> u64 {
 #[derive(Debug, thiserror::Error)]
 #[error("nothing says whether life {0} has ended")]
 struct Unproven(u64);
+/// What the retry `r` of `old`, which `m` asks for, takes over from it.
+fn repeats(r: &mut Value, m: &Message, old: &Value) {
+    if m.env.sender == "coordinator" {
+        r["automatic_retry"] = true.into();
+    }
+    if old["purpose"] == "ready" {
+        r["again_of"] = old["id"].clone();
+    }
+    if old["replaces"].is_string() {
+        r["replaces"] = old["replaces"].clone();
+    }
+    retry_of(r, old);
+}
 fn work(r: &Value) -> &str {
     r["reused"]["from"]
         .as_str()
@@ -161,6 +179,8 @@ fn same_build(old: &Value, r: &Value, host: &str) -> bool {
 struct Later {
     /// Each replacement, after the ID of the record that saved it.
     replacements: Vec<(String, Value)>,
+    /// The builds whose `fresh` is to be settled, once the replacements have their last IDs.
+    fresh: Vec<String>,
     /// The queued builds of the unit `release`.
     releases: Vec<String>,
 }
@@ -207,24 +227,33 @@ async fn free_id(h: &dyn Hub, old: &str) -> Result<String> {
         let hash = crate::lane::digest(format!("{old}:stamp:{n}").as_bytes());
         let time = h.clock().now().format("%Y%m%d-%H%M%S");
         let id = format!("{time}-{:06x}", hash & 0xffffff);
-        if h.doc_get(&key(&id)).await?.is_none() {
+        if h.doc_get(&key(&id)).await?.is_none() && !ids::is_kept(h, &id).await? {
             return Ok(id);
         }
         n += 1;
     }
 }
 
+fn first_doc(m: &Message) -> String {
+    format!("doc.builder.first-asked.{}", m.env.id)
+}
+/// `m` with the time of its first delivery, once that is saved.
+async fn first_asked(h: &dyn Hub, m: &Message) -> Result<Option<Message>> {
+    let Some(first) = h.doc_get(&first_doc(m)).await? else {
+        return Ok(None);
+    };
+    let mut m = m.clone();
+    m.env.time = hgl_ai_kit::clock::parse_stamp(field(&first.value, "time")?)
+        .context("bad time of the first request")?;
+    Ok(Some(m))
+}
 /// `m` with the time of its first delivery, from which [`next_id`] makes the IDs of its
 /// builds. Sent again outside the hub's deduplication, it has a later time. `made`: the
 /// build that a builder from before this record made for it, whose ID has the time.
 async fn as_first_asked(h: &dyn Hub, m: &Message, made: Option<&str>) -> Result<Message> {
-    let name = format!("doc.builder.first-asked.{}", m.env.id);
     loop {
-        if let Some(first) = h.doc_get(&name).await? {
-            let mut m = m.clone();
-            m.env.time = hgl_ai_kit::clock::parse_stamp(field(&first.value, "time")?)
-                .context("bad time of the first request")?;
-            return Ok(m);
+        if let Some(first) = first_asked(h, m).await? {
+            return Ok(first);
         }
         let time = match made {
             Some(made) => {
@@ -233,7 +262,7 @@ async fn as_first_asked(h: &dyn Hub, m: &Message, made: Option<&str>) -> Result<
             }
             None => utc_stamp(m.env.time),
         };
-        match h.doc_create(&name, json!({"time":time})).await {
+        match h.doc_create(&first_doc(m), json!({"time":time})).await {
             Ok(_) | Err(HubError::Conflict { .. }) => {}
             Err(e) => return Err(e.into()),
         }
@@ -246,6 +275,86 @@ async fn replacement_by(h: &dyn Hub, m: &Message, old: &Value) -> Result<Option<
     let own = replaced["override"] == m.env.id.as_str();
     let by = replaced["by"].as_str().filter(|_| own);
     Ok(by.map(str::to_owned))
+}
+/// Say of the work `leader` that `r`, as `by`, replaces it for the `fresh` `m`.
+async fn replace_work(
+    h: &dyn Hub,
+    m: &Message,
+    mut leader: Doc,
+    by: &str,
+    r: &Value,
+) -> Result<()> {
+    loop {
+        let replaced = &leader.value["replaced"];
+        if !replaced.is_null() {
+            ensure!(
+                replaced["override"] == m.env.id,
+                "already replaced by {0}; name that build, and see `hgl-ai build status {0}`",
+                replaced["by"].as_str().unwrap_or("another")
+            );
+            return Ok(());
+        }
+        leader.value["replaced"] = json!({"by":by,"override":m.env.id});
+        leader.value["replacement"] = r.clone();
+        let written = h.doc_update(&leader.name, leader.value, leader.revision);
+        match written.await {
+            Ok(_) => return Ok(()),
+            // `validate_local` may have corrected `package_present` in this record.
+            Err(HubError::Conflict { .. }) => {
+                leader = h.doc_get(&leader.name).await?.context("unknown build")?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+/// The `fresh` that replaces, or may yet, the build `r`, which borrowed its result. As long as
+/// it has not replaced the work itself, only `freshening` says so: no asker, tester or reader
+/// goes by that, and `replaced` is never taken back.
+fn fresh_of(r: &Value) -> Option<&str> {
+    if work(r) == r["id"] {
+        return None;
+    }
+    let replaced = r["replaced"]["override"].as_str();
+    r["freshening"].as_str().or(replaced)
+}
+/// Whether the replacement that `source` has saved has a record of its own under the ID that
+/// `source` names. Until then that can be the ID of another build, and gives way to a new one.
+async fn is_submitted(h: &dyn Hub, source: &Value) -> Result<bool> {
+    let (by, r) = (field(&source["replaced"], "by")?, &source["replacement"]);
+    let Some(d) = h.doc_get(&key(by)).await? else {
+        return Ok(false);
+    };
+    Ok(d.value["id"] == by
+        && same_build(&d.value, r, field(source, "host")?)
+        && ids::keeps(h, &d.value).await?)
+}
+/// Settle the `fresh` of the build `id` by the work itself: it replaces both or neither. The
+/// build is told of its replacement only once that is submitted, and keeps the note till then.
+async fn settle_fresh(h: &dyn Hub, id: &str) -> Result<()> {
+    loop {
+        let mut d = get(h, id).await?;
+        let Some(fresh) = fresh_of(&d.value).map(str::to_owned) else {
+            return Ok(());
+        };
+        let source = get(h, work(&d.value)).await?.value;
+        let of = &source["replaced"];
+        let noted = d.value["freshening"].is_string();
+        if of["override"] == fresh {
+            let replaced = json!({"by":of["by"],"override":fresh});
+            if !noted && d.value["replaced"] == replaced || !is_submitted(h, &source).await? {
+                return Ok(());
+            }
+            d.value["replaced"] = replaced;
+        } else if !noted {
+            return Ok(());
+        }
+        d.value.as_object_mut().unwrap().remove("freshening");
+        match h.doc_update(&d.name, d.value, d.revision).await {
+            Ok(_) => return Ok(()),
+            Err(HubError::Conflict { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 fn check_unjudged(id: &str, r: &Value) -> Result<()> {
     ensure!(
@@ -479,6 +588,11 @@ pub struct Worker {
     beside: Arc<beside::Known>,
     admits: Arc<tokio::sync::watch::Sender<bool>>,
     signs: Arc<tokio::sync::Mutex<alive::Signs>>,
+    /// Held while the recipes here are shared, which no sign waits for.
+    sharing: Arc<tokio::sync::Mutex<()>>,
+    /// Held from the note of a `fresh` on a build that borrowed its result until the work
+    /// itself is replaced, and while such a note that a former start left is settled.
+    marking: Arc<tokio::sync::Mutex<()>>,
     /// A stop has come: no queued build starts any more. Requests are still answered.
     closing: Cancel,
     shutdown: Cancel,
@@ -534,6 +648,8 @@ impl Worker {
             kept: Default::default(),
             admits: Default::default(),
             signs: Default::default(),
+            sharing: Default::default(),
+            marking: Default::default(),
             closing: Cancel::default(),
             shutdown: Cancel::default(),
             ending: Cancel::default(),
@@ -582,9 +698,17 @@ impl Worker {
             value: Some(json!({"id":id})),
             ..Reply::accepted()
         };
-        match h.doc_create(&key(id), r.clone()).await {
-            Ok(_) if r["status"] == "queued" => self.start_queued(h, id).await?,
-            Ok(_) => publish(h.as_ref(), &r, &self.lane).await?,
+        let written = h.doc_create(&key(id), r.clone()).await;
+        // Only now: the ID may have been kept meanwhile, for a build that found no record.
+        if !ids::keeps(h.as_ref(), &r).await? {
+            ids::withdraw(h.as_ref(), &r).await?;
+            return Err(IdTaken.into());
+        }
+        match written {
+            Ok(_) => match r["status"] == "queued" {
+                true => self.start_queued(h, id).await?,
+                false => publish(h.as_ref(), &r, &self.lane).await?,
+            },
             Err(HubError::Conflict { .. }) => {
                 let old = get(h.as_ref(), id).await?;
                 if !same_build(&old.value, &r, &self.lane.cfg.host) {
@@ -983,10 +1107,33 @@ impl Worker {
         self.save(h, d).await?;
         Ok(QueuedAgain.into())
     }
+    /// Why the build `r` must not begin, if it was stopped or its task is over.
+    async fn stopped(&self, h: &dyn Hub, r: &mut Value) -> Result<Option<String>> {
+        if let Some(reason) = cancel::reason(h, r).await? {
+            return Ok(Some(reason));
+        }
+        // The cleanup of the task can have looked for its builds here just before this one
+        // moved here. A later cleanup finds it.
+        if (!r["moved"].is_null() || r["ready_placement"].is_string())
+            && self.task_over(h, r).await?
+        {
+            r["not_run_cause"] = "ended".into();
+            return Ok(Some(absent::TASK_OVER.into()));
+        }
+        // However it came into the queue.
+        if !self.may_replace(h, r).await? {
+            return Ok(Some(rebuild::UNPROVEN.into()));
+        }
+        Ok(None)
+    }
     async fn run_queued(&self, h: Bus, id: &str, cancel: &Cancel, asked: u64) -> Result<()> {
         let Some((mut d, end_asked)) = self.take_queued(h.as_ref(), id, cancel).await? else {
             return Ok(());
         };
+        // Its submission stopped before it could look.
+        if !ids::keeps(h.as_ref(), &d.value).await? {
+            return ids::withdraw(h.as_ref(), &d.value).await;
+        }
         if end_asked {
             // Its end was asked for while another builder had it, which gave it back. The
             // record first: whoever finds the wish ends the build.
@@ -995,29 +1142,29 @@ impl Worker {
                 .insist(h.as_ref(), id, || self.forget_end(h.as_ref(), id))
                 .await;
         }
-        if let Some(reason) = cancel::reason(h.as_ref(), &d.value).await? {
+        if let Some(reason) = self.stopped(h.as_ref(), &mut d.value).await? {
             return self.conclude(h.as_ref(), d, Some(&reason)).await;
-        }
-        // The cleanup of the task can have looked for its builds here just before this one
-        // moved here. A later cleanup finds it.
-        if !d.value["moved"].is_null() && self.task_over(h.as_ref(), &d.value).await? {
-            d.value["not_run_cause"] = "ended".into();
-            return self.conclude(h.as_ref(), d, Some(absent::TASK_OVER)).await;
         }
         let claimed = self.claim_as(h.as_ref(), &mut d, cancel, asked).await?;
         let Some((main_guard, slot)) = claimed else {
             return Ok(());
         };
+        // The wait for its turn can have been long, and not every stop reaches this build:
+        // one can name only the build that it replaces.
+        if let Some(reason) = self.stopped(h.as_ref(), &mut d.value).await? {
+            return self.conclude(h.as_ref(), d, Some(&reason)).await;
+        }
         // Only a build that has begun: a queued one stays for the next builder.
         let stop = cancel.clone();
         let _ending = self.ending.hook(move || stop.cancel());
         let r = &mut d.value;
         let b = asked_body(&r["asked"]);
-        if b["platform"]
-            .as_str()
-            .is_some_and(|p| p != self.lane.exec.platform().as_str())
-            || b["arch"].as_str().is_some_and(|a| a != self.lane.arch)
-            || b["host"].as_str().is_some_and(|a| a != self.lane.cfg.host)
+        if !ready::allows(
+            b,
+            self.lane.exec.platform().as_str(),
+            &self.lane.arch,
+            r["ready_placement"].is_string(),
+        ) || b["host"].as_str().is_some_and(|a| a != self.lane.cfg.host)
         {
             unsupported(h.as_ref(), r);
             return self.conclude(h.as_ref(), d, None).await;
@@ -1469,6 +1616,12 @@ impl Worker {
                 self.pass_over(h.as_ref(), &old, error).await?;
             }
         }
+        for id in later.fresh {
+            let _marking = self.marking.lock().await;
+            if let Err(error) = settle_fresh(h.as_ref(), &id).await {
+                self.pass_over(h.as_ref(), &id, error).await?;
+            }
+        }
         for id in later.releases {
             self.dispatch(h.clone(), id);
         }
@@ -1488,6 +1641,10 @@ impl Worker {
     /// Settle the build `d` of this host, which a former start left.
     async fn reconcile_run(&self, h: &Bus, d: Doc, later: &mut Later) -> Result<()> {
         let id = field(&d.value, "id")?;
+        if accepted::is_unplaced(&d.value) {
+            // The watch places it.
+            return Ok(());
+        }
         if h.host().is_some()
             && d.value["status"] == "pass"
             && d.value["purpose"] == "artifact"
@@ -1496,6 +1653,9 @@ impl Worker {
             self.refresh_presence(h.as_ref(), id).await?;
         }
         let id = id.to_owned();
+        if fresh_of(&d.value).is_some() {
+            later.fresh.push(id.clone());
+        }
         let r = &d.value["replacement"];
         let replaced = &d.value["replaced"];
         let next = replaced["by"].as_str().filter(|_| r.is_object());
@@ -1703,6 +1863,12 @@ impl Worker {
                 return Ok((d, false));
             }
             ensure!(!self.fenced.is_cancelled(), "successor took over");
+            if accepted::is_unplaced(&d.value) {
+                match self.end_accepted(h, id).await? {
+                    Some(ended) => return Ok((ended, false)),
+                    None => continue,
+                }
+            }
             if cancel.is_none() {
                 // Nothing here writes its end: its last write has failed, or no job had it.
                 match self.end_lost(h, id).await? {
@@ -1802,6 +1968,7 @@ async fn admit_while(
             let mut seen = std::collections::BTreeSet::new();
             while let Some(next) = d.value["replaced"]["by"].as_str()
                 && next != id
+                && d.value["replaced"]["ready_run"].is_null()
             {
                 crate::build::check_build_id(next)?;
                 ensure!(seen.insert(next.to_owned()), "invalid replacement chain");
@@ -1927,11 +2094,17 @@ async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<()> {
         return Ok(());
     }
     let id = field(r, "id")?;
+    // A build that ran has looked before. One that ended without a builder has not.
+    if !judged(r) && !ids::keeps(h, r).await? {
+        ids::withdraw(h, r).await?;
+        return Err(IdTaken.into());
+    }
     let mut body = r.clone();
     let about = change(r);
     for k in [
         "taking_tree",
         "ready_key",
+        "ready_placement",
         "work_key",
         "checked_base",
         "gate_place",
@@ -2242,11 +2415,34 @@ impl Worker {
         way: &str,
         id: String,
     ) -> Result<Reply> {
+        // One revision decides whether another build may start: a fence of the tester can come
+        // at any time, and is no leave for that. Only a placed Ready gets one.
+        let now = match old["ready_placement"].is_string() {
+            true => Some(get(h.as_ref(), field(old, "id")?).await?),
+            false => None,
+        };
+        let old = now.as_ref().map_or(old, |d| &d.value);
+        if old["replaced"]["ready_run"].is_string() {
+            // Its rebuild answers the ask. A `fresh` build of the work would be a second one.
+            ensure!(
+                way == "again",
+                "already replaced by {0}; name that build, and see `hgl-ai build status {0}`",
+                field(&old["replaced"], "by")?
+            );
+            let by = self.linked(h.as_ref(), old).await?;
+            return Ok(Reply {
+                value: Some(json!({"id":by})),
+                ..Reply::accepted()
+            });
+        }
         let mut r = self.initial(h.as_ref(), &id, old["asked"].clone());
-        let mut leader = get(h.as_ref(), work(old)).await?;
+        let leader = match &now {
+            Some(d) if work(old) == old["id"] => d.clone(),
+            _ => get(h.as_ref(), work(old)).await?,
+        };
         ensure!(
             leader.value["host"] == self.lane.cfg.host
-                || (way == "again" && self.placed_anew(h.as_ref(), old).await?),
+                || way == "again" && self.placed_anew(h.as_ref(), old).await?,
             "the builder of {} has this work; if it will not come back, ask for a new build",
             field(&leader.value, "host")?
         );
@@ -2256,22 +2452,25 @@ impl Worker {
             r["without"] = old["without"].clone();
         }
         if way == "again" {
-            if m.env.sender == "coordinator" {
-                if let Some(reason) = cancel::reason(h.as_ref(), old).await? {
-                    bail!(reason);
-                }
-                r["automatic_retry"] = true.into();
+            if m.env.sender == "coordinator"
+                && let Some(reason) = cancel::reason(h.as_ref(), old).await?
+            {
+                bail!(reason);
             }
-            if old["replaces"].is_string() {
-                r["replaces"] = old["replaces"].clone();
-            }
-            retry_of(&mut r, old);
+            repeats(&mut r, m, old);
         } else if way == "fresh" {
             r["replaces"] = leader.value["id"].clone();
         }
         // Only this build itself, saved by an earlier delivery, was looked at before.
         let saved = h.doc_get(&key(&id)).await?;
-        if saved.is_none_or(|s| !same_build(&s.value, &r, &self.lane.cfg.host)) {
+        if saved.is_some_and(|s| same_build(&s.value, &r, &self.lane.cfg.host)) {
+            // Submitted again as it is.
+        } else if old["ready_placement"].is_string() && m.env.kind != "req.builder.again" {
+            let b = asked_body(&r["asked"]);
+            self.verify_ready(h.as_ref(), b, &Value::Null, ready::For::Same)
+                .await?;
+            r["ready_placement"] = "fresh build on the original artifact host".into();
+        } else {
             self.validate_local(h.as_ref(), &r["asked"], r["without"].as_str())
                 .await?;
         }
@@ -2282,27 +2481,27 @@ impl Worker {
                     "no result to replace; `hgl-ai build again {}` asks for one",
                     field(old, "id")?
                 );
-                loop {
-                    if !leader.value["replaced"].is_null() {
-                        ensure!(
-                            leader.value["replaced"]["override"] == m.env.id,
-                            "already replaced by {0}; name that build, and see `hgl-ai build status {0}`",
-                            leader.value["replaced"]["by"].as_str().unwrap_or("another")
-                        );
-                        break;
+                let _marking = self.marking.lock().await;
+                let replaced = &leader.value["replaced"];
+                let borrowed = work(old) != old["id"]
+                    && old["ready_placement"].is_string()
+                    && (replaced.is_null() || replaced["override"] == m.env.id);
+                let replaces = async {
+                    if borrowed {
+                        self.note_fresh(h.as_ref(), m, old).await?;
                     }
-                    leader.value["replaced"] = json!({"by":id,"override":m.env.id});
-                    leader.value["replacement"] = r.clone();
-                    let written = h
-                        .doc_update(&leader.name, leader.value, leader.revision)
-                        .await;
-                    match written {
-                        Ok(_) => break,
-                        // `validate_local` may have corrected `package_present` in this record.
-                        Err(HubError::Conflict { .. }) => {
-                            leader = get(h.as_ref(), work(old)).await?;
-                        }
-                        Err(e) => return Err(e.into()),
+                    replace_work(h.as_ref(), m, leader, &id, &r).await
+                };
+                if let Err(error) = replaces.await {
+                    // Each of the two writes can have taken effect. A refusal leaves neither,
+                    // and otherwise the note stays until the replacement is submitted.
+                    let took = self.insist(h.as_ref(), &id, || async {
+                        settle_fresh(h.as_ref(), field(old, "id")?).await?;
+                        let work = get(h.as_ref(), work(old)).await?.value;
+                        Ok(work["replaced"]["override"] == m.env.id)
+                    });
+                    if !took.await? {
+                        return Err(error);
                     }
                 }
             }
@@ -2328,17 +2527,61 @@ impl Worker {
             _ => ensure!(
                 !pending(old)
                     && (!judged(old)
-                        || old["replaced"].is_object()
-                        || leader.value["replaced"].is_object()),
+                        || rebuild::overridden(old)
+                        || rebuild::overridden(&leader.value)),
                 "build is still in force; `hgl-ai build override fresh {} --reason TEXT` replaces it",
                 field(old, "id")?
             ),
         }
         if way == "fresh" {
             let of = field(&r, "replaces")?.to_owned();
-            return self.submit_replacement(&h, &of, r).await;
+            let reply = self.submit_replacement(&h, &of, r).await;
+            // Now, as the ID was not reserved and could change.
+            let old = field(old, "id")?;
+            self.insist(h.as_ref(), old, || settle_fresh(h.as_ref(), old))
+                .await?;
+            return reply;
         }
         self.submit(h, r).await
+    }
+    /// `fresh` of the placed Ready `old`, which borrowed its result: its own record says first
+    /// that this one is about to answer it, so that the fence of its tester cannot too.
+    async fn note_fresh(&self, h: &dyn Hub, m: &Message, old: &Value) -> Result<()> {
+        loop {
+            let mut d = get(h, field(old, "id")?).await?;
+            let replaced = &d.value["replaced"];
+            let now = replaced["by"].as_str().unwrap_or("another");
+            ensure!(
+                replaced.is_null() || replaced["override"] == m.env.id,
+                "already replaced by {now}; name that build, and see `hgl-ai build status {now}`"
+            );
+            if !replaced.is_null() || d.value["freshening"] == m.env.id {
+                return Ok(());
+            }
+            // In the place of one that stopped before it replaced the work.
+            d.value["freshening"] = m.env.id.clone().into();
+            match h.doc_update(&d.name, d.value, d.revision).await {
+                Ok(_) => return Ok(()),
+                Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    /// The rebuild that the fence of the placed Ready `id` has linked. Without one the record
+    /// gets a new revision. A fence that read the former one looks again, and finds that the
+    /// work is replaced.
+    async fn linked_or_kept(&self, h: &dyn Hub, id: &str) -> Result<Option<String>> {
+        loop {
+            let d = get(h, id).await?;
+            if let Some(by) = rebuild::rebuild_of(&d.value) {
+                return Ok(Some(by.to_owned()));
+            }
+            match h.doc_update(&d.name, d.value, d.revision).await {
+                Ok(_) => return Ok(None),
+                Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
     /// After `fresh` of `old`: ask again for each other request whose answer was the result
     /// that is now replaced, where its asker has asked nothing since (hgl-ai#3847). Each
@@ -2380,12 +2623,20 @@ impl Worker {
             work(r) == work(old) && r["id"] != old["id"] && judged(r) && r["gone"] != true
         }) {
             let id = field(&r, "id")?;
+            // Its tester's fence has a rebuild under way, which uses no former result.
+            if r["ready_placement"].is_string()
+                && let Some(by) = self.linked_or_kept(h.as_ref(), id).await?
+            {
+                answers.push(by);
+                continue;
+            }
             if r["host"] != self.lane.cfg.host {
                 left.push(id.to_owned());
                 continue;
             }
             let by = next(&r);
-            match self.again_as(h.clone(), m, &r, "again", by.clone()).await {
+            let again = self.again_as(h.clone(), m, &r, "again", by.clone());
+            match again.await {
                 Ok(_) => answers.push(by),
                 Err(error) => {
                     tracing::warn!(%id, %error, "a build is not answered again");
@@ -2512,6 +2763,9 @@ impl Worker {
                 let id = field(&m.body, "id")?;
                 let mut r = self.initial(h.as_ref(), id, json!({"request":m.to_json()}));
                 if h.host().is_some() {
+                    if let Some(reply) = self.accept_ready(h.as_ref(), m, None).await? {
+                        return Ok(reply);
+                    }
                     if h.doc_get(&key(id)).await?.is_some() {
                         return self.submit(h, r).await;
                     }
@@ -2530,8 +2784,21 @@ impl Worker {
             }
             "req.builder.again" => {
                 let doc = get(h.as_ref(), field(&m.body, "id")?).await?;
-                if !self.placed_anew(h.as_ref(), &doc.value).await? {
-                    self.owner_here(h.as_ref(), m).await?;
+                // The kit gives a request again with a later time where no answer came back.
+                let first = match h.host().is_some() && doc.value["purpose"] == "ready" {
+                    true => Some(as_first_asked(h.as_ref(), m, None).await?),
+                    false => None,
+                };
+                let m = first.as_ref().unwrap_or(m);
+                let fenced = doc.value["replaced"]["ready_run"].is_string();
+                if !fenced {
+                    let old = &doc.value;
+                    if let Some(reply) = self.accept_ready(h.as_ref(), m, Some(old)).await? {
+                        return Ok(reply);
+                    }
+                    if !self.placed_anew(h.as_ref(), old).await? {
+                        self.owner_here(h.as_ref(), m).await?;
+                    }
                 }
                 self.again(h, m, &doc.value, "again").await
             }
@@ -2555,31 +2822,51 @@ impl Worker {
             let repo = change.repo.as_deref().context("no repository")?;
             let issue = change.issue.or(change.pr).context("no landing task")?;
             let mut artifacts = landing::artifacts(m)?;
-            let builds: Value = artifacts.iter().map(|a| a.id.clone()).collect();
             if h.host().is_some() {
                 // Register all producers before their release, in either delivery order.
                 artifacts.sort_by_key(|a| a.unit == "release");
             }
-            for landing::Artifact { id, asked, .. } in artifacts {
+            let (mut builds, mut instead) = (Vec::new(), json!({}));
+            for mut artifact in artifacts {
                 if h.host().is_some() {
-                    self.place_artifact(h.clone(), &id, issue, asked, m.place.seq)
-                        .await?;
+                    // An ID that is held for another build stays that one's, so another
+                    // delivery comes to the same one again.
+                    let mut taken = Vec::new();
+                    for n in 1.. {
+                        let (id, asked) = (artifact.id.clone(), artifact.asked.clone());
+                        let placed = self.place_artifact(h.clone(), &id, issue, asked, m.place.seq);
+                        match placed.await {
+                            Err(error) if error.is::<IdTaken>() => {
+                                taken.push(id);
+                                artifact.renumber(m, n);
+                            }
+                            done => {
+                                done?;
+                                break;
+                            }
+                        }
+                    }
+                    for id in taken {
+                        instead[id] = artifact.id.clone().into();
+                    }
                 } else {
-                    let mut r = self.initial(h.as_ref(), &id, asked);
+                    let mut r = self.initial(h.as_ref(), &artifact.id, artifact.asked);
                     r["landing"] = issue.into();
                     r["landing_seq"] = m.place.seq.into();
                     self.submit(h.clone(), r).await?;
                 }
+                builds.push(artifact.id);
             }
-            self.record_landing(h.as_ref(), repo, issue, json!({"builds":builds}))
-                .await?;
+            let part = json!({"builds":builds,"instead":instead});
+            self.record_landing(h.as_ref(), repo, issue, part).await?;
         } else if b["state"] == "applied"
             && matches!(b["action"].as_str(), Some("landed" | "closed"))
         {
             let task = m.env.about.as_ref().context("no task")?;
             let repo = task.repo.as_deref().context("missing repo")?;
             let issue = task.issue.context("no issue")?;
-            let end = finished::ended(h.as_ref(), m, repo, issue).await?;
+            let mut end = finished::ended(h.as_ref(), m, repo, issue).await?;
+            end["ended_seq"] = m.place.seq.into();
             self.record_landing(h.as_ref(), repo, issue, end).await?;
         }
         Ok(())
@@ -2632,9 +2919,13 @@ impl Worker {
             }
             way => {
                 let id = field(item, "id")?;
-                if way == "end"
-                    && h.doc_get(&key(id)).await?.is_none()
-                    && let Some(ended) = self.end_claim(&h, id).await?
+                let unclaimed = way == "end" && h.doc_get(&key(id)).await?.is_none();
+                let ended = match unclaimed {
+                    true => self.end_claim(&h, id).await?,
+                    false if way == "end" => self.end_accepted(h.as_ref(), id).await?,
+                    false => None,
+                };
+                if let Some(ended) = ended
                     && !pending(&ended.value)
                 {
                     // Its builder may have built it meanwhile.

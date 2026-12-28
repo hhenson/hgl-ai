@@ -426,6 +426,7 @@ async fn an_unfinished_end_is_settled_before_those_of_later_lives() {
         }
         if state == "waiting_for_salvage" {
             let mut all = old.clone();
+            all["ended_seq"] = third.place.seq.into();
             all["next"] = json!({"ended":true,"builds":[id],"end":{"place":99,"evt":evt}});
             assert_eq!(journal(h).await, all);
             assert!(site.worker.finish_salvage(h, "demo", 12).await.unwrap());
@@ -534,9 +535,11 @@ fn a_late_end_keeps_its_builds_and_lowers_no_later_one() {
     assert_eq!(of(&row), (json!(80), json!(["a"])));
     assert_eq!(of(&row["next"]), (json!(99), json!(["b"])));
     row["done"] = true.into();
+    row["ended_seq"] = 150.into();
     assert!(landing::follow(&mut row));
     assert_eq!(of(&row), (json!(99), json!(["b"])));
     assert_eq!(row["past"]["place"], 80);
+    assert_eq!(row["ended_seq"], 150);
 }
 
 /// The operator's word on an earlier life can come after the task was opened again.
@@ -696,6 +699,33 @@ async fn an_end_by_a_landing_names_its_builds_before_the_landing_is_handled() {
     site.worker.handle(site.h.clone(), &end).await.unwrap();
     assert_eq!(journal(h).await["builds"], json!([id]));
     assert!(removed(&script).is_empty());
+}
+
+/// Another build can have the ID of a landed artifact, which then gets the next one. The
+/// cleanup waits for that one, whichever of the two events comes first.
+#[tokio::test(start_paused = true)]
+async fn a_cleanup_waits_for_the_artifact_under_the_id_that_it_got() {
+    for decision_first in [true, false] {
+        let (memory, _, site, script) = site().await;
+        let h = site.h.as_ref();
+        let (event, id) = landing();
+        let landed = inject(&memory, &event);
+        let end = inject(&memory, &decision(12, "landed", landed.place.seq));
+        if decision_first {
+            site.worker.handle(site.h.clone(), &end).await.unwrap();
+            assert_eq!(journal(h).await["builds"], json!([id]));
+        }
+        built(h, &id, 0, "pass").await;
+        site.worker.handle(site.h.clone(), &landed).await.unwrap();
+        site.worker.handle(site.h.clone(), &end).await.unwrap();
+        let second = next_id(&landed, "demo-linux-x86_64-1");
+        let row = journal(h).await;
+        assert_eq!(row["builds"], json!([second]), "{decision_first}");
+        assert_eq!(row["ended_seq"], end.place.seq);
+        assert!(row["next"].is_null() && row["instead"].is_null(), "{row}");
+        assert!(removed(&script).is_empty());
+        assert_eq!(get(h, &second).await.unwrap().value["landing"], 12);
+    }
 }
 
 #[tokio::test(start_paused = true)]

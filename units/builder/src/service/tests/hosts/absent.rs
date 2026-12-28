@@ -69,7 +69,7 @@ fn has(worker: &Worker, id: &str) -> bool {
     worker.active.lock().unwrap().contains_key(id)
 }
 
-fn events(memory: &MemoryHub, kind: &str) -> Vec<Value> {
+pub(super) fn events(memory: &MemoryHub, kind: &str) -> Vec<Value> {
     let stored = memory.stored().into_iter().map(|m| m.decode().unwrap());
     stored
         .filter(|m| m.env.kind == kind)
@@ -639,7 +639,8 @@ async fn waits_that_change_right_after_the_withdrawal_leave_no_gap() {
         let site = Site::new(&memory, LINUX).await;
         let worker = &site.worker;
         let peer = memory.connect("builder.host-b");
-        let beats = worker.beats(site.h.as_ref());
+        // This task never yields to the runtime, which would hold up the beats then.
+        let beats = tokio::task::unconstrained(worker.beats(site.h.as_ref()));
         tokio::pin!(beats);
         worker.admit();
         assert!(beats.as_mut().now_or_never().is_none());

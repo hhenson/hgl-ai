@@ -22,9 +22,23 @@ pub(crate) struct Faulty {
     hub: Bus,
     pick: Box<Pick>,
     clock: Option<Arc<dyn Clock>>,
+    turn: bool,
 }
 
 impl Faulty {
+    /// The relay of a turn, which gives only the documents that `public` takes.
+    pub(crate) fn in_turn(hub: &Bus, public: fn(&str) -> bool) -> Bus {
+        Arc::new(Self {
+            hub: hub.clone(),
+            pick: Box::new(move |_, name, _| match public(name) {
+                true => Fault::No,
+                false => Fault::Invalid,
+            }),
+            clock: None,
+            turn: true,
+        })
+    }
+
     /// `pick` gets the operation, its document, subject or request ID, and the value
     /// being written when available.
     pub(crate) fn picked(
@@ -35,6 +49,7 @@ impl Faulty {
             hub: hub.clone(),
             pick: Box::new(pick),
             clock: None,
+            turn: false,
         })
     }
 
@@ -43,6 +58,7 @@ impl Faulty {
             hub: hub.clone(),
             pick: Box::new(|_, _, _| Fault::No),
             clock: Some(clock),
+            turn: false,
         })
     }
 
@@ -91,7 +107,10 @@ fn away(call: &str, name: &str) -> HubError {
 #[async_trait]
 impl Hub for Faulty {
     fn identity(&self) -> &str {
-        self.hub.identity()
+        match self.turn {
+            true => hgl_ai_kit::hub::relay::IDENTITY,
+            false => self.hub.identity(),
+        }
     }
     fn host(&self) -> Option<&str> {
         self.hub.host()

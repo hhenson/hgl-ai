@@ -9,7 +9,8 @@
 # request of each question about one; `moves` leaves the next of those without an answer;
 # `ahead` keeps each move of the staged bases and their fence, and each line of `no-ahead`
 # refuses one push of a base; while `no-drop` is there, none is deleted;
-# `on-identity` is run at each question that is about none, before its answer.
+# `on-identity` is run at each question that is about none, before its answer;
+# `unit-trains` says `on` or `off` as the forge's own list of unit trains would for this repository.
 here=$(dirname "$0")
 zero=0000000000000000000000000000000000000000
 id=$(cat "$here/id")
@@ -123,6 +124,13 @@ if [ -e "$here/refuse" ]; then
 fi
 by=$(field by)
 case $by in rules | override) ;; *) refuse "neither by the rules nor an override" ;; esac
+if [ -e "$here/unit-trains" ] && [ "$by" = rules ]; then
+  case $(cat "$here/unit-trains")$version in
+    on4 | off1 | off2) ;;
+    on*) refuse "unit train evidence is required" ;;
+    *) refuse "unit train admission is not enabled" ;;
+  esac
+fi
 [ "$(field base)" = "$main_old" ] || refuse "main is not at the attempt's base"
 if [ "$version" != 1 ]; then
   [ "$count" = 2 ] && [ "$by" = rules ] || refuse "expected one rules push"

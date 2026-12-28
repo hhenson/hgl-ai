@@ -51,10 +51,6 @@ fn closes(m: &Message, repo: &str, issue: u64) -> bool {
         && m.env.about.as_ref().and_then(|a| a.repo.as_deref()) == Some(repo)
 }
 
-fn ids(m: &Message) -> Result<Value> {
-    Ok(landing::artifacts(m)?.into_iter().map(|a| a.id).collect())
-}
-
 /// The event at `seq`. `None` also where this unit does not read its kind.
 async fn event(h: &dyn Hub, seq: u64) -> Result<Option<Message>> {
     match h.read_at(&Place::new(EVENTS, seq)).await {
@@ -99,7 +95,7 @@ pub(super) async fn ended(h: &dyn Hub, m: &Message, repo: &str, issue: u64) -> R
     let shown = if closed {
         cause.filter(|c| closes(c, repo, issue))
     } else if let Some(landing) = cause.as_ref().filter(landing) {
-        part["builds"] = ids(landing)?;
+        part["builds"] = landing::artifact_ids(h, landing).await?;
         cause
     } else {
         None
@@ -389,7 +385,7 @@ impl Worker {
             let Some(landing) = landing else {
                 return Ok(None);
             };
-            search.landed = Some(ids(&landing)?);
+            search.landed = Some(landing::artifact_ids(h, &landing).await?);
         }
         Ok(Some(search))
     }
