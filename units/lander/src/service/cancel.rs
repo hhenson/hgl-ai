@@ -477,18 +477,15 @@ impl Work {
 }
 
 /// Whether the builder gave this ID to other work, so that no request of these jobs can run
-/// under it. `asked` is in the first write of a record and never changes. One that does not
-/// say whose it is proves nothing.
+/// under it. `asked` is in the first write of a record and never changes. One that is not
+/// whole proves nothing.
 fn foreign(build: &Value, id: &str, jobs: &TrainJobs) -> bool {
-    let asked = |by: &Value| by.as_str().filter(|by| !by.is_empty()).map(str::to_owned);
-    let request = asked(&build["asked"]["request"]["env"]["id"]);
-    let event = asked(&build["asked"]["event"]["id"]);
+    let asked = &build["asked"];
     build["id"] == id
-        && match (request, event) {
-            (Some(request), None) => !jobs.contains_key(&request),
-            (None, Some(_)) => true,
-            _ => false,
-        }
+        && schema::build_asked(asked)
+        && asked["request"]["env"]["id"]
+            .as_str()
+            .is_none_or(|request| !jobs.contains_key(request))
 }
 
 #[cfg(test)]
