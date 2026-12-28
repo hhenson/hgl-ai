@@ -611,6 +611,17 @@ impl Gate {
         self
     }
 
+    /// A second guard of the login, for another model.
+    fn beside(mut self, change: impl FnOnce(&mut Value)) -> Self {
+        let guards = &mut self.state.rules["usage_dispatch"]["guards"];
+        let mut guard = guards["impl"].clone();
+        guard["model"] = json!("haiku");
+        change(&mut guard);
+        // It comes before the first one in the order of the names.
+        guards["desk"] = guard;
+        self
+    }
+
     fn bar_at(&self, now: &str) -> Option<Bar> {
         let now = parse_stamp(now).unwrap();
         self.state.barred(&self.cfg, &self.task, now)
@@ -705,6 +716,22 @@ fn figures_that_are_too_old_or_of_later_than_now_allow_nothing() {
     let c = new().guard(|g| g["max_age_s"] = json!(600));
     assert_eq!(c.bar_at("20261218T163000Z"), None);
     stale(&c, "20261218T163001Z");
+    // Another model's guard says so only for a model that has none of its own,
+    // and only with a limit of all models.
+    let c = new().guard(|g| {
+        g["model"] = json!("haiku");
+        g["max_age_s"] = json!(600);
+    });
+    assert_eq!(c.bar_at("20261218T163000Z"), None);
+    stale(&c, "20261218T163001Z");
+    let c = new().guard(|g| {
+        g["model"] = json!("haiku");
+        g["max_age_s"] = json!(600);
+        g["limits"][0]["scope"] = json!("haiku");
+    });
+    assert_eq!(c.bar_at("20261218T163001Z"), None);
+    let c = new().guard(|_| {}).beside(|g| g["max_age_s"] = json!(600));
+    assert_eq!(c.bar_at("20261218T163001Z"), None);
 }
 
 #[test]
@@ -753,7 +780,23 @@ fn a_guards_stop_holds_and_an_owners_waiver_sets_aside_the_stop_alone() {
     used(90.0)
         .guard(|_| {})
         .spent("all 5h is 90% used, and 90% is the most");
-    used(90.0).guard(|g| g["model"] = json!("haiku")).allows();
+    // A stop of all models holds for each one of the login, a narrower one for
+    // the guard's own alone.
+    let haiku = |g: &mut Value| g["model"] = json!("haiku");
+    let bound = |mut c: Gate, model: &str| {
+        c.cfg.binding["model"] = json!(model);
+        c
+    };
+    for model in ["opus", "haiku"] {
+        bound(used(89.0).guard(haiku), model).allows();
+        bound(used(90.0).guard(haiku), model).spent("all 5h is 90% used, and 90% is the most");
+    }
+    used(90.0)
+        .guard(|g| {
+            haiku(g);
+            g["limits"][0]["scope"] = json!("haiku");
+        })
+        .allows();
     let mut other = used(90.0).guard(|_| {});
     other.state.rules["usage_dispatch"]["guards"]["impl"]["profile"] = json!("other");
     other.allows();
@@ -775,6 +818,29 @@ fn a_guards_stop_holds_and_an_owners_waiver_sets_aside_the_stop_alone() {
     assert_eq!(resets(90.0, 85.0), parse_stamp("20261218T180000Z"));
     assert_eq!(resets(100.0, 100.0), parse_stamp("20261218T180000Z"));
     assert_eq!(resets(84.0, 85.0), None);
+    // One reading and the guard of haiku, for the binding of each model.
+    let resets_of = |model: &str, scope: &str| {
+        let c = used(90.0)
+            .found(|f| {
+                f["buckets"][0]["scope"] = json!(scope);
+                f["buckets"][0]["resets_at"] = json!("20261218T180000Z");
+            })
+            .guard(|g| {
+                haiku(g);
+                g["limits"][0]["scope"] = json!(scope);
+            });
+        let c = bound(c, model);
+        let now = parse_stamp(NOW).unwrap();
+        let state = &c.state;
+        state
+            .logins
+            .resets("main", &c.cfg.binding, &state.rules, now)
+    };
+    for model in ["opus", "haiku"] {
+        assert_eq!(resets_of(model, "all"), parse_stamp("20261218T180000Z"));
+    }
+    assert_eq!(resets_of("haiku", "haiku"), parse_stamp("20261218T180000Z"));
+    assert_eq!(resets_of("opus", "haiku"), None);
 
     let waiver = |issue: u64, account: &str| json!([{"task":{"repo":"Demo","issue":issue},"account":account,"owner_comment":1}]);
     let waived = |pct, w: Value| used(pct).guard(|g| g["waivers"] = w);
@@ -782,6 +848,43 @@ fn a_guards_stop_holds_and_an_owners_waiver_sets_aside_the_stop_alone() {
     waived(95.0, waiver(13, FIRST)).spent("95% used");
     waived(95.0, waiver(12, "0123456789ab")).spent("95% used");
     waived(100.0, waiver(12, FIRST)).spent("100% used");
+
+    // The waiver of the model's own guard holds against another one's stop too,
+    // and that of another model's guard does nothing for this model.
+    // The reading is below the own stop, so the other one alone holds the model.
+    let two = |pct: f64, waivers: Value| {
+        used(pct)
+            .guard(|g| {
+                g["limits"][0]["stop_at_pct"] = json!(97);
+                g["waivers"] = waivers;
+            })
+            .beside(|g| {
+                g["limits"][0]["stop_at_pct"] = json!(90);
+                g["waivers"] = json!([]);
+            })
+    };
+    two(89.0, json!([])).allows();
+    two(95.0, json!([])).spent("95% used, and 90% is the most");
+    two(95.0, waiver(13, FIRST)).spent("95% used, and 90% is the most");
+    two(95.0, waiver(12, FIRST)).allows();
+    // It sets aside neither a spent window, nor exhaustion, nor the age.
+    two(100.0, waiver(12, FIRST)).spent("100% used");
+    two(95.0, waiver(12, FIRST))
+        .found(|f| {
+            f["exhaustion"] = json!([{"scope":"all","window":"week","observed_at":OLD,
+                "resets_at":"20261219T000000Z"}]);
+        })
+        .spent("all is spent until 20261219T000000Z");
+    match two(95.0, waiver(12, FIRST)).bar_at("20261218T172001Z") {
+        Some(Bar::Not(why)) => assert!(why.contains("are stale")),
+        other => panic!("{other:?}"),
+    }
+    used(95.0)
+        .guard(|g| {
+            haiku(g);
+            g["waivers"] = waiver(12, FIRST);
+        })
+        .spent("95% used");
 }
 
 /// A command that failed leaves the figures as they are, which only get older.

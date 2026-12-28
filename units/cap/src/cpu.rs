@@ -39,12 +39,13 @@ fn stands_alone(parent: &str, has: impl Fn(&str) -> bool) -> bool {
 pub(crate) struct AuthorSlice {
     name: String,
     file: Option<PathBuf>,
-    /// What this cap last asked for, where the slice's own weight cannot be read.
-    asked: Option<u32>,
+    /// What this cap gave the slice last, once that is known to have worked. It counts where
+    /// the slice's own weight cannot be read.
+    given: Option<u32>,
     /// When to look again, counted from the start of the command.
     next: Duration,
-    /// The last look's `systemctl`, which nothing waits for.
-    helper: Option<Child>,
+    /// The `systemctl` of the last look, which nothing waits for, and its weight.
+    helper: Option<(Child, u32)>,
 }
 
 impl AuthorSlice {
@@ -58,7 +59,7 @@ impl AuthorSlice {
         let mut new = Self::new(name, file);
         match author_cpu_weight(new.file.as_deref()) {
             Ok(weight) if crate::run_quiet(&mut give(name, weight), SYSTEMCTL_WAIT) => {
-                new.asked = Some(weight);
+                new.given = Some(weight);
             }
             Ok(_) => eprintln!("{PREFIX}: could not set the CPU weight of {name}"),
             Err(why) => {
@@ -73,7 +74,7 @@ impl AuthorSlice {
         Self {
             name: name.to_owned(),
             file,
-            asked: None,
+            given: None,
             next: RECHECK,
             helper: None,
         }
@@ -89,35 +90,56 @@ impl AuthorSlice {
     pub fn recheck(&mut self, elapsed: Duration, group: Option<&Path>) {
         let name = self.name.clone();
         let shared = || author_weight(&name, group?);
+        self.look(elapsed, shared, |weight| give(&name, weight));
+    }
+
+    /// Start the helper that `give` makes, where the slice needs another weight.
+    fn look(
+        &mut self,
+        elapsed: Duration,
+        shared: impl FnOnce() -> Option<u32>,
+        give: impl FnOnce(u32) -> Command,
+    ) {
+        self.settle();
         if let Some(weight) = self.due(elapsed, shared) {
-            self.ask(&mut give(&name, weight));
+            let helper = give(weight).spawn();
+            self.helper = helper.ok().map(|helper| (helper, weight));
         }
     }
 
-    /// The weight to give now: the setting, where the slice's own, `shared`, is another.
+    /// Take the status of a helper that has ended. The supervisor reaps orphans too: where it
+    /// was first, nothing shows that the helper worked.
+    fn settle(&mut self) {
+        let Some((helper, weight)) = &mut self.helper else {
+            return;
+        };
+        let worked = match helper.try_wait() {
+            Ok(None) => return,
+            Ok(Some(status)) => status.success(),
+            Err(_) => false,
+        };
+        self.given = worked.then_some(*weight);
+        self.helper = None;
+    }
+
+    /// The weight to give now: the setting, where the slice's own, `shared`, is another. Each
+    /// look first ends a helper that still runs, so that none brings an old weight later.
     fn due(&mut self, elapsed: Duration, shared: impl FnOnce() -> Option<u32>) -> Option<u32> {
         if elapsed < self.next {
             return None;
         }
         self.next = elapsed + RECHECK;
+        if let Some((mut late, _)) = self.helper.take() {
+            // It runs, or `settle` had taken it: its number is still its own.
+            let _ = late.kill();
+        }
         let weight = author_cpu_weight(self.file.as_deref()).ok()?;
-        if shared().or(self.asked) == Some(weight) {
+        if shared().or(self.given) == Some(weight) {
             return None;
         }
-        self.asked = Some(weight);
+        // Until the helper is known to have worked, the slice may have either.
+        self.given = None;
         Some(weight)
-    }
-
-    /// Start a helper, and end the last one if it still runs. The next look sees what became
-    /// of it. The supervisor reaps both with the orphans that it adopts, so a status that is
-    /// gone says only that the helper has ended.
-    fn ask(&mut self, helper: &mut Command) {
-        if let Some(mut last) = self.helper.take()
-            && matches!(last.try_wait(), Ok(None))
-        {
-            let _ = last.kill();
-        }
-        self.helper = helper.spawn().ok();
     }
 }
 
@@ -200,8 +222,11 @@ mod tests {
         assert_eq!(at(61, Some(40)), Some(60));
         assert_eq!(at(90, Some(40)), None);
         assert_eq!(at(91, Some(60)), None);
-        // An unknown weight is taken for what this cap asked for.
-        assert_eq!(at(121, None), None);
+        // An unknown weight is given again until that is known to have worked.
+        assert_eq!(at(121, None), Some(60));
+        assert_eq!(at(151, None), Some(60));
+        slice.given = Some(60);
+        assert_eq!(slice.due(Duration::from_secs(181), || None), None);
     }
 
     #[test]
@@ -226,7 +251,7 @@ mod tests {
         set("0");
         assert_eq!(look(&mut late, 1), 60);
         assert_eq!(look(&mut old, 2), 60);
-        // It gives another one and ends; the older cap has asked for 60 before.
+        // It gives another one and ends; the older cap has given 60 before.
         set("25");
         assert_eq!(look(&mut late, 2), 25);
         set("60");

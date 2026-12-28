@@ -1856,15 +1856,16 @@ impl CapChild {
             } else if let Some(status) = self.child.try_wait()? {
                 break status;
             }
+            // Before the orphans are reaped: it wants the status of its own helper.
+            if let Some(author) = &mut self.author {
+                author.recheck(self.started.elapsed(), scope_cg.as_deref());
+            }
             #[cfg(target_os = "linux")]
             if self.subreaper {
                 reap_adopted(me)?;
             }
             let now = Instant::now();
             let elapsed = now - self.started;
-            if let Some(author) = &mut self.author {
-                author.recheck(elapsed, scope_cg.as_deref());
-            }
             let mut signal = |sig, spare| {
                 unproven = signal_tree(
                     me,
