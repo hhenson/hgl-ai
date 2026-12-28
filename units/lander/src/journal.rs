@@ -791,6 +791,49 @@ struct Refusal {
     body: Value,
 }
 
+/// A gate request, saved before it leaves (hgl-ai#5798). It stays when its entry leaves: the
+/// builder can still be admitting it, and then only this names the build that a new head
+/// or a failed sibling has to stop.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SentGate {
+    pub build: String,
+    /// The ID of the gate request, not of the ask.
+    pub request: String,
+    pub pr: u64,
+    pub head: String,
+    /// The main or the staged merge that it names.
+    pub base: String,
+    /// The life that it names, as its ID binds that too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub life: Option<u64>,
+}
+
+impl SentGate {
+    pub(crate) fn of(ask: &LandAsk, request: &Draft) -> Result<Self> {
+        let text = |key: &str| {
+            let text = request.body[key].as_str().map(str::to_owned);
+            text.with_context(|| format!("a gate request without {key}"))
+        };
+        Ok(Self {
+            build: text("id")?,
+            request: request.id.clone().context("missing gate ID")?,
+            pr: ask.pr,
+            head: ask.head.clone(),
+            base: text("base")?,
+            life: request.body["life"].as_u64(),
+        })
+    }
+
+    fn is_sound(&self) -> bool {
+        crate::builds::valid_id(&self.build)
+            && self.pr > 0
+            && self.life != Some(0)
+            && [&self.head, &self.base]
+                .iter()
+                .all(|sha| crate::git::full_head(sha))
+    }
+}
+
 /// All that one fenced write replaces.
 #[derive(Clone)]
 struct Kept {
@@ -804,6 +847,8 @@ struct Kept {
     counted: Counted,
     /// The gates of the open asks.
     gates: Vec<AskedOn>,
+    /// The gate requests whose builds may not be recorded yet, also of entries that left.
+    sent: Vec<SentGate>,
     /// Open requests in the order first admitted to the train. This grants
     /// no standing: every look proves each member again.
     train: Vec<Admission>,
@@ -832,6 +877,7 @@ impl Kept {
             refusal: None,
             counted: Counted::default(),
             gates: Vec::new(),
+            sent: Vec::new(),
             train: Vec::new(),
             train_place: false,
             train_gate: None,
@@ -869,6 +915,9 @@ impl Kept {
         }
         if !self.gates.is_empty() {
             value["gates"] = json!(self.gates);
+        }
+        if !self.sent.is_empty() {
+            value["sent"] = json!(self.sent);
         }
         if !self.train.is_empty() {
             value["train"] = json!(self.train);
@@ -1505,6 +1554,12 @@ impl Journal {
                 .into_iter()
                 .collect(),
         };
+        let sent: Vec<SentGate> = part(value, "sent")?.unwrap_or_default();
+        let sound = match sent.iter().all(SentGate::is_sound) {
+            true => Ok(()),
+            false => Err(anyhow::anyhow!("a row is not valid")),
+        };
+        in_part("sent", sound)?;
         let untold: Option<String> = part(value, "untold")?;
         let pending = queue.dropping().map(|ask| &ask.request);
         let named = match untold.is_none() || untold.as_ref() == pending {
@@ -1521,6 +1576,7 @@ impl Journal {
             refusal,
             counted: part(value, "counted")?.unwrap_or_default(),
             gates: part(value, "gates")?.unwrap_or_default(),
+            sent,
             train: part(value, "train")?.unwrap_or_default(),
             // Damage can drop the mark alone. The gate still owns its place.
             train_place: part(value, "train_place")?.unwrap_or(false) || train_gate.is_some(),
@@ -2021,6 +2077,10 @@ impl Journal {
         &self.kept.gates
     }
 
+    pub(crate) fn sent(&self) -> &[SentGate] {
+        &self.kept.sent
+    }
+
     pub(crate) fn train(&self) -> &[Admission] {
         &self.kept.train
     }
@@ -2148,6 +2208,17 @@ impl Journal {
     /// Like [Self::ask_gates], promoting any matching `pending` row on the same `main` to
     /// live in place so a request claimed before a timeout keeps its original dispatch order.
     pub async fn promote_gates(&mut self, gates: Vec<AskedOn>) -> Result<()> {
+        self.send_gates(gates, Vec::new(), &BTreeSet::new()).await
+    }
+
+    /// [Self::promote_gates], with the requests that are to leave now. `over`: the builds of
+    /// earlier ones that need no row any more. That alone is worth no write.
+    pub(crate) async fn send_gates(
+        &mut self,
+        gates: Vec<AskedOn>,
+        sent: Vec<SentGate>,
+        over: &BTreeSet<String>,
+    ) -> Result<()> {
         let mut kept = self.kept.clone();
         for new in gates {
             let of = |old: &AskedOn| old.is_of(&new.request, &new.unit, &new.platform);
@@ -2172,9 +2243,15 @@ impl Journal {
                 None => kept.gates.push(new),
             }
         }
-        if kept.gates == self.kept.gates {
+        for new in sent {
+            if !kept.sent.contains(&new) {
+                kept.sent.push(new);
+            }
+        }
+        if kept.gates == self.kept.gates && kept.sent == self.kept.sent {
             return Ok(());
         }
+        kept.sent.retain(|row| !over.contains(&row.build));
         self.save(kept).await
     }
 

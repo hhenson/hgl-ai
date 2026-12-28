@@ -247,6 +247,17 @@ impl Hub for Standby {
     async fn stream_state(&self, of: &str) -> Result<hgl_ai_kit::StreamState> {
         self.hub.stream_state(of).await
     }
+    async fn events_tail(&self) -> Result<Place> {
+        self.hub.events_tail().await
+    }
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+    ) -> Result<hgl_ai_kit::EventStep> {
+        self.hub.event_next(filters, after, through).await
+    }
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
         self.hub.settled(identity, durable, place).await
     }

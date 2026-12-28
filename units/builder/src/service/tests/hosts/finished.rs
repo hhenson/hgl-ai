@@ -60,9 +60,26 @@ fn decision(issue: u64, action: &str, trigger: u64) -> Value {
     event("evt.coordinator.decision", &id, about, body)
 }
 
-fn closure(issue: u64) -> Value {
-    let body = json!({"kind":"issue-closed","number":issue,"closed_at":"2026-12-18T17:20:01Z"});
-    event("evt.forge.issue", "closure", json!({"repo":"demo"}), body)
+fn stamp(at: hgl_ai_kit::Time) -> String {
+    at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+fn issue_event(kind: &str, issue: u64, closed_at: &str) -> Value {
+    let mut body = json!({"kind":kind,"number":issue});
+    if kind == "issue-closed" {
+        body["closed_at"] = closed_at.into();
+    }
+    let id = format!("{kind}-{issue}-{closed_at}").replace(':', "");
+    event("evt.forge.issue", &id, json!({"repo":"demo"}), body)
+}
+
+/// The issue is closed now, with no landing: when, and the decision on it.
+fn close(memory: &MemoryHub, issue: u64) -> (String, Message) {
+    let at = stamp(memory.connect("state").clock().now());
+    let cause = inject(memory, &issue_event("issue-closed", issue, &at))
+        .place
+        .seq;
+    (at, inject(memory, &decision(issue, "closed", cause)))
 }
 
 /// The landing of task 12 with one artifact, and its build.
@@ -95,12 +112,12 @@ fn fill(memory: &MemoryHub, seq: u64) {
     {}
 }
 
-/// The state unit's document of task 12, closed `ago` before now.
-async fn task(memory: &MemoryHub, ago: chrono::Duration, folded: u64, landed: Option<u64>) {
+/// The state unit's document of task 12, closed at `at`.
+async fn task(memory: &MemoryHub, at: &str, landed: Option<u64>) {
     let state = memory.connect("state");
-    let at = state.clock().now() - ago;
-    let mut doc = json!({"repo":"demo","issue":12,"folded":{"place":folded,"id":"closed"},
-        "closed_at":at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)});
+    // The last event is a later one of the task, such as a label.
+    let mut doc = json!({"repo":"demo","issue":12,"folded":{"place":900,"id":"label"},
+        "closed_at":at});
     if let Some(place) = landed {
         doc["landed"] = json!({"place":place});
     }
@@ -123,10 +140,12 @@ fn hours(n: i64) -> chrono::Duration {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_build_is_accepted_before_its_own_checkout_and_beside_a_cleanup() {
+async fn requests_are_answered_beside_a_cleanup_a_list_and_their_own_checkout() {
     let (memory, clock, site, script) = site().await;
+    let h = site.h.as_ref();
+    log_fixture(&site.worker.lane.cfg.root, h, b"abcdef").await;
     let ownership = site.worker.start(site.h.clone()).await.unwrap();
-    let service = site.serve().await;
+    let mut service = site.serve().await;
     let asker = memory.connect("bridge.host-a");
     let accepted = async |id: &str| {
         let mut ask = ready(id).id(id);
@@ -135,48 +154,67 @@ async fn a_build_is_accepted_before_its_own_checkout_and_beside_a_cleanup() {
         let answer = reply(asker.request(ask, until).await);
         assert_eq!(answer.body["state"], "accepted", "{}", answer.body);
     };
+    let tester = memory.connect("tester");
+    let piece = async |id: &str| {
+        let body = json!({"id":FIRST,"step":"artifacts/check/report","bytes":"0-3"});
+        let until = tester.clock().now() + chrono::Duration::seconds(60);
+        let ask = Draft::new("req.builder.artifact", body).id(id);
+        let answer = reply(tester.request(ask, until).await);
+        assert_eq!(answer.body["state"], "done", "{}", answer.body);
+        let data = answer.body["value"]["data"].as_str().unwrap();
+        assert_eq!(STANDARD.decode(data).unwrap(), b"rep");
+    };
 
-    // A cleanup is held, and an override of the same place comes before the build.
+    // A removal of tree's is held, and an override comes before the build. Tree can hold it
+    // up by the clone of the repository, so the place that it names is no matter.
     let (removes, removal) = hold(&script.remove);
     inject(&memory, &decision(13, "closed", 0));
     removes.await.unwrap();
     memory.only("req.builder.override", &["operator"]);
     let operator = memory.connect("operator");
     let until = operator.clock().now() + chrono::Duration::minutes(5);
-    let over = |place: &str| {
-        let body = json!({"way":"tree-remove","item":{"id":place,"host":LINUX},"reason":"a test"});
-        let id = place.replace('=', "-");
-        operator.request(Draft::new("req.builder.override", body).v(3).id(&id), until)
-    };
-    let same = reply(over("host-a=demo=13").await);
-    assert_eq!(same.body["state"], "refused", "{}", same.body);
-    assert!(same.body["reason"].as_str().unwrap().contains("under way"));
-    let other = reply(over("host-a=demo=14").await);
-    assert_eq!(other.body["state"], "done", "{}", other.body);
-
-    // The checkout of the build itself is held too.
-    let (makes, make) = hold(&script.make);
-    accepted(FIRST).await;
-    makes.await.unwrap();
-    assert_eq!(
-        get(site.h.as_ref(), FIRST).await.unwrap().value["published"],
-        Value::Null
+    let body = json!({"way":"tree-remove","item":{"id":"host-a=demo=14","host":LINUX},
+        "reason":"a test"});
+    let over = operator.request(
+        Draft::new("req.builder.override", body).v(3).id("over"),
+        until,
     );
-    make.send(()).unwrap();
+    let beside = async {
+        service
+            .wait(|s| s.deferred.contains(&"over".to_owned()))
+            .await;
+        piece("beside-a-removal").await;
 
-    assert_eq!(removed(&script), ["host-a=demo=14 --salvage"]);
-    removal.send(()).unwrap();
-    let done = |m: &MemoryHub| {
-        let mut writes = m.writes().into_iter();
-        writes.any(|w| w.name == "doc.builder.retire.host-a.demo.13" && w.value["done"] == true)
+        // The checkout of the build itself is held too.
+        let (makes, make) = hold(&script.make);
+        accepted(SECOND).await;
+        makes.await.unwrap();
+        let row = get(h, SECOND).await.unwrap().value;
+        assert!(row["published"].is_null(), "{row}");
+        make.send(()).unwrap();
+        assert!(removed(&script).is_empty());
+
+        removal.send(()).unwrap();
+        let told = |m: &MemoryHub| {
+            let mut writes = m.writes().into_iter();
+            writes.any(|w| w.name == "doc.builder.removal.over")
+        };
+        memory.until(told).await;
+        clock.advance(chrono::Duration::minutes(2));
     };
-    memory.until(done).await;
-    assert_eq!(removed(&script)[1..], ["host-a=demo=13 --life 0"]);
+    let (answer, ()) = tokio::join!(over, beside);
+    let answer = reply(answer);
+    assert_eq!(answer.body["state"], "done", "{}", answer.body);
+    assert_eq!(
+        removed(&script),
+        ["host-a=demo=13 --life 0", "host-a=demo=14 --salvage"]
+    );
 
     let (lists, list) = hold(&script.list);
     clock.advance(chrono::Duration::minutes(10));
     lists.await.unwrap();
-    accepted(SECOND).await;
+    piece("beside-a-list").await;
+    accepted(THIRD).await;
     list.send(()).unwrap();
     service.stop().await.unwrap();
     ownership.abort();
@@ -189,10 +227,12 @@ async fn the_place_of_a_task_that_is_closed_goes_without_an_event() {
     let mine = row(PLACE, 70);
     let other = row("host-b=demo=12", 70);
     let main = row("host-a=demo", Value::Null);
-    for (rows, ago, folded, goes) in [
+    let minutes = chrono::Duration::minutes;
+    for (rows, ago, place, goes) in [
         (json!([mine]), hours(1), 90, true),
+        (json!([mine]), hours(200), 90, true),
         // Its own events come first.
-        (json!([mine]), chrono::Duration::minutes(59), 90, false),
+        (json!([mine]), minutes(59), 90, false),
         // What was closed is an earlier life than the place's.
         (json!([mine]), hours(9), 69, false),
         (json!([row(PLACE, Value::Null)]), hours(9), 90, false),
@@ -201,44 +241,59 @@ async fn the_place_of_a_task_that_is_closed_goes_without_an_event() {
         (json!([main]), hours(9), 90, false),
     ] {
         let (memory, clock, site, script) = site().await;
-        clock.advance(hours(20));
         let h = site.h.as_ref();
-        fill(&memory, folded);
-        inject(&memory, &decision(12, "closed", 0));
+        fill(&memory, place);
+        clock.advance(hours(20));
+        let (at, _) = close(&memory, 12);
+        clock.advance(ago);
+        // What comes later does not hide the closure.
+        fill(&memory, 140);
+        inject(&memory, &issue_event("issue-labelled", 12, ""));
         listed(&script, rows.clone());
         site.worker.end_finished(h).await.unwrap();
         assert!(removed(&script).is_empty(), "no word of the task");
-        task(&memory, ago, folded, None).await;
+        task(&memory, &at, None).await;
         site.worker.end_finished(h).await.unwrap();
+        // The second tells tree that the lives up to the end are over.
         let expected: &[&str] = if goes {
-            &["host-a=demo=12 --life 70"]
+            &["host-a=demo=12 --life 70", "host-a=demo=12 --life 90"]
         } else {
             &[]
         };
-        assert_eq!(removed(&script), expected, "{rows} {ago} {folded}");
+        assert_eq!(removed(&script), expected, "{rows} {ago} {place}");
         assert_eq!(journal(h).await.is_null(), !goes);
     }
 }
 
-/// Places of an EVT that was made again start low: the closure at 60 is older than life 20.
+/// Places of an EVT that was made again start low: the end at 60 is older than life 20.
 #[tokio::test(start_paused = true)]
-async fn a_closure_from_before_the_event_stream_was_made_again_ends_no_place() {
+async fn an_end_of_the_event_stream_before_ends_no_life_of_this_one() {
     let (memory, clock, site, script) = site().await;
     let h = site.h.as_ref();
-    clock.advance(hours(20));
     fill(&memory, 60);
-    inject(&memory, &decision(12, "closed", 0));
-    task(&memory, hours(1), 60, None).await;
+    let (at, _) = close(&memory, 12);
+    task(&memory, &at, None).await;
     // Of the first EVT, and saved in the journal too.
     let end = json!({"place":60,"evt":crate::service::finished::made(h).await.unwrap()});
     memory.remake_stream("EVT");
     clock.advance(hours(9));
-    fill(&memory, 60);
-    inject(&memory, &decision(12, "closed", 0));
     listed(&script, json!([row(PLACE, 20)]));
-    built(h, FIRST, 20, "pass").await;
-    site.worker.end_finished(h).await.unwrap();
-    assert!(journal(h).await.is_null());
+    built(h, FIRST, 20, "queued").await;
+    // The decision comes now, and another event stands at the place that it names.
+    let now = stamp(clock_now(&memory));
+    for other in [
+        issue_event("issue-closed", 13, &now),
+        issue_event("issue-opened", 12, ""),
+    ] {
+        fill(&memory, 60);
+        inject(&memory, &other);
+        let late = inject(&memory, &decision(12, "closed", 60));
+        site.worker.handle(site.h.clone(), &late).await.unwrap();
+        site.worker.end_finished(h).await.unwrap();
+        assert_eq!(journal(h).await["unproven"], true);
+        memory.remake_stream("EVT");
+        clock.advance(hours(9));
+    }
     let part = json!({"ended":true,"builds":[],"end":end});
     site.worker
         .record_landing(h, "demo", 12, part)
@@ -246,13 +301,41 @@ async fn a_closure_from_before_the_event_stream_was_made_again_ends_no_place() {
         .unwrap();
     assert!(removed(&script).is_empty());
     assert_eq!(journal(h).await["unproven"], true);
-    assert!(get(h, FIRST).await.unwrap().value["gone"].is_null());
+    assert_eq!(get(h, FIRST).await.unwrap().value["status"], "queued");
 
     // Closed in this EVT as well: that ends it.
-    task(&memory, hours(1), 60, None).await;
+    fill(&memory, 60);
+    let (at, _) = close(&memory, 12);
+    clock.advance(hours(1));
+    task(&memory, &at, None).await;
     site.worker.end_finished(h).await.unwrap();
-    assert_eq!(removed(&script), ["host-a=demo=12 --life 20"]);
+    assert_eq!(
+        removed(&script),
+        ["host-a=demo=12 --life 20", "host-a=demo=12 --life 60"]
+    );
     assert_eq!(journal(h).await["done"], true);
+}
+
+fn clock_now(memory: &MemoryHub) -> hgl_ai_kit::Time {
+    memory.connect("state").clock().now()
+}
+
+/// EVT is made again, and a life of the new one takes the place, while tree lists.
+#[tokio::test(start_paused = true)]
+async fn an_end_is_compared_with_a_life_of_its_own_event_stream() {
+    let (memory, clock, site, script) = site().await;
+    let h = site.h.as_ref();
+    fill(&memory, 80);
+    let (_, end) = close(&memory, 12);
+    listed(&script, json!([row(PLACE, 20)]));
+    let hub = memory.clone();
+    *script.list.lock().unwrap() = Some(Box::new(move || {
+        clock.advance(hours(1));
+        hub.remake_stream("EVT");
+    }));
+    site.worker.handle(site.h.clone(), &end).await.unwrap();
+    assert!(removed(&script).is_empty());
+    assert_eq!(journal(h).await["unproven"], true);
 }
 
 /// The rules of a task's end hold: the builds of the landing are waited for, and without
@@ -261,65 +344,63 @@ async fn a_closure_from_before_the_event_stream_was_made_again_ends_no_place() {
 async fn a_finished_place_waits_for_the_builds_that_its_landing_names() {
     let (memory, clock, site, script) = site().await;
     let h = site.h.as_ref();
-    clock.advance(hours(20));
     listed(&script, json!([row(PLACE, 70)]));
     fill(&memory, 80);
     let (event, id) = landing();
-    inject(&memory, &event);
+    let landed = inject(&memory, &event);
     fill(&memory, 90);
-    inject(&memory, &closure(12));
+    let at = stamp(clock_now(&memory));
+    inject(&memory, &issue_event("issue-closed", 12, &at));
+    clock.advance(hours(2));
 
     // This host heard only that the task ended. One artifact has no claim yet.
     let half = json!({"ended":true});
     site.worker
-        .record_landing(h, "demo", 12, half.clone())
+        .record_landing(h, "demo", 12, half)
         .await
         .unwrap();
-    // Closed, with no word of a landing or that there was none.
-    task(&memory, hours(2), 90, None).await;
-    site.worker.end_finished(h).await.unwrap();
-    // Another event than the landing.
-    task(&memory, hours(2), 90, Some(79)).await;
-    site.worker.end_finished(h).await.unwrap();
-    assert!(journal(h).await["builds"].is_null());
-
-    task(&memory, hours(2), 90, Some(80)).await;
+    // Closed, with no word of a landing or that there was none, and by another event.
+    for place in [None, Some(79)] {
+        task(&memory, &at, place).await;
+        site.worker.end_finished(h).await.unwrap();
+        assert!(journal(h).await["builds"].is_null());
+    }
+    task(&memory, &at, Some(80)).await;
     site.worker.end_finished(h).await.unwrap();
     assert_eq!(journal(h).await["builds"], json!([id]));
     assert!(removed(&script).is_empty());
 
-    let asked = landing::artifacts(&landing_message(&event))
-        .unwrap()
-        .remove(0)
-        .asked;
-    let claim = json!({"host":MAC,"landing":12,"asked":asked});
-    h.doc_create(&landing::claim_doc(&id), claim).await.unwrap();
-    let mut artifact = json!({"id":id,"repo":"demo","unit":"demo","purpose":"artifact",
-        "host":MAC,"landing":12,"status":"running","asked":asked});
-    let revision = h.doc_create(&key(&id), artifact.clone()).await.unwrap();
+    artifact(h, &landed, &id, "pass").await;
     site.worker.resume_landings(h).await.unwrap();
-    assert!(removed(&script).is_empty());
-    artifact["status"] = "pass".into();
-    h.doc_update(&key(&id), artifact, revision).await.unwrap();
-    site.worker.resume_landings(h).await.unwrap();
-    assert_eq!(removed(&script), ["host-a=demo=12 --life 70"]);
+    assert_eq!(removed(&script)[0], "host-a=demo=12 --life 70");
     assert_eq!(journal(h).await["done"], true);
 }
 
-fn landing_message(event: &Value) -> Message {
-    let place = hgl_ai_kit::Place::new("EVT", 1);
-    Message::decode(event.to_string().as_bytes(), place).unwrap()
+/// The build of a landing's artifact, on another host.
+async fn artifact(h: &dyn Hub, landed: &Message, id: &str, status: &str) {
+    let asked = landing::artifacts(landed).unwrap().remove(0).asked;
+    let claim = json!({"host":MAC,"landing":12,"asked":asked});
+    h.doc_create(&landing::claim_doc(id), claim).await.unwrap();
+    let artifact = json!({"id":id,"repo":"demo","unit":"demo","purpose":"artifact",
+        "host":MAC,"landing":12,"status":status,"asked":asked});
+    h.doc_create(&key(id), artifact).await.unwrap();
 }
 
 /// Work of an earlier life that is under way or waits for the operator keeps its row.
 #[tokio::test(start_paused = true)]
-async fn an_unfinished_end_is_settled_before_that_of_a_later_life() {
+async fn an_unfinished_end_is_settled_before_those_of_later_lives() {
     for state in ["waiting_for_salvage", "salvaged"] {
         let (memory, clock, site, script) = site().await;
         let h = site.h.as_ref();
-        clock.advance(hours(20));
+        // Life 85 ends by a landing with an artifact, and life 95 without one.
+        fill(&memory, 90);
+        let (event, id) = landing();
+        let landed = inject(&memory, &event);
+        let second = inject(&memory, &decision(12, "landed", 90));
         fill(&memory, 99);
-        let last = inject(&memory, &decision(12, "closed", 0));
+        let (at, third) = close(&memory, 12);
+        clock.advance(hours(2));
+        task(&memory, &at, None).await;
         let evt = crate::service::finished::made(h).await.unwrap();
         built(h, FIRST, 70, "pass").await;
         built(h, SECOND, 95, "pass").await;
@@ -327,35 +408,44 @@ async fn an_unfinished_end_is_settled_before_that_of_a_later_life() {
         let old = json!({"repo":"demo","issue":12,"ended":true,"builds":[],(state):true,
             "end":{"place":80,"evt":evt}});
         h.doc_create(ROW, old.clone()).await.unwrap();
-        task(&memory, hours(2), 99, None).await;
         site.worker.end_finished(h).await.unwrap();
         assert_eq!(journal(h).await, old);
-
-        // The end of life 95 waits beside it, and is given again.
-        if state == "waiting_for_salvage" {
-            for _ in 0..2 {
-                site.worker.handle(site.h.clone(), &last).await.unwrap();
-            }
-            let mut both = old.clone();
-            both["next"] = json!({"ended":true,"builds":[],"end":{"place":99,"evt":evt}});
-            assert_eq!(journal(h).await, both);
-            assert!(removed(&script).is_empty());
-            assert!(site.worker.finish_salvage(h, "demo", 12).await.unwrap());
-        } else {
+        if state == "salvaged" {
+            // Only what the salvage left is still to be done. The place is of a later life.
             site.worker.resume_landings(h).await.unwrap();
             assert_eq!(get(h, FIRST).await.unwrap().value["gone"], true);
-            assert!(get(h, SECOND).await.unwrap().value["gone"].is_null());
             assert_eq!(journal(h).await["done"], true);
-            assert!(removed(&script).is_empty());
-            site.worker.end_finished(h).await.unwrap();
+            assert_eq!(removed(&script), ["host-a=demo=12 --life 80"]);
+            assert!(get(h, SECOND).await.unwrap().value["gone"].is_null());
+            script.tree.lock().unwrap().removed.clear();
         }
-        assert_eq!(removed(&script), ["host-a=demo=12 --life 95"], "{state}");
+        // They are given again too.
+        for m in [&second, &third, &second, &third] {
+            site.worker.handle(site.h.clone(), m).await.unwrap();
+        }
+        if state == "waiting_for_salvage" {
+            let mut all = old.clone();
+            all["next"] = json!({"ended":true,"builds":[id],"end":{"place":99,"evt":evt}});
+            assert_eq!(journal(h).await, all);
+            assert!(site.worker.finish_salvage(h, "demo", 12).await.unwrap());
+            assert_eq!(removed(&script), ["host-a=demo=12 --life 80"]);
+            script.tree.lock().unwrap().removed.clear();
+        }
+        // The artifact of life 85 is waited for, though life 95 landed nothing.
+        assert_eq!(journal(h).await["builds"], json!([id]));
+        assert!(journal(h).await["salvaged"].is_null());
+        assert!(removed(&script).is_empty());
+        artifact(h, &landed, &id, "pass").await;
+        site.worker.resume_landings(h).await.unwrap();
+        assert_eq!(
+            removed(&script),
+            ["host-a=demo=12 --life 95", "host-a=demo=12 --life 99"]
+        );
         let row = journal(h).await;
         assert_eq!(
             (&row["done"], &row["end"]["place"]),
             (&json!(true), &json!(99))
         );
-        assert!(row["salvaged"].is_null());
         assert_eq!(get(h, SECOND).await.unwrap().value["gone"], true);
     }
 }
@@ -363,13 +453,10 @@ async fn an_unfinished_end_is_settled_before_that_of_a_later_life() {
 /// The task is opened again, its place taken and let go before the cleanup runs.
 #[tokio::test(start_paused = true)]
 async fn an_end_that_an_event_told_spares_the_life_that_came_after_it() {
-    let (memory, clock, site, script) = site().await;
+    let (memory, _, site, script) = site().await;
     let h = site.h.as_ref();
-    clock.advance(hours(1));
     fill(&memory, 80);
-    let cause = inject(&memory, &closure(12)).place.seq;
-    fill(&memory, 97);
-    let end = inject(&memory, &decision(12, "closed", cause));
+    let (_, end) = close(&memory, 12);
     built(h, FIRST, 70, "pass").await;
     built(h, SECOND, 95, "queued").await;
     listed(&script, json!([row(PLACE, 95)]));
@@ -379,16 +466,22 @@ async fn an_end_that_an_event_told_spares_the_life_that_came_after_it() {
     assert_eq!(get(h, SECOND).await.unwrap().value["status"], "queued");
 
     // The end of that life. An event of another task, or of none, is no proof of one.
+    fill(&memory, 97);
     let mut other = landing().0;
     other["env"]["about"]["issue"] = 13.into();
     let other = inject(&memory, &other).place.seq;
-    let own = inject(&memory, &closure(12)).place.seq;
-    for (cause, goes) in [(other, false), (9999, false), (own, true)] {
+    for cause in [other, 9999] {
         let end = inject(&memory, &decision(12, "closed", cause));
         site.worker.handle(site.h.clone(), &end).await.unwrap();
-        assert_eq!(!removed(&script).is_empty(), goes);
+        assert!(removed(&script).is_empty());
     }
-    assert_eq!(removed(&script), ["host-a=demo=12 --life 95"]);
+    fill(&memory, 110);
+    let (_, end) = close(&memory, 12);
+    site.worker.handle(site.h.clone(), &end).await.unwrap();
+    assert_eq!(
+        removed(&script),
+        ["host-a=demo=12 --life 95", "host-a=demo=12 --life 110"]
+    );
     let gone = get(h, SECOND).await.unwrap().value;
     assert_eq!(
         (&gone["status"], &gone["gone"]),
@@ -396,18 +489,14 @@ async fn an_end_that_an_event_told_spares_the_life_that_came_after_it() {
     );
 }
 
-/// The trigger is a place of the EVT before, where another closure stands now.
+/// Tree marks the lives up to the end, so that a late `make` of life 70 is refused.
 #[tokio::test(start_paused = true)]
-async fn an_end_by_a_closure_is_not_trusted_in_an_event_stream_just_made() {
+async fn a_host_without_a_checkout_tells_tree_how_far_the_lives_have_ended() {
     let (memory, _, site, script) = site().await;
-    let h = site.h.as_ref();
-    fill(&memory, 60);
-    let cause = inject(&memory, &closure(13)).place.seq;
-    let end = inject(&memory, &decision(12, "closed", cause));
-    listed(&script, json!([row(PLACE, 20)]));
+    fill(&memory, 80);
+    let (_, end) = close(&memory, 12);
     site.worker.handle(site.h.clone(), &end).await.unwrap();
-    assert!(removed(&script).is_empty());
-    assert_eq!(journal(h).await["unproven"], true);
+    assert_eq!(removed(&script), ["host-a=demo=12 --life 80"]);
 }
 
 /// The decision alone names the builds of the landing that it is by.
@@ -426,19 +515,22 @@ async fn an_end_by_a_landing_names_its_builds_before_the_landing_is_handled() {
 #[tokio::test(start_paused = true)]
 async fn the_document_of_a_task_is_found_under_the_key_of_its_repository() {
     let (memory, clock, site, script) = site().await;
-    clock.advance(hours(20));
     listed(&script, json!([row("host-a=a.b_c=12", 0)]));
-    let mut end = decision(12, "closed", 0);
+    let at = stamp(clock_now(&memory));
+    let mut cause = issue_event("issue-closed", 12, &at);
+    cause["env"]["about"]["repo"] = "a.b_c".into();
+    fill(&memory, 40);
+    inject(&memory, &cause);
+    let mut end = decision(12, "closed", 40);
     end["env"]["about"]["repo"] = "a.b_c".into();
-    let folded = inject(&memory, &end).place.seq;
+    inject(&memory, &end);
+    clock.advance(hours(2));
     let state = memory.connect("state");
-    let at = (state.clock().now() - hours(2)).to_rfc3339();
-    let doc =
-        json!({"repo":"a.b_c","issue":12,"folded":{"place":folded,"id":"end"},"closed_at":at});
+    let doc = json!({"repo":"a.b_c","issue":12,"folded":{"place":41,"id":"end"},"closed_at":at});
     state
         .doc_create("doc.state.task.a_2eb_5fc.12", doc)
         .await
         .unwrap();
     site.worker.end_finished(site.h.as_ref()).await.unwrap();
-    assert_eq!(removed(&script), ["host-a=a.b_c=12 --life 0"]);
+    assert_eq!(removed(&script)[0], "host-a=a.b_c=12 --life 0");
 }

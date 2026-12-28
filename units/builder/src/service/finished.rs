@@ -4,7 +4,7 @@
 //! of its own has only this.
 use super::*;
 use hgl_ai_kit::{
-    Time,
+    EventStep, Time,
     hub::{EVENTS, Place, key_token},
 };
 
@@ -34,17 +34,6 @@ fn task_doc(repo: &str, issue: u64) -> Result<String> {
     Ok(format!("doc.state.task.{repo}.{issue}"))
 }
 
-/// The place in EVT by which the document `task` has the task closed. A document tells of
-/// no EVT, and one that was made again numbers from the start, so only a closure from after
-/// `made` counts. Each opening before that place, in this EVT or an earlier one, is of a
-/// life that has ended.
-fn closed_by(task: &Value, made: Time, now: Time) -> Option<u64> {
-    let at = chrono::DateTime::parse_from_rfc3339(task["closed_at"].as_str()?).ok()?;
-    let sure =
-        now.signed_duration_since(at) >= grace() && at.signed_duration_since(made) >= grace();
-    task["folded"]["place"].as_u64().filter(|_| sure)
-}
-
 /// The task whose landing `m` tells.
 fn landed_task(m: &Message) -> Option<(&str, u64)> {
     let about = m
@@ -62,42 +51,16 @@ fn closes(m: &Message, repo: &str, issue: u64) -> bool {
         && m.env.about.as_ref().and_then(|a| a.repo.as_deref()) == Some(repo)
 }
 
-/// Whether `m` decides that the task ended with `action`.
-fn decides(m: &Message, repo: &str, issue: u64, action: &str) -> bool {
-    m.env.kind == "evt.coordinator.decision"
-        && m.body["state"] == "applied"
-        && m.body["action"] == action
-        && m.env
-            .about
-            .as_ref()
-            .is_some_and(|a| a.repo.as_deref() == Some(repo) && a.issue == Some(issue))
-}
-
 fn ids(m: &Message) -> Result<Value> {
     Ok(landing::artifacts(m)?.into_iter().map(|a| a.id).collect())
 }
 
-/// What stands at a place in EVT.
-enum Stored {
-    Event(Box<Message>),
-    /// Of this kind, which this unit does not read.
-    Other(String),
-    Nothing,
-}
-
-async fn stored(h: &dyn Hub, seq: u64) -> Result<Stored> {
-    Ok(match h.read_at(&Place::new(EVENTS, seq)).await {
-        Err(HubError::Denied { subject, .. }) => Stored::Other(subject),
-        found => found?.map_or(Stored::Nothing, |m| Stored::Event(Box::new(m))),
-    })
-}
-
-/// The event at `seq`, if this unit reads its kind.
+/// The event at `seq`. `None` also where this unit does not read its kind.
 async fn event(h: &dyn Hub, seq: u64) -> Result<Option<Message>> {
-    Ok(match stored(h, seq).await? {
-        Stored::Event(m) => Some(*m),
-        Stored::Other(_) | Stored::Nothing => None,
-    })
+    match h.read_at(&Place::new(EVENTS, seq)).await {
+        Err(HubError::Denied { .. }) => Ok(None),
+        found => Ok(found?),
+    }
 }
 
 /// When the hub made its EVT: a place is one of that EVT only.
@@ -106,43 +69,152 @@ pub(super) async fn made(h: &dyn Hub) -> Result<Time> {
 }
 
 /// What the decision `m` that the task ended adds to its landing. `end` is the place in EVT
-/// up to which it ends lives, where that is sure.
+/// up to which it ends lives. The decision has only the number of that place, which can be
+/// one of an earlier EVT: only the event itself, of this task and in this EVT, shows it.
 pub(super) async fn ended(h: &dyn Hub, m: &Message, repo: &str, issue: u64) -> Result<Value> {
     let mut part = json!({"ended":true});
-    if m.body["action"] == "closed" {
+    let closed = m.body["action"] == "closed";
+    if closed {
         part["builds"] = json!([]);
     }
+    // First, so that an EVT made meanwhile is another one than the row names.
     let made = made(h).await?;
-    let place = match m.body["trigger"].as_u64() {
-        // The operator's word answers no event.
-        None | Some(0) => Some(m.place.seq),
-        Some(seq) => {
-            let sure = match stored(h, seq).await? {
-                Stored::Event(cause) if landed_task(&cause) == Some((repo, issue)) => {
-                    if m.body["action"] == "landed" {
-                        part["builds"] = ids(&cause)?;
-                    }
-                    true
-                }
-                Stored::Event(cause) => closes(&cause, repo, issue),
-                Stored::Nothing => false,
-                // The closure, whose task only its reader sees. A decision that soon after
-                // the EVT was made can be by an event of the one before.
-                Stored::Other(kind) => {
-                    let since = m.accepted_at().map(|at| at.signed_duration_since(made));
-                    kind == CLOSURE && since.is_some_and(|since| since >= grace())
-                }
-            };
-            sure.then_some(seq)
-        }
+    // The operator's word, with 0, names no event.
+    let cause = match m.body["trigger"].as_u64().filter(|seq| *seq > 0) {
+        Some(seq) => event(h, seq).await?,
+        None => None,
     };
-    match place {
-        Some(place) => part["end"] = json!({"place":place,"evt":made}),
+    let landing = |c: &&Message| landed_task(c) == Some((repo, issue));
+    let shown = if closed {
+        cause.filter(|c| closes(c, repo, issue))
+    } else if let Some(landing) = cause.as_ref().filter(landing) {
+        part["builds"] = ids(landing)?;
+        cause
+    } else {
+        None
+    };
+    match shown {
+        Some(cause) => part["end"] = json!({"place":cause.place.seq,"evt":made}),
         None => {
             tracing::warn!(repo, issue, id = %m.env.id, "nothing shows which event this end is by")
         }
     }
     Ok(part)
+}
+
+/// Looks through EVT for the closure that State's document of a task tells of, and for the
+/// decision on it. The next look goes on where this one stopped.
+#[derive(Clone)]
+pub(super) struct Search {
+    closed_at: String,
+    made: Time,
+    after: Place,
+    /// The closure and copies of it.
+    closures: Vec<u64>,
+    /// The operator ended the task without a landing, and nobody has opened it since.
+    word: bool,
+    builds: Option<Value>,
+    over: bool,
+}
+
+/// How long after a closure its event and the decision on it are looked for.
+fn window() -> chrono::Duration {
+    chrono::Duration::days(1)
+}
+
+const READS: [&str; 3] = [CLOSURE, "evt.lander.landed", "evt.coordinator.decision"];
+
+/// The next event of those kinds after `at`, which moves on to it.
+async fn next(h: &dyn Hub, at: &mut Place, through: &Place) -> Result<Option<Message>> {
+    let filters = READS.map(str::to_owned);
+    loop {
+        let step = h.event_next(&filters, at, through).await?;
+        let Some(place) = step.place() else {
+            return Ok(None);
+        };
+        *at = place.clone();
+        if let EventStep::Event(m) = step {
+            return Ok(Some(*m));
+        }
+    }
+}
+
+/// A place before which each event is from before `time`.
+async fn before(h: &dyn Hub, time: Time, through: &Place) -> Result<Place> {
+    let (mut low, mut high) = (0, through.seq);
+    while high - low > 32 {
+        let middle = low + (high - low) / 2;
+        let mut at = Place::new(EVENTS, middle);
+        let found = next(h, &mut at, &Place::new(EVENTS, high)).await?;
+        match found.filter(|m| m.accepted_at().is_some_and(|at| at < time)) {
+            Some(m) => low = m.place.seq,
+            None => high = middle,
+        }
+    }
+    Ok(Place::new(EVENTS, low))
+}
+
+impl Search {
+    async fn new(h: &dyn Hub, closed_at: &str, at: Time, made: Time) -> Result<Self> {
+        let through = h.events_tail().await?;
+        Ok(Self {
+            closed_at: closed_at.to_owned(),
+            made,
+            // The clocks of the forge and the hub can differ.
+            after: before(h, at - grace(), &through).await?,
+            closures: Vec::new(),
+            word: false,
+            builds: None,
+            over: false,
+        })
+    }
+
+    fn found(&self) -> Option<(u64, &Value)> {
+        Some((*self.closures.first()?, self.builds.as_ref()?))
+    }
+
+    async fn go_on(&mut self, h: &dyn Hub, repo: &str, issue: u64, until: Time) -> Result<()> {
+        let through = h.events_tail().await?;
+        while !self.over && self.found().is_none() {
+            let Some(m) = next(h, &mut self.after, &through).await? else {
+                break;
+            };
+            self.over = m.accepted_at().is_some_and(|at| at > until);
+            self.read(&m, repo, issue)?;
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, m: &Message, repo: &str, issue: u64) -> Result<()> {
+        let about = m.env.about.as_ref();
+        if about.and_then(|a| a.repo.as_deref()) != Some(repo) {
+            return Ok(());
+        }
+        if m.env.kind == CLOSURE && m.body["number"] == issue {
+            if m.body["kind"] == "issue-opened" {
+                self.word = false;
+                // State has not folded this opening, or the closure is of before it.
+                self.over |= !self.closures.is_empty();
+            } else if closes(m, repo, issue) && m.body["closed_at"] == self.closed_at.as_str() {
+                self.closures.push(m.place.seq);
+            }
+        }
+        if m.env.kind == "evt.coordinator.decision"
+            && m.body["state"] == "applied"
+            && m.body["action"] == "closed"
+            && about.and_then(|a| a.issue) == Some(issue)
+        {
+            let trigger = m.body["trigger"].as_u64().unwrap_or(0);
+            self.word |= trigger == 0;
+            if self.closures.contains(&trigger) {
+                self.builds = Some(json!([]));
+            }
+        }
+        if self.word && !self.closures.is_empty() {
+            self.builds = Some(json!([]));
+        }
+        Ok(())
+    }
 }
 
 impl Worker {
@@ -163,70 +235,63 @@ impl Worker {
     pub(super) async fn end_finished(&self, h: &dyn Hub) -> Result<()> {
         let lane = self.lane.clone();
         let places = tokio::task::spawn_blocking(move || lane.task_places()).await??;
-        let made = made(h).await?;
         for TaskPlace { repo, issue, life } in places {
+            let row = h.doc_get(&landing::landing(h, &repo, issue)).await?;
+            if row.is_some_and(|d| landing::under_way(&d.value)) {
+                continue;
+            }
             let Some(task) = h.doc_get(&task_doc(&repo, issue)?).await? else {
                 continue;
             };
-            let task = task.value;
-            let Some(place) = closed_by(&task, made, h.clock().now()).filter(|p| *p >= life) else {
-                continue;
-            };
             // Without its builds the place stays: one of them can still need it.
-            let Some(builds) = known_builds(h, &task, place, &repo, issue).await? else {
+            let Some(end) = self.end_of(h, &task.value, &repo, issue).await? else {
                 continue;
             };
-            let end = json!({"ended":true,"builds":builds,"end":{"place":place,"evt":made}});
-            self.end_place(h, &repo, issue, end).await?;
-        }
-        Ok(())
-    }
-
-    async fn end_place(&self, h: &dyn Hub, repo: &str, issue: u64, end: Value) -> Result<()> {
-        let name = landing::landing(h, repo, issue);
-        loop {
-            let old = h.doc_get(&name).await?;
-            let row = match &old {
-                Some(d) if d.value["done"] == true => landing::fresh(repo, issue, &end),
-                // Its cleanup is under way, for this life or an earlier one, or the
-                // operator has been asked to save its work.
-                Some(d) if landing::whole(&d.value) && d.value["unproven"] != true => return Ok(()),
-                _ => landing::fresh(repo, issue, &end),
-            };
-            let wrote = match old {
-                Some(d) => h.doc_update(&name, row, d.revision).await,
-                None => h.doc_create(&name, row).await,
-            };
-            match wrote {
-                Ok(_) => break,
-                Err(HubError::Conflict { .. }) => continue,
-                Err(e) => return Err(e.into()),
+            if end["end"]["place"].as_u64() >= Some(life) {
+                self.save_end(h, &repo, issue, end, true).await?;
             }
         }
-        let _lock = self.cleanup.lock().await;
-        self.attempt_remove(h, &name).await;
         Ok(())
     }
-}
 
-/// The artifact builds of the end that the document `task` tells of, by the landing itself
-/// or by the decision that there was none. `None`: neither is known.
-async fn known_builds(
-    h: &dyn Hub,
-    task: &Value,
-    folded: u64,
-    repo: &str,
-    issue: u64,
-) -> Result<Option<Value>> {
-    if task["landed"].is_null() {
-        let last = event(h, folded).await?;
-        let none = last.is_some_and(|m| decides(&m, repo, issue, "closed"));
-        return Ok(none.then(|| json!([])));
+    /// The end that the document `task` tells of, where EVT has the closure itself, and the
+    /// landing or the decision that there was none.
+    async fn end_of(
+        &self,
+        h: &dyn Hub,
+        task: &Value,
+        repo: &str,
+        issue: u64,
+    ) -> Result<Option<Value>> {
+        let Some(closed_at) = task["closed_at"].as_str() else {
+            return Ok(None);
+        };
+        let at = chrono::DateTime::parse_from_rfc3339(closed_at)?.to_utc();
+        // Its own events come first.
+        if h.clock().now() - at < grace() {
+            return Ok(None);
+        }
+        let made = made(h).await?;
+        let of = (repo.to_owned(), issue);
+        let kept = self.searches.lock().unwrap().get(&of).cloned();
+        let mut search = match kept {
+            Some(s) if s.closed_at == closed_at && s.made == made => s,
+            _ => Search::new(h, closed_at, at, made).await?,
+        };
+        if let Some(seq) = task["landed"]["place"].as_u64() {
+            let landing = event(h, seq).await?;
+            let landing = landing.filter(|m| landed_task(m) == Some((repo, issue)));
+            // Never by the decision that there was none.
+            let Some(landing) = landing else {
+                return Ok(None);
+            };
+            search.builds = Some(ids(&landing)?);
+        }
+        search.go_on(h, repo, issue, at + window()).await?;
+        let end = search.found().map(|(place, builds)| {
+            json!({"ended":true,"builds":builds,"end":{"place":place,"evt":made}})
+        });
+        self.searches.lock().unwrap().insert(of, search);
+        Ok(end)
     }
-    let Some(seq) = task["landed"]["place"].as_u64().filter(|p| *p <= folded) else {
-        return Ok(None);
-    };
-    let landing = event(h, seq).await?;
-    let landing = landing.filter(|m| landed_task(m) == Some((repo, issue)));
-    landing.map(|m| ids(&m)).transpose()
 }

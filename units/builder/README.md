@@ -1226,25 +1226,32 @@ the path tree returns for saved work and finishes pending cleanup, keeping
 any artifacts still used by a successful build of main.
 
 The events of a task's end only save that it ended. The removal runs beside the
-requests, so no build request waits for it. A `tree-remove` of a place whose cleanup
-is under way is refused at once: give it again once that is over.
+requests, so no build request and no piece of an artifact waits for it. A `tree-remove`
+runs beside them too, after the removals before it. Its answer comes when the builder is
+asked again, up to 30 seconds after tree is done.
 
-The saved end names the place in `EVT` of the event that ended the task, and when the
-hub made that `EVT`. The builder reads the place's life from tree's list, and removes
-it with `tree remove --life` only if that life is not after the end. A later life keeps
-its place and its builds. Where the event cannot be found, or `EVT` was made less
-than an hour before the decision or again since, only the first life is known to have ended: the place of another stays
-(`unproven` in the saved row). What ends a later life while the cleanup of an earlier
-one is not over, or waits for `tree-remove`, waits in `next` of the same row.
+The saved end names the place in `EVT` of the landing or closure that ended the task, and
+when the hub made that `EVT`. The decision has only a number, so the builder reads the
+event there: it has to be the landing or the closure of this task. The builder then reads
+the life of the place from tree's list, and removes the place with that `--life` if the
+life is not after the end. A later life keeps its place and its builds. A second `tree
+remove --life` names the end itself, so that tree refuses a late request of any life
+before it, also on a host that had no checkout. Where the event is not there, or `EVT`
+was made again since, only the first life is known to have ended: the place of another
+stays (`unproven` in the saved row).
+
+What ends a later life while the cleanup of an earlier one is not over, or waits for
+`tree-remove`, waits in `next` of the same row. Of several such ends the last one counts,
+with the artifact builds of all of them to wait for.
 
 Every 10 minutes the builder also looks for places that no event has ended
 here, as where it did not hear of the end (#6569). It removes one, by the same
-rules, when tree names no user of it and `doc.state.task` has the task closed:
+rules, when tree names no user of it, `doc.state.task` has the task closed for an hour
+or more, and `EVT` has
 
-- for an hour or more, and at least an hour after the hub made its `EVT`;
-- by an event that is not before the place's life;
-- by a landing that `EVT` still has, which names the artifact builds to wait for, or
-  by the coordinator's decision that there was none, as the last event of the task.
+- that closure, by its time, at a place that is not before the place's life;
+- the landing that the document names, which tells the artifact builds to wait for, or
+  the coordinator's decision that there was none, from up to a day after the closure.
 
 Otherwise the place stays.
 

@@ -32,6 +32,51 @@ impl Worker {
         done.await?
     }
 
+    /// The removal that the override `m` asks for, done beside the requests. `None`: it is
+    /// not over. The kit asks again, and then its saved outcome is here.
+    pub(super) async fn removal(&self, h: Bus, m: &Message, ov: &Override) -> Option<WayOutcome> {
+        let id = m.env.id.clone();
+        let name = format!("doc.builder.removal.{id}");
+        // Asked first: the task writes the outcome before it leaves the set.
+        let runs = !self.removing.lock().unwrap().insert(id.clone());
+        let saved = h.doc_get(&name).await;
+        if !runs && !matches!(saved, Ok(None)) {
+            self.removing.lock().unwrap().remove(&id);
+        }
+        match saved {
+            Ok(Some(d)) => {
+                return Some(match serde_json::from_value(d.value["done"].clone()) {
+                    Ok(changed) => WayOutcome::Done(changed),
+                    Err(_) => WayOutcome::Refused(
+                        d.value["refused"].as_str().unwrap_or("no reason").into(),
+                    ),
+                });
+            }
+            Ok(None) if !runs => {}
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::warn!(%id, %error, "cannot read the outcome of a removal");
+                return None;
+            }
+        }
+        let (worker, m, ov) = (self.clone(), m.clone(), ov.clone());
+        tokio::spawn(async move {
+            let _lock = worker.cleanup.lock().await;
+            // The next builder is asked again.
+            if !worker.handed_over() {
+                let told = match worker.way(h.clone(), &m, &ov).await {
+                    Ok(changed) => json!({"done":changed}),
+                    Err(e) => json!({"refused":e.to_string()}),
+                };
+                if let Err(error) = h.doc_create(&name, told).await {
+                    tracing::warn!(%id, %error, "a removal is asked for again");
+                }
+            }
+            worker.removing.lock().unwrap().remove(&id);
+        });
+        None
+    }
+
     pub(super) async fn remove_override(&self, item: &Value) -> Result<Changed> {
         let host = field(item, "host")?;
         ensure!(host == self.lane.cfg.host, "different host");

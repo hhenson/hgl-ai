@@ -269,7 +269,12 @@ impl Builder {
     }
     pub fn service(hub: Bus) -> Service {
         Service::new("builder", env!("CARGO_PKG_VERSION"), hub)
-            .consume(&["evt.lander.landed", "evt.coordinator.decision"])
+            // The closures of issues are read where they stand, and not handled as they come.
+            .consume(&[
+                "evt.lander.landed",
+                "evt.coordinator.decision",
+                "evt.forge.issue",
+            ])
             .read_only(&["artifact", "log"])
             // `units/deploy` still sends v2.
             .override_versions(&[2, 3])
@@ -416,6 +421,13 @@ impl Unit for Builder {
             result => result.map(|()| true),
         }
     }
+    /// A removal takes as long as tree does, and waits for other removals.
+    async fn way_or_later(&self, ctx: &Ctx, m: &Message, ov: &Override) -> Option<WayOutcome> {
+        if ov.way != "tree-remove" || self.check(m).is_err() {
+            return Some(self.way(ctx, m, ov).await);
+        }
+        self.jobs.removal(ctx.hub.clone(), m, ov).await
+    }
     async fn way(&self, ctx: &Ctx, m: &Message, ov: &Override) -> WayOutcome {
         if let Err(e) = self.check(m) {
             return WayOutcome::Refused(e.to_string());
@@ -455,8 +467,9 @@ pub struct Worker {
     /// A build has met a fault of main to tell.
     faults: Arc<tokio::sync::Notify>,
     cleanup: Arc<tokio::sync::Mutex<()>>,
-    /// The rows of the ends whose places are being removed.
-    cleaned: Arc<Mutex<BTreeSet<String>>>,
+    /// The overrides whose removals are under way or wait for `cleanup`.
+    removing: Arc<Mutex<BTreeSet<String>>>,
+    searches: Arc<Mutex<BTreeMap<(String, u64), finished::Search>>>,
     /// Shared by the threads that work on a checkout for no build. See
     /// [`Worker::on_checkout`].
     checkouts: Arc<tokio::sync::RwLock<()>>,
@@ -515,7 +528,8 @@ impl Worker {
             landed: Default::default(),
             faults: Default::default(),
             cleanup: Default::default(),
-            cleaned: Default::default(),
+            removing: Default::default(),
+            searches: Default::default(),
             checkouts: Default::default(),
             kept: Default::default(),
             admits: Default::default(),
@@ -2374,28 +2388,38 @@ impl Worker {
         }
         Ok((answers, left))
     }
-    /// `end`: the place in EVT up to which the lives have ended. Without it only the first
-    /// life is known to have. What is of a later one stays, builds too.
-    async fn remove(&self, h: &dyn Hub, repo: &str, issue: u64, end: Option<u64>) -> Result<()> {
+    /// The place in EVT up to which the lives have ended, by a saved `end`; `None` where the
+    /// hub has made another EVT since.
+    async fn cutoff(&self, h: &dyn Hub, end: &Value) -> Result<Option<u64>> {
+        match end["place"].as_u64() {
+            Some(place) if end["evt"] == json!(finished::made(h).await?) => Ok(Some(place)),
+            _ => Ok(None),
+        }
+    }
+    /// Without a sure `end` only the first life is known to have ended. What is of a later
+    /// one stays, builds too.
+    async fn remove(&self, h: &dyn Hub, repo: &str, issue: u64, end: &Value) -> Result<()> {
         let lane = self.lane.clone();
         let name = repo.to_owned();
         let stands = self.on_checkout(move || lane.place_life(&name, issue));
-        // Tree refuses to remove the place if a later life has it by then.
-        let life = stands.await?.unwrap_or(0);
+        let stands = stands.await?;
+        // Read after the life, so that both are of one EVT.
+        let cutoff = self.cutoff(h, end).await?;
+        let life = stands.unwrap_or(0);
         let rows = records(h).await?;
         let of_task = |r: &&Value| {
             r["repo"] == repo && task_issue(r) == Some(issue) && r["host"] == self.lane.cfg.host
         };
-        if end.is_none() {
+        if cutoff.is_none() {
             let builds = rows.iter().filter(of_task).filter(|r| r["gone"] != true);
             let last = builds.map(life_of).fold(life, u64::max);
             ensure!(last == 0, Unproven(last));
         }
-        let end = end.unwrap_or(0);
-        if life > end {
+        let last = cutoff.unwrap_or(0);
+        if life > last {
             return Err(crate::lane::LaterLife(format!("the place is of life {life}")).into());
         }
-        let own = |r: &&Value| of_task(r) && !later_life(r, end);
+        let own = |r: &&Value| of_task(r) && !later_life(r, last);
         for r in rows.iter().filter(own).filter(|v| pending(v)) {
             let id = field(r, "id")?;
             // The caller tries again.
@@ -2405,11 +2429,31 @@ impl Worker {
             );
             self.stop(h, id).await?;
         }
+        if stands.is_some() || cutoff.is_none() {
+            // By its own life: tree refuses if another one has taken the place since.
+            self.remove_place(repo, issue, life).await?;
+        }
+        self.forget_place(h, repo, issue, end).await
+    }
+    async fn remove_place(&self, repo: &str, issue: u64, life: u64) -> Result<()> {
         let place = format!("{}={repo}={issue}", self.lane.cfg.host);
         let lane = self.lane.clone();
         self.on_checkout(move || lane.remove_ended_place(&place, life))
-            .await?;
-        self.drop_task_outputs(h, repo, issue, end).await
+            .await
+    }
+    /// The place is gone. Tree is told how far the lives have ended, so that no late request
+    /// of one of them makes it again.
+    async fn forget_place(&self, h: &dyn Hub, repo: &str, issue: u64, end: &Value) -> Result<()> {
+        let cutoff = self.cutoff(h, end).await?;
+        if let Some(last) = cutoff
+            && let Err(e) = self.remove_place(repo, issue, last).await
+            // It has the place by now, and keeps it.
+            && !e.is::<crate::lane::LaterLife>()
+        {
+            return Err(e);
+        }
+        self.drop_task_outputs(h, repo, issue, cutoff.unwrap_or(0))
+            .await
     }
     async fn drop_task_outputs(&self, h: &dyn Hub, repo: &str, issue: u64, end: u64) -> Result<()> {
         let rows = records(h).await?;
@@ -2547,19 +2591,6 @@ impl Worker {
         let mut change = Changed::default();
         match ov.way.as_str() {
             "tree-remove" => {
-                let id = field(item, "id")?;
-                let place = id.split_once('=').and_then(|(_, p)| p.split_once('='));
-                let task = place.and_then(|(repo, issue)| Some((repo, issue.parse().ok()?)));
-                // It does not wait for a cleanup, as the requests behind it would too.
-                let _cleaning = match task {
-                    Some((repo, issue)) => {
-                        let own = self.cleaning(&landing::landing(h.as_ref(), repo, issue));
-                        Some(own.with_context(|| {
-                            format!("a cleanup of {id} is under way: ask again once it is over")
-                        })?)
-                    }
-                    None => None,
-                };
                 let rows = records(h.as_ref()).await?;
                 let changed = self.remove_override(item).await?;
                 if let [_, repo, number] =
