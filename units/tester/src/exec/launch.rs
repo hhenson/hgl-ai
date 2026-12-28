@@ -275,6 +275,8 @@ pub struct Launch {
     /// The command may open a pseudo-terminal.
     pub(super) terminal: bool,
     diagnostics: Option<PathBuf>,
+    /// Private temporary directory retained with the workspace if cap cannot prove drainage.
+    pub(super) temp: Option<tempfile::TempDir>,
     pub(super) registration: Option<crate::driver::SliceRegistration>,
 }
 /// What a takeover found in the records of former holders.
@@ -385,6 +387,7 @@ impl Launcher {
             sockets: None,
             terminal: false,
             diagnostics: None,
+            temp: None,
             registration: None,
         })
     }
@@ -659,6 +662,12 @@ impl Launch {
         if let Some(dir) = cmd.get_current_dir() {
             command.current_dir(dir);
         }
+        if let Some(temp) = &self.temp {
+            command
+                .env("TMPDIR", temp.path())
+                .env("TMP", temp.path())
+                .env("TEMP", temp.path());
+        }
         let mut gated = gate(&self.tag(&command));
         gated.stdin(Stdio::piped()).stdout(Stdio::piped());
         // SAFETY: setsid is async signal safe and has no arguments.
@@ -678,6 +687,8 @@ impl Launch {
             // closes it before invoking the test, even through env -i.
             let evidence = if let Some((held, _)) = &self.recorded {
                 std::fs::File::create_new(held.evidence())?
+            } else if let Some(temp) = &self.temp {
+                tempfile::tempfile_in(temp.path())?
             } else {
                 tempfile::tempfile()?
             };
@@ -878,6 +889,11 @@ impl Launch {
             record.container,
             Container::Cap { .. } | Container::CapSetup | Container::Gate
         ) {
+            // The recorded container may still use the directory. Recovery keeps
+            // the run's scratch until it can prove the container has ended.
+            if let Some(temp) = self.temp.take() {
+                let _ = temp.keep();
+            }
             self.fenced
                 .store(true, std::sync::atomic::Ordering::Release);
             return;
