@@ -6,6 +6,8 @@ use super::*;
 
 /// The steps that give a task's worker something to do.
 const WORK: [&str; 5] = ["assign", "sendback", "review", "debug", "write-tests"];
+/// In a placed Ready claim, the place of the decision that had last given its task out.
+const OPENING: &str = "opening";
 
 pub(super) fn closed(t: &Value) -> String {
     format!("doc.tester.closed.{}", hex::encode(t.to_string()))
@@ -32,6 +34,20 @@ pub(super) async fn is_closed(h: &dyn Hub, t: &Value) -> Result<bool> {
     Ok(doc.is_some_and(|d| at(&d, "opened").is_none()))
 }
 
+/// Whether the last closure of the task came after the placed Ready claim `r` was made. The
+/// document keeps the place of the closure once the task is open again, and the claim has
+/// that of the opening it was made under. One without a place is from before every closure.
+fn outlived(d: &Doc, r: &Value) -> bool {
+    at(d, "at") > Some(r[OPENING].as_u64().unwrap_or(0))
+}
+
+/// Whether the placed Ready claim `r` is over with its task, which can be open again.
+pub(super) async fn ended(h: &dyn Hub, r: &Value) -> Result<bool> {
+    let Some(t) = task(r) else { return Ok(false) };
+    let doc = h.doc_get(&closed(&t)).await?;
+    Ok(doc.is_some_and(|d| at(&d, "opened").is_none() || outlived(&d, r)))
+}
+
 /// Whether the task was given out again after the decision at `place`.
 pub(super) async fn opened_since(h: &dyn Hub, t: &Value, place: u64) -> Result<bool> {
     let doc = h.doc_get(&closed(t)).await?;
@@ -40,8 +56,8 @@ pub(super) async fn opened_since(h: &dyn Hub, t: &Value, place: u64) -> Result<b
 
 impl Worker {
     /// The decision at `place` ended the task. First the placed Ready claims are
-    /// invalidated at their revisions, of each tester, so that a fence under way loses
-    /// (`stays_open`). Then the tombstone is written. If this is interrupted, the
+    /// invalidated at their revisions, of each tester, so that a fence or a start under way
+    /// loses (`stays_open`). Then the tombstone is written. If this is interrupted, the
     /// decision is given again, and the claims that are marked end on their own.
     pub(super) async fn close_task(&self, h: &dyn Hub, t: &Value, place: u64) -> Result<()> {
         let mut over = t.clone();
@@ -68,23 +84,28 @@ impl Worker {
     }
 
     /// Mark the claims that the decision at `place` ended. One of them can be of a tester
-    /// that is away: it must not run once the task is open again.
+    /// that is away. Its place alone keeps one that is not marked from a start.
     async fn close_claims(&self, h: &dyn Hub, t: &Value, place: u64) -> Result<()> {
         if h.host().is_none() {
             return Ok(());
         }
+        let claims = self.history(h).await?;
+        // Once a later decision has given the task out, only a closure that was written
+        // ends claims.
+        let doc = h.doc_get(&closed(t)).await?;
+        let written = doc.as_ref().and_then(|d| at(d, "at"));
+        let reopened = doc.as_ref().is_some_and(|d| at(d, "opened") > Some(place));
+        let end = match reopened {
+            true => written,
+            false => written.max(Some(place)),
+        };
         let ended = |r: &Value| {
             plan::ready_release(r)
                 && r["closed"] != true
                 && (pending(r) || r["ready_rebuild"] == true)
                 && task(r).as_ref() == Some(t)
+                && end > Some(r[OPENING].as_u64().unwrap_or(0))
         };
-        let claims = self.history(h).await?;
-        // Read after the claims. While no later decision has given the task out, each of
-        // them is from before one. A claim made since is not among them.
-        if opened_since(h, t, place).await? {
-            return Ok(());
-        }
         for d in claims.values().filter(|d| ended(&d.value)) {
             if self.placement(h, &d.value).await?.is_none() {
                 continue;
@@ -166,10 +187,12 @@ impl Worker {
     }
 }
 
-/// Whether the task is open up to the next write of the caller, which ends a claim for
-/// another reason than closure. This write makes a closure that is under way look for
-/// claims again before its tombstone, and that changes the revision of the claim.
-pub(super) async fn stays_open(h: &dyn Hub, t: &Value) -> Result<bool> {
+/// Whether the task of the placed Ready claim `r` is open, and was since the claim, up to
+/// the next write of the caller. That starts the claim, or ends it for another reason than
+/// closure. The write here makes a closure that is under way look for claims again before
+/// its tombstone, and that changes the revision of the claim.
+pub(super) async fn stays_open(h: &dyn Hub, r: &Value) -> Result<bool> {
+    let t = &task(r).context("Ready without a task")?;
     loop {
         let written = match h.doc_get(&closed(t)).await? {
             None => {
@@ -177,7 +200,7 @@ pub(super) async fn stays_open(h: &dyn Hub, t: &Value) -> Result<bool> {
                 open["opened"] = 0.into();
                 h.doc_create(&closed(t), open).await
             }
-            Some(d) if at(&d, "opened").is_none() => return Ok(false),
+            Some(d) if at(&d, "opened").is_none() || outlived(&d, r) => return Ok(false),
             Some(d) => h.doc_update(&d.name, d.value, d.revision).await,
         };
         match written {
@@ -186,6 +209,15 @@ pub(super) async fn stays_open(h: &dyn Hub, t: &Value) -> Result<bool> {
             Err(e) => return Err(e.into()),
         }
     }
+}
+
+/// Record in the placed Ready `r` which opening of its task it is made under. A closed task
+/// has none, and a claim made then is over for good.
+pub(super) async fn date(h: &dyn Hub, r: &mut Value) -> Result<()> {
+    let Some(t) = task(r) else { return Ok(()) };
+    let doc = h.doc_get(&closed(&t)).await?;
+    r[OPENING] = doc.and_then(|d| at(&d, "opened")).unwrap_or(0).into();
+    Ok(())
 }
 
 /// The decision at `place` gives the task out. One that was over is open again. The latest

@@ -502,3 +502,177 @@ async fn a_placed_ready_closed_while_its_owner_was_away_never_starts() {
     assert!(!kinds.contains(&"evt.tester.run".to_owned()), "{kinds:?}");
     owner.jobs.shutdown().await;
 }
+
+/// The runs whose start is published.
+fn begun(two: &Two) -> Vec<String> {
+    let sent = two.p.hub.stored().into_iter();
+    sent.map(|m| m.decode().unwrap())
+        .filter(|m| m.env.kind == "evt.tester.run" && m.body["event"] == "started")
+        .map(|m| field(&m.body, "run").unwrap().to_owned())
+        .collect()
+}
+
+async fn published(h: &Bus, id: &str) -> Value {
+    let mut rows = h.doc_watch(&key(id)).await.unwrap();
+    loop {
+        let row = rows.next().await.unwrap().unwrap().value;
+        if row["published"] == true {
+            return row;
+        }
+    }
+}
+
+/// The closer has looked for claims. A peer then makes one for an owner that is away, and
+/// the task is given out again before the closer looks a second time. The closer does
+/// that, or stops for good.
+#[tokio::test(start_paused = true)]
+async fn a_claim_from_before_a_closure_never_starts_once_the_task_is_given_out_again() {
+    for looks_again in [true, false] {
+        let mut two = Two::new();
+        let (a, peer) = two.tester("host-a", linux(), &[("host-b", mac())]);
+        let (b, owner) = two.tester("host-b", mac(), &[("host-a", linux())]);
+        let (c, closer) = two.tester("host-c", linux(), &[("host-b", mac())]);
+        let (m, id) = placed(&two).await;
+        let t = closing::decided(&m).unwrap();
+        let tombstone = two.p.hub.gate(&format!("create:{}", closing::closed(&t)));
+        let close = handles(&closer, &c, &closes(&two, &t));
+        tombstone.reached().await;
+        peer.jobs.handle(a.as_ref(), &m).await.unwrap();
+        let looks = two.p.hub.gate(&format!("newest:{PREFIX}"));
+        tombstone.open();
+        let looks = closing_at(&two, &a, &t, looks, true).await;
+        closing::open_again(a.as_ref(), &t, 2).await.unwrap();
+        if looks_again {
+            looks.open();
+            close.await.unwrap().unwrap();
+        } else {
+            close.abort();
+            assert!(close.await.unwrap_err().is_cancelled());
+            looks.open();
+        }
+
+        owner.jobs.start(b.clone()).await.unwrap();
+        let row = published(&b, &id).await;
+        assert_eq!(begun(&two), Vec::<String>::new());
+        assert_eq!(row["status"], "not-run");
+        assert_eq!(row["not_run_cause"], "ended");
+        assert_eq!(row["closed"] == true, looks_again);
+        two.p.clock.advance(chrono::Duration::seconds(300));
+        peer.jobs.rescue_one(a.as_ref(), &key(&id)).await.unwrap();
+        let row = get(a.as_ref(), &id).await.unwrap().value;
+        assert!(row["ready_rebuild"].is_null(), "{row}");
+
+        // The same Ready, asked for since.
+        let mut again = two.example("req.tester.again.v1", "coordinator.json");
+        again["body"]["id"] = id.into();
+        let reply = owner.request(&ctx(&b), &message(&again)).await;
+        assert_eq!(reply.state, State::Accepted, "{:?}", reply.reason);
+        let next = field(&reply.value.unwrap(), "id").unwrap().to_owned();
+        published(&b, &next).await;
+        assert_eq!(begun(&two), [next]);
+        owner.jobs.shutdown().await;
+    }
+}
+
+/// The same claim, and its owner stays away.
+#[tokio::test(start_paused = true)]
+async fn a_claim_from_before_a_closure_asks_for_no_rebuild_once_the_task_is_given_out_again() {
+    let mut two = Two::new();
+    let (a, peer) = two.tester("host-a", linux(), &[("host-b", mac())]);
+    let (c, closer) = two.tester("host-c", linux(), &[("host-b", mac())]);
+    let (m, id) = placed(&two).await;
+    let t = closing::decided(&m).unwrap();
+    let tombstone = two.p.hub.gate(&format!("create:{}", closing::closed(&t)));
+    let close = handles(&closer, &c, &closes(&two, &t));
+    tombstone.reached().await;
+    peer.jobs.handle(a.as_ref(), &m).await.unwrap();
+    let looks = two.p.hub.gate(&format!("newest:{PREFIX}"));
+    tombstone.open();
+    let looks = closing_at(&two, &a, &t, looks, true).await;
+    closing::open_again(a.as_ref(), &t, 2).await.unwrap();
+    close.abort();
+    assert!(close.await.unwrap_err().is_cancelled());
+    looks.open();
+    two.p.clock.advance(chrono::Duration::seconds(300));
+    peer.jobs.rescue_one(a.as_ref(), &key(&id)).await.unwrap();
+    let row = get(a.as_ref(), &id).await.unwrap().value;
+    assert_eq!(row["not_run_cause"], "ended", "{row}");
+    assert!(row["ready_rebuild"].is_null(), "{row}");
+}
+
+/// The claim is made after the closer's first look, and its owner writes the start while
+/// the tombstone is written. The task can be open again by then.
+#[tokio::test(start_paused = true)]
+async fn a_closure_beats_the_start_that_an_owner_is_writing() {
+    for opens in [false, true] {
+        let mut two = Two::new();
+        let (a, _peer) = two.tester("host-a", linux(), &[("host-b", mac())]);
+        let (b, owner) = two.tester("host-b", mac(), &[("host-a", linux())]);
+        let (c, closer) = two.tester("host-c", linux(), &[("host-b", mac())]);
+        let (m, id) = placed(&two).await;
+        let t = closing::decided(&m).unwrap();
+        let tombstone = two.p.hub.gate(&format!("create:{}", closing::closed(&t)));
+        let close = handles(&closer, &c, &closes(&two, &t));
+        tombstone.reached().await;
+        owner.jobs.handle(b.as_ref(), &m).await.unwrap();
+        let starts = two.p.hub.gate(&format!("put:{}", key(&id)));
+        let start = {
+            let (w, h, id) = (owner.jobs.clone(), b.clone(), id.clone());
+            tokio::spawn(async move { w.begin(h.as_ref(), &id, None).await })
+        };
+        starts.reached().await;
+        let looks = two.p.hub.gate(&format!("newest:{PREFIX}"));
+        tombstone.open();
+        let looks = closing_at(&two, &a, &t, looks, true).await;
+        if opens {
+            closing::open_again(a.as_ref(), &t, 2).await.unwrap();
+        }
+        starts.open();
+        let start = start.await.unwrap();
+        assert_eq!(begun(&two), Vec::<String>::new());
+        assert_eq!(start.unwrap_err().to_string(), "ended");
+        looks.open();
+        close.await.unwrap().unwrap();
+        let row = get(a.as_ref(), &id).await.unwrap().value;
+        assert_eq!(row["status"], "queued");
+        assert_eq!(row["closed"], true);
+    }
+}
+
+/// The build is given to a tester while the task is over. Its owner is away until the task
+/// is given out again.
+#[tokio::test(start_paused = true)]
+async fn a_claim_made_while_its_task_is_closed_never_starts() {
+    let mut two = Two::new();
+    let (a, peer) = two.tester("host-a", linux(), &[("host-b", mac())]);
+    let (b, owner) = two.tester("host-b", mac(), &[("host-a", linux())]);
+    let (m, id) = placed(&two).await;
+    let t = closing::decided(&m).unwrap();
+    closing::open_again(a.as_ref(), &t, 1).await.unwrap();
+    peer.jobs.close_task(a.as_ref(), &t, 2).await.unwrap();
+    peer.jobs.handle(a.as_ref(), &m).await.unwrap();
+    closing::open_again(a.as_ref(), &t, 3).await.unwrap();
+    let start = owner.jobs.begin(b.as_ref(), &id, None).await;
+    assert_eq!(start.unwrap_err().to_string(), "ended");
+    assert_eq!(begun(&two), Vec::<String>::new());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fresh_run_of_a_task_that_was_given_out_again_starts() {
+    let mut two = Two::new();
+    let (b, owner) = two.tester("host-b", mac(), &[("host-a", linux())]);
+    let (m, id) = placed(&two).await;
+    let t = closing::decided(&m).unwrap();
+    owner.jobs.close_task(b.as_ref(), &t, 1).await.unwrap();
+    closing::open_again(b.as_ref(), &t, 2).await.unwrap();
+    owner.jobs.handle(b.as_ref(), &m).await.unwrap();
+    passes(&owner, &b, &id).await;
+    let (m, way) = overriding(&two, "fresh", &id);
+    let WayOutcome::Done(change) = owner.way(&ctx(&b), &m, &way).await else {
+        panic!("no fresh run")
+    };
+    let next = field(change.after.as_ref().unwrap(), "id").unwrap().to_owned();
+    let start = owner.jobs.begin(b.as_ref(), &next, None).await.unwrap();
+    assert_eq!(start.unwrap().value["status"], "running");
+    assert_eq!(begun(&two), [next]);
+}
