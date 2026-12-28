@@ -64,6 +64,13 @@ pub struct Config {
     /// After Git's commit: how long each lock may take to say that it was kept.
     #[serde(default = "two_seconds")]
     answer_wait: String,
+    /// Per-read ceilings for unit train inputs, in bytes.
+    #[serde(default = "one_mib")]
+    max_gate_file_bytes: usize,
+    #[serde(default = "one_mib")]
+    max_gate_diff_bytes: usize,
+    #[serde(default = "four_mib")]
+    max_gate_tree_bytes: usize,
     /// The root-owned landing settings, where they are on this host.
     #[serde(default)]
     landing_settings: Option<PathBuf>,
@@ -85,6 +92,12 @@ fn main_branch() -> String {
 }
 fn schema() -> Vec<i64> {
     vec![305]
+}
+fn one_mib() -> usize {
+    1 << 20
+}
+fn four_mib() -> usize {
+    4 << 20
 }
 fn two_seconds() -> String {
     "2s".into()
@@ -114,6 +127,9 @@ impl Config {
         }
         ensure!(
             cfg.lander > 0
+                && cfg.max_gate_file_bytes > 0
+                && cfg.max_gate_diff_bytes > 0
+                && cfg.max_gate_tree_bytes > 0
                 && !cfg.main.is_empty()
                 && !cfg.schema.is_empty()
                 && cfg.repositories.is_absolute()
@@ -502,7 +518,7 @@ fn admit(place: &Place, cfg: &Config, all: &[Update]) -> Result<Option<hold::Req
             "the attempt binds no events"
         );
     }
-    land.verify(main, &dir, cfg.landing_settings.as_deref())?;
+    land.verify(main, &dir, cfg)?;
     let cfg = cfg.clone();
     Ok(Some(hold::Request {
         cfg,

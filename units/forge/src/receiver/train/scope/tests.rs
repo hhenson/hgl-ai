@@ -17,6 +17,13 @@ paths = ["docs/"]
 verdicts = ["linux-x86_64"]
 "#;
 
+fn settings(rows: &str) -> String {
+    format!(
+        "[landing]\noverriders=['operator']\n[github.gate.Demo]\n{}",
+        rows.replace("[units.", "[github.gate.Demo.units.")
+    )
+}
+
 fn policy() -> Gate {
     toml::from_str(ROWS).unwrap()
 }
@@ -26,10 +33,7 @@ fn only_the_destination_in_the_bound_file_can_select_the_gate() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("settings");
     let read = |rows: &str, repo: &str| {
-        let text = format!(
-            "[github.gate.Demo]\n{}",
-            rows.replace("[units.", "[github.gate.Demo.units.")
-        );
+        let text = settings(rows);
         std::fs::write(&file, &text).unwrap();
         Gate::read(Path::new(repo), &file, &hex::encode(Sha256::digest(&text)))
     };
@@ -48,7 +52,13 @@ fn paths(list: &[&str]) -> Names {
 #[test]
 fn classify_both_names_of_moves_and_only_the_kit_dependency_exception() {
     let rows = policy();
-    let of = |list: &[&str]| rows.primary(&paths(list)).map(str::to_owned);
+    let of = |list: &[&str]| {
+        rows.primary(&Change {
+            paths: paths(list),
+            regular_edits: true,
+        })
+        .map(str::to_owned)
+    };
     assert_eq!(of(&["docs/a", "docs/b"]).unwrap(), "repository");
     assert_eq!(
         of(&["kit/Cargo.toml", "units/alpha/Cargo.lock"]).unwrap(),
@@ -69,6 +79,7 @@ fn classify_both_names_of_moves_and_only_the_kit_dependency_exception() {
 
 #[derive(Default)]
 struct History {
+    irregular: Names,
     branch: BTreeMap<String, Names>,
     merged: BTreeMap<String, Names>,
     inventory: BTreeMap<String, Names>,
@@ -76,19 +87,37 @@ struct History {
 }
 
 impl Source for History {
+    fn merge(&self, member: &Member, parent: &str) -> Result<String> {
+        assert_eq!(parent, "a".repeat(40));
+        assert_eq!(member.merge, "c".repeat(40));
+        Ok("f".repeat(40))
+    }
     fn fork(&self, parent: &str, head: &str) -> Result<String> {
-        assert_eq!(
-            parent,
-            format!("m{}", head[1..].parse::<usize>().unwrap() - 1)
-        );
+        if head.len() == 40 {
+            assert_eq!(parent, "a".repeat(40));
+        } else {
+            assert_eq!(
+                parent,
+                format!("m{}", head[1..].parse::<usize>().unwrap() - 1)
+            );
+        }
         Ok("fork".into())
     }
-    fn paths(&self, from: &str, to: &str) -> Result<Names> {
-        if from == "fork" {
-            return Ok(self.branch[to].clone());
-        }
-        assert_eq!(from, format!("m{}", to[1..].parse::<usize>().unwrap() - 1));
-        Ok(self.merged[to].clone())
+    fn paths(&self, from: &str, to: &str) -> Result<Change> {
+        let paths = if from == "fork" {
+            self.branch[to].clone()
+        } else {
+            if to.len() == 40 {
+                assert_eq!(from, "a".repeat(40));
+            } else {
+                assert_eq!(from, format!("m{}", to[1..].parse::<usize>().unwrap() - 1));
+            }
+            self.merged[to].clone()
+        };
+        Ok(Change {
+            paths,
+            regular_edits: !self.irregular.contains(to),
+        })
     }
     fn inventory(&self, at: &str) -> Result<Names> {
         Ok(self
@@ -105,10 +134,14 @@ impl Source for History {
             .manifests
             .get(&(at.into(), unit.into()))
             .cloned()
-            .unwrap_or_else(|| Some(format!("name='{unit}'\nplatforms=['linux-x86_64']"))))
+            .unwrap_or_else(|| {
+                Some(format!(
+                    "name='{unit}'\njob='Builds.'\nplatforms=['linux-x86_64']"
+                ))
+            }))
     }
     fn release(&self, _: &str) -> Result<String> {
-        Ok("[[release]]".into())
+        Ok(RELEASE.into())
     }
 }
 
@@ -186,7 +219,7 @@ fn both_manifest_versions_count_and_the_row_cannot_omit_a_platform() {
     for at in ["m0", "m1"] {
         src.manifests.insert(
             (at.into(), "bravo".into()),
-            Some("name='bravo'\nplatforms=['macos-arm64']".into()),
+            Some("name='bravo'\njob='Builds.'\nplatforms=['macos-arm64']".into()),
         );
         assert!(rows.verify(&train, &passes, &src).is_err());
         src.manifests.clear();
@@ -223,9 +256,23 @@ fn kit_expands_once_and_contracts_keeps_its_own_wide_row() {
     assert!(rows.verify(&train, &gate[..1], &src).is_err());
 }
 
+const RELEASE: &str = r#"
+[[release]]
+repo = "demo"
+version = { scheme = "semver", tag = "{version}", next = "tag", sources = [] }
+trigger = { kind = "none", timeout = "10m" }
+[[release.platform]]
+name = "linux-x86_64"
+target = "x86_64-unknown-linux-gnu"
+units = []
+"#;
+
 #[test]
 fn release_cannot_silently_pack_another_units_work() {
-    no_packed_inputs("[[release]]\n[[release.platform]]\nunits=[]").unwrap();
+    no_packed_inputs(RELEASE).unwrap();
+    let packed = RELEASE.replace("units = []", "units = ['alpha']");
+    checked(&packed, "file.release.release.v1").unwrap();
+    assert!(no_packed_inputs(&packed).is_err());
     for bad in [
         "",
         "[[release]]\nplatform=1",
@@ -233,4 +280,91 @@ fn release_cannot_silently_pack_another_units_work() {
     ] {
         assert!(no_packed_inputs(bad).is_err());
     }
+}
+
+#[test]
+fn only_regular_modifications_on_both_sides_allow_a_kit_refresh() {
+    let (mut src, train) = history(&["kit/Cargo.toml"]);
+    src.branch
+        .get_mut("h1")
+        .unwrap()
+        .insert("units/alpha/Cargo.lock".into());
+    src.merged
+        .get_mut("m1")
+        .unwrap()
+        .insert("units/alpha/Cargo.lock".into());
+    let rows = policy();
+    let gate = passes(&["kit", "alpha", "bravo"]);
+    rows.verify(&train, &gate, &src).unwrap();
+    for at in ["h1", "m1"] {
+        src.irregular = paths(&[at]);
+        assert!(rows.verify(&train, &gate, &src).is_err());
+    }
+}
+
+#[test]
+fn invalid_toml_values_cannot_select_a_gate() {
+    let (mut src, train) = history(&["units/bravo/a"]);
+    let mut rows = policy();
+    rows.verdicts = vec!["linux".into()];
+    rows.units.get_mut("bravo").unwrap().verdicts = vec!["macos-arm64".into()];
+    let mut gate = passes(&["bravo"]);
+    gate[0].platform = "macos-arm64".into();
+    for at in ["m0", "m1"] {
+        src.manifests.insert(
+            (at.into(), "bravo".into()),
+            Some("name='bravo'\njob='Builds.'\nplatforms=['linux']".into()),
+        );
+    }
+    assert!(rows.verify(&train, &gate, &src).is_err());
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("landing");
+    let invalid = settings(ROWS).replace("overriders=['operator']", "");
+    std::fs::write(&file, &invalid).unwrap();
+    assert!(
+        Gate::read(
+            Path::new("demo.git"),
+            &file,
+            &hex::encode(Sha256::digest(invalid))
+        )
+        .is_err()
+    );
+    assert!(
+        no_packed_inputs(&RELEASE.replace("trigger = { kind = \"none\", timeout = \"10m\" }", ""))
+            .is_err()
+    );
+}
+
+#[test]
+fn a_valid_bound_train_still_needs_its_work_verified() {
+    use crate::receiver::{Mark, Update, tests::config};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("landing");
+    let text = settings(ROWS);
+    std::fs::write(&file, &text).unwrap();
+    let mut cfg = config("").unwrap();
+    cfg.landing_settings = Some(file);
+    let mut example: Value = serde_json::from_str(include_str!(
+        "../../../../../../contracts/lander/landing-attempt.v4.examples/ok/one-member.json"
+    ))
+    .unwrap();
+    example["land"]["evidence"]["settings"] = hex::encode(Sha256::digest(text)).into();
+    let mark = Mark::read(&format!("lander mark\n\n{example}\n"), |_| {}).unwrap();
+    let main = Update {
+        name: "refs/heads/main".into(),
+        old: "a".repeat(40),
+        new: "c".repeat(40),
+    };
+    let mut src = History::default();
+    src.branch.insert("b".repeat(40), paths(&["units/alpha/a"]));
+    src.merged.insert("c".repeat(40), paths(&["units/alpha/a"]));
+    let why = mark
+        .land
+        .unwrap()
+        .verify_with(&main, Path::new("demo.git"), &cfg, &src)
+        .unwrap_err();
+    assert_eq!(
+        why.to_string(),
+        "unit train work verification is not enabled"
+    );
 }

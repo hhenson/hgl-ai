@@ -186,7 +186,17 @@ impl Landing {
         }
     }
 
-    pub fn verify(&self, main: &Update, dir: &Path, settings: Option<&Path>) -> Result<()> {
+    pub fn verify(&self, main: &Update, dir: &Path, cfg: &super::Config) -> Result<()> {
+        self.verify_with(main, dir, cfg, &scope::Objects(cfg))
+    }
+
+    fn verify_with(
+        &self,
+        main: &Update,
+        dir: &Path,
+        cfg: &super::Config,
+        src: &impl scope::Source,
+    ) -> Result<()> {
         let base = match self {
             Self::Single(l) => &l.base,
             Self::Train(t) | Self::Units(t, _) => &t.base,
@@ -202,15 +212,18 @@ impl Landing {
             Self::Train(t) | Self::Units(t, _) => {
                 ensure!(main.new == t.tip, "main must move to the train tip");
                 let scope = if let Self::Units(_, gate) = self {
-                    let file = settings.context("unit trains require local landing settings")?;
+                    let file = cfg
+                        .landing_settings
+                        .as_deref()
+                        .context("unit trains require local landing settings")?;
                     Some((scope::Gate::read(dir, file, &t.evidence.settings)?, gate))
                 } else {
                     None
                 };
                 let mut previous = t.base.as_str();
                 for m in &t.members {
-                    let tree = m
-                        .verify(previous)
+                    let tree = src
+                        .merge(m, previous)
                         .with_context(|| format!("merge of #{}", m.pr))?;
                     if m.merge == t.tip {
                         ensure!(tree == t.tree, "the tip differs from the gated tree");
@@ -218,7 +231,7 @@ impl Landing {
                     previous = &m.merge;
                 }
                 if let Some((scope, gate)) = scope {
-                    scope.verify(t, gate, &scope::Objects)?;
+                    scope.verify(t, gate, src)?;
                     anyhow::bail!("unit train work verification is not enabled")
                 }
             }

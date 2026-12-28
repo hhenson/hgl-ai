@@ -1073,6 +1073,9 @@ check_limit = "10s"                 # for the whole `prepared` hook, from its st
 answer_wait = "2s"                  # once per source repository, once for
                                     # the database and once for the holder
 landing_settings = "/etc/example/landing.toml" # no default
+max_gate_file_bytes = 1048576       # each manifest or release list
+max_gate_diff_bytes = 1048576       # each branch or merge diff (raw, both modes)
+max_gate_tree_bytes = 4194304       # each inventory or file listing
 
 [receiver.hub]                      # the receiver's own identity
 url = "nats://hub.example"

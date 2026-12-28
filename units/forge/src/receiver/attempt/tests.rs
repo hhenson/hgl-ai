@@ -121,10 +121,14 @@ fn a_unit_train_carries_one_bounded_pair_of_places_per_target() {
         new: stated["tip"].as_str().unwrap().into(),
     };
     assert!(
-        land.verify(&main, std::path::Path::new("demo.git"), None)
-            .unwrap_err()
-            .to_string()
-            .contains("local landing settings")
+        land.verify(
+            &main,
+            std::path::Path::new("demo.git"),
+            &crate::receiver::tests::config("").unwrap()
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("local landing settings")
     );
     for (path, bad) in [
         ("/land/gate/1/platform", json!("linux-x86_64")),
@@ -296,4 +300,23 @@ fn a_refusal_states_the_nonce_and_the_place_that_the_hub_passed() {
     let lines = anyhow::anyhow!("git failed: a\nb").context("not \"read\"");
     let line = serde_json::to_string(&Refusal::of(&lines)).unwrap();
     assert!(!line.contains('\n'), "{line}");
+}
+
+#[test]
+fn the_three_gate_files_follow_the_published_contracts() {
+    for id in [
+        "file.unit.v1",
+        "file.lander.landing.v1",
+        "file.release.release.v1",
+    ] {
+        for kind in ["ok", "bad"] {
+            for (name, body) in examples(id, kind) {
+                assert_eq!(
+                    crate::schema::accepts(id, &body),
+                    kind == "ok",
+                    "{id}/{name}"
+                );
+            }
+        }
+    }
 }

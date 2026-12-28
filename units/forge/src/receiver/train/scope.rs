@@ -1,8 +1,9 @@
 //! Derive the unit gate from the destination and each link, independently
 //! of the list in the mark. No checkout, recipe or program from the push runs.
-use super::{Pass, Train};
+use super::{Member, Pass, Train};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -33,9 +34,15 @@ struct Row {
     paths: Option<Vec<String>>,
 }
 
+pub(super) struct Change {
+    paths: Names,
+    regular_edits: bool,
+}
+
 pub(super) trait Source {
+    fn merge(&self, member: &Member, parent: &str) -> Result<String>;
     fn fork(&self, parent: &str, head: &str) -> Result<String>;
-    fn paths(&self, from: &str, to: &str) -> Result<Names>;
+    fn paths(&self, from: &str, to: &str) -> Result<Change>;
     fn inventory(&self, at: &str) -> Result<Names>;
     fn manifest(&self, at: &str, unit: &str, whole: bool) -> Result<Option<String>>;
     fn release(&self, at: &str) -> Result<String>;
@@ -63,6 +70,14 @@ fn platform(name: &str) -> &str {
     }
 }
 
+/// Validate even the fields that do not select a target. Do not include
+/// untrusted file contents or TOML parser excerpts in a refusal.
+fn checked(text: &str, schema: &str) -> Result<Value> {
+    let value = toml::from_str(text).ok().context("invalid gate TOML")?;
+    ensure!(crate::schema::accepts(schema, &value), "invalid {schema}");
+    Ok(value)
+}
+
 impl Gate {
     pub(super) fn read(dir: &Path, file: &Path, digest: &str) -> Result<Self> {
         // facts::bind checks this canonical directory against the destination
@@ -73,19 +88,17 @@ impl Gate {
             .and_then(|n| n.strip_suffix(".git"))
             .context("missing destination name")?;
         let bytes = super::super::checked_settings(digest, file)?;
-        #[derive(Deserialize)]
-        struct Github {
-            gate: BTreeMap<String, toml::Value>,
-        }
-        let github: Github =
-            hgl_ai_kit::settings::parse_at(std::str::from_utf8(&bytes)?, file, "github")?;
-        let mut matches = github
-            .gate
-            .into_iter()
+        let settings = checked(std::str::from_utf8(&bytes)?, "file.lander.landing.v1")?;
+        let mut matches = settings["github"]["gate"]
+            .as_object()
+            .context("missing gates")?
+            .iter()
             .filter(|(repo, _)| repo.eq_ignore_ascii_case(name));
         let (_, row) = matches.next().context("missing destination gate")?;
         ensure!(matches.next().is_none(), "ambiguous destination gate");
-        let gate: Gate = row.try_into().ok().context("invalid destination gate")?;
+        let gate: Gate = serde_json::from_value(row.clone())
+            .ok()
+            .context("invalid destination gate")?;
         ensure!(
             !gate.followed && gate.units.keys().any(|u| u != "repository"),
             "expected a served repository with units"
@@ -95,14 +108,18 @@ impl Gate {
 
     /// A dependency refresh may also update the lock files of the units.
     /// Other moves across scopes, including a rename, are refused.
-    fn primary<'a>(&self, paths: &'a Names) -> Result<&'a str> {
+    fn primary<'a>(&self, change: &'a Change) -> Result<&'a str> {
+        let paths = &change.paths;
         let dependency = |p: &str| matches!(p, "kit/Cargo.toml" | "kit/Cargo.lock");
         let lock = |p: &str| {
             p.strip_prefix("units/")
                 .and_then(|p| p.strip_suffix("/Cargo.lock"))
                 .is_some_and(unit_name)
         };
-        if paths.iter().any(|p| dependency(p)) && paths.iter().all(|p| dependency(p) || lock(p)) {
+        if change.regular_edits
+            && paths.iter().any(|p| dependency(p))
+            && paths.iter().all(|p| dependency(p) || lock(p))
+        {
             return Ok("kit");
         }
         let mut primary = None;
@@ -176,7 +193,7 @@ impl Gate {
                 ensure!(!whole, "missing kit member manifest");
                 continue;
             };
-            let m: Manifest = toml::from_str(&text)
+            let m: Manifest = serde_json::from_value(checked(&text, "file.unit.v1")?)
                 .ok()
                 .context("unreadable unit manifest")?;
             ensure!(
@@ -270,7 +287,9 @@ fn no_packed_inputs(text: &str) -> Result<()> {
         #[serde(default)]
         units: Vec<String>,
     }
-    let list: List = toml::from_str(text).ok().context("invalid release list")?;
+    let list: List = serde_json::from_value(checked(text, "file.release.release.v1")?)
+        .ok()
+        .context("invalid release list")?;
     ensure!(
         list.release
             .iter()
