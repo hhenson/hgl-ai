@@ -15,7 +15,14 @@ static FILES: LazyLock<Value> = LazyLock::new(|| {
     schemas!(
         "bridge" / "seat-parts.v1",
         "bridge" / "seat-ref.v1",
+        "builder" / "doc.builder.build.v2",
+        "builder" / "evt.builder.built.v1",
+        "builder" / "evt.builder.built.v2",
+        "builder" / "packing.v1",
+        "builder" / "req.builder.run.v2",
+        "builder" / "summary.v1",
         "common" / "binding.v1",
+        "common" / "envelope.v1",
         "common" / "file.unit.v1",
         "coordinator" / "evt.coordinator.decision.v2",
         "forge" / "forge-find-result.v1",
@@ -37,7 +44,10 @@ static FILES: LazyLock<Value> = LazyLock::new(|| {
         "roles" / "evt.roles.blocked.v1",
         "roles" / "evt.roles.done.v2",
         "roles" / "evt.roles.ready.v1",
-        "roles" / "evt.roles.receipt.v2"
+        "roles" / "evt.roles.receipt.v2",
+        "tester" / "doc.tester.run.v2",
+        "tester" / "evt.tester.verdict.v1",
+        "tester" / "req.tester.run.v1"
     )
 });
 static PATTERNS: LazyLock<HashMap<String, Regex>> = LazyLock::new(|| {

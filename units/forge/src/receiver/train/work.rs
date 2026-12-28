@@ -2,15 +2,14 @@
 //! check of the same bounds under lock rejects a change or a new stream.
 use super::{Pass, Train};
 use crate::receiver::{Config, hub, wait};
+use crate::schema::accepts;
 use anyhow::{Context, Result, ensure};
 use futures::{TryStreamExt, stream};
 use hgl_ai_kit::{
     Message, Place,
     hub::{EVENTS, is_host},
-    testing::player::Contracts,
 };
 use serde_json::Value;
-use std::cell::RefCell;
 
 #[cfg(test)]
 mod tests;
@@ -33,13 +32,11 @@ impl Source for hub::Reader {
 }
 
 async fn verify_all(source: &impl Source, repo: &str, train: &Train, gate: &[Pass]) -> Result<()> {
-    let contracts = Contracts::built().ok().context("missing gate contracts")?;
     let proof = Proof {
         source,
         repo,
         train,
         pr: train.members.last().context("no routing PR")?.pr,
-        contracts: RefCell::new(contracts),
     };
     stream::iter(gate.iter().map(Ok))
         .try_for_each_concurrent(8, |pass| proof.pair(pass))
@@ -51,7 +48,6 @@ struct Proof<'a, S> {
     repo: &'a str,
     train: &'a Train,
     pr: u64,
-    contracts: RefCell<Contracts>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -101,17 +97,6 @@ fn id(value: &Value) -> Result<&str> {
 }
 
 impl<S: Source> Proof<'_, S> {
-    fn schema(&self, name: &str, body: &Value) -> Result<()> {
-        ensure!(
-            self.contracts
-                .borrow_mut()
-                .check_value(name, body)
-                .is_empty(),
-            "invalid {name}"
-        );
-        Ok(())
-    }
-
     fn summary(&self, pass: &Pass, kind: Kind, row: &Value) -> Result<()> {
         let arch = match row["arch"].as_str().context("missing architecture")? {
             "aarch64" => "arm64",
@@ -119,10 +104,14 @@ impl<S: Source> Proof<'_, S> {
         };
         let os = row["platform"].as_str().context("missing platform")?;
         ensure!(
-            row["repo"] == self.repo
+            row["v"] == 1
+                && row["repo"] == self.repo
                 && row["head"] == self.train.tip
                 && row["base_sha"] == self.train.base
                 && row["tree"] == self.train.tree
+                && row
+                    .get("checkout_sha")
+                    .is_none_or(|sha| *sha == self.train.tip)
                 && row["unit"] == pass.unit
                 && pass.platform == format!("{os}-{arch}")
                 && row["purpose"] == "gate"
@@ -130,6 +119,10 @@ impl<S: Source> Proof<'_, S> {
                 && row["status"] == "pass"
                 && row["dirty"] != true
                 && row["worktree"] != true
+                && row.get("tests").is_none_or(|tests| tests["failed"] == 0)
+                && row.get("full").is_none_or(
+                    |v| v == true || (kind == Run && pass.unit == "repository" && v == false)
+                )
                 && absent(row, &["without", "replaced", "superseded_by", "for", "set"])
                 && row.get("worktree_trigger").is_none_or(|v| v == "full")
                 && row.get("times").is_none_or(|v| v == 1)
@@ -189,7 +182,7 @@ impl<S: Source> Proof<'_, S> {
             (Run, 1) => "evt.tester.verdict.v1",
             _ => anyhow::bail!("unknown gate event version"),
         };
-        self.schema(schema, &m.body)?;
+        ensure!(accepts(schema, &m.body), "invalid {schema}");
         self.summary(pass, kind, &m.body)?;
         Ok(m)
     }
@@ -213,7 +206,7 @@ impl<S: Source> Proof<'_, S> {
         let doc: Value = serde_json::from_slice(&data)
             .ok()
             .context("invalid gate record")?;
-        self.schema(schema, &doc)?;
+        ensure!(accepts(schema, &doc), "invalid {schema}");
         self.summary(pass, kind, &doc)?;
         ensure!(doc["id"] == *key, "different gate record");
         match kind {
@@ -221,9 +214,13 @@ impl<S: Source> Proof<'_, S> {
                 let request = &doc["asked"]["request"];
                 let env = &request["env"];
                 let job = &request["body"];
+                let stamped: hgl_ai_kit::hub::Envelope = serde_json::from_value(env.clone())
+                    .ok()
+                    .context("invalid gate envelope")?;
                 let about = &env["about"];
                 ensure!(
-                    env["sender"] == "lander"
+                    stamped.check().is_ok()
+                        && env["sender"] == "lander"
                         && env["kind"] == "req.builder.run"
                         && env["v"] == 2
                         && absent(env, &["seat", "seat_parts"])
@@ -233,6 +230,7 @@ impl<S: Source> Proof<'_, S> {
                         && about["head"] == self.train.tip
                         && job["issue"] == self.pr
                         && job["base"] == self.train.base
+                        && job["requester"] == "lander"
                         && no_seat(job)
                         && same(
                             job,
@@ -266,7 +264,8 @@ impl<S: Source> Proof<'_, S> {
             ensure!(
                 original.get("reused").is_none()
                     && original["host"] == reuse["host"]
-                    && row["fingerprint"].is_string()
+                    && row["fingerprint"].as_str().is_some_and(|v| !v.is_empty())
+                    && (kind == Run || row["work_key"].as_str().is_some_and(|v| !v.is_empty()))
                     && same(
                         &row,
                         &original,
@@ -312,6 +311,8 @@ impl<S: Source> Proof<'_, S> {
                         record,
                         &[
                             "host",
+                            "platform",
+                            "arch",
                             "recipe_rev",
                             "full",
                             "kind",
@@ -339,6 +340,10 @@ impl<S: Source> Proof<'_, S> {
         tested_build(&run.row, &build.row)?;
         if let Some(original) = &run.maker {
             if original["build"] == build.row["id"] {
+                ensure!(
+                    original["asked"]["event"]["id"] == built.env.id,
+                    "wrong original build event"
+                );
                 tested_build(original, &build.row)?;
             } else {
                 let prior = self.work(pass, Build, &original["build"]).await?;

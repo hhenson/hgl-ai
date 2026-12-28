@@ -35,6 +35,7 @@ impl Example {
         let mut request = fixture!("builder/req.builder.run.v2.examples/ok/gate");
         let tree = "f".repeat(40);
         built["body"]["tree"] = json!(tree);
+        built["body"]["checkout_sha"] = built["body"]["head"].clone();
         run["tree"] = json!(tree);
         request["env"]["about"] = built["env"]["about"].clone();
         for key in ["id", "repo", "unit", "head"] {
@@ -54,6 +55,7 @@ impl Example {
         verdict["body"]["word"] = json!("pass");
         let mut build = built["body"].clone();
         build["asked"] = json!({"request":request});
+        build["work_key"] = json!("batch-work");
         build["fingerprint"] = json!("build-inputs");
         run["fingerprint"] = json!("test-inputs");
         let tip = build["head"].as_str().unwrap().to_owned();
@@ -159,6 +161,7 @@ async fn require_both_original_events_for_the_last_pr_and_exact_tree() {
         (102, "/env/about/head", json!("c".repeat(40))),
         (101, "/env/about/repo", json!("other")),
         (102, "/env/about/ask", json!("other")),
+        (101, "/body/checkout_sha", json!("a".repeat(40))),
         (101, "/body/head", json!("b".repeat(40))),
         (101, "/body/base_sha", json!("b".repeat(40))),
         (102, "/body/tree", json!("e".repeat(40))),
@@ -181,6 +184,7 @@ async fn the_two_bound_records_must_agree_with_the_request_and_trigger() {
     e.verify().await.unwrap();
     e.reject(&[
         (11, "/asked/request/env/sender", json!("operator")),
+        (11, "/asked/request/body/requester", json!("operator")),
         (11, "/asked/request/body/issue", json!(12)),
         (11, "/asked/request/body/base", json!("b".repeat(40))),
         (12, "/asked/event/id", json!("other")),
@@ -202,6 +206,7 @@ async fn a_restatement_needs_the_producing_build_and_the_run_on_that_artifact() 
     let mut e = Example::reused();
     e.verify().await.unwrap();
     e.reject(&[
+        (21, "/work_key", json!("other")),
         (21, "/purpose", json!("ready")),
         (21, "/head", json!("b".repeat(40))),
         (21, "/steps/0/name", json!("other")),
@@ -230,4 +235,72 @@ async fn a_restatement_needs_the_producing_build_and_the_run_on_that_artifact() 
     let mut e = Example::reused();
     e.train.evidence.hub.pop();
     assert!(e.verify().await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn both_platforms_must_prove_the_last_pr_even_if_the_first_passes() {
+    let mut e = Example::gate();
+    e.train.members.insert(
+        0,
+        Member {
+            pr: 9,
+            head: "a".repeat(40),
+            merge: "b".repeat(40),
+            visit: String::new(),
+            facts: String::new(),
+            issues: vec![5],
+        },
+    );
+    let mut mac = Example::gate();
+    let build = json!("20261220-070101-ab0006");
+    let run = json!("20261220-070202-cd0006");
+    for seq in [101, 102, 11, 12] {
+        let row = if seq > 100 {
+            &mut mac.at(seq)["body"]
+        } else {
+            mac.at(seq)
+        };
+        row["platform"] = json!("macos");
+        row["arch"] = json!("aarch64");
+        if seq == 101 || seq == 11 {
+            row["id"] = build.clone();
+        } else {
+            row["id"] = run.clone();
+            row["build"] = build.clone();
+        }
+    }
+    let env = &mut mac.at(11)["asked"]["request"];
+    env["body"]["platform"] = json!("macos");
+    env["body"]["arch"] = json!("aarch64");
+    env["body"]["id"] = build.clone();
+    env["env"]["id"] = json!("ask-mac");
+    mac.at(12)["asked"]["event"]["build"] = build;
+    mac.at(12)["asked"]["event"]["id"] = json!("built-mac");
+    for (seq, event) in [(101, "built-mac"), (102, "tested-mac")] {
+        let (stream, subject, mut data) = mac.data.remove(&seq).unwrap();
+        data["env"]["id"] = json!(event);
+        data["env"]["about"]["ask"] = json!("ask-mac");
+        e.data.insert(seq + 2, (stream, subject, data));
+    }
+    e.save(13, Build, mac.at(11).take());
+    e.save(14, Run, mac.at(12).take());
+    let gate = [
+        Pass {
+            unit: "demo".into(),
+            platform: "linux-x86_64".into(),
+            build: 101,
+            verdict: 102,
+        },
+        Pass {
+            unit: "demo".into(),
+            platform: "macos-arm64".into(),
+            build: 103,
+            verdict: 104,
+        },
+    ];
+    verify_all(&e, "demo", &e.train, &gate).await.unwrap();
+    e.at(104)["env"]["about"]["pr"] = json!(9);
+    assert!(verify_all(&e, "demo", &e.train, &gate).await.is_err());
+    e.data.remove(&104);
+    assert!(verify_all(&e, "demo", &e.train, &gate).await.is_err());
 }

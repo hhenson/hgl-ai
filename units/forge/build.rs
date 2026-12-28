@@ -57,6 +57,7 @@ fn main() -> io::Result<()> {
     writeln!(out, "&[")?;
     for owner in [
         "bridge",
+        "builder",
         "common",
         "coordinator",
         "forge",
@@ -65,6 +66,7 @@ fn main() -> io::Result<()> {
         "release",
         "roles",
         "rules",
+        "tester",
     ] {
         let dir = root.join(owner);
         println!("cargo:rerun-if-changed={}", dir.display());
