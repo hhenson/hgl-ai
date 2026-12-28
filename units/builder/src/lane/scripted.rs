@@ -37,6 +37,7 @@ pub(crate) struct Script {
     pub freed: tokio::sync::Notify,
     pub run: Mutex<Option<Arc<Run>>>,
     pub kept: AtomicBool,
+    pub superseded: AtomicBool,
     pub kept_dir: Mutex<Option<String>>,
     pub kit: AtomicBool,
 }
@@ -295,6 +296,9 @@ impl Executor for Script {
     }
     fn unsettled(&self) -> bool {
         self.kept.load(Ordering::Relaxed)
+    }
+    fn superseded(&self) -> bool {
+        self.superseded.load(Ordering::Relaxed)
     }
     fn settle(&self, dir: Option<&str>) -> Result<(), HostError> {
         let kept = self.kept_dir.lock().unwrap();

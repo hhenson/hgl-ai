@@ -670,8 +670,12 @@ impl Worker {
                 }
             }
             // The new owner of a remote root has the same tree, and lets this worker do
-            // nothing there any more. The checkout is its to free.
+            // nothing there any more. The checkout is its to free. That does not end a writer
+            // that has expired here, and the exit must not wait for it either.
             if told && self.lane.exec.superseded() {
+                if expired {
+                    self.slots.leave_writer(id);
+                }
                 return;
             }
             // Such a command or writer may never end. A stop does not wait for it: the next

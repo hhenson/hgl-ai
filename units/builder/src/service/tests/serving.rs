@@ -2150,29 +2150,36 @@ async fn a_stop_does_not_wait_for_a_command_that_may_never_end() {
     ownership.abort();
 }
 
+/// The cleanup of FIRST, a lost build, has reached its limit, and the successor hears of
+/// it. Its writer has the checkout until the sender is dropped.
+async fn expired_cleanup(site: &Site) -> mpsc::Sender<()> {
+    site.list_build();
+    let make = site.hold_make().await;
+    let (entered, freeing) = oneshot::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    *site.script.free.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered.send(());
+        let _ = wait.recv();
+    }));
+    let wake = owner::late_doc("host-a");
+    let mut told = site.h.doc_watch(&wake).await.unwrap();
+    site.worker.fence();
+    drop(make);
+    freeing.await.unwrap();
+    site.clock.advance(chrono::Duration::minutes(15));
+    // The successor hears of it only after the limit.
+    told.next().await.unwrap().unwrap();
+    go
+}
+
 /// hgl-ai#6013: the cleanup of a lost build reaches its limit, and its writer goes on. The
 /// tree is freed once, whether a stop comes first or the writer ends.
 #[tokio::test(start_paused = true)]
 async fn an_expired_cleanup_of_a_lost_build_holds_up_no_stop() {
     for stop in [true, false] {
         let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
-        site.list_build();
-        let make = site.hold_make().await;
-        let (entered, freeing) = oneshot::channel();
-        let (go, wait) = mpsc::channel::<()>();
-        *site.script.free.lock().unwrap() = Some(Box::new(move || {
-            let _ = entered.send(());
-            let _ = wait.recv();
-        }));
-        let wake = owner::late_doc("host-a");
-        let mut told = site.h.doc_watch(&wake).await.unwrap();
+        let go = expired_cleanup(&site).await;
         let worker = &site.worker;
-        worker.fence();
-        drop(make);
-        freeing.await.unwrap();
-        site.clock.advance(chrono::Duration::minutes(15));
-        // The successor hears of it only after the limit.
-        told.next().await.unwrap().unwrap();
         assert!(worker.drained().now_or_never().is_none());
         if stop {
             worker.quiesce();
@@ -2193,6 +2200,27 @@ async fn an_expired_cleanup_of_a_lost_build_holds_up_no_stop() {
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0]["user"]["build"], FIRST);
     }
+}
+
+/// hgl-ai#6013: the new owner of a remote root frees the checkout, so this worker tries no
+/// more. Its expired writer still goes on, and the exit does not wait for it.
+#[tokio::test(start_paused = true)]
+async fn an_expired_cleanup_on_a_superseded_root_holds_up_no_exit() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.script
+        .superseded
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let go = expired_cleanup(&site).await;
+    let worker = &site.worker;
+    // Without a stop.
+    worker.drained().await;
+    assert!(worker.slots.writing(FIRST));
+    assert_eq!(worker.leaves_writers().now_or_never(), Some(true));
+    let next = crate::live::Live::new(&worker.lane.cfg.root);
+    assert!(!next.take(FIRST).unwrap());
+    drop(go);
+    worker.slots.writer_done(FIRST).await;
+    assert!(!worker.leaves_writers().await);
 }
 
 /// hgl-ai#6013: one sweep has freed the checkout and still writes the record when another
