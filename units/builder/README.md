@@ -1286,6 +1286,9 @@ each filter given, also a landed artifact that no builder has taken yet, whose s
 `--json` it prints the JSON array of matching records. `--limit N` gives the N newest of
 these by the time in the ID, newest first; without it the order is not fixed. A bad value,
 a repeated flag or an unknown option is a usage error.
+The claim of a landed artifact stays after its build has ended. So `list` and `resources`
+take an artifact as not taken only once the hub has no build under its ID, whatever the
+listing of the builds had (#6659).
 `speed [UNIT]` takes `--repo REPO`, `--unit UNIT`, `--platform PLATFORM` (`linux`,
 `macos`, `windows`, or `<os>-<arch>`) and `--limit N` (#5451). It summarizes matching
 passed builds that were neither reused, replaced nor run with `without`, taking the N
