@@ -310,56 +310,80 @@ fn edited(seq: u64) -> Message {
 }
 
 /// The reviewer answers in today's EVT, whose places through the cutoff at 30 hold
-/// no copy. How often a review was asked for, and history was missing.
-async fn answered_now(p: &Player, ctx: &Ctx) -> (usize, usize) {
+/// no copy. How often a review was asked for, how often history was missing, and how
+/// many EVTs the row knows of.
+async fn answered_now(p: &Player, ctx: &Ctx) -> (usize, usize, usize) {
+    // The hub takes the answer after this EVT was made, so that it is of this one.
+    p.clock.advance(chrono::Duration::seconds(1));
     upgrade(p, 38);
     let mut answer = receipt(&asks(p)[0], 41, SOL, "clean");
     inject(p, &mut answer);
     let d = revoke("bridge.host-b", 30);
     assert_eq!(d.handle(ctx, &answer).await, Handled::Done);
-    (asks(p).len(), unproved(p).len())
+    let today = ctx.hub.stream_state("evt.forge.pr").await.unwrap().created;
+    let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
+    let proofs = pool.unwrap().value["row"]["proofs"].clone();
+    let seen = &proofs["seen"][answer.env.id.as_str()];
+    assert_eq!(seen["origin"]["created"], json!(today));
+    let evts = proofs["evts"].as_array().unwrap().len();
+    (asks(p).len(), unproved(p).len(), evts)
+}
+
+/// What `answered_now` gives if the task had an event in the EVT between, and if not.
+fn known(between: bool) -> (usize, usize, usize) {
+    if between { (1, 1, 3) } else { (2, 0, 2) }
 }
 
 /// The one event of the task in the EVT between is a question's. While it is handled
 /// the next EVT is made.
 #[tokio::test]
 async fn an_evt_that_goes_while_its_event_is_handled_is_known() {
-    let (p, unit, ctx, mut m) = setup_route(19, false, false).await;
-    let answering = p.answer_requests(&unit).await;
-    upgrade(&p, 60);
-    inject(&p, &mut m);
-    play(&ctx, &m).await;
-    let mut asked = decisions(&p, "review").remove(0);
-    asked.env.id = "question-asked".into();
-    asked.place = hgl_ai_kit::Place::new("EVT", 40);
-    asked.body = json!({"trigger":0,"rule":"owner-question-asked","action":"again",
-        "state":"not-acted","to":null,"candidates":[],"reason":"a question holds the task"});
-    p.hub.remake_stream("EVT");
-    let hub = p.hub.clone();
-    let remade = Box::pin(async move { hub.remake_stream("EVT") });
-    let pool: altered::Call = |name, read| name == "doc.coordinator.pool" && read.is_null();
-    play(&during(&ctx, pool, remade), &asked).await;
-    assert_eq!(answered_now(&p, &ctx).await, (1, 1));
-    assert!(answering.findings().is_empty());
+    for between in [false, true] {
+        let (p, unit, ctx, mut m) = setup_route(19, false, false).await;
+        let answering = p.answer_requests(&unit).await;
+        upgrade(&p, 60);
+        inject(&p, &mut m);
+        play(&ctx, &m).await;
+        let mut asked = decisions(&p, "review").remove(0);
+        asked.env.id = "question-asked".into();
+        asked.place = hgl_ai_kit::Place::new("EVT", 40);
+        asked.body = json!({"trigger":0,"rule":"owner-question-asked","action":"again",
+            "state":"not-acted","to":null,"candidates":[],"reason":"a question holds the task"});
+        p.hub.remake_stream("EVT");
+        if between {
+            let hub = p.hub.clone();
+            let remade = Box::pin(async move { hub.remake_stream("EVT") });
+            let pool: altered::Call = |name, read| name == "doc.coordinator.pool" && read.is_null();
+            play(&during(&ctx, pool, remade), &asked).await;
+        } else {
+            p.hub.remake_stream("EVT");
+        }
+        assert_eq!(answered_now(&p, &ctx).await, known(between));
+        assert!(answering.findings().is_empty());
+    }
 }
 
 /// Both are made within one tick of the clock, and one process sees the only event
 /// of the task in each.
 #[tokio::test]
 async fn two_evts_of_one_moment_are_told_apart() {
-    let (p, unit, ctx, mut m) = setup_route(19, false, false).await;
-    let answering = p.answer_requests(&unit).await;
-    upgrade(&p, 60);
-    inject(&p, &mut m);
-    play(&ctx, &m).await;
-    let d = service();
-    let idle = event("bridge/evt.bridge.seat.v1.examples/ok/idle", 40);
-    for _ in 0..2 {
-        assert_eq!(d.handle(&ctx, &idle).await, Handled::Done);
-        p.hub.remake_stream("EVT");
+    for between in [false, true] {
+        let (p, unit, ctx, mut m) = setup_route(19, false, false).await;
+        let answering = p.answer_requests(&unit).await;
+        upgrade(&p, 60);
+        inject(&p, &mut m);
+        play(&ctx, &m).await;
+        let d = service();
+        let idle = event("bridge/evt.bridge.seat.v1.examples/ok/idle", 40);
+        for given in [true, between] {
+            if given {
+                assert_eq!(d.handle(&ctx, &idle).await, Handled::Done);
+            }
+            p.hub.remake_stream("EVT");
+        }
+        assert_eq!(answered_now(&p, &ctx).await, known(between));
+        assert!(answering.findings().is_empty());
     }
-    assert_eq!(answered_now(&p, &ctx).await, (1, 1));
-    assert!(answering.findings().is_empty());
 }
 
 /// The request went out in an EVT that has gone since, at this place. An answer
