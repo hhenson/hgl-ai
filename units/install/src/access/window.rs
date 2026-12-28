@@ -64,7 +64,7 @@ pub struct Mark {
     pub at: String,
     /// The repository's receiver that it was made for.
     pub receiver: String,
-    /// It came with a landing (`landing-attempt.v1`, or v2 for a train). Else it moved alone, as a fence.
+    /// It came with a landing (v1, or v2 or v4 for a train). Else it moved alone, as a fence.
     pub lands: bool,
 }
 
@@ -521,6 +521,9 @@ mod tests {
             assert!(mark.lands);
             assert_eq!(mark.receiver, train["receiver"].as_str().unwrap());
 
+            // JSON constants compare numbers by value, as in the kit.
+            forge.mark.borrow_mut()["v"] = json!(4.0);
+            assert!(step(&forge, &r).unwrap().mark.unwrap().lands);
             forge.mark.borrow_mut()["land"]["gate"][0]["verdict"] = Value::Null;
             assert!(step(&forge, &r).unwrap_err().contains("states no attempt"));
         }
