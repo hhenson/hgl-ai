@@ -77,9 +77,6 @@ pub(super) struct Routing {
     // earlier version still reads the row.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     repeated_in: Vec<Option<Origin>>,
-    // Up to where a failed gate was not the change's fault.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    elsewhere: Option<sendback::Elsewhere>,
     // The findings that the author disputes or has disputed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     disputes: Vec<dispute::Dispute>,
@@ -1432,14 +1429,10 @@ impl Handling<'_> {
         // judged below. Any other waits for a new head. Say so once for each,
         // so that none vanishes.
         let mut later = j.row.routing.take_repeated();
-        if let Some(elsewhere) = j.row.gate_again(&later) {
-            j.row.routing.elsewhere = Some(elsewhere);
-            if let Some(order) = j.row.routing.sendback.take() {
-                later.retain(|(_, after)| *after != order.id);
-                if !order.sent {
-                    j.row.sent_back(&order);
-                }
-            }
+        // One after a failed gate alone ends its send-back below (#6624).
+        let kept = later.len();
+        later.retain(|(ready, order)| !j.row.ends_for_gate(*ready, order));
+        if later.len() < kept {
             rev = j.save(hub, Some(rev)).await?;
         }
         let (kept, waits): (Vec<_>, Vec<_>) = later
@@ -1503,6 +1496,14 @@ impl Handling<'_> {
         let mut sendback = self.standing(hub, &j.row).await?;
         // The head merges after all, so the change goes on as it is.
         sendback = sendback.filter(|back| !j.row.withdrawn(back));
+        // Somebody said that the gate failed for another fault. The operator's
+        // word ends the send-back only with the step that it makes.
+        let elsewhere = j.row.gate_again(ready_at.unwrap_or_default());
+        let by_step = elsewhere == Some(sendback::Elsewhere::Step);
+        let for_gate = j.row.routing.sendback.as_ref();
+        if elsewhere.is_some() && for_gate.is_some_and(|o| j.row.for_gate(o)) {
+            sendback = None;
+        }
         let mut snapshot = Snapshot::default();
         let mut evidence = None;
         // The review that was asked for went out before the designer's read,
@@ -1553,7 +1554,7 @@ impl Handling<'_> {
         }
         if let Some(c) = candidate.as_ref() {
             // Failed work goes back, so nobody is asked to read it.
-            let at = (sendback.is_none() && !held).then_some(trigger);
+            let at = (sendback.is_none() && !held && !by_step).then_some(trigger);
             let by = (&rules, rules_doc.revision);
             let read = Box::pin(self.contract_read(hub, &mut j, &mut rev, c, by, at)).await?;
             let ControlFlow::Break(read) = read else {
@@ -1703,7 +1704,7 @@ impl Handling<'_> {
                 // keep the reviewer from the answer to a dispute. It waits.
                 let alone = objections.len() == 1
                     && raised.edits.is_none()
-                    && j.row.faults(entry).is_empty();
+                    && j.row.found(entry).is_empty();
                 if dispute.is_some() && alone {
                     sendback = sendback.filter(|back| !back.untold);
                 }
@@ -1789,7 +1790,7 @@ impl Handling<'_> {
                             && back.told_findings.as_ref().is_some_and(Vec::is_empty)
                             && back.edits.is_none()
                             && back.conflict.is_none()
-                            && j.row.faults((known, newer)).is_empty()
+                            && j.row.found((known, newer)).is_empty()
                     }
                     None => !j.row.routing.left(Some(order)) && j.row.routing.kept_review(order),
                 }
@@ -1891,7 +1892,6 @@ impl Handling<'_> {
                 change: c,
                 ready,
                 newest: newest.or_newer(ready),
-                elsewhere: j.row.routing.elsewhere(),
                 rules: rules_doc.revision,
                 main,
                 known,
@@ -1899,6 +1899,10 @@ impl Handling<'_> {
                 now: hub.clock().now(),
             }
         });
+        // The step gets nowhere, so all stays as it was before the word.
+        if by_step && ask.is_none() && sendback.is_none() {
+            return Ok(ControlFlow::Break(None));
+        }
         let mut unrun_alert = false;
         if !held
             && let (Some(ask), Some(now)) = (&ask, &visit)
@@ -2071,6 +2075,10 @@ impl Handling<'_> {
                         return Ok(ControlFlow::Continue(()));
                     }
                 }
+                // It ends with the save of the step.
+                if by_step && slot == Slot::Sendback && want.is_none() {
+                    continue;
+                }
                 let supersedes = match &old {
                     Some(o) if o.sent || hub.fetch(&o.id).await?.is_some() => Some(o.id.clone()),
                     _ => None,
@@ -2151,6 +2159,15 @@ impl Handling<'_> {
                     j.row.sent_back(&order);
                     if reviewing && order.intent.action == "review" {
                         j.row.routing.retire_review_retry();
+                    }
+                    // A bind that won is finished before what sets it aside.
+                    let sent = j.row.routing.sendback.as_ref();
+                    if slot == Slot::Sendback
+                        && elsewhere.is_some()
+                        && sent.is_some_and(|o| j.row.for_gate(o))
+                    {
+                        j.save(hub, Some(rev)).await?;
+                        return Ok(ControlFlow::Continue(()));
                     }
                 }
                 Delivery::Pending => continue,

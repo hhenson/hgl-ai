@@ -21,7 +21,7 @@ pub(super) fn step(id: &str, edit: impl FnOnce(&mut Value)) -> Message {
 
 pub(super) async fn take(d: &Dispatch, ctx: &Ctx, m: &Message) -> WayOutcome {
     let ov: Override = serde_json::from_value(m.body.clone()).unwrap();
-    d.way(ctx, m, &ov).await
+    d.way_or_later(ctx, m, &ov).await.unwrap()
 }
 
 /// A change that lands on one clean receipt, and its request to a reviewer

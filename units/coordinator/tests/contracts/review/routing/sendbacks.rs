@@ -566,7 +566,7 @@ pub(super) async fn pin_update(n: u64) -> (Player, UnitToml, Ctx, Message) {
 }
 
 /// A pin update at HEAD, ready, with room for `n` tasks in hand.
-async fn pin_ready(n: u64) -> (Player, UnitToml, Ctx, Message) {
+pub(super) async fn pin_ready(n: u64) -> (Player, UnitToml, Ctx, Message) {
     let (p, unit, ctx, _) = setup_candidate(19, true, false, Some(MAIN), None).await;
     pin_worker(&p, &ctx, n).await;
     (p, unit, ctx, pin_updater_ready(9, HEAD, Some(40)))

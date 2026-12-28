@@ -964,11 +964,18 @@ Contradictory answers still go to the controller. A refusal that comes
 before its PR's task is known is kept with the PR until then.
 
 A failed gate can have its fault elsewhere: in `main`, in a host, or in another
-change of a shared train. A Ready at the same head after that refusal says so, and
-so does the operator's `land` step (#6624). Then the send-back ends, also on a later
-`main`, and the landing is asked for once more with the review that it has. If that
-fails too, it goes back again. A send-back that also has findings, edits or a
-conflict stands.
+change of a shared train. One more Ready at the same head says so, if its EVT place is
+after that refusal, and so does the operator's `land` step (#6624). Both speak only of
+the entry that failed at this visit. Then nothing goes back for it, or the send-back
+ends, also on a later `main`, and the landing is asked for once more with the review
+that it has. It does not matter which event arrives first, or whether a question to
+the owner held the send-back. If the next gate fails too, that goes back again. A
+send-back that also has findings, edits or a conflict stands. The first Ready of a
+visit says nothing of a gate that failed before it.
+
+The operator's step ends the send-back with the save of the new land step. A refused
+step leaves it as it was. A bind of a takeover that has not won is made void first. One
+that won is finished, note and all, before the landing is asked for.
 
 The author is the task's bound implementor, else the control seat whose
 topic the task is. Both get the note first, then the decision that names
@@ -984,11 +991,13 @@ again at the next delivery. If the bridge refuses it for any other reason and
 no turn runs, one `escalate` says so, and the same pick is not asked for
 again under the same rules. An author that cannot be named goes to the controller.
 
-A send-back is made once for each visit, but for a newer `main` (below) and for
-edits of the designer that came after it (above). It stays as decided once its note,
+A send-back is made once for each visit, but for a newer `main` (below), for
+edits of the designer that came after it (above), and for what is found once a failed
+gate was asked for again (above). It stays as decided once its note,
 decision or bind is out, and until then it is decided again from what is known.
 While it stands, no review goes out for that head. Each Ready that arrives there
-after the note records one wait, except one that opens a dispute (below). A new
+after the note records one wait, except one that opens a dispute (below) or that
+answers a failed gate alone (above). A new
 head, or a push that returns to this one, starts a new visit and its review carries
 the earlier findings. An order belongs to the visit in which its Ready stands, by
 EVT place, so an earlier event that comes late sends nothing again. A note that is
@@ -1580,7 +1589,7 @@ neither mends it.
 | status, or a refusal with `retry` | hold: the lander keeps the ask |
 | `review` refused | review, then a new step on newer evidence |
 | `build_not_run` | a new step when its wait is over, or at once on a newer Ready of this head, a moved `main` or the operator's word. After the last try one `escalate` (see "Work that was not run") |
-| failed gate, also of a red shared train | slice 4 sends it back; a new head asks again. So does a newer Ready of this head, or the operator's word: its fault was elsewhere (#6624). Each is one new step. If `main` moved first, nothing goes back and a new step gets a fresh gate |
+| failed gate, also of a red shared train | slice 4 sends it back; a new head asks again. So does one more Ready of this head after the refusal, or the operator's word: its fault was elsewhere (#6624). Each is one new step. If `main` moved first, nothing goes back and a new step gets a fresh gate |
 | conflict | the same, but only a new head asks again |
 | `stacked`, `WAIT`, `BEHIND` | a new step when `main` moves, and on nothing else; if it names no `main`, one `escalate` |
 | any other refusal | one `escalate`, then a new step on newer evidence or Ready |
@@ -1794,7 +1803,9 @@ So `unit.toml` does not list the contract in `provides`.
 The review, the signoff and the lander's own gate still have to hold. It is
 refused if the task is over, the change has moved, the lander still has the
 ask, the operator dropped this head, or the review no longer holds. Its
-decision is marked `override` and names the request.
+decision is marked `override` and names the request. If its outcome is not known
+after `step_tries`, the request has no answer yet, since the row can have it saved.
+The kit asks again, also after a restart, until the step is made or refused.
 
 Against a step that binds, these do not stand: N, the repository cap, account
 limits and usage, a hold, an open question to the owner, `start_labels`, a

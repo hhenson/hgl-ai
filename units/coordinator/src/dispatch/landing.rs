@@ -565,6 +565,12 @@ impl Land {
             && match &self.state {
                 Standing::Asking | Standing::Queued => true,
                 Standing::Refused(newer) => newer.at().newer(&r.at()),
+                // The lander did not take the newer one, which says nothing more
+                // of the older.
+                Standing::Denied { seq, origin, .. } => {
+                    let (seq, origin) = (*seq, *origin);
+                    !r.at().newer(&At { seq, origin })
+                }
                 _ => false,
             }
     }
@@ -597,12 +603,11 @@ impl Land {
                 due || ask.ready.newer(&r.at()) || (r.main.is_some() && r.outdated(ask.known))
             }
             // One found on an older `main` went back to nobody, so it needs a
-            // fresh gate. Else a new head mends an author's fault, unless
-            // somebody said that the gate failed for another one (#6624).
+            // fresh gate. Else a new head mends an author's fault. A Ready after
+            // a failed gate says that its fault was elsewhere (#6624).
             Standing::Refused(r) if r.fault().is_some() => {
                 let gate = r.fault() == Some(refusal::Fault::Gate);
-                let elsewhere = ask.elsewhere.filter(|_| gate);
-                r.outdated(ask.known) || elsewhere.is_some_and(|at| !r.at().newer(&at))
+                r.outdated(ask.known) || (gate && ask.ready.newer(&r.at()))
             }
             Standing::Refused(r) if waits(r) => {
                 (r.main.is_some() && moved(&r.main))
@@ -787,8 +792,6 @@ pub(super) struct Ask<'a> {
     pub ready: At,
     /// The newest place of that Ready, the review and the signoff.
     pub newest: At,
-    /// Up to where a failed gate was not the fault of the change.
-    pub elsewhere: Option<At>,
     pub rules: Revision,
     pub main: Option<&'a str>,
     /// The newest `main` that a lander event named, and its place.
@@ -886,10 +889,28 @@ impl routing::Routing {
         })
     }
 
-    /// The operator's request that is to renew the step of this visit.
-    pub(super) fn wants_landing(&self, now: &Visit) -> Option<&str> {
-        let wanted = self.step(Some(now))?.wanted.as_ref()?;
-        Some(&wanted.request)
+    /// Whether the operator's word is to renew the landing that this answer
+    /// ended.
+    pub(super) fn lands_past(&self, now: &Visit, r: &Refusal) -> bool {
+        match self.step(Some(now)) {
+            Some(l) => l.wanted.is_some() && l.names(Some(&r.request)),
+            // An entry of somebody else, before any step.
+            None => {
+                let pass = self.pass.as_ref();
+                pass.is_some_and(|p| p.land && p.covers(now))
+            }
+        }
+    }
+
+    /// The Ready that the step of this visit rests on.
+    pub(super) fn rests_on(&self, now: &Visit) -> Option<At> {
+        self.step(Some(now)).map(Land::visit_at)
+    }
+
+    /// Whether this request of the operator has become a step to land.
+    pub(super) fn landed_by(&self, request: &str) -> bool {
+        let asked = self.land.as_ref().and_then(|l| l.asked.as_ref());
+        asked.is_some_and(|a| a.request == request)
     }
 
     /// Whether a landing of this visit that the operator asked for has yet to
@@ -1235,6 +1256,11 @@ impl Handling<'_> {
             _ => None,
         };
         if fresh || met.is_some() {
+            // The send-back that the operator's word sets aside stands until
+            // the step does, so that a refusal of the word leaves it.
+            if fresh && land.asked.is_some() {
+                j.row.routing.set_aside();
+            }
             rev = put(hub, j, &land, rev).await?;
         }
         // Our own entry cannot be meant to follow a drop. Say so at once.

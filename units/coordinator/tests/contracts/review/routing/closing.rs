@@ -231,7 +231,7 @@ async fn close_by_word(ctx: &Ctx, id: &str) -> hgl_ai_kit::way::WayOutcome {
     let mut ask = crate::step::request(id, 12, json!({"step":"closed"}));
     ask.body["item"]["repo"] = json!("demo");
     let ov = serde_json::from_value(ask.body.clone()).unwrap();
-    service().way(ctx, &ask, &ov).await
+    service().way_or_later(ctx, &ask, &ov).await.unwrap()
 }
 
 /// With a cut, the same request finishes what its first try began (#4308).

@@ -26,7 +26,7 @@ pub(super) fn assign() -> Value {
 
 pub(super) async fn take(ctx: &Ctx, m: &Message) -> WayOutcome {
     let ov: Override = serde_json::from_value(m.body.clone()).unwrap();
-    dispatch().way(ctx, m, &ov).await
+    dispatch().way_or_later(ctx, m, &ov).await.unwrap()
 }
 
 pub(super) fn refusal(outcome: WayOutcome) -> String {
@@ -452,7 +452,7 @@ async fn a_restart_at_any_write_finishes_the_step_once() {
             p.hub.cut(point, after);
         }
         let ov: Override = serde_json::from_value(ask.body.clone()).unwrap();
-        let why = refusal(d.way(&ctx, &ask, &ov).await);
+        let why = refusal(d.way_or_later(&ctx, &ask, &ov).await.unwrap());
         assert!(why.contains("no outcome after 1 tries"), "{at}: {why}");
         set_aside(take(&ctx, &ask).await);
         set_aside(take(&ctx, &ask).await);
