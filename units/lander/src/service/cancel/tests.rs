@@ -300,7 +300,7 @@ async fn another_head_interrupts_the_old_gate_and_ready_but_leaves_manual_work()
 
 /// Only a whole record of another asker says that a job of this train never ran.
 #[test]
-fn a_build_is_foreign_only_if_its_record_says_whose_it_is() {
+fn a_build_is_foreign_only_if_its_record_says_whose_it_is() -> Result<()> {
     let id = "20261218-000000-ab0001";
     let job = crate::journal::TrainJob {
         unit: None,
@@ -309,23 +309,51 @@ fn a_build_is_foreign_only_if_its_record_says_whose_it_is() {
         until: Time::UNIX_EPOCH,
     };
     let jobs = TrainJobs::from([("gate-1".to_owned(), job)]);
-    let request = |by: Value| json!({"id":id, "asked":{"request":{"env":{"id":by}}}});
-    let event = json!({"id":id, "asked":{"event":{"id":"landed-1"}}});
-    for (record, is) in [
-        (request(json!("another-request")), true),
-        (event.clone(), true),
-        (request(json!("gate-1")), false),
-        (request(json!("")), false),
-        (request(json!(7)), false),
-        (request(json!(null)), false),
-        (json!({"id":id}), false),
-        (json!({"asked":event["asked"]}), false),
-        (
-            json!({"id":id, "asked":{"request":{"env":{"id":"a"}}, "event":{"id":"b"}}}),
-            false,
-        ),
-    ] {
-        assert_eq!(foreign(&record, id, &jobs), is, "{record}");
+    let asked =
+        |text: &str| -> Result<Value> { Ok(serde_json::from_str::<Value>(text)?["asked"].take()) };
+    let request = asked(include_str!(
+        "../../../../../contracts/builder/doc.builder.build.v2.examples/ok/gate-test-plan.json"
+    ))?;
+    let event = asked(include_str!(
+        "../../../../../contracts/builder/doc.builder.build.v2.examples/ok/queued-artifact-from-landed.json"
+    ))?;
+    let by = |id: Value| {
+        let mut asked = request.clone();
+        asked["request"]["env"]["id"] = id;
+        asked
+    };
+    let without = |part: &str| {
+        let mut asked = request.clone();
+        asked["request"].as_object_mut().unwrap().remove(part);
+        asked
+    };
+    let both = |mut asked: Value| {
+        asked["event"] = event["event"].clone();
+        asked
+    };
+    let is = |asked: &Value| foreign(&json!({"id":id, "asked":asked}), id, &jobs);
+    for other in [&request, &event, &by(json!("another-request"))] {
+        assert!(is(other), "{other}");
     }
-    assert!(!foreign(&event, "20261218-000000-ab0002", &jobs));
+    for unproved in [
+        by(json!("gate-1")),
+        by(json!("")),
+        by(json!(" ")),
+        by(json!(7)),
+        by(json!(null)),
+        without("env"),
+        without("body"),
+        both(request.clone()),
+        both(by(json!(7))),
+        json!({"request":null, "event":event["event"]}),
+        json!({"event":{"id":"landed-1"}}),
+        json!({}),
+        json!(null),
+    ] {
+        assert!(!is(&unproved), "{unproved}");
+    }
+    assert!(!foreign(&json!({"asked":event}), id, &jobs));
+    let later = "20261218-000000-ab0002";
+    assert!(!foreign(&json!({"id":id, "asked":event}), later, &jobs));
+    Ok(())
 }

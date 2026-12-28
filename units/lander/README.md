@@ -792,8 +792,8 @@ separately. A second copy of the gate and job IDs (`train_sent`) protects
 the tip ref during queue repair. A main move waits for the old builds and
 release tests, including automatic retries. A build under one of its IDs
 whose record names another asker is not its work and holds up nothing,
-also where the builder's refusal was lost (#6588). A record that names no
-asker does hold it up. A withdrawal can stop the train's own
+also where the builder's refusal was lost (#6588). A record that does
+not say whose it is does hold it up. A withdrawal can stop the train's own
 work. A fenced miss keeps the same group for revalidation.
 
 Wait for every failed sibling's evidence before attributing a failure.
