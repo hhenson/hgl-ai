@@ -412,6 +412,7 @@ use crate::{
     plan,
 };
 mod admission;
+mod automatic;
 mod cancel;
 mod closing;
 mod gone;
@@ -632,6 +633,8 @@ pub struct Worker {
     queues: KeyLocks,
     ending: KeyLocks,
     intake: Arc<tokio::sync::Mutex<Intake>>,
+    // The saved runs of all testers.
+    history: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     // Serialize closure and watch cleanup. A blocking removal or startup
     // takeover can outlive its caller, so shutdown also waits on this lock.
     root_cleanup: Arc<tokio::sync::Mutex<()>>,
@@ -689,6 +692,7 @@ impl Worker {
             ending: Default::default(),
             line: Arc::new(tokio::sync::watch::Sender::new(line::Line::new(slots))),
             intake: Default::default(),
+            history: Default::default(),
             root_cleanup: Default::default(),
             cleanups: Default::default(),
             discovery: Default::default(),
@@ -736,7 +740,8 @@ impl Worker {
         if let Err(e) = self.lane.live.others() {
             tracing::warn!(%e, "could not remove the lock files of ended runs");
         }
-        let mut rows = records(h.as_ref()).await?;
+        let saved = self.history(h.as_ref()).await?;
+        let mut rows: Vec<_> = saved.values().map(|d| d.value.clone()).collect();
         let mut intake = Intake::starting();
         let known: BTreeSet<_> = rows
             .iter()
@@ -2082,22 +2087,26 @@ impl Worker {
                 if !self.claims(h, b) {
                     return Ok(());
                 }
-                let id = next_id(m, field(b, "id")?);
-                let r = plan::event(h, &self.lane.cfg.host, &id, m, b).map_err(refusal)?;
+                let build = field(b, "id")?;
+                let mut id = next_id(m, build);
+                let mut r = plan::event(h, &self.lane.cfg.host, &id, m, b).map_err(refusal)?;
                 // No later try would make room for a result.
-                let (run_id, asker) = Self::check_submission(&r).map_err(refusal)?;
+                let (_, asker) = Self::check_submission(&r).map_err(refusal)?;
                 if let Some(asker) = &asker {
                     self.check_asked(h, &r, asker).await?;
                 }
                 // `unskip` gives the event once, so a lost answer is no refusal.
                 retry_unreachable(h, &id, || self.note_gate(h, &r)).await?;
+                // An event that is published again has a later time. Its run keeps the first.
+                id = retry_unreachable(h, &id, || self.bind(h, m, build)).await?;
+                r["id"] = id.clone().into();
                 if h.host().is_some()
                     && let Some(saved) = self.existing_or_peer_claim(h, &key(&id), b).await?
                     && !self.owns(&saved.value)
                 {
                     Self::check_replay(&saved.value, &r)?;
                 } else {
-                    self.queue_checked(h, &r, run_id, true).await?;
+                    self.queue_checked(h, &r, &id, true).await?;
                 }
                 retry_unreachable(h, &id, || self.drop_replaced(h, &r)).await?;
             }

@@ -711,9 +711,11 @@ async fn startup_reads_published_runs_once_and_landing_only_visits_its_own_task(
         .await;
     }
     let cut = crate::cut::Cut::new(h.clone());
-    cut.fail_read_after(&key(other), 1);
+    // The start reads the runs together, and neither it nor the landing gets this one alone.
+    cut.fail_next_read(&key(other));
     tester.jobs.start(cut.clone()).await.unwrap();
     tester.jobs.finish_discovery().await;
+    assert_eq!(cut.holds.load(std::sync::atomic::Ordering::SeqCst), 1);
     let mut close = two.example("evt.coordinator.decision.v2", "assign.json");
     close["env"]["about"] = json!({"repo":"hgl-ai","issue":12});
     close["body"]["action"] = "landed".into();
