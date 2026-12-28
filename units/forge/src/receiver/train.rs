@@ -3,7 +3,11 @@
 use super::{Attempt, Land, Update, attempt, git, hub::Bound, parents};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::Path};
+
+mod plan;
+mod scope;
+mod work;
 
 pub(super) struct Mark {
     pub receiver: String,
@@ -14,6 +18,15 @@ pub(super) struct Mark {
 pub(super) enum Landing {
     Single(Land),
     Train(Train),
+    Units(Train, Vec<Pass>),
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Pass {
+    unit: String,
+    platform: String,
+    build: u64,
+    verdict: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -41,7 +54,7 @@ struct Bounds {
     hub: Vec<Bound>,
 }
 
-/// The same check under the source lock for either version.
+/// The same check under the source lock for every version.
 pub(super) struct Input<'a> {
     pub pr: u64,
     pub head: &'a str,
@@ -52,19 +65,26 @@ pub(super) struct Input<'a> {
 
 impl Mark {
     pub fn read(message: &str, named: impl FnOnce(&str)) -> Result<Self> {
-        let body = attempt::stated(message, named)?;
-        if body["v"].as_u64() != Some(2) {
-            let single = Attempt::from_body(body)?;
-            return Ok(Self {
-                receiver: single.receiver,
-                land: single.land.map(Landing::Single),
-            });
-        }
-        // In particular, v2 always states a rules landing and never a fence.
+        let mut body = attempt::stated(message, named)?;
+        let (schema, minimum) = match body["v"].as_u64() {
+            Some(2) => ("landing-attempt.v2", 2),
+            Some(4) => ("landing-attempt.v4", 1),
+            _ => {
+                let single = Attempt::from_body(body)?;
+                return Ok(Self {
+                    receiver: single.receiver,
+                    land: single.land.map(Landing::Single),
+                });
+            }
+        };
         ensure!(
-            crate::schema::accepts("landing-attempt.v2", &body),
+            crate::schema::accepts(schema, &body),
             "the mark states no valid attempt"
         );
+        // An extension named gate in v2 cannot change the version.
+        let gate = (body["v"] == 4)
+            .then(|| serde_json::from_value::<Vec<Pass>>(body["land"]["gate"].take()))
+            .transpose()?;
         #[derive(Deserialize)]
         struct Stated {
             receiver: String,
@@ -73,19 +93,65 @@ impl Mark {
         let Stated { receiver, land } = serde_json::from_value(body)?;
         let mut prs = BTreeSet::new();
         ensure!(
-            land.members.len() >= 2 && land.members.iter().all(|m| prs.insert(m.pr)),
-            "a train needs at least two distinct pull requests and no repeats"
+            land.members.len() >= minimum && land.members.iter().all(|m| prs.insert(m.pr)),
+            "a train needs at least {minimum} pull requests and no repeats"
         );
         ensure!(
             land.members.last().is_some_and(|m| m.merge == land.tip),
             "the last merge is not the train tip"
         );
         super::hub::train_bounds(&land.evidence.hub)?;
+        let landing = if let Some(gate) = gate {
+            check_gate(&gate, &land.evidence.hub)?;
+            Landing::Units(land, gate)
+        } else {
+            Landing::Train(land)
+        };
         Ok(Self {
             receiver,
-            land: Some(Landing::Train(land)),
+            land: Some(landing),
         })
     }
+}
+
+/// Check only what the mark proves by itself. Earlier reads of the same
+/// subject remain bounds too and are all checked under the locks.
+fn check_gate(gate: &[Pass], bounds: &[Bound]) -> Result<()> {
+    let mut events = bounds
+        .iter()
+        .filter(|b| b.stream == hgl_ai_kit::hub::EVENTS);
+    let created = events.next().context("missing event stream")?.created;
+    ensure!(
+        events.all(|b| b.created == created),
+        "different event streams"
+    );
+    let through = |subject: &str| {
+        bounds
+            .iter()
+            .filter(|b| b.stream == hgl_ai_kit::hub::EVENTS && b.subject == subject)
+            .map(|b| b.after)
+            .max()
+            .unwrap_or(0)
+    };
+    let builds = through("evt.builder.built");
+    let verdicts = through("evt.tester.verdict");
+    let mut pairs = BTreeSet::new();
+    let mut places = BTreeSet::new();
+    for pass in gate {
+        ensure!(
+            pairs.insert((&pass.unit, &pass.platform)),
+            "repeated gate target"
+        );
+        ensure!(
+            pass.build < pass.verdict && places.insert(pass.build) && places.insert(pass.verdict),
+            "repeated or unordered gate evidence"
+        );
+        ensure!(
+            pass.build <= builds && pass.verdict <= verdicts,
+            "unbound gate evidence"
+        );
+    }
+    Ok(())
 }
 
 impl Landing {
@@ -98,7 +164,7 @@ impl Landing {
                 issues: l.issues(),
                 facts: l.evidence.as_ref().map(|e| e.facts.as_str()),
             }],
-            Self::Train(t) => t
+            Self::Train(t) | Self::Units(t, _) => t
                 .members
                 .iter()
                 .map(|m| Input {
@@ -118,14 +184,48 @@ impl Landing {
                 .evidence
                 .as_ref()
                 .map(|e| (e.settings.as_str(), e.hub.as_slice())),
-            Self::Train(t) => Some((&t.evidence.settings, &t.evidence.hub)),
+            Self::Train(t) | Self::Units(t, _) => Some((&t.evidence.settings, &t.evidence.hub)),
         }
     }
 
-    pub fn verify(&self, main: &Update) -> Result<()> {
+    /// A fence moves only the mark. An individual override still needs its
+    /// own head, visit and merge, but carries no rules evidence.
+    pub(super) fn version(&self, dir: &Path, cfg: &super::Config) -> Result<()> {
+        if matches!(self, Self::Single(l) if l.by == attempt::By::Override) {
+            return Ok(());
+        }
+        let enabled = if cfg.unit_train_repositories.is_empty() {
+            false
+        } else {
+            let name = scope::destination(dir)?;
+            cfg.unit_train_repositories
+                .iter()
+                .any(|repo| repo.eq_ignore_ascii_case(name))
+        };
+        if matches!(self, Self::Units(..)) {
+            ensure!(enabled, "unit train admission is not enabled");
+        } else {
+            ensure!(!enabled, "unit train evidence is required");
+        }
+        Ok(())
+    }
+
+    pub fn verify(&self, main: &Update, dir: &Path, cfg: &super::Config) -> Result<()> {
+        self.verify_with(main, dir, cfg, &scope::Objects(cfg), work::verify)
+    }
+
+    fn verify_with(
+        &self,
+        main: &Update,
+        dir: &Path,
+        cfg: &super::Config,
+        src: &impl scope::Source,
+        check_work: impl FnOnce(&super::Config, &str, &Train, &[Pass], &plan::Plans) -> Result<()>,
+    ) -> Result<()> {
+        self.version(dir, cfg)?;
         let base = match self {
             Self::Single(l) => &l.base,
-            Self::Train(t) => &t.base,
+            Self::Train(t) | Self::Units(t, _) => &t.base,
         };
         ensure!(main.old == *base, "main is not at the attempt's base");
         match self {
@@ -135,17 +235,39 @@ impl Landing {
                     "the merge does not join the attempt's base and head"
                 );
             }
-            Self::Train(t) => {
+            Self::Train(t) | Self::Units(t, _) => {
                 ensure!(main.new == t.tip, "main must move to the train tip");
+                let scope = if let Self::Units(_, gate) = self {
+                    let file = cfg
+                        .landing_settings
+                        .as_deref()
+                        .context("unit trains require local landing settings")?;
+                    Some((scope::Gate::read(dir, file, &t.evidence.settings)?, gate))
+                } else {
+                    None
+                };
                 let mut previous = t.base.as_str();
                 for m in &t.members {
-                    let tree = m
-                        .verify(previous)
+                    let tree = src
+                        .merge(m, previous)
                         .with_context(|| format!("merge of #{}", m.pr))?;
                     if m.merge == t.tip {
                         ensure!(tree == t.tree, "the tip differs from the gated tree");
                     }
                     previous = &m.merge;
+                }
+                if let Some(((repo, scope), gate)) = scope {
+                    let root = scope.verify(t, gate, src)?;
+                    let judge = cfg
+                        .judge_repository
+                        .as_deref()
+                        .context("missing judge repository")?;
+                    ensure!(
+                        judge == repo || !judge.eq_ignore_ascii_case(&repo),
+                        "ambiguous judge repository"
+                    );
+                    let plans = plan::Plans::read(src, &repo, t, gate, root, judge == repo)?;
+                    check_work(cfg, &repo, t, gate, &plans)?;
                 }
             }
         }

@@ -715,7 +715,7 @@ pub(crate) fn verify_input(
             return Err(fail());
         }
         let ok = if meta.base_sha.is_some() {
-            value(exec.merge_tree(&ws.src, &meta.repo, start, head)?)? == tree
+            value(exec.merge_tree(&ws.src, &meta.repo, start, head, None)?)? == tree
         } else {
             sha == head
         };

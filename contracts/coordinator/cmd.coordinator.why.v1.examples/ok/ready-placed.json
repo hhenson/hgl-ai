@@ -1,0 +1,17 @@
+{
+  "args": ["why", "demo#71"],
+  "result": {
+    "task": {"repo": "demo", "issue": 71},
+    "decisions": [],
+    "taken": [],
+    "blocked": null,
+    "ready_placements": [
+      {
+        "build": "20261228-045954-6509ab",
+        "host": "host-b",
+        "reason": "Both queues have room here. The other two testers have work waiting."
+      }
+    ]
+  },
+  "exit": 0
+}

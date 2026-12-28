@@ -793,6 +793,8 @@ async fn refused_clear(paused: bool, retry: Retry) {
         }
     }
 
+    // A rules revision makes the refused choice eligible again.
+    capacity(&p, 2).await;
     let room = event("rules/evt.rules.changed.v1.examples/ok/set", 26);
     play(&ctx, &room).await;
     assert_eq!(binds(), 3);

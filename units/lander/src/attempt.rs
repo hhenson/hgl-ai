@@ -1,5 +1,6 @@
 //! What the lander and the forge's receiver say to each other (#2962):
-//! `landing-attempt.v1`, `landing-attempt.v2`, `receiver-question.v1`, `receiver-answer.v1` and
+//! `landing-attempt.v1`, `landing-attempt.v2`, `landing-attempt.v4`,
+//! `receiver-question.v1`, `receiver-answer.v1` and
 //! `receiver-refusal.v1`. A field that is not known here is ignored.
 use crate::schema;
 use anyhow::{Context, Result, ensure};

@@ -469,7 +469,10 @@ is the document's, and `ID` the identity that the forge's receiver has now.
   other case the attempt missed. The staged pull request and head alone name it only where
   nothing else that reads names another. So too where any part that reads of the attempt names
   another one than that mark, or an operator set the marked one aside as missed: no landing is
-  stated then.
+  stated then. The override gets its answer too: the one that the landed event names, else the
+  one that the mark names: the nonce of an override's attempt ends with a digest of its request.
+  A mark from before #5283 has none. Then it is the one that the attempt names, and where that
+  does not read, none gets the answer.
 - **The asks** stay if they read, and are judged as always. The attempt's own waits again, unless
   it landed or its drop waited. If `dropping` cannot be read, it does not wait again: ask again.
   Where no operator's drop of it is saved, it is refused as lost: at once, or where the attempt
@@ -649,9 +652,12 @@ Several asks have their gates at once, and landings stay one at a time (#4751, `
   the merges of the head with each. The merge with the earlier one is made again, and has to be the
   `tree` that the build states.
 - **No input of a unit** are `design/`, `docs/` and `units/<other>/`, but not
-  `units/checks/` and not a unit that this one reads: `install` reads `rules`, `release`, `deploy`
-  and `seat-agy`, and `tester` reads `builder` (`reads` in `src/past.rs`; a new read of another
-  unit needs its row there).
+  `units/checks/` and not a unit that `reads` in `src/past.rs` names for this one:
+  `rules`, `release`, `deploy` and `seat-agy` for `install`, and `builder` for `tester`.
+  `units/checks/unit-reads.tsv` has more rows, as it also counts the tests behind the feature
+  `integration`, which no gate builds or runs (#5517). A new row there needs one in `reads` only
+  if the gate's own build or tests read that unit. The rows of `install` and `tester` are kept to
+  be on the safe side: only tests outside the gate read those units now.
   A gate of `units/checks` itself runs the changed checks over the whole tree, so each path is
   an input of it (#6035): it counts on a later `main` only if no path differs.
   Any other path, such as `kit/`, `contracts/`, the root's files, `.cargo/` or `ci/`,
@@ -792,7 +798,14 @@ For two or more members, one v2 mark binds the earliest bound per hub
 subject and each member's Forge answer. A single push advances the mark
 and moves main from the published base to the tip. One member uses v1.
 
-Recovery reads both mark versions. A saved train uses the final PR as
+Recovery also reads accepted v4 rules trains, including a train of one
+(#6506). Check the gate pairs and event places against the mark's bounds.
+When renewing from Git, use each merge's own first-parent changes and
+the platforms in the accepted gate. A wide proof alone announces no
+change to a unit. A v4 member always carries the remaining suffix when
+there are later members. Dispatch still writes v1 and v2.
+
+A saved train uses the final PR as
 its active queue entry and pins the earlier asks with their reviews.
 Until publication finishes, the dispatch must match the pinned gate.
 If either half is lost, queue renewal checks the whole mark in Git.

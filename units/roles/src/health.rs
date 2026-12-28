@@ -956,6 +956,8 @@ mod tests {
             "git_busy_tries=200",
             "diagnostic_bytes=300",
             "turn_gib=16",
+            "cargo_build_jobs=4",
+            "rust_test_threads=4",
             "record_bytes=24576",
             "ask_words=150",
             "merge_main=true",
