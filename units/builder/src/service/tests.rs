@@ -848,6 +848,8 @@ async fn a_restart_ends_running_work_and_replays_only_missing_publications() {
 
 #[tokio::test(start_paused = true)]
 async fn replay_after_each_publication_and_ack_boundary() {
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
     for point in ["evt.builder.built", "note.seat-a", &key(FIRST)] {
         let (memory, _) = MemoryHub::scripted();
         let h = memory.connect("builder");
@@ -860,9 +862,9 @@ async fn replay_after_each_publication_and_ack_boundary() {
             memory.grant("builder", "note.>");
             memory.cut(point, 0);
         }
-        assert!(publish(&h, &done).await.is_err(), "{point}");
+        assert!(publish(&h, &done, &worker.lane).await.is_err(), "{point}");
         memory.grant("builder", "note.>");
-        publish(&h, &done).await.unwrap();
+        publish(&h, &done, &worker.lane).await.unwrap();
         let calls: Vec<_> = memory.stored().iter().map(|s| s.subject.clone()).collect();
         assert_eq!(calls, ["evt.builder.built", "note.seat-a"], "{point}");
         assert_eq!(get(&h, FIRST).await.unwrap().value["published"], true);
@@ -1443,7 +1445,7 @@ pub(super) async fn log_fixture(root: &std::path::Path, h: &dyn Hub, bytes: &[u8
     std::fs::create_dir_all(&artifacts).unwrap();
     std::fs::write(artifacts.join("report"), "report").unwrap();
     std::fs::write(dir.join("check.log"), bytes).unwrap();
-    worker.lane.remember_log(FIRST, &dir).unwrap();
+    worker.lane.remember_log(FIRST, &dir, None).unwrap();
     crate::store::write_final(&dir, &serde_json::from_value(row.clone()).unwrap()).unwrap();
     h.doc_create(&key(FIRST), row).await.unwrap();
     worker
@@ -1755,6 +1757,8 @@ fn release_takes_each_local_unit_once() {
 
 #[tokio::test(start_paused = true)]
 async fn publication_fills_missing_change_metadata_from_the_build() {
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
     for (purpose, asked, status) in [
         ("artifact", json!({"event":{"id":"landed"}}), "pass"),
         (
@@ -1770,7 +1774,7 @@ async fn publication_fills_missing_change_metadata_from_the_build() {
         build["purpose"] = purpose.into();
         build["asked"] = asked;
         h.doc_create(&key(FIRST), build.clone()).await.unwrap();
-        publish(h.as_ref(), &build).await.unwrap();
+        publish(h.as_ref(), &build, &worker.lane).await.unwrap();
         let event = memory.stored()[0].decode().unwrap();
         let about = event.env.about.unwrap();
         assert_eq!(about.repo.as_deref(), Some("demo"));
@@ -1813,7 +1817,7 @@ async fn check_salvage(contracts: Contracts, action: &str, decision_first: bool,
     let artifacts = root.join("artifacts").join(FIRST);
     fs::create_dir_all(&artifacts).unwrap();
     let logs = root.join("logs").join(FIRST);
-    builder.jobs.lane.remember_log(FIRST, &logs).unwrap();
+    builder.jobs.lane.remember_log(FIRST, &logs, None).unwrap();
 
     let play = |example: &str| {
         let ex: Value = serde_json::from_str(example).unwrap();
@@ -1923,6 +1927,8 @@ async fn a_result_with_a_comparison_or_a_plan_goes_out_as_v2() {
     let env = control["asked"]["request"]["env"].as_object_mut().unwrap();
     env.remove("seat_parts");
     env.insert("seat".into(), "desk".into());
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
     for whole in [gate, control] {
         for (gone, v) in [
             (&[][..], 2),
@@ -1940,7 +1946,7 @@ async fn a_result_with_a_comparison_or_a_plan_goes_out_as_v2() {
                 let (memory, h) = hub();
                 let name = key(field(&row, "id").unwrap());
                 h.doc_create(&name, row.clone()).await.unwrap();
-                publish(h.as_ref(), &row).await.unwrap();
+                publish(h.as_ref(), &row, &worker.lane).await.unwrap();
                 let [event] = &memory.stored()[..] else {
                     panic!("{:?}", memory.sent_calls());
                 };

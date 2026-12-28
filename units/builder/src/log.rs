@@ -1,6 +1,8 @@
-use crate::build::Summary;
+use crate::build::{StepStatus, Summary};
+use crate::lane::LogLocation;
 use crate::parse::xml;
 use crate::pieces::{byte_range, masked};
+use hgl_ai_kit::failure_log::{self, CheckoutPaths};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Component, Path};
@@ -15,7 +17,7 @@ pub fn read(
     bytes: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let dir = open_dir(dir).map_err(|e| e.to_string())?;
-    read_in(&dir, summary, step, bytes, false)
+    read_in(&dir, summary, step, bytes, false, None)
 }
 
 /// Read a local excerpt for a shared transcript. The original files stay intact.
@@ -26,7 +28,7 @@ pub fn read_redacted(
     bytes: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let dir = open_dir(dir).map_err(|e| e.to_string())?;
-    read_in(&dir, summary, step, bytes, true)
+    read_in(&dir, summary, step, bytes, true, None)
 }
 
 /// Read a run under a trusted local root, without following symlinks in the run path.
@@ -49,6 +51,11 @@ pub(crate) fn saved_redacted(
     step: Option<&str>,
     bytes: Option<&str>,
 ) -> Result<Vec<u8>, String> {
+    let (dir, summary) = open_saved(dir, id, host)?;
+    read_in(&dir, &summary, step, bytes, true, None)
+}
+
+fn open_saved(dir: &Path, id: &str, host: &str) -> Result<(std::fs::File, Summary), String> {
     let parent = dir.parent().ok_or("no log parent")?;
     let root = open_dir(parent).map_err(|e| e.to_string())?;
     let dir = open_file(&root, Path::new(id)).map_err(|e| e.to_string())?;
@@ -56,8 +63,33 @@ pub(crate) fn saved_redacted(
         .map_err(|e| e.to_string())?
         .filter(|s| s.id == id && s.host == host)
         .ok_or("log unavailable")?;
-    read_in(&dir, &summary, step, bytes, true)
+    Ok((dir, summary))
 }
+
+/// Enrich a failed note from this builder's retained step logs.
+pub(crate) fn attach_failure(
+    location: &LogLocation,
+    id: &str,
+    host: &str,
+    body: &mut serde_json::Value,
+) {
+    let Ok((dir, summary)) = open_saved(&location.dir, id, host) else {
+        return;
+    };
+    let checkout = location.checkout.as_deref();
+    let paths = checkout.and_then(CheckoutPaths::new);
+    failure_log::attach(body, checkout, |step| {
+        if !summary
+            .steps
+            .iter()
+            .any(|row| row.name == step && row.status == StepStatus::Fail && row.log.is_some())
+        {
+            return None;
+        }
+        read_in(&dir, &summary, Some(step), None, true, paths.as_ref()).ok()
+    });
+}
+
 fn read_saved(
     dir: &std::fs::File,
     id: &str,
@@ -69,7 +101,7 @@ fn read_saved(
         .ok()
         .flatten()
         .filter(|s| s.id == id && s.host == host)?;
-    Some(read_in(dir, &s, step, bytes, false))
+    Some(read_in(dir, &s, step, bytes, false, None))
 }
 
 /// The refusal of a step without a log. A worker has no `status` to find the names.
@@ -98,6 +130,7 @@ fn read_in(
     step: Option<&str>,
     bytes: Option<&str>,
     redact: bool,
+    checkout: Option<&CheckoutPaths<'_>>,
 ) -> Result<Vec<u8>, String> {
     let step = match step {
         Some(s) => s,
@@ -171,7 +204,7 @@ fn read_in(
     let len = metadata.len();
     let range = byte_range(bytes, len, MAX)?;
     if redact {
-        return redacted_reader(f.take(len), range).map_err(|e| e.to_string());
+        return redacted_reader(f.take(len), range, checkout).map_err(|e| e.to_string());
     }
     f.seek(SeekFrom::Start(range.start))
         .map_err(|e| e.to_string())?;
@@ -185,7 +218,11 @@ fn read_in(
 // Snapshot length bounds a live read. A private-key block can start far
 // before the requested bytes. Track it while streaming complete lines.
 // A line too large to inspect safely is masked, even across buffers.
-fn redacted_reader(input: impl Read, range: Range<u64>) -> io::Result<Vec<u8>> {
+fn redacted_reader(
+    input: impl Read,
+    range: Range<u64>,
+    checkout: Option<&CheckoutPaths<'_>>,
+) -> io::Result<Vec<u8>> {
     let mut reader = BufReader::new(input);
     let mut offset = 0u64;
     let mut output = Vec::new();
@@ -238,6 +275,12 @@ fn redacted_reader(input: impl Read, range: Range<u64>) -> io::Result<Vec<u8>> {
                 if !private && line[stop - 1] == b'\n' {
                     output.push(b'\n');
                 }
+            } else if start == 0
+                && stop == n
+                && let Some(relative) = checkout.and_then(|paths| paths.repository_line(text))
+                && crate::redact::credentials(&decoded) == decoded
+            {
+                output.extend(masked(&relative).excerpt(0..relative.len()));
             } else {
                 output.extend(masked(text).excerpt(start..stop));
             }
