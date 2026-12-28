@@ -973,6 +973,7 @@ async fn run_in(
         job: j,
         trees: &trees,
         dir: &root,
+        start: None,
         scope: None,
         kept: &kept,
         tests: None,
