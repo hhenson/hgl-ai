@@ -124,7 +124,10 @@ fn a_unit_train_carries_one_bounded_pair_of_places_per_target() {
         land.verify(
             &main,
             std::path::Path::new("demo.git"),
-            &crate::receiver::tests::config("unit_train_repositories=['demo']").unwrap()
+            &crate::receiver::tests::config(
+                "judge_repository='Demo'\nunit_train_repositories=['demo']"
+            )
+            .unwrap()
         )
         .unwrap_err()
         .to_string()
@@ -326,7 +329,7 @@ fn unit_train_admission_is_opt_in_and_refuses_a_rules_downgrade() {
     use crate::receiver::tests::config;
     use std::path::Path;
     let disabled = config("").unwrap();
-    let enabled = config("unit_train_repositories=['Demo']").unwrap();
+    let enabled = config("judge_repository='Demo'\nunit_train_repositories=['Demo']").unwrap();
     for id in [
         "landing-attempt.v1",
         "landing-attempt.v2",

@@ -8,6 +8,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod reviewed;
 #[cfg(test)]
 pub(super) mod tests;
 
@@ -33,6 +34,8 @@ struct Release {
 struct Step {
     name: String,
     run: Value,
+    #[serde(default)]
+    cwd: String,
     platforms: Option<Vec<String>>,
     arch: Option<Vec<String>>,
     on: Option<Vec<String>>,
@@ -41,12 +44,17 @@ struct Step {
 
 impl Step {
     fn here(&self, os: &str, cpu: &str) -> bool {
-        let includes = |list: &Option<Vec<String>>, name: &str| {
-            list.as_ref()
-                .is_none_or(|names| names.iter().any(|n| n == name))
-        };
-        includes(&self.platforms, os)
-            && includes(&self.arch, cpu)
+        self.applies(os)
+            && self
+                .arch
+                .as_ref()
+                .is_none_or(|a| a.iter().any(|n| n == cpu))
+    }
+
+    fn applies(&self, os: &str) -> bool {
+        self.platforms
+            .as_ref()
+            .is_none_or(|p| p.iter().any(|n| n == os))
             && (self.run.is_string() || self.run[os].is_string() || self.run["default"].is_string())
     }
 
@@ -121,6 +129,14 @@ impl Recipe {
                         .any(|step| step.name == *name && step.selected("nightly"))),
                 "invalid release trigger"
             );
+            for os in ["linux", "macos", "windows"] {
+                let applies = |step: &&Step| step.applies(os);
+                let mut here = recipe.step.iter().filter(applies).peekable();
+                ensure!(
+                    here.peek().is_none() || here.any(|s| r.steps.contains(&s.name)),
+                    "no release step for {os}"
+                );
+            }
         }
         Ok(recipe)
     }
@@ -181,6 +197,7 @@ struct Unit {
     tests: Recipe,
     test_rev: u64,
     nightly: bool,
+    judged: bool,
 }
 
 impl Plans {
@@ -190,6 +207,7 @@ impl Plans {
         train: &Train,
         gate: &[Pass],
         mut root: Root,
+        judged: bool,
     ) -> Result<Self> {
         let units: BTreeSet<_> = gate.iter().map(|p| p.unit.as_str()).collect();
         let inventory = src.inventory(&train.base)?;
@@ -197,7 +215,7 @@ impl Plans {
         for unit in units {
             let area = matches!(unit, "kit" | "contracts");
             let whole = unit == REPOSITORY;
-            let reviewed = area || (!whole && !inventory.contains(unit));
+            let reviewed = area || (judged && !whole && !inventory.contains(unit));
             let dir = if reviewed {
                 format!("units/builder/plans/{repo}/{unit}/")
             } else if whole {
@@ -212,20 +230,30 @@ impl Plans {
             } else {
                 let at = if reviewed { &train.base } else { &train.tip };
                 let text = src.file(at, &format!("{dir}tests.toml"))?;
-                if reviewed && !area {
-                    ensure!(
-                        build == src.file(&train.tip, &format!("units/{unit}/recipe.toml"))?
-                            && text == src.file(&train.tip, &format!("units/{unit}/tests.toml"))?,
-                        "new unit differs from its reviewed plan"
-                    );
-                }
                 (Recipe::parse(&text, TESTS)?, revision(&text), false)
             };
             let build = Recipe::parse(&build, BUILD)?;
-            for recipe in [&build, &tests] {
+            if whole {
+                let candidate = Recipe::parse(&src.file(&train.tip, "recipe.toml")?, BUILD)?;
+                ensure!(
+                    candidate.repo == repo && candidate.unit.as_deref() == Some(unit),
+                    "wrong candidate recipe owner"
+                );
+                let names: BTreeSet<_> = tests.step.iter().map(|s| &s.name).collect();
+                ensure!(
+                    [&build, &candidate]
+                        .iter()
+                        .all(|r| r.step.iter().all(|s| !names.contains(&s.name))),
+                    "repository build and test steps share a name"
+                );
+            }
+            for (recipe, optional_unit) in [(&build, false), (&tests, !whole && !reviewed)] {
                 ensure!(
                     recipe.repo == repo
-                        && (recipe.unit.as_deref() == Some(unit) || whole && recipe.unit.is_none()),
+                        && recipe
+                            .unit
+                            .as_deref()
+                            .map_or(optional_unit, |name| name == unit),
                     "wrong gate recipe owner"
                 );
                 ensure!(whole || recipe.release.is_none(), "unexpected release rule");
@@ -238,6 +266,9 @@ impl Plans {
                     "partial reviewed plan"
                 );
             }
+            if reviewed {
+                reviewed::check(src, train, gate, unit, &dir, [&build, &tests])?;
+            }
             plans.insert(
                 unit.to_owned(),
                 Unit {
@@ -245,6 +276,7 @@ impl Plans {
                     tests,
                     test_rev,
                     nightly,
+                    judged,
                 },
             );
         }
@@ -330,10 +362,39 @@ impl Unit {
             "gate needs full coverage at published main"
         );
         let mut builds = Rows::new();
-        for step in self.build.step.iter().filter(here) {
-            ensure!(!step.name.starts_with("checks-"), "reserved build step");
-            let expected = match step.skip(trigger) {
-                Some(_) if whole && step.name == "pack" => Run,
+        if self.judged {
+            for name in [
+                "checks-change",
+                "checks-contracts",
+                "checks-units",
+                "checks-literals",
+            ] {
+                builds.insert(name, Run);
+            }
+        }
+        let offset = builds.len();
+        for (i, step) in self.build.step.iter().filter(here).enumerate() {
+            ensure!(
+                !self.judged || !step.name.starts_with("checks-"),
+                "reserved build step"
+            );
+            let skip = step.skip(trigger);
+            if step.name == "pack" {
+                // Only whole-repository builds replace a trigger skip with
+                // synthetic packing. A scheduled command on the producer
+                // has a one-based index. A synthetic row never does.
+                ensure!(whole || skip.is_none(), "unit packing was skipped");
+                if skip.is_none() && doc.get("reused").is_none() {
+                    ensure!(
+                        doc["steps"].as_array().is_some_and(|rows| rows
+                            .iter()
+                            .any(|r| r["name"] == "pack" && r["index"] == offset + i + 1)),
+                        "missing scheduled pack command"
+                    );
+                }
+            }
+            let expected = match skip {
+                Some(_) if step.name == "pack" => Run,
                 Some(reason) => Skip(reason),
                 None if whole && step.paths.is_some() => {
                     Selected(if self.nightly { "nightly" } else { "full" })
@@ -342,18 +403,8 @@ impl Unit {
             };
             builds.insert(&step.name, expected);
         }
-        ensure!(!builds.is_empty(), "empty gate build");
-        // The builder prepends checks to each Batch build. Packing follows
-        // the recipe, also when no recipe step was called pack.
-        for name in [
-            "checks-change",
-            "checks-contracts",
-            "checks-units",
-            "checks-literals",
-            "pack",
-        ] {
-            builds.entry(name).or_insert(Run);
-        }
+        ensure!(builds.len() > offset, "empty gate build");
+        builds.entry("pack").or_insert(Run);
         compare(&builds, &doc["steps"], false)
     }
 }
