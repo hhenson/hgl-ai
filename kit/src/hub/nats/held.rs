@@ -298,7 +298,7 @@ impl<B: Bucket> Source for Following<B> {
 }
 
 /// How often the connection was made. It is counted before the new one carries anything.
-pub(super) fn connects(conn: &Conn) -> u64 {
+fn connects(conn: &Conn) -> u64 {
     conn.client.statistics().connects.load(Ordering::SeqCst)
 }
 
