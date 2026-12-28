@@ -3,12 +3,17 @@
 //! trees and is moved away with them, so one rename still removes the whole place.
 use super::*;
 use crate::place::{Place, User, invalid, publish, real_dir};
+use crate::retire::removal_id;
+use hgl_ai_kit::hub::new_id;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 
 const LIFE: &str = "life.json";
+/// The id of the opening of a place that has no `life.json`, which would say that the place
+/// was opened again. Where both are there, this one is of an earlier opening.
+const OPENING: &str = "opening.json";
 /// The longest reason, as the override contract has it (override.v2).
 const REASON_CHARS: usize = 4096;
 
@@ -22,6 +27,9 @@ pub(crate) struct Life {
     /// The task's branch in the place that was removed.
     #[serde(default)]
     pub branch: Option<String>,
+    /// The id of the present opening. A mark has that of the removed place in its receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening: Option<String>,
     /// Each opening of a removed place, with what its mark said.
     #[serde(default)]
     pub opened: Vec<Value>,
@@ -51,6 +59,18 @@ fn read(path: &Path) -> Result<Option<Value>> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(TreeError::io(path, e)),
     }
+}
+
+/// The id in `opening.json` of the place at `root`. One that is damaged is no id: the next
+/// make or copy draws another, and no removal takes the place by it.
+fn first_opening(root: &Path) -> Result<Option<String>> {
+    let record = match read(&root.join(OPENING)) {
+        Err(TreeError::Invalid(_)) => None,
+        Err(TreeError::Io { source, .. }) if source.kind() == ErrorKind::InvalidData => None,
+        record => record?,
+    };
+    let id = record.and_then(|record| record["id"].as_str().map(str::to_owned));
+    Ok(id.filter(|id| removal_id(id)))
 }
 
 impl Place {
@@ -250,6 +270,60 @@ impl Place {
         life
     }
 
+    /// The id of the present opening of a task's place that stands. `None` where none is on
+    /// record, as in a place from before openings had an id. Requires the place lock.
+    pub fn opening(&self) -> Result<Option<String>> {
+        if self.task.is_none() {
+            return Ok(None);
+        }
+        let life = self.life()?;
+        if self.opened()? {
+            return Ok(life.opening.filter(|id| removal_id(id)));
+        }
+        first_opening(&self.root)
+    }
+
+    /// [`Place::opening`], with a new id where none is on record. The place's directory is
+    /// there.
+    pub(crate) fn keep_opening(&self) -> Result<String> {
+        if let Some(id) = self.opening()? {
+            return Ok(id);
+        }
+        let id = new_id();
+        if self.opened()? {
+            let mut now = self.life()?;
+            now.opening = Some(id.clone());
+            publish(&self.root.join(LIFE), &now)?;
+        } else {
+            publish(&self.root.join(OPENING), &json!({"id":id}))?;
+        }
+        Ok(id)
+    }
+
+    /// The id of the opening that a retired place had. The removal's own journal has the last
+    /// word: only without one is the place still whole, with its own records.
+    pub(crate) fn retired_opening(&self) -> Option<String> {
+        self.task.as_ref()?;
+        let retired = self.retired();
+        let valid = |id: &Value| {
+            let id = id.as_str().filter(|id| removal_id(id));
+            id.map(str::to_owned)
+        };
+        for path in [self.journal_path(&retired), self.mark()] {
+            if let Ok(Some(journal)) = read(&path)
+                && journal["superseded"] != true
+                && journal["result"]["key"] == self.place_key()
+            {
+                return valid(&journal["result"]["opening"]);
+            }
+        }
+        let life = retired.join(LIFE);
+        if there(&life) {
+            return valid(&read(&life).ok()??["opening"]);
+        }
+        first_opening(&retired).ok()?
+    }
+
     fn keep_life(&self, life: &Life) -> Result<()> {
         mkdir(&self.root)?;
         publish(&self.root.join(LIFE), life)?;
@@ -276,6 +350,7 @@ impl Place {
         why["after"] = after;
         now.life = life.unwrap_or(now.life);
         now.unknown = false;
+        now.opening = Some(new_id());
         now.opened.push(why);
         self.keep_life(&now)?;
         Ok(now)
@@ -342,6 +417,8 @@ impl Trees {
             Some(life) if life > now.life => {
                 p.check_user(Some(user))?;
                 now.life = life;
+                // One record has both: no stop leaves the later life under the old id.
+                now.opening = Some(new_id());
                 p.keep_life(&now)
             }
             Some(life) if life < now.life => Err(removed(&p.key)),

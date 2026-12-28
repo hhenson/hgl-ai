@@ -22,8 +22,8 @@ const TREE_RECORDS: [&str; 8] = [
     "work.json",
     "work.lock",
 ];
-/// Those beside the trees. The second is of a removal that stopped.
-const PLACE_RECORDS: [&str; 2] = ["life.json", ".removal.json"];
+/// Those beside the trees. The last is of a removal that stopped.
+const PLACE_RECORDS: [&str; 3] = ["life.json", "opening.json", ".removal.json"];
 
 impl Trees {
     /// The files directly in the place and in its `trees` that a removal copies. None where
