@@ -10,9 +10,6 @@
 //! the integration tier prints an address, reads a code and saves a login.
 
 use std::cell::RefCell;
-use std::fs::OpenOptions;
-use std::os::unix::fs::OpenOptionsExt as _;
-use std::path::Path;
 use std::process::Stdio;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -43,8 +40,8 @@ const MAX_OUTPUT: u64 = 1 << 20;
 static ADDRESS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"https://[^\s<>\x22'\p{Cc}]+").expect("the address pattern"));
 
-/// What the CLI says on stderr, in the directory of the sign-in, which goes with it.
-const SAID: &str = "said";
+/// The most of the CLI's stderr that is kept, in bytes. For a moment it can be twice that.
+const MAX_TAIL: usize = 16 * 1024;
 /// The most of its last line that is passed on, in characters.
 const MAX_SAID: usize = 200;
 /// What stands for a word that is not passed on.
@@ -55,37 +52,75 @@ static CONTROL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\p{Cc}")
         .expect("the control pattern")
 });
-/// An address of the web or of a person, and a word as long as a token.
+/// An address of the web, also without its scheme, or of a person, and a word as long as a
+/// token.
 static PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\S*(?:://|@|\?\S*=)\S*|[A-Za-z0-9_+/=.~%#-]{24,}").expect("the private pattern")
+    Regex::new(concat!(
+        r"\S*(?:://|@|\?\S*=|[A-Za-z0-9-]\.[A-Za-z]{2,}(?::[0-9]+|/))\S*",
+        r"|[A-Za-z0-9_+/=.~%#-]{24,}",
+    ))
+    .expect("the private pattern")
 });
 
-/// The last line of what the CLI said, for a person to read: without an address, one of
-/// `codes`, or what could be a token (hgl-ai#6561).
-fn last_line(said: &str, codes: &[String]) -> Option<String> {
-    let line = said
-        .rsplit(['\n', '\r'])
-        .map(|line| CONTROL.replace_all(line, "").trim().to_owned())
-        .find(|line| !line.is_empty())?;
-    // A pasted code is `code#state`, and the CLI may name either part.
+/// The end of what the CLI says on stderr.
+#[derive(Default)]
+struct Tail {
+    bytes: Vec<u8>,
+    /// Its first line has lost its start.
+    cut: bool,
+}
+
+impl Tail {
+    /// Read `stderr` to its end. It can be cancelled and called again, also after the end.
+    async fn follow(&mut self, stderr: &mut (impl AsyncRead + Unpin)) {
+        while matches!(stderr.read_buf(&mut self.bytes).await, Ok(n) if n > 0) {
+            if self.bytes.len() > 2 * MAX_TAIL {
+                self.bytes.drain(..self.bytes.len() - MAX_TAIL);
+                self.cut = true;
+            }
+        }
+    }
+
+    /// The last line, for a person to read: without an address, one of `codes`, or what
+    /// could be a credential (hgl-ai#6561). A line that lost its start is not given, since
+    /// the name that shows a credential can be gone.
+    fn last_line(&self, codes: &[String]) -> Option<String> {
+        let text = String::from_utf8_lossy(&self.bytes);
+        let lines: Vec<_> = text
+            .split(['\n', '\r'])
+            .skip(usize::from(self.cut))
+            .map(|line| CONTROL.replace_all(line, ""))
+            .collect();
+        let text = hgl_ai_kit::redact::credentials(&lines.join("\n"));
+        let line = text.lines().map(str::trim).rfind(|line| !line.is_empty())?;
+        let line = without(line, codes)?;
+        let line = PRIVATE.replace_all(&line, HIDDEN);
+        Some(line.chars().take(MAX_SAID).collect())
+    }
+}
+
+/// `line` without `codes` and their parts, however short: a pasted code is `code#state`, or
+/// the address that holds both, and the CLI may name either. `None`: it cannot be told.
+fn without(line: &str, codes: &[String]) -> Option<String> {
     let mut parts: Vec<&str> = codes
         .iter()
-        .flat_map(|code| std::iter::once(code.as_str()).chain(code.split('#')))
-        .filter(|part| part.len() >= 4)
+        .flat_map(|code| std::iter::once(code.as_str()).chain(code.split(['#', '?', '&', '='])))
+        .filter(|part| !part.is_empty())
         .collect();
+    if parts.is_empty() {
+        return Some(line.to_owned());
+    }
+    // The first that matches is taken, so the whole code comes before its parts.
     parts.sort_by_key(|part| std::cmp::Reverse(part.len()));
-    let line = parts
-        .iter()
-        .fold(line, |line, part| line.replace(*part, HIDDEN));
-    let line = PRIVATE.replace_all(&line, HIDDEN);
-    Some(line.chars().take(MAX_SAID).collect())
+    let parts: Vec<_> = parts.into_iter().map(regex::escape).collect();
+    let any = Regex::new(&parts.join("|")).ok()?;
+    Some(any.replace_all(line, HIDDEN).into_owned())
 }
 
 /// `failed`, with the CLI's own reason where it gave one.
-fn with_reason(mut failed: Failed, said: &Path, codes: &[String]) -> Failed {
-    let said = auth::read_with(said, libc::O_NOFOLLOW).unwrap_or_default();
+fn with_reason(mut failed: Failed, said: &Tail, codes: &[String]) -> Failed {
     if failed.code.is_some()
-        && let Some(line) = last_line(&String::from_utf8_lossy(&said), codes)
+        && let Some(line) = said.last_line(codes)
     {
         failed.error = format!("{}; the CLI said: {line}", failed.error);
     }
@@ -226,13 +261,6 @@ pub async fn login(
         .map_err(|e| local(e.to_string()))?;
     let staged =
         Staged::new(&dir).map_err(|e| local(format!("the directory of the sign-in: {e}")))?;
-    let said = staged.dir().join(SAID);
-    let stderr = OpenOptions::new()
-        .append(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&said)
-        .map_err(|e| local(format!("the directory of the sign-in: {e}")))?;
     // The codes of this sign-in, which no error may repeat.
     let codes = RefCell::new(Vec::<String>::new());
     let cleanup = cfg.cleanup();
@@ -242,7 +270,7 @@ pub async fn login(
         .args(["auth", "login"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(stderr);
+        .stderr(Stdio::piped());
     let mut cli = Cli::spawn(cmd, cleanup).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             failed("not-available", "the CLI is not installed")
@@ -252,6 +280,8 @@ pub async fn login(
     })?;
     let mut stdin = cli.child.stdin.take();
     let stdout = cli.child.stdout.take();
+    let mut stderr = cli.child.stderr.take().expect("piped");
+    let mut said = Tail::default();
     let waiting = |e| local(format!("waiting for the CLI: {e}"));
     let flow = async {
         let stdout = stdout.ok_or_else(|| failed("refused", "no output"))?;
@@ -315,15 +345,26 @@ pub async fn login(
         let status = cli.wait().await.map_err(waiting)?;
         Ok::<_, Failed>((status.success(), shown))
     };
-    let done = tokio::select! {
-        r = flow => Some(r),
-        () = give_up => None,
+    let done = {
+        let work = async {
+            tokio::select! {
+                r = flow => Some(r),
+                () = give_up => None,
+            }
+        };
+        tokio::pin!(work);
+        // The CLI never waits for its stderr to be read. That may end before the CLI does.
+        tokio::select! {
+            done = &mut work => done,
+            () = said.follow(&mut stderr) => work.await,
+        }
     };
     let (ok, shown) = match done {
         Some(Ok(ok)) => ok,
         // A sign-in that failed or was given up takes its CLI with it.
         failure => {
             cli.kill().await;
+            let _ = tokio::time::timeout(cleanup.drain, said.follow(&mut stderr)).await;
             let failure = match failure {
                 Some(Err(e)) => e,
                 _ => failed("timed-out", "the sign-in was not done in time"),
@@ -332,6 +373,8 @@ pub async fn login(
         }
     };
     if !ok || !auth::present(staged.dir()) {
+        // What it said just before its exit is still in the pipe.
+        let _ = tokio::time::timeout(cleanup.drain, said.follow(&mut stderr)).await;
         let failure = failed("refused", "the CLI did not sign the login in");
         return Err(with_reason(failure, &said, &codes.borrow()));
     }
@@ -381,11 +424,19 @@ mod tests {
         assert!(ADDRESS.find("https://\x1b[0m").is_none());
     }
 
+    fn last_line(said: &str, codes: &[&str]) -> Option<String> {
+        let said = Tail {
+            bytes: said.into(),
+            cut: false,
+        };
+        let codes: Vec<_> = codes.iter().map(|code| (*code).to_owned()).collect();
+        said.last_line(&codes)
+    }
+
     /// hgl-ai#6561: the person sees why the CLI failed, and no address, code or token.
     #[test]
     fn the_last_line_is_passed_on_without_an_address_or_a_code() {
-        let codes = ["abcd1234#state567".to_owned()];
-        let line = |said: &str| last_line(said, &codes);
+        let line = |said: &str| last_line(said, &["abcd1234#state567"]);
         assert_eq!(
             line("a warning\n\x1b[31mCouldn't save your login\x1b[0m\r\n\n").unwrap(),
             "Couldn't save your login"
@@ -396,6 +447,11 @@ mod tests {
             ("state state567 is bad", "state […] is bad"),
             ("open https://claude.ai/x?code=true now", "open […] now"),
             ("open claude.ai/x?code=1 now", "open […] now"),
+            ("open claude.ai/oauth now", "open […] now"),
+            (
+                "no answer of api.example.com:443 yet",
+                "no answer of […] yet",
+            ),
             ("someone@example.com has no plan", "[…] has no plan"),
         ] {
             assert_eq!(line(said).unwrap(), want);
@@ -404,6 +460,49 @@ mod tests {
         assert_eq!(line(&format!("token {token}")).unwrap(), "token […]");
         assert_eq!(line(&"no ".repeat(400)).unwrap().chars().count(), MAX_SAID);
         assert_eq!(line(" \n\x1b[0m\n"), None);
+    }
+
+    #[test]
+    fn a_short_code_and_each_part_of_one_are_hidden() {
+        for (code, said, want) in [
+            ("123", "invalid code 123", "invalid code […]"),
+            ("a1#z", "invalid a1, z", "invalid […], […]"),
+            ("https://x.example/cb?code=q7&state=s9", "bad q7", "bad […]"),
+        ] {
+            assert_eq!(last_line(said, &[code]).unwrap(), want);
+        }
+    }
+
+    /// The kit's rule finds a credential by its name, also a short one.
+    #[test]
+    fn a_short_credential_with_a_name_is_hidden() {
+        for said in [
+            "refused: Authorization: Bearer q7w8",
+            "refused: access_token=q7w8",
+        ] {
+            let line = last_line(said, &[]).unwrap();
+            assert!(
+                line.starts_with("refused") && !line.contains("q7w8"),
+                "{line}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_last_line_outlasts_any_amount_before_it() {
+        let mut said = Tail::default();
+        let noise = "a warning\n".repeat(60_000);
+        said.follow(&mut format!("{noise}Couldn't save your login\n").as_bytes())
+            .await;
+        assert!(said.bytes.len() <= 2 * MAX_TAIL);
+        assert_eq!(said.last_line(&[]).unwrap(), "Couldn't save your login");
+        // A second call goes on where the first ended, and a line without its start is none.
+        let mut said = Tail::default();
+        said.follow(&mut "Bearer ".as_bytes()).await;
+        said.follow(&mut "ab ".repeat(20_000).as_bytes()).await;
+        assert_eq!(said.last_line(&[]), None);
+        said.follow(&mut "\nthe end".as_bytes()).await;
+        assert_eq!(said.last_line(&[]).unwrap(), "the end");
     }
 
     #[tokio::test]

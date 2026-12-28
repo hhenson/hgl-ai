@@ -1118,8 +1118,8 @@ fn bad_or_zero_usage_and_login_timeouts_keep_last_good_and_never_stop_commands()
 }
 
 /// hgl-ai#5426: the CLI can neither read nor write a user's keychain, and still reaches the
-/// login's directory. hgl-ai#6561: nor does `security` start, which would ask the person at
-/// the screen for a keychain and wait, as `HOME` has none here. A sandbox around the test takes the place of the adaptor's own.
+/// login's directory. hgl-ai#6561: nor does `security` start, whatever it is asked. Here
+/// that is its help, which opens no dialog should it start after all. A sandbox around the test takes the place of the adaptor's own.
 #[cfg(target_os = "macos")]
 #[test]
 fn no_start_of_the_cli_reaches_a_keychain() {
@@ -1138,7 +1138,7 @@ k=$HOME/Library/Keychains
 read=no wrote=no
 cat "$k/login.keychain-db" >/dev/null 2>&1 && read=yes
 (echo ours >"$k/new") 2>/dev/null && wrote=yes
-/usr/bin/security add-generic-password -a test -s hgl-ai-test -w test </dev/null >/dev/null 2>&1
+/usr/bin/security help </dev/null >/dev/null 2>&1
 echo "$read $wrote $?" >"$HOME/reached"
 echo "2.1.0 (Claude Code)"
 "#;

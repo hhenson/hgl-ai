@@ -159,9 +159,9 @@ There the CLI prefers the user's keychain, which on a single-user Mac is the per
   that rejects the write. If it does not, `login` fails and nobody is signed in.
 - The profile also denies the start of `/usr/bin/security`. For an account without a login
   keychain that program opens a dialog and waits, so the CLI did not fall back
-  (hgl-ai#6561).
+  (hgl-ai#6561). `cap`'s profile does not deny that start yet (hgl-ai#6562).
 - `login` that fails adds the CLI's last line on stderr to its error, on Linux too, without
-  addresses, codes and what could be a token.
+  addresses, codes and what could be a credential.
 - In a sandbox already the CLI starts as it is, since profiles do not nest. `cap`'s denies
   the keychains. In one that allows them no CLI starts, and the command says so.
 - `cap` hides the login's `.credentials.json` from a run there, so the run goes by its
@@ -340,5 +340,8 @@ from the credentials that would override a login; a login is placed by its accou
   moved into its cwd's project for `--resume`.
 - On macOS (hgl-ai#5426) nothing has run against the real CLI yet: that its sign-in falls
   back to the file under the profile, that a running worker's CLI reads the file again after
-  a renewal, and that the sign-in of a run in `cap` is found.
+  a renewal, and that the sign-in of a run in `cap` is found. For hgl-ai#6561, by hand as
+  an account without a login keychain, under this profile and under `cap`'s: that
+  `security add-generic-password` ends at once and starts no `SecurityAgent`, and that the
+  CLI then writes `.credentials.json`.
 - `recipe.toml` and `tests.toml` have no settled format yet.
