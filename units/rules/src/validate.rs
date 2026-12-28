@@ -238,6 +238,42 @@ fn bindings(doc: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The accounts and models that the mix offers and no usage guard covers.
+fn unguarded(doc: &Value) -> BTreeSet<(&str, &str)> {
+    let policy: Option<Policy> = doc
+        .get("usage_dispatch")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let mut found = BTreeSet::new();
+    for offer in rows(&doc["mix"]).flat_map(|row| rows(&row["models"])) {
+        let model = text(&offer["model"]);
+        for account in rows(&offer["accounts"]).map(text) {
+            let runtime = text(&doc["accounts"][account]["runtime"]);
+            let covers = |p: &Policy| p.covers(account, runtime, model);
+            if !policy.as_ref().is_some_and(covers) {
+                found.insert((account, model));
+            }
+        }
+    }
+    found
+}
+
+/// What the asker of a valid change is told (hgl-ai#6627). A change of the mix or of the
+/// usage policy names every offer without a guard, any other only those that it adds.
+pub fn warnings(doc: &Value, old: &Value) -> Vec<String> {
+    let mut found = unguarded(doc);
+    let same = |key: &str| doc.get(key) == old.get(key);
+    if same("mix") && same("usage_dispatch") {
+        let before = unguarded(old);
+        found.retain(|offer| !before.contains(offer));
+    }
+    found
+        .into_iter()
+        .map(|(account, model)| {
+            format!("the mix offers account {account} with model {model}: no usage guard")
+        })
+        .collect()
+}
+
 /// A builder reads its figures by its host's name, so no builder uses another key.
 /// A stored one stays until its removal and never blocks another edit. A figure that
 /// this version does not know is left alone.

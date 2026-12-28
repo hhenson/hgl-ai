@@ -1632,6 +1632,92 @@ async fn mix_checks_model_and_account_on_every_change() {
         refuse(&ctx, &set(&format!("delete-{key}"), key, Value::Null)).await;
     }
 }
+/// A guard of the login `profile` for `model`, with one limit of `scope`.
+fn usage_guard(profile: &str, model: &str, scope: &str) -> Value {
+    json!({"runtime":"claude","profile":profile,"model":model,"account":"0123456789ab",
+        "max_age_s":120,"limits":[{"scope":scope,"window":"week","stop_at_pct":50}]})
+}
+fn usage(guards: &[&Value]) -> Value {
+    let mut policy = json!({"guards":{},"reservations":[]});
+    for (i, guard) in guards.iter().enumerate() {
+        policy["guards"][format!("g{i}")] = (*guard).clone();
+    }
+    policy
+}
+fn offers(models: &[&str]) -> Value {
+    let offer = |model: &&str| json!({"model":model,"accounts":["a"]});
+    let models: Vec<_> = models.iter().map(offer).collect();
+    json!([{"role":"impl","class":"complex","models":models}])
+}
+const N_UNGUARDED: &str = "the mix offers account a with model n: no usage guard";
+async fn with_two_models() -> Ctx {
+    let ctx = with_model().await;
+    ok(&ctx, &set("n", "models.n", json!({"family":"gpt"}))).await;
+    ctx
+}
+#[tokio::test]
+async fn a_mix_that_adds_an_unguarded_model_is_stored_with_a_warning() {
+    let ctx = with_two_models().await;
+    let narrow = usage(&[&usage_guard("a", "m", "fable")]);
+    let done = ok(&ctx, &set("guard", "usage_dispatch", narrow)).await;
+    assert_eq!(done.get("warnings"), None);
+    let done = ok(&ctx, &set("covered", "mix", offers(&["m"]))).await;
+    assert_eq!(done.get("warnings"), None);
+
+    let add = set("add", "mix", offers(&["m", "n"]));
+    let done = ok(&ctx, &add).await;
+    assert_eq!(done["state"], "changed");
+    assert_eq!(done["warnings"], json!([N_UNGUARDED]));
+    assert_eq!(current(&ctx).await["mix"], offers(&["m", "n"]));
+    // The same request again has the same answer. An edit of another key warns of nothing.
+    let again = Rules.request(&ctx, &add).await;
+    assert!(again.repeated);
+    assert_eq!(again.value, Some(done));
+    let done = ok(&ctx, &set("other", "tasks_in_hand", json!(3))).await;
+    assert_eq!(done.get("warnings"), None);
+}
+#[tokio::test]
+async fn a_usage_policy_that_uncovers_a_model_is_stored_with_a_warning() {
+    let ctx = with_two_models().await;
+    let m = usage_guard("a", "m", "fable");
+    let both = usage(&[&m, &usage_guard("a", "n", "opus")]);
+    ok(&ctx, &set("both", "usage_dispatch", both)).await;
+    let done = ok(&ctx, &set("mix", "mix", offers(&["m", "n"]))).await;
+    assert_eq!(done.get("warnings"), None);
+
+    let left = usage(&[&m]);
+    let done = ok(&ctx, &set("drop", "usage_dispatch", left.clone())).await;
+    assert_eq!(done["state"], "changed");
+    assert_eq!(done["warnings"], json!([N_UNGUARDED]));
+    assert_eq!(current(&ctx).await["usage_dispatch"], left);
+
+    // A guard of another account does not cover this one, whatever its scope.
+    let peer = usage(&[&m, &usage_guard("b", "n", "all")]);
+    let done = ok(&ctx, &set("peer", "usage_dispatch", peer)).await;
+    assert_eq!(done["warnings"], json!([N_UNGUARDED]));
+    // A limit of all models does, though its guard names the other model.
+    let all = usage(&[&usage_guard("a", "m", "all")]);
+    let done = ok(&ctx, &set("all", "usage_dispatch", all)).await;
+    assert_eq!(done.get("warnings"), None);
+}
+#[tokio::test]
+async fn the_set_command_shows_the_operator_the_warning() {
+    let (bus, ctx) = fixture();
+    let service = start(Arc::new(bus.connect("rules"))).await.unwrap();
+    let account = login("a", 1, true);
+    assert_eq!(Rules.handle(&ctx, &account).await, Handled::Done);
+    let row = json!({"host":"host-a","runtime":"claude","user":account.body["user"]});
+    ok(&ctx, &set("account", "accounts.a", row)).await;
+    ok(&ctx, &set("n", "models.n", json!({"family":"gpt"}))).await;
+    let mix = offers(&["n"]).to_string();
+    let args = ["rules", "set", "mix", &mix, "--reason", "more"].map(String::from);
+    let done = command::run(&bus.connect("operator"), &args, None)
+        .await
+        .unwrap();
+    assert_eq!(done.value["warnings"], json!([N_UNGUARDED]));
+    assert!(done.text.contains(N_UNGUARDED), "{}", done.text);
+    service.stop().await.unwrap();
+}
 #[tokio::test]
 async fn seat_cost_and_qualities_round_trip_and_validate() {
     let ctx = with_model().await;

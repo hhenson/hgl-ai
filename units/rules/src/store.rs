@@ -39,6 +39,9 @@ struct Plan {
     // Older plans carry no authenticated evidence of who changed review.
     #[serde(default)]
     review_checked: bool,
+    // For the asker alone: the answer and its receipt carry them, the history does not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
 }
 
 pub async fn cas(
@@ -168,8 +171,12 @@ pub(crate) fn receipt(id: &str) -> String {
     format!("doc.rules.request.{:x}", Sha256::digest(id.as_bytes()))
 }
 
-fn changed(rev: Revision) -> Value {
-    json!({"state":"changed","revision":rev})
+fn changed(rev: Revision, warnings: &[String]) -> Value {
+    let mut result = json!({"state":"changed","revision":rev});
+    if !warnings.is_empty() {
+        result["warnings"] = json!(warnings);
+    }
+    result
 }
 
 fn decision_line(event: &Value, verb: &str, revision: Revision) -> String {
@@ -187,7 +194,7 @@ fn decision_line(event: &Value, verb: &str, revision: Revision) -> String {
 
 // After any stop the journal still names the same base and complete result.
 // Another helper can have finished the plan and advanced the journal.
-async fn finish(h: &dyn Hub, claim: Revision, plan: Plan) -> Result<Option<Revision>> {
+async fn finish(h: &dyn Hub, claim: Revision, plan: Plan) -> Result<Option<Value>> {
     let old = h.doc_get(RULES).await?;
     let current = old.as_ref().map_or(Revision(0), |d| d.revision);
     let revision = if current == plan.base {
@@ -231,16 +238,17 @@ async fn finish(h: &dyn Hub, claim: Revision, plan: Plan) -> Result<Option<Revis
         h.publish(Draft::new("evt.rules.changed", event.clone()).id(id))
             .await?;
     }
+    let result = changed(revision, &plan.warnings);
     if let Some(id) = event["request"].as_str() {
         once(
             h,
             &receipt(id),
-            json!({"fingerprint":plan.fingerprint,"result":changed(revision)}),
+            json!({"fingerprint":plan.fingerprint,"result":result}),
         )
         .await?;
     }
     release(h, claim, revision).await?;
-    Ok(Some(revision))
+    Ok(Some(result))
 }
 
 async fn release(h: &dyn Hub, claim: Revision, revision: Revision) -> Result<()> {
@@ -488,12 +496,17 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                 validate::document(h, &document, &old, &event).await?;
             }
             event["stamp"] = json!(stamp);
+            let warnings = match input {
+                Input::Request(_) => validate::warnings(&document, &old),
+                _ => vec![],
+            };
             Ok::<_, anyhow::Error>(Plan {
                 base,
                 document,
                 event,
                 fingerprint: fingerprint.clone(),
                 review_checked: true,
+                warnings,
             })
         }
         .await;
@@ -564,8 +577,8 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
         let Some(claim) = cas(h, JOURNAL, entry, journal.as_ref()).await? else {
             continue;
         };
-        if let Some(rev) = finish(h, claim, plan).await? {
-            return Ok(Reply::value(changed(rev)));
+        if let Some(result) = finish(h, claim, plan).await? {
+            return Ok(Reply::value(result));
         }
     }
     Err(Contended.into())
