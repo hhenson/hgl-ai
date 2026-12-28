@@ -433,6 +433,52 @@ async fn a_slow_inventory_scan_allows_beats_newer_scans_and_withdrawal() {
     );
 }
 
+/// The hub can hold up any part of what an activation gives the peers.
+#[tokio::test(start_paused = true)]
+async fn a_slow_share_of_the_recipes_allows_beats_newer_scans_and_withdrawal() {
+    use sha2::Digest as _;
+    let (memory, clock) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    let (h, worker) = (site.h.as_ref(), &site.worker);
+    let text = format!("doc.builder.recipe-text.{}", hex::encode(sha2::Sha256::digest(RECIPE)));
+    let listed = format!("doc.builder.recipes.{LINUX}");
+    let key = format!("doc.builder.sign.{LINUX}");
+    let read = async || h.doc_get(&key).await.unwrap().unwrap();
+    for point in [format!("get:{text}"), format!("create:{text}"), format!("create:{listed}")] {
+        for name in [&text, &listed] {
+            if let Some(d) = h.doc_get(name).await.unwrap() {
+                h.doc_delete(name, d.revision).await.unwrap();
+            }
+        }
+        worker.admit();
+        let gate = memory.gate(&point);
+        let activation = worker.share_placements(h, None);
+        let during = async {
+            gate.reached().await;
+            let before = read().await.revision;
+            clock.advance(chrono::Duration::seconds(1));
+            worker.beat(h).await.unwrap();
+            let sign = read().await;
+            assert_ne!(sign.revision, before, "{point}");
+            assert_eq!(sign.value["buildable_repositories"], Value::Null, "{point}");
+            // The next activation finds no recipe any more. It waits for its turn.
+            let newer = worker.refresh_repositories(h, async { Ok(BTreeMap::new()) });
+            tokio::pin!(newer);
+            assert!(newer.as_mut().now_or_never().is_none());
+            worker.withdraw(h).await.unwrap();
+            assert_eq!(read().await.value["holds_secs"], 0, "{point}");
+            worker.admit();
+            gate.open();
+            newer.await;
+        };
+        let (got, ()) = tokio::join!(activation, during);
+        got.unwrap();
+        assert_eq!(read().await.value["buildable_repositories"], json!([]), "{point}");
+        let recipes = h.doc_get(&listed).await.unwrap().unwrap().value;
+        assert_eq!(recipes["repositories"], json!({}), "{point}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_failed_sign_write_still_shares_the_recipe_and_the_next_beat_repairs_the_sign() {
     let (memory, _) = fleet();

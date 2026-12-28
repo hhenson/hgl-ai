@@ -1,5 +1,6 @@
 //! Ready routing through the kit with a scripted coordinator reply.
 use super::*;
+use crate::service::ready::For;
 use crate::waits::Waits;
 use hgl_ai_kit::Clock as _;
 
@@ -109,46 +110,71 @@ pub(super) fn either() -> Message {
     ask
 }
 
+fn place(id: &str) -> String {
+    format!("doc.builder.ready-ask.{id}")
+}
+
+/// The hosts of the pairs that `site` sees for `ask`.
+async fn pairs(site: &Site, ask: &Message, wanted: For) -> Vec<String> {
+    let (h, b) = (site.h.as_ref(), &ask.body);
+    let found = site.worker.candidates(h, b, &Value::Null, wanted).await;
+    let mut hosts: Vec<_> = (found.unwrap().iter())
+        .map(|pair| pair["host"].as_str().unwrap().to_owned())
+        .collect();
+    hosts.sort_unstable();
+    hosts
+}
+
+/// One look of `site` at the accepted request for the build `id`.
+async fn look(site: &Site, id: &str) -> Result<bool> {
+    site.worker.place_accepted(&site.h, &place(id)).await
+}
+
+async fn accept(site: &Site, ask: &Message) -> Result<String> {
+    let reply = site.worker.request(site.h.clone(), ask).await?;
+    Ok(reply.value.unwrap()["id"].as_str().unwrap().to_owned())
+}
+
 #[tokio::test(start_paused = true)]
 async fn ready_placement_keeps_the_original_scope_and_rechecks_the_chosen_mac() {
     let (memory, _) = setup();
     let a = Site::new(&memory, LINUX).await;
     let b = Site::new(&memory, MAC).await;
     let ask = either();
-    let route = || a.worker.route(a.h.as_ref(), &ask);
-    assert_eq!(route().await.unwrap().as_deref(), Some(LINUX));
+    let route = async || a.worker.route(a.h.as_ref(), &ask).await.unwrap();
+    assert_eq!(route().await.as_deref(), Some(LINUX));
     enable(&a);
-    enable(&b);
     offer(&memory, LINUX, json!(["demo"]), 8).await;
     offer(&memory, MAC, json!(["demo"]), 0).await;
-    let (got, snapshot) = tokio::join!(route(), answer(&memory, MAC));
-    assert_eq!(got.unwrap().as_deref(), Some(MAC));
+    assert_eq!(route().await, None);
+    assert_eq!(accept(&a, &ask).await.unwrap(), FIRST);
+    let (got, snapshot) = tokio::join!(look(&a, FIRST), answer(&memory, MAC));
+    assert!(!got.unwrap());
     assert_eq!(snapshot.env.about, ask.env.about);
     assert_eq!(snapshot.body["author"], LINUX);
-    assert_eq!(snapshot.body["candidates"].as_array().unwrap().len(), 2);
-    let original = ask.to_json();
-    give(b.h.as_ref(), &ask, MAC, true, 0).await;
-    let mut ask = ask;
-    ask.env.host = Some(MAC.into());
-    let mut row = b
-        .worker
-        .initial(b.h.as_ref(), FIRST, json!({"request":ask.to_json()}));
+    assert_eq!(hosts(&snapshot), [LINUX, MAC]);
+    b.worker.admit();
+    let _busy = b.worker.slots.acquire().await.unwrap();
+    // It is eligible no more, and the one that accepted the ask chooses.
     offer(&memory, MAC, json!([]), 0).await;
-    assert!(
-        b.worker
-            .admit_request(b.h.as_ref(), &ask, &mut row)
-            .await
-            .is_err()
-    );
+    assert!(!look(&b, FIRST).await.unwrap());
+    assert!(b.h.doc_get(&key(FIRST)).await.unwrap().is_none());
     offer(&memory, MAC, json!(["demo"]), 0).await;
-    b.worker
-        .admit_request(b.h.as_ref(), &ask, &mut row)
-        .await
-        .unwrap();
-    assert_eq!(row["asked"]["request"], original);
+    assert!(look(&b, FIRST).await.unwrap());
+    assert!(look(&a, FIRST).await.unwrap());
+    let row = get(b.h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(row["asked"]["request"], ask.to_json());
     assert_eq!(row["ready_placement"], "room for both queues");
-    assert_eq!(row["platform"], "macos");
-    assert_eq!(row["arch"], "aarch64");
+    assert_eq!(
+        (&row["host"], &row["platform"], &row["arch"]),
+        (&json!(MAC), &json!("macos"), &json!("aarch64"))
+    );
+    // The same request again, at any builder and with the switch off.
+    for site in [&a, &b] {
+        let reply = site.worker.request(site.h.clone(), &ask).await.unwrap();
+        assert!(reply.repeated);
+    }
+    assert!(b.h.doc_get(&place(FIRST)).await.unwrap().is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -159,15 +185,19 @@ async fn ready_placement_rejects_an_unlisted_answer_and_preserves_pins() {
     offer(&memory, LINUX, json!(["demo"]), 0).await;
     offer(&memory, MAC, json!(["demo"]), 0).await;
     let mut ask = placement::role_request(FIRST);
-    let (got, snapshot) = tokio::join!(a.worker.route(a.h.as_ref(), &ask), answer(&memory, MAC));
+    accept(&a, &ask).await.unwrap();
+    let (got, snapshot) = tokio::join!(look(&a, FIRST), answer(&memory, MAC));
     assert!(got.is_err());
     assert_eq!(snapshot.body["platform"], "linux");
     assert_eq!(snapshot.body["candidates"].as_array().unwrap().len(), 1);
-    ask.body["host"] = LINUX.into();
-    assert_eq!(
-        a.worker.route(a.h.as_ref(), &ask).await.unwrap().as_deref(),
-        Some(LINUX)
-    );
+    let h = a.h.as_ref();
+    for (pin, value) in [("host", LINUX.to_owned()), ("tree", format!("{LINUX}=demo=72"))] {
+        ask = placement::role_request(SECOND);
+        ask.body[pin] = value.into();
+        assert!(a.worker.accept_ready(h, &ask, None).await.unwrap().is_none());
+        let host = a.worker.route(h, &ask).await.unwrap();
+        assert_eq!(host.as_deref(), Some(LINUX), "{pin}");
+    }
 }
 
 fn seconds(n: i64) -> chrono::Duration {
@@ -182,9 +212,8 @@ async fn drain(memory: &MemoryHub, host: &str, state: &str) {
         .unwrap();
 }
 
-/// The live wait counts, and never outlasts the one who waits for this builder.
 #[tokio::test(start_paused = true)]
-async fn the_placement_ask_ends_with_the_live_wait_or_the_asker() {
+async fn the_placement_ask_ends_with_the_live_wait() {
     let (memory, clock) = setup();
     let a = Site::new(&memory, LINUX).await;
     a.worker.lane.cfg.waits.set(Waits {
@@ -193,25 +222,18 @@ async fn the_placement_ask_ends_with_the_live_wait_or_the_asker() {
         ..Waits::default()
     });
     offer(&memory, LINUX, json!(["demo"]), 0).await;
-    for (left, expected) in [(None, 12), (Some(60), 12), (Some(5), 5)] {
-        let mut ask = either();
-        ask.env.id = format!("ask-{left:?}").replace(['(', ')'], "-");
-        ask.env.until = left.map(|n| clock.now() + seconds(n));
-        let (got, asked) = tokio::join!(a.worker.route(a.h.as_ref(), &ask), answer(&memory, LINUX));
-        assert_eq!(got.unwrap().as_deref(), Some(LINUX));
-        let until = asked.env.until.unwrap() - clock.now();
-        assert_eq!(until, seconds(expected), "{left:?}");
-    }
+    accept(&a, &either()).await.unwrap();
+    let (_, asked) = tokio::join!(look(&a, FIRST), answer(&memory, LINUX));
+    assert_eq!(asked.env.until.unwrap() - clock.now(), seconds(12));
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_tester_lives_as_long_as_its_own_sign_says() {
     let (memory, clock) = setup();
     let a = Site::new(&memory, LINUX).await;
-    enable(&a);
     let tester = memory.connect("tester.host-a");
     let name = format!("doc.tester.alive.{LINUX}");
-    for (n, (change, age, lives)) in [
+    for (change, age, lives) in [
         (json!({}), 90, true),
         (json!({}), 91, false),
         (json!({"silent_after":1}), 60, false),
@@ -220,10 +242,11 @@ async fn a_tester_lives_as_long_as_its_own_sign_says() {
         (json!({"unit":"builder"}), 0, false),
         (json!({"host":MAC}), 0, false),
         (json!({"id":null}), 0, false),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+        (json!({"id":""}), 0, false),
+        (json!({"version":""}), 0, false),
+        (json!({"at":"now"}), 0, false),
+        (json!({"started_at":"2026-12-18"}), 0, false),
+    ] {
         let mut sign = tester_sign(LINUX, utc_stamp(clock.now()));
         for (k, v) in change.as_object().unwrap() {
             sign[k] = v.clone();
@@ -236,50 +259,86 @@ async fn a_tester_lives_as_long_as_its_own_sign_says() {
             "buildable_repositories":["demo"]});
         let own = format!("doc.builder.sign.{LINUX}");
         owner::replace(a.h.as_ref(), &own, builder).await.unwrap();
-        let mut ask = either();
-        ask.env.id = format!("ask-{n}");
-        let route = a.worker.route(a.h.as_ref(), &ask);
-        if lives {
-            let (got, _) = tokio::join!(route, answer(&memory, LINUX));
-            assert_eq!(got.unwrap().as_deref(), Some(LINUX), "{change} {age}");
-        } else {
-            let route = tokio::select! {
-                got = route => got,
-                _ = answer(&memory, LINUX) => panic!("a silent tester: {change} {age}"),
-            };
-            assert!(route.is_err());
-        }
+        let found = pairs(&a, &either(), For::Ask).await;
+        assert_eq!(!found.is_empty(), lives, "{change} {age}");
     }
 }
 
+/// Either half of a pair can drain.
 #[tokio::test(start_paused = true)]
 async fn a_draining_pair_is_only_the_fallback_and_is_looked_at_again_on_delivery() {
-    let (memory, _) = setup();
-    let a = Site::new(&memory, LINUX).await;
-    enable(&a);
-    offer(&memory, LINUX, json!(["demo"]), 0).await;
-    offer(&memory, MAC, json!(["demo"]), 8).await;
-    drain(&memory, LINUX, "draining").await;
-    let mut ask = either();
-    let (got, asked) = tokio::join!(a.worker.route(a.h.as_ref(), &ask), answer(&memory, MAC));
-    assert_eq!(got.unwrap().as_deref(), Some(MAC));
-    assert_eq!(hosts(&asked), [MAC]);
+    for (n, half) in ["builder", "tester"].into_iter().enumerate() {
+        let (memory, _) = setup();
+        let a = Site::new(&memory, LINUX).await;
+        enable(&a);
+        offer(&memory, LINUX, json!(["demo"]), 0).await;
+        offer(&memory, MAC, json!(["demo"]), 8).await;
+        let drains = async |host: &str, on: bool| match half {
+            "builder" => drain(&memory, host, if on { "draining" } else { "active" }).await,
+            _ => {
+                let t = memory.connect(&format!("tester.{host}"));
+                let name = format!("doc.tester.resources.{host}");
+                let mut r = t.doc_get(&name).await.unwrap().unwrap().value;
+                r["draining"] = on.into();
+                owner::replace(&t, &name, r).await.unwrap();
+            }
+        };
+        let ask = either();
+        drains(LINUX, true).await;
+        assert_eq!(pairs(&a, &ask, For::Ask).await, [MAC], "{half}");
+        assert_eq!(pairs(&a, &ask, For::Recovery).await, [MAC], "{half}");
+        // With no active pair both count, and the one that was chosen takes it.
+        drains(MAC, true).await;
+        assert_eq!(pairs(&a, &ask, For::Ask).await, [LINUX, MAC], "{half}");
+        assert!(pairs(&a, &ask, For::Recovery).await.is_empty(), "{half}");
+        a.worker.admit();
+        let _busy = a.worker.slots.acquire().await.unwrap();
+        accept(&a, &ask).await.unwrap();
+        if n == 0 {
+            let (got, _) = tokio::join!(look(&a, FIRST), answer(&memory, LINUX));
+            assert!(got.unwrap());
+            assert_eq!(get(a.h.as_ref(), FIRST).await.unwrap().value["host"], LINUX);
+            continue;
+        }
+        // The other one is back right after the choice.
+        let gate = memory.gate(&format!("put:{}", place(FIRST)));
+        let back = async {
+            answer(&memory, LINUX).await;
+            gate.reached().await;
+            drains(MAC, false).await;
+            gate.open();
+        };
+        let (got, ()) = tokio::join!(look(&a, FIRST), back);
+        assert!(got.is_err());
+        assert!(a.h.doc_get(&key(FIRST)).await.unwrap().is_none());
+        let (got, _) = tokio::join!(look(&a, FIRST), answer(&memory, MAC));
+        assert!(!got.unwrap());
+    }
+}
 
-    // With no active pair both count, and the one that was chosen takes it.
-    drain(&memory, MAC, "draining").await;
-    ask.env.id = "all-drain".into();
-    let (got, asked) = tokio::join!(a.worker.route(a.h.as_ref(), &ask), answer(&memory, LINUX));
-    assert_eq!(got.unwrap().as_deref(), Some(LINUX));
-    assert_eq!(hosts(&asked).len(), 2);
-    give(a.h.as_ref(), &ask, LINUX, false, 0).await;
-    let row = || {
-        a.worker
-            .initial(a.h.as_ref(), FIRST, json!({"request":ask.to_json()}))
-    };
-    let admit = async || a.worker.admit_request(a.h.as_ref(), &ask, &mut row()).await;
-    admit().await.unwrap();
-    drain(&memory, MAC, "active").await;
-    assert!(admit().await.is_err());
+/// A tester on Windows cannot read the files of a placed build yet.
+#[tokio::test(start_paused = true)]
+async fn no_ready_is_placed_on_windows() {
+    let (memory, _) = setup();
+    let mut a = Site::new(&memory, LINUX).await;
+    let mut cfg = a.worker.lane.cfg.clone();
+    let peer = json!({"platform":"windows","arch":"x86_64"});
+    cfg.peers.insert(MAC.into(), serde_json::from_value(peer).unwrap());
+    let mut lane = Lane::for_shell(cfg).await.unwrap();
+    lane.arch = a.worker.lane.arch.clone();
+    a.worker = Worker::new(lane);
+    enable(&a);
+    offer(&memory, LINUX, json!(["demo"]), 8).await;
+    offer(&memory, MAC, json!(["demo"]), 0).await;
+    let mut ask = either();
+    ask.body["ready_alternatives"] = json!([{"platform":"windows","arch":"x86_64"}]);
+    for wanted in [For::Ask, For::Recovery] {
+        assert_eq!(pairs(&a, &ask, wanted).await, [LINUX]);
+    }
+    // One for Windows alone keeps its former way.
+    ask.body["platform"] = "windows".into();
+    let h = a.h.as_ref();
+    assert!(a.worker.accept_ready(h, &ask, None).await.unwrap().is_none());
 }
 
 /// The sign names a repository for any of its units.
@@ -287,34 +346,23 @@ async fn a_draining_pair_is_only_the_fallback_and_is_looked_at_again_on_delivery
 async fn a_pair_needs_the_unit_itself_on_its_own_host() {
     let (memory, _) = setup();
     let a = Site::new(&memory, LINUX).await;
-    enable(&a);
     offer(&memory, LINUX, json!(["demo"]), 8).await;
     offer(&memory, MAC, json!(["demo"]), 0).await;
     let other = RECIPE.replace("unit='demo'", "unit='other'");
-    let asked = async |id: &str, host: &'static str| {
-        let mut ask = either();
-        ask.env.id = id.into();
-        let route = a.worker.route(a.h.as_ref(), &ask);
-        let (got, asked) = tokio::join!(route, answer(&memory, host));
-        assert_eq!(got.unwrap().as_deref(), Some(host));
-        hosts(&asked)
-            .into_iter()
-            .map(String::from)
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(asked("both", MAC).await, [LINUX, MAC]);
+    let found = async || pairs(&a, &either(), For::Ask).await;
+    assert_eq!(found().await, [LINUX, MAC]);
     // Just that unit goes there.
     installs(&memory, MAC, &json!({"demo":{"other":other}})).await;
-    assert_eq!(asked("left", LINUX).await, [LINUX]);
+    assert_eq!(found().await, [LINUX]);
     // The unit has no step for that host.
     let linux = format!("{RECIPE}arch=['x86_64']\n");
     installs(&memory, MAC, &json!({"demo":{"demo":linux}})).await;
-    assert_eq!(asked("target", LINUX).await, [LINUX]);
+    assert_eq!(found().await, [LINUX]);
     // The one who asks needs no recipe of its own.
     installs(&memory, MAC, &json!({"demo":{"demo":RECIPE}})).await;
     let own = a.worker.lane.cfg.installed_recipes("demo").join("demo");
     fs::remove_file(own).unwrap();
-    assert_eq!(asked("router", MAC).await, [MAC]);
+    assert_eq!(found().await, [MAC]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -351,7 +399,6 @@ async fn a_builder_tells_which_units_it_has() {
 async fn a_reserved_name_counts_over_all_offered_pairs() {
     let (memory, _) = setup();
     let a = Site::new(&memory, LINUX).await;
-    enable(&a);
     let recipe = RECIPE.replace("repo='demo'", "repo='hgl-ai'")
         + "[[step]]\nname='checks-units'\narch=['x86_64']\nrun='true'\n";
     let dir = a.worker.lane.cfg.installed_recipes("hgl-ai");
@@ -363,68 +410,88 @@ async fn a_reserved_name_counts_over_all_offered_pairs() {
     let mut ask = either();
     ask.body["repo"] = "hgl-ai".into();
     ask.env.about.as_mut().unwrap().repo = Some("hgl-ai".into());
-    let (got, asked) = tokio::join!(a.worker.route(a.h.as_ref(), &ask), answer(&memory, MAC));
-    assert_eq!(got.unwrap().as_deref(), Some(MAC));
-    assert_eq!(hosts(&asked), [MAC]);
+    assert_eq!(pairs(&a, &ask, For::Ask).await, [MAC]);
     // Alone it stays, and the checkout names the step.
-    ask.env.id = "alone".into();
     ask.body
         .as_object_mut()
         .unwrap()
         .remove("ready_alternatives");
-    let (got, _) = tokio::join!(a.worker.route(a.h.as_ref(), &ask), answer(&memory, LINUX));
-    assert_eq!(got.unwrap().as_deref(), Some(LINUX));
+    assert_eq!(pairs(&a, &ask, For::Ask).await, [LINUX]);
 }
 
-/// The kit commits a host after `request_host` returned.
+/// Two builders look at one request, and see its pairs at different times.
 #[tokio::test(start_paused = true)]
-async fn only_the_choice_of_the_winning_route_admits_a_ready() {
+async fn one_saved_choice_places_a_ready_and_another_replaces_it_only_as_a_whole() {
+    let (memory, clock) = setup();
+    let a = Site::new(&memory, LINUX).await;
+    let b = Site::new(&memory, MAC).await;
+    enable(&a);
+    offer(&memory, LINUX, json!(["demo"]), 0).await;
+    offer(&memory, MAC, json!(["demo"]), 0).await;
+    let ask = either();
+    accept(&a, &ask).await.unwrap();
+    // The one that accepted it is away, so both of them choose. The first save counts.
+    clock.advance(seconds(120));
+    offer(&memory, MAC, json!(["demo"]), 0).await;
+    a.worker.admit();
+    b.worker.admit();
+    let _busy = (
+        a.worker.slots.acquire().await.unwrap(),
+        b.worker.slots.acquire().await.unwrap(),
+    );
+    let gate = memory.gate(&format!("put:{}", place(FIRST)));
+    let first = async {
+        answer(&memory, MAC).await;
+        gate.reached().await;
+        // The pair of the first choice is out of sight, and back once another one is saved.
+        offer(&memory, MAC, json!([]), 0).await;
+        offer(&memory, LINUX, json!(["demo"]), 0).await;
+        let (got, _) = tokio::join!(look(&a, FIRST), answer(&memory, LINUX));
+        assert!(got.unwrap());
+        offer(&memory, MAC, json!(["demo"]), 0).await;
+        gate.open();
+    };
+    let (got, ()) = tokio::join!(look(&b, FIRST), first);
+    assert!(!got.unwrap());
+    assert!(look(&b, FIRST).await.unwrap());
+    let row = get(a.h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(row["host"], LINUX);
+    assert_eq!(a.h.doc_keys(PREFIX).await.unwrap().len(), 1);
+}
+
+/// The other way round: both hosts begin by a choice that named them.
+#[tokio::test(start_paused = true)]
+async fn a_choice_that_is_replaced_during_its_delivery_makes_one_build() {
     let (memory, _) = setup();
     let a = Site::new(&memory, LINUX).await;
     let b = Site::new(&memory, MAC).await;
     enable(&a);
-    enable(&b);
-    let ask = either();
-    let row = || {
-        a.worker
-            .initial(a.h.as_ref(), FIRST, json!({"request":ask.to_json()}))
-    };
     offer(&memory, LINUX, json!(["demo"]), 0).await;
     offer(&memory, MAC, json!(["demo"]), 0).await;
-    let (got, _) = tokio::join!(a.worker.route(a.h.as_ref(), &ask), answer(&memory, LINUX));
-    assert_eq!(got.unwrap().as_deref(), Some(LINUX));
-    // A second chooser before the claim takes over that choice and its reason.
-    let other = tokio::select! {
-        got = b.worker.route(b.h.as_ref(), &ask) => got.unwrap(),
-        _ = answer(&memory, MAC) => panic!("a second choice for one route"),
+    accept(&a, &either()).await.unwrap();
+    for site in [&a, &b] {
+        site.worker.admit();
+    }
+    let _busy = (
+        a.worker.slots.acquire().await.unwrap(),
+        b.worker.slots.acquire().await.unwrap(),
+    );
+    let (got, _) = tokio::join!(look(&a, FIRST), answer(&memory, MAC));
+    assert!(!got.unwrap());
+    let gate = memory.gate(&format!("create:{}", key(FIRST)));
+    let other = async {
+        gate.reached().await;
+        offer(&memory, MAC, json!([]), 0).await;
+        let (got, _) = tokio::join!(look(&a, FIRST), answer(&memory, LINUX));
+        assert!(got.unwrap());
+        offer(&memory, MAC, json!(["demo"]), 0).await;
+        gate.open();
     };
-    assert_eq!(other.as_deref(), Some(LINUX));
-
-    // The first one stopped before its claim. Then nobody can serve it, and the kit leaves the
-    // refusal to this builder. The choice from before is none by now.
-    let tester = memory.connect("tester.host-a");
-    let name = format!("doc.tester.alive.{LINUX}");
-    let sign = tester.doc_get(&name).await.unwrap().unwrap();
-    tester.doc_delete(&name, sign.revision).await.unwrap();
-    offer(&memory, MAC, json!([]), 0).await;
-    assert!(a.worker.route(a.h.as_ref(), &ask).await.is_err());
-    give(a.h.as_ref(), &ask, LINUX, false, 0).await;
-    offer(&memory, LINUX, json!(["demo"]), 0).await;
-    let refused = a.worker.admit_request(a.h.as_ref(), &ask, &mut row()).await;
-    assert!(refused.is_err());
-
-    // The kit moves the request: that is another choice, for the same host too.
-    offer(&memory, MAC, json!(["demo"]), 0).await;
-    give(a.h.as_ref(), &ask, MAC, true, 0).await;
-    let (got, _) = tokio::join!(a.worker.route(a.h.as_ref(), &ask), answer(&memory, LINUX));
-    assert_eq!(got.unwrap().as_deref(), Some(LINUX));
-    give(a.h.as_ref(), &ask, LINUX, false, 1).await;
-    let mut admitted = row();
-    a.worker
-        .admit_request(a.h.as_ref(), &ask, &mut admitted)
-        .await
-        .unwrap();
-    assert_eq!(admitted["ready_placement"], "room for both queues");
+    let (got, ()) = tokio::join!(look(&b, FIRST), other);
+    assert!(got.is_err());
+    assert!(look(&b, FIRST).await.unwrap());
+    assert_eq!(get(a.h.as_ref(), FIRST).await.unwrap().value["host"], LINUX);
+    assert!(b.worker.active.lock().unwrap().is_empty());
 }
 
 fn retry(of: &str, sender: &str) -> Message {
@@ -450,9 +517,9 @@ async fn unrun(site: &Site, id: &str, ask: &Message) -> Value {
     row
 }
 
-/// The switch is read again at any time, also between the choice and the delivery.
+/// The switch is read again at any time, also between the acceptance and the build.
 #[tokio::test(start_paused = true)]
-async fn a_committed_retry_stands_after_the_switch_is_off_there() {
+async fn an_accepted_retry_stands_after_the_switch_is_off_there() {
     let (memory, _) = setup();
     let a = Site::new(&memory, LINUX).await;
     let b = Site::new(&memory, MAC).await;
@@ -462,21 +529,22 @@ async fn a_committed_retry_stands_after_the_switch_is_off_there() {
     offer(&memory, LINUX, json!(["demo"]), 8).await;
     offer(&memory, MAC, json!(["demo"]), 0).await;
     let old = unrun(&a, FIRST, &either()).await;
-    let mut again = retry(FIRST, "bridge.host-a");
-    let (got, _) = tokio::join!(a.worker.route(a.h.as_ref(), &again), answer(&memory, MAC));
-    assert_eq!(got.unwrap().as_deref(), Some(MAC));
-    give(b.h.as_ref(), &again, MAC, true, 0).await;
-    again.env.host = Some(MAC.into());
+    let again = retry(FIRST, "bridge.host-a");
+    assert_eq!(a.worker.route(a.h.as_ref(), &again).await.unwrap(), None);
+    let id = accept(&a, &again).await.unwrap();
+    a.worker.lane.cfg.waits.set(Waits::default());
+    let (got, _) = tokio::join!(look(&a, &id), answer(&memory, MAC));
+    assert!(!got.unwrap());
     // Eligibility is looked at again all the same.
     offer(&memory, MAC, json!([]), 0).await;
-    assert!(b.worker.request(b.h.clone(), &again).await.is_err());
+    assert!(!look(&b, &id).await.unwrap());
     offer(&memory, MAC, json!(["demo"]), 0).await;
-    let reply = b.worker.request(b.h.clone(), &again).await.unwrap();
-    let id = reply.value.unwrap()["id"].as_str().unwrap().to_owned();
+    assert!(look(&b, &id).await.unwrap());
     let next = get(b.h.as_ref(), &id).await.unwrap().value;
     assert_eq!(next["host"], MAC);
     assert_eq!(next["ready_placement"], "room for both queues");
     assert_eq!(next["asked"], old["asked"]);
+    assert_eq!(next["again_of"], FIRST);
 }
 
 #[tokio::test(start_paused = true)]
@@ -488,19 +556,16 @@ async fn a_retry_keeps_the_pin_of_the_first_ask_but_not_a_pass_of_the_kit() {
     offer(&memory, MAC, json!(["demo"]), 0).await;
     let mut ask = either();
     ask.env.host = Some(LINUX.into());
-    unrun(&a, FIRST, &ask).await;
-    let mut again = retry(FIRST, "bridge.host-a");
-    let pinned = tokio::select! {
-        got = a.worker.route(a.h.as_ref(), &again) => got.unwrap(),
-        _ = answer(&memory, MAC) => panic!("a choice for a pinned ask"),
-    };
+    let old = unrun(&a, FIRST, &ask).await;
+    let (h, again) = (a.h.as_ref(), retry(FIRST, "bridge.host-a"));
+    let accepted = async || a.worker.accept_ready(h, &again, Some(&old)).await.unwrap();
+    assert!(accepted().await.is_none());
+    let pinned = a.worker.route(h, &again).await.unwrap();
     assert_eq!(pinned.as_deref(), Some(LINUX));
-
     // The same record, but the kit passed the ask there while placement was off.
-    give(a.h.as_ref(), &ask, LINUX, true, 0).await;
-    again.env.id = "again-passed".into();
-    let (got, _) = tokio::join!(a.worker.route(a.h.as_ref(), &again), answer(&memory, MAC));
-    assert_eq!(got.unwrap().as_deref(), Some(MAC));
+    give(h, &ask, LINUX, true, 0).await;
+    assert_eq!(a.worker.route(h, &again).await.unwrap(), None);
+    assert!(accepted().await.is_some());
 }
 
 /// The coordinator's service: one loop for its own work and for what others ask of it.
@@ -529,8 +594,9 @@ impl hgl_ai_kit::Unit for Coordinator {
 }
 
 /// Both services by the kit's own loops. Nobody moves the time, so a circle would never end.
+/// A new Ready comes at the same time as the retry that the coordinator asks for.
 #[tokio::test(start_paused = true)]
-async fn an_automatic_retry_is_placed_while_the_coordinator_waits_for_its_answer() {
+async fn an_automatic_retry_and_a_new_ready_are_placed_while_the_coordinator_waits_for_its_answer() {
     let (memory, clock) = setup();
     let a = Site::new(&memory, LINUX).await;
     enable(&a);
@@ -555,10 +621,17 @@ async fn an_automatic_retry_is_placed_while_the_coordinator_waits_for_its_answer
     let builder = a.serve().await;
     let controller = memory.connect("bridge.host-a");
     let tick = Draft::new("req.coordinator.again", json!({})).from_seat("controller", "controller");
+    let mut ask = ready(SECOND);
+    ask.body["test"] = json!({"release":true});
     let work = async {
         let until = clock.now() + seconds(60);
-        let done = controller.request(tick, until);
-        reply(done.await);
+        let (done, new) = tokio::join!(controller.request(tick, until), controller.request(ask, until));
+        reply(done);
+        let new = reply(new);
+        assert_eq!(new.body["state"], "accepted", "{}", new.body);
+        let mut rows = a.h.doc_watch(&key(SECOND)).await.unwrap();
+        let row = rows.next().await.unwrap().unwrap().value;
+        assert_eq!(row["ready_placement"], "the only pair");
         let answer = answers.recv().await.unwrap();
         assert_eq!(answer.body["state"], "accepted", "{}", answer.body);
         let id = answer.body["value"]["id"].as_str().unwrap().to_owned();
@@ -572,7 +645,7 @@ async fn an_automatic_retry_is_placed_while_the_coordinator_waits_for_its_answer
     assert_eq!(next["asked"], old["asked"]);
     assert_eq!(next["ready_placement"], "the only pair");
     assert_eq!(next["automatic_retry"], true);
-    assert_eq!(a.h.doc_keys(PREFIX).await.unwrap().len(), 2);
+    assert_eq!(a.h.doc_keys(PREFIX).await.unwrap().len(), 3);
     builder.stop().await.unwrap();
     coordinator.stop().await.unwrap();
 }
@@ -598,10 +671,8 @@ async fn an_accepted_retry_is_kept_until_its_build_starts() {
     }
     assert_eq!(ids.len(), 1);
     let id = ids.pop_first().unwrap();
-    let name = format!("doc.builder.ready-again.{id}");
+    let name = place(&id);
     let kept = async || a.h.doc_get(&name).await.unwrap().is_some();
-    let place = async |site: &Site| site.worker.place_accepted(&site.h, &name).await;
-
     let mut row = a.worker.initial(
         a.h.as_ref(),
         &id,
@@ -610,15 +681,103 @@ async fn an_accepted_retry_is_kept_until_its_build_starts() {
     row["again_of"] = FIRST.into();
     owner::replace(a.h.as_ref(), &key(&id), row).await.unwrap();
     b.worker.admit();
-    assert!(!place(&b).await.unwrap());
+    assert!(!look(&b, &id).await.unwrap());
     assert!(kept().await);
     a.worker.admit();
     let _busy = a.worker.slots.acquire().await.unwrap();
-    assert!(place(&a).await.unwrap());
+    assert!(look(&a, &id).await.unwrap());
     assert!(!kept().await);
     assert!(a.worker.active.lock().unwrap().contains_key(&id));
     // The same request again finds that build.
     let reply = a.worker.request(a.h.clone(), &again).await.unwrap();
     assert_eq!(reply.value.unwrap()["id"], id);
     assert!(!kept().await);
+}
+
+/// The ID of an accepted request is its own before there is a build. One that got a record at
+/// the same time never starts, and the request is still placed.
+#[tokio::test(start_paused = true)]
+async fn no_other_build_gets_the_id_of_an_accepted_request() {
+    for retried in [false, true] {
+        let (memory, _) = setup();
+        let a = Site::new(&memory, LINUX).await;
+        enable(&a);
+        a.worker.admit();
+        let _busy = a.worker.slots.acquire().await.unwrap();
+        offer(&memory, LINUX, json!(["demo"]), 0).await;
+        let old = unrun(&a, FIRST, &either()).await;
+        let mut ask = match retried {
+            true => retry(FIRST, "coordinator"),
+            false => placement::role_request(SECOND),
+        };
+        let id = accept(&a, &ask).await.unwrap();
+        let mut other = either();
+        other.env.id = "other".into();
+        other.body["id"] = id.clone().into();
+        let h = a.h.as_ref();
+        let row = a.worker.initial(h, &id, json!({"request":other.to_json()}));
+        for status in ["queued", "not-run"] {
+            let mut row = row.clone();
+            row["status"] = status.into();
+            assert!(a.worker.submit(a.h.clone(), row.clone()).await.is_err());
+            assert!(h.doc_get(&key(&id)).await.unwrap().is_none());
+            // A submission that stopped right after its record.
+            owner::replace(h, &key(&id), row).await.unwrap();
+        }
+        assert!(absent::events(&memory, "evt.builder.ended").is_empty());
+        // Nor is another request answered by this one.
+        assert!(accept(&a, &other).await.is_err());
+        ask.body["more"] = 1.into();
+        assert!(accept(&a, &ask).await.is_err());
+        let (got, _) = tokio::join!(look(&a, &id), answer(&memory, LINUX));
+        assert!(got.unwrap());
+        let made = get(h, &id).await.unwrap().value;
+        assert_eq!(made["status"], "queued");
+        assert_eq!(made["again_of"], if retried { json!(FIRST) } else { Value::Null });
+        if retried {
+            assert_eq!(made["asked"], old["asked"]);
+        }
+    }
+}
+
+/// Its asker waits for a record, also where there is nothing left to build.
+#[tokio::test(start_paused = true)]
+async fn an_accepted_ready_that_is_stopped_ends_with_a_record() {
+    for how in ["cancel", "closed", "end"] {
+        let (memory, _) = setup();
+        let a = Site::new(&memory, LINUX).await;
+        enable(&a);
+        a.worker.admit();
+        offer(&memory, LINUX, json!(["demo"]), 0).await;
+        let mut ask = either();
+        ask.body["issue"] = 72.into();
+        ask.env.about.as_mut().unwrap().issue = Some(72);
+        accept(&a, &ask).await.unwrap();
+        // The pair is gone since.
+        offer(&memory, LINUX, json!([]), 0).await;
+        assert!(look(&a, FIRST).await.is_err());
+        match how {
+            "cancel" => {
+                let lander = memory.connect("lander");
+                let mark = json!({"id":FIRST,"reason":format!("ended: replaced by {}", "a".repeat(40))});
+                lander.doc_create(&format!("doc.lander.cancel.{FIRST}"), mark).await.unwrap();
+            }
+            "closed" => {
+                let closed = ready_rebuild::decision("closed", 50);
+                a.worker.handle(a.h.clone(), &closed).await.unwrap();
+            }
+            _ => {
+                let ov = json!({"way":"end","reason":"not needed","item":{"id":FIRST}});
+                let mut m = placement::gate();
+                m.body = ov.clone();
+                let ov = serde_json::from_value(ov).unwrap();
+                a.worker.way(a.h.clone(), &m, &ov).await.unwrap();
+            }
+        }
+        assert!(look(&a, FIRST).await.unwrap(), "{how}");
+        let row = get(a.h.as_ref(), FIRST).await.unwrap().value;
+        assert_eq!(row["status"], "not-run", "{how}");
+        assert_eq!(row["published"], true, "{how}");
+        assert!(a.h.doc_get(&place(FIRST)).await.unwrap().is_none());
+    }
 }

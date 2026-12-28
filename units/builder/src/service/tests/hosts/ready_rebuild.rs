@@ -10,7 +10,8 @@ struct Fenced {
     site: Site,
     old: Value,
     run: Value,
-    _busy: queue::Hold,
+    clock: ScriptedClock,
+    busy: Option<queue::Hold>,
 }
 
 fn id(r: &Value) -> &str {
@@ -20,7 +21,7 @@ fn id(r: &Value) -> &str {
 impl Fenced {
     /// The pass and its fence, as `change` leaves them.
     async fn new(change: impl FnOnce(&mut Value, &mut Value)) -> Self {
-        let (memory, _) = setup();
+        let (memory, clock) = setup();
         let site = Site::new(&memory, LINUX).await;
         let mut old: Value = serde_json::from_str(include_str!("../../../../../../contracts/builder/doc.builder.build.v2.examples/ok/ready-replaced-after-absence.json")).unwrap();
         old.as_object_mut().unwrap().remove("replaced");
@@ -28,13 +29,14 @@ impl Fenced {
         change(&mut old, &mut run);
         // No build starts by itself here.
         site.worker.admit();
-        let _busy = site.worker.slots.acquire().await.unwrap();
+        let busy = site.worker.slots.acquire().await.ok();
         let all = Self {
             memory,
             site,
             old,
             run,
-            _busy,
+            clock,
+            busy,
         };
         all.save(&all.old).await;
         all.fence(&all.run).await;
@@ -57,6 +59,15 @@ impl Fenced {
     async fn rebuild(&self, run: &Value) -> Result<bool> {
         let name = format!("{RUNS}{}", id(run));
         self.site.worker.rebuild_ready(&self.site.h, &name).await
+    }
+
+    /// Another run of the same start.
+    fn other_run(&self, status: &str) -> Value {
+        let mut other = self.run.clone();
+        other["id"] = THIRD.into();
+        other["status"] = status.into();
+        other.as_object_mut().unwrap().remove("ready_rebuild");
+        other
     }
 
     async fn now(&self, build: &str) -> Value {
@@ -192,6 +203,74 @@ async fn no_other_build_gets_the_id_of_a_linked_successor() {
     g.save(&row).await;
     let next = g.link().await;
     assert_ne!(next, by);
+    // Nor is it taken from that one at the next start.
+    let again = Site::new(&g.memory, LINUX).await;
+    again.worker.admit();
+    let _busy = again.worker.slots.acquire().await.unwrap();
+    let gate = g.memory.gate(&format!("get:doc.builder.control.{LINUX}"));
+    again.worker.dispatch(again.h.clone(), by.clone());
+    gate.reached().await;
+    assert_eq!(g.now(&by).await, row);
+}
+
+/// A landing claims an ID before it has a record, and can end it without a builder. An ID
+/// that is held gives way to neither, and the landing builds under another one.
+#[tokio::test(start_paused = true)]
+async fn a_landing_takes_no_id_that_is_held() {
+    for runs in [true, false] {
+        let f = Fenced::new(|_, _| {}).await;
+        let (h, worker) = (&f.site.h, &f.site.worker);
+        let event = json!({"env":{"id":"landed-1","kind":"evt.lander.landed","v":1,
+            "time":"20261228T052000Z","sender":"lander","about":{"repo":"demo","issue":72}},
+            "body":{"merge":{"resulting_main":"a".repeat(40)},
+                "units":[{"unit":"demo","platforms":[if runs {"linux-x86_64"} else {"windows-x86_64"}]}]}});
+        let landed = Message::decode(
+            &serde_json::to_vec(&event).unwrap(),
+            hgl_ai_kit::Place::new("EVT", 60),
+        )
+        .unwrap();
+        let platform = if runs { "linux" } else { "windows" };
+        let first = next_id(&landed, &format!("demo-{platform}-x86_64"));
+        let other = json!({"replaces":f.old["id"],"again_of":null,"ask":"held"});
+        assert!(ids::hold(h.as_ref(), &first, &other).await.unwrap());
+        let mut builds = Vec::new();
+        for _ in 0..2 {
+            worker.handle(h.clone(), &landed).await.unwrap();
+            assert!(!f.has(&first).await);
+            assert!(h.doc_get(&landing::claim_doc(&first)).await.unwrap().is_none());
+            let row = h.doc_get(&format!("doc.builder.retire.{LINUX}.demo.72")).await;
+            builds.push(row.unwrap().unwrap().value["builds"].clone());
+        }
+        assert_eq!(builds[0], builds[1]);
+        let made = f.now(builds[0][0].as_str().unwrap()).await;
+        assert_eq!(made["status"], if runs { "queued" } else { "not-run" });
+        // One that is there before stays, also as a claim alone.
+        assert!(!ids::hold(h.as_ref(), id(&made), &other).await.unwrap());
+        h.doc_create(&landing::claim_doc(THIRD), json!({})).await.unwrap();
+        assert!(!ids::hold(h.as_ref(), THIRD, &other).await.unwrap());
+        assert!(!ids::is_kept(h.as_ref(), THIRD).await.unwrap());
+    }
+}
+
+/// A stop between the note and its proof: a build that gets the ID meanwhile keeps it.
+#[tokio::test(start_paused = true)]
+async fn an_id_that_was_only_wanted_gives_way_to_a_build() {
+    let f = Fenced::new(|_, _| {}).await;
+    let (h, worker) = (&f.site.h, &f.site.worker);
+    let other = json!({"replaces":f.old["id"],"again_of":null,"ask":"held"});
+    let gate = f.memory.gate(&format!("put:doc.builder.reserved.{SECOND}"));
+    let mut ask = either();
+    ask.body["id"] = SECOND.into();
+    let row = worker.initial(h.as_ref(), SECOND, json!({"request":ask.to_json()}));
+    let build = async {
+        gate.reached().await;
+        worker.submit(h.clone(), row).await.unwrap();
+        gate.open();
+    };
+    let (held, ()) = tokio::join!(ids::hold(h.as_ref(), SECOND, &other), build);
+    assert!(!held.unwrap());
+    assert!(f.has(SECOND).await);
+    assert!(!ids::is_kept(h.as_ref(), SECOND).await.unwrap());
 }
 
 /// `submit` looks before and after its write, so it finds a note that comes in between.
@@ -204,10 +283,8 @@ async fn a_build_whose_id_is_kept_during_its_submission_is_withdrawn() {
     let submit = worker.submit(h.clone(), row);
     let keep = async {
         gate.reached().await;
-        let note = json!({"replaces":f.old["id"],"ready_run":f.run["id"]});
-        h.doc_create(&format!("doc.builder.reserved.{SECOND}"), note)
-            .await
-            .unwrap();
+        let other = json!({"replaces":f.old["id"],"again_of":null,"ask":"other"});
+        assert!(ids::hold(h.as_ref(), SECOND, &other).await.unwrap());
         gate.open();
     };
     let (got, ()) = tokio::join!(submit, keep);
@@ -281,22 +358,202 @@ async fn a_fresh_build_of_borrowed_work_and_a_rebuild_never_both_answer() {
         };
         let (got, ()) = tokio::join!(f.rebuild(&run), fresh);
         assert!(!got.unwrap());
+        // That one may still end without a result.
+        assert!(!f.rebuild(&run).await.unwrap());
+        made["status"] = "pass".into();
+        f.save(&made).await;
         assert!(f.rebuild(&run).await.unwrap());
         assert_eq!(f.builds().await, 3);
     }
 }
 
+/// The pass and its run were on the host of `Fenced::site`.
+fn here(old: &mut Value, run: &mut Value) {
+    run["builder"] = LINUX.into();
+    for r in [old, run] {
+        r["host"] = LINUX.into();
+        r["platform"] = "linux".into();
+        r["arch"] = "x86_64".into();
+    }
+}
+
+/// `f` with a borrower of its work, on the same host, and the fence of its run.
+async fn borrowed_here() -> (Fenced, Value, Value) {
+    let f = Fenced::new(here).await;
+    let (mut old, run) = borrower(&f);
+    old["reused"]["host"] = LINUX.into();
+    f.save(&old).await;
+    f.fence(&run).await;
+    (f, old, run)
+}
+
+/// The operator's `fresh` of `build`.
+async fn fresh(f: &Fenced, build: &str) -> Result<Value> {
+    let ov = json!({"way":"fresh","reason":"look again","item":{"id":build}});
+    let mut m = placement::gate();
+    m.env.id = format!("fresh-{build}");
+    m.body = ov.clone();
+    let ov = serde_json::from_value(ov).unwrap();
+    let change = f.site.worker.way(f.site.h.clone(), &m, &ov).await?;
+    Ok(change.after.unwrap())
+}
+
+/// Its rebuild answers the ask of a borrower that has one. Before that, a `fresh` that names
+/// the borrower says so there first, and then the fence is over.
+#[tokio::test(start_paused = true)]
+async fn a_fresh_build_that_names_a_borrower_and_its_rebuild_never_both_answer() {
+    let (f, old, run) = borrowed_here().await;
+    assert!(f.rebuild(&run).await.is_err());
+    let by = f.now(id(&old)).await["replaced"]["by"].clone();
+    offer(&f.memory, LINUX, json!(["demo"]), 0).await;
+    let refused = fresh(&f, id(&old)).await.unwrap_err().to_string();
+    assert!(refused.contains(by.as_str().unwrap()), "{refused}");
+    assert!(f.now(id(&f.old)).await["replaced"].is_null());
+    let (got, _) = tokio::join!(f.rebuild(&run), answer(&f.memory, LINUX));
+    assert!(got.unwrap());
+    assert!(f.has(by.as_str().unwrap()).await);
+    assert_eq!(f.builds().await, 3);
+
+    let (f, old, run) = borrowed_here().await;
+    offer(&f.memory, LINUX, json!(["demo"]), 0).await;
+    let gate = f.memory.gate(&format!("put:{}", key(id(&f.old))));
+    let fence = async {
+        gate.reached().await;
+        assert!(!f.rebuild(&run).await.unwrap());
+        gate.open();
+    };
+    let (made, ()) = tokio::join!(fresh(&f, id(&old)), fence);
+    let made = made.unwrap()["id"].clone();
+    assert!(f.rebuild(&run).await.unwrap());
+    let own = f.now(id(&old)).await;
+    assert_eq!(own["replaced"]["by"], made);
+    assert!(own["replaced"]["ready_run"].is_null());
+    assert_eq!(f.now(made.as_str().unwrap()).await["asked"], old["asked"]);
+    assert_eq!(f.builds().await, 3);
+}
+
+/// `fresh` of the work and the link of a borrower are writes of two records. Whichever comes
+/// first, the borrower's ask gets one build.
+#[tokio::test(start_paused = true)]
+async fn a_fresh_build_of_the_work_and_the_link_of_a_borrower_meet_at_its_record() {
+    for paused in ["link", "fresh", "none"] {
+        let (f, old, run) = borrowed_here().await;
+        let link = async || {
+            assert!(f.rebuild(&run).await.is_err());
+            f.now(id(&old)).await["replaced"]["by"].clone()
+        };
+        let linked = if paused == "none" { link().await } else { Value::Null };
+        offer(&f.memory, LINUX, json!(["demo"]), 0).await;
+        let gate = f.memory.gate(&format!("put:{}", key(id(&old))));
+        let made = match paused {
+            // It has looked at the work, and is about to write.
+            "link" => {
+                let overtaken = async {
+                    gate.reached().await;
+                    let made = fresh(&f, id(&f.old)).await.unwrap();
+                    gate.open();
+                    made
+                };
+                let (got, made) = tokio::join!(f.rebuild(&run), overtaken);
+                assert!(!got.unwrap());
+                made
+            }
+            // It has replaced the work, and is about to answer the borrower.
+            "fresh" => {
+                let overtaken = async {
+                    gate.reached().await;
+                    assert!(f.rebuild(&run).await.unwrap());
+                    gate.open();
+                };
+                tokio::join!(fresh(&f, id(&f.old)), overtaken).0.unwrap()
+            }
+            _ => fresh(&f, id(&f.old)).await.unwrap(),
+        };
+        let answers = made["answers"].as_array().unwrap();
+        assert_eq!((answers.len(), &made["again"]), (1, &json!([])), "{paused}");
+        let own = f.now(id(&old)).await;
+        assert_eq!(own["replaced"]["by"], linked, "{paused}");
+        if paused == "none" {
+            assert_eq!(answers[0], linked);
+            continue;
+        }
+        assert!(own["replaced"].is_null(), "{paused}");
+        let row = f.now(answers[0].as_str().unwrap()).await;
+        assert_eq!(row["asked"], old["asked"], "{paused}");
+        assert!(f.rebuild(&run).await.unwrap(), "{paused}");
+    }
+}
+
+/// A `fresh` of the borrower stopped after its first write. The next one goes on from there,
+/// unless the work has got a rebuild of its own, which `fresh` cannot replace.
+#[tokio::test(start_paused = true)]
+async fn a_fresh_build_that_stopped_halfway_strands_no_ask() {
+    for goes_on in [true, false] {
+        let (f, mut old, run) = borrowed_here().await;
+        old["replaced"] = json!({"by":SECOND,"override":"stopped"});
+        f.save(&old).await;
+        assert!(!f.rebuild(&run).await.unwrap());
+        if goes_on {
+            offer(&f.memory, LINUX, json!(["demo"]), 0).await;
+            let made = fresh(&f, id(&old)).await.unwrap()["id"].clone();
+            for r in [&old, &f.old] {
+                assert_eq!(f.now(id(r)).await["replaced"]["by"], made);
+            }
+            assert!(f.rebuild(&run).await.unwrap());
+            continue;
+        }
+        f.link().await;
+        assert!(fresh(&f, id(&old)).await.is_err());
+        assert!(f.rebuild(&run).await.is_err());
+        let own = f.now(id(&old)).await;
+        assert_eq!(own["replaced"]["ready_run"], run["id"]);
+        assert!(own["replaced"]["override"].is_null());
+    }
+}
+
+/// The asker follows only a proved rebuild, so nothing else is started or named as one.
+#[tokio::test(start_paused = true)]
+async fn a_linked_build_counts_only_as_the_proved_rebuild() {
+    let f = Fenced::new(here).await;
+    let by = f.link().await;
+    let mut good = f.old.clone();
+    good["id"] = by.clone().into();
+    good["replaces"] = f.old["id"].clone();
+    good["status"] = "queued".into();
+    let mut again = either();
+    again.env.kind = "req.builder.again".into();
+    again.env.host = Some(LINUX.into());
+    again.body = json!({"id":f.old["id"]});
+    let named = async || f.site.worker.request(f.site.h.clone(), &again).await;
+    f.site.worker.admit();
+    let cases: [(&str, Value, bool); 4] = [
+        ("platform", json!("windows"), false),
+        ("arch", json!("riscv64"), false),
+        ("ready_placement", Value::Null, false),
+        ("arch", json!("x86_64"), true),
+    ];
+    for (k, v, counts) in cases {
+        let mut next = good.clone();
+        next[k] = v;
+        if next[k].is_null() {
+            next.as_object_mut().unwrap().remove(k);
+        }
+        f.save(&next).await;
+        assert_eq!(named().await.is_ok(), counts, "{k}");
+        assert_eq!(f.rebuild(&f.run).await.is_ok(), counts, "{k}");
+        let started = !f.site.worker.active.lock().unwrap().is_empty();
+        assert_eq!(started, counts, "{k}");
+    }
+    let mut other = f.run.clone();
+    other["builder"] = MAC.into();
+    f.fence(&other).await;
+    assert!(named().await.is_err());
+}
+
 /// The fence wins right after the retry has read a pass.
 #[tokio::test(start_paused = true)]
 async fn a_retry_that_the_link_overtakes_makes_no_second_successor() {
-    let f = Fenced::new(|old, run| {
-        for r in [old, run] {
-            r["host"] = LINUX.into();
-            r["platform"] = "linux".into();
-            r["arch"] = "x86_64".into();
-        }
-    })
-    .await;
+    let f = Fenced::new(here).await;
     let pass = id(&f.old);
     let mut again = either();
     again.env.kind = "req.builder.again".into();
@@ -371,7 +628,7 @@ async fn a_stop_follows_automatic_builds_and_no_retry_of_an_operator() {
     }
 }
 
-fn decision(action: &str, seq: u64) -> Message {
+pub(super) fn decision(action: &str, seq: u64) -> Message {
     let issue = json!({"repo":"demo","issue":72});
     let event = json!({"env":{"id":format!("decision-{seq}"),"kind":"evt.coordinator.decision",
         "v":2,"time":"20261228T052000Z","sender":"coordinator","about":issue},
@@ -415,8 +672,227 @@ async fn a_task_that_was_opened_again_ends_again() {
     assert!(!f.has(&by).await);
 }
 
+/// The stop of the build in force names the pass, and a second end of a task has no cleanup
+/// to stop its builds. Both can come while the rebuild waits for its turn.
+#[tokio::test(start_paused = true)]
+async fn a_rebuild_looks_again_for_a_stop_after_the_wait_for_its_turn() {
+    for how in ["cancel", "closed"] {
+        let mut f = Fenced::new(|old, run| {
+            here(old, run);
+            old["asked"]["request"]["body"]["life"] = 100.into();
+        })
+        .await;
+        let by = f.link().await;
+        let (h, worker) = (&f.site.h, &f.site.worker);
+        let mut next = f.old.clone();
+        next["id"] = by.clone().into();
+        next["replaces"] = f.old["id"].clone();
+        next["status"] = "queued".into();
+        next["steps"] = json!([]);
+        f.save(&next).await;
+        // Its first look is over once it asks for its turn.
+        let gate = f.memory.gate(&format!("get:doc.builder.control.{LINUX}"));
+        worker.dispatch(h.clone(), by.clone());
+        gate.reached().await;
+        if how == "cancel" {
+            let lander = f.memory.connect("lander");
+            let pass = id(&f.old);
+            let mark = json!({"id":pass,"reason":format!("ended: replaced by {}", "a".repeat(40))});
+            let name = format!("doc.lander.cancel.{pass}");
+            lander.doc_create(&name, mark).await.unwrap();
+        } else {
+            let place = format!("doc.builder.retire.{LINUX}.demo.72");
+            let row = json!({"repo":"demo","issue":72,"ended":true,"ended_seq":50,"done":true});
+            owner::replace(h.as_ref(), &place, row).await.unwrap();
+            worker.handle(h.clone(), &decision("closed", 150)).await.unwrap();
+        }
+        gate.open();
+        let mut rows = h.doc_watch(&key(&by)).await.unwrap();
+        drop(f.busy.take());
+        let row = loop {
+            let row = rows.next().await.unwrap().unwrap().value;
+            if !pending(&row) {
+                break row;
+            }
+        };
+        assert_eq!(row["status"], "not-run", "{how}: {row}");
+        let why = row["reason"].as_str().unwrap();
+        let wanted = if how == "cancel" { "replaced by" } else { crate::service::absent::TASK_OVER };
+        assert!(why.contains(wanted), "{how}: {why}");
+    }
+}
+
+/// The coordinator asks for a run again that was not run, and the tester fences that one.
+#[tokio::test(start_paused = true)]
+async fn the_fence_of_an_automatic_retry_counts_by_its_whole_chain() {
+    let first = |f: &Fenced| {
+        let mut first = f.other_run("not-run");
+        for k in ["retry_of", "automatic_retry"] {
+            first.as_object_mut().unwrap().remove(k);
+        }
+        first
+    };
+    let retry = |_: &mut Value, run: &mut Value| {
+        run["retry_of"] = THIRD.into();
+        run["automatic_retry"] = true.into();
+    };
+    let f = Fenced::new(retry).await;
+    f.fence(&first(&f)).await;
+    let by = f.link().await;
+    offer(&f.memory, LINUX, json!(["demo"]), 0).await;
+    let (got, _) = tokio::join!(f.rebuild(&f.run), answer(&f.memory, LINUX));
+    assert!(got.unwrap());
+    assert_eq!(f.now(&by).await["replaces"], f.old["id"]);
+
+    let cases: [(&str, &str, Value); 6] = [
+        ("none", "id", Value::Null),
+        ("a result", "status", json!("fail")),
+        ("another build", "build", json!(FIRST)),
+        ("another start", "asked", json!({"event":{"kind":"evt.builder.built","build":FIRST}})),
+        ("replaced", "replaced", json!({"by":FIRST})),
+        ("a circle", "retry_of", json!(THIRD)),
+    ];
+    for (what, k, v) in cases {
+        let f = Fenced::new(retry).await;
+        if !v.is_null() {
+            let mut before = first(&f);
+            before[k] = v;
+            f.fence(&before).await;
+        }
+        assert!(f.rebuild(&f.run).await.unwrap(), "{what}");
+        assert_eq!(f.now(id(&f.old)).await, f.old, "{what}");
+    }
+}
+
+/// A whole repository, whose agreed plan leaves out a step by its path.
+fn planned(old: &mut Value, run: &mut Value) {
+    let plan = json!([{"name":"test"},{"name":"docs-links","selection":"unrelated"}]);
+    let body = &mut old["asked"]["request"]["body"];
+    for k in ["platform", "arch", "ready_alternatives"] {
+        body.as_object_mut().unwrap().remove(k);
+    }
+    body["unit"] = "repository".into();
+    old["compared"] = "2b4d6f8091a3b5c7d9e1f3a5b7c9d0e2f4a6b8ca".into();
+    run["asked"]["event"]["unit"] = "repository".into();
+    run["full"] = false.into();
+    for r in [old, run] {
+        r["unit"] = "repository".into();
+        r["test_plan"] = plan.clone();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fence_counts_for_a_plan_that_leaves_out_a_step_by_its_path() {
+    let f = Fenced::new(planned).await;
+    f.link().await;
+    // The tester lists the same steps in its own order.
+    let f = Fenced::new(|old, run| {
+        planned(old, run);
+        run["test_plan"].as_array_mut().unwrap().reverse();
+    })
+    .await;
+    f.link().await;
+    let cases: [(&str, Change); 4] = [
+        ("full", |_, run| run["full"] = true.into()),
+        ("another plan", |_, run| {
+            run["test_plan"][0]["selection"] = "unrelated".into()
+        }),
+        ("no plan", |old, _| {
+            old.as_object_mut().unwrap().remove("test_plan");
+        }),
+        ("no comparison", |old, _| {
+            old.as_object_mut().unwrap().remove("compared");
+        }),
+    ];
+    for (what, change) in cases {
+        let f = Fenced::new(|old, run| {
+            planned(old, run);
+            change(old, run);
+        })
+        .await;
+        assert!(f.rebuild(&f.run).await.unwrap(), "{what}");
+        assert_eq!(f.now(id(&f.old)).await, f.old, "{what}");
+    }
+}
+
+/// Something else may answer the ask, and ends without a result. Nothing but its end tells
+/// the watcher, and it is no fence.
+#[tokio::test(start_paused = true)]
+async fn a_fence_outlasts_other_work_that_ends_without_a_result() {
+    for run in [true, false] {
+        let f = Fenced::new(|_, _| {}).await;
+        let mut other = match run {
+            true => f.other_run("running"),
+            false => {
+                let mut other = f.old.clone();
+                other["id"] = THIRD.into();
+                other["status"] = "running".into();
+                other
+            }
+        };
+        let put = async |r: &Value| match run {
+            true => f.fence(r).await,
+            false => f.save(r).await,
+        };
+        put(&other).await;
+        offer(&f.memory, LINUX, json!(["demo"]), 0).await;
+        assert!(!f.rebuild(&f.run).await.unwrap());
+        assert_eq!(f.now(id(&f.old)).await, f.old);
+        let look = f.memory.gate(&format!("get:{}", key(id(&f.old))));
+        let ends = async {
+            look.reached().await;
+            look.open();
+            // The watcher runs to its next wait.
+            tokio::task::yield_now().await;
+            other["status"] = "not-run".into();
+            put(&other).await;
+            let mut rows = f.site.h.doc_watch(&key(id(&f.old))).await.unwrap();
+            f.clock.advance(chrono::Duration::seconds(31));
+            loop {
+                let old = rows.next().await.unwrap().unwrap().value;
+                if !old["replaced"].is_null() {
+                    break old;
+                }
+            }
+        };
+        let choice = async {
+            answer(&f.memory, LINUX).await;
+            std::future::pending::<()>().await;
+        };
+        let old = tokio::select! {
+            old = ends => old,
+            () = f.site.worker.follow_fences(&f.site.h) => unreachable!(),
+            () = choice => unreachable!(),
+        };
+        assert_eq!(old["replaced"]["ready_run"], f.run["id"]);
+    }
+}
+
 /// Changes a pass and its fence.
 type Change = fn(&mut Value, &mut Value);
+
+/// What the asker and the tester hold against the ask, beyond one record.
+const OTHER_SCOPE: [(&str, Change); 7] = [
+    ("times of the build", |old, _| old["test"]["times"] = 2.into()),
+    ("times of the ask", |old, _| {
+        old["asked"]["request"]["body"]["test"]["times"] = 2.into()
+    }),
+    ("steps of the build", |old, _| {
+        old["test"]["steps"] = json!(["lint"])
+    }),
+    ("task of the run", |_, run| {
+        run["about"] = json!({"repo":"demo","issue":73})
+    }),
+    ("repository of the run", |_, run| {
+        run["about"] = json!({"repo":"other","issue":72})
+    }),
+    ("commit of the run", |_, run| {
+        run["about"] = json!({"repo":"demo","issue":72,"head":"b".repeat(40)})
+    }),
+    ("files elsewhere", |old, _| {
+        old["reused"] = json!({"from":old["id"],"host":LINUX,"how":"pass"})
+    }),
+];
 
 /// Each of these is no whole automatic release run of that pass, or not its last answer.
 #[tokio::test(start_paused = true)]
@@ -444,18 +920,14 @@ async fn a_fence_that_is_not_of_the_whole_release_replaces_nothing() {
     ];
     let whole = Fenced::new(|_, _| {}).await;
     whole.link().await;
-    for (what, change) in cases {
+    for (what, change) in cases.into_iter().chain(OTHER_SCOPE) {
         let f = Fenced::new(change).await;
         assert!(f.rebuild(&f.run).await.unwrap(), "{what}");
         assert_eq!(f.now(id(&f.old)).await, f.old, "{what}");
     }
-    for status in ["pass", "fail", "running"] {
+    for status in ["pass", "fail"] {
         let f = Fenced::new(|_, _| {}).await;
-        let mut counts = f.run.clone();
-        counts["id"] = THIRD.into();
-        counts["status"] = status.into();
-        counts.as_object_mut().unwrap().remove("ready_rebuild");
-        f.fence(&counts).await;
+        f.fence(&f.other_run(status)).await;
         assert!(f.rebuild(&f.run).await.unwrap(), "{status}");
         assert_eq!(f.now(id(&f.old)).await, f.old, "{status}");
     }

@@ -701,27 +701,39 @@ Each candidate needs a current sign listing the repository, the unit's own
 recipe on that host with a step for its target, a live tester there (by the
 tester's `alive.v1`, `silent_after` included) and both queue snapshots.
 `doc.builder.recipes.<host>` lists each host's recipes by digest, with the
-texts in `doc.builder.recipe-text.<digest>`. Full queues count. A draining
-pair is only the fallback. A pair whose plan takes a reserved check name is
-left out if another offered pair has none.
+texts in `doc.builder.recipe-text.<digest>`. Full queues count. A pair of which
+either half drains is only the fallback. A pair whose plan takes a reserved
+check name is left out if another offered pair has none. Windows is never
+placed: its tester cannot read the files of such a build yet. A Ready for
+Windows alone keeps its former way.
 
-The coordinator chooses without reserving a place. The kit commits the host
-after that, so `doc.builder.ready-choice.<kind>.<id>.<n>` keeps one choice and
-reason for its choice number `n`. The destination takes only the choice of the
-committed route and checks eligibility again. That decision stays with the
-build through a switch change. An `again` keeps a host that the first asker
-named, but not one that the kit passed the ask to.
+Builder and coordinator each serve one request at a time. So neither waits for
+the other in one: the builder accepts a Ready, or an `again` of one, in
+`doc.builder.ready-ask.<id>`, and refuses it at once without a pair. The
+builder that accepted it then asks the coordinator, or any other while that one
+is away, and saves the choice and its reason there. The chosen host checks
+eligibility again and makes the build. Another choice is made only once that
+host is not eligible. All of this survives a restart and a switch change.
+Until a build is there, `status` shows the request as queued. A stop, the end
+of its task or `end` gives it a record that was not run.
 
-The coordinator serves no request while it waits for an answer. So its own
-`again` is accepted first, in `doc.builder.ready-again.<id>`, and placed after
-the answer, also after a restart. After `absent_for`, a takeover chooses again.
-A takeover, a rebuild and an accepted `again` go to active pairs only.
+An `again` keeps a host that the first asker named, but not one that the kit
+passed the ask to. After `absent_for`, a takeover chooses again. A takeover, a
+rebuild and an `again` of the coordinator go to active pairs only.
+
+A build ID that is promised before its record is held in
+`doc.builder.reserved.<id>`. It is first wanted, and held once there is neither
+a record nor a landed artifact's claim. Every other build looks for that note
+after its own record or claim: a wanted note goes, and before a held one the
+build goes. A landing then takes its next ID.
 
 When the tester fences an automatic release after its grace period, the
-original pass keeps its files. Its replacement link commits one rebuild ID,
-which `doc.builder.reserved.<id>` keeps from every other build before that. The
-fence ends that ask alone: work that it shares stands for the others. Only a
-fence of a whole automatic release run counts, with no other answer to the ask.
+original pass keeps its files. Its replacement link commits one rebuild ID, held
+before that. The fence ends that ask alone: work that it shares stands for the
+others. Only a fence of an automatic release run by the whole agreed plan
+counts, also of a retry of one, and with no other answer to the ask. Other work
+that may still answer is waited for. `fresh` of a build that has such a link is
+refused. `fresh` of the work that it shares keeps the link as the answer.
 Builders follow tester records from startup and retry missing successors
 at `look_retry` until a live pair can rebuild under the original request. A
 stop or the end of the task ends it. An ask that names a life of its task ends

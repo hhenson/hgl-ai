@@ -21,9 +21,9 @@ pub(in crate::service) fn allows(b: &Value, os: &str, cpu: &str, placed: bool) -
 /// What a choice of a pair is for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::service) enum For {
-    /// A request. A draining builder is the fallback, as for every other build.
+    /// A request. A draining pair is the fallback, as for every other build.
     Ask,
-    /// A build that a builder takes on by itself, which a draining one does not.
+    /// A build that a builder takes on by itself, which a draining pair does not.
     Recovery,
     /// The host that has the files of the build. No other one is asked.
     Same,
@@ -34,18 +34,11 @@ fn kit_route(kind: &str, id: &str) -> String {
     format!("doc.builder.request-host.{kind}.{id}")
 }
 
-/// The choice for the request `m` that belongs to the kit's choice of a host number `moves`.
-fn choice_doc(m: &Message, moves: u64) -> String {
-    format!(
-        "doc.builder.ready-choice.{}.{}.{moves}",
-        m.env.kind, m.env.id
-    )
-}
-
-/// Whether the asker of `request` named its host. A copy that the kit passed names one too.
+/// Whether the asker of `request` named its host, or a tree there. A copy that the kit passed
+/// names a host too.
 pub(in crate::service) async fn pinned(h: &dyn Hub, request: &Value) -> Result<bool> {
     let env = &request["env"];
-    if !request["body"]["host"].is_null() {
+    if !request["body"]["host"].is_null() || request["body"]["tree"].is_string() {
         return Ok(true);
     }
     let (Some(host), Some(kind), Some(id)) = (
@@ -80,16 +73,10 @@ async fn live_owner(h: &dyn Hub, host: &str, repo: &Value, now: Time) -> Result<
     let Some(sign) = h.doc_get(&format!("doc.builder.sign.{host}")).await? else {
         return Ok(None);
     };
-    let s = &sign.value;
-    let holds = s["holds_secs"]
-        .as_u64()
-        .unwrap_or(0)
-        .min(crate::waits::MOST_ALIVE_FOR.as_secs());
+    let (s, seen) = (&sign.value, alive::Seen::of(&sign, now));
     let lives = s["host"] == host
-        && s["runs"] == true
-        && s["refuses"] != true
-        && holds != 0
-        && now < sign.created + std::time::Duration::from_secs(holds)
+        && seen.runs
+        && !seen.refuses
         && s["buildable_repositories"]
             .as_array()
             .is_some_and(|repos| repos.contains(repo));
@@ -103,6 +90,10 @@ async fn tester_lives(h: &dyn Hub, host: &str, now: Time) -> Result<bool> {
     let Some(sign) = h.doc_get(&name).await? else {
         return Ok(false);
     };
+    let mut contracts = Contracts::built().map_err(anyhow::Error::msg)?;
+    if !contracts.check_value("alive.v1", &sign.value).is_empty() {
+        return Ok(false);
+    }
     let Ok(alive) = serde_json::from_value::<Alive>(sign.value.clone()) else {
         return Ok(false);
     };
@@ -123,6 +114,19 @@ async fn tester_lives(h: &dyn Hub, host: &str, now: Time) -> Result<bool> {
         && end.is_some_and(|end| now <= end))
 }
 
+/// Whether the tester of `host` begins no run any more.
+async fn tester_drains(h: &dyn Hub, host: &str) -> Result<bool> {
+    let resources = h.doc_get(&format!("doc.tester.resources.{host}")).await?;
+    Ok(resources.is_some_and(|d| d.value["draining"] == true))
+}
+
+/// Whether the Ready `b` is for Windows alone. A tester there cannot read the files of a
+/// placed build yet, so no such pair is offered, and this Ready goes its former way.
+fn only_windows(b: &Value) -> bool {
+    let mut others = b["ready_alternatives"].as_array().into_iter().flatten();
+    b["platform"] == "windows" && others.all(|pair| pair["platform"] == "windows")
+}
+
 impl Worker {
     /// Whether the coordinator chooses the host for the Ready that `request` asked for,
     /// which `m` brings now or asks for again.
@@ -134,12 +138,13 @@ impl Worker {
     ) -> Result<bool> {
         Ok(request["body"]["purpose"] == "ready"
             && m.env.host.is_none()
+            && !only_windows(&request["body"])
             && self.lane.cfg.waits.get().ready_placement
             && !pinned(h, request).await?)
     }
 
     /// The builder and tester pairs that can serve the Ready `b` now.
-    async fn candidates(
+    pub(in crate::service) async fn candidates(
         &self,
         h: &dyn Hub,
         b: &Value,
@@ -160,7 +165,7 @@ impl Worker {
                 continue;
             };
             let os = row.platform.as_str();
-            if !allows(b, os, cpu, true) {
+            if os == "windows" || !allows(b, os, cpu, true) {
                 continue;
             }
             // Each host builds by its own copy of the recipe, so that one decides.
@@ -210,7 +215,8 @@ impl Worker {
                 counts(h, "tester", host, None).await?,
             ) {
                 let pair = json!({"host":host,"platform":os,"build":build,"test":test});
-                found.push((row.state == "active", reserved, pair));
+                let active = row.state == "active" && !tester_drains(h, host).await?;
+                found.push((active, reserved, pair));
             }
         }
         found.retain(|(_, reserved, _)| !(clean && *reserved));
@@ -223,21 +229,24 @@ impl Worker {
         Ok(found.into_iter().map(|(.., pair)| pair).collect())
     }
 
-    /// Whether a builder can take on the Ready `b` by itself now.
-    pub(in crate::service) async fn has_pair(&self, h: &dyn Hub, b: &Value) -> Result<bool> {
-        let pairs = self.candidates(h, b, &Value::Null, For::Recovery).await?;
+    /// Whether there is a pair for the Ready `b` now.
+    pub(in crate::service) async fn has_pair(
+        &self,
+        h: &dyn Hub,
+        b: &Value,
+        wanted: For,
+    ) -> Result<bool> {
+        let pairs = self.candidates(h, b, &Value::Null, wanted).await?;
         Ok(!pairs.is_empty())
     }
 
-    /// Ask the coordinator which pair gets the Ready of `request`. `until`: when the one who
-    /// waits for this gives up.
+    /// Ask the coordinator which pair gets the Ready of `request`.
     pub(in crate::service) async fn choose_ready(
         &self,
         h: &dyn Hub,
         request: &Value,
         resolved: &Value,
         wanted: For,
-        until: Option<Time>,
     ) -> Result<Value> {
         let b = &request["body"];
         let candidates = self.candidates(h, b, resolved, wanted).await?;
@@ -260,8 +269,7 @@ impl Worker {
             ..Default::default()
         };
         let draft = Draft::new("req.coordinator.ready-placement", body).about(about);
-        let own = h.clock().now() + self.lane.cfg.waits.get().ready_ask;
-        let deadline = until.map_or(own, |until| own.min(until));
+        let deadline = h.clock().now() + self.lane.cfg.waits.get().ready_ask;
         let Answer::Reply(m) = h.request(draft, deadline).await? else {
             bail!("no answer for Ready placement")
         };
@@ -281,74 +289,6 @@ impl Worker {
         Ok(choice)
     }
 
-    /// The host for the shared request `m`. The kit commits a host by a write of its own
-    /// after this, and may ask several builders at once, or again after a stop. So the first
-    /// choice saved for one number of the kit's choices is that of all, with its reason. It
-    /// is replaced only while its host is no longer eligible.
-    pub(super) async fn route_ready(
-        &self,
-        h: &dyn Hub,
-        m: &Message,
-        request: &Value,
-    ) -> Result<String> {
-        let route = h.doc_get(&kit_route(&m.env.kind, &m.env.id)).await?;
-        let moves = route.map_or(0, |d| d.value["moves"].as_u64().unwrap_or(0) + 1);
-        let name = choice_doc(m, moves);
-        loop {
-            let saved = h.doc_get(&name).await?;
-            if let Some(d) = &saved
-                && let Some(host) = d.value["host"].as_str()
-                && self
-                    .candidates(h, &request["body"], &Value::Null, For::Ask)
-                    .await?
-                    .iter()
-                    .any(|pair| pair["host"] == host)
-            {
-                return Ok(host.to_owned());
-            }
-            let choice = self
-                .choose_ready(h, request, &Value::Null, For::Ask, m.env.until)
-                .await;
-            // Without one the request ends here. An earlier choice must not admit it then.
-            let value = match &choice {
-                Ok(choice) => choice.clone(),
-                Err(_) => json!({"refused":true}),
-            };
-            let wrote = match saved {
-                Some(d) => h.doc_update(&name, value, d.revision).await,
-                None => h.doc_create(&name, value).await,
-            };
-            match wrote {
-                Ok(_) => return Ok(field(&choice?, "host")?.to_owned()),
-                Err(HubError::Conflict { .. }) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-    }
-
-    /// The choice by which the kit gave the request `m` to this builder. It stands, whatever
-    /// the switch says by now. `None`: no choice was asked for.
-    pub(in crate::service) async fn committed(
-        &self,
-        h: &dyn Hub,
-        m: &Message,
-    ) -> Result<Option<Value>> {
-        let here = &self.lane.cfg.host;
-        let Some(route) = h.doc_get(&kit_route(&m.env.kind, &m.env.id)).await? else {
-            return Ok(None);
-        };
-        let moves = route.value["moves"].as_u64().unwrap_or(0);
-        let Some(choice) = h.doc_get(&choice_doc(m, moves)).await? else {
-            return Ok(None);
-        };
-        ensure!(choice.value["refused"] != true, NO_PAIR);
-        ensure!(
-            route.value["host"] == **here && choice.value["host"] == **here,
-            NOT_ELIGIBLE
-        );
-        Ok(Some(choice.value))
-    }
-
     pub(in crate::service) async fn verify_ready(
         &self,
         h: &dyn Hub,
@@ -363,34 +303,5 @@ impl Worker {
             NOT_ELIGIBLE
         );
         Ok(())
-    }
-
-    /// Whether `m` asks for the Ready `r` with a committed choice of this builder. Its reason
-    /// goes with the build.
-    pub(in crate::service) async fn admit_ready(
-        &self,
-        h: &dyn Hub,
-        m: &Message,
-        r: &mut Value,
-    ) -> Result<bool> {
-        let request = &r["asked"]["request"];
-        let b = &request["body"];
-        if b["purpose"] != "ready" || h.host().is_none() || !b["host"].is_null() {
-            return Ok(false);
-        }
-        let Some(choice) = self.committed(h, m).await? else {
-            ensure!(!self.place_ready(h, m, request).await?, NO_PAIR);
-            return Ok(false);
-        };
-        self.verify_ready(h, b, &Value::Null, For::Ask).await?;
-        // A kit pass sets env.host on the delivery. It was not a pin on the ask.
-        if m.env.kind == "req.builder.run" {
-            r["asked"]["request"]["env"]
-                .as_object_mut()
-                .context("missing Ready envelope")?
-                .remove("host");
-        }
-        r["ready_placement"] = choice["reason"].clone();
-        Ok(true)
     }
 }

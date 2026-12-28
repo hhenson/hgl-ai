@@ -646,6 +646,18 @@ fn untaken(id: &str, claim: &Value) -> Value {
     }
     row
 }
+/// The accepted Ready `id` that no builder has yet, as `status` shows it.
+fn unplaced(id: &str, place: &Value) -> Value {
+    let mut row = json!({"id":id,"purpose":"ready","status":"queued","host":place["by"],
+        "reason":"it waits for a builder and tester pair"});
+    for k in ["repo", "unit", "head", "platform", "arch"] {
+        let v = &place["request"]["body"][k];
+        if !v.is_null() {
+            row[k] = v.clone();
+        }
+    }
+    row
+}
 const LIST: &str = "list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] \
     [--host HOST] [--purpose PURPOSE] [--limit N]";
 /// The builds that `list` is to show.
@@ -1002,10 +1014,13 @@ async fn override_host(h: &dyn Hub, body: &Value) -> Result<Option<String>> {
             .to_owned(),
         Some(way @ ("end" | "fresh" | "without")) => {
             let build = format!("doc.builder.build.{id}");
-            let host = if way == "end"
-                && h.doc_get(&build).await?.is_none()
-                && let Some(claim) = h.doc_get(&claim_doc(id)).await?
-            {
+            let unmade = way == "end" && h.doc_get(&build).await?.is_none();
+            // Any builder can end an accepted Ready that none has yet.
+            let accepted = format!("{}{id}", crate::service::ASKS);
+            if unmade && h.doc_get(&accepted).await?.is_some() {
+                return Ok(None);
+            }
+            let host = if unmade && let Some(claim) = h.doc_get(&claim_doc(id)).await? {
                 // Any builder can settle a claim that none has taken.
                 if claim.value["submission"].is_null() {
                     return Ok(None);
@@ -1161,10 +1176,13 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                     }
                     d.value
                 }
-                None => {
-                    let claim = h.doc_get(&claim_doc(id)).await?.context("unknown build")?;
-                    untaken(id, &claim.value)
-                }
+                None => match h.doc_get(&claim_doc(id)).await? {
+                    Some(claim) => untaken(id, &claim.value),
+                    None => {
+                        let name = format!("{}{id}", crate::service::ASKS);
+                        unplaced(id, &h.doc_get(&name).await?.context("unknown build")?.value)
+                    }
+                },
             };
             let state = control.as_ref().and_then(|d| d.value["state"].as_str());
             if let Some((way, if_gone)) = way_out(h, &row, state).await? {
@@ -2283,6 +2301,18 @@ mod tests {
             .unwrap();
         assert_eq!(list.value[0]["id"], json!(id(9)));
         assert!(client(&op, "status", &[id(8)], None).await.is_err());
+        // A Ready that was accepted, and that no pair has yet.
+        let ask = json!({"by":"host-a","request":{"env":{},"body":{"repo":"demo","unit":"demo"}}});
+        let name = format!("{}{}", crate::service::ASKS, id(8));
+        builder.doc_create(&name, ask).await.unwrap();
+        let shown = client(&op, "status", &[id(8)], None).await.unwrap().value;
+        assert_eq!(
+            (&shown["status"], &shown["unit"]),
+            (&json!("queued"), &json!("demo"))
+        );
+        assert!(shown["way_out"].as_str().unwrap().contains("override end"));
+        let end = json!({"way":"end","item":{"id":id(8)}});
+        assert_eq!(override_host(&op, &end).await.unwrap(), None);
         // The result of another build, which `fresh` has replaced since.
         let copy = json!({"id":id(7),"host":"host-a","status":"pass","reused":{"from":id(4)}});
         let name = format!("doc.builder.build.{}", id(7));

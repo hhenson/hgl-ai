@@ -712,9 +712,9 @@ impl Worker {
             if let Some(existing) = h.doc_get(&key(id)).await? {
                 return Ok(Some(field(&existing.value, "host")?.into()));
             }
-            let request = m.to_json();
-            if self.place_ready(h, m, &request).await? {
-                return self.route_ready(h, m, &request).await.map(Some);
+            // Accepted here and placed later ([`Worker::accept_ready`]).
+            if self.place_ready(h, m, &m.to_json()).await? {
+                return Ok(None);
             }
             let task = m
                 .env
@@ -745,12 +745,7 @@ impl Worker {
             if self.placed_anew(h, &old).await? {
                 let ask = &old["asked"];
                 if self.place_ready(h, m, &ask["request"]).await? {
-                    // The coordinator serves no request while it waits for this answer. So
-                    // this one is accepted first and placed after it ([`Worker::place_later`]).
-                    if m.env.sender == "coordinator" {
-                        return Ok(None);
-                    }
-                    return self.route_ready(h, m, &ask["request"]).await.map(Some);
+                    return Ok(None);
                 }
                 return self
                     .select_plan(
@@ -779,9 +774,6 @@ impl Worker {
         r: &mut Value,
     ) -> Result<()> {
         let Some(here) = h.host() else { return Ok(()) };
-        if self.admit_ready(h, m, r).await? {
-            return Ok(());
-        }
         self.refresh_inputs(h, &m.body).await?;
         let local = self
             .select_plan(

@@ -85,13 +85,18 @@ impl Worker {
         Ok(())
     }
 
-    /// Whether a build that is taken over could start here now, but for its turn.
-    pub(super) async fn takes_over(&self, h: &dyn Hub) -> Result<bool> {
+    /// Whether a build could start here now, but for its turn and for a drain.
+    pub(super) async fn can_start(&self, h: &dyn Hub) -> Result<bool> {
         Ok(*self.admits.borrow()
             && !self.starts_none()
             && self.lane.available()
             && !self.lane.refuses()
-            && self.leads(h).await?
+            && self.leads(h).await?)
+    }
+
+    /// Whether this builder takes on builds that nobody sent here.
+    pub(super) async fn takes_over(&self, h: &dyn Hub) -> Result<bool> {
+        Ok(self.can_start(h).await?
             && routing::control(h, &self.lane.cfg.host).await? == "active")
     }
 
@@ -208,7 +213,7 @@ impl Worker {
         if !over && row["ready_placement"].is_string() {
             let request = &row["asked"]["request"];
             let choice = self
-                .choose_ready(hub, request, &resolved, For::Recovery, None)
+                .choose_ready(hub, request, &resolved, For::Recovery)
                 .await?;
             if choice["host"] != here {
                 return Ok(());
@@ -241,6 +246,9 @@ impl Worker {
         moved.push(json!({"from":host,"at":utc_stamp(h.clock().now())}));
         r["moved"] = moved.into();
         if over {
+            if row["ready_placement"].is_string() {
+                r["ready_placement"] = row["ready_placement"].clone();
+            }
             not_run(hub, &mut r, TASK_OVER, Some("ended"));
         }
         self.forget_attempt(id)?;

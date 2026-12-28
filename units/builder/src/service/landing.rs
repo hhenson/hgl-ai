@@ -458,6 +458,17 @@ impl Worker {
                 claim.value["asked"] == *asked && claim.value["landing"] == issue,
                 "artifact id collision"
             );
+            // The ID may have been kept for another build before this claim was there. Nobody
+            // has begun this one then: each looks here first.
+            let row = json!({"id":id,"asked":asked});
+            if !ids::keeps(h.as_ref(), &row).await? {
+                ids::withdraw(h.as_ref(), &row).await?;
+                match h.doc_delete(name, claim.revision).await {
+                    Ok(()) => return Err(IdTaken.into()),
+                    Err(HubError::Conflict { .. }) => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
             let owner = field(&claim.value, "host")?;
             if let Some(row) = claim.value.get("submission") {
                 ensure!(
@@ -618,13 +629,18 @@ impl Worker {
         };
         for name in names {
             let result = async {
-                let d = h.doc_get(&name).await?.context("lost artifact claim")?;
+                // It went back, as its ID is another build's. The landing makes a new one.
+                let Some(d) = h.doc_get(&name).await? else {
+                    return Ok(());
+                };
                 let issue = d.value["landing"].as_u64().context("missing landing")?;
                 self.submit_owned(h.clone(), &name, &d.value["asked"], issue)
                     .await
             }
             .await;
-            if let Err(error) = result {
+            if let Err(error) = result
+                && !error.is::<IdTaken>()
+            {
                 tracing::warn!(%name,%error,"artifact submission needs retry");
                 self.retry_claim(&name);
             }
