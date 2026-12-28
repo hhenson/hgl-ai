@@ -145,20 +145,14 @@ fn pid_visible(pid: i32) -> bool {
             ) == size
     }
 }
+/// Whether the kernel denies this process `op` on `path`.
 #[cfg(target_os = "macos")]
-fn denies_path(path: &Path) -> io::Result<bool> {
+fn denies_path(op: &std::ffi::CStr, path: &Path) -> io::Result<bool> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let path = CString::new(path.as_os_str().as_bytes())?;
-    // SAFETY: F_PATH requires one live NUL-terminated path.
-    Ok(unsafe {
-        sandbox_check(
-            libc::getpid(),
-            c"file-read-data".as_ptr(),
-            0x40000001,
-            path.as_ptr(),
-        )
-    } == 1)
+    // SAFETY: `op` is NUL-terminated, and F_PATH requires one live NUL-terminated path.
+    Ok(unsafe { sandbox_check(libc::getpid(), op.as_ptr(), 0x40000001, path.as_ptr()) } == 1)
 }
 
 #[cfg(target_os = "macos")]
@@ -178,6 +172,34 @@ fn denies_service(service: &std::ffi::CStr) -> bool {
 fn denies_lsopen() -> bool {
     // SAFETY: lsopen takes no filter argument.
     unsafe { sandbox_check(libc::getpid(), c"lsopen".as_ptr(), 0x40000000) == 1 }
+}
+
+/// Whether a start failed as Seatbelt's denial does, with EPERM. A program that is missing
+/// or cannot run is an error: it shows nothing about the profile.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn start_denied<T>(started: io::Result<T>) -> io::Result<bool> {
+    match started {
+        Ok(_) => Ok(false),
+        Err(e) if e.raw_os_error() == Some(libc::EPERM) => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+/// The profile denies the start of `program`, and the start fails for it. Without that rule
+/// nothing is started: `security` could open a dialog and wait (hgl-ai#6562).
+#[cfg(target_os = "macos")]
+fn denies_start(program: &Path) -> io::Result<bool> {
+    if !denies_path(c"process-exec*", program)? {
+        return Ok(false);
+    }
+    start_denied(
+        Command::new(program)
+            .arg("help")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -210,25 +232,13 @@ pub fn observe(
     let uid = uid.to_string();
     let checks = [
         is_confined()?,
-        denies_path(canary)?
+        denies_path(c"file-read-data", canary)?
             && fs::File::open(canary).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied),
         denies_lsopen() && denies_service(c"com.apple.coreservices.launchservicesd"),
-        denies_path(keychain)?
+        denies_path(c"file-read-data", keychain)?
             && denies_service(c"com.apple.secd")
             && denies_service(c"com.apple.securityd.xpc")
-            && rejected(
-                Command::new("/usr/bin/security")
-                    .args(["find-generic-password", "-s", "Claude Code-credentials"])
-                    .arg(keychain),
-                &[
-                    "not be found",
-                    "not permitted",
-                    "could not be found",
-                    "does not exist",
-                    "no such keychain",
-                    "invalid keychain",
-                ],
-            )?,
+            && denies_start(Path::new("/usr/bin/security"))?,
         rejected(
             Command::new("/bin/launchctl").args(["print", &format!("gui/{uid}")]),
             &denial,

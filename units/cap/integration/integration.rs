@@ -1071,6 +1071,54 @@ echo ok > "$WORK/out""#;
     }
 }
 
+// Without a login keychain the tool opens a dialog on the screen and waits (hgl-ai#6562).
+// `help` opens none, so a missing rule fails here without one. A shell gives 126 for a
+// start that is refused, and 127 for a program that is not there.
+#[cfg(target_os = "macos")]
+#[test]
+fn no_profile_starts_the_keychain_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let single = single_user_home(&root);
+    let (multi, work) = (root.join("multi"), root.join("work"));
+    for dir in [&multi, &work] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let script = r#"test -f /usr/bin/security || exit 11
+code=0
+/usr/bin/security help >/dev/null 2>&1 || code=$?
+test "$code" = 126 || exit 12"#;
+    for home in [&multi, &single] {
+        for profile in [
+            "seat",
+            "implementor",
+            "reviewer",
+            "build",
+            "test",
+            "fetch",
+            "source",
+        ] {
+            let args = [
+                "1G",
+                "--profile",
+                profile,
+                "--writable",
+                work.to_str().unwrap(),
+                "--",
+                "/bin/sh",
+                "-ceu",
+                script,
+            ];
+            let out = cap(&args)
+                .env("HOME", home)
+                .current_dir(&work)
+                .output()
+                .unwrap();
+            checked_sandbox_run(&args, &out);
+        }
+    }
+}
+
 // A plain cap in the run is under the rules itself and can read no process.
 #[cfg(target_os = "macos")]
 #[test]

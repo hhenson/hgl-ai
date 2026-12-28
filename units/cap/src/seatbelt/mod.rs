@@ -984,6 +984,41 @@ mod tests {
     }
 
     #[test]
+    fn no_profile_starts_the_keychain_tool() {
+        let tmp = tempfile::tempdir().unwrap();
+        for role in [Role::Seat, Role::BuilderStep, Role::Fetch, Role::Source] {
+            for mode in [Mode::MultiUser, Mode::SingleUser] {
+                let run = fixture(tmp.path(), role, mode);
+                let text = format!("{}\n{}", run.profile, run.final_rules);
+                let deny = text
+                    .find("\n(deny process-exec* (literal \"/usr/bin/security\"))\n")
+                    .unwrap();
+                // The last matching rule wins.
+                assert!(text.rfind("(allow process-exec").unwrap() < deny);
+            }
+        }
+        // A seat's TLS keeps its service (hgl-ai#404 check 6.2).
+        let seat = fixture(tmp.path(), Role::Seat, Mode::MultiUser);
+        let service = "(global-name \"com.apple.SecurityServer\")";
+        assert!(
+            seat.profile
+                .contains(&format!("(allow mach-lookup {service})"))
+        );
+        assert!(!seat.final_rules.contains(service));
+    }
+
+    #[test]
+    fn only_a_refused_start_proves_the_denial() {
+        let failed = |code| Err::<(), _>(io::Error::from_raw_os_error(code));
+        assert!(probe::start_denied(failed(libc::EPERM)).unwrap());
+        assert!(!probe::start_denied(Ok(())).unwrap());
+        for code in [libc::ENOENT, libc::EACCES, libc::ENOEXEC, libc::EAGAIN] {
+            let e = probe::start_denied(failed(code)).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(code));
+        }
+    }
+
+    #[test]
     fn seat_denies_the_lock_directory_even_with_a_writable_clones_grant() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();

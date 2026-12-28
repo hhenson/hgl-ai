@@ -32,6 +32,12 @@
   (subpath (string-append (param "SYSTEM_LIBRARY") "/Keychains"))
   (regex (string-append "^/Users/[^/]+" (param "SYSTEM_LIBRARY") "/Keychains(/|$)")))
 
+; For an account without a login keychain the stock tool does not fail under the
+; rules above: it opens a dialog in the session of the person at the screen, and
+; waits (hgl-ai#6561). So it does not start. This stops the tool at its own path
+; only; the rules above hold for a copy of it.
+(deny process-exec* (literal "/usr/bin/security"))
+
 ; Deny task ports by default. A builder step can opt in to debugging within its own sandbox.
 (deny mach-priv-task-port)
 (deny process-info-codesignature (target others))
