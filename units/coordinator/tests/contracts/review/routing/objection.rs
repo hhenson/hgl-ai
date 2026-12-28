@@ -72,7 +72,7 @@ async fn reviewed() -> (Player, UnitToml, Ctx, Answering) {
 
 #[tokio::test]
 async fn disputing_an_objection_keeps_the_review_that_is_out() {
-    let (p, unit, ctx, _) = setup_route(14, true, true).await;
+    let (mut p, unit, ctx, _) = setup_route(14, true, true).await;
     upgrade(&p, 20);
     let _a = p.answer_requests(&unit).await;
     give(&ctx, &said(&p, "ready-1", HEAD, "Ready")).await;
@@ -95,7 +95,7 @@ async fn disputing_an_objection_keeps_the_review_that_is_out() {
 
 #[tokio::test]
 async fn a_new_head_replaces_the_review_kept_during_an_objection() {
-    let (p, unit, ctx, _) = setup_route(14, true, true).await;
+    let (mut p, unit, ctx, _) = setup_route(14, true, true).await;
     upgrade(&p, 20);
     let _a = p.answer_requests(&unit).await;
     give(&ctx, &said(&p, "ready-1", HEAD, "Ready")).await;
@@ -116,7 +116,7 @@ async fn a_new_head_replaces_the_review_kept_during_an_objection() {
 
 #[tokio::test]
 async fn findings_end_the_review_kept_during_an_objection() {
-    let (p, unit, ctx, _) = setup_route(14, true, true).await;
+    let (mut p, unit, ctx, _) = setup_route(14, true, true).await;
     upgrade(&p, 20);
     let _a = p.answer_requests(&unit).await;
     give(&ctx, &said(&p, "ready-1", HEAD, "Ready")).await;
