@@ -321,16 +321,18 @@ the author's text, by the head. `evt.roles.ready` has it in `headline` and
 below the first line of its text. A journal from before it gives a Ready
 without one.
 
-For merges from main in the task's history, Ready checks files changed by both
-sides and paths that Git reports as conflicted when it replays the merge. If a
-file loses more than `[roles] merge_lost_lines` main lines (default 20) beyond
-the branch's pre-merge deletions, the role refuses Ready. It reports the path,
-count, and first lost line on main. To confirm a deletion, put the line shown in
-the refusal in the Ready body with a reason:
-`Intentional merge deletion MERGE "PATH": REASON`. Use one line per file and
-merge. The statement goes to the reviewer with the Ready. A pin turn that
-finds excess loss reports the pushed head to the controller so an implementor
-can inspect it and submit Ready.
+For merges from main on the task branch's first-parent history after its
+starting commit, Ready checks files changed by both sides or involved in a
+conflict. It counts extra main lines missing from a resolution only when the
+file is shorter than both parents. Ready refuses a count above `[roles] merge_lost_lines` and reports
+the path, count and first lost main line. To confirm the deletion, copy the
+declaration from the refusal into the Ready body and give the reason. Use one
+`Intentional merge deletion MERGE "PATH": REASON` line per file and merge.
+
+Ready records a remark when the check cannot determine loss, for example when
+there are multiple merge bases or a file may have been renamed without a
+match. A pin turn that finds definite excess loss reports the pushed head to
+the controller so an implementor can inspect it and submit Ready.
 
 The role reads `platforms` of `units/UNIT/unit.toml` as data and runs
 nothing of a recipe. `--platform` limits the list to one OS. Of what is

@@ -470,10 +470,15 @@ impl Checkout {
     }
     async fn check_ready_build(&self, head: &str, author: &str) -> Result<(), String> {
         self.trees.check_ready(&self.dir, &self.file, head).await?;
-        self.trees
-            .check_merge_loss(head, author)
+        let remarks = self
+            .trees
+            .check_merge_loss(head, &self.file.start, author)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        for remark in remarks {
+            tracing::warn!("Merge loss check: {remark}");
+        }
+        Ok(())
     }
 
     /// The request for the Ready `build` at `head`. The Ready comes in a later turn, which
@@ -503,13 +508,19 @@ impl Checkout {
         if !self.trees.beyond_main(head).await? {
             return Ok(None);
         }
-        self.trees.check_merge_loss(head, "").await?;
+        let remarks = self
+            .trees
+            .check_merge_loss(head, &self.file.start, "")
+            .await?;
         let branch = self
             .file
             .branch
             .as_deref()
             .context("the task has no branch")?;
-        Ok(Some(note_send::pin_ready(j, branch, head)))
+        Ok(Some(with_merge_remarks(
+            note_send::pin_ready(j, branch, head),
+            &remarks,
+        )))
     }
     /// `prepared.checkpoint`: the owed round end, with the handoff of the turn that owed it.
     fn checkpoint(&self, j: &Job, writer: &str, end: &Value) -> Value {
@@ -597,6 +608,17 @@ fn unpaid_end(j: &Job, result: &mut Value, why: &str, unmade: Option<&Unmade>) {
     };
     result["outcome"] = outcome.into();
     result["why"] = json!(single_line(why, 512));
+}
+
+fn with_merge_remarks(mut ready: Value, remarks: &[String]) -> Value {
+    if !remarks.is_empty() {
+        let text = ready["body"]["text"].as_str().unwrap_or_default();
+        ready["body"]["text"] = json!(format!(
+            "{text}\n\nMerge loss check\n{}",
+            remarks.join("\n")
+        ));
+    }
+    ready
 }
 
 pub(crate) fn fail(j: &Job, result: &mut Value, why: &str, ending: Option<Value>) {
@@ -1026,15 +1048,19 @@ async fn run_held(
                 let (said, headline) = (here(work.ready), here(work.headline));
                 let (said, headline) = (said.as_deref(), headline.as_deref());
                 let checked = control
-                    .step(ck.trees.check_merge_loss(&start, said.unwrap_or_default()))
+                    .step(ck.trees.check_merge_loss(
+                        &start,
+                        &ck.file.start,
+                        said.unwrap_or_default(),
+                    ))
                     .await;
                 match (control.ended(), checked) {
                     (Some((why, ending)), _) => fail(j, &mut result, &why, Some(ending)),
                     (None, Err(why)) => fail(j, &mut result, &why.to_string(), None),
-                    (None, Ok(())) => {
+                    (None, Ok(remarks)) => {
                         let ready =
                             note_send::stamp_ready(j, &cause, branch, &start, said, headline);
-                        result["messages"] = json!([ready]);
+                        result["messages"] = json!([with_merge_remarks(ready, &remarks)]);
                     }
                 }
             }

@@ -902,7 +902,7 @@ fn ready_counts_text_lost_to_a_binary_resolution() {
 }
 
 #[test]
-fn ready_counts_extra_loss_after_a_branch_renames_and_shortens_a_file() {
+fn ready_remarks_when_a_shortened_file_may_have_been_renamed() {
     let f = Fixture::new();
     let lines = |last| {
         (2..=last)
@@ -918,17 +918,12 @@ fn ready_counts_extra_loss_after_a_branch_renames_and_shortens_a_file() {
     fs::write(f.src.join("moved"), format!("Main title\n{}", lines(40))).unwrap();
     push_resolution(&f, &branch, &main);
     f.model(READY);
-    let refused = f.turn(&assign());
-    assert!(find(&refused, "req.builder.run").is_none(), "{refused}");
-    let why = refused["failure"]["why"].as_str().unwrap();
-    assert!(
-        why.contains("lost 40 lines") && why.contains("first lost main line 41"),
-        "{why}"
-    );
+    let asked = f.turn(&assign());
+    assert_ready_remark(&f, &asked, "file correspondence is unclear");
 }
 
 #[test]
-fn ready_credits_deletion_against_the_combined_merge_base() {
+fn ready_remarks_when_a_merge_has_no_unique_base() {
     let f = Fixture::new();
     f.shared(&[("page", "Title\n"), ("other", "before\n")]);
     let root = f.head();
@@ -949,8 +944,8 @@ fn ready_credits_deletion_against_the_combined_merge_base() {
     push_resolution(&f, &branch, &main);
 
     f.model(READY);
-    let result = f.turn(&assign());
-    assert!(find(&result, "req.builder.run").is_some(), "{result}");
+    let asked = f.turn(&assign());
+    assert_ready_remark(&f, &asked, "has no unique merge base");
 }
 
 #[test]
@@ -1000,4 +995,35 @@ fn a_pin_with_merge_loss_reports_the_pushed_head_for_an_implementor() {
             .unwrap()
             .contains("Assign an implementor")
     );
+}
+
+fn assert_ready_remark(f: &Fixture, asked: &Value, expected: &str) {
+    let build = find(asked, "req.builder.run").unwrap_or_else(|| panic!("{asked}"));
+    let passed = f.turn(&f.ready_pass(&asked["handoff"], &build["body"]["id"]));
+    let ready = find(&passed, "evt.roles.ready").unwrap_or_else(|| panic!("{passed}"));
+    let text = ready["body"]["text"].as_str().unwrap();
+    assert!(text.contains(expected), "{text}");
+}
+
+#[test]
+fn ready_checks_only_resolutions_shorter_than_both_parents() {
+    let f = Fixture::new();
+    let lines = |last| {
+        (2..=last)
+            .map(|n| format!("Page line {n:03}\n"))
+            .collect::<String>()
+    };
+    f.shared(&[("page", &format!("Base title\n{}", lines(80)))]);
+    f.commit_files(&[("page", "Branch title\n")]);
+    let branch = f.head();
+    let main = f.land(&[(
+        "page",
+        &format!("Main title\n{}{}", lines(80), "New main line\n".repeat(30)),
+    )]);
+    f.at(&["fetch", "-q", "origin", "main"]);
+    fs::write(f.src.join("page"), "Main title\n").unwrap();
+    push_resolution(&f, &branch, &main);
+    f.model(READY);
+    let asked = f.turn(&assign());
+    assert!(find(&asked, "req.builder.run").is_some(), "{asked}");
 }
