@@ -241,7 +241,7 @@ async fn only_a_change_to_the_current_binding_invalidates_corroborated_effort() 
         current.body["binding"]["number"] = json!(2);
         let prior =
             json!({"host":"host-a","number":1,"model":ASTRA,"account":"claude-a","released":true});
-        final_history(&p, json!([prior, current.body["binding"]])).await;
+        final_history(&p, json!([prior, stored(&current)])).await;
         play(&ctx, &current).await;
         let mut event = effort(40, "high");
         event.body["binding"]["number"] = json!(2);
