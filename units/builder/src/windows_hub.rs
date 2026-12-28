@@ -12,11 +12,6 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, watch};
 
 #[cfg(windows)]
-use {
-    futures::StreamExt,
-    std::collections::{BTreeMap, HashMap},
-};
-#[cfg(windows)]
 #[path = "service/replies.rs"]
 mod replies;
 #[cfg(unix)]
@@ -48,7 +43,8 @@ struct Site {
 struct Intake {
     site: Arc<Site>,
     queue: mpsc::UnboundedSender<String>,
-    journal: replies::Journal,
+    replies: replies::Replies,
+    packs: crate::pieces::Recent<Value>,
     // Cleanup follows the lifetime of published reads, including drain.
     _serving: watch::Sender<()>,
 }
@@ -63,7 +59,6 @@ pub struct Worker {
     hub: Bus,
     site: Arc<Site>,
     queue: mpsc::UnboundedReceiver<String>,
-    journal: replies::Journal,
     waits: crate::waits::Live,
 }
 
@@ -102,15 +97,15 @@ pub async fn start(
             () = crate::waits::follow_waits(clock.as_ref(), &live) => {},
         }
     });
-    let journal = replies::Journal::standalone(host.into(), waits.clone(), async move {
+    let replies = replies::Replies::new(waits.clone(), async move {
         let _ = closed.changed().await;
     });
-    journal.resume_piece_cleanup(hub.clone());
     let intake = Intake {
         site: site.clone(),
         queue: tx,
         _serving: serving,
-        journal: journal.clone(),
+        replies,
+        packs: Default::default(),
     };
     let running = Service::new("builder", env!("CARGO_PKG_VERSION"), hub.clone())
         .boot(boot, Some(host))
@@ -123,7 +118,6 @@ pub async fn start(
             hub,
             site,
             queue: rx,
-            journal,
             waits,
         },
     ))
@@ -228,13 +222,6 @@ impl Unit for Intake {
         }
     }
 
-    fn late_request(&self, m: &Message) -> Option<Reply> {
-        (m.env.kind == "req.builder.artifact"
-            && m.body["taken"].is_string()
-            && self.site.contract(m).is_ok())
-        .then(Reply::accepted)
-    }
-
     async fn answer_or_later(
         &self,
         ctx: &Ctx,
@@ -260,7 +247,7 @@ impl Unit for Intake {
         } else {
             reply
         };
-        match self.journal.answer_piece(h, m, reply).await {
+        match self.replies.answer(h, m, reply).await {
             Err(HubError::Unreachable { .. }) => Ok(false),
             other => other.map(|()| true),
         }
@@ -279,17 +266,21 @@ impl Intake {
         let key = format!("{PREFIX}{id}");
         if kind != "req.builder.run" {
             let artifact = kind == "req.builder.artifact";
-            if artifact {
-                if m.env.until.is_some_and(|until| until <= h.clock().now()) {
-                    return self.journal.late_piece(h, m).await;
-                }
-                if let Some(reply) = self.journal.piece_asked(h, m).await? {
-                    return Ok(reply);
-                }
+            if artifact && let Some(gone) = self.replies.taken(h.as_ref(), m) {
+                return Ok(gone);
             }
-            let doc = h.doc_get(&key).await?.context("unknown build")?;
-            let row = &doc.value;
-            self.site.verify(&key, row)?;
+            let row = match self.packs.get(id).filter(|_| artifact) {
+                Some(row) => row,
+                None => {
+                    let doc = h.doc_get(&key).await?.context("unknown build")?;
+                    self.site.verify(&key, &doc.value)?;
+                    let row = Arc::new(doc.value);
+                    if artifact && row["status"] == "pass" {
+                        self.packs.put(id, row.clone());
+                    }
+                    row
+                }
+            };
             let steps = row["steps"].as_array().context("no steps")?;
             let path = if artifact {
                 let path = field(b, "step")?;
@@ -317,9 +308,7 @@ impl Intake {
             let path = path.to_owned();
             let bytes = b["bytes"].as_str().map(str::to_owned);
             let value = tokio::task::spawn_blocking(move || {
-                let file = backend
-                    .read(&doc.value, &path)
-                    .context("output unavailable")?;
+                let file = backend.read(&row, &path).context("output unavailable")?;
                 crate::pieces::reply(
                     file,
                     bytes.as_deref(),
@@ -523,8 +512,6 @@ impl Worker {
 
     pub async fn run(mut self) -> Result<()> {
         let mut phase = self.site.phase.subscribe();
-        // The draining owner could serve more chunks after the standby scan.
-        self.journal.resume_piece_cleanup(self.hub.clone());
         let keys = loop {
             if *phase.borrow() == Phase::Stopping {
                 return Ok(());
@@ -759,6 +746,12 @@ mod tests {
                 .unwrap()["data"],
             STANDARD.encode("el")
         );
+        // The next piece needs no record.
+        let name = format!("{PREFIX}{ID}");
+        let doc = h.doc_get(&name).await.unwrap().unwrap();
+        h.doc_delete(&name, doc.revision).await.unwrap();
+        assert_eq!(read(TESTS).await.value.unwrap()["size"], 65537);
+        assert_eq!(read("artifacts/pack/other").await.state, State::Refused);
         service.stop().await.unwrap();
         task.await.unwrap().unwrap();
         assert_eq!(backend.1.load(Ordering::SeqCst), 1);
@@ -972,15 +965,12 @@ mod tests {
             "queued"
         );
         // Keep the standby from consuming requests until the old owner has
-        // served two chunks, both after the standby's empty recovery scan.
-        let scan = bus.gate("keys:doc.builder.taken-artifact.");
+        // served two chunks.
         let up = bus.gate("publish:evt.builder.up");
         let config = dir.path().join("host.toml");
         fs::write(&config, "[builder.waits]\nreread='1s'\nreply_kept='2m'\n").unwrap();
         let ((service, worker), ()) = tokio::join!(backend.open(&h), async {
             up.reached().await;
-            scan.reached().await;
-            scan.open();
             let first = chunk(&operator, "piece1", "0-65536", None).await;
             assert_eq!(first["size"], 65537);
             let last = chunk(&operator, "piece2", "65536-65537", Some("piece1")).await;
@@ -1008,9 +998,6 @@ mod tests {
         clock.advance(chrono::Duration::seconds(90));
         changes.changed().await.unwrap();
         assert_eq!(changes.borrow().in_force.result_retry.as_secs(), 3);
-        assert_eq!(kept(&bus), ["piece2"]);
-        clock.advance(chrono::Duration::seconds(90));
-        bus.until(|m| kept(m).is_empty()).await;
         service.stop().await.unwrap();
         task.await.unwrap().unwrap();
         assert_eq!(backend.1.load(Ordering::SeqCst), 2);
