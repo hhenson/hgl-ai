@@ -34,9 +34,9 @@
       "type": "array",
       "items": {
         "type": "string",
-        "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
+        "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"
       },
-      "description": "Added (hgl-ai#6505): repositories with at least one installed build recipe containing a step for this builder's platform. The builder computes the list at startup and after each successful build recipe activate. An empty list means no repository qualifies. An absent field means capability is unknown and the reader uses its existing placement behavior."
+      "description": "Added (hgl-ai#6505): repositories with at least one installed build recipe that has a step which runs on both this builder's operating system and its processor architecture. The builder computes the list at startup and after each successful build recipe activate. An empty list means no repository qualifies. An absent field means capability is unknown and the reader uses its existing placement behavior."
     }
   },
   "required": [

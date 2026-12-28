@@ -26,7 +26,7 @@ mod ask_again;
 mod commit;
 mod contract_read;
 mod dispute;
-mod failed;
+pub(super) mod failed;
 mod landed;
 mod one_more;
 mod quota;

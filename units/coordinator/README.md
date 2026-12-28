@@ -431,12 +431,19 @@ repository. Only a current question has a question ID. `progress` is for a queue
 task with no worker and no known cause after `progress_seconds`. Another refused
 bind does not end it.
 
+A seat with `seat_failure_threshold` failed or preparation-failed turns in a
+row raises one operator notice (default 3). The notice names the count, first
+failure time and latest reason. A clean turn ends the series and reports
+recovery if it was announced. Account allowance ends leave the series alone.
+The threshold is in `[coordinator.tuning]`. The notices use the `escalate` action
+of `evt.coordinator.decision`, which the default urgent rules forward to the operator.
+
 ## Triage passes
 
 The coordinator starts each pass of the triage seat over the open issues of one
 repository (#4061, #4553; `src/dispatch/triage.rs`). It sends `note.triage` to the
 one control seat of the rules with the role `triage`. A pass is no task: it binds no
-worker, takes no place of N, and has no row and no decision.
+worker, takes no place of N, and has no task row.
 
 `doc.rules` `triage` names the repositories (`repos`), the count (`new_issues`, 10)
 and the schedule (`schedule`, `triage`). It is read at each event, and other rules
@@ -455,9 +462,13 @@ repository there nothing starts and nothing is counted. A pass starts
 One pass of a repository runs at a time. It ends when a turn that names its note
 ends or fails (`evt.bridge.turn`), or when the note is dropped (`evt.bridge.note`). A
 note that is moved still waits. Issues that are opened meanwhile count for the next
-pass, and if there are enough, the end of this one starts it. A tick meanwhile
-starts no additional pass. The monitor still records the automatic tick. A pass that failed is not tried again: the next
-cause starts another.
+pass, and if there are enough, a successful pass starts it. A tick during a pass
+starts no additional pass. The monitor still records the automatic tick.
+
+A failed or preparation-failed pass is tried once more after
+`triage_retry_seconds` in `[coordinator.tuning]` (default 600). The coordinator
+keeps the deadline in the pass record. If the retry fails, the repository
+waits for the next scheduled tick.
 
 `doc.coordinator.triage.<repo>` holds the last pass and the issues that count. It is
 written before the note goes out. The note's ID is made from the ID of the event that
