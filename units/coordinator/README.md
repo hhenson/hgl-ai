@@ -1226,15 +1226,17 @@ it would send the same one again. This holds for the repeat, for an operator's
 in a note. A failure without a reason leaves what was said before. Two say nothing:
 a turn that did not run, and one whose commit another Git held up, which is known by
 the setting `[roles] checkout_git` in its error. Roles sends the Ready that it kept of
-the latter only if the request comes again unchanged (#4258).
+the latter only if the request comes again unchanged (#4258), so that repeat gets no
+newer build or test log either.
 
 The turn that takes in the release pass of a Ready build runs no model: it sends
 the Ready, or fails (#6593). If it fails and no Ready of that head is in hand, the
 implementor's last request goes out again as above. What it says first then has the
-head that passed, since the request alone is the older review. The first one already gives the `turn-failed` escalation at once, with
-the head and the error, and says that the request goes out again. The second in a row
-gives it too, and no note. A clean turn does not set the count of these back, as the
-worker can end clean each time and still give no Ready. Only a Ready does.
+head that passed, since the request alone is the older review. The first one already
+gives the `turn-failed` escalation at once, with the head and the error, and says that
+the request goes out again. The second in a row gives it too, and no note. A clean turn
+does not set the count of these back, as the worker can end clean each time and still
+give no Ready. Only a Ready does.
 
 That a turn owed a Ready is taken from the bridge's notice of its note
 (`evt.bridge.note`), which names the ask only where the reply was matched. A release
@@ -1243,7 +1245,9 @@ that comes while a question to the owner is open makes no Ready either, but its 
 ends clean and the question is what the task waits for: that is no failure.
 
 A send-back that is to be repeated and is not out yet is dropped when a Ready of
-another head is in hand: the review of that head is next.
+another head is in hand: the review of that head is next. If a bind to another account
+is open for it, that bind is finished and stands, and the send-back does not follow it.
+The review waits for the outcome of that bind.
 
 A failed turn is not run again, and is told at once, if it took in no note, if
 its binding is no longer in force, if the implementor's Ready is in hand or
@@ -1257,7 +1261,7 @@ is a failed turn like any other. The escalation gives the provider's message.
 A turn that fails twice for the same stated reason (`error`, `ending.why`,
 `ending.reason`, or `ending.limit`) since its worker's last clean turn stops at the
 second failure and gives the `turn-failed` escalation, with the reason, instead of
-asking again (#5302). For an implementor both have to end at the same head (#6593),
+asking again (#5302). For an implementor both have to state the same `end_head` (#6593),
 and a turn that was not prepared goes by the rule below. The escalation names the
 `review` or the `assign` override step if the work is still owed. A bare crash or bridge restart with no stated
 reason is not matched as a repeated reason, and a clean turn that took in a

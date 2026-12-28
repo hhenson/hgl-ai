@@ -216,7 +216,7 @@ fn reason_key(b: &Value, head: Option<&str>) -> Option<String> {
 
 impl Row {
     /// The digest that this failed turn is counted under, if it is.
-    fn reason_of(&self, worker: &Worker, b: &Value) -> Option<String> {
+    fn reason_of(worker: &Worker, b: &Value) -> Option<String> {
         let alone = b["notes"].as_array().is_none_or(Vec::is_empty);
         if busy(b) || settled(b) || alone {
             return None;
@@ -224,15 +224,18 @@ impl Row {
         if crate::worker::review(&worker.role) {
             return reason_key(b, None);
         }
-        // One that was not prepared has a count of its own.
-        let counts = worker.role == "impl" && !prep_failed(b);
-        reason_key(b, self.end_head(b)).filter(|_| counts)
+        // One that was not prepared has a count of its own. Without a stated head
+        // nothing says that two were at the same one.
+        if worker.role != "impl" || prep_failed(b) {
+            return None;
+        }
+        reason_key(b, Some(b["end_head"].as_str()?))
     }
 
     /// How many failed turns of this worker had the same stated reason as `b`
     /// since its last clean turn, when that reached `SAME_REASON`.
     pub(super) fn repeated(&self, worker: &Worker, b: &Value) -> Option<usize> {
-        let key = self.reason_of(worker, b)?;
+        let key = Self::reason_of(worker, b)?;
         let last = self.failures.get(&worker.role)?;
         let times = last.reasons.get(&key).copied()?;
         (times >= SAME_REASON).then_some(times)
@@ -299,7 +302,7 @@ impl Handling<'_> {
         }
         let no_ready = self.without_ready(hub, row, &m.body, worker).await?;
         let sent = row.review.newest_ready().map(|(at, _)| at);
-        let key = row.reason_of(worker, &m.body);
+        let key = Row::reason_of(worker, &m.body);
         let last = row.failures.entry(worker.role.clone()).or_default();
         last.at = at;
         let mut unready = 0;

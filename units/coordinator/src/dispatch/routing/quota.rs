@@ -309,6 +309,13 @@ impl Row {
             at.seq > request.at && request.head.as_deref() != Some(head) && self.in_hand(Some(head))
         })
     }
+
+    /// Whether this send-back is not to go out again: its change has merged, or a
+    /// newer Ready takes its place.
+    pub(in crate::dispatch) fn overtaken(&self, request: &Resent) -> bool {
+        request.kind == "note.sendback"
+            && (self.review.awaits_record() || self.ready_since(request))
+    }
 }
 
 impl Handling<'_> {
@@ -453,10 +460,13 @@ impl Handling<'_> {
         if kept == Some(request.at) || hub.fetch(&request.id(&row.task)).await?.is_some() {
             return Ok(true);
         }
-        let excerpt = result_excerpt(hub, batch, &worker).await?;
-        set_failure_log(&mut request.body, excerpt.as_deref(), repeat);
-        if !failed::not_run(b) && !failed::held_up(b) {
-            lead_with(&mut request.body, row.failed_lead().as_deref());
+        // Roles compares the whole body with the one that it kept a Ready for.
+        if !failed::held_up(b) {
+            let excerpt = result_excerpt(hub, batch, &worker).await?;
+            set_failure_log(&mut request.body, excerpt.as_deref(), repeat);
+            if !failed::not_run(b) {
+                lead_with(&mut request.body, row.failed_lead().as_deref());
+            }
         }
         row.spent = Some(Box::new(Spent {
             request,
@@ -499,9 +509,7 @@ impl Handling<'_> {
         let Some(mut spent) = j.row.spent.clone().filter(|s| s.tried != trigger) else {
             return Ok(());
         };
-        if spent.request.kind == "note.sendback"
-            && (j.row.review.awaits_record() || j.row.ready_since(&spent.request))
-        {
+        if j.row.overtaken(&spent.request) {
             j.row.spent = None;
             *rev = j.save(hub, Some(*rev)).await?;
             return Ok(());

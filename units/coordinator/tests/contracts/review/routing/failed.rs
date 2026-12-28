@@ -1455,14 +1455,23 @@ const LOSS: &str = "Ready refused: \\\"src/a.rs\\\" lost 97 lines from main in m
                     (limit 20, first lost main line 1871). If intended, include `Intentional merge \
                     deletion 97d4ed09 \\\"src/a.rs\\\": REASON` in the Ready body.";
 
-/// The implementor's turn on its newest note ended at this head, with this error.
-fn failed_at(p: &Player, id: &str, head: &str, error: &str) -> Message {
+/// The implementor's turn on its newest note ended with this error, at this head
+/// if it states one.
+fn failed_at<'a>(
+    p: &Player,
+    id: &str,
+    head: impl Into<Option<&'a str>>,
+    error: &str,
+) -> Message {
     let last = notes(p).pop();
     failed(p, id, |m| {
         if let Some(note) = last {
             m.body["notes"] = json!([{"id":note.env.id,"kind":"assign"}]);
         }
-        m.body["end_head"] = json!(head);
+        match head.into() {
+            Some(head) => m.body["end_head"] = json!(head),
+            None => drop(m.body.as_object_mut().unwrap().remove("end_head")),
+        }
         m.body["error"] = json!(error);
         m.body["ending"] = json!({"kind":"crashed","why":error});
     })
@@ -1537,17 +1546,126 @@ async fn the_same_error_at_another_head_is_run_again() {
     assert_eq!(shown.matches(FAILED).count(), 1, "{shown}");
 }
 
-/// Roles sends the Ready that it kept only for the same request, unchanged (#4258).
+/// Nothing says that two turns with no stated head ended at the same one.
+#[tokio::test]
+async fn the_same_error_at_no_stated_head_is_run_again() {
+    let (p, _, ctx) = coding().await;
+    for n in 1..=3 {
+        play(&ctx, &failed_at(&p, &format!("loss-{n}"), None, LOSS)).await;
+        assert_eq!((notes(&p).len(), told(&p).len()), (n, 0));
+    }
+}
+
+/// A failed build of this run is with the author.
+async fn failed_build(p: &Player, run: &str) -> Value {
+    let seat = serde_json::from_value::<Seat>(worker().unwrap()).unwrap();
+    let mut result = event("roles/note.build.v1.examples/ok/fail-with-excerpts", 0);
+    result.body["id"] = json!(run);
+    let note = format!("build-{run}");
+    let about = result.env.about.unwrap();
+    let draft = Draft::new("note.build", result.body);
+    let draft = draft.id(note.clone()).about(about);
+    let builder = p.connect("builder.lab1");
+    let sent = builder.send_note_to(&seat, draft).await.unwrap();
+    json!({"id":note,"seq":sent.place.seq,"kind":"build","from":"builder"})
+}
+
+/// Roles sends the Ready that it kept only for the same request, unchanged
+/// (#4258): also where the request has a log, or the turn took in a new one.
 #[tokio::test]
 async fn a_held_up_commit_repeats_the_request_unchanged() {
-    let (p, _, ctx) = coding().await;
-    play(&ctx, &crashed(&p, "bare")).await;
     let error = "no commit: a git (pid 7) is running in the checkout, and the wait for it \
                  is over: [roles] checkout_git is 5s";
-    play(&ctx, &failed_at(&p, "held-1", HEAD, error)).await;
-    let sent = notes(&p);
-    assert_eq!((sent.len(), told(&p).len()), (2, 0));
-    assert_eq!(sent[1].body, sent[0].body);
+    for logged in [false, true] {
+        let (p, _, ctx) = coding().await;
+        let first = if logged {
+            let row = failed_build(&p, "20261127-083000-3fa9c1").await;
+            failed(&p, "bare", |m| m.body["notes"] = json!([row]))
+        } else {
+            crashed(&p, "bare")
+        };
+        play(&ctx, &first).await;
+        let before = notes(&p).pop().unwrap();
+        let text = before.body["text"].as_str().unwrap();
+        assert_eq!(text.contains("untrusted log excerpt"), logged, "{text}");
+
+        let row = failed_build(&p, "20261127-093000-3fa9c2").await;
+        let end = failed(&p, "held-1", |m| {
+            m.body["notes"] = json!([{"id":before.env.id,"kind":"assign"}, row]);
+            m.body["error"] = json!(error);
+        });
+        play(&ctx, &end).await;
+        let sent = notes(&p);
+        assert_eq!((sent.len(), told(&p).len()), (2, 0), "{logged}");
+        assert_eq!(sent[1].body, before.body, "{logged}");
+    }
+}
+
+/// The author ran out of allowance on this send-back, and the mix has another
+/// account for it.
+async fn spent_on_findings() -> (Player, UnitToml, Ctx, Message) {
+    let (p, unit, ctx, first) = quota::reviewing(false).await;
+    quota::offered(&p, &["claude-a", "claude-b"]).await;
+    let mut finding = receipt(&first, 0, NEON, "findings");
+    finding.env.id = "finding-1".into();
+    inject(&p, &mut finding);
+    {
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &finding).await;
+        assert!(answering.findings().is_empty());
+    }
+    let back = all(&p, "note.sendback").pop().unwrap();
+    let end = failed(&p, "quota-1", |m| {
+        quota::on_quota(m, "claude-a");
+        m.body["notes"] = json!([{"id":back.env.id,"kind":"sendback"}]);
+    });
+    (p, unit, ctx, end)
+}
+
+/// The review of NEXT is asked for, and this many send-backs are out.
+fn next_is_reviewed(p: &Player, backs: usize) {
+    let sent = asks(p);
+    assert_eq!((sent.len(), all(p, "note.sendback").len()), (2, backs));
+    let about = sent[1].env.about.as_ref().unwrap();
+    assert_eq!(about.head.as_deref(), Some(NEXT));
+    // The bind stands, and is on record once.
+    let mut steps = decisions(p, "assign");
+    steps.retain(|m| m.body["rule"] == "allowance-spent");
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].body["binding"]["account"], "claude-b");
+}
+
+/// #6593: a newer head became Ready while the bind of the repeat had no answer.
+#[tokio::test]
+async fn a_ready_of_a_new_head_takes_the_place_of_a_repeat_whose_bind_is_open() {
+    let (p, unit, ctx, end) = spent_on_findings().await;
+    let silent = with_silence(service(), &p, &ctx, &end, "host-a").await;
+    assert_eq!(silent, Handled::Done);
+    let open = quota::binds(&p).pop().unwrap();
+    assert_eq!(open.body["account"], "claude-b");
+    let answering = p.answer_requests(&unit).await;
+    next_head(&p, &ctx, Some(next_writer())).await;
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.remove(0);
+    for _ in 0..2 {
+        play(&ctx, &due).await;
+        next_is_reviewed(&p, 1);
+    }
+    assert!(answering.findings().is_empty());
+}
+
+/// #6593: the repeat was out already, and only the word of it was lost.
+#[tokio::test]
+async fn a_repeat_that_is_out_is_finished_and_the_new_head_is_reviewed() {
+    let (p, unit, ctx, end) = spent_on_findings().await;
+    let answering = p.answer_requests(&unit).await;
+    stopped(&p, &ctx, &end, "inbox-ack", 0).await;
+    assert_eq!(all(&p, "note.sendback").len(), 2);
+    next_head(&p, &ctx, Some(next_writer())).await;
+    next_is_reviewed(&p, 2);
+    assert!(answering.findings().is_empty());
 }
 
 /// #6593: a repeat that waits is not sent once a newer head is Ready.
