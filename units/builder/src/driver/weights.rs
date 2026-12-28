@@ -43,8 +43,9 @@ impl Places {
     }
 
     /// The weight of each slice that has a step, and of `start` around them. What is beside
-    /// `start` competes with it alone, so it has the highest of theirs, and with no step
-    /// that of a `build`.
+    /// `start` competes with it alone, so it has the sum of theirs, as far as systemd takes
+    /// it: each build then has its own weight against what is outside, however many run.
+    /// With no step it has that of a `build`.
     pub fn weights(
         &self,
         start: &str,
@@ -56,8 +57,11 @@ impl Places {
             let weight = if is_gate(&p.run, p.turn) { gate } else { build };
             weights.extend(within(start, p.place).map(|name| (name, weight)));
         }
-        let most = weights.values().copied().max().unwrap_or(build);
-        weights.insert(start.to_owned(), most);
+        let sum = match weights.values().sum::<u32>() {
+            0 => build,
+            sum => sum.min(super::figures::MOST_CPU_WEIGHT),
+        };
+        weights.insert(start.to_owned(), sum);
         weights
     }
 }
@@ -160,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn the_slice_around_the_builds_has_the_highest_weight_in_it() {
+    fn the_slice_around_the_builds_has_the_sum_of_their_weights() {
         let mut places = Places::default();
         let weights = |p: &Places| p.weights(START, (100, 400), |_, turn| turn == Turn::Gate);
         let start = |weight: u32| (START.to_owned(), weight);
@@ -173,10 +177,46 @@ mod tests {
         places.enter(2, "b", Turn::Gate);
         assert_eq!(
             weights(&places),
-            BTreeMap::from([start(400), (name(0), 100), (name(1), 400)])
+            BTreeMap::from([start(500), (name(0), 100), (name(1), 400)])
         );
+        // Another step of a build adds nothing.
+        places.enter(3, "b", Turn::Gate);
+        assert_eq!(weights(&places)[START], 500);
         places.leave(2);
+        places.leave(3);
         assert_eq!(weights(&places)[START], 100);
+    }
+
+    /// All of them want the processors, and so do the authors beside the start.
+    #[test]
+    fn each_of_many_builds_has_more_than_all_authors_together() {
+        const AUTHORS: f64 = 25.0;
+        for builds in [1, 4, 5, 40] {
+            for joined in [false, true] {
+                for (build, gate) in [(100, 400), (10_000, 10_000)] {
+                    let mut places = Places::default();
+                    for n in 0..builds {
+                        places.enter(n, &n.to_string(), Turn::Asked);
+                    }
+                    let is_gate = |run: &str, _| joined && run == "0";
+                    let mut weights = places.weights(START, (build, gate), is_gate);
+                    let start = weights.remove(START).unwrap();
+                    assert!(start <= 10_000);
+                    let inside: u32 = weights.values().sum();
+                    // What a build gets for each part of the authors.
+                    let share = |place| {
+                        let own = f64::from(weights[&name(place)]) / f64::from(inside);
+                        f64::from(start) * own / AUTHORS
+                    };
+                    for n in 0..weights.len() {
+                        assert!(share(n) > 1.0, "{builds} {joined} {build}: {}", share(n));
+                    }
+                    if joined && builds > 1 && gate > build {
+                        assert!(share(0) > share(1));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

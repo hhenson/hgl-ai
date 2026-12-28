@@ -3436,13 +3436,13 @@ mod tests {
         assert_eq!(weights(), [100]);
         let build = start("ready", "ready");
         let other = start("other", "artifact");
-        assert_eq!(weights(), [100, 100, 100]);
+        assert_eq!(weights(), [100, 100, 200]);
         host.gate_attached("ready", true);
-        assert_eq!(weights(), [400, 100, 400]);
+        assert_eq!(weights(), [400, 100, 500]);
         host.gate_attached("ready", false);
-        assert_eq!(weights(), [100, 100, 100]);
+        assert_eq!(weights(), [100, 100, 200]);
         let gate = start("landing", "gate");
-        assert_eq!(weights(), [100, 100, 400, 400]);
+        assert_eq!(weights(), [100, 100, 400, 600]);
         // A changed setting counts for what runs.
         let cfg = crate::config::Builder {
             build_cpu_weight: Some(50),
@@ -3451,9 +3451,9 @@ mod tests {
             ..Default::default()
         };
         host.adjust(&cfg).unwrap();
-        assert_eq!(weights(), [50, 50, 1000, 1000]);
+        assert_eq!(weights(), [50, 50, 1000, 1100]);
         drop(gate);
-        assert_eq!(weights(), [50, 50, 50]);
+        assert_eq!(weights(), [50, 50, 100]);
         drop((build, other));
         assert_eq!(weights(), [50]);
     }

@@ -516,10 +516,12 @@ On Linux the running steps of one build share a slice, `<start>-build_<n>.slice`
 the slice of the builder start. It has the weight of a gate if the build is one or if a
 gate has joined it, and else that of a build. A gate that joins a running build, or leaves
 it, changes the weight of that slice, and no step starts again. The slice of the start has
-the highest weight of the builds in it, as it alone competes with what is outside: by
-default a build has 100 there and a gate 400, against the 25 that all author runs
-together have from cap (`author_cpu_weight`, #6632). A new build takes the number of one
-without running steps. The next start drops the slices and their weights.
+the sum of the weights of the builds in it, as it alone competes with what is outside. So
+each build has its own weight there, however many run: by default 100, and a gate 400,
+against the 25 that all author runs together have from cap (`author_cpu_weight`, #6632).
+systemd takes at most 10000, so with a higher sum the builds share that. A new build takes
+the number of one without running steps. The next start that runs alone drops the slices
+and their weights, also those of a start that ended before its first step.
 
 A changed setting counts at once, for running steps too:
 

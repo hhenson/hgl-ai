@@ -8,6 +8,9 @@ use std::time::Duration;
 /// The limit of a step without `memcap_gb`.
 const LIMIT_GIB: u32 = crate::recipe::DEFAULT_MEMCAP_GB as u32;
 
+/// The highest CPU weight that systemd takes.
+pub(crate) const MOST_CPU_WEIGHT: u32 = 10_000;
+
 /// Each figure with its lowest and highest value in the rules document.
 pub(crate) const FIGURES: [(&str, u32, u32); 23] = [
     ("step_pool_gib", 0, 65_536),
@@ -33,9 +36,8 @@ pub(crate) const FIGURES: [(&str, u32, u32); 23] = [
     ("step_poll_ms", 100, 60_000),
     ("step_artifacts_mib", 0, 1 << 20),
     ("step_wait_report_gib", 0, 65_536),
-    // The range of systemd.
-    ("build_cpu_weight", 1, 10_000),
-    ("gate_cpu_weight", 1, 10_000),
+    ("build_cpu_weight", 1, MOST_CPU_WEIGHT),
+    ("gate_cpu_weight", 1, MOST_CPU_WEIGHT),
 ];
 
 /// The figures in force, as admission uses them.

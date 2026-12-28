@@ -587,17 +587,47 @@ fn real_cap_accepts_every_profile_that_a_launch_can_name() {
     assert_eq!(ask("unknown").status.code(), Some(2));
 }
 
+/// A shell that says that it is up and ends with the FIFO `$1`. It has the FIFO open by
+/// then, so the end of the last writer reaches it.
+#[cfg(all(feature = "integration", target_os = "linux"))]
+const WAIT: &str = r#"exec 3< "$1"; echo up; read -r _ <&3"#;
+
+/// Whether the user manager starts scopes here. Says so where a test is left out.
+#[cfg(all(feature = "integration", target_os = "linux"))]
+fn scopes_work() -> bool {
+    let usable = Command::new("systemd-run")
+        .args(["--user", "--scope", "--quiet", "--collect", "--", "true"])
+        .env("XDG_RUNTIME_DIR", runtime_dir())
+        .output();
+    let usable = usable.is_ok_and(|out| out.status.success());
+    if !usable {
+        eprintln!("skipped: systemd-run --user --scope is not available here");
+    }
+    usable
+}
+
+/// A scope in `slice` that is up and runs until `fifo` has no writer.
+#[cfg(all(feature = "integration", target_os = "linux"))]
+fn waits_in(slice: &str, fifo: &str, errors: &Path) -> std::process::Child {
+    let mut child = Command::new("systemd-run")
+        .args(["--user", "--scope", "--quiet", "--collect"])
+        .arg(format!("--slice={slice}"))
+        .args(["--", "/bin/sh", "-c", WAIT, "wait", fifo])
+        .env("XDG_RUNTIME_DIR", runtime_dir())
+        .stdout(Stdio::piped())
+        .stderr(std::fs::File::create(errors).unwrap())
+        .spawn()
+        .unwrap();
+    says_up(&mut child, errors);
+    child
+}
+
 /// hgl-ai#3007: with this tree's cap and the kernel's cgroups. The builder is gone and
 /// the step has left a process with neither its session nor its environment.
 #[cfg(all(feature = "integration", target_os = "linux"))]
 #[test]
 fn real_cap_frees_a_checkout_only_when_its_slice_is_empty() {
-    let usable = Command::new("systemd-run")
-        .args(["--user", "--scope", "--quiet", "--collect", "--", "true"])
-        .env("XDG_RUNTIME_DIR", runtime_dir())
-        .output();
-    if !usable.is_ok_and(|out| out.status.success()) {
-        eprintln!("skipped: systemd-run --user --scope is not available here");
+    if !scopes_work() {
         return;
     }
     let program = crate::integration::real_cap();
@@ -618,13 +648,12 @@ fn real_cap_frees_a_checkout_only_when_its_slice_is_empty() {
             .start("step", &[&place], &[])
             .unwrap();
         let slice = launch.slice().unwrap().to_owned();
-        let wait = r#"echo up; read -r _ < "$1""#;
         let mut cap = Command::new(&program);
         cap.args(["cap", "1G", "--profile", "build", "--writable"])
             .arg(&place)
             .args(["--", "/bin/sh", "-c"])
             .arg(r#"trap '' TERM; env -i /usr/bin/setsid /bin/sh -c "$1" wait "$2" & wait"#)
-            .args(["step", wait, &never]);
+            .args(["step", WAIT, &never]);
         let mut cap = launch.tag(&cap);
         let (mut held, _) = launch.recorded.take().unwrap();
         cap.stdin(Stdio::null())
@@ -642,17 +671,7 @@ fn real_cap_frees_a_checkout_only_when_its_slice_is_empty() {
         says_up(&mut cap, &record.with_extension("out"));
         let survivor = (case == Case::Survivor).then(|| {
             let errors = dir.path().join("stderr");
-            let mut other = Command::new("systemd-run")
-                .args(["--user", "--scope", "--quiet", "--collect"])
-                .arg(format!("--slice={slice}"))
-                .args(["--", "/bin/sh", "-c", wait, "wait", &never])
-                .env("XDG_RUNTIME_DIR", runtime_dir())
-                .stdout(Stdio::piped())
-                .stderr(std::fs::File::create(&errors).unwrap())
-                .spawn()
-                .unwrap();
-            says_up(&mut other, &errors);
-            other
+            waits_in(&slice, &never, &errors)
         });
         if case == Case::CapKilled {
             cap.kill().unwrap();
@@ -696,12 +715,7 @@ fn real_cap_frees_a_checkout_only_when_its_slice_is_empty() {
 #[cfg(all(feature = "integration", target_os = "linux"))]
 #[test]
 fn a_running_step_changes_its_cpu_weight_inside_the_slice_of_the_start() {
-    let usable = Command::new("systemd-run")
-        .args(["--user", "--scope", "--quiet", "--collect", "--", "true"])
-        .env("XDG_RUNTIME_DIR", runtime_dir())
-        .output();
-    if !usable.is_ok_and(|out| out.status.success()) {
-        eprintln!("skipped: systemd-run --user --scope is not available here");
+    if !scopes_work() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -712,23 +726,7 @@ fn a_running_step_changes_its_cpu_weight_inside_the_slice_of_the_start() {
     // Before the slice is there.
     assert!(set_cpu_weight(&build, 100));
     let errors = dir.path().join("stderr");
-    let mut step = Command::new("systemd-run")
-        .args(["--user", "--scope", "--quiet", "--collect"])
-        .arg(format!("--slice={build}"))
-        .args([
-            "--",
-            "/bin/sh",
-            "-c",
-            r#"echo up; read -r _ < "$1""#,
-            "step",
-            &never,
-        ])
-        .env("XDG_RUNTIME_DIR", runtime_dir())
-        .stdout(Stdio::piped())
-        .stderr(std::fs::File::create(&errors).unwrap())
-        .spawn()
-        .unwrap();
-    says_up(&mut step, &errors);
+    let mut step = waits_in(&build, &never, &errors);
     let weight = || {
         let out = Command::new("systemctl")
             .args(["--user", "show", "--property=CPUWeight", "--value", &build])
@@ -746,7 +744,7 @@ fn a_running_step_changes_its_cpu_weight_inside_the_slice_of_the_start() {
     drop(hold);
     step.wait().unwrap();
     assert!(empty());
-    let settings = runtime_dir().join("systemd/user.control");
+    let settings = settings_dir();
     let names = [start];
     assert_eq!(weighted(&settings, &names).len(), 2);
     stop_slices(&names);
