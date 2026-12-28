@@ -367,6 +367,9 @@ impl Hub for Cut {
         }
         Ok(rows)
     }
+    async fn doc_hold(&self, prefix: &str) -> Result<hgl_ai_kit::Held> {
+        self.hub.doc_hold(prefix).await
+    }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         if self
             .full_list

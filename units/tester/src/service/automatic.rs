@@ -10,47 +10,32 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
-/// The runs of built events that were there at the start, by the document that binds each.
-/// An older tester wrote no such document.
-pub(super) type Saved = HashMap<String, String>;
-
 fn name(event: &str, build: &str) -> String {
     let of = json!([event, build]).to_string();
     format!("doc.tester.built.{}", hex::encode(Sha256::digest(of)))
 }
 
-/// `rows` are in the order of their ids, and the first run of an event counts.
-pub(super) fn saved(rows: &[Value]) -> Saved {
-    let mut saved = Saved::new();
-    for r in rows {
-        let event = &r["asked"]["event"];
-        if event["kind"] == "evt.builder.built"
-            && ["retry_of", "replaces", "withheld_gate"]
-                .iter()
-                .all(|k| r[*k].is_null())
-            && let (Some(event), Some(build)) = (event["id"].as_str(), event["build"].as_str())
-            && let Some(id) = r["id"].as_str()
-        {
-            saved.entry(name(event, build)).or_insert(id.into());
-        }
-    }
-    saved
+/// Whether the event `id` of `build` started the run `r`, and no request did.
+fn started(r: &Value, id: &str, build: &str) -> bool {
+    let event = &r["asked"]["event"];
+    event["kind"] == "evt.builder.built"
+        && event["id"] == id
+        && event["build"] == build
+        && ["retry_of", "replaces", "withheld_gate"]
+            .iter()
+            .all(|k| r[*k].is_null())
 }
 
 impl Worker {
     /// The id of the event's run, whichever publication `m` is. The create decides between
-    /// testers that read two publications at once. Made again, it changes nothing. It reads
-    /// no other run: a run saved after the start has its document, since each tester that
-    /// can run the build gets the event too.
+    /// testers that read two publications at once. Made again, it changes nothing.
     pub(super) async fn bind(&self, h: &dyn Hub, m: &Message, build: &str) -> Result<String> {
         let name = name(&m.env.id, build);
         if let Some(d) = h.doc_get(&name).await? {
             return Ok(field(&d.value, "id")?.to_owned());
         }
-        // A handler used before the start has no snapshot yet.
-        let read = || async { Ok::<_, anyhow::Error>(saved(&records(h).await?)) };
-        let id = match self.unbound.get_or_try_init(read).await?.get(&name) {
-            Some(id) => id.clone(),
+        let id = match self.unbound(h, &m.env.id, build).await? {
+            Some(id) => id,
             None => next_id(m, build),
         };
         let bound = json!({"id":id,"event":m.env.id,"build":build});
@@ -62,6 +47,18 @@ impl Worker {
             }
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// The event's run where no document binds it: an older tester saved it, before this
+    /// one started or since. A peer can have done so while this one was cut off, and the
+    /// first publication can be gone from the hub by now. So the hub is asked each time.
+    async fn unbound(&self, h: &dyn Hub, event: &str, build: &str) -> Result<Option<String>> {
+        let held = self.history.get_or_try_init(|| h.doc_hold(PREFIX)).await?;
+        let runs = held.newest().await?;
+        // In the order of their ids: the first run of an event counts.
+        let run = runs.values().find(|d| started(&d.value, event, build));
+        run.map(|d| Ok(field(&d.value, "id")?.to_owned()))
+            .transpose()
     }
 }
 
@@ -167,6 +164,11 @@ mod tests {
             let (first, _) = s.publish().await;
             let old = next_id(&first, field(&first.body, "id").unwrap());
             let r = plan::event(s.h.as_ref(), "test-a", &old, &first, &first.body).unwrap();
+            // The worker has started and has seen the runs before an older peer saves this one.
+            drop(s.w.prepare(s.h.clone()).await.unwrap());
+            let seen =
+                s.w.unbound(s.h.as_ref(), &first.env.id, "20261219-090500-ab12cd");
+            assert_eq!(seen.await.unwrap(), None);
             // A retry of it holds the same event, and is not the event's own run.
             let hash = old.rsplit_once('-').unwrap().1;
             let mut retry = r.clone();
@@ -180,8 +182,7 @@ mod tests {
             let (mut again, duplicate) = s.publish().await;
             assert!(!duplicate);
             again.env.time = first.env.time + chrono::Duration::hours(hours);
-            // The start reads the runs, and no event lists them again.
-            drop(s.w.prepare(s.h.clone()).await.unwrap());
+            // No event lists the runs.
             let full = crate::cut::Cut::new(s.h.clone());
             full.exhaust_next_listing(PREFIX);
             s.w.handle(full.as_ref(), &again).await.unwrap();

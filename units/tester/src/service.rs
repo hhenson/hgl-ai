@@ -633,8 +633,8 @@ pub struct Worker {
     queues: KeyLocks,
     ending: KeyLocks,
     intake: Arc<tokio::sync::Mutex<Intake>>,
-    // From the one read of all runs at the start.
-    unbound: Arc<tokio::sync::OnceCell<automatic::Saved>>,
+    // Read whole once. After that each look reads only what was written since.
+    history: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     // Serialize closure and watch cleanup. A blocking removal or startup
     // takeover can outlive its caller, so shutdown also waits on this lock.
     root_cleanup: Arc<tokio::sync::Mutex<()>>,
@@ -692,7 +692,7 @@ impl Worker {
             ending: Default::default(),
             line: Arc::new(tokio::sync::watch::Sender::new(line::Line::new(slots))),
             intake: Default::default(),
-            unbound: Default::default(),
+            history: Default::default(),
             root_cleanup: Default::default(),
             cleanups: Default::default(),
             discovery: Default::default(),
@@ -741,8 +741,6 @@ impl Worker {
             tracing::warn!(%e, "could not remove the lock files of ended runs");
         }
         let mut rows = records(h.as_ref()).await?;
-        // Kept if it is there: each run that was saved since is bound.
-        let _ = self.unbound.set(automatic::saved(&rows));
         let mut intake = Intake::starting();
         let known: BTreeSet<_> = rows
             .iter()
