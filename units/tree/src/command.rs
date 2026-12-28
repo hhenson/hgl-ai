@@ -81,7 +81,8 @@ pub fn run_args(
 }
 
 const LIST_USAGE: &str = "usage: tree list [--local] [--stale] [--repo REPO] [--seat SEAT] \
-                          [--kind task|review|test|debug|gate|main] [--limit N] [--json]";
+                          [--kind task|review|test|debug|gate|main] [--limit N] [--no-size] \
+                          [--json]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ListKind {
@@ -119,6 +120,7 @@ pub(crate) struct ListAsk<'a> {
     pub stale: bool,
     pub filter: ListFilter<'a>,
     pub limit: Option<usize>,
+    pub no_size: bool,
 }
 
 fn list_usage(detail: impl std::fmt::Display) -> Usage {
@@ -213,6 +215,15 @@ impl<'a> ListAsk<'a> {
                         return Err(list_usage("duplicate --stale"));
                     }
                     ask.stale = true;
+                }
+                "--no-size" => {
+                    if inline.is_some() {
+                        return Err(list_usage("--no-size takes no value"));
+                    }
+                    if ask.no_size {
+                        return Err(list_usage("duplicate --no-size"));
+                    }
+                    ask.no_size = true;
                 }
                 "--repo" => {
                     if ask.filter.repo.is_some() {
@@ -345,7 +356,7 @@ impl Tree {
             Usage(
                 "usage: tree make|copy|free|remove|reopen|set-branch [arguments] --json, \
                  tree list [--local] [--stale] [--repo REPO] [--seat SEAT] \
-                 [--kind task|review|test|debug|gate|main] [--limit N] [--json], \
+                 [--kind task|review|test|debug|gate|main] [--limit N] [--no-size] [--json], \
                  tree health [--json], \
                  or tree override release KEY --at ID --reason TEXT --json"
                     .into(),
@@ -394,7 +405,7 @@ impl Tree {
                     .ok_or_else(|| anyhow::anyhow!("invalid stale_after"))?;
                 let stale = ask.stale.then_some(after);
                 let filter = ask.filter;
-                trees.rows_with_clock(clock, stale, filter, ask.limit, tree_sizes)
+                trees.rows_with_clock(clock, stale, filter, ask.limit, ask.no_size, tree_sizes)
             }
             ("make" | "copy", _) => trees.take(request, *cmd == "copy"),
             ("free", _) => trees.free(request),
@@ -1933,20 +1944,22 @@ impl Trees {
     ) -> Result<Value> {
         let now = chrono::Utc::now;
         let filter = ListFilter::default();
-        self.rows_with_clock(now, stale, filter, None, measure)
+        self.rows_with_clock(now, stale, filter, None, false, measure)
     }
 
     /// Rows and users are read under each place's lock. Filtered-out rows are
     /// dropped before measurement, `clock` is sampled once after row collection,
     /// and remaining trees are measured after the lock's release (stopping once
     /// `limit` surviving rows are collected in key order), so no command waits
-    /// for a walk (#3892).
+    /// for a walk (#3892). With `no_size` nothing is measured, and no row has
+    /// a size.
     pub(crate) fn rows_with_clock(
         &self,
         clock: impl FnOnce() -> chrono::DateTime<chrono::Utc>,
         stale: Option<std::time::Duration>,
         filter: ListFilter<'_>,
         limit: Option<usize>,
+        no_size: bool,
         mut measure: impl FnMut(&Path) -> (u64, Option<u64>),
     ) -> Result<Value> {
         let mut found = Vec::new();
@@ -2076,14 +2089,19 @@ impl Trees {
                 }
                 row["stale"] = "old".into();
             }
-            let (size, build) = measure(&dir);
+            let sizes = (!no_size).then(|| measure(&dir));
             // Asked after the walk: one that a removal cut short is no figure.
             if matches!(dir.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
             {
                 continue;
             }
-            row["size_bytes"] = size.into();
-            row["build_bytes"] = build.into();
+            if let Some((size, build)) = sizes {
+                row["size_bytes"] = size.into();
+                row["build_bytes"] = build.into();
+            } else if let Some(row) = row.as_object_mut() {
+                // The record's own is a placeholder.
+                row.remove("size_bytes");
+            }
             rows.push(row);
         }
         Ok(Value::Array(rows))
@@ -2316,8 +2334,17 @@ mod tests {
         assert_eq!(ListAsk::read(&["--local"]).unwrap(), ListAsk::default());
         assert_eq!(
             ListAsk::read(&[
-                "--local", "--stale", "--repo", "demo", "--seat", "w1", "--kind", "review",
-                "--limit", "5",
+                "--local",
+                "--stale",
+                "--repo",
+                "demo",
+                "--seat",
+                "w1",
+                "--kind",
+                "review",
+                "--limit",
+                "5",
+                "--no-size",
             ])
             .unwrap(),
             ListAsk {
@@ -2328,6 +2355,7 @@ mod tests {
                     kind: Some(ListKind::Review),
                 },
                 limit: Some(5),
+                no_size: true,
             }
         );
         for (args, expected) in [
@@ -2430,6 +2458,8 @@ mod tests {
             &["--limit", "99999999999999999999999999999"],
             &["--limit", "1", "--limit", "2"],
             &["--limit=1", "--limit=2"],
+            &["--no-size", "--no-size"],
+            &["--no-size=1"],
         ];
         for args in invalid {
             let err = ListAsk::read(args).unwrap_err();
@@ -2570,6 +2600,7 @@ mod tests {
                     stale,
                     filter,
                     lim,
+                    false,
                     |dir| {
                         measured.push(dir.to_path_buf());
                         (100, None)
@@ -2832,6 +2863,7 @@ mod tests {
                 None,
                 ListFilter::default(),
                 None,
+                false,
                 |_| {
                     assert_eq!(clock_calls.get(), 1);
                     (10, None)
@@ -2888,6 +2920,90 @@ mod tests {
         let limited_stale = run_list(&host, now, &["--stale", "--repo=alpha", "--limit=1"]);
         assert_eq!(row_keys(&limited_stale), ["host-a.w1.alpha-10"]);
         assert_eq!(limited_stale[0]["stale"], "old");
+
+        for args in [&[][..], &["--stale", "--repo=alpha", "--limit=1"]] {
+            let sized = run_list(&host, now, args);
+            let bare = run_list(&host, now, &[args, &["--no-size"]].concat());
+            assert_eq!(bare, without_sizes(&sized), "{args:?}");
+        }
+    }
+
+    /// The rows less both sizes, which each of them must have.
+    fn without_sizes(rows: &Value) -> Value {
+        let mut rows = rows.clone();
+        for row in rows.as_array_mut().unwrap() {
+            let row = row.as_object_mut().unwrap();
+            for field in ["size_bytes", "build_bytes"] {
+                assert!(row.remove(field).is_some(), "{field}: {row:?}");
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn list_no_size_measures_nothing_and_drops_a_vanished_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let work = root.join("work");
+        let remote = Remote {
+            clone_url: format!("{}/{{repo}}.git", root.display()),
+            branch_prefix: String::new(),
+        };
+        let trees = Trees::with(
+            Layout::new(work.clone()).unwrap(),
+            "host-a",
+            &remote,
+            Git::default(),
+        );
+        let stamp = "20261225T110000Z";
+        let now = parse_stamp("20261225T120000Z").unwrap();
+        write_legacy_tree(&work, "w1", "alpha", 10, false, stamp);
+        std::fs::create_dir_all(work.join(".main/alpha/src")).unwrap();
+        for issue in [1, 2] {
+            let dir = work.join(format!(".tasks/alpha#{issue}/alpha#{issue}"));
+            write_v3_tree(&dir, "alpha", issue, false, stamp, None);
+        }
+        write_legacy_tree(&work, "w1", "beta", 12, false, stamp);
+
+        let calls = std::cell::Cell::new(0usize);
+        let list = |limit, no_size, gone: Option<&Path>| {
+            calls.set(0);
+            let filter = ListFilter {
+                repo: Some("alpha"),
+                ..ListFilter::default()
+            };
+            // The clock is read between the rows and the sizes.
+            let clock = || {
+                if let Some(dir) = gone {
+                    std::fs::remove_dir_all(dir).unwrap();
+                }
+                now
+            };
+            let measure = |_: &Path| {
+                calls.set(calls.get() + 1);
+                (100, Some(40))
+            };
+            trees
+                .rows_with_clock(clock, None, filter, limit, no_size, measure)
+                .unwrap()
+        };
+
+        for (limit, count) in [(None, 4), (Some(3), 3)] {
+            let sized = list(limit, false, None);
+            assert_eq!(calls.get(), count);
+            assert_eq!(row_keys(&sized).len(), count);
+            let bare = list(limit, true, None);
+            assert_eq!(calls.get(), 0);
+            assert_eq!(bare, without_sizes(&sized));
+        }
+
+        let gone = work.join(".tasks/alpha#1/alpha#1");
+        let rows = list(None, true, Some(&gone));
+        assert_eq!(calls.get(), 0);
+        assert_eq!(
+            row_keys(&rows),
+            ["host-a.w1.alpha-10", "host-a=alpha", "host-a=alpha=2"]
+        );
     }
 
     #[test]
