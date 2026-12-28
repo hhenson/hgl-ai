@@ -1727,10 +1727,12 @@ impl Handling<'_> {
         let work = &journal.row.work;
         let class = class.context("missing task class")?;
         s.tasks.insert(worker.task.clone(), work.clone());
-        let pick = self
-            .recommend(hub, worker, class, &mut s)
-            .await?
-            .map_err(anyhow::Error::msg)?;
+        // Refused automatic offers belong to implementor admission. A helper
+        // reservation verifies the binding already in force for that helper.
+        let (choice, _) = self
+            .recommend(hub, worker, class, &mut s, &mut Vec::new())
+            .await?;
+        let pick = choice.map_err(anyhow::Error::msg)?;
         ensure!(
             s.workers.get(worker).and_then(|h| h.current.as_ref()) == Some(&pick.binding),
             "ask requires a bind"
