@@ -473,6 +473,12 @@ async fn retry_on_clock<T, F: Future<Output = Result<Option<T>>>>(
     }
 }
 
+fn retry_ended(ended: std::result::Result<(), tokio::task::JoinError>) {
+    if let Err(e) = ended {
+        tracing::error!(%e, "recovery failed");
+    }
+}
+
 fn unreachable(e: &anyhow::Error) -> bool {
     matches!(
         e.downcast_ref::<HubError>(),
@@ -632,7 +638,9 @@ pub struct Worker {
     cleanups: Arc<Mutex<HashMap<String, Cleanup>>>,
     discovery: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     binding_reads: Arc<tokio::sync::Semaphore>,
-    binding_retries: Arc<Mutex<tokio::task::JoinSet<()>>>,
+    // Shutdown joins these. A send or write under way must end before the root
+    // is released, or the successor repeats it.
+    retries: Arc<Mutex<tokio::task::JoinSet<()>>>,
     stop: tokio::sync::watch::Sender<bool>,
     // Set by a stop: no run begins, and those that have begun go on.
     quiet: tokio::sync::watch::Sender<bool>,
@@ -685,7 +693,7 @@ impl Worker {
             cleanups: Default::default(),
             discovery: Default::default(),
             binding_reads: Arc::new(tokio::sync::Semaphore::new(request::MAX_READS)),
-            binding_retries: Default::default(),
+            retries: Default::default(),
             figures: Default::default(),
             serving: Default::default(),
             stop: tokio::sync::watch::channel(false).0,
@@ -862,7 +870,6 @@ impl Worker {
         let mut stop = self.stop.subscribe();
         let clock = h.clock();
         let start = clock.now();
-        let binding = matches!(work, Recovery::Binding(..));
         let task = async move {
             retry_on_clock(
                 clock,
@@ -891,11 +898,12 @@ impl Worker {
             )
             .await
         };
-        if binding {
-            self.binding_retries.lock().unwrap().spawn(task);
-        } else {
-            tokio::spawn(task);
+        let mut retries = self.retries.lock().unwrap();
+        // Those that have ended stay in the set until they are joined.
+        while let Some(ended) = retries.try_join_next() {
+            retry_ended(ended);
         }
+        retries.spawn(task);
     }
 
     /// Begin no run from now on (hgl-ai#4091). One that waits leaves its place
@@ -972,11 +980,10 @@ impl Worker {
             let _ = cleanup.job.await;
         }
         self.finish_discovery().await;
-        let mut retries = std::mem::take(&mut *self.binding_retries.lock().unwrap());
-        while let Some(result) = retries.join_next().await {
-            if let Err(e) = result {
-                tracing::error!(%e, "request recovery failed");
-            }
+        // `stop` ends their waits. One that is added from here on makes no attempt.
+        let mut retries = std::mem::take(&mut *self.retries.lock().unwrap());
+        while let Some(ended) = retries.join_next().await {
+            retry_ended(ended);
         }
         self.drained().await;
         // To the end of the last run, whose steps may wait for a figure.
