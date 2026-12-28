@@ -635,6 +635,52 @@ fn a_dangling_symlink_does_not_make_a_non_utf8_neighbor_required() {
     run(&repo, 0, &["contracts: pass"]);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_contract_schema_with_a_non_utf8_name_is_reported() {
+    use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt};
+
+    let repo = repo();
+    let schema = OsStr::from_bytes(b"contracts/demo/bad-\xff.schema.json");
+    fs::write(repo.root().join(schema), "{").unwrap();
+    repo.stage();
+    assert_output(
+        repo.check("contracts", &[]),
+        3,
+        &["not-json", r"contracts/demo/bad-\xff.schema.json"],
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_non_utf8_example_cannot_be_removed_from_a_retained_contract() {
+    use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt};
+
+    let repo = Fixture::new();
+    repo.init();
+    repo.write(&format!("{ID}.schema.json"), &schema(""));
+    repo.write(
+        &format!("{ID}.examples/ok/bad-\u{fffd}.json"),
+        r#"{"id":"a"}"#,
+    );
+    repo.write(&format!("{ID}.examples/bad/one.json"), "{}");
+    let dir = repo.root().join(format!("{ID}.examples/ok"));
+    let raw_example = dir.join(OsStr::from_bytes(b"bad-\xff.json"));
+    fs::write(&raw_example, r#"{"id":"a"}"#).unwrap();
+    repo.commit();
+    repo.git(&["checkout", "-q", "-b", "change"]);
+
+    fs::remove_file(raw_example).unwrap();
+    run(
+        &repo,
+        3,
+        &[
+            "example-changed",
+            &format!(r"{ID}.examples/ok/bad-\xff.json"),
+        ],
+    );
+}
+
 /// A link out of the contracts is not followed, and a cycle of links ends.
 #[cfg(unix)]
 #[test]

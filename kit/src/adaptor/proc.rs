@@ -745,8 +745,8 @@ mod imp {
     }
 
     /// Whether `pid`, which answers signal 0, is a zombie. A refused lookup is not an end:
-    /// of a child of this process `waitid` tells a zombie, and what no call can tell is
-    /// taken to run.
+    /// of a child of this process `waitid` tells a zombie, of any other `getpgid` does, and
+    /// what no call can tell is taken to run.
     pub(super) fn ended(pid: i32) -> bool {
         match lookup(pid) {
             Lookup::Found { zombie } => zombie,
@@ -757,7 +757,17 @@ mod imp {
 
     /// [`ended`] where the lookup is refused.
     pub(super) fn ended_unseen(pid: i32) -> bool {
-        uncollected_child(pid).unwrap_or(false)
+        uncollected_child(pid).unwrap_or_else(|| has_no_group(pid))
+    }
+
+    /// Whether the kernel finds no process `pid` to tell the group of. On macOS `getpgid`
+    /// passes over a zombie, as `killpg` does and signal 0 to a PID does not. So a helper
+    /// that a run ended, and that launchd has not collected yet, has ended here as it has
+    /// for [`listing`] (hgl-ai#6130). Any other error says nothing of the process.
+    fn has_no_group(pid: i32) -> bool {
+        // SAFETY: getpgid(2) only returns a number.
+        let group = unsafe { libc::getpgid(pid) };
+        group == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     }
 
     pub fn signal(t: &TreeId, sig: libc::c_int) {
@@ -879,7 +889,8 @@ pub mod testing {
     }
 
     /// [`super::alive`] as it is where the lookup is refused (the single-user Seatbelt
-    /// profile): signal 0, and for a child of this process `waitid`.
+    /// profile): signal 0, for a child of this process `waitid`, and for any other
+    /// `getpgid`.
     #[cfg(target_os = "macos")]
     pub fn alive_when_lookup_is_denied(pid: i32) -> bool {
         super::alive_with(pid, super::imp::ended_unseen)

@@ -53,22 +53,35 @@ fn classify(path: &str) -> Option<(String, &'static str)> {
     if let Some(id) = path.strip_suffix(SCHEMA) {
         return Some((id.to_owned(), "schema"));
     }
-    let (id, rest) = path.split_once(".examples/")?;
-    let (kind, file) = rest.split_once('/')?;
-    // An example is a `.json` file directly in the directory.
-    if file.contains('/') || !file.ends_with(".json") {
+    classify_example(path.as_bytes()).map(|(id, kind)| (id.to_owned(), kind))
+}
+
+/// The example's file name can contain raw Git bytes. Its parent must name a contract.
+fn classify_example(path: &[u8]) -> Option<(&str, &'static str)> {
+    let slash = path.iter().rposition(|&byte| byte == b'/')?;
+    if !path[slash + 1..].ends_with(b".json") {
         return None;
     }
+    let (id, kind) = std::str::from_utf8(&path[..slash])
+        .ok()?
+        .split_once(".examples/")?;
     match kind {
-        "ok" => Some((id.to_owned(), "ok")),
-        "bad" => Some((id.to_owned(), "bad")),
+        "ok" => Some((id, "ok")),
+        "bad" => Some((id, "bad")),
         _ => None,
     }
 }
 
-fn contract_paths(tree: &dyn Source) -> Result<(Vec<String>, BTreeSet<String>)> {
+struct ContractPaths {
+    files: Vec<String>,
+    directories: BTreeSet<String>,
+    non_utf8_json: BTreeSet<Vec<u8>>,
+}
+
+fn contract_paths(tree: &dyn Source) -> Result<ContractPaths> {
     let mut files = BTreeSet::new();
     let mut directories = BTreeSet::new();
+    let mut non_utf8_json = BTreeSet::new();
     for path in tree.path_bytes()? {
         if !path.starts_with(DIR.as_bytes()) {
             continue;
@@ -80,11 +93,28 @@ fn contract_paths(tree: &dyn Source) -> Result<(Vec<String>, BTreeSet<String>)> 
             }
         }
         // Contract paths and link targets are interpreted as UTF-8.
-        if let Ok(file) = String::from_utf8(path) {
-            files.insert(file);
+        match String::from_utf8(path) {
+            Ok(file) => {
+                files.insert(file);
+            }
+            Err(error) if error.as_bytes().ends_with(b".json") => {
+                non_utf8_json.insert(error.into_bytes());
+            }
+            Err(_) => {}
         }
     }
-    Ok((files.into_iter().collect(), directories))
+    Ok(ContractPaths {
+        files: files.into_iter().collect(),
+        directories,
+        non_utf8_json,
+    })
+}
+
+fn escaped_path(path: &[u8]) -> String {
+    path.iter()
+        .flat_map(|&byte| std::ascii::escape_default(byte))
+        .map(char::from)
+        .collect()
 }
 
 /// Detect links in each Git snapshot by mode. The checkout can also have links
@@ -429,8 +459,19 @@ pub fn check(input: &Input) -> Result<Report> {
 fn check_with(input: &Input, diff: &Diff, windows: bool) -> Result<Report> {
     let mut report = Report::new("contracts");
     let head = input.head.as_ref();
-    let (head_paths, head_directories) = contract_paths(head)?;
+    let ContractPaths {
+        files: head_paths,
+        directories: head_directories,
+        non_utf8_json: head_non_utf8_json,
+    } = contract_paths(head)?;
     let present: BTreeSet<&str> = head_paths.iter().map(String::as_str).collect();
+    for path in &head_non_utf8_json {
+        report.push(Finding::new(
+            "not-json",
+            escaped_path(path),
+            "cannot check contract JSON at a path that is not UTF-8",
+        ));
+    }
     let mut head_schemas = BTreeMap::new();
     for path in &head_paths {
         if !path.ends_with(".json") {
@@ -478,7 +519,22 @@ fn check_with(input: &Input, diff: &Diff, windows: bool) -> Result<Report> {
         return Ok(report);
     };
     report.set("compared", json!(true));
-    let (base_paths, base_directories) = contract_paths(base.as_ref())?;
+    let ContractPaths {
+        files: base_paths,
+        directories: base_directories,
+        non_utf8_json: base_non_utf8_json,
+    } = contract_paths(base.as_ref())?;
+    for path in base_non_utf8_json.difference(&head_non_utf8_json) {
+        if let Some((id, _)) = classify_example(path)
+            && present.contains(format!("{id}{SCHEMA}").as_str())
+        {
+            report.push(Finding::new(
+                "example-changed",
+                escaped_path(path),
+                "an example is never removed inside a major version",
+            ));
+        }
+    }
     let [lost, added, _kept] = lost_new_kept(
         base_paths.iter().map(String::as_str),
         head_paths.iter().map(String::as_str),
