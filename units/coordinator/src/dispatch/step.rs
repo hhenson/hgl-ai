@@ -321,17 +321,15 @@ pub(super) fn bound_by(doc: &Value) -> Option<&str> {
 
 impl Handling<'_> {
     /// The kit takes one answer, for good. So try again here while the outcome
-    /// is not known, and leave the rest to the row. `None` for a landing whose
-    /// outcome is still not known: the row can have it, so a refusal could be
-    /// wrong, and the kit asks again.
-    pub(super) async fn take_step(&self, hub: &dyn Hub, req: &Message) -> Option<WayOutcome> {
+    /// is not known, and leave the rest to the row.
+    pub(super) async fn take_step(&self, hub: &dyn Hub, req: &Message, _: &Override) -> WayOutcome {
         let ask = match read(req) {
             Ok(ask) => ask,
-            Err(why) => return Some(WayOutcome::Refused(why)),
+            Err(why) => return WayOutcome::Refused(why),
         };
         // An end starts and lands nothing, so it is taken for any repository.
         if let Some(why) = self.not_served(&ask.task).filter(|_| !ask.closes) {
-            return Some(WayOutcome::Refused(why));
+            return WayOutcome::Refused(why);
         }
         let tuning = self.tuning.get();
         let mut last = String::new();
@@ -340,30 +338,26 @@ impl Handling<'_> {
         for _ in 0..tuning.step_tries {
             self.reading.end();
             match Box::pin(self.try_step(hub, &req.env.id, &ask, &mut voided)).await {
-                Ok(answer) => return Some(answer),
+                Ok(answer) => return answer,
                 Err(e) => last = e.to_string(),
             }
         }
-        if ask.land.is_some() {
-            return None;
-        }
-        if ask.closes {
-            return Some(WayOutcome::Refused(format!(
+        if ask.land.is_some() || ask.closes {
+            return WayOutcome::Refused(format!(
                 "no outcome after {} tries: {}",
                 tuning.step_tries,
                 single_line(&last, tuning.escalation_bytes),
-            )));
+            ));
         }
         // Even the last try can save a refusal and then fail to publish
         // its wake. Read without taking up the timer's work.
         if let Ok(row) = Box::pin(Row::newest(hub, &ask.task)).await
             && let Some(why) = row.refused_binds.get(&req.env.id)
         {
-            return Some(WayOutcome::Refused(why.clone()));
+            return WayOutcome::Refused(why.clone());
         }
         let why = self.no_outcome(hub, &ask.task, last).await;
-        let why = with_void(why, voided.as_deref(), tuning.escalation_bytes);
-        Some(WayOutcome::Refused(why))
+        WayOutcome::Refused(with_void(why, voided.as_deref(), tuning.escalation_bytes))
     }
 
     async fn try_step(
@@ -464,12 +458,6 @@ impl Handling<'_> {
         let Some(rev) = rev else {
             return refused("the coordinator has no such task".into());
         };
-        // An earlier try made the step, and the change went on since.
-        let on = |now: &crate::review::Visit| (now.pr, &now.head) == (*pr, head);
-        let still = !j.row.work.ended && j.row.review.visit().as_ref().is_some_and(on);
-        if !still && j.row.routing.landed_by(request) {
-            return Ok(Ok(Vec::new()));
-        }
         if j.row.work.ended {
             return refused("the task is over".into());
         }
@@ -506,8 +494,6 @@ impl Handling<'_> {
         let now = j.row.review.visit();
         if j.row.routing.unwanted(request, now.as_ref()) {
             j.save(hub, rev).await?;
-            // What the word held back goes out as if it had not come.
-            Box::pin(self.route(hub, task, tail)).await?;
             return refused(
                 "its review or its sign-off no longer holds at this head, or an answer to its \
                  review stands in the way: see hgl-ai coordinator why"

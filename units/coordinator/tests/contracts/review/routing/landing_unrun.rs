@@ -384,7 +384,7 @@ fn wants(id: &str, pr: u64, head: &str) -> Message {
 }
 async fn aside(ctx: &Ctx, m: &Message) -> Result<Vec<String>, String> {
     let ov: Override = serde_json::from_value(m.body.clone()).unwrap();
-    match lands().way_or_later(ctx, m, &ov).await.unwrap() {
+    match lands().way(ctx, m, &ov).await {
         WayOutcome::Done(done) => Ok(done.set_aside),
         WayOutcome::Refused(why) => Err(why),
     }
@@ -458,75 +458,43 @@ async fn a_step_lands_a_change_that_a_question_to_the_owner_holds() {
 }
 
 /// The gate of the change failed, or a red train sent it back (#6624). Its author holds that
-/// the fault was elsewhere and says Ready again, or the operator does by a step.
+/// the fault was elsewhere and says Ready again.
 #[tokio::test]
-async fn after_a_failed_gate_a_new_ready_or_the_operators_step_asks_once_more() {
+async fn after_a_failed_gate_a_new_ready_asks_once_more() {
     for failure in ["build_failed", "checks_failed"] {
-        for step in [false, true] {
-            let (mut p, unit, ctx, _a) = queued(carries).await;
-            for (n, seq) in [42, 52].into_iter().enumerate() {
-                let failed = re(&p, refusal(seq, failure, "BLOCKED", false));
-                queue(&p, None).await;
-                for m in [&failed, &failed, &changed(seq + 1)] {
-                    give(&ctx, m).await;
-                }
-                // The author is told, and nothing asks by itself.
-                assert_eq!(all(&p, "note.sendback").len(), n + 1, "{failure} {step}");
-                assert_eq!(asked(&p).len(), n + 1, "{failure} {step}");
-
-                let id = format!("ov-{seq}");
-                for _ in 0..2 {
-                    if step {
-                        take(&ctx, &wants(&id, 40, HEAD)).await.unwrap();
-                    } else {
-                        let mut again = ready(seq + 2, HEAD, Some(40));
-                        again.env.id = format!("ready-{seq}");
-                        give(&ctx, &again).await;
-                    }
-                    assert_eq!((asked(&p).len(), asks(&p).len()), (n + 2, 1));
-                    queue(&p, asked(&p).last()).await;
-                }
-                give(&ctx, &changed(seq + 3)).await;
-                assert_eq!(asked(&p).len(), n + 2, "{failure} {step}");
+        let (mut p, unit, ctx, _a) = queued(carries).await;
+        for (n, seq) in [42, 52].into_iter().enumerate() {
+            let failed = re(&p, refusal(seq, failure, "BLOCKED", false));
+            queue(&p, None).await;
+            for m in [&failed, &failed, &changed(seq + 1)] {
+                give(&ctx, m).await;
             }
-            let last = decisions(&p, "land").pop().unwrap();
-            assert_eq!(last.body.get("override").is_some(), step);
-            assert_eq!(on(asked(&p).last().unwrap()).2.as_deref(), Some(HEAD));
-            // The author is not told to wait for a new head.
-            let mut parked = decisions(&p, "park").into_iter();
-            assert!(!parked.any(|m| m.body["reason"].to_string().contains("sent back by")));
-            assert!(told(&p).is_empty(), "{:?}", told(&p));
-            keeps_contracts(&mut p, &unit);
+            // The author is told, and nothing asks by itself.
+            assert_eq!(all(&p, "note.sendback").len(), n + 1, "{failure}");
+            assert_eq!(asked(&p).len(), n + 1, "{failure}");
+
+            for _ in 0..2 {
+                give(&ctx, &again(seq + 2)).await;
+                assert_eq!((asked(&p).len(), asks(&p).len()), (n + 2, 1));
+                queue(&p, asked(&p).last()).await;
+            }
+            give(&ctx, &changed(seq + 3)).await;
+            assert_eq!(asked(&p).len(), n + 2, "{failure}");
         }
+        assert_eq!(on(asked(&p).last().unwrap()).2.as_deref(), Some(HEAD));
+        // The author is not told to wait for a new head.
+        let mut parked = decisions(&p, "park").into_iter();
+        assert!(!parked.any(|m| m.body["reason"].to_string().contains("sent back by")));
+        assert!(told(&p).is_empty(), "{:?}", told(&p));
+        keeps_contracts(&mut p, &unit);
     }
 }
 
-/// Who says that a failed gate was not the fault of the change.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum By {
-    Ready,
-    Step,
-}
-
-impl By {
-    fn ready(m: Message) -> Message {
-        let mut m = m;
-        m.env.id = format!("ready-{}", m.place.seq);
-        m
-    }
-    /// Whether an answer came of it, at the first try.
-    async fn says(self, d: &Dispatch, ctx: &Ctx, again: &Message) -> bool {
-        match self {
-            Self::Ready => d.handle(ctx, again).await == Handled::Done,
-            Self::Step => {
-                let m = wants("ov-1", 40, HEAD);
-                let ov: Override = serde_json::from_value(m.body.clone()).unwrap();
-                let said = d.way_or_later(ctx, &m, &ov).await;
-                assert!(!matches!(said, Some(WayOutcome::Refused(_))), "{said:?}");
-                said.is_some()
-            }
-        }
-    }
+/// One more Ready of the same head.
+fn again(seq: u64) -> Message {
+    let mut m = ready(seq, HEAD, Some(40));
+    m.env.id = format!("ready-{seq}");
+    m
 }
 
 /// The gate of the change has failed at EVT 42, and its author has the note.
@@ -551,90 +519,31 @@ async fn other_landed(ctx: &Ctx, seq: u64) {
     give(ctx, &other).await;
 }
 
-/// Cut at each write of it, a new Ready or the operator's step asks once. An ordinary event
-/// can come before the next try.
+/// Cut at each write of it, a new Ready asks once. An ordinary event can come before the
+/// next try.
 #[tokio::test]
 async fn a_cut_at_each_write_of_one_more_ask_is_finished_once() {
-    let once = HostFile::new("gate-again");
-    once.set("step_tries = 1");
-    for (by, gate) in [(By::Ready, true), (By::Step, true), (By::Step, false)] {
-        for (point, least) in [("doc.coordinator.pool", 3), ("evt.coordinator.decision", 1)] {
-            let mut cuts = 0;
-            for after in 0.. {
-                let (mut p, unit, ctx, _a) = if gate {
-                    gate_failed().await
-                } else {
-                    let set = queued(carries).await;
-                    ends(&set.0, &set.2, 42).await;
-                    set
-                };
-                let again = By::ready(ready(50, HEAD, Some(40)));
-                let d = once.start(lands());
-                p.hub.cut(point, after);
-                if by.says(&d, &ctx, &again).await {
-                    break;
-                }
-                cuts += 1;
-                let at = format!("{by:?} {gate} {point} {after}");
-                give(&ctx, &changed(51)).await;
-                assert!(by.says(&d, &ctx, &again).await, "{at}");
-                give(&ctx, &changed(52)).await;
-                let ids: BTreeSet<_> = asked(&p).into_iter().map(|m| m.env.id).collect();
-                assert_eq!(ids.len(), 2, "{at}");
-                let steps = decisions(&p, "land");
-                assert_eq!(steps.len(), 2, "{at}");
-                let word = steps[1].body.get("override").is_some();
-                assert_eq!(word, by == By::Step, "{at}");
-                assert_eq!(all(&p, "note.sendback").len(), usize::from(gate), "{at}");
-                keeps_contracts(&mut p, &unit);
+    for (point, least) in [("doc.coordinator.pool", 3), ("evt.coordinator.decision", 1)] {
+        let mut cuts = 0;
+        for after in 0.. {
+            let (mut p, unit, ctx, _a) = gate_failed().await;
+            p.hub.cut(point, after);
+            if lands().handle(&ctx, &again(50)).await == Handled::Done {
+                break;
             }
-            assert!(cuts >= least, "{by:?} {gate} {point}: {cuts}");
+            cuts += 1;
+            let at = format!("{point} {after}");
+            for m in [changed(51), again(50), changed(52)] {
+                give(&ctx, &m).await;
+            }
+            let ids: BTreeSet<_> = asked(&p).into_iter().map(|m| m.env.id).collect();
+            assert_eq!(ids.len(), 2, "{at}");
+            assert_eq!(decisions(&p, "land").len(), 2, "{at}");
+            assert_eq!(all(&p, "note.sendback").len(), 1, "{at}");
+            keeps_contracts(&mut p, &unit);
         }
+        assert!(cuts >= least, "{point}: {cuts}");
     }
-}
-
-/// The kit takes one answer for good. A step whose outcome is not known has none yet, since
-/// the next event can still land the change by it.
-#[tokio::test]
-async fn a_step_to_land_with_no_outcome_yet_is_not_refused() {
-    let once = HostFile::new("gate-pending");
-    once.set("step_tries = 1");
-    let (p, _, ctx, _a) = gate_failed().await;
-    let now = ctx.hub.clock().now();
-    let service = Service::new("coordinator", "v1", ctx.hub.clone());
-    let running = once
-        .start(lands())
-        .start(service.boot(now, None).started(now));
-    let mut running = running.await.unwrap();
-    // The word is saved, and the step is not.
-    p.hub.cut("doc.coordinator.pool", 1);
-    let word = wants("ov-1", 40, HEAD);
-    p.hub.inject(&word.env.kind, word.encode());
-    let id = word.env.id;
-    running
-        .wait(|s| s.deferred.contains(&id) || s.answered.contains(&id))
-        .await;
-    assert!(!running.status().answered.contains(&id));
-    assert!(all(&p, "evt.coordinator.override").is_empty());
-    assert_eq!(asked(&p).len(), 1);
-    assert_eq!(
-        standing(&ctx).await["routing"]["land"]["wanted"]["request"],
-        json!(id)
-    );
-
-    let mut next = changed(0);
-    next.env.id = "changed-next".into();
-    deliver_to_service(&p, &mut running, &mut next).await;
-    assert_eq!(asked(&p).len(), 2);
-    p.clock.advance(seconds(60));
-    running.wait(|s| s.answered.contains(&id)).await;
-    let records = all(&p, "evt.coordinator.override");
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].body["outcome"], "done");
-    let ids: BTreeSet<_> = asked(&p).into_iter().map(|m| m.env.id).collect();
-    assert_eq!(ids.len(), 2);
-    assert_eq!(all(&p, "note.sendback").len(), 1);
-    running.stop().await.unwrap();
 }
 
 /// The author's Ready can come here before the failure that it answers, and answers no other.
@@ -644,7 +553,7 @@ async fn a_ready_that_overtakes_the_failed_gate_asks_once_more() {
         let (mut p, unit, ctx, _a) = queued(carries).await;
         let failed = re(&p, refusal(42, "build_failed", "BLOCKED", false));
         queue(&p, None).await;
-        let mut events = [failed, By::ready(ready(50, HEAD, Some(40)))];
+        let mut events = [failed, again(50)];
         if early {
             events.reverse();
         }
@@ -687,7 +596,7 @@ async fn a_ready_says_nothing_of_the_gate_of_another_pull_request() {
     ] {
         lands().handle(&ctx, &on_41(m)).await;
     }
-    give(&ctx, &By::ready(ready(50, HEAD, Some(40)))).await;
+    give(&ctx, &again(50)).await;
     assert_eq!(asked(&p).len(), 2);
     let mut shut = pr(60, "merged", HEAD, None);
     shut.body = json!({"kind":"pull-request-closed","closed_at":"2026-12-20T09:00:00Z"});
@@ -703,58 +612,36 @@ async fn a_ready_says_nothing_of_the_gate_of_another_pull_request() {
 #[tokio::test]
 async fn a_failed_gate_that_was_never_sent_back_is_asked_for_again() {
     use crate::question::{answer, ask};
-    for by in [By::Ready, By::Step] {
-        let (mut p, unit, ctx, _a) = queued(carries).await;
-        ask(&p, "q-0123abcd", Some("demo#12")).await;
-        let failed = re(&p, refusal(42, "build_failed", "BLOCKED", false));
-        queue(&p, None).await;
-        give(&ctx, &failed).await;
-        assert!(all(&p, "note.sendback").is_empty());
-        let again = By::ready(ready(50, HEAD, Some(40)));
-        assert!(by.says(&lands(), &ctx, &again).await);
-        // Only the operator's word goes past the question.
-        assert_eq!(asked(&p).len(), 1 + usize::from(by == By::Step), "{by:?}");
-        answer(&p, "q-0123abcd", "answered").await;
-        give(&ctx, &changed(51)).await;
-        assert_eq!(asked(&p).len(), 2, "{by:?}");
-        assert!(all(&p, "note.sendback").is_empty(), "{by:?}");
-        keeps_contracts(&mut p, &unit);
+    let (mut p, unit, ctx, _a) = queued(carries).await;
+    ask(&p, "q-0123abcd", Some("demo#12")).await;
+    let failed = re(&p, refusal(42, "build_failed", "BLOCKED", false));
+    queue(&p, None).await;
+    for m in [failed, again(50)] {
+        give(&ctx, &m).await;
     }
+    assert_eq!(asked(&p).len(), 1);
+    answer(&p, "q-0123abcd", "answered").await;
+    give(&ctx, &changed(51)).await;
+    assert_eq!(asked(&p).len(), 2);
+    assert!(all(&p, "note.sendback").is_empty());
+    keeps_contracts(&mut p, &unit);
 }
 
-/// A refused step leaves the send-back as it was, also where `main` has moved.
+/// The operator's step does not speak of a failed gate (#6651). It is refused, and the
+/// send-back stands as it was until the author's Ready.
 #[tokio::test]
-async fn a_refused_step_leaves_the_send_back_of_a_failed_gate() {
-    for moved in [false, true] {
-        let (mut p, unit, ctx, _a) = gate_failed().await;
-        let order = standing(&ctx).await["routing"]["sendback"].clone();
-        assert_eq!(order["sent"], true);
-        if moved {
-            other_landed(&ctx, 43).await;
-        }
-        let mut before = Value::Null;
-        revise(&p, "rules", "doc.rules.rules", |r| {
-            before = r.clone();
-            let paths = r["review"]["rule"][0]["path"].as_array_mut().unwrap();
-            paths.remove(0);
-            for path in paths {
-                path["stage"].as_array_mut().unwrap().truncate(1);
-            }
-        })
-        .await;
-        let why = take(&ctx, &wants("ov-1", 40, HEAD)).await.unwrap_err();
-        assert!(why.contains("no longer holds"), "{why}");
-        assert_eq!(standing(&ctx).await["routing"]["sendback"], order);
-        // The review holds again, and nothing is asked or said by itself.
-        revise(&p, "rules", "doc.rules.rules", |r| *r = before).await;
-        give(&ctx, &changed(45)).await;
-        assert_eq!((asked(&p).len(), asks(&p).len()), (1, 1), "{moved}");
-        assert_eq!(all(&p, "note.sendback").len(), 1, "{moved}");
-        take(&ctx, &wants("ov-2", 40, HEAD)).await.unwrap();
-        assert_eq!(asked(&p).len(), 2, "{moved}");
-        assert!(standing(&ctx).await["routing"]["sendback"].is_null());
-        keeps_contracts(&mut p, &unit);
-    }
+async fn a_step_after_a_failed_gate_is_refused_and_changes_nothing() {
+    let (mut p, unit, ctx, _a) = gate_failed().await;
+    let before = standing(&ctx).await["routing"].clone();
+    assert_eq!(before["sendback"]["sent"], true);
+    let why = take(&ctx, &wants("ov-1", 40, HEAD)).await.unwrap_err();
+    assert!(why.contains("one more Ready"), "{why}");
+    assert_eq!(standing(&ctx).await["routing"], before);
+    give(&ctx, &changed(45)).await;
+    assert_eq!(asked(&p).len(), 1);
+    give(&ctx, &again(50)).await;
+    assert_eq!(asked(&p).len(), 2);
+    keeps_contracts(&mut p, &unit);
 }
 
 /// No Ready says of findings that the fault was elsewhere. The author gets them with the
@@ -770,7 +657,7 @@ async fn findings_beside_a_failed_gate_still_go_back() {
     assert_eq!(all(&p, "note.sendback").len(), 1);
     give(&ctx, &receipt(&asks(&p)[0], 43, NEON, "findings")).await;
     assert_eq!(all(&p, "note.sendback").len(), 1);
-    let again = By::ready(ready(50, HEAD, Some(40)));
+    let again = again(50);
     for m in [&again, &again, &changed(51)] {
         give(&ctx, m).await;
     }
@@ -825,8 +712,8 @@ async fn a_ready_mends_no_conflict_and_an_earlier_one_no_failed_gate() {
 async fn a_landing_is_not_asked_for_against_an_answer_that_stands() {
     for (end, part) in [
         (
-            refusal(42, "blocked", "CONFLICT", false),
-            "conflicts with main",
+            refusal(42, "checks_failed", "BLOCKED", false),
+            "its gate failed",
         ),
         (dropped(42), "dropped this head"),
         (landed(42), "the task is over"),
@@ -876,11 +763,8 @@ async fn a_landing_is_not_asked_for_against_an_answer_that_stands() {
 #[tokio::test]
 async fn an_open_takeover_of_a_failed_pin_is_settled_before_the_next_ask() {
     use super::sendbacks::pin_ready;
-    for (by, won) in [By::Ready, By::Step]
-        .into_iter()
-        .flat_map(|by| [(by, false), (by, true)])
-    {
-        let at = format!("{by:?} {won}");
+    for won in [false, true] {
+        let at = format!("won {won}");
         let (mut p, unit, ctx, m) = pin_ready(1).await;
         let _a = p.answer_requests(&unit).await;
         give(&ctx, &m).await;
@@ -910,7 +794,8 @@ async fn an_open_takeover_of_a_failed_pin_is_settled_before_the_next_ask() {
             bridge_wrote(&p, &binds(&p)[0]).await;
         } else {
             // Until the number is known to be void, all waits.
-            assert!(!by.says(&lands(), &ctx, &again).await, "{at}");
+            let waits = lands().handle(&ctx, &again).await;
+            assert!(matches!(waits, Handled::Stuck(_)), "{at}: {waits:?}");
             assert_eq!(asked(&p).len(), 1, "{at}");
             assert_eq!(standing(&ctx).await["routing"]["sendback"], order, "{at}");
             let bind = binds(&p).pop().unwrap();
@@ -921,7 +806,7 @@ async fn an_open_takeover_of_a_failed_pin_is_settled_before_the_next_ask() {
             let key = "doc.bridge.seat.worker.impl.demo.12";
             bridge.doc_create(key, voided).await.unwrap();
         }
-        assert!(by.says(&lands(), &ctx, &again).await, "{at}");
+        give(&ctx, &again).await;
         assert_eq!(asked(&p).len(), 2, "{at}");
         give(&ctx, &changed(51)).await;
         assert_eq!(asked(&p).len(), 2, "{at}");

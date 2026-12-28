@@ -889,28 +889,9 @@ impl routing::Routing {
         })
     }
 
-    /// Whether the operator's word is to renew the landing that this answer
-    /// ended.
-    pub(super) fn lands_past(&self, now: &Visit, r: &Refusal) -> bool {
-        match self.step(Some(now)) {
-            Some(l) => l.wanted.is_some() && l.names(Some(&r.request)),
-            // An entry of somebody else, before any step.
-            None => {
-                let pass = self.pass.as_ref();
-                pass.is_some_and(|p| p.land && p.covers(now))
-            }
-        }
-    }
-
     /// The Ready that the step of this visit rests on.
     pub(super) fn rests_on(&self, now: &Visit) -> Option<At> {
         self.step(Some(now)).map(Land::visit_at)
-    }
-
-    /// Whether this request of the operator has become a step to land.
-    pub(super) fn landed_by(&self, request: &str) -> bool {
-        let asked = self.land.as_ref().and_then(|l| l.asked.as_ref());
-        asked.is_some_and(|a| a.request == request)
     }
 
     /// Whether a landing of this visit that the operator asked for has yet to
@@ -965,9 +946,10 @@ impl routing::Routing {
                 Err("its landing is asked for and waits in the queue of the lander")
             }
             Standing::Landed(_) | Standing::Closed(_) => Err("the change is over"),
-            Standing::Refused(r) if r.fault() == Some(refusal::Fault::Conflict) => {
-                Err("it conflicts with main: it waits for a new head")
-            }
+            Standing::Refused(r) if r.fault().is_some() => Err(
+                "its gate failed or it conflicts with main: it waits for a new head, or \
+                     after a failed gate for one more Ready",
+            ),
             Standing::Refused(_) | Standing::Denied { .. } => {
                 land.wanted = Some(asked);
                 Ok(())
@@ -1256,11 +1238,6 @@ impl Handling<'_> {
             _ => None,
         };
         if fresh || met.is_some() {
-            // The send-back that the operator's word sets aside stands until
-            // the step does, so that a refusal of the word leaves it.
-            if fresh && land.asked.is_some() {
-                j.row.routing.set_aside();
-            }
             rev = put(hub, j, &land, rev).await?;
         }
         // Our own entry cannot be meant to follow a drop. Say so at once.

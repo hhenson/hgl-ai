@@ -1496,12 +1496,10 @@ impl Handling<'_> {
         let mut sendback = self.standing(hub, &j.row).await?;
         // The head merges after all, so the change goes on as it is.
         sendback = sendback.filter(|back| !j.row.withdrawn(back));
-        // Somebody said that the gate failed for another fault. The operator's
-        // word ends the send-back only with the step that it makes.
+        // The author said that the gate failed for another fault.
         let elsewhere = j.row.gate_again(ready_at.unwrap_or_default());
-        let by_step = elsewhere == Some(sendback::Elsewhere::Step);
         let for_gate = j.row.routing.sendback.as_ref();
-        if elsewhere.is_some() && for_gate.is_some_and(|o| j.row.for_gate(o)) {
+        if elsewhere && for_gate.is_some_and(|o| j.row.for_gate(o)) {
             sendback = None;
         }
         let mut snapshot = Snapshot::default();
@@ -1554,7 +1552,7 @@ impl Handling<'_> {
         }
         if let Some(c) = candidate.as_ref() {
             // Failed work goes back, so nobody is asked to read it.
-            let at = (sendback.is_none() && !held && !by_step).then_some(trigger);
+            let at = (sendback.is_none() && !held).then_some(trigger);
             let by = (&rules, rules_doc.revision);
             let read = Box::pin(self.contract_read(hub, &mut j, &mut rev, c, by, at)).await?;
             let ControlFlow::Break(read) = read else {
@@ -1899,10 +1897,6 @@ impl Handling<'_> {
                 now: hub.clock().now(),
             }
         });
-        // The step gets nowhere, so all stays as it was before the word.
-        if by_step && ask.is_none() && sendback.is_none() {
-            return Ok(ControlFlow::Break(None));
-        }
         let mut unrun_alert = false;
         if !held
             && let (Some(ask), Some(now)) = (&ask, &visit)
@@ -2075,10 +2069,6 @@ impl Handling<'_> {
                         return Ok(ControlFlow::Continue(()));
                     }
                 }
-                // It ends with the save of the step.
-                if by_step && slot == Slot::Sendback && want.is_none() {
-                    continue;
-                }
                 let supersedes = match &old {
                     Some(o) if o.sent || hub.fetch(&o.id).await?.is_some() => Some(o.id.clone()),
                     _ => None,
@@ -2163,7 +2153,7 @@ impl Handling<'_> {
                     // A bind that won is finished before what sets it aside.
                     let sent = j.row.routing.sendback.as_ref();
                     if slot == Slot::Sendback
-                        && elsewhere.is_some()
+                        && elsewhere
                         && sent.is_some_and(|o| j.row.for_gate(o))
                     {
                         j.save(hub, Some(rev)).await?;

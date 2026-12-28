@@ -403,20 +403,6 @@ pub(super) fn starts(
         && matches!(author(row, c, pool), Ok(Author::Pin))
 }
 
-/// Who said that a failed gate was not the fault of the change.
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Elsewhere {
-    Ready,
-    Step,
-}
-
-impl Routing {
-    /// The operator's step to land takes the place of a send-back.
-    pub(in crate::dispatch) fn set_aside(&mut self) {
-        self.sendback = None;
-    }
-}
-
 /// The rule of a send-back for a failed gate and nothing else.
 const GATE_FAILED: &str = "gate-failed";
 
@@ -527,7 +513,7 @@ pub(super) async fn correct(
 
 impl Row {
     /// This visit's faults that send it back. `entry` is as in [`starts`]. A
-    /// failed gate with nothing beside it does not, once somebody said that its
+    /// failed gate with nothing beside it does not, once its author said that the
     /// fault was elsewhere.
     pub(super) fn faults(
         &self,
@@ -538,32 +524,32 @@ impl Row {
         let mut found = self.found(entry);
         let gates = found.iter().filter(|(_, f)| *f == Fault::Gate);
         let gates: Vec<_> = gates.map(|(r, _)| r).collect();
-        if raised.alone() && gates.len() == found.len() && self.elsewhere(&gates, ready).is_some() {
+        if raised.alone() && gates.len() == found.len() && self.elsewhere(&gates, ready) {
             found.clear();
         }
         found
     }
 
-    /// Who said that each of these failed gates was not the fault of the
-    /// change (#6624): the author by one more Ready of this visit after it,
-    /// whichever came first here, or the operator by a step to land. The first
-    /// Ready of a visit only says that the change can go on.
-    fn elsewhere(&self, gates: &[&Refusal], ready: At) -> Option<Elsewhere> {
-        let now = self.review.visit()?;
-        let newest = gates.iter().map(|r| r.at()).reduce(At::or_newer)?;
+    /// Whether the author said that each of these failed gates was not the fault
+    /// of the change (#6624), by one more Ready of this visit after it,
+    /// whichever came first here. The first Ready of a visit only says that the
+    /// change can go on.
+    fn elsewhere(&self, gates: &[&Refusal], ready: At) -> bool {
+        let Some(now) = self.review.visit() else {
+            return false;
+        };
         let order = self.routing.sendback.as_ref().filter(|o| self.visits(o));
         let mut before = [self.routing.rests_on(&now), order.map(Order::visit)].into_iter();
         let again = before.any(|at| at.is_some_and(|at| ready.newer(&at)));
-        if again && ready.newer(&newest) {
-            return Some(Elsewhere::Ready);
-        }
-        let step = gates.iter().all(|r| self.routing.lands_past(&now, r));
-        step.then_some(Elsewhere::Step)
+        let newest = gates.iter().map(|r| r.at()).reduce(At::or_newer);
+        again && newest.is_some_and(|at| ready.newer(&at))
     }
 
     /// The same of the failed gates in force, also where `main` has moved on.
-    pub(super) fn gate_again(&self, ready: At) -> Option<Elsewhere> {
-        let now = self.review.visit()?;
+    pub(super) fn gate_again(&self, ready: At) -> bool {
+        let Some(now) = self.review.visit() else {
+            return false;
+        };
         let gates = self.refusals.faults(&now, None).into_iter();
         let gates = gates.filter(|(r, f)| *f == Fault::Gate && !self.routing.replaced(&now, r));
         let gates: Vec<_> = gates.map(|(r, _)| r).collect();
@@ -573,8 +559,7 @@ impl Row {
     /// Whether a Ready that was kept after this order ends it.
     pub(super) fn ends_for_gate(&self, ready: At, order: &str) -> bool {
         let sent = self.routing.sendback.as_ref();
-        sent.is_some_and(|o| o.id == order && self.for_gate(o))
-            && self.gate_again(ready) == Some(Elsewhere::Ready)
+        sent.is_some_and(|o| o.id == order && self.for_gate(o)) && self.gate_again(ready)
     }
 
     /// Whether this order sent a failed gate back and nothing else, and is out.

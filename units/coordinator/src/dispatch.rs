@@ -3556,9 +3556,11 @@ impl Unit for Dispatch {
         checks.extend(expected);
         checks
     }
-    async fn way_or_later(&self, ctx: &Ctx, req: &Message, _: &Override) -> Option<WayOutcome> {
+    async fn way(&self, ctx: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
         self.tuning.refresh();
-        Handling::new(self).take_step(ctx.hub.as_ref(), req).await
+        Handling::new(self)
+            .take_step(ctx.hub.as_ref(), req, ov)
+            .await
     }
     async fn request(&self, ctx: &Ctx, req: &Message) -> Reply {
         self.tuning.refresh();
