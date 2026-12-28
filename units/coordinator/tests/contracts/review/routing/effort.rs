@@ -16,6 +16,14 @@ fn high_only() -> Value {
         path("astra-high", "gpt-*-astra"), path("carbon-high", "gemini-*-carbon*")]}]})
 }
 
+/// Take the effort out of what those rules ask of a reviewer.
+fn any_effort(rules: &mut Value) {
+    for path in rules["review"]["rule"][0]["path"].as_array_mut().unwrap() {
+        let reviewer = path["stage"][0]["reviewer"].as_object_mut().unwrap();
+        reviewer.remove("effort").unwrap();
+    }
+}
+
 /// A change that is due for its one review, with these offers for it.
 async fn due(offers: &[(&str, Option<&str>)]) -> (Player, UnitToml, Ctx, Message) {
     let (p, unit, ctx, m) = setup_route(14, false, false).await;
@@ -229,13 +237,7 @@ async fn a_receipt_counts_only_at_the_effort_that_its_binding_had() {
         let case = format!("{needed} {said:?} {receipt_says}");
         let (p, unit, ctx, m) = due(&[(ASTRA, Some("high"))]).await;
         if !needed {
-            revise(&p, "rules", "doc.rules.rules", |r| {
-                for path in r["review"]["rule"][0]["path"].as_array_mut().unwrap() {
-                    let reviewer = path["stage"][0]["reviewer"].as_object_mut().unwrap();
-                    reviewer.remove("effort");
-                }
-            })
-            .await;
+            revise(&p, "rules", "doc.rules.rules", any_effort).await;
         }
         assert_eq!(bound_as(&p, &ctx, &m, |_| true).await, Handled::Done);
         let answering = p.answer_requests(&unit).await;
@@ -398,11 +400,57 @@ async fn as_saved_before(p: &Player, key: &str) {
     assert!(found > 0, "{key}");
 }
 
+/// What a cut order is taken up with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Saved {
+    Now,
+    /// By a version before `needs_effort`.
+    Before,
+    /// And the rules ask for no effort since.
+    BeforeOtherRules,
+    /// And the hub no longer has the rules that it was picked by.
+    BeforeRulesGone,
+}
+
+impl Saved {
+    const ALL: [Self; 4] = [
+        Self::Now,
+        Self::Before,
+        Self::BeforeOtherRules,
+        Self::BeforeRulesGone,
+    ];
+
+    fn same_rules(self) -> bool {
+        matches!(self, Self::Now | Self::Before)
+    }
+
+    async fn set(self, p: &Player) {
+        const RULES: &str = "doc.rules.rules";
+        if self != Self::Now {
+            as_saved_before(p, "doc.coordinator.pool").await;
+        }
+        let rules = p.connect("rules");
+        let old = rules.doc_get(RULES).await.unwrap().unwrap();
+        match self {
+            Self::Now | Self::Before => return,
+            Self::BeforeOtherRules => revise(p, "rules", RULES, any_effort).await,
+            Self::BeforeRulesGone => {
+                let mut value = old.value;
+                any_effort(&mut value);
+                rules.doc_delete(RULES, old.revision).await.unwrap();
+                rules.doc_create(RULES, value).await.unwrap();
+            }
+        }
+        let kept = rules.doc_get_at(RULES, old.revision).await.unwrap();
+        assert_eq!(kept.is_some(), self == Self::BeforeOtherRules);
+    }
+}
+
 /// The review of a landed change is cut between its decision and its note, and
 /// its reviewer is bound at another effort before it is taken up.
 #[tokio::test]
 async fn a_cut_review_of_a_landed_change_is_picked_again_once_superseded() {
-    for before in [false, true] {
+    for saved in Saved::ALL {
         let (p, unit, ctx) = report::landed::setup_landed().await;
         revise(&p, "rules", "doc.rules.rules", |r| {
             r["review"] = high_only();
@@ -416,11 +464,9 @@ async fn a_cut_review_of_a_landed_change_is_picked_again_once_superseded() {
         };
         let ask = report::landed::wanted("rel-1", |_| ());
         let _ = served(&p, cut.request(&ctx, &ask)).await;
-        assert_eq!(decisions(&p, "review").len(), 1, "{before}");
-        assert!(asks(&p).is_empty(), "{before}");
-        if before {
-            as_saved_before(&p, "doc.coordinator.pool").await;
-        }
+        assert_eq!(decisions(&p, "review").len(), 1, "{saved:?}");
+        assert!(asks(&p).is_empty(), "{saved:?}");
+        saved.set(&p).await;
         let key = format!("doc.bridge.seat.worker.review.demo.{}", report::landed::U);
         rebind(&p, &key, medium()).await;
 
@@ -433,12 +479,18 @@ async fn a_cut_review_of_a_landed_change_is_picked_again_once_superseded() {
             }
         }
         let notes = asks(&p);
-        assert_eq!(notes.len(), 1, "{before}");
+        assert_eq!(notes.len(), 1, "{saved:?}");
         let step = notes[0].env.about.as_ref().unwrap().step.as_ref();
-        assert_eq!(step, Some(&last), "{before}");
+        assert_eq!(step, Some(&last), "{saved:?}");
         let binding = &decisions(&p, "review").pop().unwrap().body["binding"];
-        assert_eq!(binding["number"], 3, "{before}");
-        assert_eq!(binding["effort"], "high", "{before}");
+        // Rules that ask for no effort take the reviewer as it is bound now.
+        let (number, effort) = if saved.same_rules() {
+            (3, "high")
+        } else {
+            (2, "medium")
+        };
+        assert_eq!(binding["number"], number, "{saved:?}");
+        assert_eq!(binding["effort"], effort, "{saved:?}");
     }
 }
 
@@ -448,7 +500,7 @@ async fn a_cut_review_of_a_landed_change_is_picked_again_once_superseded() {
 async fn a_cut_repeat_sends_nothing_to_a_superseded_binding() {
     let once = HostFile::new("effort-again");
     once.set("step_tries = 1");
-    for before in [false, true] {
+    for saved in Saved::ALL {
         let (p, unit, ctx, _) = due(&[(ASTRA, Some("high"))]).await;
         upgrade(&p, 20);
         let mut m = ready(0, HEAD, Some(40));
@@ -465,13 +517,11 @@ async fn a_cut_repeat_sends_nothing_to_a_superseded_binding() {
         let ask = ask_again::step("ov-1", |_| ());
         let why = crate::step::refusal(ask_again::take(&cut, &ctx, &ask).await);
         assert!(why.contains("no outcome after 1 tries"), "{why}");
-        if before {
-            as_saved_before(&p, "doc.coordinator.pool").await;
-        }
+        saved.set(&p).await;
         rebind(&p, SEAT, medium()).await;
         let why = crate::step::refusal(ask_again::take(&landing::lands(), &ctx, &ask).await);
         assert!(why.contains("no longer bound at the effort"), "{why}");
-        assert_eq!(asks(&p).len(), 1, "{before}");
+        assert_eq!(asks(&p).len(), 1, "{saved:?}");
     }
 }
 

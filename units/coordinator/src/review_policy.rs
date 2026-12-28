@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hgl_ai_kit::{Doc, Hub};
+use hgl_ai_kit::{Doc, Hub, Revision};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -953,6 +953,12 @@ impl PolicyDoc {
             &current,
             kept.as_ref().ok().and_then(Option::as_ref),
         ))
+    }
+
+    /// The rules as they were at this revision, if the hub still gives them.
+    pub async fn read_at(hub: &dyn Hub, revision: Revision) -> Option<Self> {
+        let kept = hub.doc_get_at(Self::RULES, revision).await.ok()??;
+        Some(Self::retained(&kept, Some(&kept)))
     }
 
     fn retained(current: &Doc, kept: Option<&Doc>) -> Self {

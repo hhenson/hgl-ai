@@ -2213,10 +2213,12 @@ impl Handling<'_> {
         };
         let needs = match intent.needs_effort {
             Some(needs) => needs,
-            // Its stage is not on record. Any that its reviewer can have counts.
+            // Its stage is not on record. Any that its reviewer could have by the
+            // rules that it was picked by counts, and so do rules that are gone.
             None => {
-                let doc = PolicyDoc::read(hub).await.map_err(anyhow::Error::msg)?;
-                doc.rows().is_ok_and(|p| p.role_needs_effort(&w.role))
+                let doc = PolicyDoc::read_at(hub, order.revision).await;
+                let rows = doc.as_ref().and_then(|d| d.rows().ok());
+                rows.is_none_or(|p| p.role_needs_effort(&w.role))
             }
         };
         if !needs {
