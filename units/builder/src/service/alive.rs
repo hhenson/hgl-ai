@@ -80,7 +80,9 @@ pub(super) struct Signs {
     /// The epoch of this start. An earlier start writes no sign over a later one's.
     pub owner: i64,
     /// Recomputed at startup and on recipe activation, reused on every beat.
-    repositories: Option<BTreeSet<String>>,
+    installed: Option<Arc<inventory::Installed>>,
+    /// The peers can read these recipes by the document of this start.
+    shared: bool,
     /// Only the latest activation may finish updating the inventory.
     scan: u64,
     /// The last sign was withdrawn. What still runs here goes on.
@@ -246,6 +248,22 @@ pub(super) struct Seen {
 }
 
 impl Seen {
+    /// What `sign` says at `now`, a time of the hub.
+    pub(super) fn of(sign: &Doc, now: Time) -> Self {
+        let holds = lasts(&sign.value, "holds_secs");
+        let until = sign.created + holds;
+        // A withdrawal never holds, even if it was written after the scan that gave us `now`.
+        let answers = !holds.is_zero() && now < until;
+        Self {
+            last: Some(sign.created),
+            until: Some(until),
+            keeps: Some(until.max(sign.created + lasts(&sign.value, "keeps_secs"))),
+            answers,
+            runs: answers && sign.value["runs"] == true,
+            refuses: sign.value["refuses"] == true,
+        }
+    }
+
     /// Whether at `now` its last sign had ended for `grace` or longer. One that never gave a
     /// sign may be older than the signs, so nothing says that it is away.
     fn absent(&self, now: Time, grace: Duration) -> bool {
@@ -275,18 +293,7 @@ pub(super) async fn seen(h: &dyn Hub, host: &str, now: Time) -> Result<Seen> {
             refuses: false,
         });
     };
-    let holds = lasts(&sign.value, "holds_secs");
-    let until = sign.created + holds;
-    // A withdrawal never holds, even if it was written after the scan that gave us `now`.
-    let answers = !holds.is_zero() && now < until;
-    Ok(Seen {
-        last: Some(sign.created),
-        until: Some(until),
-        keeps: Some(until.max(sign.created + lasts(&sign.value, "keeps_secs"))),
-        answers,
-        runs: answers && sign.value["runs"] == true,
-        refuses: sign.value["refuses"] == true,
-    })
+    Ok(Seen::of(&sign, now))
 }
 
 /// The other builders that have been away for `grace`, each with the time of its last sign.
@@ -427,11 +434,11 @@ impl Worker {
     pub(super) async fn refresh_repositories(
         &self,
         h: &dyn Hub,
-        scan: impl Future<Output = Result<BTreeSet<String>>>,
+        scan: impl Future<Output = Result<inventory::Installed>>,
     ) {
         let generation = {
             let mut signs = self.signs.lock().await;
-            signs.repositories = None;
+            signs.installed = None;
             signs.scan += 1;
             signs.scan
         };
@@ -441,31 +448,97 @@ impl Worker {
             return;
         }
         match result {
-            Ok(repos) => signs.repositories = Some(repos),
+            Ok(installed) => {
+                signs.installed = Some(installed.into());
+                signs.shared = false;
+            }
             Err(error) => tracing::warn!(%error, "cannot list installed build recipes"),
         }
         drop(signs);
-        if let Err(error) = self.beat(h).await {
+        self.share(h, self.sharing.lock().await).await;
+        if let Err(error) = self.sign(h).await {
             tracing::warn!(%error, "cannot give a sign of life");
         }
     }
 
+    /// The first turn of [`Self::beats`]: a sign now, and another one once the peers can read
+    /// the recipes here.
+    #[cfg(test)]
     pub(super) async fn beat(&self, h: &dyn Hub) -> Result<()> {
+        self.sign(h).await?;
+        // An activation that shares them now gives the next sign itself.
+        let shared = match self.sharing.try_lock() {
+            Ok(one) => self.share(h, one).await,
+            Err(_) => false,
+        };
+        match shared {
+            true => self.sign(h).await,
+            false => Ok(()),
+        }
+    }
+
+    async fn sign(&self, h: &dyn Hub) -> Result<()> {
         let cfg = &self.lane.cfg;
         let signs = self.signs.lock().await;
         if h.host().is_some() && *self.admits.borrow() {
             let holds = cfg.waits.get().alive_for;
             let (runs, refuses) = (self.lane.available(), self.lane.refuses());
             let mut sign = running_sign(&cfg.host, signs.owner, holds, runs, refuses);
-            if let Some(repos) = &signs.repositories {
-                sign["buildable_repositories"] = json!(repos);
+            // A repository in the sign says that its recipes can be read.
+            if let Some(installed) = signs.installed.as_ref().filter(|_| signs.shared) {
+                sign["buildable_repositories"] = json!(installed.keys().collect::<Vec<_>>());
             }
             owner::post_own(h, &name(&cfg.host), signs.owner, sign).await?;
         }
         Ok(())
     }
 
+    /// Give the peers the recipes here, one share after the other by the lock `_one`. No sign
+    /// or withdrawal waits for this. True if the next sign can name them by it.
+    async fn share(&self, h: &dyn Hub, _one: tokio::sync::MutexGuard<'_, ()>) -> bool {
+        let (installed, owner, scan) = {
+            let signs = self.signs.lock().await;
+            match &signs.installed {
+                Some(installed) if !signs.shared && h.host().is_some() && *self.admits.borrow() => {
+                    (installed.clone(), signs.owner, signs.scan)
+                }
+                _ => return false,
+            }
+        };
+        let share = inventory::share_installed(h, &self.lane.cfg.host, owner, &installed);
+        if let Err(error) = share.await {
+            tracing::warn!(%error, "cannot list the recipes here");
+            return false;
+        }
+        let mut signs = self.signs.lock().await;
+        // The latest activation shares its own.
+        signs.shared = signs.scan == scan;
+        signs.shared
+    }
+
+    /// Neither of the two waits for the other: a beat that is due ends no share.
     pub(super) async fn beats(&self, h: &dyn Hub) {
+        let shared = tokio::sync::Notify::new();
+        tokio::join!(self.signs(h, &shared), self.shares(h, &shared));
+    }
+
+    /// Share the recipes here for as long as the next sign cannot name them, and tell `shared`
+    /// once it can.
+    async fn shares(&self, h: &dyn Hub, shared: &tokio::sync::Notify) {
+        let clock = h.clock();
+        let waits = &self.lane.cfg.waits;
+        let mut open = self.admits.subscribe();
+        loop {
+            let _ = open.wait_for(|open| *open).await;
+            if self.share(h, self.sharing.lock().await).await {
+                shared.notify_one();
+            }
+            // Again if it failed, or for what was found since.
+            waits.pause(clock.as_ref(), |w| w.alive_every).await;
+        }
+    }
+
+    async fn signs(&self, h: &dyn Hub, shared: &tokio::sync::Notify) {
         let clock = h.clock();
         let waits = &self.lane.cfg.waits;
         let mut changes = waits.changes();
@@ -483,7 +556,7 @@ impl Worker {
                     unreachable!("goes on for ever")
                 }
             }
-            if let Err(error) = self.beat(h).await {
+            if let Err(error) = self.sign(h).await {
                 tracing::warn!(%error, "cannot give a sign of life");
             }
             let due = clock.now() + waits.get().alive_every;
@@ -500,6 +573,7 @@ impl Worker {
             // or says what is no longer so.
             tokio::select! {
                 () = clock.until(due) => {}
+                () = shared.notified() => {}
                 _ = changes.changed() => {}
                 _ = open.changed() => {}
                 _ = refuses.changed() => {}

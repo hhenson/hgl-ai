@@ -48,10 +48,12 @@ impl Worker {
     /// Whether `again` places the ended build `r` as a new ask: no builder had it, or the
     /// one that had it is gone.
     pub(super) async fn placed_anew(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
-        Ok(
-            place_retry(r)
-                || r["status"] == "not-run" && self.is_gone(h, field(r, "host")?).await?,
-        )
+        Ok(place_retry(r)
+            || (r["status"] == "not-run"
+                && r["purpose"] == "ready"
+                && self.lane.cfg.waits.get().ready_placement
+                && !routing::ready::pinned(h, &r["asked"]["request"]).await?)
+            || r["status"] == "not-run" && self.is_gone(h, field(r, "host")?).await?)
     }
 
     /// Refuse to act for the builder of `host` unless it is gone.
@@ -103,7 +105,7 @@ impl Worker {
             .await
     }
 
-    async fn try_publish_ended(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
+    pub(super) async fn try_publish_ended(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
         publish(h, &get(h, id).await?.value, &self.lane).await?;
         self.artifact_ended(h, id).await?;
         get(h, id).await
