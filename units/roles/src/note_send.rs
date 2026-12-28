@@ -10,10 +10,15 @@ use crate::{
     utc_now_stamp,
 };
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hgl_ai_kit::command::{self, Done, MAX_REQUEST_BYTES};
+use hgl_ai_kit::hub::{Answer, Draft as Request, Hub, relay::RelayHub};
+use hgl_ai_kit::{Clock, Reply, State, UtcClock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{cell::RefCell, collections::BTreeMap, ffi::OsStr, io::BufRead};
+use std::{
+    cell::RefCell, collections::BTreeMap, ffi::OsStr, io::BufRead, sync::Arc, time::Duration,
+};
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +35,8 @@ pub struct Draft {
     platform: Option<String>,
     /// The ask that a helper's report answers.
     ask: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step: Option<String>,
 }
 
 impl Draft {
@@ -99,6 +106,9 @@ pub async fn send_in_turn(
 ) -> Result<Done> {
     let turn = TurnSend::detect(env, "note send")?;
     let draft = parse(args, input)?;
+    if draft.kind == "need-log" {
+        return read_needed_log(env, &draft).await;
+    }
     let sent = turn.submit("draft", &draft).await?;
     // A debugger's report waits for no push.
     let text = if sent["note"]["env"]["kind"] == "note.report" && sent["deferred"] == true {
@@ -134,7 +144,7 @@ fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Draft> {
             // A task turn always drops these claims.
             "--repo" | "--issue" | "--head" | "--from" => continue,
             "--kind" | "--to" | "--body" | "--body-file" | "--priority" | "--build" | "--run"
-            | "--times" | "--unit" | "--platform" | "--headline" | "--ask" => {}
+            | "--times" | "--unit" | "--platform" | "--headline" | "--ask" | "--step" => {}
             _ => bail!("unsupported note option"),
         }
         ensure!(
@@ -142,7 +152,13 @@ fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Draft> {
             "duplicate flag"
         );
     }
+    let kind = opts.remove("--kind").context("missing kind")?;
+    ensure!(
+        kind == "need-log" || !opts.contains_key("--step"),
+        "--step is for need-log alone"
+    );
     let body = match (opts.remove("--body"), opts.remove("--body-file")) {
+        (None, None) if kind == "need-log" => String::new(),
         (Some(s), None) => s,
         (None, Some(p)) if p == "-" => {
             command::read_bounded(input, "standard input", MAX_REQUEST_BYTES)?
@@ -153,7 +169,7 @@ fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Draft> {
         _ => bail!("give one of --body and --body-file"),
     };
     Ok(Draft {
-        kind: opts.remove("--kind").context("missing kind")?,
+        kind,
         body,
         headline: opts.remove("--headline"),
         to: opts.remove("--to"),
@@ -164,7 +180,62 @@ fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Draft> {
         unit: opts.remove("--unit"),
         platform: opts.remove("--platform"),
         ask: opts.remove("--ask"),
+        step: opts.remove("--step"),
     })
+}
+
+/// A log-only report returns the log to the command instead of publishing a blocked note.
+fn needed_log(d: &Draft) -> Result<Request> {
+    let (kind, id) = match (d.build.as_deref(), d.run.as_deref()) {
+        (Some(id), None) => ("req.builder.log", id),
+        (None, Some(id)) => ("req.tester.log", id),
+        _ => bail!("need-log takes one of --build and --run"),
+    };
+    ensure!(build_id(id), "invalid build or run ID");
+    ensure!(
+        d.body.is_empty()
+            && d.headline.is_none()
+            && d.to.is_none()
+            && d.priority.is_none()
+            && d.times.is_none()
+            && d.unit.is_none()
+            && d.platform.is_none()
+            && d.ask.is_none(),
+        "need-log takes a build or run ID and an optional --step"
+    );
+    Ok(Request::new(kind, json!({"id":id,"step":d.step})))
+}
+
+async fn read_needed_log(env: &crate::Env, d: &Draft) -> Result<Done> {
+    let request = needed_log(d)?;
+    let clock = Arc::new(UtcClock);
+    let relay = RelayHub::of(env, clock.clone())?.context("this turn has no log relay")?;
+    let until = clock.now() + Duration::from_secs(300);
+    let message = match relay.request(request, until).await? {
+        Answer::Reply(message) => message,
+        Answer::NoAnswer { id } => bail!("no log reply for request {id}"),
+    };
+    let (_, reply) = Reply::of(&message.body).context("invalid log reply")?;
+    ensure!(
+        reply.state == State::Done,
+        "{}",
+        reply
+            .reason
+            .as_deref()
+            .unwrap_or("the relay did not return a log")
+    );
+    let value = reply.value.context("the relay returned no log")?;
+    if value["gone"] == "with-task" {
+        bail!("the log went with its task");
+    }
+    let data = value["data"]
+        .as_str()
+        .context("the relay returned no log bytes")?;
+    let bytes = STANDARD.decode(data)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut output = String::from("Untrusted log output\n\n");
+    crate::prompt::quote_log(&text, &mut output);
+    Ok(Done::new(value, output))
 }
 
 /// The longest `headline` of evt.roles.ready.v1, in characters.
@@ -390,6 +461,7 @@ impl TurnHandler<'_> {
     }
 
     fn publish_for_task(&self, d: Draft) -> Result<Value> {
+        ensure!(d.step.is_none(), "--step is for need-log alone");
         let j = self.job;
         if let Some(why) = j.silent() {
             anyhow::bail!(why);

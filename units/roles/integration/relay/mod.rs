@@ -389,7 +389,7 @@ fn a_worker_reads_a_log_through_its_bridge() {
         let log = r#"{"ok":{"id":"req-1","state":"done","value":{"data":"b2sK"}}}"#;
         // The service refuses a run of another task, and its reason comes back whole.
         let foreign = r#"{"ok":{"id":"req-2","state":"refused","reason":"no run of your task"}}"#;
-        for kind in ["req.builder.log", "req.tester.log"] {
+        for (kind, target) in [("req.builder.log", "--build"), ("req.tester.log", "--run")] {
             for reply in [log, foreign] {
                 let sent = held.ask(send(kind));
                 let taken = held.taken();
@@ -399,6 +399,40 @@ fn a_worker_reads_a_log_through_its_bridge() {
                 assert_eq!(got, format!("{reply}\n"));
                 assert!(!got.contains(TOKEN) && !got.contains(&bridge));
             }
+
+            let env = held.env.lines().filter_map(|line| line.split_once('='));
+            let command = Command::new(program())
+                .args([
+                    "note",
+                    "send",
+                    "--kind",
+                    "need-log",
+                    target,
+                    "20261218-170511-b07e42",
+                    "--step",
+                    "unit",
+                ])
+                .env_clear()
+                .envs(env)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let taken = held.taken();
+            assert_eq!(
+                taken.1["send"],
+                json!({"kind":kind,"body":{"id":"20261218-170511-b07e42","step":"unit"}})
+            );
+            taken.answer(log);
+            let output = command.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("Untrusted log output\n\n    ok")
+            );
         }
     };
     let f = Fixture::implementor();
