@@ -1,4 +1,5 @@
 //! A repository with units, on the same rig as the single gates of its units.
+use super::super::super::queue_renew::{held_at, last_of};
 use super::*;
 use std::collections::BTreeSet;
 
@@ -270,30 +271,17 @@ async fn a_failed_unit_is_named_and_holds_the_train_until_its_member_is_dropped(
 }
 
 /// Drop the look as a crash would, right after it wrote this to the dispatch document.
-async fn cut(run: &Run, wrote: impl Fn(&Value) -> bool) -> Result<()> {
-    let point = format!("wrote:{KEY}");
-    let reached = async {
-        let mut write = run.hub.gate(&point);
-        loop {
-            write.reached().await;
-            if wrote(&saved(run).await?) {
-                return anyhow::Ok(());
-            }
-            let next = run.hub.gate(&point);
-            write.open();
-            write = next;
-        }
-    };
-    tokio::select! {
-        done = reached => done,
-        ended = run.lander.exercise_train("demo") => panic!("not cut: {ended:?}"),
-    }
+async fn cut(run: &Run, wrote: &str) {
+    let look = run.lander.exercise_train("demo");
+    tokio::pin!(look);
+    let is_saved = |hub: &MemoryHub| last_of(hub, KEY)[wrote].is_object();
+    held_at(&run.hub, look.as_mut(), &format!("wrote:{KEY}"), is_saved).await;
 }
 
 #[tokio::test]
 async fn a_restart_repeats_neither_a_send_nor_a_decision() -> Result<()> {
     let run = unit_train(3, Work::Silent).await?;
-    cut(&run, |doc| doc["train_sent"].is_object()).await?;
+    cut(&run, "train_sent").await;
     assert!(gates(&run.hub).is_empty());
     let before = saved(&run).await?;
     let run = run.restarted().await?;
@@ -308,7 +296,7 @@ async fn a_restart_repeats_neither_a_send_nor_a_decision() -> Result<()> {
 
     // The decision is saved and not pushed. The successor fences it and decides again.
     answer_jobs(&run, &jobs, &members[2].tree, Work::Pass).await?;
-    cut(&run, |doc| doc["attempt"].is_object()).await?;
+    cut(&run, "attempt").await;
     assert!(attempts(&run.fleet.rig.primary).is_empty());
     let main = &members[0].main;
     assert_eq!(run.fleet.on(MAIN).await?, *main);

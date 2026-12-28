@@ -3,6 +3,7 @@ use super::*;
 use crate::plan::Told;
 use crate::service::train::formation::tests::{gated, member};
 use hgl_ai_kit::{Place, hub::memory::MemoryHub};
+use std::slice::from_ref;
 
 const PLAN: &str = "[[step]]\nname='unit'\n";
 
@@ -273,6 +274,27 @@ async fn each_pair_is_sent_once_and_again_under_its_own_id_until_it_is_answered(
         assert_eq!(one.body, other.body);
     }
 
+    // Also with the root, whose own gate leaves out steps by path. So does each retry.
+    let units = ["bravo", plan::REPOSITORY];
+    let scene = Scene::of(&units).await?.unanswered(&[])?;
+    let sent = scene.waits().await.requests;
+    assert_eq!(sent.len(), scene.planned.len());
+    for (one, (_, other)) in sent.iter().zip(&scene.planned) {
+        assert_eq!((&one.id, &one.body), (&other.id, &other.body));
+    }
+    let late = Told::Late {
+        again: Time::UNIX_EPOCH,
+    };
+    let scene = scene.unanswered(&vec![late; sent.len()])?;
+    let retries = scene.waits().await.requests;
+    assert_eq!(retries.len(), sent.len());
+    for (retry, (_, first)) in retries.iter().zip(&scene.planned) {
+        let mut expected = first.body.clone();
+        assert_ne!(retry.body["id"], expected["id"]);
+        expected["id"] = retry.body["id"].clone();
+        assert_eq!(retry.body, expected);
+    }
+
     // The builder recorded the last one, and its reply was lost.
     let mut scene = Scene::new()
         .await?
@@ -351,6 +373,30 @@ async fn a_refused_reply_counts_only_while_the_gate_has_no_build_of_it() -> Resu
     let retry = scene.waits().await.requests;
     assert_eq!(retry.len(), 1);
     assert_ne!(retry[0].id, own.id);
+
+    // Nor is it while the reply is lost, whichever way that build ended. The same request
+    // gets the reply again, and then the retry goes out.
+    let reply = scene.asked.remove(own.id.as_ref().unwrap()).unwrap();
+    for (kind, v) in [("evt.builder.built", 2), ("evt.builder.not_run", 1)] {
+        let pair = &mut scene.pairs[0];
+        pair.built["env"]["kind"] = json!(kind);
+        pair.built["env"]["v"] = json!(v);
+        pair.built["body"]["reason"] = json!("no builder for this platform");
+        let waits = scene.waits().await;
+        assert_eq!(
+            (ids(&waits.requests), waits.why),
+            (ids(from_ref(&own)), None)
+        );
+    }
+    // An event whose build has no record says nothing of whose it was.
+    let id = scene.pairs[0].build["id"].take();
+    scene.pairs[0].build["id"] = json!("20261220-080000-ab0009");
+    let waits = scene.waits().await;
+    assert_eq!(ids(&waits.requests), ids(from_ref(&own)));
+    assert_eq!(waits.why, None);
+    scene.pairs[0].build["id"] = id;
+    scene.asked.insert(own.id.clone().unwrap(), reply);
+    assert_eq!(ids(&scene.waits().await.requests), ids(&retry));
     Ok(())
 }
 
