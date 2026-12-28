@@ -60,6 +60,11 @@
               },
               "soft": {
                 "pattern": "^\\s*[0-9]+[smhd]?\\s*$"
+              },
+              "hard_at_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Optional hard time deadline in whole milliseconds, rounded down, in the launching host's monotonic clock domain: CLOCK_MONOTONIC on Linux and CLOCK_UPTIME_RAW on macOS. Cap adds the hard time limit to its supervision start at command launch, before polling for soft limits. Admission, warning delivery, and TERM grace do not contribute. Compare only with the same clock on the same host and boot (and clock namespace, where applicable). A reader must require a proposed follow-up deadline to be strictly earlier. Older producers or runs without an available hard deadline can omit the field; absence supplies no authoritative deadline."
               }
             },
             "description": "soft is a DUR."
