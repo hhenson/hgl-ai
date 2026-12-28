@@ -135,6 +135,7 @@ pub async fn run(f: &dyn Fixture) {
     Box::pin(saved_reply_targets_outlive_their_requests(f)).await;
     Box::pin(keeps_request_intake(f)).await;
     Box::pin(requests_by_host(f)).await;
+    Box::pin(leaves_shared_requests_to_the_others(f)).await;
     Box::pin(moves_a_request_from_a_host_that_is_away(f)).await;
     Box::pin(answers_what_it_did_when_given_again_late(f)).await;
     a_request_with_no_answer_is_asked_again(f).await;
@@ -1648,6 +1649,47 @@ pub async fn requests_by_host(f: &dyn Fixture) {
         );
     }
     a.stop().await.unwrap();
+    b.stop().await.unwrap();
+    c.stop().await.unwrap();
+}
+
+/// C takes only what names it. A shared request is there first and C passes it by, also
+/// where C is the only one up. B then takes it from the hub as a first delivery.
+pub async fn leaves_shared_requests_to_the_others(f: &dyn Fixture) {
+    let single = f.connect("answerer").await;
+    assert!(matches!(
+        single.addressed_requests("answerer").await,
+        Err(HubError::Invalid(_))
+    ));
+    let asker = f.connect("asker").await;
+    let until = f.clock().now() + chrono::Duration::seconds(30);
+    let mut c = Service::new("per-host", "v1", f.connect("per-host.host-c").await)
+        .boot(f.clock().now(), Some("Machine-Name"))
+        .started(f.clock().now())
+        .addressed_only()
+        .start(Worker)
+        .await
+        .unwrap();
+    let work = |id: &str| Draft::new("req.per-host.work.item", json!({})).id(id);
+    let shared = asker.request(work("left-shared"), until);
+    tokio::pin!(shared);
+    for named in [
+        Draft::new("req.per-host.health", json!({})).id("left-health"),
+        work("left-named"),
+    ] {
+        let answer = tokio::select! {
+            biased;
+            r = &mut shared => panic!("taken by one that takes no shared request: {r:?}"),
+            r = asker.request(named.host("host-c"), until) => reply(r),
+        };
+        assert_eq!(answer.env.sender, "per-host.host-c");
+        assert_eq!(answer.body["state"], "done");
+    }
+    let b = start_worker(f, "per-host.host-b").await;
+    assert_eq!(reply(shared.await).env.sender, "per-host.host-b");
+    let did = c.wait(|s| s.settled.len() == 2).await;
+    assert_eq!(did.answered, ["left-health", "left-named"]);
+    assert!(did.passed.is_empty() && did.deferred.is_empty(), "{did:?}");
     b.stop().await.unwrap();
     c.stop().await.unwrap();
 }

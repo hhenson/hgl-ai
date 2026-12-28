@@ -868,6 +868,13 @@ impl Draft {
 /// request name after the routing tokens, including any further dots.
 pub(crate) const HOST_PREFIX: &str = "_req";
 
+/// The host of an identity that takes only what is addressed to it.
+pub(crate) fn needs_host(host: Option<&str>) -> Result<&str> {
+    host.ok_or_else(|| {
+        HubError::Invalid("only a per-host identity can take addressed requests alone".into())
+    })
+}
+
 pub(crate) fn host_subject(kind: &str, host: &str, passed: bool) -> String {
     let mut parts = kind.splitn(3, '.').skip(1);
     let unit = parts.next().unwrap_or_default();
@@ -1155,6 +1162,14 @@ pub trait Hub: Send + Sync {
 
     /// Take the shared requests and those for this instance. A single identity takes all.
     async fn requests(&self, unit: &str) -> Result<Deliveries>;
+
+    /// Take only the requests for this instance, named or passed. The shared ones are
+    /// never delivered here. A single identity is refused, as no request names it.
+    async fn addressed_requests(&self, _unit: &str) -> Result<Deliveries> {
+        Err(HubError::Invalid(
+            "taking only addressed requests is unsupported".into(),
+        ))
+    }
 
     /// Give an unaddressed request to one instance of this same unit, once for
     /// its kind and id, and again where the kit moved it from an instance that is away.

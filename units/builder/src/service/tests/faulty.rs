@@ -123,6 +123,9 @@ impl Hub for Faulty {
     async fn requests(&self, unit: &str) -> Result<Deliveries> {
         self.hub.requests(unit).await
     }
+    async fn addressed_requests(&self, unit: &str) -> Result<Deliveries> {
+        self.hub.addressed_requests(unit).await
+    }
     async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
         self.hub.pass(request, host).await
     }

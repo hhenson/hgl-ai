@@ -12,6 +12,7 @@ pub(super) use crate::examples;
 mod gone;
 mod placement;
 mod repository;
+mod windows;
 
 const RECIPE: &str = "repo='demo'\nunit='demo'\n[[step]]\nname='lint'\nrun='true'\n";
 const LINUX: &str = "host-a";
