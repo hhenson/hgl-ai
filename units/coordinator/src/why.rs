@@ -2,7 +2,7 @@
 //! `route list` and `route show`: a task's decisions as they were published.
 //! It reads and never writes. Rules, tasks and seats are not read, so nothing
 //! here can judge a decision again.
-use crate::{Task, redact::line, timeline};
+use crate::{Task, Tuning, redact::line, timeline};
 use anyhow::{Context, Result, bail, ensure};
 use futures::StreamExt;
 use hgl_ai_kit::{
@@ -262,10 +262,40 @@ async fn blocked(hub: &dyn Hub, task: &Task) -> Result<Value> {
     Ok(value)
 }
 
-/// The result, and a line for each decision that it could not show. It asks for
-/// this many EVT places at once.
-pub async fn why(hub: &dyn Hub, task: &Task, reads: usize) -> Result<(Done, Vec<String>)> {
-    let Record { decisions, beside } = record(hub, task, reads).await?;
+/// Read the builder's applied choices, including a later takeover. The host
+/// and reason must come from one revision. A recommendation may never run.
+async fn ready_placements(hub: &dyn Hub, task: &Task, reads: usize) -> Result<Vec<Value>> {
+    const BUILDS: &str = "doc.builder.build.";
+    let keys = hub.doc_keys(BUILDS).await?;
+    let mut builds = futures::stream::iter(keys)
+        .map(|key| async move { hub.doc_get(&key).await })
+        .buffered(reads);
+    let mut rows = Vec::new();
+    while let Some(read) = builds.next().await {
+        let Some(doc) = read? else { continue };
+        let b = &doc.value;
+        let about = &b["asked"]["request"]["env"]["about"];
+        if b["purpose"] != "ready"
+            || b["repo"] != task.repo
+            || about["repo"] != task.repo
+            || about["issue"] != task.issue
+            || b.get("ready_placement").is_none()
+            || !crate::schema::accepts_at("summary.v1", "#/properties/id", &b["id"])
+            || doc.name.strip_prefix(BUILDS) != b["id"].as_str()
+        {
+            continue;
+        }
+        let row = json!({"build":b["id"], "host":b["host"], "reason":b["ready_placement"]});
+        if crate::schema::accepts("ready-placement-answer.v1", &row) {
+            rows.push(row);
+        }
+    }
+    Ok(rows)
+}
+
+/// The result, and a line for each decision that it could not show.
+pub async fn why(hub: &dyn Hub, task: &Task, tuning: &Tuning) -> Result<(Done, Vec<String>)> {
+    let Record { decisions, beside } = record(hub, task, tuning.history_reads).await?;
     let blocked = blocked(hub, task).await?;
     let mut out = format!(
         "{}#{}: {} decision(s)\n",
@@ -294,6 +324,19 @@ pub async fn why(hub: &dyn Hub, task: &Task, reads: usize) -> Result<(Done, Vec<
     let decisions: Vec<Value> = decisions.values().map(|m| shown(task, m)).collect();
     // No task is taken from a seat in v3: doc.bridge.seat.v2 replaced the
     // document that held a release, and has none.
-    let value = json!({"task":task,"decisions":decisions,"taken":[],"blocked":blocked});
+    let mut value = json!({"task":task,"decisions":decisions,"taken":[],"blocked":blocked});
+    let placements = ready_placements(hub, task, tuning.document_reads).await?;
+    if !placements.is_empty() {
+        for row in &placements {
+            writeln!(
+                out,
+                "Ready {} on {} ({})",
+                text(&row["build"]),
+                text(&row["host"]),
+                line(text(&row["reason"]))
+            )?;
+        }
+        value["ready_placements"] = Value::Array(placements);
+    }
     Ok((Done::new(value, out), beside))
 }

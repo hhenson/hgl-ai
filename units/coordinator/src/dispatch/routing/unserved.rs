@@ -21,6 +21,9 @@ pub(in crate::dispatch) struct HandBack {
     trigger: u64,
     /// The refused Ready's EVT place.
     ready: u64,
+    /// The EVT that this place is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ready_in: Option<Origin>,
     head: String,
     pr: Option<u64>,
     /// The implementor or the controller. None if the rules name no controller.
@@ -36,7 +39,7 @@ fn id(task: &Task, trigger: u64) -> String {
 impl HandBack {
     fn new(
         task: &Task,
-        (trigger, ready): (u64, u64),
+        (trigger, ready): (u64, At),
         r: &Unserved,
         (to, again): (Option<Seat>, bool),
         tuning: &Tuning,
@@ -50,8 +53,8 @@ impl HandBack {
         let item = Item {
             seq: trigger,
             head: format!(
-                "\nThe forge adaptor refused the Ready at EVT {ready}, cause {} (EVT {trigger}):\n",
-                r.cause
+                "\nThe forge adaptor refused the Ready at EVT {}, cause {} (EVT {trigger}):\n",
+                ready.seq, r.cause
             ),
             parts,
         };
@@ -80,13 +83,33 @@ impl HandBack {
         let reason = format!("the forge refused the Ready, {}{who}: {}", r.cause, r.line);
         Self {
             trigger,
-            ready,
+            ready: ready.seq,
+            ready_in: ready.origin,
             head: r.head.clone(),
             pr: r.pr,
             to,
             reason: single_line(&reason, tuning.escalation_bytes),
             text: fit(title, &[item], room),
         }
+    }
+
+    fn ready(&self) -> At {
+        At {
+            seq: self.ready,
+            origin: self.ready_in,
+        }
+    }
+
+    /// Find the EVT of its Ready if an earlier version saved it without.
+    pub(in crate::dispatch) async fn date(
+        &mut self,
+        hub: &dyn Hub,
+        history: &History,
+    ) -> Result<()> {
+        if self.ready_in.is_none() {
+            self.ready_in = history.ready_origin(hub, &self.head, self.ready).await?;
+        }
+        Ok(())
     }
 
     fn worker(&self) -> Option<&Seat> {
@@ -238,7 +261,7 @@ impl Handling<'_> {
                 if !own || head != Some(&r.head) {
                     return Ok(Some("refusal of another task's or head's Ready"));
                 }
-                ready.place.seq
+                At::read(hub, &ready).await?
             }
             // EVT has dropped it. The row still knows the head of the newest.
             None => match newest {
@@ -247,7 +270,7 @@ impl Handling<'_> {
             },
         };
         if j.row.closing.stale(at, &Fact::Other)
-            || newest.is_some_and(|(newest, _)| newest > at)
+            || newest.is_some_and(|(newest, _)| newest.newer(&at))
             || j.row.unserved.iter().any(|h| h.trigger == trigger)
             || hub.fetch(&id(&task, trigger)).await?.is_some()
         {
@@ -274,7 +297,7 @@ impl Handling<'_> {
         let to = (to, again);
         let back = HandBack::new(&task, (trigger, at), r, to, &self.tuning.get());
         j.row.refused_ready = Some(RefusedReady {
-            at,
+            at: at.seq,
             to_worker,
             head: r.head.clone(),
             cause: r.cause.clone(),
@@ -296,7 +319,8 @@ impl Handling<'_> {
         let mut at = 0;
         while let Some(back) = j.row.unserved.get(at).cloned() {
             let newest = j.row.review.newest_ready();
-            let current = !j.row.work.ended && newest.is_none_or(|(at, _)| at <= back.ready);
+            let current =
+                !j.row.work.ended && newest.is_none_or(|(at, _)| !at.newer(&back.ready()));
             let held = self.landing.followed(&j.row.task.repo) || j.row.held;
             match self.hand(hub, j, &back, current, held).await? {
                 Handed::Unsure => {

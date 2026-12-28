@@ -1,4 +1,4 @@
-//! One turn of the controller, from the coordinator's escalation to its end, through the
+//! Turns of the controller and triage seats, from a coordinator's note to their end, through the
 //! real bridge, roles, cap, state and rules (hgl-ai#3676). README.md says what is real,
 //! what is played and why this is in no unit's suite. `run.sh` starts it.
 use futures::StreamExt;
@@ -22,6 +22,7 @@ const HOST: &str = "host-a";
 const ACCOUNT: &str = "claude-a";
 const MODEL: &str = "claude-opus-5-5";
 const SEAT: &str = include_str!("controller/seat-claude.sh");
+const TRIAGE_LOGIN: &str = "{\"fixture\":\"triage login\"}\n";
 /// The units whose commands or programs a turn uses, each as install stages it, and the
 /// name that its build gives the program.
 const STAGED: [(&str, &str); 4] = [
@@ -74,11 +75,11 @@ struct Place {
 }
 
 impl Place {
-    fn new(root: &Path) -> Self {
+    fn new(root: &Path, binding: &str) -> Self {
         let root = root.canonicalize().unwrap();
         Self {
             home: root.join("home"),
-            session: root.join("login/sessions/controller-demo-12.1"),
+            session: root.join("login/sessions").join(binding),
             root,
         }
     }
@@ -128,6 +129,61 @@ impl Place {
             path(tree.join("units/roles/bin/hgl-ai-roles")),
         );
         put(&self.root.join("bridge/roles"), &roles, 0o755);
+    }
+
+    fn prepare_triage(&self) {
+        // Cap must grant the login file outside the turn's writable session.
+        let login = self.root.join("login/.credentials.json");
+        put(&login, TRIAGE_LOGIN, 0o600);
+        fs::create_dir_all(&self.session).unwrap();
+        std::os::unix::fs::symlink(login, self.session.join(".credentials.json")).unwrap();
+
+        // Roles fetches main from the origin of the shared clone before launching the seat.
+        let clones = self.root.join("work/clones");
+        fs::create_dir_all(&clones).unwrap();
+        let origin = self.root.join("origin");
+        fs::create_dir(&origin).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(dir)
+                .env_clear()
+                .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+                .env("HOME", &self.home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&origin, &["init", "--quiet", "--initial-branch=main"]);
+        git(
+            &origin,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "Fixture main",
+            ],
+        );
+        git(
+            &clones,
+            &[
+                "clone",
+                "--quiet",
+                "--bare",
+                origin.to_str().unwrap(),
+                "demo",
+            ],
+        );
     }
 
     /// The host file and the key of a service, and the service with nothing of this
@@ -249,8 +305,17 @@ fn about(example: &Value) -> About {
 
 #[tokio::test]
 async fn a_controller_s_turn_reads_the_status_and_changes_a_rule() {
+    rehearse("controller", "controller-demo-12.1").await;
+}
+
+#[tokio::test]
+async fn a_triage_turn_reads_its_login_and_ends_cleanly() {
+    rehearse("triage", "triage.1").await;
+}
+
+async fn rehearse(role: &str, binding: &str) {
     let dir = tempfile::tempdir().unwrap();
-    let place = Place::new(dir.path());
+    let place = Place::new(dir.path(), binding);
     let mut logs = Logs(place.root.clone(), false);
     place.install();
 
@@ -283,6 +348,9 @@ async fn a_controller_s_turn_reads_the_status_and_changes_a_rule() {
         user()
     );
     fs::create_dir(place.root.join("work")).unwrap();
+    if role == "triage" {
+        place.prepare_triage();
+    }
     let mut bridge = place.serve(
         "bridge",
         &built("bridge", "hgl-ai-bridge"),
@@ -303,7 +371,7 @@ async fn a_controller_s_turn_reads_the_status_and_changes_a_rule() {
             ),
             (
                 "seat",
-                json!([{"name": "controller", "role": "controller", "model": MODEL,
+                json!([{"name": role, "role": role, "model": MODEL,
                     "account": ACCOUNT}]),
             ),
             ("tasks_in_hand", json!(3)),
@@ -311,6 +379,11 @@ async fn a_controller_s_turn_reads_the_status_and_changes_a_rule() {
             let body = json!({"key": key, "value": value, "by": "lead", "reason": "set up"});
             let reply = ask(&operator, "req.rules.set", body).await;
             assert_eq!(reply["state"], "done", "{key}: {reply}");
+        }
+
+        if role == "triage" {
+            triage(&place, &connect("coordinator").await, &mut events).await;
+            return;
         }
 
         // The task, and the coordinator's escalation of it.
@@ -422,6 +495,27 @@ async fn a_controller_s_turn_reads_the_status_and_changes_a_rule() {
         ended = state.wait() => panic!("state ended: {ended:?}"),
     }
     let _ = bridge.start_kill();
+}
+
+async fn triage(place: &Place, coordinator: &NatsHub, events: &mut Events) {
+    let mut note = example!("roles/note.triage.v1.examples/ok/daily.json");
+    let id = note["env"]["id"].as_str().unwrap().to_owned();
+    let draft = Draft::new("note.triage", note["body"].take())
+        .id(&id)
+        .about(about(&note));
+    coordinator.send_note("triage", draft).await.unwrap();
+
+    let seat = json!({"kind": "control", "name": "triage"});
+    let ended = events
+        .until("evt.bridge.turn", |body| {
+            body["seat"] == seat && body["phase"] != "started"
+        })
+        .await;
+    assert_eq!(ended.body["outcome"], "clean", "{}", ended.body);
+    assert_eq!(ended.body["phase"], "ended");
+    assert_eq!(ended.body["role"], "triage");
+    assert_eq!(ended.body["notes"][0]["id"], *id);
+    assert_eq!(place.said("login.out"), TRIAGE_LOGIN);
 }
 
 /// The run looked for the hub's credential and for the bridge's token. Nothing here

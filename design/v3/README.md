@@ -149,6 +149,10 @@ On 2026-12-18 the owner added four points to the proposal. The words are on hgl-
 | 3 | Debugging and testing are skills. Debugging is a seat over a debug tree, and testing by a seat is probably the same. | The [roles](3-contracts.md#roles) card. Workflows [9](4-workflows.md#9-a-custom-test) and [10](4-workflows.md#10-a-debug). |
 | 4 | As for the landing, each component's data needs corrective tooling for what would stall the work: a way out that overrides a constraint, rewrites an envelope or bypasses a control. These belong to the operator, under the owner's direction. | [The way out](3-contracts.md#the-way-out) and the **Way out** row of each card. [Workflow 11](4-workflows.md#11-a-way-out). Rule V12. |
 
+Point 2 now has one exception (hgl-ai#6517). An implementor may build and test its
+change with Cargo in its turn ([roles](3-contracts.md#roles)). The builder and tester
+still supply the proof for Ready and landing.
+
 Where the words left room, v3 reads them as follows. The owner agreed all twelve on
 2026-12-18. They had been put as a to l. Of readings 1 to 8 the owner said: "a-h look
 good". Then, with readings 9 to 12 added: "accept a-l". The owner approved the

@@ -113,6 +113,11 @@ impl Origin {
         self.taken.is_none_or(|at| at < created)
     }
 
+    /// Whether its EVT was there at this time.
+    pub fn since(&self, at: Time) -> bool {
+        self.created.is_some_and(|created| at >= created)
+    }
+
     /// Whether both are known to be of one EVT.
     pub fn same_evt(&self, other: &Self) -> bool {
         self.created.is_some() && self.created == other.created
@@ -150,6 +155,14 @@ pub(crate) struct At {
 }
 
 impl At {
+    /// The place of this event.
+    pub async fn read(hub: &dyn Hub, m: &Message) -> Result<Self> {
+        Ok(Self {
+            seq: m.place.seq,
+            origin: Some(Origin::read(hub, m).await?),
+        })
+    }
+
     /// The order by origin alone.
     pub fn origins(&self, other: &Self) -> Ordering {
         match (&self.origin, &other.origin) {
@@ -179,6 +192,13 @@ impl At {
     pub fn or_newer(self, other: Self) -> Self {
         if other.newer(&self) { other } else { self }
     }
+}
+
+/// A part of an ID that no other one has, for what is saved before it goes out.
+/// The place of an event alone does not do: an EVT that is made again gives it to
+/// another, and what an ID stands for can outlive that.
+pub(crate) fn unique() -> String {
+    hgl_ai_kit::hub::new_id()[..16].to_owned()
 }
 
 /// These in the order of their places, across an EVT that was remade. Those of

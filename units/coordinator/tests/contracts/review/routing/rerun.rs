@@ -186,6 +186,47 @@ pub(super) fn runs(work: &Work, n: usize) -> Reply {
 }
 
 #[tokio::test]
+async fn a_fenced_ready_test_is_left_for_the_builder_to_replace() {
+    let work = Work { test: true };
+    let (p, unit, ctx, a) = answered(&work, runs(&work, 1)).await;
+    let mut run = example("tester/doc.tester.run.v2.examples/ok/ready-fenced-after-absence.json");
+    let m = work
+        .ends(&p, 0, |m| {
+            m.body["status"] = json!("not-run");
+            m.body["kind"] = json!("release");
+            m.body["build"] = run["build"].clone();
+            m.body.as_object_mut().unwrap().remove("not_run_cause");
+        })
+        .await;
+    run["id"] = m.body["id"].clone();
+    run["head"] = m.body["head"].clone();
+    run["asked"]["event"]["ask"] = json!("ask-1");
+    run["asked"]["event"]["notify_parts"] = worker().unwrap();
+    run["notify_parts"] = worker().unwrap();
+    p.connect(&p.identity("tester"))
+        .doc_create(&format!("doc.tester.run.{}", work.id(0)), run)
+        .await
+        .unwrap();
+    play(&ctx, &m).await;
+    after(&p, &ctx, 60, false).await;
+    assert!(work.asked(&p).is_empty());
+    // A later build's own retry survives a delayed copy of this fence.
+    let newer = work.ends(&p, 1, |_| ()).await;
+    play(&ctx, &newer).await;
+    let mut late = m;
+    late.env.id = "late-fence".into();
+    inject(&p, &mut late);
+    play(&ctx, &late).await;
+    after(&p, &ctx, 60, false).await;
+    let retries = work.asked(&p);
+    assert_eq!(retries.len(), 1);
+    assert_eq!(retries[0].body["id"], work.id(1));
+    assert!(told(&p).is_empty());
+    assert!(a.findings().is_empty(), "{:?}", a.findings());
+    assert_eq!(p.refused_reads(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
 async fn each_target_is_asked_again_with_no_hand_step() {
     for work in WORKS {
         let (mut p, unit, ctx, a) = answered(&work, runs(&work, 1)).await;

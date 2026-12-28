@@ -435,9 +435,9 @@ hub host, in the install unit's one reviewed script.
   one stack, never both. The services that serve no seat can run for both stacks on one
   host, as on the hub host in the pilot: each speaks only to its own hub.
 - **The skills.** v2 installs its skill as `hgl-ai` in each vendor's directory of the seat
-  user's home (`crates/install/src/skill.rs`), and v3's skills say other things: no agent
-  builds or tests in its turn. Every seat of a host reads that one directory. So the seats
-  of a host change stack together. v3's skills are written there when v3's bridge starts
+  user's home (`crates/install/src/skill.rs`). In v3 only the implementor may build and
+  test its change with Cargo in its turn. All seats on a host read the same directory
+  and change stack together. v3's skills are written there when v3's bridge starts
   on the host, and v2's are written back on a return. A v3 service that serves no seat
   writes none: on the hub host in the pilot v2's seats keep v2's skills. The pilot's host
   is no host of both stacks: it leaves v2 completely before v3 is installed on it, both in

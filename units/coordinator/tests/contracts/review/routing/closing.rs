@@ -290,18 +290,19 @@ async fn the_operators_end_supersedes_only_decisions_on_record() {
     let first = service().handle(&ctx, &shut).await;
     assert!(matches!(first, Handled::Stuck(_)), "{first:?}");
     assert_eq!(one(&ctx).await.trigger, 21);
-    let place = |id: &str| {
-        let mut said = all(&p, "evt.coordinator.decision").into_iter();
-        said.find(|m| m.env.id == id).map(|m| m.place.seq)
+    let owed = |p: &Player| {
+        let mut said = all(p, "evt.coordinator.decision").into_iter();
+        said.find(|m| m.env.id.starts_with("inputs-21-"))
     };
-    assert_eq!(place("inputs-21"), None);
+    assert!(owed(&p).is_none());
 
     crate::step::set_aside(close_by_word(&ctx, "ov-1").await);
     assert!(ended(&ctx).await);
     let said = all(&p, "evt.coordinator.decision");
-    let end = said.iter().find(|m| m.body["supersedes"] == "inputs-21");
+    let owed = owed(&p).expect("the review decision is on record");
+    let end = said.iter().find(|m| m.body["supersedes"] == owed.env.id);
     let end = end.expect("the end replaces the review decision");
-    let owed = place("inputs-21").expect("the review decision is on record");
+    let owed = owed.place.seq;
     assert!(owed < end.place.seq);
     // The event given again adds nothing.
     play(&ctx, &shut).await;
@@ -793,6 +794,8 @@ async fn refused_clear(paused: bool, retry: Retry) {
         }
     }
 
+    // A rules revision makes the refused choice eligible again.
+    capacity(&p, 2).await;
     let room = event("rules/evt.rules.changed.v1.examples/ok/set", 26);
     play(&ctx, &room).await;
     assert_eq!(binds(), 3);

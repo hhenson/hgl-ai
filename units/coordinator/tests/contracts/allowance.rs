@@ -392,6 +392,38 @@ async fn logins_that_are_signed_out_get_no_worker_until_they_are_signed_in() {
 }
 
 #[tokio::test]
+async fn a_newer_observation_does_not_consume_an_interrupted_sign_in() {
+    let (p, unit, ctx, m) = setup().await;
+    roomy(&p, 1).await;
+    revise(&p, "rules", "doc.rules.rules", |rules| {
+        rules["mix"][0]["models"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        rules["mix"][0]["models"][0]["accounts"] = json!(["claude-a"]);
+    })
+    .await;
+    let signed_out = read_login(10, "host-a", "claude-a", false);
+    assert_eq!(dispatch().handle(&ctx, &signed_out).await, Handled::Done);
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    let answering = p.answer_requests(&unit).await;
+
+    let signed_in = read_login(20, "host-a", "claude-a", true);
+    p.hub.cut("doc.coordinator.pool", 0);
+    assert!(matches!(
+        dispatch().handle(&ctx, &signed_in).await,
+        Handled::Stuck(_)
+    ));
+    let observed = read_login(30, "host-a", "claude-a", true);
+    assert_eq!(dispatch().handle(&ctx, &observed).await, Handled::Done);
+    assert!(assigned(&p).is_empty());
+
+    assert_eq!(dispatch().handle(&ctx, &signed_in).await, Handled::Done);
+    assert_eq!(assigned(&p), [2385]);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
 async fn a_login_of_another_host_that_is_signed_out_changes_nothing() {
     let (p, unit, ctx, m) = setup().await;
     roomy(&p, 1).await;

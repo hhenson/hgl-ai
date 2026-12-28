@@ -39,12 +39,17 @@ pub(crate) struct Admission {
     pub staged: Staged,
     /// Earlier PRs in this train that touched a path of this member.
     pub overlaps: Vec<u64>,
+    /// For v4, the member's own gate followed by the other targets of a wide gate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<GateUnit>,
 }
 
 /// Once recorded, this prefix owns the gate even as the queue grows.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TrainGate {
     pub members: Vec<Admission>,
+    /// Repository-only trains keep their original wire shape and request digest.
+    /// Empty for unit trains, whose targets belong to each admission.
     pub platforms: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search: Option<Search>,
@@ -134,7 +139,7 @@ impl TrainGate {
         };
         let mut seen = BTreeSet::new();
         let sound = !gate.members.is_empty()
-            && !gate.platforms.is_empty()
+            && gate.targets().is_ok()
             && gate.search.as_ref().is_none_or(|s| {
                 s.bad <= gate.members.len()
                     && s.good.saturating_add(1) < s.bad
@@ -161,6 +166,9 @@ impl TrainGate {
 /// if the last PR (which routed the job) is withdrawn or the reply is lost.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TrainJob {
+    /// Only legacy repository jobs omit the unit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
     pub build: String,
     pub platform: String,
     pub until: Time,
@@ -630,6 +638,22 @@ pub enum Ended {
     Landed(Merged),
     /// An operator set its attempt aside.
     SetAside,
+}
+
+/// The nonce of an attempt of this override. The mark commit has it, so the forge itself says
+/// whose landing it is once the saved attempt is lost (hgl-ai#5283). It is as long as any other
+/// nonce, since the command past an attempt has it and stays whole ([Record::stuck]).
+fn override_nonce(request: &str) -> String {
+    format!("{}-{}", &hub::new_id()[..15], request_digest(request))
+}
+
+fn request_digest(request: &str) -> String {
+    attempt::digest(request.as_bytes())[..16].into()
+}
+
+/// The [request_digest] in this nonce. One from before it was there has none.
+fn nonce_request(nonce: &str) -> Option<&str> {
+    nonce.split_once('-').map(|(_, request)| request)
 }
 
 /// What an override landed.
@@ -2028,19 +2052,24 @@ impl Journal {
                 .as_str()
                 .context("missing train build ID")?;
             let platform = crate::builds::platform(&request.body);
+            let unit = request.body["unit"]
+                .as_str()
+                .context("missing train unit")?;
             ensure!(
-                gate.platforms.contains(&platform),
-                "unexpected train platform"
+                gate.unit_train() || unit == crate::plan::REPOSITORY,
+                "unexpected train unit"
             );
             kept.train_jobs.insert(
                 id.clone(),
                 TrainJob {
+                    unit: gate.unit_train().then(|| unit.to_owned()),
                     build: build.into(),
                     platform,
                     until,
                 },
             );
         }
+        gate.check_jobs(&kept.train_jobs)?;
         self.save(kept).await
     }
 
@@ -2725,12 +2754,13 @@ impl Journal {
         ensure!(receiver == primary, OTHER_PRIMARY);
         self.follows(remote, &primary).await?;
         self.unspent(&staged, &mark, &primary)?;
+        let nonce = override_nonce(&ask.request);
         let record = Record {
             ask,
             staged,
             primary,
             mark,
-            nonce: hub::new_id(),
+            nonce,
             unit: GateUnit {
                 unit: crate::plan::REPOSITORY.into(),
                 platforms: Vec::new(),

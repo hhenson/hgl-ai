@@ -787,7 +787,7 @@ impl Lane {
     pub(crate) fn standby_return(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.figures().standby_return_seconds.into())
     }
-    fn artifact_wait(&self) -> chrono::Duration {
+    pub(crate) fn artifact_wait(&self) -> chrono::Duration {
         chrono::Duration::seconds(self.figures().artifact_wait_seconds.into())
     }
     /// What the builder's contract has against `record`.
@@ -844,6 +844,13 @@ impl Lane {
 
     /// A build's own test recipe alone, without the pack around it.
     pub async fn recipe(&self, h: &dyn Hub, b: &Value) -> Result<Recipe> {
+        Ok(self.read_recipe(h, b).await?.0)
+    }
+    /// The `recipe_rev` that a run of the build `b` will have.
+    pub(crate) async fn recipe_rev(&self, h: &dyn Hub, b: &Value) -> Result<u64> {
+        Ok(self.read_recipe(h, b).await?.1)
+    }
+    async fn read_recipe(&self, h: &dyn Hub, b: &Value) -> Result<(Recipe, u64)> {
         let mut text = Vec::new();
         let mut expected = None;
         let mut pieces = Pieces {
@@ -882,7 +889,7 @@ impl Lane {
                 let recipe = Recipe::parse(std::str::from_utf8(&text)?)?;
                 check_owner(&recipe, b)?;
                 // Nightly selection reads metadata. Prepare validates the execution host.
-                return Ok(recipe);
+                return Ok((recipe, digest(&text)));
             }
         }
     }
@@ -1329,6 +1336,24 @@ impl Lane {
     }
 }
 
+/// How many passed runs outside a task keep their output.
+const KEPT: usize = 100;
+/// In a run's directory: its result is sent, so its output can age out.
+const PUBLISHED: &str = "published";
+
+/// Whether a run outside a task has output here that cannot age out yet.
+pub(crate) fn unmarked(root: &Path, id: &str) -> bool {
+    let dir = root.join("logs").join(id);
+    check_build_id(id).is_ok() && dir.is_dir() && !dir.join(PUBLISHED).is_file()
+}
+
+/// Let the output of a published pass outside a task age out.
+pub(crate) fn age_out(root: &Path, id: &str) -> std::io::Result<()> {
+    fs::write(root.join("logs").join(id).join(PUBLISHED), b"")?;
+    prune_logs(root, KEPT);
+    Ok(())
+}
+
 /// Ends the name of a run's directory that is being removed.
 const PRUNED: &str = ".pruned";
 
@@ -1348,7 +1373,7 @@ pub fn prune_logs(root: &Path, keep: usize) {
         if !e.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        if is_run(name) && path.join("published").is_file() {
+        if is_run(name) && path.join(PUBLISHED).is_file() {
             dirs.push(path);
         } else if name.strip_suffix(PRUNED).is_some_and(is_run) {
             remove_pruned(&path);

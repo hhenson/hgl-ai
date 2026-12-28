@@ -61,6 +61,7 @@ impl Train {
             after: judged.after,
             staged,
             overlaps,
+            targets: Vec::new(),
         })
     }
 

@@ -2,7 +2,7 @@
 //! message (#4861). A document is parsed when it changes. What is closed is kept
 //! apart, so no step walks it.
 use super::*;
-use hgl_ai_kit::{Doc, Held, HeldDocs, Seat};
+use hgl_ai_kit::{Doc, Held, HeldDocs, Seat, Time};
 use std::sync::Arc;
 
 /// What is kept of the documents under one prefix.
@@ -267,7 +267,8 @@ pub(super) struct Open {
     pub repo: String,
     pub number: u64,
     pub task: Option<Task>,
-    pub folded: Option<u64>,
+    /// The place that state folded it through, and when it wrote that.
+    pub folded: Option<(u64, Time)>,
 }
 
 /// State's open pull requests.
@@ -279,9 +280,10 @@ impl Shape for Pulls {
 
     fn change(&mut self, key: &str, _: Option<&Doc>, new: Option<&Arc<Doc>>) -> Result<()> {
         self.0.remove(key);
-        let Some(pr) = new.map(|new| &new.value) else {
+        let Some(new) = new else {
             return Ok(());
         };
+        let pr = &new.value;
         if pr["closed"] == true || pr.get("landed").is_some() {
             return Ok(());
         }
@@ -289,7 +291,7 @@ impl Shape for Pulls {
             repo: pr["repo"].as_str().context("missing repo")?.into(),
             number: pr["number"].as_u64().context("missing PR")?,
             task: pr.get("task").map(Task::deserialize).transpose()?,
-            folded: pr["folded"]["place"].as_u64(),
+            folded: pr["folded"]["place"].as_u64().map(|at| (at, new.created)),
         };
         self.0.insert(key.into(), open);
         Ok(())

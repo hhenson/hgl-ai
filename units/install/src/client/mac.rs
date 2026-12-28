@@ -1157,6 +1157,21 @@ pub(super) mod home {
         pub fn open(&self) -> Result<Host> {
             Host::open_at(self.path.clone(), true)
         }
+
+        /// The bootstrap's `launch-builder` of a build home, and the Git directory that it
+        /// names. The directory is still empty.
+        pub fn git_tools(&self) -> Result<PathBuf> {
+            let parent = self.path.parent().context("parent")?;
+            let git = parent.join("git-tools");
+            fs::create_dir_all(&git)?;
+            let launcher = format!(
+                "#!/bin/sh -p\nservice_path={}:{}:{SYSTEM_PATH}\n",
+                self.path.join("toolchain/bin").display(),
+                git.display()
+            );
+            put(&parent.join("launch-builder"), &launcher, 0o755)?;
+            Ok(git)
+        }
     }
 }
 

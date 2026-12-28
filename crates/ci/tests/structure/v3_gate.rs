@@ -182,6 +182,12 @@ impl Gate {
             .git(&["merge", "-q", "--no-edit", "-m", &message, &head]);
     }
 
+    /// Merges `head` as a commit of its own.
+    fn merge(&self, message: &str, head: &str) {
+        self.repo
+            .git(&["merge", "-q", "--no-ff", "--no-edit", "-m", message, head]);
+    }
+
     fn change(&self, files: &[(&str, &str)]) {
         for (path, text) in files {
             self.repo.write(path, text);
@@ -768,24 +774,23 @@ fn a_batch_gates_what_its_members_touch_and_restore() {
     gate.change(&[("units/tree/src/lib.rs", "")]);
     git(&["checkout", "-q", "-b", "cap", &base]);
     gate.change(&[("units/cap/src/lib.rs", "// change\n")]);
-    let merge = |message: &str, head: &str| {
-        git(&["merge", "-q", "--no-ff", "--no-edit", "-m", message, head]);
-    };
-    for (members, gates) in [
-        (&["edits", "restores"][..], "gates: units/tree\n"),
+    // A number with a plus is a claim to units/checks too.
+    for (claim, members, gates) in [
+        ("#+", &["edits", "restores"][..], "gates: units/tree\n"),
         (
+            "#",
             &["edits", "cap", "restores"],
             "gates: units/cap units/tree\n",
         ),
     ] {
         git(&["checkout", "-q", "--detach", &base]);
         for (i, member) in members.iter().enumerate() {
-            merge(&format!("Batch 7: merge #{}", i + 1), member);
+            gate.merge(&format!("Batch 7: merge {claim}{}", i + 1), member);
         }
         let batch = gate.rev("HEAD");
         assert_output(gate.run(&[]), 0, &[gates]);
         git(&["checkout", "-q", "--detach", &base]);
-        merge("Build merge of the batch onto main", &batch);
+        gate.merge("Build merge of the batch onto main", &batch);
         assert_output(gate.run(&[]), 0, &[gates]);
         // The proof of the batch is the checks unit's: refused, it builds nothing.
         gate.stub("cargo", "case \"$*\" in *' change '*) exit 1;; esac");
@@ -798,6 +803,42 @@ fn a_batch_gates_what_its_members_touch_and_restore() {
     assert_eq!(gate.log(), "");
 }
 
+/// A submodule that .gitmodules has git ignore still counts, alone and in a batch that
+/// restores it, as units/checks counts it.
+#[test]
+fn an_ignored_submodule_is_a_change_of_its_unit() {
+    let gate = Gate::new();
+    let git = |args: &[&str]| gate.repo.git(args);
+    // An index entry alone: git keeps it while the directory is there and empty.
+    let pin = |commit: &str| {
+        fs::create_dir_all(gate.root.join("units/tree/vendor")).unwrap();
+        let entry = format!("160000,{commit},units/tree/vendor");
+        git(&["update-index", "--add", "--cacheinfo", &entry]);
+        git(&["commit", "-qm", "pin"]);
+    };
+    let old = gate.rev("HEAD");
+    gate.change(&[
+        ("units/checks/Cargo.toml", "[package]\n[workspace]\n"),
+        (
+            ".gitmodules",
+            "[submodule \"vendor\"]\n\tpath = units/tree/vendor\n\turl = ./vendor\n\tignore = all\n",
+        ),
+    ]);
+    let new = gate.rev("HEAD");
+    pin(&old);
+    gate.set_origin_main();
+    let base = gate.rev("HEAD");
+    git(&["checkout", "-q", "-b", "edits"]);
+    pin(&new);
+    assert_output(gate.run(&[]), 0, &["gates: units/tree\n"]);
+    git(&["checkout", "-q", "-b", "restores"]);
+    pin(&old);
+    git(&["checkout", "-q", "--detach", &base]);
+    gate.merge("Batch: merge #1", "edits");
+    gate.merge("Batch: merge #2", "restores");
+    assert_output(gate.run(&[]), 0, &["gates: units/tree\n"]);
+}
+
 /// With no commit there is no change, whatever the working copy holds (hgl-ai#3210).
 #[test]
 fn uncommitted_edits_are_no_change() {
@@ -806,10 +847,17 @@ fn uncommitted_edits_are_no_change() {
     gate.set_origin_main();
     gate.repo.write("kit/src/lib.rs", "// local\n");
     gate.repo.write("units/tree/src/lib.rs", "// local\n");
-    for args in [&[][..], &["--hub"]] {
-        assert_output(gate.run(args), 0, &["nothing changed against"]);
-        assert_eq!(gate.log(), "", "{args:?}");
-    }
+    let unchanged = || {
+        for args in [&[][..], &["--hub"]] {
+            assert_output(gate.run(args), 0, &["nothing changed against"]);
+            assert_eq!(gate.log(), "", "{args:?}");
+        }
+    };
+    unchanged();
+    // Staged, also under a name that no unit may have.
+    gate.repo.write("units/bad name/file", "local\n");
+    gate.repo.stage();
+    unchanged();
 }
 
 /// With units/checks, a run that gates no package still runs cargo for the unit's

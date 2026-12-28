@@ -4,6 +4,12 @@
   "$ref": "summary.v1.schema.json",
   "type": "object",
   "properties": {
+    "ready_placement": {
+      "description": "Added (hgl-ai#6509). Why the builder placed this Ready on the recorded host. Write it with the claim and update it with the host on takeover. The tester runs this Ready on that host using local artifacts. Reuse requires the same artifact host and pair. The actual platform and arch satisfy the immutable asked.request, including ready_alternatives. A completed build never moves. For an absent tester see replaced.ready_run. Absent on other purposes and on Ready builds using the original placement policy.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
     "automatic_retry": {
       "description": "The coordinator requested this retry. Without this stamp a retry may be manual and the lander leaves it alone.",
       "type": "boolean"
@@ -71,12 +77,12 @@
       }
     },
     "compared": {
-      "description": "Added (hgl-ai#3548), a gate or Ready build of the unit `repository`: the commit that its changes were compared with to choose steps by their `paths`. A gate: `base_sha`. Ready: the merge base of the head and `main`. Absent where the comparison was not possible: no path then leaves out a step, and with `[release]` in `tests.toml` the build is planned as a release cut.",
+      "description": "Added (hgl-ai#3548), a gate or Ready build of the unit `repository`: the commit that its changes were compared with to choose steps by their `paths`. A gate: `base_sha`. Ready: the merge base of the head and `main`. Absent where the comparison was not possible: no path then leaves out a step, and with release paths configured the build uses the union of the full pull-request and nightly plans.",
       "type": "string",
       "pattern": "^[0-9a-f]{40}$"
     },
     "test_plan": {
-      "description": "Added (hgl-ai#3548), only on a gate or Ready build of the unit `repository`: the steps of `tests.toml` that its tester runs. The builder plans both recipe files once, by v2's rules (`on`, `paths`, `needs`, `inert`, `[release]`), and the tester follows. One row for each step of `tests.toml` for this `platform` and `arch`: its name alone if it runs, else also why it is left out, by one word of `summary.v1`. The schema does not say what else the tester refuses: a plan on a build of another unit or purpose; a name twice; a step left out by path where `compared` is absent; a step of `tests.toml` with no row; a row for a step that `tests.toml` does not have for this `platform` and `arch`; a step left out by its trigger that has no `on`. Absent: `tests.toml` runs whole.",
+      "description": "Added (hgl-ai#3548), only on a gate or Ready build of the unit `repository`: the steps of `tests.toml` that its tester runs. The builder plans both recipe files once, by v2's rules (`on`, `paths`, `needs`, `inert`, `[release]`), and the tester follows. With release paths configured and no usable comparison, a step runs if either the full pull-request plan or the nightly plan selects it. One row for each step of `tests.toml` for this `platform` and `arch`: its name alone if it runs, else also why it is left out, by one word of `summary.v1`. The schema does not say what else the tester refuses: a plan on a build of another unit or purpose; a name twice; a step left out by path where `compared` is absent; a step of `tests.toml` with no row; a row for a step that `tests.toml` does not have for this `platform` and `arch`; a step left out by its trigger that has no `on`. Absent: `tests.toml` runs whole.",
       "type": "array",
       "items": {
         "type": "object",
@@ -157,10 +163,15 @@
       "required": ["through", "job", "to"]
     },
     "replaced": {
-      "description": "Added (card, `fresh`): the work of this record is replaced, by `by`, from the override on. Written first by the override, or by the builder itself at its start for an artifact without `stamp`; never cleared. Every result that states this work counts for nothing.",
+      "description": "Added (card, `fresh`): the work of this record is replaced, by `by`, from the override on. Written first by the override, or by the builder itself at its start for an artifact without `stamp` or on a fenced Ready run (ready_run); never cleared. Every result that states this work counts for nothing.",
       "type": "object",
       "properties": {
         "by": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
+        "ready_run": {
+          "type": "string",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+          "description": "Only on a placed Ready pass, without override. The id of its automatic release run fenced by doc.tester.run.v2 ready_rebuild. Builders reconcile these fences at startup and on change. Validate the run, source build, original ask, task life, head, recipient and absence of a result, replacement or cancellation. At the current build revision set replaced.by and ready_run together once. The winning by is the only successor id, also after restart. Preserve the old host, result and files. This replaces only this ask, never the source of borrowed work. No again of an unreplaced pass. Reconcile a missing successor by creating that id once with replaces pointing back, identical asked.request, its own live pair and ready_placement. Rebuild locally without the old pack. With no eligible pair keep the obligation and retry. Check for cancellation or task closure again before starting. Never publish a second terminal reply for the predecessor."
+        },
         "override": {
           "description": "The envelope id of the `fresh` override. Absent where the builder replaced the work itself.",
           "type": "string",
@@ -170,7 +181,7 @@
       "required": ["by"]
     },
     "replaces": {
-      "description": "Added (card, `fresh`): the build whose work this one replaces.",
+      "description": "Added (card, `fresh`): the build whose work this one replaces. Also required on the successor of a fenced Ready, matching replaced.by.",
       "type": "string",
       "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
     }

@@ -18,16 +18,13 @@ async-trait = "0.1"
 chrono = "0.4"
 futures = "0.3"
 hgl-ai-kit = { path = "../../kit" }
-regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
 tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 tracing = "0.1"
 
 [build-dependencies]
 serde_json = "1"
-toml = "0.8"
 
 [[test]]
 name = "integration"

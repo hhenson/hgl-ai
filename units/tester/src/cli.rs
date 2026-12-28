@@ -7,12 +7,14 @@ use crate::{
     service::{Tester, Worker, records, resources, resources::IN_FORCE, way_out},
 };
 use anyhow::{Context, Result, bail, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{Stream, StreamExt, stream};
 use hgl_ai_kit::{
     Answer, Draft, Hub, Reply, Running, State, UtcClock,
     command::{self, Command, Ctx, Done},
-    hub::nats::NatsHub,
+    hub::{
+        log::{self, LogContent},
+        nats::NatsHub,
+    },
     settings::{self, HubSettings},
     testing::player::Contracts,
     way::{self, SKIP, UNSKIP},
@@ -1057,6 +1059,15 @@ pub(crate) async fn client(
             {
                 draft = draft.host(host);
             }
+            if cmd == "log" {
+                let reply = log::request(h, draft).await?;
+                return match reply.content {
+                    LogContent::Bytes(bytes) => {
+                        Ok(Done::new(reply.value, String::from_utf8_lossy(&bytes)))
+                    }
+                    LogContent::GoneWithTask | LogContent::Other => display(reply.value),
+                };
+            }
             let (id, reply) = match h
                 .request(draft, h.clock().now() + chrono::Duration::minutes(5))
                 .await?
@@ -1080,14 +1091,6 @@ pub(crate) async fn client(
             let v = reply.value.unwrap_or_default();
             if let Some(id) = v["id"].as_str() {
                 return Ok(Done::new(v.clone(), id));
-            }
-            if cmd == "log"
-                && let Some(data) = v["data"].as_str()
-            {
-                return Ok(Done::new(
-                    v.clone(),
-                    String::from_utf8_lossy(&STANDARD.decode(data)?),
-                ));
             }
             display(v)
         }
@@ -1221,6 +1224,43 @@ async fn an_override_asked_again_goes_where_it_went_first() {
         assert_eq!(sent[0].host.as_deref(), first);
         // The kit binds the request to these.
         assert_eq!(sent[0].fixed(), sent[1].fixed());
+    }
+}
+
+/// hgl-ai#6414: the JSON output is the reply's own value, whatever the text shows.
+#[tokio::test]
+async fn a_log_shows_its_text_and_keeps_the_reply_as_json() {
+    let run = "20261218-181500-6e7f80";
+    let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    hub.only("req.tester.log", &["operator"]);
+    let (operator, tester) = (hub.connect("operator"), hub.connect("tester"));
+    let mut requests = tester.requests("tester").await.unwrap();
+    let args = [run, "--step", "unit", "--bytes", "0-42"].map(String::from);
+    let gone = json!({"gone":"with-task","task":{"repo":"demo","issue":12}});
+    let shown = serde_json::to_string_pretty(&gone).unwrap();
+    for (reply, want) in [
+        (Reply::value(json!({"data":"b2sK/w=="})), Ok("ok\n\u{fffd}")),
+        (Reply::value(json!({"data":""})), Ok("")),
+        (Reply::value(gone), Ok(shown.as_str())),
+        (Reply::refused("only this task"), Err("only this task")),
+    ] {
+        let value = reply.value.clone();
+        let answer = async {
+            let given = requests.next().await.unwrap().unwrap();
+            let m = given.message.clone().unwrap();
+            tester.answer(&m, reply.body(&m.env.id)).await.unwrap();
+            given.ack().await.unwrap();
+            m.body
+        };
+        let (done, sent) = tokio::join!(client(&operator, "log", &args, None), answer);
+        assert_eq!(sent, json!({"id":run,"step":"unit","bytes":"0-42"}));
+        match want {
+            Ok(text) => {
+                let done = done.unwrap();
+                assert_eq!((Some(done.value), done.text.as_str()), (value, text));
+            }
+            Err(why) => assert_eq!(done.unwrap_err().to_string(), why),
+        }
     }
 }
 
@@ -2160,11 +2200,20 @@ mod flakes_and_resources {
             "{}",
             all.text
         );
-        let line_a = "test-a - - - 4 - 64G finish-running 5 refused rules revision 5: too many";
-        let line_b = "test-b - - - - - - - - unknown in the rules: later";
+        let line_a = "test-a - - - - - 4 - 64G finish-running 5 refused rules revision 5: too many";
+        let line_b = "test-b - - - - - - - - - - unknown in the rules: later";
         assert_eq!(cells(&all.text), [line_a, line_b]);
         let one = ask(&h, "resources", &["test-a"]).await;
         assert_eq!(one.value, json!([a]));
         assert_eq!(cells(&one.text), [line_a]);
+
+        let id = "20261218-181500-000001";
+        let c = json!({"host":"test-c","used":2,"waiting":3,"running_short":[id],
+            "in_force":{"figures":{"slots":2,"short_slots":1,"short_minutes":6,"step_jobs":8},
+            "pool_bytes":null},"refused":null,"unknown":[]});
+        h.doc_create(&format!("{IN_FORCE}test-c"), c).await.unwrap();
+        let extra = ask(&h, "resources", &["test-c"]).await;
+        let line = format!("test-c 2 2 3 1/1 6 8 - - - - ok; in extra slots: {id}");
+        assert_eq!(cells(&extra.text), [line]);
     }
 }

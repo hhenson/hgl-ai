@@ -616,7 +616,7 @@ impl Handling<'_> {
             ));
         }
         let issue_state = j.row.review.issue_state;
-        if issue_state.opened == 0 {
+        if issue_state.opened().seq == 0 {
             return wait(format!("the opening of {repo}#{issue} is not read yet"));
         }
         let closed_at = ask.closed_at.as_deref();
@@ -627,7 +627,7 @@ impl Handling<'_> {
         }
         // One closing that was read after a later opening ends no life. The
         // reviewer of this one would then be bound with no `again`.
-        if issue_state.closed_since(j.row.closing.started) {
+        if issue_state.closed_since(j.row.closing.began()) {
             return wait(format!(
                 "{repo}#{issue} was closed and opened again, and no new life of it began: close \
                  it and open it again"

@@ -94,8 +94,11 @@ availability,
 `CODEX_HOME`, `keep_transcripts`, the logins root directory (placement apart from the native
 Codex directory, non-symlink, owner, and no group/other write bits), each valid account
 directory and its `auth.json` via held directory descriptors (failing on symlinks, unsafe
-permissions, or unreadable/oversized/malformed JSON; warning when unsigned), and leftover
-entries under `sessions/.ending/` when no live `forget` holds its lock.
+permissions, or unreadable/oversized/malformed JSON; warning when unsigned), leftover
+entries under `sessions/.ending/` when no live `forget` holds its lock, and `.auth.pending`:
+it warns that bindings may hold older credentials when no live command holds `.auth.lock`.
+While one does, the renewal is still in progress and there is no warning. The check never
+waits for the lock. A lock that cannot be inspected is a warning too.
 
 ## Usage
 
