@@ -1171,6 +1171,10 @@ async fn recheck_and_rules_share_one_resume_even_on_a_refused_bind() {
                 .iter()
                 .any(|m| m.body["cause"] == "progress" && m.body["state"] == "open")
         );
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["tasks_in_hand"] = json!(2);
+        })
+        .await;
         let next = work_events(&p, "evt.coordinator.decision").remove(1);
         assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
         assert_eq!(bind_requests(&p).len(), 2);
@@ -1356,6 +1360,95 @@ async fn recheck_retires_capacity_when_the_bridge_refuses_a_free_place() {
 }
 
 #[tokio::test]
+async fn an_effort_offer_fits_the_bridge_and_a_refusal_tries_the_next_effort() {
+    let (mut p, unit, ctx, mut m) = setup().await;
+    inject(&p, &mut m);
+    fold(&p, &m).await;
+    let expected = example("bridge/req.bridge.bind.v1.examples/ok/effort.json");
+    let expected = &expected["body"];
+    let rules_example = example("rules/doc.rules.v2.examples/ok/mix-effort.json");
+    let efforts = &rules_example["mix"][0]["models"];
+    let offers: Vec<_> = [0, 1]
+        .into_iter()
+        .map(|i| json!({
+            "model": expected["model"],
+            "accounts": [expected["account"]],
+            "effort": efforts[i]["effort"],
+        }))
+        .collect();
+    revise(&p, "rules", "doc.rules.rules", |rules| {
+        rules["mix"][0]["models"] = json!(offers);
+    })
+    .await;
+    p.fixtures = p
+        .fixtures
+        .reply("req.bridge.bind.v1", Reply::refused("tree in use"));
+    let answering = p.answer_requests(&unit).await;
+    let result = dispatch().handle(&ctx, &m).await;
+    assert_eq!(
+        result,
+        Handled::Refused("tree in use (requested effort xhigh)".into())
+    );
+    let first = bind_requests(&p).remove(0).body;
+    for field in ["number", "account", "model", "host", "effort"] {
+        assert_eq!(first[field], expected[field], "{field}");
+    }
+    assert_eq!(first["worker"]["role"], expected["worker"]["role"]);
+    let rules = ctx
+        .hub
+        .doc_get("doc.rules.rules")
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    let account = first["account"].as_str().unwrap();
+    let model = first["model"].as_str().unwrap();
+    assert_eq!(rules["accounts"][account]["host"], first["host"]);
+    assert!(rules["models"][model]["family"].is_string());
+    let matches_offer = |offer: &Value, request: &Value| {
+        offer["model"] == request["model"]
+            && offer.get("effort") == request.get("effort")
+            && offer["accounts"]
+                .as_array()
+                .unwrap()
+                .contains(&request["account"])
+    };
+    let row = &rules["mix"][0];
+    assert_eq!(row["role"], first["worker"]["role"]);
+    assert!(matches_offer(&row["models"][0], &first));
+    assert!(!matches_offer(&row["models"][1], &first));
+    assert!(answering.findings().is_empty());
+    drop(answering);
+
+    p.fixtures = p.fixtures.reply("req.bridge.bind.v1", Reply::done());
+    let answering = p.answer_requests(&unit).await;
+    let refused = p
+        .hub
+        .stored()
+        .into_iter()
+        .map(|s| s.decode().unwrap())
+        .find(|m| m.body["rule"] == "queue-bind-refused")
+        .unwrap();
+    assert_eq!(
+        refused.body["reason"],
+        "bind refused: tree in use (requested effort xhigh)"
+    );
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &refused).await, Handled::Done);
+    }
+    let requests = bind_requests(&p);
+    assert_eq!(requests.len(), 2);
+    let second = &requests[1].body;
+    assert_eq!(second["account"], first["account"]);
+    assert_eq!(second["model"], first["model"]);
+    assert_eq!(second["effort"], efforts[1]["effort"]);
+    assert!(matches_offer(&row["models"][1], second));
+    assert_eq!(assigned(&p), [FIRST]);
+    assert!(answering.findings().is_empty());
+    assert!(p.check_published(&unit).is_empty());
+}
+
+#[tokio::test]
 async fn repeated_bind_refusals_are_no_progress() {
     let (mut p, unit, ctx, m) = setup().await;
     p.fixtures = p
@@ -1376,7 +1469,17 @@ async fn repeated_bind_refusals_are_no_progress() {
         revise(&p, "state", "doc.state.task.ready", |_| ()).await;
         p.clock.advance(chrono::Duration::seconds(60));
     }
-    assert!(refused_offers(&p).len() > 1);
+    assert!(!refused_offers(&p).is_empty());
+    let mut seen = std::collections::BTreeSet::new();
+    for request in bind_requests(&p) {
+        let body = request.body;
+        assert!(seen.insert((
+            body["host"].to_string(),
+            body["account"].to_string(),
+            body["model"].to_string(),
+            body["effort"].to_string(),
+        )));
+    }
     let alerts = work_events(&p, "evt.coordinator.alert");
     assert_eq!(alerts.len(), 1, "{alerts:?}");
     assert_eq!(alerts[0].body["cause"], "progress");

@@ -80,12 +80,15 @@ struct Known {
     ran_out_by_host: BTreeMap<String, BTreeMap<String, String>>,
 }
 
-/// Whether a login is signed in, and the event that last changed it. One that
-/// was never signed out is not kept.
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// A login's account and the event that first observed or last changed it.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Signed {
     at: u64,
     signed_in: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    initial: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -149,12 +152,30 @@ impl Known {
         let signed_in = reading.account.is_some();
         self.accounts.extend(reading.account.clone());
         match self.logins.get_mut(&reading.login) {
-            Some(old) if old.signed_in != signed_in && old.at < at => {
-                *old = Signed { at, signed_in };
+            Some(old) if old.at < at => {
+                if old.signed_in != signed_in
+                    || (old.account.is_some() && old.account != reading.account)
+                {
+                    *old = Signed {
+                        at,
+                        signed_in,
+                        account: reading.account.clone(),
+                        initial: false,
+                    };
+                } else if old.account.is_none() {
+                    old.account.clone_from(&reading.account);
+                }
             }
-            None if !signed_in => {
-                let new = Signed { at, signed_in };
-                self.logins.insert(reading.login.clone(), new);
+            None => {
+                self.logins.insert(
+                    reading.login.clone(),
+                    Signed {
+                        at,
+                        signed_in,
+                        account: reading.account.clone(),
+                        initial: true,
+                    },
+                );
             }
             _ => (),
         }
@@ -167,12 +188,11 @@ pub(crate) fn account(runtime: &str, account: &str) -> String {
 }
 
 /// Record that an account has readings, and whether its login is signed in.
-/// Only the first reading and a change write. True where this event ended a
-/// sign-out, also when it is delivered again.
+/// A sign-in or account change offers work again, including on redelivery.
 pub(crate) async fn heard(hub: &dyn Hub, reading: &Reading, at: u64) -> Result<bool> {
     let known = update(hub, |known| known.hear(reading, at)).await?;
     let signed = known.logins.get(&reading.login);
-    Ok(signed.is_some_and(|s| s.signed_in && s.at == at))
+    Ok(signed.is_some_and(|s| s.signed_in && !s.initial && s.at == at))
 }
 
 /// The logins whose newest reading says that they are signed out.
@@ -184,14 +204,31 @@ pub(crate) async fn signed_out(hub: &dyn Hub) -> Result<BTreeSet<Login>> {
 /// waits for an allowance on (from the same document).
 pub(crate) async fn state(hub: &dyn Hub) -> Result<(BTreeSet<Login>, Waiting)> {
     let (known, _) = Known::read(hub).await?;
-    let out = known.signed_out();
-    let waiting = known
-        .waits
+    Ok((known.signed_out(), waiting(known.waits)))
+}
+
+/// Also read each login's account state revision for refused offers.
+pub(crate) async fn admission_state(
+    hub: &dyn Hub,
+) -> Result<(BTreeSet<Login>, Waiting, LoginChanges)> {
+    let (known, _) = Known::read(hub).await?;
+    let changes = known
+        .logins
+        .iter()
+        .filter(|(_, signed)| !signed.initial)
+        .map(|(login, signed)| (login.clone(), signed.at))
+        .collect();
+    Ok((known.signed_out(), waiting(known.waits), changes))
+}
+
+type LoginChanges = BTreeMap<Login, u64>;
+
+fn waiting(waits: Listed) -> Waiting {
+    waits
         .into_iter()
         .filter(|(_, short)| !short.waiting.is_empty())
         .map(|(task, short)| (task, short.waiting))
-        .collect();
-    Ok((out, waiting))
+        .collect()
 }
 
 /// Whether this turn is over and its allowance ran out. The bridge states it as

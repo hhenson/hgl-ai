@@ -788,6 +788,8 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
     }
 }
 
+pub(crate) type OfferRevision = (hgl_ai_kit::Revision, u64);
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Step {
     pub trigger: u64,
@@ -812,6 +814,8 @@ pub(crate) struct Step {
     pub worker: Worker,
     pub class: Complexity,
     pub choice: Result<Recommendation, Refusal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer_revision: Option<OfferRevision>,
 }
 
 /// What the implementor was asked when its turn ended on a spent allowance
@@ -1136,6 +1140,7 @@ impl Bind<'_> {
         let body = request.body.as_object_mut().expect("binding object");
         body.remove("account");
         body.remove("model");
+        body.remove("effort");
         body.remove("again");
         body.remove("life");
         body.remove("over");

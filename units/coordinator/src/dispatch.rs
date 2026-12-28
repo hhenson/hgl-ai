@@ -256,6 +256,10 @@ struct Row {
     // More than one request may still be waiting for its kit record.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     refused_binds: BTreeMap<String, String>,
+    // Automatic offers refused by the bridge, scoped to the rules and login
+    // state under which the reservation was selected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    refused_offers: Vec<RefusedOffer>,
     // The last open bind that a step's `--over` made void (#4435).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     voided: Option<Box<step::Voided>>,
@@ -347,6 +351,12 @@ impl Step {
 }
 
 #[derive(Serialize, Deserialize)]
+struct RefusedOffer {
+    binding: Binding,
+    revision: crate::events::OfferRevision,
+}
+
+#[derive(Serialize, Deserialize)]
 struct Waiting {
     worker: Worker,
     turn: Option<String>,
@@ -395,6 +405,7 @@ impl Row {
             last_note: None,
             stepped: None,
             refused_binds: BTreeMap::new(),
+            refused_offers: Vec::new(),
             voided: None,
             one_more: Default::default(),
             unserved: Vec::new(),
@@ -1190,7 +1201,9 @@ impl Handling<'_> {
         let mut admission = step.admission();
         // Scoped wakes can be offered again on redelivery, even when the
         // preceding refusal ("yet to clear", for example) had no park word.
-        let record_admission = scope.is_some() || journal.row.parked.is_some();
+        let record_admission = scope.is_some()
+            || journal.row.parked.is_some();
+        let automatic_offer = step.offer_revision.is_some();
         // Both labels and turn ends can arrive while the delivery is
         // skipped. Recheck the queue through the newest such trigger.
         let labels = journal.row.work.labels_at;
@@ -1223,6 +1236,8 @@ impl Handling<'_> {
         }
         // Save the decision with the removal of the pending step. State
         // also needs a direct refusal when it supersedes a queue park.
+        let record_admission =
+            record_admission || (automatic_offer && journal.row.deferred.is_none());
         if let Handled::Refused(why) = &outcome
             && let Some(at) = offer.or(admission.filter(|_| record_admission))
         {
@@ -1604,6 +1619,12 @@ impl Handling<'_> {
                         ensure!(evidence != Evidence::Unknown, "waiting for binding or void");
                     }
                     if evidence != Evidence::Written {
+                        let reason = match &pick.binding.effort {
+                            Some(effort) if !reason.contains(&format!("effort {effort}")) => {
+                                format!("{reason} (requested effort {effort})")
+                            }
+                            _ => reason,
+                        };
                         journal
                             .reservations
                             .retain(|(w, b)| w != &step.worker || b != &pick.binding);
@@ -1619,6 +1640,12 @@ impl Handling<'_> {
                             journal.row.refused_binds.insert(asked.request.clone(), why);
                         } else if step.resent.is_none() {
                             journal.row.wants_room = journal.row.deferred.is_none();
+                            if let Some(revision) = step.offer_revision {
+                                journal.row.refused_offers.push(RefusedOffer {
+                                    binding: pick.binding.clone(),
+                                    revision,
+                                });
+                            }
                             // Admission succeeded. No earlier admission wait
                             // describes the bridge's refusal to bind.
                             journal.row.parked = None;
@@ -1657,6 +1684,7 @@ impl Handling<'_> {
             journal.row.awaits = None;
             journal.row.short = None;
             journal.row.spent = None;
+            journal.row.refused_offers.clear();
         }
         journal.row.pending = None;
         journal.row.deferred = None;
@@ -1763,8 +1791,10 @@ impl Handling<'_> {
         worker: &Worker,
         class: Complexity,
         s: &mut Snapshot,
-    ) -> Result<Result<crate::Recommendation, Refusal>> {
-        let rules = rules(hub).await?;
+        refused: &mut Vec<RefusedOffer>,
+    ) -> Result<(Result<crate::Recommendation, Refusal>, Option<crate::events::OfferRevision>)> {
+        let doc = hub.doc_get(RULES).await?.context("no rules document")?;
+        let rules = serde_json::from_value::<Rules>(doc.value)?;
         self.reading
             .restore(
                 hub,
@@ -1774,8 +1804,16 @@ impl Handling<'_> {
             )
             .await?;
         let usage = self.reading.usage(hub).await?;
-        let (signed_out, waiting) = allowance::state(hub).await?;
+        let (signed_out, waiting, changes) = allowance::admission_state(hub).await?;
         s.waiting_offers = waiting;
+        let revision = |binding: &Binding| {
+            let login = allowance::Login {
+                host: binding.host.clone(),
+                login: binding.account.clone().unwrap_or_default(),
+            };
+            (doc.revision, changes.get(&login).copied().unwrap_or_default())
+        };
+        refused.retain(|offer| offer.revision == revision(&offer.binding));
         let now = hub.clock().now();
         let pool = Pool {
             rules: &rules,
@@ -1784,7 +1822,15 @@ impl Handling<'_> {
             signed_out: &signed_out,
             now,
         };
-        let choice = pool.recommend(worker, class, Request::Bind, None);
+        let choice = pool.recommend_admission(worker, class, |binding| {
+            refused.iter().any(|offer| {
+                let old = &offer.binding;
+                old.host == binding.host
+                    && old.account == binding.account
+                    && old.model == binding.model
+                    && old.effort == binding.effort
+            })
+        });
         // Without a place no allowance helps, and an end offers the place.
         let short = choice.is_err()
             && pool
@@ -1795,7 +1841,8 @@ impl Handling<'_> {
         } else {
             BTreeSet::new()
         };
-        Ok(choice)
+        let offered = choice.as_ref().ok().map(|pick| revision(&pick.binding));
+        Ok((choice, offered))
     }
 
     async fn ready(
@@ -1885,7 +1932,9 @@ impl Handling<'_> {
         }
         s.tasks.insert(row.task.clone(), row.work.clone());
         let worker = row.task.worker("impl");
-        let choice = self.recommend(hub, &worker, class, s).await?;
+        let (choice, offer_revision) = self
+            .recommend(hub, &worker, class, s, &mut row.refused_offers)
+            .await?;
         let spent = std::mem::take(&mut s.spent);
         row.short = (!spent.is_empty()).then_some(Short {
             at: trigger,
@@ -1903,6 +1952,7 @@ impl Handling<'_> {
             worker,
             class,
             choice,
+            offer_revision,
         }))
     }
 
@@ -1929,6 +1979,14 @@ impl Handling<'_> {
         event: Option<&Message>,
     ) -> Result<()> {
         let recovery = event.is_some_and(|m| m.env.kind == "evt.coordinator.decision");
+        let refused = event.filter(|m| m.body["rule"] == "queue-bind-refused");
+        let refused_task = refused.and_then(|m| {
+            let about = m.env.about.as_ref()?;
+            Some(Task {
+                repo: about.repo.clone()?,
+                issue: about.issue?,
+            })
+        });
         let Some((mut all, mut revision)) = self.reading.rows(hub).await? else {
             return Ok(());
         };
@@ -1960,13 +2018,17 @@ impl Handling<'_> {
         // once at the end: every task that an allowance can help is tried,
         // unless N is full.
         let mut short = allowance::Listed::new();
+        let mut tried_refusal = false;
         let mut tried = |row: &Row| {
+            tried_refusal |= refused_task.as_ref() == Some(&row.task);
             if let Some(s) = row.waits_for_usage() {
                 short.insert(row.task.clone(), s.clone());
             }
         };
         let mut full = false;
-        let listed = rows.iter().filter(|r| r.short.is_some());
+        let listed = rows.iter().filter(|r| {
+            r.short.is_some() && refused_task.as_ref().is_none_or(|task| *task == r.task)
+        });
         let mut listed: BTreeSet<_> = listed.map(|r| r.task.clone()).collect();
         // A cut can have come between a refusal and its park.
         let untold = |r: &&std::sync::Arc<Row>| r.unassigned.as_ref().is_some_and(|u| !u.told);
@@ -1975,6 +2037,14 @@ impl Handling<'_> {
         let mut waiting: Vec<_> = rows
             .into_iter()
             .filter(|r| !held.contains(&r.task))
+            .filter(|r| {
+                refused.is_none_or(|m| {
+                    refused_task.as_ref() == Some(&r.task)
+                        && r.unassigned.as_ref().is_some_and(|u| {
+                            u.admission == m.body["trigger"].as_u64()
+                        })
+                })
+            })
             .filter(|r| match &r.pending {
                 // A cut delivery of this same event left it.
                 Some(step) => step.delivery() == trigger,
@@ -2037,7 +2107,8 @@ impl Handling<'_> {
                 if recovery && (!j.row.wants_room || j.row.begun() || j.row.work.ended) {
                     continue;
                 }
-                if let (Some(event), Some(last)) = (event, &j.row.resume)
+                if refused.is_none()
+                    && let (Some(event), Some(last)) = (event, &j.row.resume)
                     && last.repeats(event, &doc)
                 {
                     tried(&j.row);
@@ -2077,7 +2148,9 @@ impl Handling<'_> {
                                 .is_some_and(|d| d.revision == doc.revision),
                         "task or rules changed during admission"
                     );
-                    j.row.resume = Some(expected::Offer::new(&doc, hub.clock().now()));
+                    if refused.is_none() {
+                        j.row.resume = Some(expected::Offer::new(&doc, hub.clock().now()));
+                    }
                 }
                 let refused = j.row.pending.as_ref().filter(|s| s.choice.is_err());
                 at_limit =
@@ -2135,6 +2208,12 @@ impl Handling<'_> {
                     j.save(hub, rev).await?;
                 }
             }
+        }
+        if refused.is_some() {
+            if let Some(task) = refused_task.filter(|_| tried_refusal) {
+                allowance::set(hub, &task, short.get(&task)).await?;
+            }
+            return Ok(());
         }
         short.extend(kept);
         allowance::replace(hub, &short).await
@@ -2419,9 +2498,9 @@ impl Handling<'_> {
         }
         if m.env.kind == "evt.coordinator.decision"
             && m.env.sender == hub.identity()
-            && m.body["rule"] == expected::RECHECK
             && m.body["state"] == "not-acted"
-            && m.body["action"] == "again"
+            && ((m.body["rule"] == expected::RECHECK && m.body["action"] == "again")
+                || (m.body["rule"] == "queue-bind-refused" && m.body["action"] == "park"))
         {
             Box::pin(self.offer_room(hub, m.place.seq, true, Some(m))).await?;
             return Ok(Handled::Done);
