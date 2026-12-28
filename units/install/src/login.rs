@@ -3,9 +3,10 @@ use crate::{
     files,
     sys::{Cmd, Output, RealSystem, System},
 };
-use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::adaptor::binding::account_ok;
+use anyhow::{Context, Result, bail, ensure};
+use hgl_ai_kit::{adaptor::binding::account_ok, redact};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::os::fd::AsRawFd;
 use std::process::Stdio;
@@ -73,8 +74,57 @@ fn line(reader: &mut impl BufRead) -> Result<Option<Value>> {
     ))
 }
 
-// Only the challenge reaches the terminal. Ignore stderr and never include
-// raw request, result or pasted input in an error or a durable record.
+const REFUSED: &str = "login refused";
+
+/// The most bytes of an adaptor's reason that are shown.
+const MAX_REASON: usize = 300;
+
+/// Whether `result` is one that the contract takes for a failed login.
+fn failed(result: &Value) -> bool {
+    crate::reader::accepts(
+        "cmd.seat.login.v1",
+        &json!({"args":[],"exit":1,"result":result}),
+    )
+}
+
+/// Whether `text` has `secret` or a piece of it, however it is spaced or punctuated.
+fn echoes(text: &str, secret: &str) -> bool {
+    const PIECE: usize = 8;
+    let plain = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect::<Vec<_>>()
+    };
+    let (text, secret) = (plain(text), plain(secret));
+    let size = secret.len().min(PIECE);
+    if size == 0 {
+        return true;
+    }
+    let pieces: HashSet<&[char]> = secret.windows(size).collect();
+    text.windows(size).any(|piece| pieces.contains(piece))
+}
+
+/// What to say of a failed result: its reason, or only that the login was refused
+/// where the reason is not plain text or has an address, a credential or one of `codes`.
+fn refusal(result: &Value, codes: &[String]) -> String {
+    let why = result["error"].as_str().unwrap_or_default().trim();
+    let safe = !why.is_empty()
+        && redact::is_plain(why)
+        && !why.contains("://")
+        && redact::credentials(why) == why
+        && !codes.iter().any(|code| echoes(why, code));
+    if safe {
+        let why = redact::cut(redact::redact(why), MAX_REASON);
+        format!("{REFUSED}: {why}")
+    } else {
+        REFUSED.into()
+    }
+}
+
+// Only the challenge and the checked reason of a failed login reach the terminal.
+// Ignore stderr and never include a raw request, result or pasted input in an error
+// or a durable record.
 fn interact(cmd: Cmd, account: &str, pasted: bool) -> Result<()> {
     let mut child = cmd
         .command()
@@ -84,8 +134,10 @@ fn interact(cmd: Cmd, account: &str, pasted: bool) -> Result<()> {
             Stdio::null()
         })
         .spawn()?;
-    let r = (|| -> Result<()> {
+    // `None` for a sign-in, else what to say of the failed one.
+    let r = (|| -> Result<Option<String>> {
         let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut codes = vec![];
         let mut result = line(&mut reader)?.context("no login result")?;
         if result["line"] == "code" {
             let address = result["address"].as_str().context("missing address")?;
@@ -97,44 +149,69 @@ fn interact(cmd: Cmd, account: &str, pasted: bool) -> Result<()> {
             if let Some(code) = result["code"].as_str() {
                 ensure!(!code.chars().any(char::is_control), "invalid device code");
                 eprintln!("Enter {code}");
+                codes.push(code.to_owned());
             }
+            let mut cancelled = false;
             if pasted {
-                ensure!(reader.buffer().is_empty(), "adaptor cancelled login");
                 let output = reader.get_ref().as_raw_fd();
-                let code = if std::io::stdin().is_terminal() {
-                    crate::tty::read_secret("Paste code: ", output)?.context("missing terminal")?
+                let read = if !reader.buffer().is_empty() {
+                    Err(crate::tty::cancelled())
+                } else if std::io::stdin().is_terminal() {
+                    crate::tty::read_secret("Paste code: ", output)
                 } else {
-                    crate::tty::paste(std::io::stdin().as_raw_fd(), output)?
-                        .trim_end_matches('\r')
-                        .to_owned()
+                    crate::tty::paste(std::io::stdin().as_raw_fd(), output)
+                        .map(|code| Some(code.trim_end_matches('\r').to_owned()))
                 };
-                ensure!(
-                    !code.is_empty() && code.len() < 4096 && !code.chars().any(char::is_control),
-                    "invalid pasted code"
-                );
-                writeln!(child.stdin.take().context("login input closed")?, "{code}")?;
+                cancelled = read.as_ref().is_err_and(crate::tty::is_cancelled);
+                if !cancelled {
+                    let code = read?.context("missing terminal")?;
+                    ensure!(
+                        !code.is_empty()
+                            && code.len() < 4096
+                            && !code.chars().any(char::is_control),
+                        "invalid pasted code"
+                    );
+                    let mut input = child.stdin.take().context("login input closed")?;
+                    let sent = writeln!(input, "{code}");
+                    codes.push(code);
+                    // An adaptor that ended before it read the code may have said why.
+                    if let Err(e) = sent
+                        && e.kind() != std::io::ErrorKind::BrokenPipe
+                    {
+                        return Err(e.into());
+                    }
+                }
             }
-            result = line(&mut reader)?.context("no sign-in result")?;
+            result = line(&mut reader)?.context(if cancelled {
+                "adaptor cancelled login"
+            } else {
+                "no sign-in result"
+            })?;
+            ensure!(!cancelled || failed(&result), "adaptor cancelled login");
         }
-        ensure!(
-            crate::reader::accepts(
-                "cmd.seat.login.v1",
-                &json!({
-                    "args":[],"exit":0,"result":result,
-                    "request":{"account":account,"by":if pasted {"pasted"} else {"device"}}
-                })
-            ) && result["account"] == account
-                && result["signed_in"] == true
-                && line(&mut reader)?.is_none(),
-            "login refused"
-        );
-        Ok(())
+        let signed_in = crate::reader::accepts(
+            "cmd.seat.login.v1",
+            &json!({
+                "args":[],"exit":0,"result":result,
+                "request":{"account":account,"by":if pasted {"pasted"} else {"device"}}
+            }),
+        ) && result["account"] == account
+            && result["signed_in"] == true;
+        ensure!(signed_in || failed(&result), REFUSED);
+        // No code is wanted any more. The result is the last line.
+        drop(child.stdin.take());
+        ensure!(line(&mut reader)?.is_none(), REFUSED);
+        Ok((!signed_in).then(|| refusal(&result, &codes)))
     })();
     if r.is_err() {
         let _ = child.kill();
     }
     let status = child.wait()?;
-    r?;
+    if let Some(refusal) = r? {
+        // The contract gives a reason with exit 1 alone.
+        ensure!(status.code() == Some(1), REFUSED);
+        bail!(refusal);
+    }
     ensure!(status.success(), "adaptor failed");
     Ok(())
 }
@@ -269,6 +346,67 @@ pub fn root_script(bridge: &str, user: &str) -> Result<()> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn a_failed_login_says_why() {
+        let example: Value = serde_json::from_str(include_str!(
+            "../../../contracts/seat/cmd.seat.login.v1.examples/ok/timed-out.json"
+        ))
+        .unwrap();
+        assert!(failed(&example["result"]));
+        let codes = ["pasted-code-0f3a".to_owned()];
+        assert_eq!(
+            refusal(&example["result"], &codes),
+            "login refused: no code entered"
+        );
+        for result in [
+            json!({}),
+            json!({"error": ""}),
+            json!({"error": 1}),
+            json!({"error": "no", "code": "unknown"}),
+            json!({"account": "claude-b", "signed_in": true}),
+        ] {
+            assert!(!failed(&result), "{result}");
+        }
+    }
+
+    #[test]
+    fn an_unsafe_reason_is_not_shown() {
+        let codes = ["Zq81mXw2Lk#st4te77Yp".to_owned(), "AB-1".to_owned()];
+        for why in [
+            "bad code Zq81mXw2Lk#st4te77Yp",
+            "bad code zq81mxw2lk%23st4te77yp",
+            "bad code Zq81 mXw2 Lk",
+            "bad state st4te77Yp",
+            "cut short: 81mXw2Lk...",
+            "bad code AB1",
+            "open https://login.example/authorize",
+            "first line\nsecond line",
+            "\u{1b}[31mred",
+            "turned \u{202e}round",
+            "token=abcdefgh",
+            " ",
+        ] {
+            assert_eq!(refusal(&json!({"error": why}), &codes), REFUSED, "{why:?}");
+        }
+        // A code without a letter or digit cannot be looked for.
+        assert_eq!(refusal(&json!({"error": "no"}), &["##".into()]), REFUSED);
+    }
+
+    #[test]
+    fn a_shown_reason_is_bounded_and_names_no_home() {
+        let long = refusal(&json!({"error": "é ".repeat(1000)}), &[]);
+        assert!(long.len() <= REFUSED.len() + 2 + MAX_REASON && long.ends_with('…'));
+        // The code is looked for in the whole reason, also past what is shown.
+        let hidden = format!("{} pasted-code-0f3a", "no ".repeat(200));
+        let codes = ["pasted-code-0f3a".to_owned()];
+        assert_eq!(refusal(&json!({"error": hidden}), &codes), REFUSED);
+        let home = ["", "home", "person", "logins"].join("/");
+        assert_eq!(
+            refusal(&json!({"error": format!("cannot open {home}")}), &[]),
+            "login refused: cannot open [redacted]"
+        );
+    }
 
     #[test]
     fn an_adaptor_has_time_to_end_its_own_cli_and_an_expiry_says_so() {

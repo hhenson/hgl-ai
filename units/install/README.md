@@ -207,6 +207,8 @@ the command line.
    `--pasted`. A successful sign-in records the runtime, user and
    `login_dir` capability under `[install.logins.<account>]`. Each host
    file write also generates `[bridge.logins.<account>]` for discovery.
+   A failed sign-in shows the adaptor's reason. It shows only "login refused"
+   where the reason has a code, an address, a credential or control characters.
    A retry verifies the registered sign-in with usage. Use `--reauth`
    for an explicit new sign-in. Native logins are limited to one per
    user and runtime. AGY needs `--pasted`, and its one account selected before
