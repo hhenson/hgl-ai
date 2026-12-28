@@ -197,6 +197,7 @@ fn seven_pending_plus_a_draft_block_the_ninth_but_allow_followups() {
         f.snapshot.pending.insert(
             task(n).worker("impl"),
             Binding {
+                effort: None,
                 number: 1,
                 host: "a".into(),
                 account: Some("a".into()),
@@ -297,6 +298,7 @@ fn a_blocked_review_leaves_another_task_room_to_land() {
                 role: role.into(),
                 class: Complexity::Complex,
                 models: vec![Offer {
+                    effort: None,
                     model: model.into(),
                     accounts: vec![login.into()],
                 }],
@@ -355,6 +357,7 @@ fn review_failover_counts_the_slot_it_is_about_to_free() {
             class,
             role: role.into(),
             models: vec![Offer {
+                effort: None,
                 model: model.into(),
                 accounts: vec![login.into()],
             }],
@@ -592,6 +595,7 @@ fn a_control_takes_a_place_only_with_a_worker_bound_or_about_to_be() {
     assert!(f.select(9, "impl").is_ok());
     // A reviewer that is about to be bound is a worker of the task too.
     let reviewer = Binding {
+        effort: None,
         number: 1,
         host: "c".into(),
         account: Some("c".into()),
@@ -662,6 +666,7 @@ fn a_task_that_waits_for_the_owner_holds_no_place_until_its_answer_is_taken() {
 
     // Another worker of the task is about to work.
     let reviewer = Binding {
+        effort: None,
         number: 1,
         host: "c".into(),
         account: Some("c".into()),
@@ -985,6 +990,7 @@ fn a_class_upgrade_follows_the_new_mix_even_when_the_old_model_is_available() {
     f.snapshot.pending.insert(
         reviewer.clone(),
         Binding {
+            effort: None,
             number: 2,
             host: "b".into(),
             account: Some("b".into()),
@@ -2043,6 +2049,7 @@ fn a_full_account_refusal_names_bound_and_pending_holders() {
     f.snapshot.pending.insert(
         task(1).worker("impl"),
         Binding {
+            effort: None,
             number: 1,
             host: "a".into(),
             account: Some("a".into()),

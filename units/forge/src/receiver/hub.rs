@@ -1,8 +1,9 @@
 //! Compare the hub with what an attempt bound, last and under every lock.
 //!
-//! Only sequences are read. A document's revision, a set of documents and an
+//! A document's revision, a set of documents and an
 //! event subject are all the same question: does the stream hold a message on
-//! this subject after that place? The content is the lander's to judge.
+//! this subject after that place? A unit train also needs the contents of
+//! its exact build and test records before the final check of all bounds.
 //!
 //! "No" counts only if the stream could still answer. It must be the one that
 //! the lander read, and must have lost nothing that it stored after the place.
@@ -95,6 +96,38 @@ pub struct Reader {
     client: async_nats::Client,
 }
 
+/// By sequence, never by latest value. The bucket sequence can name another
+/// key, or a deletion. Neither proves anything about this key.
+fn payload(mut reply: Value, subject: &str, seq: u64) -> Result<Vec<u8>> {
+    use async_nats::jetstream::{message::StreamMessage, stream::RawMessage};
+    ensure!(reply.get("error").is_none(), "the hub refused a gate read");
+    let raw: RawMessage = serde_json::from_value(
+        reply
+            .get_mut("message")
+            .context("missing gate message")?
+            .take(),
+    )
+    .ok()
+    .context("missing gate message")?;
+    let message = StreamMessage::try_from(raw)
+        .ok()
+        .context("invalid gate message")?;
+    ensure!(
+        message.subject.as_str() == subject
+            && message.sequence == seq
+            && message
+                .headers
+                .get("KV-Operation")
+                .is_none_or(|op| op.as_str() == "PUT")
+            && message
+                .headers
+                .get(async_nats::header::NATS_MARKER_REASON)
+                .is_none(),
+        "wrong gate message or deleted record"
+    );
+    Ok(message.payload.to_vec())
+}
+
 impl Reader {
     pub(super) async fn open(cfg: &Config) -> Result<Self> {
         let hub = cfg.hub.as_ref().context("the settings name no hub")?;
@@ -125,6 +158,16 @@ impl Reader {
             .await
             .context("the hub gave no answer")?;
         Ok(serde_json::from_slice(&reply.payload)?)
+    }
+
+    pub(super) async fn exact(&self, stream: &str, subject: &str, seq: u64) -> Result<Vec<u8>> {
+        let reply = self
+            .ask(
+                format!("{API_PREFIX}.STREAM.MSG.GET.{stream}"),
+                json!({"seq": seq}),
+            )
+            .await?;
+        payload(reply, subject, seq)
     }
 
     /// Refuse the first difference. A read that fails refuses too.
@@ -196,4 +239,24 @@ pub(super) fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bucket_sequence_must_hold_the_requested_key_and_a_value() {
+        let subject = "$KV.doc_builder.build.one";
+        let mut reply = json!({"message":{"subject":subject,"seq":17,"data":"e30=","time":"2026-12-21T01:00:00Z"}});
+        assert_eq!(payload(reply.clone(), subject, 17).unwrap(), b"{}");
+        assert!(payload(reply.clone(), subject, 18).is_err());
+        assert!(payload(reply.clone(), "$KV.doc_builder.build.two", 17).is_err());
+        // NATS/1.0 with KV-Operation: DEL. Even a nonempty payload is no value.
+        reply["message"]["hdrs"] = "TkFUUy8xLjANCktWLU9wZXJhdGlvbjogREVMDQoNCg==".into();
+        assert!(payload(reply, subject, 17).is_err());
+        for bad in [json!(true), json!({}), json!({"error":{"err_code":10037}})] {
+            assert!(payload(bad, subject, 17).is_err());
+        }
+    }
 }

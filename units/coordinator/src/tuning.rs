@@ -60,6 +60,10 @@ pub struct Tuning {
     pub not_run_tries: usize,
     /// How often in a row a worker's failed turn is run again.
     pub failed_turn_tries: usize,
+    /// Consecutive failing turns before the operator is told.
+    pub seat_failure_threshold: usize,
+    /// Seconds before a failed triage pass is tried once more.
+    pub triage_retry_seconds: usize,
     /// Seconds from one look at the accounts' state to the next, at least.
     pub accounts_look_seconds: usize,
     /// 1 if the forge adaptor states that a head does not merge only once the
@@ -113,6 +117,8 @@ impl Default for Tuning {
             step_reason_bytes: 4096,
             not_run_tries: 3,
             failed_turn_tries: 3,
+            seat_failure_threshold: 3,
+            triage_retry_seconds: 600,
             accounts_look_seconds: 5,
             forge_conflicts: 0,
             seat_repeat_s: 300,
@@ -132,7 +138,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut usize,
 }
 
-const KEYS: [Key; 28] = [
+const KEYS: [Key; 30] = [
     Key {
         name: "history_reads",
         range: 1..=1024,
@@ -278,6 +284,16 @@ const KEYS: [Key; 28] = [
         name: "ready_macos_weight",
         range: 1..=1000,
         slot: |t| &mut t.ready_macos_weight,
+    },
+    Key {
+        name: "seat_failure_threshold",
+        range: 1..=10_000,
+        slot: |t| &mut t.seat_failure_threshold,
+    },
+    Key {
+        name: "triage_retry_seconds",
+        range: 1..=86_400,
+        slot: |t| &mut t.triage_retry_seconds,
     },
 ];
 
@@ -484,6 +500,8 @@ mod tests {
             step_reason_bytes: 500,
             not_run_tries: 1,
             failed_turn_tries: 2,
+            seat_failure_threshold: 3,
+            triage_retry_seconds: 600,
             accounts_look_seconds: 9,
             forge_conflicts: 1,
             seat_repeat_s: 60,

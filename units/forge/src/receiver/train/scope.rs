@@ -1,0 +1,301 @@
+//! Derive the unit gate from the destination and each link, independently
+//! of the list in the mark. No checkout, recipe or program from the push runs.
+use super::{Member, Pass, Train};
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+mod objects;
+pub(super) use objects::Objects;
+#[cfg(test)]
+mod tests;
+
+type Names = BTreeSet<String>;
+const BOTH: [&str; 2] = ["linux-x86_64", "macos-arm64"];
+
+#[derive(Deserialize)]
+pub(super) struct Gate {
+    #[serde(default)]
+    verdicts: Vec<String>,
+    units: BTreeMap<String, Row>,
+    #[serde(default)]
+    followed: bool,
+}
+
+#[derive(Deserialize)]
+struct Row {
+    verdicts: Vec<String>,
+    #[serde(default)]
+    left_out: Vec<String>,
+    paths: Option<Vec<String>>,
+}
+
+pub(super) struct Change {
+    paths: Names,
+    regular_edits: bool,
+}
+
+pub(super) trait Source {
+    fn merge(&self, member: &Member, parent: &str) -> Result<String>;
+    fn fork(&self, parent: &str, head: &str) -> Result<String>;
+    fn paths(&self, from: &str, to: &str) -> Result<Change>;
+    fn inventory(&self, at: &str) -> Result<Names>;
+    fn manifest(&self, at: &str, unit: &str, whole: bool) -> Result<Option<String>>;
+    fn release(&self, at: &str) -> Result<String>;
+}
+
+fn concrete(name: &str) -> bool {
+    !matches!(name, "repository" | "kit" | "contracts")
+}
+
+fn unit_name(name: &str) -> bool {
+    name.len() <= 32
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        && concrete(name)
+}
+
+fn platform(name: &str) -> &str {
+    match name {
+        "linux" => "linux-x86_64",
+        "mac" | "macos" => "macos-arm64",
+        "windows" => "windows-x86_64",
+        other => other,
+    }
+}
+
+/// Validate even the fields that do not select a target. Do not include
+/// untrusted file contents or TOML parser excerpts in a refusal.
+fn checked(text: &str, schema: &str) -> Result<Value> {
+    let value = toml::from_str(text).ok().context("invalid gate TOML")?;
+    ensure!(crate::schema::accepts(schema, &value), "invalid {schema}");
+    Ok(value)
+}
+
+impl Gate {
+    pub(super) fn read(dir: &Path, file: &Path, digest: &str) -> Result<(String, Self)> {
+        // facts::bind checks this canonical directory against the destination
+        // repository ID under lock. Forge stores its name in lower case.
+        let name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".git"))
+            .context("missing destination name")?;
+        let bytes = super::super::checked_settings(digest, file)?;
+        let settings = checked(std::str::from_utf8(&bytes)?, "file.lander.landing.v1")?;
+        let mut matches = settings["github"]["gate"]
+            .as_object()
+            .context("missing gates")?
+            .iter()
+            .filter(|(repo, _)| repo.eq_ignore_ascii_case(name));
+        let (repo, row) = matches.next().context("missing destination gate")?;
+        ensure!(matches.next().is_none(), "ambiguous destination gate");
+        let gate: Gate = serde_json::from_value(row.clone())
+            .ok()
+            .context("invalid destination gate")?;
+        ensure!(
+            !gate.followed && gate.units.keys().any(|u| u != "repository"),
+            "expected a served repository with units"
+        );
+        Ok((repo.clone(), gate))
+    }
+
+    /// A dependency refresh may also update the lock files of the units.
+    /// Other moves across scopes, including a rename, are refused.
+    fn primary<'a>(&self, change: &'a Change) -> Result<&'a str> {
+        let paths = &change.paths;
+        let dependency = |p: &str| matches!(p, "kit/Cargo.toml" | "kit/Cargo.lock");
+        let lock = |p: &str| {
+            p.strip_prefix("units/")
+                .and_then(|p| p.strip_suffix("/Cargo.lock"))
+                .is_some_and(unit_name)
+        };
+        if change.regular_edits
+            && paths.iter().any(|p| dependency(p))
+            && paths.iter().all(|p| dependency(p) || lock(p))
+        {
+            return Ok("kit");
+        }
+        let mut primary = None;
+        for path in paths {
+            let mut parts = path.splitn(3, '/');
+            let unit = match (parts.next(), parts.next(), parts.next()) {
+                (Some("units"), Some(unit), Some(_)) => {
+                    ensure!(unit_name(unit), "invalid or reserved unit directory");
+                    unit
+                }
+                (Some(area @ ("kit" | "contracts")), Some(_), _) => area,
+                _ => {
+                    let row = self
+                        .units
+                        .get("repository")
+                        .context("uncovered repository path")?;
+                    ensure!(
+                        row.paths.as_ref().is_none_or(|paths| paths
+                            .iter()
+                            .any(|p| !p.is_empty() && path.starts_with(p))),
+                        "uncovered repository path"
+                    );
+                    "repository"
+                }
+            };
+            ensure!(
+                primary.replace(unit).is_none_or(|old| old == unit),
+                "member crosses units"
+            );
+        }
+        primary.context("empty train member")
+    }
+
+    fn row(&self, unit: &str) -> Result<Names> {
+        let row = self
+            .units
+            .get(unit)
+            .with_context(|| format!("missing gate row for {unit}"))?;
+        let platforms: Names = row.verdicts.iter().cloned().collect();
+        ensure!(
+            row.left_out.is_empty()
+                && !platforms.is_empty()
+                && platforms.len() == row.verdicts.len(),
+            "incomplete or repeated platforms for {unit}"
+        );
+        if matches!(unit, "kit" | "contracts") {
+            ensure!(
+                BOTH.iter().all(|p| platforms.contains(*p)),
+                "incomplete area gate"
+            );
+        }
+        Ok(platforms)
+    }
+
+    fn check_manifest(
+        &self,
+        src: &impl Source,
+        unit: &str,
+        platforms: &Names,
+        pair: [&str; 2],
+        whole: bool,
+    ) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Manifest {
+            name: String,
+            platforms: Vec<String>,
+        }
+        let mut seen = false;
+        for at in pair {
+            let Some(text) = src.manifest(at, unit, whole)? else {
+                ensure!(!whole, "missing kit member manifest");
+                continue;
+            };
+            let m: Manifest = serde_json::from_value(checked(&text, "file.unit.v1")?)
+                .ok()
+                .context("unreadable unit manifest")?;
+            ensure!(
+                m.name == unit && !m.platforms.is_empty(),
+                "invalid unit manifest"
+            );
+            for p in m.platforms {
+                ensure!(
+                    !self.verdicts.iter().any(|v| platform(v) == p) || platforms.contains(&p),
+                    "the gate row of {unit} lacks a manifest platform"
+                );
+            }
+            seen = true;
+        }
+        ensure!(seen, "no manifest for {unit}");
+        Ok(())
+    }
+
+    /// Apply the single-change checks before taking the union. A later
+    /// revert cannot erase a member or a platform it added.
+    pub(super) fn verify(&self, train: &Train, gate: &[Pass], src: &impl Source) -> Result<()> {
+        let mut required = BTreeSet::new();
+        let mut parent = train.base.as_str();
+        for m in &train.members {
+            let fork = src.fork(parent, &m.head)?;
+            let branch = src.paths(&fork, &m.head)?;
+            let merged = src.paths(parent, &m.merge)?;
+            let primary = self.primary(&branch)?;
+            ensure!(
+                self.primary(&merged)? == primary,
+                "member changes unit on merge"
+            );
+            let mut targets = vec![primary];
+            if primary == "kit" {
+                let expected: Names = self.units.keys().filter(|u| concrete(u)).cloned().collect();
+                ensure!(
+                    !expected.is_empty()
+                        && src.inventory(parent)? == expected
+                        && src.inventory(&m.merge)? == expected,
+                    "kit inventory differs from gate rows"
+                );
+                targets.extend(
+                    self.units
+                        .keys()
+                        .filter(|u| concrete(u))
+                        .map(String::as_str),
+                );
+            }
+            for unit in targets {
+                let platforms = self.row(unit)?;
+                if concrete(unit) {
+                    self.check_manifest(
+                        src,
+                        unit,
+                        &platforms,
+                        [parent, &m.merge],
+                        primary == "kit",
+                    )?;
+                }
+                if unit == "release" {
+                    no_packed_inputs(&src.release(&m.merge)?)?;
+                }
+                required.extend(platforms.into_iter().map(|p| (unit.to_owned(), p)));
+            }
+            parent = &m.merge;
+        }
+        ensure!(
+            gate.len() == required.len()
+                && gate
+                    .iter()
+                    .all(|pass| required.remove(&(pass.unit.clone(), pass.platform.clone()))),
+            "unit gate differs from the required targets"
+        );
+        Ok(())
+    }
+}
+
+/// Packed release inputs have no gate plan yet (#4358).
+fn no_packed_inputs(text: &str) -> Result<()> {
+    #[derive(Deserialize)]
+    struct List {
+        release: Vec<Release>,
+    }
+    #[derive(Deserialize)]
+    struct Release {
+        #[serde(default)]
+        platform: Vec<Platform>,
+    }
+    #[derive(Deserialize)]
+    struct Platform {
+        #[serde(default)]
+        units: Vec<String>,
+    }
+    let list: List = serde_json::from_value(checked(text, "file.release.release.v1")?)
+        .ok()
+        .context("invalid release list")?;
+    ensure!(
+        list.release
+            .iter()
+            .flat_map(|r| &r.platform)
+            .all(|p| p.units.is_empty()),
+        "unplanned packed release inputs"
+    );
+    Ok(())
+}

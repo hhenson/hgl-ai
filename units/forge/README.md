@@ -119,9 +119,9 @@ quoted = 300  # so many characters of a quoted name or list stand in a refusal
 
 [forge.comparison]
 max_boundary = 64        # most merge base candidates in base..head
-max_pages = 1000         # most pages read for the commit range or a tree listing
+max_pages = 1000         # most pages per listing or commit replies on the first-parent walk
 max_page_bytes = 8388608 # most bytes read in one HTTP reply of a comparison
-max_bytes = 67108864     # most bytes across all pages of the commit range or a tree listing
+max_bytes = 67108864     # most bytes across a listing or the first-parent walk
 ```
 
 `[forge.comparison]` is read again before each Ready comparison, so raising a limit needs
@@ -933,6 +933,23 @@ The receiver requires the receipt subject, checks every bound including earlier
 reads of the same subject, and refuses receiver reports and unknown streams.
 Keep v2 writes off until the receiver and every recovery reader have rolled.
 
+`landing-attempt.v4` names one or more PRs and the build and verdict places
+for each unit and platform. The reader checks distinct targets, ordered and
+distinct places and coverage by both event subjects on the same stream.
+The hook requires the local landing settings at the stated digest. It
+replays each merge as for v2 and derives the target of both the branch
+and the merge, counting both names of a move. The targets must agree.
+The union of the owner's platform rows must match the mark exactly,
+even when a later member undoes a change. Check manifests on both sides.
+A kit change also requires every unit in both trees and the same inventory
+in the settings. Kit and contracts each require Linux x86_64 and macOS arm64.
+For each pair the hook reads the original build and verdict at their EVT
+sequences and the exact build and run revisions in the mark. Match the
+service, last PR, base, tip, tree, request and release trigger. A restatement
+also needs its direct producer and proof of the artifact tested. Refuse
+a missing, replaced or conflicting record. The hook still refuses every
+v4 push pending proof that the plans cover all member changes.
+
 In Git's `prepared` phase `main` and the mark are locked. The hook then takes
 the write lock of Forgejo's SQLite database through `sqlite3`, resolves each PR's
 real source repository and branch from it, and prepares one verify-only Git
@@ -1056,11 +1073,15 @@ schema = [305]                      # table versions this program can read
 database_wait = "2s"
 source_wait = "2s"
 hub_wait = "2s"
+gate_parallelism = 8                # positive, unit/platform pairs read together
 check_limit = "10s"                 # for the whole `prepared` hook, from its start,
                                     # and for a question about a branch that moves
 answer_wait = "2s"                  # once per source repository, once for
                                     # the database and once for the holder
 landing_settings = "/etc/example/landing.toml" # no default
+max_gate_file_bytes = 1048576       # each manifest or release list
+max_gate_diff_bytes = 1048576       # each branch or merge diff (raw, both modes)
+max_gate_tree_bytes = 4194304       # each inventory or file listing
 
 [receiver.hub]                      # the receiver's own identity
 url = "nats://hub.example"
@@ -1250,6 +1271,8 @@ a label (`open_issues`), asked of the forge each time and not of a copy (hgl-ai#
 - **Whole or refused.** Every page is read. The answer is refused with the reason if the
   forge does not answer by the request's `until`, gives a part or an unreadable row, or if
   the answer does not fit in one message. It is not kept: a new request reads again.
+- **One read's fields.** `label` with `commit_statuses`, or `commit` with `open_issues`, is
+  refused before the forge is asked.
 - **Statuses:** the newest of each context. A state that the contract does not name is
   `error`. One without a known setter has the whole answer refused, since a reader checks it.
 - **Issues:** no pull requests, the lowest number first. Every open issue is

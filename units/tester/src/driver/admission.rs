@@ -320,16 +320,15 @@ impl Rules {
         let limit = step
             .memory_per_job_mib
             .map_or(usize::MAX, |_| (budget / step.job_bytes()) as usize);
-        let jobs = explicit
-            .map_or_else(|| self.jobs.min(limit.max(1)), |n| n as usize)
-            .min(processors.max(1));
+        let jobs = explicit.map_or_else(|| self.jobs.min(limit.max(1)), |n| n as usize);
+        // Before the ceiling below, so that a count is wrong on every host or on none.
         if jobs > limit {
             return Err(format!(
                 "step {} requests {jobs} jobs, job budget holds {limit}",
                 step.name
             ));
         }
-        Ok(jobs)
+        Ok(jobs.min(processors.max(1)))
     }
 
     pub(crate) fn check_recipe(
@@ -2553,6 +2552,31 @@ mod tests {
             (recipe.steps[0].jobs, recipe.steps[1].jobs),
             (Some(8), Some(8))
         );
+    }
+
+    /// hgl-ai#5971: only the default gives way to the memory budget.
+    #[test]
+    fn an_explicit_count_is_never_lowered_to_the_memory_budget() {
+        const TWO: &str = "memory_per_job_mib=512\njob_budget_mib=1024";
+        let mut rules = Rules::of(0);
+        assert_eq!(rules.jobs_for(&step(TWO), 16), Ok(2));
+        assert_eq!(rules.jobs_for(&step(TWO), 1), Ok(1));
+        // The recipe's own check refuses these two earlier.
+        let (mut new, mut old) = (step(TWO), step(TWO));
+        new.jobs = Some(8);
+        old.min_jobs = Some(8);
+        // A host with few processors refuses them too.
+        let refused = |rules: &Rules, work: &Step| {
+            for processors in [16, 2, 1] {
+                let why = rules.jobs_for(work, processors).unwrap_err();
+                assert!(why.contains("requests 8 jobs"), "{processors}: {why}");
+            }
+        };
+        refused(&rules, &new);
+        refused(&rules, &old);
+        let work = step(TWO);
+        rules.jobs_by_step = std::collections::BTreeMap::from([(work.name.clone(), 8)]).into();
+        refused(&rules, &work);
     }
 
     #[test]

@@ -26,7 +26,10 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::Poll,
 };
 pub struct Build;
@@ -97,7 +100,9 @@ impl Command for Build {
             cmd.as_str(),
             "serve" | "shell" | "drain" | "resume" | "handover" | "retire" | "waits"
         );
-        tokio::runtime::Runtime::new()?.block_on(async {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let left = Arc::new(AtomicBool::new(false));
+        let done = runtime.block_on(async {
             if !own_identity {
                 // In a turn this is the turn's relay, and no host file is read.
                 let hub = hgl_ai_kit::command::hub(ctx, || {
@@ -128,12 +133,21 @@ impl Command for Build {
                         "shell" => shell(hub, cfg, args).await,
                         _ => {
                             ensure!(args.is_empty(), "unexpected arguments");
-                            serve(hub, cfg, stops()?).await
+                            serve(hub, cfg, stops()?, left.clone()).await
                         }
                     }
                 }
             }
-        })
+        });
+        end(runtime, &left);
+        done
+    }
+}
+/// The end of a runtime waits for its threads. One that `serve` has `left` may never return,
+/// and ends with the process, which until then holds the file of its build.
+pub(crate) fn end(runtime: tokio::runtime::Runtime, left: &AtomicBool) {
+    if left.load(Ordering::SeqCst) {
+        runtime.shutdown_background();
     }
 }
 const HELP: &str = "\
@@ -234,11 +248,13 @@ async fn clear_handover(h: &dyn Hub, key: &str) -> Result<()> {
 }
 /// Serve until the first of `stops`, a handover or a failure, and then until the last
 /// build that runs has ended. While another builder has `builder.lock`, this one is a
-/// standby. The lock goes as soon as only the builds that run are left.
+/// standby. The lock goes as soon as only the builds that run are left. `left` is set if a
+/// thread that may never return still writes in a checkout: see [`end`].
 pub(crate) async fn serve(
     h: Arc<dyn Hub>,
     cfg: Settings,
     mut stops: impl Stream<Item = ()> + Unpin + Send + 'static,
+    left: Arc<AtomicBool>,
 ) -> Result<Done> {
     let key = format!("doc.builder.control.{}", cfg.host);
     // Its own, so that an old and a new builder on one host each read theirs.
@@ -427,6 +443,7 @@ pub(crate) async fn serve(
     }
     obeying.abort();
     worker.shutdown_remote().await;
+    left.store(worker.leaves_writers().await, Ordering::SeqCst);
     // Why the request service ended says more than that it did.
     stopped?;
     served?;
@@ -1854,7 +1871,7 @@ mod tests {
         let place = sent(&hub).unwrap().place;
 
         let read = hub.gate(&format!("get:{name}"));
-        let mut served = std::pin::pin!(serve(builder, cfg, stream::pending()));
+        let mut served = std::pin::pin!(serve(builder, cfg, stream::pending(), Default::default()));
         tokio::select! {
             ended = &mut served => panic!("{:?}", ended.err()),
             () = read.reached() => {}
@@ -1879,7 +1896,7 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let cfg = host_a(root.path());
             let builder = Arc::new(hub.connect("builder.host-a"));
-            let service = serve(builder.clone(), cfg, stream::pending());
+            let service = serve(builder.clone(), cfg, stream::pending(), Default::default());
             let bridge = hub.connect("bridge.host-a");
             let ask = async || {
                 let draft = Draft::new(

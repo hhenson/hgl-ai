@@ -34,7 +34,12 @@ impl Site {
         let (stop, stops) = futures::channel::mpsc::unbounded();
         let cfg = self.worker.lane.cfg.clone();
         let lock = cfg.root.join("builder.lock");
-        let mut served: LocalBoxFuture<_> = Box::pin(crate::cli::serve(self.h.clone(), cfg, stops));
+        let mut served: LocalBoxFuture<_> = Box::pin(crate::cli::serve(
+            self.h.clone(),
+            cfg,
+            stops,
+            Default::default(),
+        ));
         tokio::select! {
             ended = &mut served => panic!("{:?}", ended.err()),
             row = self.ended(FIRST) => panic!("ended before the step started: {row}"),
@@ -253,6 +258,58 @@ async fn the_checkout_of_a_build_that_moved_to_a_peer_is_freed_once_it_is_let_go
     assert_eq!(events[0]["user"]["build"], FIRST);
     assert!(!next.kept.has(FIRST));
     assert_eq!(site.saved(FIRST).await, row);
+}
+
+/// hgl-ai#6013: the cleanup of a lost build never returns. A regression hangs in `end`, as
+/// the program would.
+#[test]
+fn the_program_ends_beside_a_cleanup_of_a_lost_build_that_never_returns() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let left = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (root, _dir, _go) = runtime.block_on(async {
+        let site = Site::new(LINT).await;
+        let h = site.h.as_ref();
+        h.doc_create(&key(FIRST), site.ask(FIRST)).await.unwrap();
+        let cfg = site.worker.lane.cfg.clone();
+        let root = cfg.root.clone();
+        let stops = futures::stream::pending();
+        let served = crate::cli::serve(site.h.clone(), cfg, stops, left.clone());
+        let mut served = Box::pin(served);
+        let make = tokio::select! {
+            ended = &mut served => panic!("{:?}", ended.err()),
+            make = site.hold_phase(&site.script.make, FIRST, async {}) => make,
+        };
+        site.list_build();
+        let (entered, freeing) = oneshot::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        *site.script.free.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered.send(());
+            let _ = wait.recv();
+        }));
+        // Another owner takes the lane, which also stops this one.
+        let owner = owner::owner_doc("host-a");
+        owner::replace(h, &owner, json!({"epoch":i64::MAX}))
+            .await
+            .unwrap();
+        drop(make);
+        tokio::select! {
+            ended = &mut served => panic!("{:?}", ended.err()),
+            freeing = freeing => freeing.unwrap(),
+        }
+        site.clock.advance(chrono::Duration::minutes(15));
+        let error = served.await.err().unwrap().to_string();
+        assert_eq!(error, "successor took over");
+        (root, site.root, go)
+    });
+    assert!(left.load(std::sync::atomic::Ordering::SeqCst));
+    crate::cli::end(runtime, &left);
+    // Its thread still has the checkout, and no other builder gets the build.
+    let next = crate::live::Live::new(&root);
+    assert!(!next.take(FIRST).unwrap());
 }
 
 /// Its thread cannot be stopped, and the next builder could have the checkout again.
