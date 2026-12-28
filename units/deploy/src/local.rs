@@ -609,7 +609,8 @@ mod tests {
         Plain,
         /// No answer reaches the hub, and the agent's wait ends.
         Lost,
-        /// This refusal replaces the answer before the agent reads it.
+        /// All that the agent can read. Whether bytes were there before makes no
+        /// difference to it: a subject holds one answer, as the kit's hub suite shows.
         Refused(&'static str),
     }
     struct Fetched {
@@ -617,6 +618,13 @@ mod tests {
         asked: Vec<Message>,
         parts: usize,
         stage: tempfile::TempDir,
+    }
+    /// The bytes that the request asks for, of a program with this mode.
+    fn part(m: &Message, mode: u32) -> Reply {
+        let from = string(&m.body["bytes"]).split_once('-').unwrap().0;
+        let left = SIZE - from.parse::<usize>().unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(vec![7; left.min(65536)]);
+        Reply::value(json!({"size":SIZE,"mode":mode,"data":data}))
     }
     /// Fetch a program of `SIZE` bytes. The requests are played in their order, and those
     /// after the last play get their bytes.
@@ -644,27 +652,15 @@ mod tests {
                 let ask = asks.next().await.unwrap().unwrap();
                 let m = ask.message.as_ref().unwrap();
                 asked.push(m.clone());
-                let play = plays.next().unwrap_or(Play::Bytes);
-                if matches!(play, Play::Lost) {
-                    ask.ack().await.unwrap();
-                    clock.set(m.env.until.unwrap());
-                    continue;
-                }
-                let from = string(&m.body["bytes"]).split_once('-').unwrap().0;
-                let left = SIZE - from.parse::<usize>().unwrap();
-                let data =
-                    base64::engine::general_purpose::STANDARD.encode(vec![7; left.min(65536)]);
-                let mode = match play {
-                    Play::Plain => 0o644,
-                    _ => 0o755,
+                let reply = match plays.next().unwrap_or(Play::Bytes) {
+                    Play::Bytes => Some(part(m, 0o755)),
+                    Play::Plain => Some(part(m, 0o644)),
+                    Play::Refused(why) => Some(Reply::refused(why)),
+                    Play::Lost => None,
                 };
-                let part = json!({"size":SIZE,"mode":mode,"data":data});
-                let reply = Reply::value(part).body(&m.env.id);
-                builder.answer(m, reply).await.unwrap();
-                if let Play::Refused(why) = play {
-                    let target = m.reply_target().unwrap();
-                    let reply = Reply::refused(why).body(&m.env.id);
-                    builder.replace_reply(&target, reply).await.unwrap();
+                match reply {
+                    Some(reply) => builder.answer(m, reply.body(&m.env.id)).await.unwrap(),
+                    None => clock.set(m.env.until.unwrap()),
                 }
                 ask.ack().await.unwrap();
             }
