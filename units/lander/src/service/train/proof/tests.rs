@@ -514,6 +514,26 @@ async fn a_request_at_fault_or_a_contradiction_comes_before_a_failure() -> Resul
     Ok(())
 }
 
+/// The passes so far can contradict each other before the gate has them all.
+#[tokio::test(start_paused = true)]
+async fn passes_that_contradict_each_other_come_before_a_failure() -> Result<()> {
+    let mut scene = Scene::new().await?;
+    scene.pairs[2].builds("recipe_rev", json!(40));
+    scene.pairs[0].builds("status", json!("fail"));
+    scene.pairs[0].said = 1;
+    let waits = scene.waits().await;
+    assert!(waits.stuck);
+    assert!(waits.requests.is_empty() && waits.failures.is_empty());
+    let why = waits.why.unwrap();
+    let (first, then) = why.split_once("; ").unwrap();
+    assert!(first.starts_with("alpha: different build recipes"), "{why}");
+    assert!(
+        then.starts_with("bravo linux-x86_64: build failed: "),
+        "{why}"
+    );
+    Ok(())
+}
+
 /// A role can have asked for tests of its own on the build of the gate.
 #[tokio::test(start_paused = true)]
 async fn only_the_tests_of_the_gate_itself_are_asked_for_again() -> Result<()> {
