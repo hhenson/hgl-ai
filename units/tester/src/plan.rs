@@ -121,6 +121,24 @@ fn initial(
     Ok(r)
 }
 
+pub fn named_tests(purpose: &str) -> bool {
+    matches!(purpose, "custom" | "iterate")
+}
+
+pub fn needs_asker(purpose: &str) -> bool {
+    purpose == "ready" || named_tests(purpose)
+}
+
+pub(crate) fn ready_release(r: &Value) -> bool {
+    r["purpose"] == "ready"
+        && r["kind"] == "release"
+        && r["asked"]["event"]["kind"] == "evt.builder.built"
+}
+
+pub(crate) fn placed_ready(r: &Value, build: &Value) -> bool {
+    ready_release(r) && build["ready_placement"].is_string()
+}
+
 pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Result<Value> {
     let night = m.env.kind == "evt.scheduler.tick";
     let purpose = if night {
@@ -130,7 +148,7 @@ pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Resul
     };
     let mut event =
         json!({"kind":m.env.kind,"id":m.env.id,"purpose":purpose,"unit":b["unit"],"build":b["id"]});
-    let custom = matches!(purpose, "custom" | "iterate");
+    let custom = named_tests(purpose);
     if custom {
         event["steps"] = b["test"]["steps"].clone();
         if let Some(times) = b["test"].get("times") {
@@ -142,7 +160,7 @@ pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Resul
     } else {
         event["worktree_trigger"] = if night { "nightly" } else { "full" }.into();
     }
-    if custom || purpose == "ready" {
+    if needs_asker(purpose) {
         for k in ["notify", "notify_parts"] {
             if let Some(v) = b.get(k) {
                 event[k] = v.clone()
@@ -240,7 +258,6 @@ pub async fn request(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Value> {
     }
     freeze_plan(&mut r, &b);
     selectors(&r)?;
-    crate::asker::of(&r)?;
     Ok(r)
 }
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::lane::scripted::MAIN;
+use crate::lane::scripted::{MAIN, RESTAGED_TIP, Train};
 
 async fn submit(site: &Site, id: &str, unit: &str) {
     site.worker
@@ -9,13 +9,63 @@ async fn submit(site: &Site, id: &str, unit: &str) {
 }
 
 fn gate(site: &Site, id: &str, unit: &str) -> Value {
+    gate_at(site, id, unit, MAIN)
+}
+
+fn gate_at(site: &Site, id: &str, unit: &str, base: &str) -> Value {
     let mut ask = site.ask(id)["asked"].take();
     ask["request"]["env"]["about"] = json!({"repo":"hgl-ai","issue":12});
     let b = &mut ask["request"]["body"];
     b["purpose"] = "gate".into();
     b["unit"] = unit.into();
-    b["base"] = MAIN.into();
+    b["base"] = base.into();
     site.worker.initial(site.h.as_ref(), id, ask)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plain_repository_gate_reuses_only_work_on_its_base() {
+    use crate::unit::REPOSITORY;
+
+    const RESTAGED: &str = "ffffffffffffffffffffffffffffffffffffffff";
+    let site = Site::with_unit(
+        REPOSITORY,
+        "[[step]]\nname='build'\nrun='true'\non=['nightly','pull-request']\n",
+        None,
+        |_| {},
+    )
+    .await;
+    fs::write(
+        site.root.path().join("task/src/tests.toml"),
+        "repo='hgl-ai'\n[[step]]\nname='test'\nrun='true'\non=['nightly','pull-request']\n",
+    )
+    .unwrap();
+
+    for (id, base, reused) in [
+        (FIRST, MAIN, None),
+        (SECOND, RESTAGED, None),
+        (THIRD, RESTAGED, Some(SECOND)),
+    ] {
+        *site.script.main.lock().unwrap() = Some(base);
+        site.worker
+            .submit(site.h.clone(), gate_at(&site, id, REPOSITORY, base))
+            .await
+            .unwrap();
+        let row = site.ended(id).await;
+        assert_eq!(row["status"], "pass", "{row}");
+        assert_eq!(row["reused"]["from"].as_str(), reused, "{row}");
+        assert_eq!(row["base_sha"], base, "{row}");
+        assert_eq!(row["compared"], base, "{row}");
+        assert_eq!(row["test_plan"], json!([{"name":"test"}]));
+        assert!(row["tree"].is_string(), "{row}");
+        let first = site.saved(FIRST).await;
+        assert_eq!(row["tree"], first["tree"]);
+        assert_eq!(row["head"], first["head"]);
+        let producer = site.saved(reused.unwrap_or(id)).await;
+        assert_eq!(producer["tree"], row["tree"]);
+        assert_eq!(producer["base_sha"], base);
+        assert_eq!(producer["compared"], base);
+        site.worker.drained().await;
+    }
 }
 
 async fn kit() -> Site {
@@ -29,9 +79,118 @@ async fn kit() -> Site {
     site
 }
 
+async fn train() -> Site {
+    let site = kit().await;
+    site.script
+        .kit
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    *site.script.train.lock().unwrap() = Train::Two;
+    site
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_units_of_the_same_train_build_at_the_tip() {
+    share_checkout(train().await).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_train_refuses_an_unrelated_unit() {
+    let site = train().await;
+    submit(&site, FIRST, "other").await;
+    let row = site.ended(FIRST).await;
+    assert_eq!(row["status"], "not-run", "{row}");
+    assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
+    site.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ordinary_ready_pass_still_answers_the_gate_before_checkout() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.submit(FIRST).await;
+    let ready = site.ended(FIRST).await;
+    site.worker.drained().await;
+    assert!(ready["ready_key"].is_string(), "{ready}");
+    submit(&site, SECOND, "demo").await;
+    let gate = site.ended(SECOND).await;
+    site.worker.drained().await;
+    assert_eq!(gate["reused"]["from"], FIRST, "{gate}");
+    assert_eq!(site.script.tree.lock().unwrap().makes.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_saved_ready_pass_at_a_batch_tip_answers_neither_gate_route() {
+    let site = train().await;
+    *site.script.train.lock().unwrap() = Train::Single;
+    site.submit(FIRST).await;
+    let ready = site.ended(FIRST).await;
+    site.worker.drained().await;
+    assert_eq!(ready["status"], "pass", "{ready}");
+    assert!(ready["ready_key"].is_null(), "{ready}");
+    for (id, pr, expected) in [(SECOND, 13, "not-run"), (THIRD, 12, "pass")] {
+        let mut asked = gate(&site, id, "demo")["asked"].take();
+        asked["request"]["body"]["issue"] = json!(pr);
+        asked["request"]["env"]["about"]["issue"] = json!(pr);
+        site.script.tree.lock().unwrap().checkout["key"] = format!("host-a=hgl-ai={pr}").into();
+        let row = site.worker.initial(site.h.as_ref(), id, asked);
+        site.worker.submit(site.h.clone(), row).await.unwrap();
+        let gate = site.ended(id).await;
+        site.worker.drained().await;
+        assert_eq!(gate["status"], expected, "{gate}");
+        assert!(gate["reused"].is_null(), "{gate}");
+        if pr == 12 {
+            assert_ne!(gate["work_key"], ready["work_key"]);
+        } else {
+            assert_eq!(gate["not_run_cause"], "invalid-request", "{gate}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_incorrect_earlier_merge_refuses_even_the_last_target() {
+    let site = train().await;
+    *site.script.train.lock().unwrap() = Train::WrongFirstTree;
+    submit(&site, FIRST, "second").await;
+    let row = site.ended(FIRST).await;
+    assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
+    site.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_revert_keeps_the_earlier_target_even_when_only_second_remains() {
+    let site = train().await;
+    *site.script.train.lock().unwrap() = Train::Revert;
+    submit(&site, FIRST, "demo").await;
+    let row = site.ended(FIRST).await;
+    assert_eq!(row["status"], "pass", "{row}");
+    site.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_train_tip_with_the_same_tree_cannot_take_the_first_pass() {
+    let site = train().await;
+    submit(&site, FIRST, "demo").await;
+    let first = site.ended(FIRST).await;
+    site.worker.drained().await;
+    assert_eq!(first["status"], "pass", "{first}");
+    *site.script.train.lock().unwrap() = Train::Restaged;
+    let mut asked = gate(&site, SECOND, "demo")["asked"].take();
+    asked["request"]["body"]["head"] = RESTAGED_TIP.into();
+    let row = site.worker.initial(site.h.as_ref(), SECOND, asked);
+    site.worker.submit(site.h.clone(), row).await.unwrap();
+    let second = site.ended(SECOND).await;
+    site.worker.drained().await;
+    assert_eq!(second["status"], "pass", "{second}");
+    assert_eq!(first["tree"], second["tree"]);
+    assert_ne!(first["work_key"], second["work_key"]);
+    assert!(second["reused"].is_null(), "{second}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn kit_units_read_one_checkout_and_the_last_returns_it() {
-    let site = kit().await;
+    share_checkout(kit().await).await;
+}
+
+async fn share_checkout(site: Site) {
     let (started, mut steps) = tokio::sync::mpsc::unbounded_channel();
     site.run(move |ws, _, _, _| {
         let (go, resume) = oneshot::channel();
@@ -78,6 +237,9 @@ async fn kit_units_read_one_checkout_and_the_last_returns_it() {
     finish_one.send(()).unwrap();
     let done = site.ended(FIRST).await;
     assert_eq!(done["status"], "pass", "{done}");
+    assert_eq!(done["unit"], "demo");
+    assert_eq!(done["head"], HEAD);
+    assert_eq!(done["base_sha"], MAIN);
     assert_eq!(done["taking_tree"], true);
     assert!(
         !site
@@ -91,6 +253,9 @@ async fn kit_units_read_one_checkout_and_the_last_returns_it() {
     finish_two.send(()).unwrap();
     let done = site.ended(SECOND).await;
     assert_eq!(done["status"], "pass", "{done}");
+    assert_eq!(done["unit"], "second");
+    assert_eq!(done["head"], HEAD);
+    assert_eq!(done["base_sha"], MAIN);
     site.worker.drained().await;
     assert!(site.worker.reserved.lock().unwrap().is_empty());
     assert_retired(&site).await;

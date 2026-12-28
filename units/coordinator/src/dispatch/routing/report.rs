@@ -10,13 +10,20 @@ use super::sendback::{Item, fit};
 use super::unserved::ESCALATION;
 use super::*;
 use crate::{events::COMMIT_REFUSED, redact::quoted};
-use hgl_ai_kit::clock::parse_stamp;
+use hgl_ai_kit::{Time, clock::parse_stamp};
 
 /// Kept until its note is out, or the worker's next turn starts.
 #[derive(Serialize, Deserialize)]
 pub(in crate::dispatch) struct Report {
     /// The event's EVT place.
     trigger: u64,
+    /// The EVT that this place is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trigger_in: Option<Origin>,
+    /// What tells its IDs from those of an event at the same place of another
+    /// EVT. One that an earlier version saved keeps the IDs that it had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mark: Option<String>,
     rule: String,
     worker: Worker,
     head: Option<String>,
@@ -69,7 +76,7 @@ enum Halt {
         /// How often its request went out again before this turn.
         tries: usize,
     },
-    /// A reviewer's turn failed for the same reason again, and does not go out
+    /// Its turn failed for the same reason again, and does not go out
     /// again (#5302).
     Repeated {
         /// How many failed turns had this reason since the last clean turn.
@@ -82,6 +89,17 @@ enum Halt {
         /// How many: `prep-failed` in a row, `busy` since the last clean turn.
         times: usize,
         /// What the task waits for now, if this turn left anything open.
+        next: Option<String>,
+    },
+    /// Its turn had the release pass of a Ready build and sent no Ready (#6593).
+    Unready {
+        /// The head that passed.
+        head: String,
+        /// How many such turns since its last Ready.
+        times: usize,
+        /// The request of its worker goes out again.
+        again: bool,
+        /// What the task waits for, if it does not.
         next: Option<String>,
     },
     /// A person or the controller ended its turn.
@@ -174,14 +192,15 @@ impl Row {
         });
         // One that went to the controller is still reviewed if its PR is open.
         let refused = self.refused_ready.as_ref().is_some_and(|r| {
-            r.at >= at && (r.to_worker || self.review.visit().is_none_or(|now| now.head != head))
+            !at.newer(&r.ready())
+                && (r.to_worker || self.review.visit().is_none_or(|now| now.head != head))
         });
         !back && !refused
     }
 
     /// Judge what waits for the end of this turn, which gives the head. A later
     /// turn does as well: the end was lost.
-    fn judge_held(&mut self, m: &Message, served: bool, tuning: &Tuning) {
+    fn judge_held(&mut self, m: &Message, at: At, served: bool, tuning: &Tuning) {
         let b = &m.body;
         for i in 0..self.reports.len() {
             let r = &self.reports[i];
@@ -189,19 +208,18 @@ impl Row {
                 continue;
             };
             let same = b["id"] == held.turn.as_str();
+            let later = !same && at.newer(&r.place()) && b["seat"] == json!(r.worker.seat());
             let over = match b["phase"].as_str() {
-                Some("ended" | "failed") => same,
-                Some("started") => {
-                    !same && r.trigger < m.place.seq && b["seat"] == json!(r.worker.seat())
-                }
+                Some("ended" | "failed") => same || later,
+                Some("started") => later,
                 _ => false,
             };
             if !over {
                 continue;
             }
-            let (trigger, worker, to) = (r.trigger, r.worker.clone(), r.to.clone());
+            let (told, worker, to) = ((r.id(), r.place()), r.worker.clone(), r.to.clone());
             let of = (held.binding, Some(held.turn.clone()));
-            let decides = self.stalled(trigger, &worker, of, to, served);
+            let decides = self.stalled(told, &worker, of, to, served);
             let r = &mut self.reports[i];
             r.held = None;
             if let Decides::Owner = decides {
@@ -274,7 +292,8 @@ impl Row {
 
 /// A worker that nothing starts again, and what is said of it.
 pub(super) struct Halted {
-    pub trigger: u64,
+    /// The event's EVT place.
+    pub at: At,
     pub rule: &'static str,
     pub worker: Worker,
     pub head: Option<String>,
@@ -283,7 +302,7 @@ pub(super) struct Halted {
 }
 
 impl Halted {
-    fn read(m: &Message, worker: Worker, halt: Halt, doc: &Value) -> Self {
+    fn read((m, at): (&Message, At), worker: Worker, halt: Halt, doc: &Value) -> Self {
         let b = &m.body;
         let name = worker.seat().written();
         let turn = b["id"].as_str().unwrap_or_default();
@@ -308,6 +327,31 @@ impl Halted {
                 if let Some(next) = next {
                     what += &format!(", and {next}");
                 }
+                ("turn-failed", what, failure(b))
+            }
+            Halt::Unready {
+                head: passed,
+                times,
+                again,
+                next,
+            } => {
+                let outcome = b["outcome"].as_str().unwrap_or_default();
+                let mut what = format!(
+                    "the release tests passed at {passed}, but turn {turn} of {name}, which was \
+                     to send the Ready, failed, outcome {outcome}: no Ready of that head went out"
+                );
+                if times > 1 {
+                    what += &format!(", {times} times since its last Ready");
+                }
+                what += if again {
+                    ". The worker gets its last request again, with this reason"
+                } else {
+                    ", and it is not run again"
+                };
+                if let Some(next) = next {
+                    what += &format!(". Repair the cause first, then {next}");
+                }
+                head = Some(passed);
                 ("turn-failed", what, failure(b))
             }
             Halt::Unprepared { times, next } => {
@@ -373,7 +417,7 @@ impl Halted {
             }
         };
         Self {
-            trigger: m.place.seq,
+            at,
             rule,
             worker,
             head,
@@ -386,13 +430,14 @@ impl Halted {
 impl Report {
     pub(super) fn new(halted: Halted, decides: Decides, tuning: &Tuning) -> Self {
         let Halted {
-            trigger,
+            at: place,
             rule,
             worker,
             head,
             what,
             said,
         } = halted;
+        let trigger = place.seq;
         let Task { repo, issue } = &worker.task;
         // Mask and cut each as a lander's line is.
         let said: Vec<_> = said
@@ -408,7 +453,7 @@ impl Report {
             title += &format!(
                 "\n`hgl-ai coordinator again {} --reason TEXT` gives this worker one more turn, \
                  once at this head.\n",
-                id(&worker.task, trigger)
+                id(&worker.task, place)
             );
         }
         let what = single_line(&what, tuning.escalation_bytes);
@@ -427,6 +472,8 @@ impl Report {
         }
         let mut report = Self {
             trigger,
+            trigger_in: place.origin,
+            mark: place.mark(),
             rule: rule.into(),
             head,
             to: match decides {
@@ -457,7 +504,28 @@ impl Report {
     }
 
     pub(super) fn id(&self) -> String {
-        id(&self.worker.task, self.trigger)
+        id_of(&self.worker.task, self.trigger, self.mark.as_deref())
+    }
+
+    pub(super) fn place(&self) -> At {
+        At::of(self.trigger, self.trigger_in)
+    }
+
+    /// Find the EVT of its event if an earlier version saved it without.
+    pub(in crate::dispatch) async fn date(
+        &mut self,
+        hub: &dyn Hub,
+        saved: Option<Time>,
+    ) -> Result<()> {
+        if self.trigger_in.is_none() {
+            self.trigger_in = Origin::left(hub, self.trigger, saved).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether what it says is on record.
+    pub(super) async fn told(&self, hub: &dyn Hub) -> Result<bool> {
+        told(hub, &self.worker.task, self.place()).await
     }
 
     fn about(&self) -> About {
@@ -494,8 +562,23 @@ impl Report {
     }
 }
 
-pub(super) fn id(task: &Task, trigger: u64) -> String {
-    format!("halted-{trigger}-{}", crate::review::scope(task))
+fn id_of(task: &Task, trigger: u64, mark: Option<&str>) -> String {
+    let scope = crate::review::scope(task);
+    match mark {
+        Some(mark) => format!("halted-{trigger}-{mark}-{scope}"),
+        None => format!("halted-{trigger}-{scope}"),
+    }
+}
+
+/// The ID of what is told of the event at this place.
+pub(super) fn id(task: &Task, at: At) -> String {
+    id_of(task, at.seq, at.mark().as_deref())
+}
+
+/// Whether it is on record, also under the ID that an earlier version gave it.
+pub(super) async fn told(hub: &dyn Hub, task: &Task, at: At) -> Result<bool> {
+    let before = id_of(task, at.seq, None);
+    Ok(hub.fetch(&id(task, at)).await?.is_some() || hub.fetch(&before).await?.is_some())
 }
 
 impl Handling<'_> {
@@ -507,22 +590,22 @@ impl Handling<'_> {
         row: &mut Row,
         m: &Message,
     ) -> Result<()> {
-        let trigger = m.place.seq;
+        let at = At::read(hub, m).await?;
         let tuning = self.tuning.get();
         let served = !self.landing.followed(&row.task.repo);
         let started = m.body["phase"] == "started";
         if started {
-            row.judge_held(m, served, &tuning);
+            row.judge_held(m, at, served, &tuning);
             // It goes on, so a note that is still kept back says nothing new.
             row.reports.retain(|r| {
-                !r.decided || r.trigger > trigger || json!(r.worker.seat()) != m.body["seat"]
+                !r.decided || r.place().newer(&at) || json!(r.worker.seat()) != m.body["seat"]
             });
-            row.drop_unserved_escalations(hub, trigger, &m.body["seat"])
+            row.drop_unserved_escalations(hub, at, &m.body["seat"])
                 .await?;
         }
-        row.one_more.observe(&row.task, m);
+        row.one_more.observe(&row.task, m, at);
         if !started {
-            row.judge_held(m, served, &tuning);
+            row.judge_held(m, at, served, &tuning);
         }
         row.ended_clean(m)?;
         let Some((worker, mut halt)) = halt(m).filter(|(w, _)| w.task == row.task) else {
@@ -549,15 +632,31 @@ impl Handling<'_> {
             }
         }
         if let Halt::Failed { tries } = &mut halt {
-            if Box::pin(self.turn_again(hub, row, m, &worker)).await? {
+            let again = Box::pin(self.turn_again(hub, row, m, &worker)).await?;
+            let last = row.failures.get(&worker.role);
+            let unready = match last.and_then(|f| f.unready_at(at)) {
+                Some(times) => {
+                    let head = self.without_ready(hub, row, &m.body, &worker).await?;
+                    head.map(|head| (head, times))
+                }
+                None => None,
+            };
+            if again && unready.is_none() {
                 return Ok(());
             }
-            let last = row.failures.get(&worker.role);
             *tries = last.map_or(0, |f| f.tries);
-            let repeated = last.and_then(|f| failed::repeated(f, &m.body));
+            let repeated = row.repeated(&worker, &m.body);
             let prep_again = failed::prep_failed(&m.body)
                 && last.is_some_and(|f| f.unprepared >= failed::UNPREPARED);
-            if failed::not_run(&m.body)
+            if let Some((head, times)) = unready {
+                let next = row.next_step(hub, &worker, &m.body).await?;
+                halt = Halt::Unready {
+                    head,
+                    times,
+                    again,
+                    next: next.filter(|_| !again),
+                };
+            } else if failed::not_run(&m.body)
                 && (failed::busy(&m.body) || prep_again || repeated.is_none())
             {
                 let times = last.map_or(0, |f| {
@@ -603,9 +702,7 @@ impl Handling<'_> {
                 return Ok(());
             }
         }
-        if row.reports.iter().any(|r| r.trigger == trigger)
-            || hub.fetch(&id(&row.task, trigger)).await?.is_some()
-        {
+        if row.reports.iter().any(|r| r.place().is(&at)) || told(hub, &row.task, at).await? {
             return Ok(());
         }
         let mut held = None;
@@ -619,7 +716,7 @@ impl Handling<'_> {
             let to = control(&rules(hub).await?, "controller");
             // The turn can still move the head.
             let waits = matches!(halt, Halt::Blocked);
-            if waits && row.one_more.waits_for_head(&worker, trigger) {
+            if waits && row.one_more.waits_for_head(&worker, at) {
                 held = turn.clone().map(|turn| Held { turn, binding });
             }
             // A failed checkout belongs to the note it took. A queued replacement
@@ -630,14 +727,19 @@ impl Handling<'_> {
                     .owed_review(hub, &worker, &m.body["notes"])
                     .await?
                     .is_none();
+            // It goes on by itself, so there is no turn for the controller to give.
+            let goes_on = matches!(halt, Halt::Unready { again: true, .. });
             match to {
-                to if replaced_checkout => Decides::Control(to),
+                to if replaced_checkout || goes_on => Decides::Control(to),
                 Some(to) if held.is_some() && served => Decides::Again(to),
                 to if held.is_some() => Decides::Control(to),
-                to => row.stalled(trigger, &worker, (binding, turn), to, served),
+                to => {
+                    let told = (id(&row.task, at), at);
+                    row.stalled(told, &worker, (binding, turn), to, served)
+                }
             }
         };
-        let halted = Halted::read(m, worker, halt, &doc);
+        let halted = Halted::read((m, at), worker, halt, &doc);
         row.reports.push(Report {
             held,
             ..Report::new(halted, decides, &tuning)

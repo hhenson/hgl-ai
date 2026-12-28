@@ -1182,6 +1182,21 @@ async fn served(
     Fleet,
     tokio::process::Child,
 ) {
+    served_by(host, set, tokio::process::Command::new(program()), &[]).await
+}
+
+/// `command` is the program to serve with, and `limits` go into `[deploy.limits]`.
+#[cfg(feature = "integration")]
+async fn served_by(
+    host: &str,
+    set: Option<Value>,
+    mut command: tokio::process::Command,
+    limits: &[(&str, u64)],
+) -> (
+    hgl_ai_kit::testing::layout::LaidOut,
+    Fleet,
+    tokio::process::Child,
+) {
     use hgl_ai_kit::testing::layout::{LaidOut, Layout};
     let layout = Layout::read(std::path::Path::new("../../contracts")).unwrap();
     let per_host = |id: &str| layout.units.iter().any(|u| u.unit == id && u.per_host);
@@ -1213,13 +1228,16 @@ async fn served(
     std::fs::write(dir.join("installer"), text).unwrap();
     let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
     std::fs::set_permissions(dir.join("installer"), mode).unwrap();
-    let settings = json!({"deploy":{"repo":"hgl-ai","host":"demo","keys":f.opts.keys,"manifests":dir,"taken":f.opts.taken,"credential":dir.join("conn"),"signer":dir.join("sign"),"hub":hub.url(),"installer":dir.join("installer")}});
+    let mut settings = json!({"deploy":{"repo":"hgl-ai","host":"demo","keys":f.opts.keys,"manifests":dir,"taken":f.opts.taken,"credential":dir.join("conn"),"signer":dir.join("sign"),"hub":hub.url(),"installer":dir.join("installer")}});
+    for (name, value) in limits {
+        settings["deploy"]["limits"][*name] = json!(value);
+    }
     let path = dir.join("host.toml");
     std::fs::write(&path, toml::to_string(&settings).unwrap()).unwrap();
     if let Some(set) = set {
         f.hub("deploy").doc_create(SET, set).await.unwrap();
     }
-    let service = tokio::process::Command::new(program())
+    let service = command
         .arg("serve")
         .env("HGL_AI_HOST_FILE", path)
         .kill_on_drop(true)

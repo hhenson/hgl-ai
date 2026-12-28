@@ -319,6 +319,81 @@ fn retry_republishes_the_running_step_with_one_attempt_budget() {
 }
 
 #[test]
+fn packed_retry_keeps_the_first_failure_without_coverage() {
+    use crate::driver::test_retry::{IDS, MODE};
+
+    let first = concat!(
+        "hgl-test-programs-plan [\"core:lists\",\"sdk:length\",\"sdk:other\"]\n",
+        "hgl-test-program [\"core:lists\",false]\n",
+        "hgl-test-program [\"sdk:length\",false]\n",
+        "hgl-test-program [\"sdk:other\",true]\n",
+        "hgl-test-programs-complete 3\n",
+    );
+    for (exit, limit, retry, expected) in [
+        (
+            0,
+            None,
+            concat!(
+                "hgl-test-programs-plan [\"core:lists\",\"sdk:length\"]\n",
+                "hgl-test-program [\"core:lists\",true]\n",
+                "hgl-test-program [\"sdk:length\",true]\n",
+                "hgl-test-programs-complete 2\n",
+            ),
+            StepStatus::Pass,
+        ),
+        (
+            101,
+            None,
+            "hgl-test-program [\"core:lists\",false]\nhgl-test-programs-complete 1\n",
+            StepStatus::Fail,
+        ),
+        (
+            0,
+            None,
+            "hgl-test-programs-plan [\"sdk:other\"]\nhgl-test-program [\"sdk:other\",true]\nhgl-test-programs-complete 1\n",
+            StepStatus::Fail,
+        ),
+        (143, Some("time"), "interrupted retry\n", StepStatus::Fail),
+        (137, Some("memory"), "interrupted retry\n", StepStatus::Fail),
+    ] {
+        let mut build = Build::new(&[("suite", &[])]);
+        build.recipe.steps[0].env.insert(MODE.into(), "1".into());
+        let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+            let ids = step.env.iter().find(|(k, _)| k == IDS);
+            let (text, exit, limit) = if log.with_file_name("suite@first.log").exists() {
+                assert_eq!(
+                    ids.map(|(_, v)| v.as_str()),
+                    Some("[\"core:lists\",\"sdk:length\"]")
+                );
+                (retry, exit, limit)
+            } else {
+                assert!(ids.is_none());
+                (first, 101, None)
+            };
+            std::fs::write(log, text).unwrap();
+            StepRun {
+                exit: Some(exit),
+                limit,
+                ..Default::default()
+            }
+        });
+        let done = build.run::<1>(&exec, &Cancel::default(), |_| {});
+        let row = &done.summary.steps[0];
+        assert_eq!(row.status, expected);
+        assert_eq!(row.flaky, expected == StepStatus::Pass);
+        if (exit == 0 && expected == StepStatus::Fail) || limit.is_some() {
+            assert_eq!(row.exit, Some(101));
+            assert_eq!(row.limit.as_deref(), limit);
+            let log = std::fs::read_to_string(build.opts.log_dir.join("suite.log")).unwrap();
+            assert!(log.starts_with(first));
+            assert!(!log.contains("interrupted retry"));
+        } else {
+            assert!(row.first_attempt.is_some());
+        }
+    }
+}
+
+#[test]
 fn gate_retries_before_fail_fast_and_keeps_both_logs() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     for keep_going in [false, true] {
@@ -1395,8 +1470,8 @@ fn ready_steps_keep_cargo_groups_exclusive() {
             "small" => (3, "/groups/lint"),
             _ => unreachable!(),
         };
-        assert!(get("TMPDIR").ends_with(&format!("/s{index}")));
-        assert!(get("HOME").ends_with(&format!("/s{index}.home")));
+        assert!(std::path::Path::new(get("TMPDIR")).ends_with(format!("s{index}")));
+        assert!(std::path::Path::new(get("HOME")).ends_with(format!("s{index}.home")));
         let jobs = get("CARGO_BUILD_JOBS").parse::<usize>().unwrap();
         assert_eq!(jobs, 1);
         assert_eq!(get("RUST_TEST_THREADS"), jobs.min(2).to_string());
@@ -1521,6 +1596,12 @@ fn macos_session_steps_overlap_until_the_pool_is_full() {
         .run::<1>(&exec, &Cancel::default(), |summary| {
             if !waited_for_memory && summary.waiting_jobs.get(names[2]) == Some(&4) {
                 assert_eq!(statuses(summary), [StepStatus::Running; 2]);
+                let admission = summary.admission.as_ref().unwrap();
+                assert_eq!(admission.step, names[2]);
+                assert_eq!(admission.reason, "memory-pool");
+                assert_eq!(admission.request_bytes, 8 << 30);
+                assert_eq!(admission.available_bytes, None);
+                assert_eq!(admission.pool_free_bytes, Some(0));
                 tick(7);
                 waited_for_memory = true;
                 release_sdk.open();
@@ -1528,6 +1609,7 @@ fn macos_session_steps_overlap_until_the_pool_is_full() {
         })
         .summary;
     assert!(waited_for_memory);
+    assert!(summary.admission.is_none());
     assert_eq!(statuses(&summary), [StepStatus::Pass; 3]);
     for ((step, name), cap) in summary.steps.iter().zip(names).zip([2, 12, 8]) {
         assert_eq!(step.name, name);

@@ -129,10 +129,18 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::below("")
+    }
+
+    /// The fixture in the directory `below` of its temporary one.
+    fn below(below: &str) -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join(below);
+        fs::create_dir_all(&root).unwrap();
         let src = root.join("work/demo-12/src");
         let forge = root.join("forge.git");
+        // Model the host's scratch separately from the task filesystem.
+        fs::create_dir(root.join("scratch")).unwrap();
         fs::create_dir_all(&src).unwrap();
         fs::create_dir_all(&forge).unwrap();
         let config = root.join("gitconfig");
@@ -340,6 +348,7 @@ exec '{}' --exact role_helper --nocapture 3>&1 >/dev/null"#,
         let mut cmd = Command::new(self.role());
         cmd.args(["roles", "turn", "--request", "request", "--json"])
             .current_dir(&self.root)
+            .env("TMPDIR", self.root.join("scratch"))
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("HGL_AI_TEST_CGROUPS", self.root.join("cgroup"))
             .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
@@ -575,8 +584,38 @@ fn only_agy_gets_a_terminal_in_its_sandbox() {
 }
 
 #[test]
+fn a_redirected_author_target_refuses_the_turn_before_cap() {
+    let f = Fixture::new();
+    let cargo = f.src.parent().unwrap().join("tmp/author-cargo");
+    fs::create_dir_all(&cargo).unwrap();
+    std::os::unix::fs::symlink(f.root.join("scratch"), cargo.join("target")).unwrap();
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "failed", "{r}");
+    assert_eq!(r["failure"]["ending"]["kind"], "start-failed", "{r}");
+    assert!(
+        r["failure"]["ending"]["why"]
+            .as_str()
+            .unwrap()
+            .contains("target"),
+        "{r}"
+    );
+    assert!(f.cap.runs().is_empty() && f.run.runs().is_empty());
+    assert!(find(&r, "req.builder.run").is_none());
+    assert_eq!(f.free.runs().len(), 1);
+}
+
+#[test]
 fn assist_mode_commits_and_pushes_what_a_turn_leaves() {
     let f = Fixture::new();
+    f.adaptor(
+        r#"
+test "$CARGO_HOME" = "$HGL_AI_TASK_DIR/tmp/author-cargo/home"
+test "$CARGO_TARGET_DIR" = "$HGL_AI_TASK_DIR/tmp/author-cargo/target"
+test "$CARGO_BUILD_JOBS" = 4
+test "$RUST_TEST_THREADS" = 4
+echo cached >"$CARGO_TARGET_DIR/kept"
+exec run/program "$@""#,
+    );
     let req = assign();
     let r = f.turn(&req);
     assert_eq!(r["outcome"], "clean", "{r}");
@@ -598,10 +637,15 @@ fn assist_mode_commits_and_pushes_what_a_turn_leaves() {
         .collect::<Vec<_>>();
     assert_eq!(
         writable,
-        json!([f.src, f.root.join("sessions/impl-demo-12.2")])
-            .as_array()
-            .unwrap()
-            .as_slice()
+        json!([
+            f.src,
+            f.root.join("sessions/impl-demo-12.2"),
+            f.root.join("work/demo-12/tmp/author-cargo/home"),
+            f.root.join("work/demo-12/tmp/author-cargo/target")
+        ])
+        .as_array()
+        .unwrap()
+        .as_slice()
     );
     let args = &f.run.runs()[0]["args"];
     assert!(
@@ -1515,11 +1559,22 @@ fn a_direct_checkout_keeps_its_state_outside_git_and_the_working_tree() {
     fs::rename(&f.src, f.root.join("moved")).unwrap();
     fs::rename(f.root.join("moved"), &root).unwrap();
     f.src = root;
-    f.adaptor("echo \"$HGL_AI_TASK_DIR\" >task-dir\nexec run/program \"$@\"");
+    f.adaptor(
+        r#"echo "$HGL_AI_TASK_DIR" >task-dir
+echo home >"$CARGO_HOME/marker"
+echo target >"$CARGO_TARGET_DIR/marker"
+exec run/program "$@""#,
+    );
     let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "clean", "{r}");
     f.pushed(&r);
     let dir = PathBuf::from(fs::read_to_string(f.root.join("task-dir")).unwrap().trim());
+    assert_eq!(dir, f.src.with_extension("roles"));
     assert!(!dir.starts_with(&f.src));
+    for cache in ["home", "target"] {
+        let marker = dir.join("tmp/author-cargo").join(cache).join("marker");
+        assert_eq!(fs::read_to_string(marker).unwrap().trim(), cache);
+    }
     for file in ["roles-turn.lock", "work.json"] {
         assert!(dir.join(file).is_file());
         assert!(!f.src.join(".git").join(file).exists());
@@ -2062,4 +2117,218 @@ fn a_failed_free_does_not_retire_the_ready_wait() {
     let retry = f.turn(&j);
     assert!(find(&retry, "evt.roles.ready").is_some());
     assert_eq!(retry["handoff"]["role"]["asked"], json!([OTHER_ASK]));
+}
+
+#[test]
+fn turn_end_formats_only_changed_source_and_keeps_a_file_rustfmt_refuses() {
+    // As a worker's own directory is, so that each absolute path in it is masked.
+    let f = Fixture::below("home/someone");
+    fs::write(
+        f.src.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.100.99\"\n",
+    )
+    .unwrap();
+    fs::write(
+        f.src.join(".gitattributes"),
+        "generated.rs linguist-generated\n",
+    )
+    .unwrap();
+    fs::create_dir(f.src.join("fixtures")).unwrap();
+    let untouched = ["unchanged.rs", "generated.rs", "fixtures/example.rs"];
+    let unformatted = "fn example(){}\n";
+    for path in untouched {
+        fs::write(f.src.join(path), unformatted).unwrap();
+    }
+    f.git.run(&f.src, ["add", "unchanged.rs"]).unwrap();
+    f.git
+        .run(&f.src, ["commit", "-m", "Add a Rust file"])
+        .unwrap();
+    let start = f.head();
+    f.git
+        .run(&f.src, ["push", "origin", "HEAD:refs/heads/q12-fix"])
+        .unwrap();
+    fs::write(f.root.join("task-main"), start).unwrap();
+    let mut formatted = (0..10)
+        .map(|n| format!("changed-{n}.rs"))
+        .collect::<Vec<_>>();
+    formatted.push(format!("{}.rs", "z".repeat(210)));
+    for path in &formatted {
+        fs::write(f.src.join(path), unformatted).unwrap();
+    }
+    fs::write(f.src.join("mode.rs"), "fn mode(){}\n").unwrap();
+    fs::write(f.src.join("broken.rs"), "fn broken(\n").unwrap();
+    script(
+        &f.root.join("bin/rustup"),
+        r#"
+[ "$*" = "run 1.100.99 rustfmt --edition 2024 --emit stdout" ]
+case "$(cat)" in
+    'fn broken(') echo 'unclosed delimiter' >&2; exit 1 ;;
+    'fn mode(){}') chmod 600 mode.rs; printf 'fn mode() {}\n' ;;
+    'fn example(){}') printf 'fn example() {}\n' ;;
+    *) exit 1 ;;
+esac
+"#,
+    );
+
+    let result = f.turn(&assign());
+    f.pushed(&result);
+    let committed = |path: &str| {
+        f.git
+            .run(&f.forge, ["show", &format!("q12-fix:{path}")])
+            .unwrap()
+    };
+    for path in &formatted {
+        assert_eq!(committed(path).trim(), "fn example() {}");
+    }
+    assert_eq!(committed("mode.rs").trim(), "fn mode(){}");
+    assert_eq!(
+        fs::metadata(f.src.join("mode.rs"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let request = find(&result, "req.builder.run").unwrap();
+    let work = f.src.parent().unwrap().join("work.json");
+    let mut journal = read(&work);
+    assert_eq!(journal["ready"][0], f.head());
+    let warnings = journal["ready"][1].as_str().unwrap();
+    assert!(warnings.contains("unclosed delimiter"), "{warnings}");
+    assert!(
+        request["body"]["format_warnings"]
+            .as_str()
+            .unwrap()
+            .contains("unclosed delimiter")
+    );
+    assert!(
+        warnings.contains("rustfmt skipped mode.rs: file changed"),
+        "{warnings}"
+    );
+    for path in untouched {
+        assert_eq!(committed(path).trim(), unformatted.trim());
+    }
+    assert_eq!(committed("broken.rs").trim(), "fn broken(");
+
+    // Simulate interruption after placement. The occupied slot and the held inode
+    // must both survive the next round end, and the transaction must clear.
+    use std::os::unix::fs::MetadataExt as _;
+    let parent = fs::metadata(&f.src).unwrap();
+    let git_dir = f.src.join(".git");
+    let held = git_dir.join("HGL_AI_RUSTFMT_ORIGINAL");
+    #[cfg(target_os = "macos")]
+    {
+        use sha2::{Digest, Sha256};
+
+        let archive_dir = work.with_file_name("tmp");
+        let entries = journal["archived"].as_object_mut().unwrap();
+        for path in &formatted {
+            let name = format!("orig.{:x}", Sha256::digest(path.as_bytes()));
+            assert_eq!(entries[&name]["path"].as_str(), Some(path.as_str()));
+            assert_eq!(
+                fs::read_to_string(archive_dir.join(name)).unwrap(),
+                unformatted
+            );
+        }
+        // An affected worker could stop with both the saved name and its holding link.
+        for (path, suffix) in [("changed-1.rs", ""), ("changed-0.rs", ".1")] {
+            let name = format!("orig.{:x}", Sha256::digest(path.as_bytes()));
+            let legacy = format!("orig.HGL_AI_RUSTFMT_ORIGINAL{suffix}");
+            fs::rename(archive_dir.join(&name), archive_dir.join(&legacy)).unwrap();
+            let entry = entries.remove(&name).unwrap();
+            entries.insert(legacy, entry);
+        }
+        fs::hard_link(archive_dir.join("orig.HGL_AI_RUSTFMT_ORIGINAL.1"), &held).unwrap();
+    }
+    #[cfg(not(target_os = "macos"))]
+    fs::write(&held, unformatted).unwrap();
+    journal["formatting"] = json!({
+        "path": b"changed-0.rs",
+        "parent": format!("{}:{}", parent.dev(), parent.ino())
+    });
+    fs::write(&work, serde_json::to_vec(&journal).unwrap()).unwrap();
+
+    let mut next = assign();
+    next["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
+    f.pushed(&f.turn(&next));
+    assert!(read(&work).get("formatting").is_none());
+    assert!(!held.exists());
+    #[cfg(target_os = "macos")]
+    for name in [
+        "orig.HGL_AI_RUSTFMT_ORIGINAL",
+        "orig.HGL_AI_RUSTFMT_ORIGINAL.1",
+    ] {
+        assert_eq!(
+            fs::read_to_string(work.with_file_name("tmp").join(name)).unwrap(),
+            unformatted
+        );
+    }
+    let kept = fs::read_dir(&git_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("hgl-ai-rustfmt-original-")
+        });
+    #[cfg(target_os = "macos")]
+    assert!(kept.is_none());
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(
+        fs::read_to_string(kept.unwrap().path()).unwrap(),
+        unformatted
+    );
+    assert_eq!(committed("changed-0.rs").trim(), "fn example() {}");
+    let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    assert!(prompt.contains("rustfmt skipped broken.rs"), "{prompt}");
+    let notice = prompt
+        .lines()
+        .find(|line| line.starts_with("The previous round end ran rustfmt"))
+        .unwrap();
+    for path in &formatted {
+        assert!(notice.contains(path), "{notice}");
+    }
+
+    // Simulate interruption after archiving but before clearing the journal.
+    let id = "b1483ca6-5c7a-4b68-b72b-4da66625a45d";
+    let saved_name = format!("hgl-ai-rustfmt-original-{id}");
+    fs::write(git_dir.join(&saved_name), unformatted).unwrap();
+    let mut journal = read(&work);
+    journal["formatting"] = json!({
+        "path": b"changed-0.rs",
+        "parent": format!("{}:{}", parent.dev(), parent.ino()),
+        "archive": id
+    });
+    fs::write(&work, serde_json::to_vec(&journal).unwrap()).unwrap();
+
+    f.adaptor(
+        r#"git -C "$9" rev-parse HEAD >"$9/.git/CHERRY_PICK_HEAD"
+exec run/program "$@""#,
+    );
+    next["turn_id"] = "20261219T120000Z-host-a-impl-demo-12-1-3".into();
+    let refused = f.turn(&next);
+    assert_eq!(refused["round_end"]["pushed"], false, "{refused}");
+    let journal = read(&work);
+    assert!(journal.get("formatting").is_none());
+    let notice = journal["pending_format_archives"][0].as_str().unwrap();
+    assert!(notice.contains(&saved_name), "{notice}");
+    assert!(!notice.contains("home/someone"), "{notice}");
+
+    fs::remove_file(git_dir.join("CHERRY_PICK_HEAD")).unwrap();
+    next["turn_id"] = "20261219T130000Z-host-a-impl-demo-12-1-4".into();
+    next["owed"] = json!({"turn":"evt-formatter","refusal":refused["round_end"]["refusal"]});
+    next.as_object_mut().unwrap().remove("notes");
+    let paid = f.turn(&next);
+    assert_eq!(paid["owed_end"]["pushed"], true, "{paid}");
+    let journal = read(&work);
+    assert!(journal.get("pending_format_archives").is_none());
+    assert_eq!(journal["format_errors"][0], f.head());
+    let warnings = journal["format_errors"][1].as_str().unwrap();
+    assert!(warnings.contains(&saved_name), "{warnings}");
+    assert!(!warnings.contains("home/someone"), "{warnings}");
+    assert_eq!(
+        fs::read_to_string(git_dir.join(saved_name)).unwrap(),
+        unformatted
+    );
 }

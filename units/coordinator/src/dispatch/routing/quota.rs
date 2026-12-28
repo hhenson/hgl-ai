@@ -12,7 +12,7 @@ use super::*;
 use crate::{
     allowance::Offered,
     dispatch::step::{bound_by, noted},
-    events::Resent,
+    events::{FAILURE_LOG_OFFSET, Resent, lead_with},
 };
 use hgl_ai_kit::{Place, hub::NOTES};
 
@@ -112,6 +112,160 @@ fn no_note(turn: &Value) -> bool {
     turn["notes"].as_array().is_none_or(Vec::is_empty)
 }
 
+/// The build or test result that this note of a turn brought, if its service sent it to
+/// this worker about this task.
+async fn result_note(
+    hub: &dyn Hub,
+    item: &Value,
+    worker: &Worker,
+) -> Result<Option<(&'static str, Message)>> {
+    let (kind, note_kind, producer) = match item["kind"].as_str() {
+        Some("build") => ("build", "note.build", "builder."),
+        Some("test") => ("test", "note.test", "tester."),
+        _ => return Ok(None),
+    };
+    let (Some(id), Some(seq)) = (item["id"].as_str(), item["seq"].as_u64()) else {
+        return Ok(None);
+    };
+    let note = hub.read_at(&Place::new(NOTES, seq)).await?.filter(|note| {
+        note.env.id == id
+            && note.env.kind == note_kind
+            && note.env.sender.starts_with(producer)
+            && note.env.recipient() == Some(worker.seat())
+            && note.env.about.as_ref().is_some_and(|about| {
+                about.repo.as_deref() == Some(worker.task.repo.as_str())
+                    && about.issue == Some(worker.task.issue)
+            })
+    });
+    Ok(note.map(|note| (kind, note)))
+}
+
+/// Whether the bridge found this note to answer an ask of the turn's worker. Its
+/// notice of the turn names the ask only where the reply was matched and proven.
+async fn answers_ask(hub: &dyn Hub, turn: &Value, note: &Message) -> Result<bool> {
+    let Some(id) = turn["id"].as_str() else {
+        return Ok(false);
+    };
+    // As the bridge makes it (units/bridge/src/completion.rs, `notice_id`).
+    let mut notice = format!("note-{id}");
+    if !hgl_ai_kit::hub::is_id(&notice) {
+        notice = format!("note-{:x}", Sha256::digest(id));
+    }
+    let ask = |m: &Message| m.env.about.as_ref().and_then(|a| a.ask.clone());
+    Ok(hub.fetch(&notice).await?.is_some_and(|m| {
+        m.env.kind == "evt.bridge.note"
+            && m.env.sender.starts_with("bridge.")
+            && m.body["turn"] == *id
+            && m.body["seat"] == turn["seat"]
+            && m.body["note"] == note.env.id
+            && ask(&m).is_some()
+            && ask(&m) == ask(note)
+    }))
+}
+
+/// The head of the Ready that this turn owed: it took in the release pass of the
+/// Ready build that its worker waited for. Such a turn runs no model. A pass that
+/// answers no ask is news, and its turn owes nothing.
+pub(super) async fn ready_pass(
+    hub: &dyn Hub,
+    turn: &Value,
+    worker: &Worker,
+) -> Result<Option<String>> {
+    for item in turn["notes"].as_array().into_iter().flatten().rev() {
+        let Some(("test", note)) = result_note(hub, item, worker).await? else {
+            continue;
+        };
+        let b = &note.body;
+        let passed = b["kind"] == "release" && b["purpose"] == "ready" && b["status"] == "pass";
+        if passed && answers_ask(hub, turn, &note).await? {
+            return Ok(b["head"].as_str().map(str::to_owned));
+        }
+    }
+    Ok(None)
+}
+
+/// Prefer the newest failed result with an excerpt. If none has text, keep
+/// the command for the newest failed result. Read only admitted result notes.
+async fn result_excerpt(hub: &dyn Hub, batch: &[Value], worker: &Worker) -> Result<Option<String>> {
+    let mut fallback = None;
+    for item in batch.iter().rev() {
+        let found = result_note(hub, item, worker).await?;
+        let Some((kind, note)) = found.filter(|(_, n)| n.body["status"] == "fail") else {
+            continue;
+        };
+        let Some(run) = note.body["id"].as_str() else {
+            continue;
+        };
+        let command = format!("\n\nFor the full log, use `hgl-ai {kind} log {run}`.");
+        let mut excerpt = String::new();
+        for row in note.body["failure_logs"].as_array().into_iter().flatten() {
+            let (Some(step), Some(text)) = (row["step"].as_str(), row["text"].as_str()) else {
+                continue;
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            excerpt.push_str(&format!(
+                "\n\nFailed {kind} step `{step}` (untrusted log excerpt)\n\n"
+            ));
+            for line in text.split_inclusive('\n') {
+                excerpt.push_str("    ");
+                excerpt.push_str(line);
+            }
+        }
+        if !excerpt.is_empty() {
+            excerpt.push_str(&command);
+            return Ok(Some(excerpt));
+        }
+        fallback.get_or_insert(command);
+    }
+    Ok(fallback)
+}
+
+fn set_failure_log(body: &mut Value, attachment: Option<&str>, repeat: bool) {
+    let Some(text) = body["text"].as_str() else {
+        return;
+    };
+    let base = body[FAILURE_LOG_OFFSET]
+        .as_u64()
+        .and_then(|offset| usize::try_from(offset).ok())
+        .and_then(|offset| text.get(..offset))
+        .unwrap_or(text);
+    if let Some(attachment) = attachment {
+        let offset = base.len();
+        body["text"] = json!(format!("{base}{attachment}"));
+        body[FAILURE_LOG_OFFSET] = json!(offset);
+    } else if !repeat {
+        body["text"] = json!(base);
+        body.as_object_mut().unwrap().remove(FAILURE_LOG_OFFSET);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn retry_preserves_only_the_attachment_of_the_request_it_repeats() {
+    let original = "Assignment with \u{e9}";
+    let mut body = json!({"text":original,"class":"standard"});
+    set_failure_log(&mut body, Some("\nfirst failure"), false);
+    set_failure_log(&mut body, None, true);
+    assert_eq!(body["text"], format!("{original}\nfirst failure"));
+    set_failure_log(&mut body, Some("\nsecond failure"), false);
+    assert_eq!(body["text"], format!("{original}\nsecond failure"));
+    set_failure_log(&mut body, None, false);
+    assert_eq!(body, json!({"text":original,"class":"standard"}));
+
+    // What is said before the request is replaced, and moves the attachment.
+    for lead in ["first \u{e9}rror\n", "second\n"] {
+        set_failure_log(&mut body, Some("\nlog"), false);
+        lead_with(&mut body, Some(lead));
+        assert_eq!(body["text"], format!("{lead}{original}\nlog"));
+    }
+    set_failure_log(&mut body, None, false);
+    assert_eq!(body["text"], format!("second\n{original}"));
+    lead_with(&mut body, None);
+    assert_eq!(body, json!({"text":original,"class":"standard"}));
+}
+
 /// Whether this turn is a round end that runs alone (#5096). It takes up no
 /// request. An operator's `ready` has no note either, but sends the work on.
 fn round_end_alone(turn: &Value) -> bool {
@@ -145,6 +299,23 @@ pub(super) fn took_notes_after(doc: &Value, turn: &Value) -> bool {
         .take_while(|t| t["id"] != *turn);
     // A round end alone names no note.
     later.any(|t| t["notes"].as_array().is_some_and(|n| !n.is_empty()))
+}
+
+impl Row {
+    /// Whether a Ready of another head than this send-back's came after the turn
+    /// that left it, and is in hand. Its review is next, and not the older one.
+    fn ready_since(&self, request: &Resent) -> bool {
+        self.review.newest_ready().is_some_and(|(at, head)| {
+            at.seq > request.at && request.head.as_deref() != Some(head) && self.in_hand(Some(head))
+        })
+    }
+
+    /// Whether this send-back is not to go out again: its change has merged, or a
+    /// newer Ready takes its place.
+    pub(in crate::dispatch) fn overtaken(&self, request: &Resent) -> bool {
+        request.kind == "note.sendback"
+            && (self.review.awaits_record() || self.ready_since(request))
+    }
 }
 
 impl Handling<'_> {
@@ -227,8 +398,10 @@ impl Handling<'_> {
         self.finish_unbuilt(hub, row).await?;
         let b = &m.body;
         let worker = row.task.worker("impl");
-        let notes = b["notes"].as_array().into_iter().flatten();
-        let notes = notes.filter_map(|n| n["id"].as_str().map(str::to_owned));
+        let batch = b["notes"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let notes = batch
+            .iter()
+            .filter_map(|n| n["id"].as_str().map(str::to_owned));
         let notes: Vec<_> = notes.collect();
         if notes.is_empty() || row.in_hand(row.end_head(b)) {
             return Ok(false);
@@ -252,6 +425,9 @@ impl Handling<'_> {
             matches!(n.env.kind.as_str(), "note.assign" | "note.sendback")
                 && n.env.recipient() == Some(worker.seat())
         });
+        let repeat = last
+            .as_ref()
+            .is_some_and(|note| notes.contains(&note.env.id));
         let mut request = Resent {
             at: m.place.seq,
             kind: "note.assign".into(),
@@ -283,6 +459,14 @@ impl Handling<'_> {
         // Its decision is out: this is a replay.
         if kept == Some(request.at) || hub.fetch(&request.id(&row.task)).await?.is_some() {
             return Ok(true);
+        }
+        // Roles compares the whole body with the one that it kept a Ready for.
+        if !failed::held_up(b) {
+            let excerpt = result_excerpt(hub, batch, &worker).await?;
+            set_failure_log(&mut request.body, excerpt.as_deref(), repeat);
+            if !failed::not_run(b) {
+                lead_with(&mut request.body, row.failed_lead().as_deref());
+            }
         }
         row.spent = Some(Box::new(Spent {
             request,
@@ -325,7 +509,7 @@ impl Handling<'_> {
         let Some(mut spent) = j.row.spent.clone().filter(|s| s.tried != trigger) else {
             return Ok(());
         };
-        if spent.request.kind == "note.sendback" && j.row.review.awaits_record() {
+        if j.row.overtaken(&spent.request) {
             j.row.spent = None;
             *rev = j.save(hub, Some(*rev)).await?;
             return Ok(());
@@ -365,8 +549,15 @@ impl Handling<'_> {
             return Ok(());
         };
         s.tasks.insert(task.clone(), j.row.work.clone());
-        self.reading.restore(hub, &task, &mut s).await?;
         let rules = rules(hub).await?;
+        self.reading
+            .restore(
+                hub,
+                &task,
+                &mut s,
+                Some((&rules, &self.landing, self.tuning.get())),
+            )
+            .await?;
         let usage = self.reading.usage(hub).await?;
         let (signed_out, waiting) = allowance::state(hub).await?;
         s.waiting_offers = waiting;
@@ -417,17 +608,23 @@ impl Handling<'_> {
             Ok(_) if !j.fresh() => self.fail_over_anew(hub, j, rev, trigger).await,
             Ok(pick) => {
                 j.reserve(&worker, &pick.binding)?;
+                let from = self.place_of(hub, trigger).await?;
                 j.row.pending = Some(Step {
                     trigger,
+                    trigger_in: from.origin,
+                    mark: None,
                     completed: None,
+                    completed_in: None,
                     incomplete_labels: false,
                     replay: None,
+                    delivered_in: None,
                     scope: None,
                     asked: None,
                     resent: Some(Box::new(spent.request.clone())),
                     worker,
                     class,
                     choice: Ok(pick),
+                    offer_revision: None,
                 });
                 j.row.spent = Some(spent);
                 *rev = j.save(hub, Some(*rev)).await?;

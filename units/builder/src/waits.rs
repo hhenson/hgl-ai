@@ -12,6 +12,12 @@ pub(crate) const MOST_ALIVE_FOR: Duration = Duration::from_secs(3600);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Waits {
+    /// Ask the coordinator to place new Ready builds with their tests.
+    pub ready_placement: bool,
+    /// How long the coordinator has to choose the host of a Ready. The asker's own deadline
+    /// ends it earlier.
+    #[serde(with = "text")]
+    pub ready_ask: Duration,
     /// Between two reads of this table.
     #[serde(with = "text")]
     pub reread: Duration,
@@ -44,6 +50,10 @@ pub struct Waits {
     /// builder's value and not their own.
     #[serde(with = "text")]
     pub alive_for: Duration,
+    /// How long another builder may give no sign of life, counted from the end of its last
+    /// one, before this one takes over the builds that it had. 0: never.
+    #[serde(with = "text")]
+    pub absent_for: Duration,
     /// Before the rules document is watched again after its watch ended, and between two
     /// tries to show the step figures in force.
     #[serde(with = "text")]
@@ -60,6 +70,13 @@ pub struct Waits {
     /// look that failed.
     #[serde(with = "text")]
     pub look_retry: Duration,
+    /// Between two looks through the landed artifacts that another builder claimed for this
+    /// one, beside the wake that the other sends.
+    #[serde(with = "text")]
+    pub claim_look: Duration,
+    /// How long such a claim may wait for its build before the log and `health` warn of it.
+    #[serde(with = "text")]
+    pub claim_late: Duration,
     /// How long the copy of an artifact is tried again after a fault of the host. 0: once.
     #[serde(with = "text")]
     pub artifact_copy: Duration,
@@ -78,6 +95,8 @@ pub struct Waits {
 impl Default for Waits {
     fn default() -> Self {
         Self {
+            ready_placement: false,
+            ready_ask: Duration::from_secs(30),
             reread: Duration::from_secs(30),
             kept_retry: Duration::from_secs(30),
             owner_retry: Duration::from_secs(30),
@@ -91,10 +110,15 @@ impl Default for Waits {
             // does not move work. An orderly stop withdraws the sign, so then a claim that
             // is not submitted moves at once, or ends as not run if no other builder is up.
             alive_for: Duration::from_secs(120),
+            // As v2's `sleep_grace`: a laptop that is closed for a while keeps its builds.
+            absent_for: Duration::from_secs(45 * 60),
             rules_retry: Duration::from_secs(30),
             result_retry: Duration::from_secs(15),
             reply_kept: Duration::from_secs(30),
             look_retry: Duration::from_secs(30),
+            claim_look: Duration::from_secs(120),
+            // A release waits for the builds of its packages first.
+            claim_late: Duration::from_secs(3600),
             artifact_copy: Duration::from_secs(60),
             artifact_retry: Duration::from_secs(5),
             fault_known: Duration::from_secs(7 * 86400),
@@ -109,7 +133,14 @@ impl Waits {
     fn of(table: &toml::Table) -> Result<Self, String> {
         let mut waits = Self::default();
         for (key, value) in table {
+            if key == "ready_placement" {
+                waits.ready_placement = value
+                    .as_bool()
+                    .ok_or("waits.ready_placement must be a boolean")?;
+                continue;
+            }
             let field = match key.as_str() {
+                "ready_ask" => &mut waits.ready_ask,
                 "reread" => &mut waits.reread,
                 "kept_retry" => &mut waits.kept_retry,
                 "owner_retry" => &mut waits.owner_retry,
@@ -120,10 +151,13 @@ impl Waits {
                 "cap_grace" => &mut waits.cap_grace,
                 "alive_every" => &mut waits.alive_every,
                 "alive_for" => &mut waits.alive_for,
+                "absent_for" => &mut waits.absent_for,
                 "rules_retry" => &mut waits.rules_retry,
                 "result_retry" => &mut waits.result_retry,
                 "reply_kept" => &mut waits.reply_kept,
                 "look_retry" => &mut waits.look_retry,
+                "claim_look" => &mut waits.claim_look,
+                "claim_late" => &mut waits.claim_late,
                 "artifact_copy" => &mut waits.artifact_copy,
                 "artifact_retry" => &mut waits.artifact_retry,
                 "fault_known" => &mut waits.fault_known,
@@ -146,6 +180,7 @@ impl Waits {
                 Err(format!("waits.{name} is not from {least}s to {most}s"))
             }
         };
+        within("ready_ask", self.ready_ask, 1, 300)?;
         within("reread", self.reread, 1, 3600)?;
         within("kept_retry", self.kept_retry, 1, 3600)?;
         within("owner_retry", self.owner_retry, 1, 3600)?;
@@ -156,16 +191,22 @@ impl Waits {
         within("remote_grace", self.remote_grace, 6, 20)?;
         within("step_output", self.step_output, 1, 60)?;
         // cap uses its own grace once for the command and once for what that left.
-        let cap = 2 * crate::cap::CapSpec::DEFAULT_KILL_AFTER.as_secs();
-        within("cap_grace", self.cap_grace, cap + 1, 300)?;
+        #[cfg(unix)]
+        {
+            let cap = 2 * crate::cap::CapSpec::DEFAULT_KILL_AFTER.as_secs();
+            within("cap_grace", self.cap_grace, cap + 1, 300)?;
+        }
         within("rules_retry", self.rules_retry, 1, 3600)?;
         within("result_retry", self.result_retry, 1, 3600)?;
         within("reply_kept", self.reply_kept, 1, 3600)?;
         within("look_retry", self.look_retry, 1, 3600)?;
+        within("claim_look", self.claim_look, 1, 3600)?;
+        within("claim_late", self.claim_late, 60, 7 * 86400)?;
         within("artifact_copy", self.artifact_copy, 0, 600)?;
         within("artifact_retry", self.artifact_retry, 1, 60)?;
         within("fault_known", self.fault_known, 3600, 90 * 86400)?;
         within("standby_return", self.standby_return, 1, 300)?;
+        within("absent_for", self.absent_for, 0, 7 * 86400)?;
         within("alive_every", self.alive_every, 1, 1800)?;
         // One sign may be late or lost.
         let two = 2 * self.alive_every.as_secs();
@@ -216,7 +257,7 @@ impl Live {
     }
 
     /// Also waits that a table may not have.
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     pub(crate) fn set(&self, in_force: Waits) {
         self.shown.send_modify(|shown| shown.in_force = in_force);
     }
@@ -301,7 +342,15 @@ impl Live {
     }
 }
 
-#[cfg(test)]
+/// Track host-file changes without publishing the owner's waits document.
+pub(crate) async fn follow_waits(clock: &dyn Clock, waits: &Live) {
+    loop {
+        waits.pause(clock, |w| w.reread).await;
+        waits.reread();
+    }
+}
+
+#[cfg(all(unix, test))]
 mod tests {
     use super::*;
     use futures::FutureExt as _;
@@ -312,6 +361,23 @@ mod tests {
         let text = format!("[builder]\nhost = 'host-a'\n{waits}");
         std::fs::write(&path, text).unwrap();
         path
+    }
+
+    #[test]
+    fn ready_placement_is_live_and_off_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = Live::of(file(&dir, ""));
+        assert!(!live.get().ready_placement);
+        for (value, enabled, bad) in [
+            ("true", true, false),
+            ("'yes'", true, true),
+            ("false", false, false),
+        ] {
+            file(&dir, &format!("[builder.waits]\nready_placement = {value}"));
+            live.reread();
+            assert_eq!(live.get().ready_placement, enabled);
+            assert_eq!(live.shown().refused.is_some(), bad);
+        }
     }
 
     #[test]
@@ -335,6 +401,10 @@ mod tests {
                 "waits.kept_retry is not from 1s to 3600s",
             ),
             (
+                "[builder.waits]\nready_ask = '6m'\n",
+                "waits.ready_ask is not from 1s to 300s",
+            ),
+            (
                 "[builder.waits]\nfetch_main = '9s'\n",
                 "waits.fetch_main is not from 10s to 3600s",
             ),
@@ -355,6 +425,14 @@ mod tests {
                 "waits.look_retry is not from 1s to 3600s",
             ),
             (
+                "[builder.waits]\nclaim_look = '0s'\n",
+                "waits.claim_look is not from 1s to 3600s",
+            ),
+            (
+                "[builder.waits]\nclaim_late = '59s'\n",
+                "waits.claim_late is not from 60s to 604800s",
+            ),
+            (
                 "[builder.waits]\nartifact_copy = '11m'\n",
                 "waits.artifact_copy is not from 0s to 600s",
             ),
@@ -373,6 +451,10 @@ mod tests {
             (
                 "[builder.waits]\nstandby_return = '0s'\n",
                 "waits.standby_return is not from 1s to 300s",
+            ),
+            (
+                "[builder.waits]\nabsent_for = '8d'\n",
+                "waits.absent_for is not from 0s to 604800s",
             ),
             (
                 "[builder.waits]\nalive_every = '70s'\n",

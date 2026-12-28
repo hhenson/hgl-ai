@@ -858,8 +858,23 @@ fn seat_plays_every_complete_example_and_finds_only_bad_inputs_on_success() {
         answers: Default::default(),
         lax: false,
     };
-    for id in ids {
-        let (ok, _) = contracts.examples(id).unwrap();
+    let (mut playable, mut incomplete) = (Vec::new(), Vec::new());
+    for &id in &ids {
+        let (ok, bad) = contracts.examples(id).unwrap();
+        for example in ok.iter().chain(&bad) {
+            // A file that the arguments name but the example does not hold.
+            let missing = ["binding", "request"].iter().any(|part| {
+                let named = json!(format!("--{part}"));
+                let args = example.value["args"].as_array();
+                args.is_some_and(|args| args.contains(&named)) && example.value.get(part).is_none()
+            });
+            let list = if missing {
+                &mut incomplete
+            } else {
+                &mut playable
+            };
+            list.push(example.file.clone());
+        }
         let success = ok.iter().find(|e| e.value["exit"] == 0).unwrap();
         seat.answers
             .insert(seat.words(id).remove(0), success.value["result"].clone());
@@ -867,26 +882,20 @@ fn seat_plays_every_complete_example_and_finds_only_bad_inputs_on_success() {
 
     let report = contract::command(&roots, &toml, &seat);
     report.assert_clean();
-    assert_eq!(
-        report
-            .played
+    let files = |names: &[String]| -> Vec<PathBuf> {
+        let mut files: Vec<_> = names
             .iter()
             .filter(|f| f.ends_with(".json"))
-            .count(),
-        42
-    );
-    assert_eq!(report.not_run.len(), 4);
-    for file in [
-        "ok/forgotten.json",
-        "bad/unknown-code.json",
-        "ok/not-accepted.json",
-        "ok/timed-out.json",
-    ] {
-        assert!(
-            report.not_run.iter().any(|f| f.ends_with(file)),
-            "{report:?}"
-        );
-    }
+            .map(PathBuf::from)
+            .collect();
+        files.sort();
+        files
+    };
+    playable.sort();
+    incomplete.sort();
+    assert_eq!(files(&report.played), playable);
+    assert_eq!(files(&report.not_run), incomplete);
+    assert!(!incomplete.is_empty());
     seat.lax = true;
     let report = contract::command(&roots, &toml, &seat);
     // Success also fails on the ok usage error, since forget needs a request on success.

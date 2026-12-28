@@ -114,8 +114,8 @@ fn let_go_of_writers(_: &mut Command) {}
 const POOLED_ENV: &str = "HGL_AI_STEP_POOLED";
 const GRACE: Duration = Duration::from_secs(5);
 
-/// The most bytes of a piped child's output kept in its log.
-pub(crate) const PIPED_LOG_BYTES: u64 = 64 << 20;
+use super::diagnostic::stop_diagnostic;
+pub(crate) use super::diagnostic::{PIPED_LOG_BYTES, append_stop_reason};
 
 /// Starts a lane's children; see the module documentation.
 #[derive(Clone, Default)]
@@ -275,6 +275,8 @@ pub struct Launch {
     /// The command may open a pseudo-terminal.
     pub(super) terminal: bool,
     diagnostics: Option<PathBuf>,
+    /// Private temporary directory retained with the workspace if cap cannot prove drainage.
+    pub(super) temp: Option<tempfile::TempDir>,
     pub(super) registration: Option<crate::driver::SliceRegistration>,
 }
 /// What a takeover found in the records of former holders.
@@ -385,6 +387,7 @@ impl Launcher {
             sockets: None,
             terminal: false,
             diagnostics: None,
+            temp: None,
             registration: None,
         })
     }
@@ -659,6 +662,12 @@ impl Launch {
         if let Some(dir) = cmd.get_current_dir() {
             command.current_dir(dir);
         }
+        if let Some(temp) = &self.temp {
+            command
+                .env("TMPDIR", temp.path())
+                .env("TMP", temp.path())
+                .env("TEMP", temp.path());
+        }
         let mut gated = gate(&self.tag(&command));
         gated.stdin(Stdio::piped()).stdout(Stdio::piped());
         // SAFETY: setsid is async signal safe and has no arguments.
@@ -678,6 +687,8 @@ impl Launch {
             // closes it before invoking the test, even through env -i.
             let evidence = if let Some((held, _)) = &self.recorded {
                 std::fs::File::create_new(held.evidence())?
+            } else if let Some(temp) = &self.temp {
+                tempfile::tempfile_in(temp.path())?
             } else {
                 tempfile::tempfile()?
             };
@@ -878,6 +889,11 @@ impl Launch {
             record.container,
             Container::Cap { .. } | Container::CapSetup | Container::Gate
         ) {
+            // The recorded container may still use the directory. Recovery keeps
+            // the run's scratch until it can prove the container has ended.
+            if let Some(temp) = self.temp.take() {
+                let _ = temp.keep();
+            }
             self.fenced
                 .store(true, std::sync::atomic::Ordering::Release);
             return;
@@ -1000,72 +1016,11 @@ fn apply_reply(r: &mut StepRun, status: i32, reply: CapReply) -> io::Result<()> 
     Ok(())
 }
 
-/// Diagnostic line appended to a step's log when the tester stops it or cap
-/// cuts it short on a resource limit.
-fn stop_diagnostic(r: &StepRun, spec: &CapSpec) -> Option<String> {
-    let reason = match r.limit {
-        Some("memory") => {
-            let cap = crate::cap::format_size(spec.mem_bytes);
-            format!("reached its {cap} memory cap")
-        }
-        Some("time") => match spec.time {
-            Some(time) => {
-                let limit = crate::cap::format_duration(time);
-                format!("reached its {limit} time limit")
-            }
-            None => "reached its time limit".into(),
-        },
-        Some(other) => format!("reached its {other} limit"),
-        None if r.stopped => "cancelled".into(),
-        None => return None,
-    };
-    let mut details = Vec::new();
-    if r.limit == Some("memory")
-        && let Some(peak) = r.peak
-    {
-        details.push(format!("peak {}", crate::cap::format_size(peak)));
-    }
-    if let Some(exit) = r.exit {
-        details.push(format!("exit {exit}"));
-    }
-    if details.is_empty() {
-        Some(format!("hgl-ai tester: step stopped: {reason}"))
-    } else {
-        let details = details.join(", ");
-        Some(format!("hgl-ai tester: step stopped: {reason} ({details})"))
-    }
-}
-
 fn record_stop_reason<W: io::Write>(r: &mut StepRun, spec: &CapSpec, output: &mut StepLog<W>) {
     if let Some(line) = stop_diagnostic(r, spec) {
         r.parsed_bytes = Some(output.written);
         output.append_line(&line);
     }
-}
-
-/// Append the stop or resource-limit diagnostic to an existing step log file
-/// (creating it if absent) without disturbing earlier byte ranges.
-pub(crate) fn append_stop_reason(path: &Path, r: &StepRun, spec: &CapSpec) -> io::Result<()> {
-    use std::io::{Read, Seek, SeekFrom, Write};
-    let Some(line) = stop_diagnostic(r, spec) else {
-        return Ok(());
-    };
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .append(true)
-        .create(true)
-        .open(path)?;
-    let len = file.metadata()?.len();
-    let needs_newline = if len > 0 {
-        file.seek(SeekFrom::End(-1))?;
-        let mut last = [0u8; 1];
-        file.read_exact(&mut last)?;
-        last[0] != b'\n'
-    } else {
-        false
-    };
-    let prefix = if needs_newline { "\n" } else { "" };
-    file.write_all(format!("{prefix}{line}\n").as_bytes())
 }
 
 fn cap_output(mut reader: impl io::Read, mut dest: impl io::Write) -> io::Result<CapReply> {

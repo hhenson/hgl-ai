@@ -1575,6 +1575,7 @@ impl Owner<'_> {
             all.extend(words);
             let login = Login {
                 api: plan.word("forge", &["api_base"])?.into(),
+                owner: plan.word("forge", &["owner"])?.into(),
                 user: plan.forge.worker.clone(),
                 token,
             };

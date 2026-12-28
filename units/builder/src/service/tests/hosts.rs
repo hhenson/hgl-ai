@@ -4,12 +4,16 @@ use crate::{build::Platform, exec::local::Local};
 use hgl_ai_kit::{Answer, Running, clock::ScriptedClock};
 use std::{fs, path::Path};
 
+mod absent;
 mod admission;
 mod away;
+mod claims;
 mod election;
 pub(super) use crate::examples;
 mod gone;
 mod placement;
+mod ready_placement;
+mod ready_rebuild;
 mod repository;
 
 const RECIPE: &str = "repo='demo'\nunit='demo'\n[[step]]\nname='lint'\nrun='true'\n";

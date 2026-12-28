@@ -19,6 +19,7 @@ mod rehearsals;
 mod reopened;
 mod replaced;
 mod replay;
+mod republished;
 mod requests;
 mod reserve;
 mod scratch;
@@ -36,6 +37,14 @@ async fn pack_with(
     p: &Player,
     own: BTreeMap<String, Vec<u8>>,
 ) -> (Value, tokio::task::JoinHandle<()>) {
+    let (built, files) = pack_files(p, own).await;
+    (built, builder(p, files).await)
+}
+
+async fn pack_files(
+    p: &Player,
+    own: BTreeMap<String, Vec<u8>>,
+) -> (Value, BTreeMap<String, Vec<u8>>) {
     let recipe = b"repo='demo'
 unit='builder'
 [[step]]
@@ -68,8 +77,7 @@ parser='cargo'
         )
         .await
         .unwrap();
-    let files = files.into_iter().chain(own).collect();
-    (built, builder(p, files).await)
+    (built, files.into_iter().chain(own).collect())
 }
 
 async fn start(p: &Player, e: &Examples, dir: &Path) -> (Worker, Running) {
@@ -214,6 +222,57 @@ async fn uncertain_fresh_reserves_the_id_until_the_leader_decides_the_replay() {
         server.abort();
         let errors = p.check_published(&manifest);
         assert!(errors.is_empty(), "{errors:?}");
+    }
+}
+
+/// A tester whose first gate build has passed.
+struct Passed {
+    e: Examples,
+    manifest: UnitToml,
+    p: Player,
+    dir: tempfile::TempDir,
+    h: Arc<dyn Hub>,
+    built: Value,
+    server: tokio::task::JoinHandle<()>,
+    w: Worker,
+    service: Running,
+    /// The run with the verdict.
+    first: Value,
+}
+
+impl Passed {
+    async fn stop(mut self) {
+        self.service.stop().await.unwrap();
+        self.w.shutdown().await;
+        self.server.abort();
+        let errors = self.p.check_published(&self.manifest);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+}
+
+async fn passed_build() -> Passed {
+    let e = Examples::new();
+    let manifest = UnitToml::load(&e.manifest()).unwrap();
+    let mut p = Player::new(&e.roots()).unwrap();
+    p.limit_reads(&manifest);
+    let dir = tempfile::tempdir().unwrap();
+    let h = p.connect("tester");
+    let (built, server) = pack(&p).await;
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    deliver_build(&mut p, &mut service, &built).await;
+    w.drained().await;
+    let first = events(&p, "evt.tester.verdict")[0].body["id"].clone();
+    Passed {
+        e,
+        manifest,
+        p,
+        dir,
+        h,
+        built,
+        server,
+        w,
+        service,
+        first,
     }
 }
 

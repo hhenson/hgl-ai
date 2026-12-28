@@ -12,8 +12,9 @@ publishes the returned messages and merges the returned parts of the handoff.
 The role has no hub
 connection. Soft warnings go to stdout while the model runs. Decisions come
 from the bridge on stdin. An answer to a warning counts until cap's hard limit,
-which runs from the start of the command. The role takes that from when it reads cap's soft
-time line, so its own deadline is later than cap's by the delay of that line (hgl-ai#6018).
+which runs from the start of the command. Cap gives that limit in its soft time line, on the
+host's monotonic clock (`hard_at_ms`, hgl-ai#6387). A line of an older cap has none: then the
+role counts from when it reads the line, and its deadline is later than cap's by that delay.
 
 The role pairs each successful `tree make` with `tree free` for the same user.
 The turn request's `life`, which a task has once its issue was opened again,
@@ -47,8 +48,8 @@ checkout is `in-use` while a process with that ID in its environment can be read
 or while that look fails for another reason than that a process ended or refuses it.
 If release fails, the role keeps the commit and push facts and restores
 the previous waits.
-The implementor can write the checkout and the session directory from
-the adaptor's `where` under cap.
+The implementor can write the checkout, the session directory from
+the adaptor's `where` and its two Cargo directories under cap.
 An Agy run gets cap's `--terminal`, since Agy opens a pseudo-terminal for
 each command of its agent, and so does a debugger's, for the program that it
 starts. It then reaches every terminal of its account
@@ -58,7 +59,8 @@ acts. A bad table is refused whole, the last good one stays in force, and
 the message of what a wait ended names the value. All are durations but
 `merge_main`, the two numbers of `bundle_*`, which triage's prompt shows,
 `comment_bytes` and `since_bytes`, which a prompt shows where it cuts, `run_poll_ms`,
-`git_busy_tries`, `diagnostic_bytes`, `turn_gib`, `clone_url`, `record_repos`, `record_bytes` and `ask_words`.
+`git_busy_tries`, `diagnostic_bytes`, `turn_gib`, `cargo_build_jobs`, `rust_test_threads`,
+`clone_url`, `record_repos`, `record_bytes`, `ask_words` and `merge_lost_lines`.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -69,6 +71,7 @@ the message of what a wait ended names the value. All are durations but
 | `child_kill_wait` | `5s` | 1 s to 60 s | for that command's process group to be gone after KILL |
 | `bridge_answer` | `60s` | 5 s to 10 min | for the bridge's reply to `prepared` |
 | `relay_answer` | `75s` | 61 s to 10 min | for the bridge's answer to a command of a run (the bridge waits 60 s for a unit) |
+| `format_answer` | `10s` | 1 s to 60 s | for a toolchain probe or one file’s turn-end formatter |
 | `checkout_git` | `5m` | 0 s to 1 h | for another Git process in the checkout to end, before the commit is given up; `0s` tries once |
 | `checkout_git_retry` | `2s` | 1 s to 60 s | between two tries of that commit |
 | `merge_main` | `true` | `true`, `false` | whether the role brings the task's branch up to date with `main` |
@@ -80,11 +83,14 @@ the message of what a wait ended names the value. All are durations but
 | `git_busy_tries` | `200` | 1 to 10000 | how often a Git program that another process has open for writing is started |
 | `diagnostic_bytes` | `300` | 100 to 2048 | the bytes that a message has at most of what Git said of a failure |
 | `turn_gib` | `16` | 2 to 512 | the memory limit of one turn in GiB, with all that it starts; cap counts it whole against `total_gib` of all caps on the host |
-| `clone_url` | none | an address with `{repo}` | where the forge has a repository, to read the context layers and records from; it holds no credential |
+| `cargo_build_jobs` | `4` | 1 to 256 | `CARGO_BUILD_JOBS` for an implementor on this host |
+| `rust_test_threads` | `4` | 1 to 256 | `RUST_TEST_THREADS` for that implementor's tests |
+| `clone_url` | `[tree] clone_url` in the same host file | an address with `{repo}` | where the forge has a repository, to read the context layers and records from; it holds no credential |
 | `record_repos` | none | a list of names | the repositories that `hgl-ai record` reads beside the turn's own |
 | `record_bytes` | `24576` | 1024 to 1048576 | the bytes that `hgl-ai record` prints at most of a file |
 | `record_answer` | `60s` | 5 s to 10 min | for the forge to give `hgl-ai record` its file |
 | `ask_words` | `150` | 10 to 2000 | the words that a question to the owner (`hgl-ai ask`) has at most |
+| `merge_lost_lines` | `20` | 0 to 9223372036854775807 | unexpected main lines a merge can remove from one file at Ready |
 
 A journal beside the checkout records the writer and starting head before
 launch. The bridge supplies the end envelope ID in `owed.turn` to finish an
@@ -93,6 +99,13 @@ last pushed head in the handoff. If the commit itself is blocked, the role
 checkpoints the earlier writer's eligible changes before launching a repair.
 If that checkpoint fails, the role keeps the earlier writer's journal and
 refuses to launch the replacement.
+At turn end, roles runs the checkout's pinned `rustfmt` on changed Rust
+source before committing. It skips `fixture` and `fixtures` directories and
+paths marked `linguist-generated` or `hgl-ai-fixture` in Git attributes.
+The next worker prompt names the files it rewrote on one line. If rustfmt
+fails on a file or reaches its time limit, roles keeps the staged file
+and records the diagnostic with the Ready request and in the next worker
+prompt for that head. The build runs its formatting check.
 A Git command that reaches the forge ends after `forge_answer` without an
 answer. A turn-level `end` also applies outside the model's run: it stops
 the forge command, `tree make`, `tree free` or the adaptor's `where` that
@@ -297,6 +310,24 @@ the round end would commit it. Where the merge conflicts, the journal keeps
 what was ignored before it. The round end is refused, with the names, while
 the settled `.gitignore` bares any of that, and a checkpoint leaves it out.
 
+## Local checks before Ready
+
+Before each Ready the implementor runs the changed crates' test programs,
+the project's list checks and the cases the issue names (#6517). It fixes
+its failures and names unavailable or unrelated failures in Ready. Only
+the builder and tester supply verdicts. Local checks use the turn's cap
+and take no builder or tester place.
+
+Each launch reads both counts from the host file. Under the task's
+`tmp/author-cargo`, the implementor gets `home` as `CARGO_HOME` and
+`target` as `CARGO_TARGET_DIR`. Cap makes its private scratch under the
+task's `tmp`. Roles refuses a link, a different filesystem from the checkout
+or Cargo storage in the host temporary directory before launching the seat.
+Both directories stay with the task's journal until tree removes the task.
+For a direct checkout, that state lives in the sibling `<name>.roles`
+directory. Both layouts keep the caches outside the checkout and the
+builder's `build` directory.
+
 ## Asking for a Ready build
 
 Inside the turn, `note send --kind ready --headline TEXT [--unit UNIT]
@@ -311,6 +342,20 @@ says what is wanted. Each Ready states it anew. The journal keeps it with
 the author's text, by the head. `evt.roles.ready` has it in `headline` and
 below the first line of its text. A journal from before it gives a Ready
 without one.
+
+For merges from main on the task branch's first-parent history after its
+starting commit, Ready checks files changed by both sides or involved in a
+conflict. It counts extra main lines missing from a resolution only when the
+file is shorter than both parents. Ready refuses a count above `[roles] merge_lost_lines` and reports
+the path, count and first lost main line. To confirm the deletion, copy the
+declaration from the refusal into the Ready body and give the reason. Use one
+`Intentional merge deletion MERGE "PATH": REASON` line per file and merge.
+
+Ready records a remark when the check cannot determine loss, for example when
+there are multiple merge bases, a file may have been renamed without a
+match, or a Git comparison exceeds 8 MiB of output. A skipped comparison
+leaves independent files and merges eligible for checking. A pin turn that finds definite excess loss reports the pushed head to
+the controller so an implementor can inspect it and submit Ready.
 
 The role reads `platforms` of `units/UNIT/unit.toml` as data and runs
 nothing of a recipe. `--platform` limits the list to one OS. Of what is
@@ -551,7 +596,10 @@ The implementor's prompt says how to ask for a Ready build, how the answers
 come, and what is not available. `note send --kind debug` and `--kind
 write-tests` are refused in the turn with the reason (#4206): the coordinator
 routes no ask to a debugger or a test writer yet, so such an ask would wait for
-nobody. The text is
+nobody. A worker that
+lacks only a log names it with `note send --kind blocked --build BUILD` or `--run RUN`: the
+log comes back in the turn through its relay, as untrusted text of at most 64 KiB, and no
+note is sent (#6412). The builder and the tester refuse one of another task. The text is
 in `skills/`, compiled into the program: no home is read or written, and
 v2's skill is not needed. Where the branch has changed one unit since
 `main`, the prompt has the whole command with that unit and its platform.
@@ -1026,8 +1074,8 @@ prompt (#5108, `src/base.rs`): the core, the project's, the role's.
 `context.core` and `context.layers.ROLE` of `doc.rules` place the core's and the role's.
 ROLE is the `role` of the request, such as `implementor`. The project's is `AGENTS.md` in
 the task's repository. The role reads the rules itself, before `prepared`: a worker's run
-may not. `clone_url` of `[roles]` in the host file is the forge's address. The
-layers of one repository come with one fetch; a session that goes on looks at the tip first.
+may not. Roles uses `[roles] clone_url` or falls back to `[tree] clone_url` in the same host
+file. The layers of one repository come with one fetch. A session that goes on looks at the tip first.
 
 A new session has each layer at its commit in the request's `layers`, else at the tip of
 `main`. The prompt names the blob and not the commit, so that a landing which leaves a layer

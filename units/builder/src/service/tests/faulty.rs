@@ -6,7 +6,7 @@ use hgl_ai_kit::{
 };
 
 #[derive(Clone, Copy)]
-pub(in crate::service) enum Fault {
+pub(crate) enum Fault {
     No,
     /// The hub does not get the call.
     Away,
@@ -18,16 +18,30 @@ pub(in crate::service) enum Fault {
 
 type Pick = dyn Fn(&str, &str, &Value) -> Fault + Send + Sync;
 
-pub(in crate::service) struct Faulty {
+pub(crate) struct Faulty {
     hub: Bus,
     pick: Box<Pick>,
     clock: Option<Arc<dyn Clock>>,
+    turn: bool,
 }
 
 impl Faulty {
+    /// The relay of a turn, which gives only the documents that `public` takes.
+    pub(crate) fn in_turn(hub: &Bus, public: fn(&str) -> bool) -> Bus {
+        Arc::new(Self {
+            hub: hub.clone(),
+            pick: Box::new(move |_, name, _| match public(name) {
+                true => Fault::No,
+                false => Fault::Invalid,
+            }),
+            clock: None,
+            turn: true,
+        })
+    }
+
     /// `pick` gets the operation, its document, subject or request ID, and the value
     /// being written when available.
-    pub(in crate::service) fn picked(
+    pub(crate) fn picked(
         hub: &Bus,
         pick: impl Fn(&str, &str, &Value) -> Fault + Send + Sync + 'static,
     ) -> Bus {
@@ -35,25 +49,21 @@ impl Faulty {
             hub: hub.clone(),
             pick: Box::new(pick),
             clock: None,
+            turn: false,
         })
     }
 
-    pub(in crate::service) fn with_clock(hub: &Bus, clock: Arc<dyn Clock>) -> Bus {
+    pub(crate) fn with_clock(hub: &Bus, clock: Arc<dyn Clock>) -> Bus {
         Arc::new(Self {
             hub: hub.clone(),
             pick: Box::new(|_, _, _| Fault::No),
             clock: Some(clock),
+            turn: false,
         })
     }
 
     /// The first `times` calls `call` of `name` have `fault`.
-    pub(in crate::service) fn at(
-        hub: &Bus,
-        call: &str,
-        name: &str,
-        fault: Fault,
-        times: usize,
-    ) -> Bus {
+    pub(crate) fn at(hub: &Bus, call: &str, name: &str, fault: Fault, times: usize) -> Bus {
         let at = (call.to_owned(), name.to_owned());
         let left = Mutex::new(times);
         Self::picked(hub, move |call, name, _| {
@@ -83,17 +93,24 @@ impl Faulty {
         if matches!(fault, Fault::Invalid) {
             return Err(HubError::Invalid(format!("{call} {name}")));
         }
-        Err(HubError::Unreachable {
-            url: "faulty".into(),
-            reason: format!("{call} {name}"),
-        })
+        Err(away(call, name))
+    }
+}
+
+fn away(call: &str, name: &str) -> HubError {
+    HubError::Unreachable {
+        url: "faulty".into(),
+        reason: format!("{call} {name}"),
     }
 }
 
 #[async_trait]
 impl Hub for Faulty {
     fn identity(&self) -> &str {
-        self.hub.identity()
+        match self.turn {
+            true => hgl_ai_kit::hub::relay::IDENTITY,
+            false => self.hub.identity(),
+        }
     }
     fn host(&self) -> Option<&str> {
         self.hub.host()
@@ -168,8 +185,23 @@ impl Hub for Faulty {
         let done = self.hub.doc_update(name, value.clone(), revision);
         self.call("put", name, &value, done).await
     }
+    async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
+        let done = self.hub.doc_delete(name, revision);
+        self.call("delete", name, &Value::Null, done).await
+    }
+    /// `Lost`: the watch opens, and then fails.
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
-        self.hub.doc_watch(name).await
+        match (self.pick)("watch", name, &Value::Null) {
+            Fault::No => self.hub.doc_watch(name).await,
+            Fault::Lost => {
+                let lost = std::future::ready(Err(away("watch", name)));
+                Ok(futures::stream::once(lost).boxed())
+            }
+            _ => Err(away("watch", name)),
+        }
+    }
+    async fn doc_hold(&self, prefix: &str) -> Result<hgl_ai_kit::Held> {
+        self.hub.doc_hold(prefix).await
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.call("keys", prefix, &Value::Null, self.hub.doc_keys(prefix))

@@ -77,7 +77,22 @@ sha256 = "de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72"
 
 [[step]]
 name = "fmt"
-run = "cargo fmt --check"
+run.default = '''
+set -e
+if [ -f python-allowlist.txt ] || [ -f scripts/check-python.sh ]; then
+    sh scripts/check-python.sh
+fi
+exec cargo fmt --check
+'''
+run.windows = '''
+if ((Test-Path 'python-allowlist.txt') -or (Test-Path 'scripts/check-python.sh')) {
+    # Use the shell bundled with Git for Windows.
+    $bash = Join-Path (git --exec-path) '../../../bin/bash.exe'
+    & $bash scripts/check-python.sh
+    if (-not $?) { exit 1 }
+}
+cargo fmt --check
+'''
 cargo_group = "lint"
 parallel_safe = true
 memory_per_job_mib = 128
@@ -231,6 +246,7 @@ on = ["nightly", "release"]
 run.windows = "cargo test --workspace --no-fail-fast --all-features --locked --message-format=json"
 run.default = '''
 set -e
+export CARGO_PROFILE_DEV_OPT_LEVEL="${CARGO_PROFILE_DEV_OPT_LEVEL:-1}"
 set --
 if [ -f crates/hgl_cli/tests/hgraph/gate.txt ]; then set -- --features nightly; fi
 set -- --no-fail-fast --locked "$@" --message-format=json
@@ -239,6 +255,7 @@ exec cargo test --workspace "$@"
 '''
 run.macos = '''
 set -e
+export CARGO_PROFILE_DEV_OPT_LEVEL="${CARGO_PROFILE_DEV_OPT_LEVEL:-1}"
 set --
 if [ -f crates/hgl_cli/tests/hgraph/gate.txt ]; then set -- --features nightly; fi
 set -- --no-fail-fast --locked "$@" --config "profile.dev.package.'*'.opt-level=3" --message-format=json

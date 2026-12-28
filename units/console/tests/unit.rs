@@ -557,6 +557,69 @@ async fn a_build_is_held_until_it_has_ended() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_page_is_told_which_first_tests_failed() {
+    let page = Page::new();
+    let (builder, tester) = (page.hub.connect("builder"), page.hub.connect("tester"));
+    for issue in 8..=10 {
+        let mut build = example("builder/doc.builder.build.v2.examples/ok/ready-worker.json");
+        let id = format!("20261220-020100-ab00{issue:02}");
+        let name = format!("doc.builder.build.{id}");
+        build["id"] = json!(id);
+        build["asked"]["request"]["body"]["issue"] = json!(issue);
+        builder.doc_create(&name, build).await.unwrap();
+    }
+    let now = page.hub.connect("console").clock().now();
+    let ended = |hours: i64| hgl_ai_kit::clock::utc_stamp(now - chrono::Duration::hours(hours));
+    let run = |issue: u64, status: &str, hours: i64| {
+        let mut run = example("tester/doc.tester.run.v2.examples/ok/ready-worker.json");
+        run["id"] = json!(format!("20261220-0202{issue:02}-cd0000"));
+        run["build"] = json!(format!("20261220-020100-ab00{issue:02}"));
+        run["status"] = json!(status);
+        run["ended_at"] = json!(ended(hours));
+        run
+    };
+    // Older than the good one of its task, and not as its contract has it.
+    let mut bad = run(8, "fail", 31);
+    bad["id"] = json!("20261220-020101-cd0000");
+    bad["platform"] = json!("no-platform");
+    let runs = [
+        run(8, "pass", 30),
+        run(9, "running", 0),
+        // It ended before the eight days that the page counts.
+        run(10, "fail", 193),
+        bad,
+    ];
+    let mut at = Vec::new();
+    for (n, run) in runs.into_iter().enumerate() {
+        let name = format!("doc.tester.run.{n}");
+        at.push(tester.doc_create(&name, run).await.unwrap());
+    }
+
+    let first = |hours: i64, failed: bool| json!({ "repo": "demo", "platform": "linux-x86_64", "at": ended(hours), "failed": failed });
+    let mut reader = page.reader();
+    page.beside(async {
+        // Not before all is read.
+        let read = reader.until(|u| u.get("first_tests").is_some()).await;
+        assert_eq!(read["first_tests"], json!([first(30, false)]));
+        page.reader().until(followed).await;
+
+        let failed = run(9, "fail", 1);
+        tester
+            .doc_update("doc.tester.run.1", failed, at[1])
+            .await
+            .unwrap();
+        let update = reader.until(|u| u.get("first_tests").is_some()).await;
+        let both = json!([first(30, false), first(1, true)]);
+        assert_eq!(update["first_tests"], both);
+        // The run itself is over, and a new page has the first tests too.
+        assert_eq!(update["docs"], json!({ "doc.tester.run.1": null }));
+        reader.from = 0;
+        assert_eq!(reader.until(|_| true).await["first_tests"], both);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_page_has_a_title_and_no_more_of_the_text() {
     let page = Page::new();
     let state = page.hub.connect("state");

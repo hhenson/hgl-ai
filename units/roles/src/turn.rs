@@ -455,8 +455,7 @@ impl Checkout {
         if waits || j.items().len() != 1 || j.order()? != unsent.order {
             return None;
         }
-        let check = self.trees.check_ready(&self.dir, &self.file, head);
-        let checked = check.await;
+        let checked = self.check_ready_build(head, &unsent.said.text).await;
         let build = checked.and_then(|()| {
             let build = unsent.build.at(&self.trees, head);
             build.map_err(|e| e.to_string())
@@ -469,27 +468,59 @@ impl Checkout {
             }
         }
     }
+    async fn check_ready_build(&self, head: &str, author: &str) -> Result<(), String> {
+        self.trees.check_ready(&self.dir, &self.file, head).await?;
+        let remarks = self
+            .trees
+            .check_merge_loss(head, &self.file.start, author)
+            .await
+            .map_err(|e| e.to_string())?;
+        for remark in remarks {
+            tracing::warn!("Merge loss check: {remark}");
+        }
+        Ok(())
+    }
+
     /// The request for the Ready `build` at `head`. The Ready comes in a later turn, which
     /// runs no model.
     fn ask_build(&self, j: &Job, head: &str, build: Value, said: note_send::Said) -> Result<Value> {
-        self.journal(|rec| {
+        let warnings = self.journal(|rec| {
             rec.unsent = None;
-            rec.ready = Some((head.to_owned(), said.text));
+            let mut text = said.text;
+            let warnings = rec.format_errors(head).map(str::to_owned);
+            if let Some(errors) = &warnings {
+                text.push_str("\n\nTurn-end formatter diagnostics\n");
+                text.push_str(errors);
+            }
+            rec.ready = Some((head.to_owned(), text));
             rec.headline = Some((head.to_owned(), said.headline));
+            warnings
         })?;
-        Ok(note_send::ready_build(j, head, build))
+        Ok(note_send::ready_build(j, head, build, warnings.as_deref()))
     }
     /// The Ready of a pin updater at `head`, its round end. None: main has all of the branch,
     /// so the pins are there and a pull request would be empty (hgl-ai#3081).
-    async fn pin_ready(&self, j: &Job, head: &str) -> Result<Option<Value>, String> {
-        self.trees.check_pins(&self.file, head).await?;
-        let beyond = self.trees.beyond_main(head).await;
-        if !beyond.map_err(|e| e.to_string())? {
+    async fn pin_ready(&self, j: &Job, head: &str) -> Result<Option<Value>> {
+        self.trees
+            .check_pins(&self.file, head)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        if !self.trees.beyond_main(head).await? {
             return Ok(None);
         }
-        let branch = self.file.branch.as_deref();
-        let branch = branch.ok_or("the task has no branch")?;
-        Ok(Some(note_send::pin_ready(j, branch, head)))
+        let remarks = self
+            .trees
+            .check_merge_loss(head, &self.file.start, "")
+            .await?;
+        let branch = self
+            .file
+            .branch
+            .as_deref()
+            .context("the task has no branch")?;
+        Ok(Some(with_merge_remarks(
+            note_send::pin_ready(j, branch, head),
+            &remarks,
+        )))
     }
     /// `prepared.checkpoint`: the owed round end, with the handoff of the turn that owed it.
     fn checkpoint(&self, j: &Job, writer: &str, end: &Value) -> Value {
@@ -577,6 +608,17 @@ fn unpaid_end(j: &Job, result: &mut Value, why: &str, unmade: Option<&Unmade>) {
     };
     result["outcome"] = outcome.into();
     result["why"] = json!(single_line(why, 512));
+}
+
+fn with_merge_remarks(mut ready: Value, remarks: &[String]) -> Value {
+    if !remarks.is_empty() {
+        let text = ready["body"]["text"].as_str().unwrap_or_default();
+        ready["body"]["text"] = json!(format!(
+            "{text}\n\nMerge loss check\n{}",
+            remarks.join("\n")
+        ));
+    }
+    ready
 }
 
 pub(crate) fn fail(j: &Job, result: &mut Value, why: &str, ending: Option<Value>) {
@@ -1005,8 +1047,22 @@ async fn run_held(
                 };
                 let (said, headline) = (here(work.ready), here(work.headline));
                 let (said, headline) = (said.as_deref(), headline.as_deref());
-                let ready = note_send::stamp_ready(j, &cause, branch, &start, said, headline);
-                result["messages"] = json!([ready]);
+                let checked = control
+                    .step(ck.trees.check_merge_loss(
+                        &start,
+                        &ck.file.start,
+                        said.unwrap_or_default(),
+                    ))
+                    .await;
+                match (control.ended(), checked) {
+                    (Some((why, ending)), _) => fail(j, &mut result, &why, Some(ending)),
+                    (None, Err(why)) => fail(j, &mut result, &why.to_string(), None),
+                    (None, Ok(remarks)) => {
+                        let ready =
+                            note_send::stamp_ready(j, &cause, branch, &start, said, headline);
+                        result["messages"] = json!([with_merge_remarks(ready, &remarks)]);
+                    }
+                }
             }
             (Ok(()), None) => fail(j, &mut result, "the task has no branch", None),
         }
@@ -1064,6 +1120,8 @@ async fn run_held(
                 job: j,
                 file: &ck.meta,
                 held: held.as_deref(),
+                formatted: kept.formatted.as_deref(),
+                format_errors: kept.format_errors(&start),
                 merge: merge.as_ref(),
                 ready: &ready,
                 given: kept.given.get(&j.session_name()),
@@ -1079,6 +1137,16 @@ async fn run_held(
     } else {
         // No run takes the lock that the round end waits for.
         drop(idle);
+    }
+    if run.prompt_delivered
+        && kept.formatted.is_some()
+        && let Err(e) = ck.journal(|rec| {
+            if rec.formatted == kept.formatted {
+                rec.formatted = None;
+            }
+        })
+    {
+        tracing::warn!("the next turn shows the formatter notice again: {e}");
     }
     // No early return from launch can bypass the writer's round end. It
     // commits only once every process of the run is gone (PROTO-28 step 3).
@@ -1153,7 +1221,7 @@ async fn run_held(
             None
         }
         Some((choice, said)) if end["refusal"].is_null() => {
-            let check = ck.trees.check_ready(&ck.dir, &ck.file, head);
+            let check = ck.check_ready_build(head, &said.text);
             let checked = control.step(check).await;
             Some(checked.and_then(|()| {
                 let build = choice.at(&ck.trees, head);
@@ -1305,6 +1373,23 @@ async fn pin_turn(
         match ready {
             Ok(Some(ready)) => result["messages"] = json!([ready]),
             Ok(None) => {}
+            Err(why) if why.is::<crate::merge_loss::Loss>() => {
+                // A pin turn has no author. Park the request and give the controller
+                // the information needed to hand the pushed head to an implementor.
+                let mut about = j.task();
+                about["head"] = end["head"].clone();
+                let text = format!(
+                    "[{}] Pins pushed at {} on {} and Ready blocked. Assign an implementor to inspect the merge and submit Ready with an explanation if the deletion is intended. {}",
+                    j.role,
+                    end["head"].as_str().unwrap_or_default(),
+                    ck.file.branch.as_deref().unwrap_or_default(),
+                    single_line(&why.to_string(), 1024)
+                );
+                result["outcome"] = "blocked".into();
+                result["messages"] = json!([{
+                    "kind": "evt.roles.blocked", "about": about, "body": {"text": text}
+                }]);
+            }
             // The request of a failed turn comes again, and its replay sends the Ready.
             Err(why) => {
                 let why = format!("the pins are pushed, and no Ready was sent: {why}");

@@ -1118,6 +1118,28 @@ function progress(docs) {
 
 const leftOut = (row) => row.selection === "unrelated" || Boolean(row.trigger_skip);
 
+/**
+ * How many first tests of a task failed: a line for each repository, with its platforms. `rows`
+ * are the first tests, as the console found them; `null`: it has not read them all yet. One
+ * whose record states no end is in neither span and is counted as `undated`.
+ */
+export function firstTests(rows, now) {
+  const spans = [["day", now - DAY, now], ["before", now - 8 * DAY, now - DAY]];
+  const share = (of) => Object.fromEntries(spans.map(([name, from, to]) => {
+    const ended = of.filter((r) => time(r.at) > from && time(r.at) <= to);
+    const failed = ended.filter((r) => r.failed).length;
+    return [name, { failed, ended: ended.length, share: ended.length ? `${Math.round((100 * failed) / ended.length)}%` : "" }];
+  }));
+  const by = (of, field) => [...new Set(of.map((r) => r[field]))].sort(text).map((name) => [name, of.filter((r) => r[field] === name)]);
+  const shown = (rows ?? []).filter((r) => !r.at || (time(r.at) > now - 8 * DAY && time(r.at) <= now));
+  return by(shown, "repo").map(([repo, all]) => [repo, all, all.filter((r) => r.at)]).map(([repo, all, of]) => ({
+    repo,
+    ...share(of),
+    undated: all.length - of.length,
+    platforms: by(of, "platform").map(([platform, on]) => ({ platform, ...share(on) })),
+  }));
+}
+
 /** Each build and test run that has not ended, the longest first. */
 export function runs(docs, status) {
   const said = progress(docs);
@@ -1323,56 +1345,70 @@ export function accounts(docs) {
   const allUsage = under(docs, ACCOUNT);
   const usageDocs = allUsage.filter(([, a]) => !a.replaced_by);
   const coordEntries = Object.entries(docs[OPEN]?.accounts ?? {});
+  const sharedByLogin = new Map();
+  const sharedIds = new Set();
+  // A usage key named by multiple logins identifies their shared vendor reading.
+  for (const [name, c] of coordEntries) {
+    if (!c.usage || !coordEntries.some(([other, o]) =>
+      other !== name && o.usage === c.usage && o.runtime === c.runtime)) continue;
+    const hit = usageDocs.find(([id, a]) => id === c.usage && a.runtime === c.runtime)
+      ?? usageDocs.find(([, a]) => `${a.runtime}.${a.account}` === c.usage && a.runtime === c.runtime);
+    if (!hit) continue;
+    sharedByLogin.set(name, hit);
+    sharedIds.add(hit[0]);
+  }
   const byUsageId = new Map();
   const matched = new Set();
   const pair = (id, name, c) => { byUsageId.set(id, [name, c]); matched.add(name); };
-  // Pair only where the coordinator names a reading (`usage`) and the reading still belongs
+  // For a single reference, pair where the coordinator names a reading and it still belongs
   // to the same login, host and runtime (units/coordinator/src/rotation.rs). Absent `usage`
   // means no reading was used; conflicting or unreferenced readings stay separate.
   const sameAccount = (a, name, c) => a.login === name && a.host === c.host && a.runtime === c.runtime;
   for (const [name, c] of coordEntries) {
-    if (!c.usage) continue;
+    if (!c.usage || sharedByLogin.has(name)) continue;
     const hit = usageDocs.find(([id, a]) => id === c.usage && !byUsageId.has(id) && sameAccount(a, name, c));
     if (hit) pair(hit[0], name, c);
   }
   for (const [name, c] of coordEntries) {
-    if (matched.has(name) || !c.usage) continue;
+    if (matched.has(name) || !c.usage || sharedByLogin.has(name)) continue;
     const hit = usageDocs.find(([id, a]) => `${a.runtime}.${a.account}` === c.usage && !byUsageId.has(id) && sameAccount(a, name, c));
     if (hit) pair(hit[0], name, c);
   }
   const usedIds = new Set(allUsage.map(([id]) => id));
-  const rows = usageDocs.map(([id, a]) => {
+  const reading = (usageId, a) => ({
+    usageId,
+    plan: a.plan ?? "",
+    read: a.observed_at,
+    limit: a.limit_reached ?? "",
+    windows: a.buckets.map((b) => ({
+      name: windowName(b.window, b.scope),
+      used: b.used_pct,
+      resets: b.resets_at ?? null,
+      spent: a.forecast?.find((f) => f.scope === b.scope && f.window === b.window)?.spent_at ?? null,
+    })),
+  });
+  const rows = usageDocs.filter(([id]) => !sharedIds.has(id) || byUsageId.has(id)).map(([id, a]) => {
     const coord = byUsageId.get(id);
     return {
       id,
+      ...reading(id, a),
       name: a.label ?? a.login ?? a.account,
       login: a.label && a.login && a.label !== a.login ? a.login : "",
       runtime: a.runtime,
-      plan: a.plan ?? "",
       host: a.host,
-      read: a.observed_at,
-      limit: a.limit_reached ?? "",
-      windows: a.buckets.map((b) => ({
-        name: windowName(b.window, b.scope),
-        used: b.used_pct,
-        resets: b.resets_at ?? null,
-        spent: a.forecast?.find((f) => f.scope === b.scope && f.window === b.window)?.spent_at ?? null,
-      })),
       work: coord ? workOf(coord[0], coord[1]) : null,
     };
   });
   for (const [name, c] of coordEntries) {
     if (matched.has(name)) continue;
+    const shared = sharedByLogin.get(name);
     rows.push({
       id: usedIds.has(name) ? `coordinator.${name}` : name,
+      ...(shared ? reading(...shared) : { usageId: null, plan: "", read: null, limit: "", windows: [] }),
       name,
       login: "",
       runtime: c.runtime ?? "",
-      plan: "",
       host: c.host ?? "",
-      read: null,
-      limit: "",
-      windows: [],
       work: workOf(name, c),
     });
   }
@@ -1398,7 +1434,7 @@ export function allowances(docs, now) {
     for (const w of t.workers ?? []) if (w.account) bound.set(w.account, (bound.get(w.account) ?? 0) + 1);
   }
   return accounts(docs).map((x) => {
-    const a = x.read !== null ? docs[ACCOUNT + x.id] : null;
+    const a = x.usageId !== null ? docs[ACCOUNT + x.usageId] : null;
     const windows = (a?.buckets ?? []).map((b, i) => ({ ...x.windows[i], scope: b.scope, long: span(b.window) }));
     const all = windows.filter((w) => w.scope === "all");
     const [main = null] = [...(all.length ? all : windows)].sort((p, q) => (q.long ?? Infinity) - (p.long ?? Infinity));

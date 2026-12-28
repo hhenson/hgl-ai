@@ -368,7 +368,7 @@ async fn each_start_gives_the_boot_of_the_host() {
     for start in 1..=2 {
         let mut cfg = host_a(root.path());
         cfg.script = None;
-        let service = serve(builder.clone(), cfg, stream::pending());
+        let service = serve(builder.clone(), cfg, stream::pending(), Default::default());
         let stop = async {
             hub.until(|h| ups(h).len() == start).await;
             control(builder.as_ref(), "host-a", "handover")
@@ -472,7 +472,7 @@ async fn a_five_minute_tree_list_reports_starting_health_and_takes_work_after() 
     builder.doc_create(&queued_doc, queued_row).await.unwrap();
     let operator = hub.connect("operator");
     let (stop, stops) = futures::channel::mpsc::unbounded();
-    let mut served = std::pin::pin!(serve(builder.clone(), cfg, stops));
+    let mut served = std::pin::pin!(serve(builder.clone(), cfg, stops, Default::default()));
 
     let listed = tokio::task::spawn_blocking(move || {
         let mut line = String::new();

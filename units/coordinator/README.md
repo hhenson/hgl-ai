@@ -206,7 +206,9 @@ list while the bind of its earlier lifetime has no answer to its void.
 
 Each bind of a task whose issue was opened again after its end has `life`, the
 EVT place of that opening, also for a worker first bound after it (#4450). The
-tree unit refuses the task's place to an earlier life. A void has none.
+tree unit refuses the task's place to an earlier life. A void has none. A land ask
+has the `life` that its step was saved with, on each try (#5250). A step from before
+that names none.
 
 A host in that list takes no new task, so a silent bridge does not fill N. If no
 other account can take the task, its `park` says so with the word `hold`. Only
@@ -431,12 +433,19 @@ repository. Only a current question has a question ID. `progress` is for a queue
 task with no worker and no known cause after `progress_seconds`. Another refused
 bind does not end it.
 
+A seat with `seat_failure_threshold` failed or preparation-failed turns in a
+row raises one operator notice (default 3). The notice names the count, first
+failure time and latest reason. A clean turn ends the series and reports
+recovery if it was announced. Account allowance ends leave the series alone.
+The threshold is in `[coordinator.tuning]`. The notices use the `escalate` action
+of `evt.coordinator.decision`, which the default urgent rules forward to the operator.
+
 ## Triage passes
 
 The coordinator starts each pass of the triage seat over the open issues of one
 repository (#4061, #4553; `src/dispatch/triage.rs`). It sends `note.triage` to the
 one control seat of the rules with the role `triage`. A pass is no task: it binds no
-worker, takes no place of N, and has no row and no decision.
+worker, takes no place of N, and has no task row.
 
 `doc.rules` `triage` names the repositories (`repos`), the count (`new_issues`, 10)
 and the schedule (`schedule`, `triage`). It is read at each event, and other rules
@@ -455,9 +464,13 @@ repository there nothing starts and nothing is counted. A pass starts
 One pass of a repository runs at a time. It ends when a turn that names its note
 ends or fails (`evt.bridge.turn`), or when the note is dropped (`evt.bridge.note`). A
 note that is moved still waits. Issues that are opened meanwhile count for the next
-pass, and if there are enough, the end of this one starts it. A tick meanwhile
-starts no additional pass. The monitor still records the automatic tick. A pass that failed is not tried again: the next
-cause starts another.
+pass, and if there are enough, a successful pass starts it. A tick during a pass
+starts no additional pass. The monitor still records the automatic tick.
+
+A failed or preparation-failed pass is tried once more after
+`triage_retry_seconds` in `[coordinator.tuning]` (default 600). The coordinator
+keeps the deadline in the pass record. If the retry fails, the repository
+waits for the next scheduled tick.
 
 `doc.coordinator.triage.<repo>` holds the last pass and the issues that count. It is
 written before the note goes out. The note's ID is made from the ID of the event that
@@ -568,7 +581,7 @@ redacted and escaped with `redact::line`.
 | `policy_id_bytes` | 80 | 16 to 16384 | An id quoted from review rows that are refused |
 | `policy_error_bytes` | 512 | 16 to 16384 | The decoder's error for review rows it cannot read |
 | `sendback_evidence_bytes` | 16384 | 64 to 65536 | One review's evidence, or its limitations, in a send-back's note, the author's text in a review's, and one receipt's findings in the review of a landed head |
-| `sendback_note_bytes` | 262144 | 4096 to 1000000 | The whole text of a send-back, as its note encodes it. What is cut stays named by its EVT place |
+| `sendback_note_bytes` | 262144 | 4096 to 1000000 | The send-back evidence budget in encoded bytes. A designer’s edits can extend it within the note limit. What is cut stays named by its EVT place |
 | `lander_text_bytes` | 1024 | 64 to 16384 | The text kept from a lander's answer, such as a failed gate's line, a line or a path of the forge's refusal of a Ready, and each text of a worker's report to the controller |
 | `land_ask_seconds` | 30 | 1 to 3600 | Seconds to wait for the lander's reply to one land request |
 | `land_valid_seconds` | 1209600 | 86401 to 31536000 | Seconds for which the lander can take one land request, from each time it is sent. Longer than the day for which the hub takes a repeat for sent already, so that a later try is a new message |
@@ -582,9 +595,24 @@ redacted and escaped with `redact::line`.
 | `not_run_wait_seconds` | 60 | 1 to 86400 | Seconds before work that was not run is first asked for again, where the rules have no `stall_limits.not_run_wait` (see "Work that was not run") |
 | `override_request_seconds` | 300 | 1 to 86400 | Seconds that `hgl-ai coordinator override` waits for the answer, without `--wait` |
 | `again_request_seconds` | 70 | 1 to 3600 | Seconds that `hgl-ai coordinator again` waits for the answer. In a turn the bridge's deadline counts as well (see below) |
+| `ready_linux_weight` | 1 | 1 to 1000 | Relative Linux share for cross-platform Ready placement |
+| `ready_macos_weight` | 1 | 1 to 1000 | Relative macOS share for cross-platform Ready placement |
 | `step_tries` | 3 | 1 to 100 | Tries of one step of the operator or the controller while its outcome is not known. Each can wait `bind_seconds` |
 | `step_retry_seconds` | 300 | 1 to 86400 | Seconds until such a step that is still open, or a bind that got no answer, is tried again |
 | `step_reason_bytes` | 4096 | 64 to 65536 | The operator's reason in the worker's note and the decision |
+
+The tuning health check reports both Ready weights. The coordinator's
+placement handler takes the builder's eligible hosts and each host's build
+and release test slot counts, including occupied slots and queued work.
+It prefers hosts with room in both queues, then ranks by the higher of the
+two projected loads relative to capacity and OS weight. It still chooses
+an eligible host when all are busy. A named OS limits the choice.
+
+Only a builder may ask `req.coordinator.ready-placement`. Its `env.about`
+must name the repository, issue and head. At equal pressure
+prefer fewer waiting jobs, then the author's host, then host name. The
+reply gives the host and reason. It reserves no places. The builder checks
+eligibility again before applying a choice.
 
 An escalation can quote the judge's text, so its detail is cut by the two
 `review_*_bytes` keys before `escalation_bytes`. For refused review rows, a
@@ -737,9 +765,20 @@ Receipts must match the sent request and its historical binding. Compare
 the fixed envelope without the event ID and the complete body for
 checkout conflicts before applying local binding checks. Bound the
 evidence shown in round notes (`round_evidence_bytes`). Only
-the original receipt supplies its effort. Effort-constrained selection
-requires a bound seat event corroborated by bridge history. A fresh binding
-cannot satisfy an effort constraint until #2948. Runtime selectors wait
+the original receipt supplies its effort. A pick for an effort-constrained
+stage goes by the effort of the mix offer, which the bind request carries.
+The bridge's document alone gives a binding its effort: a seat event can
+contradict it, and never stands in for it. A contradiction stays with that
+binding. Before a review note of such a stage goes out, the document must show
+the binding in force and not released, at that effort. If another has followed
+it, pick again. A document that names another task is waited for, as one that
+cannot be read. An order from before the need for an effort was saved is judged
+by the stages that its reviewer's role could take under the rules revision that
+picked it. If that revision cannot be read, the need stands. A receipt's effort
+is known only where it is that of the binding its request was sent to, and
+nothing contradicted that. A stage that needs no effort works without one. A reviewer bound at an effort that the
+stage does not take gets a new binding if an offer has one that it takes.
+Runtime selectors wait
 for runtime evidence that receipt readers can authenticate.
 
 A landing closes its task only when its body holds against
@@ -781,12 +820,14 @@ a later main and carries no list.
 
 A bridge states what each seat does now (`idle`, `busy`, `held`, `limited` and so
 on) over and over (#4679). Of a seat that is no reviewer such an `evt.bridge.seat`
-is done at once. For a reviewer it routes the task when it says something new: a
+is done at once, with one read, by which the task's row comes to know of each EVT
+that it had an event in. For a reviewer it routes the task when it says something new: a
 state, a hold, a binding number, a host, an account or a model. The times of its
 turns are nothing new. A repeat can find that what stood in the way of a review or
 of a closing note is gone, though no event says so. So it routes too, but only
 once the last statement that was taken up is `seat_repeat_s` old, by the times of
-the two events. Any other repeat costs one read. `doc.coordinator.seat.<seat>`
+the two events. The first statement in an EVT that was made again routes as well.
+Any other repeat costs two reads. `doc.coordinator.seat.<seat>`
 holds that last statement. It is saved after the route, so one that was cut is
 taken up when it comes again. A binding that is written, cleared or released is
 always taken up, and `cleared` removes the record.
@@ -843,14 +884,26 @@ The edits go to the author as findings do (#6151, "Send-backs" below), with the 
 `contract-read`, or `receipt-findings` where review findings or an architect's
 objection go with them. If a send-back for this head was out before the designer's
 turn was over, one more takes its place, with the edits and what else still stands.
-The note has the designer's text whole, up to `sendback_note_bytes`. What goes with
-it keeps the room that it needs, up to a quarter. If it is cut there, or EVT no
-longer has it, the note says so, and the round does not count as the author's. The
-decision of the send-back and that of an `escalate` begin with the EVT place of the
-text, since a reason is cut at `escalation_bytes`. The comment with the text on the
-pull request is for `units/forge` (#6152). Only a new head gets a new request: a
-Ready at the same one disputes nothing and records one wait. The next refusal on
-this pull request then goes to a person, until a read has held.
+The note can extend past `sendback_note_bytes` to carry the designer's full text
+within the note limit. Other findings keep up to a quarter of the ordinary
+budget when there is room after the designer’s text. If the text is cut or EVT no longer has it, the note says so and the round
+does not count as the author's. The send-back and escalation decisions name the
+EVT place of the text. An escalation whose reason cuts the designer's text starts
+with `Excerpt:`.
+
+On the pull request, look for a comment beginning with `Designer contract read`.
+Match the head and `EVT N` on its first line to the designer's reply,
+`evt.roles.done` for `passed` or `evt.roles.blocked` for `blocked`. The
+designer's masked text follows. Use the head in the comment even if the
+pull request has since moved.
+
+A later `done` in the same turn can lift a `blocked` reply. A successful
+read opens the gate without a send-back or escalation. When either decision
+cites a reply, use that reply's EVT position to find its comment.
+
+Only a new head gets a new request. A Ready at the same one disputes nothing
+and records one wait. The next refusal on this pull request then goes to a
+person, until a read has held.
 
 A last review that was asked for before the read held does not count, and is
 asked for again, once: an answer to the early one that comes later asks for no
@@ -997,8 +1050,15 @@ stage, as in the policy of 2026-12-19, a clean answer of the final reviewer
 still leaves that earlier review due again, and then the final one: the lander
 counts no receipt from before a finding.
 
-The request for each round after a reviewer's first, at a new head too, ends
-with the author's text of the Ready that it is for, read from EVT at its place,
+A finding or an objection is told by its place and the EVT of that (#6135). After
+EVT is remade another one can come at the place of one that was sent back or
+disputed. It goes to the author first. If a send-back is out, that is at the next
+Ready there, which then disputes nothing. The send-back's row lists the findings
+that its note is for, so one that the author has is told from one that came since.
+A Ready of an earlier EVT disputes nothing of a later one, however high its place is.
+
+Each review request, including a reviewer's first, ends with the author's
+text from the Ready for that head, read from EVT at its place,
 masked, quoted and cut at `sendback_evidence_bytes`. If EVT no longer has it,
 the note says so. The text does not make a request new: a second Ready at a head
 under review asks for no second review.
@@ -1158,6 +1218,37 @@ for a note or an operator's `ready`, takes the place of a request that is not ou
 yet. A round end that the bridge runs alone does not: the request goes out once
 that has ended (#5096).
 
+The next request to the implementor begins with what its failed turn said (#6593):
+`error`, `ending.why`, `ending.reason` and `ending.limit`, each once, masked and
+whole. A Ready can be refused after the turn, so nothing else tells the worker, and
+it would send the same one again. This holds for the repeat, for an operator's
+`assign` and for one more turn at the controller's word, until a clean turn that took
+in a note. A failure without a reason leaves what was said before. Two say nothing:
+a turn that did not run, and one whose commit another Git held up, which is known by
+the setting `[roles] checkout_git` in its error. Roles sends the Ready that it kept of
+the latter only if the request comes again unchanged (#4258), so that repeat gets no
+newer build or test log either.
+
+The turn that takes in the release pass of a Ready build runs no model: it sends
+the Ready, or fails (#6593). If it fails and no Ready of that head is in hand, the
+implementor's last request goes out again as above. What it says first then has the
+head that passed, since the request alone is the older review. The first one already
+gives the `turn-failed` escalation at once, with the head and the error, and says that
+the request goes out again. The second in a row gives it too, and no note. A clean turn
+does not set the count of these back, as the worker can end clean each time and still
+give no Ready. Only a Ready does.
+
+That a turn owed a Ready is taken from the bridge's notice of its note
+(`evt.bridge.note`), which names the ask only where the reply was matched. A release
+pass that answers no ask is news, and its turn fails as any other. A release pass
+that comes while a question to the owner is open makes no Ready either, but its turn
+ends clean and the question is what the task waits for: that is no failure.
+
+A send-back that is to be repeated and is not out yet is dropped when a Ready of
+another head is in hand: the review of that head is next. If a bind to another account
+is open for it, that bind is finished and stands, and the send-back does not follow it.
+The review waits for the outcome of that bind.
+
 A failed turn is not run again, and is told at once, if it took in no note, if
 its binding is no longer in force, if the implementor's Ready is in hand or
 another turn than a round end alone has followed, if the reviewer owes no
@@ -1167,11 +1258,12 @@ spent allowance (`quota`) goes its own way and counts as no failure.
 A turn that the provider refused (`ending.kind` `refused`, `evt.bridge.turn.v3`)
 is a failed turn like any other. The escalation gives the provider's message.
 
-A review turn that fails twice for the same stated reason (`error`,
-`ending.why`, `ending.reason`, or `ending.limit`) since its reviewer's last
-clean turn stops at the second failure and gives the `turn-failed` escalation
-instead of asking again (#5302). The escalation names the `review` override
-step if the review is still owed. A bare crash or bridge restart with no stated
+A turn that fails twice for the same stated reason (`error`, `ending.why`,
+`ending.reason`, or `ending.limit`) since its worker's last clean turn stops at the
+second failure and gives the `turn-failed` escalation, with the reason, instead of
+asking again (#5302). For an implementor both have to state the same `end_head` (#6593),
+and a turn that was not prepared goes by the rule below. The escalation names the
+`review` or the `assign` override step if the work is still owed. A bare crash or bridge restart with no stated
 reason is not matched as a repeated reason, and a clean turn that took in a
 note resets the per-reason counts.
 
@@ -1269,6 +1361,8 @@ can show that an assignment ended a wait before state folds its turn start.
 The coordinator follows the test retry chain in producer records, so a delayed
 stop from an earlier attempt cannot replace the current retry. Exhaustion
 waits until the coordinator can establish that the wait still stands.
+For a release run fenced by the tester with `ready_rebuild`, the builder
+rebuilds on a live host. The coordinator leaves that run alone.
 The request's ID comes from the build or run, so a restart or the same event
 again starts nothing twice. Tries count by the worker's first ask,
 also one that starts after the wait for its reply is over.
@@ -1406,6 +1500,36 @@ a later denial, whatever their places (#6079). For a row that an earlier
 version saved, EVT itself tells: a place that no longer holds that same answer,
 to a request that the step knows, is of an earlier EVT. A copy of a receipt or
 signoff is as old as its original, also if that is of an earlier EVT.
+
+The same holds for all that the row compares with a visit: its start, the Ready
+that a request, a send-back or a landing step rests on, the first place of each
+land ask, an operator's drop and an answer that ended an ask (#6119). A refusal
+or a review of an earlier EVT says nothing of a visit that began in a later one.
+The judge of a review knows no EVT. It gets the places as they are while all are
+of one EVT, and else numbers in the same order. The start and the end of a lifetime,
+the openings of its issue and pull requests, and a landing that is kept for one of
+them are ordered so too (#6238). A landing from before its pull request opened
+again in this lifetime is of the one before, however late it comes. An event can
+still show an earlier opening, so such a landing is kept and judged again. The
+record of an end, a decision on the review inputs and an assignment have a part of
+their own in their ID, since a place comes again in a later EVT. An offer of room, a
+refused Ready and a refused Ready build have a part that is of the EVT, so that the
+same event finds them again. What an earlier version saved keeps its ID.
+The issue's labels, what a bridge says of a seat, the implementor's last turn, the
+designer's word on a read and each refusal of a Ready are ordered so too (#6564). A
+label of a later EVT waits for a document of state from after that EVT was made.
+Room is offered, and an earlier refusal of an offer counts, in that order too. An
+answer that needs the history of its sender's cutoff needs that of its own EVT, of each
+between that and its request's that the task had an event in, and of the request's
+where the cutoff is past the request's place. History that has gone with an EVT, or
+that names none, gives no credit. A row that was saved before today's EVT was made has
+no place of today's.
+State's documents name no EVT.
+An end takes a pull request off the count that state still shows open only where
+the end is of today's EVT, and the document is older or folded less far. What the
+forge said of a pull
+request is folded in that order too, and an event keeps its own entry where one of
+a later EVT has the same place.
 
 Keep an operator's drop as a fact of its head, even if no step knows the
 entry yet or the PR's task is not proved. It counts for the task that the
@@ -1781,6 +1905,11 @@ one `park` decision says so.
 published (`cmd.coordinator.why.v1`): trigger, rule, reason and candidates.
 The command reads no rules and no task row, so nothing is decided again, and
 it writes nothing. A task is its issue: the PR is shown apart from it.
+
+For each Ready build with a recorded placement, `why` also shows its ID,
+current host and reason. It reads these together from the builder's record
+so that a takeover supersedes the original choice. The command limits
+concurrent build reads by `document_reads` and EVT reads by `history_reads`.
 
 Two kinds of decision record the rules' revision, as `rules rN:` before the
 reason: the orders of review routing (review, signoff, send-back, escalation

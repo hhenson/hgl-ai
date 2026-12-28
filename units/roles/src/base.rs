@@ -661,7 +661,7 @@ mod tests {
         let mut control = Control::new(&j, rx);
         let no_places = || Ok(json!({}));
         let base = load(&env, &j, no_places(), &extra, &mut control).await;
-        let unset = Err("[roles] clone_url is not set".to_owned());
+        let unset = Err("clone_url is not set in [roles] or [tree]".to_owned());
         assert_eq!(base.layers[0].read, unset);
         // As the read of the rules does, a step takes the end.
         let end = json!({"turn":j.turn_id,"reason":"stuck","decision":{"action":"end"}});

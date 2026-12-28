@@ -728,15 +728,17 @@ impl ArtifactTarget<'_> {
 }
 
 const INDEX_TREE: &[&str] = &["--no-replace-objects", "write-tree"];
-fn merge_tree_args<'a>(start: &'a str, head: &'a str) -> [&'a str; 6] {
-    [
-        "--no-replace-objects",
-        "merge-tree",
-        "--write-tree",
-        "--no-messages",
-        start,
-        head,
-    ]
+fn with_merge_tree_args<T>(
+    start: &str,
+    head: &str,
+    attributes: Option<&str>,
+    run: impl FnOnce(&[&str]) -> T,
+) -> T {
+    let attr = attributes.map(|at| format!("--attr-source={at}"));
+    let mut args = vec!["--no-replace-objects"];
+    args.extend(attr.as_deref());
+    args.extend(["merge-tree", "--write-tree", "--no-messages", start, head]);
+    run(&args)
 }
 
 /// The directories to grant for running `program`: where it is and where its link leads.
@@ -809,15 +811,16 @@ pub trait Executor: Send + Sync {
     fn index_tree(&self, src: &str, _repo: &str) -> Result<Out, HostError> {
         self.git(src, INDEX_TREE)
     }
-    /// Compute the expected tree for a checkout merged onto a base.
+    /// Replay a checkout merge, using the first parent's attributes for a Batch member.
     fn merge_tree(
         &self,
         src: &str,
         _repo: &str,
         start: &str,
         head: &str,
+        attributes: Option<&str>,
     ) -> Result<Out, HostError> {
-        self.git(src, &merge_tree_args(start, head))
+        with_merge_tree_args(start, head, attributes, |args| self.git(src, args))
     }
     /// Update origin/main in a checkout registered by tree.
     fn fetch_main(&self, src: &str, _repo: &str, cancel: &Cancel) -> Result<(), HostError> {
@@ -1549,26 +1552,9 @@ fn remove_job_locked(h: &dyn HostOps, ws: &Workspace) -> Result<(), HostError> {
 
 pub use crate::recipe::expand_vars;
 
-/// `*` and `?` within one path segment.
-pub fn wildcard(pattern: &str, name: &str) -> bool {
-    fn go(p: &[u8], n: &[u8]) -> bool {
-        match (p.first(), n.first()) {
-            (None, None) => true,
-            (Some(b'*'), _) => go(&p[1..], n) || (!n.is_empty() && go(p, &n[1..])),
-            (Some(b'?'), Some(_)) => go(&p[1..], &n[1..]),
-            (Some(a), Some(b)) if a == b => go(&p[1..], &n[1..]),
-            _ => false,
-        }
-    }
-    go(pattern.as_bytes(), name.as_bytes())
-}
-
-/// The default of `step_artifacts_mib`, in bytes.
-pub const ARTIFACT_LIMIT: u64 = 256 << 20;
+pub use crate::recipe::{ARTIFACT_FILES, ARTIFACT_LIMIT, wildcard};
 /// Why a link, a directory or a device is not kept.
 const NOT_REGULAR: &str = "is not a regular file";
-/// The most artifacts kept of one step.
-pub const ARTIFACT_FILES: usize = 100;
 
 #[cfg(test)]
 mod tests {

@@ -1,0 +1,23 @@
+{
+  "env": {
+    "id": "silent-20261226T051100Z-host-a-triage-1-1-1",
+    "kind": "evt.roles.silent",
+    "v": 1,
+    "time": "20261226T052600Z",
+    "sender": "bridge.host-a",
+    "seat": "triage",
+    "role": "triage"
+  },
+  "body": {
+    "turn": "20261226T051100Z-host-a-triage-1-1",
+    "host": "host-a",
+    "seat": {
+      "kind": "control",
+      "name": "triage"
+    },
+    "alert": 1,
+    "silent_minutes": 15,
+    "processes": [],
+    "unavailable": "Turn process unavailable"
+  }
+}

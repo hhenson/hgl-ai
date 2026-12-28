@@ -164,12 +164,32 @@ fn built(wait: &Value, body: &Value, tested: bool) -> Result<()> {
 fn scope(wait: &Value, body: &Value) -> Result<()> {
     let pass = body["status"] == "pass";
     ensure!(pass || body["status"] == "fail", "a reply without a result");
-    for (key, stated) in [
-        ("platform", true),
-        ("arch", true),
-        ("head", pass),
-        ("purpose", false),
-    ] {
+    if let Some(pairs) = wait.get("ready_alternatives") {
+        let same = |pair: &Value| {
+            ["platform", "arch"]
+                .iter()
+                .all(|key| pair[key].is_string() && pair[key] == body[key])
+        };
+        ensure!(
+            wait["kind"] == "build"
+                && wait["purpose"] == "ready"
+                && wait["host"].is_null()
+                && wait["platform"].is_string()
+                && wait["arch"].is_string()
+                && pairs
+                    .as_array()
+                    .is_some_and(|others| same(wait) || others.iter().any(same)),
+            "the result is outside the Ready platform and architecture pairs"
+        );
+    } else {
+        for key in ["platform", "arch"] {
+            ensure!(
+                wait.get(key).is_none_or(|want| body.get(key) == Some(want)),
+                "the result has another {key} than the ask"
+            );
+        }
+    }
+    for (key, stated) in [("head", pass), ("purpose", false)] {
         let (want, got) = (wait.get(key), body.get(key));
         ensure!(
             want.is_none() || got == want || (got.is_none() && !stated),
@@ -298,6 +318,27 @@ mod tests {
         let asked = r["handoff"]["record"]["role"]["asked"].take();
         let item = &mut r["notes"][0];
         (seat, asked, item["note"].take(), item["matched"].take())
+    }
+
+    #[test]
+    fn ready_pairs_on_a_rebuilt_release() {
+        for name in [
+            "matched-ready-rebuilt",
+            "refused-ready-mixed-pair",
+            "refused-ready-replaced",
+        ] {
+            let example =
+                crate::job::contract(&format!("roles/cmd.roles.turn.v3.examples/ok/{name}.json"));
+            let request = &example["request"];
+            let item = &request["notes"][0];
+            let got = super::check(
+                &request["seat"],
+                Some(&request["handoff"]["record"]["role"]["asked"]),
+                &item["note"],
+                Some(&item["matched"]),
+            );
+            assert_eq!(got.is_ok(), name.starts_with("matched-"), "{name}: {got:?}");
+        }
     }
 
     #[test]

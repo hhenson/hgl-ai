@@ -631,11 +631,15 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                 return Ok(Reply::new(200, "<html>Bad gateway</html>"));
             }
             _ if path.starts_with("commits?") && f.criss_cross => {
+                let side = "1111111111111111111111111111111111111111";
                 if path.contains("&limit=1&") {
-                    json!([{"sha":BASE}])
+                    json!([{"sha":side}])
                 } else {
-                    json!([{"sha":head,"parents":[{"sha":BASE},{"sha":NEXT}]}])
+                    json!([{"sha":head,"parents":[{"sha":side},{"sha":NEXT}]}])
                 }
+            }
+            _ if path.starts_with("git/commits/") && f.criss_cross => {
+                json!({"sha":BASE,"parents":[]})
             }
             _ if path.starts_with("commits?") && f.merges > 0 => {
                 if path.contains("&limit=1&") {

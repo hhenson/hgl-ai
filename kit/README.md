@@ -8,6 +8,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 
 | Module | |
 | --- | --- |
+| `admission` | Tester and builder queue markers during pool handover. |
 | `hub` | The trait, the envelope, a message with its place, a revision. |
 | `hub::memory` | The hub with no process and no real time, for the unit tier; rights from `hub.toml`. |
 | `hub::nats`, `hub::cred` | The hub on NATS, as one identity of its NKey seed file; each unit an account of its own. |
@@ -17,9 +18,11 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`; `[kit]`, the kit's own in every unit. |
 | `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd; an orderly stop at SIGTERM. |
 | `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10; `command::hub`, the hub of a command. |
+| `command_path` | Lexical slash paths for comparing command words with tracked or packed files. |
 | `way` | The override, its record, a message set aside, the reply, health, up, alive. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
 | `redact` | The masking rule: credentials and home paths, in a text, a byte range or a diff; `credentials`, without the home paths; the escape and the cut of one line. |
+| `windows` | Windows only. Pinned directories and file locks. `job` assigns a waiting worker to a private Job Object with a tree-wide commit limit and drains it before reuse. |
 | `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`, `relay`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied. |
 
 The kit reads a message only where its envelope is `envelope.v1`'s and it is exactly
@@ -74,8 +77,8 @@ what the wake was published for, where a plain watch can still be behind it.
   put back in its store. Never swap those under a server that runs.
 - It reads all again where it cannot show that it goes on in the same life of the bucket: one
   made again or restored, and each time that the connection was made again. So too after a key
-  was purged by hand, and where the last document that it was given is deleted, or written more
-  often between two calls than the bucket keeps revisions.
+  was purged by hand. If the last revision it was given is gone, it reads on if it receives
+  a later revision or deletion marker for that key. Otherwise it reads all again.
 - Not seen: one revision taken out by hand with an older one of its key kept, where something
   else was written to the bucket during the call before or since. No unit may do it. The next
   write of that document mends it.
@@ -136,6 +139,11 @@ before writing anything. Return `Ok(None)` to act here or `Ok(Some(host))` to na
 the owner. Only that instance checks the deadline and answers. A named request,
 `health` or `override` skips this step.
 
+`Service::addressed_only()` is for an instance that cannot do the unit's ordinary work. It
+takes only what names its host or was passed to it, `health` and `override` too, and never
+reads the shared requests. They wait at the hub for an instance that does. Such a service
+needs a per-host identity.
+
 A passed request stays with its host, with one exception: that host is away and has not
 taken its copy (hgl-ai#3122). The original stays at the hub and is looked at again each
 `Service::retry` until the copy is taken, so nobody has to ask again: an ask under the same
@@ -163,6 +171,16 @@ neither `request-claim` nor `request-host`.
   window of `REQ` (24 h, at least 600 s where set), and a delivery comes again after 300 s. A
   passed copy names its host, so it is not passed on. An original given again may be answered
   beside its pass, and a pass repeated after the window is one more read.
+
+Each read-only name has room for sixteen concurrent deliveries, from routing through
+acknowledgement. They may finish out of order. A full set of artifact reads leaves room
+for log reads, health and requests that write. The service returns excess deliveries
+to the hub for retry after `Service::retry`, with a minimum delay of one second. Up to sixteen
+returns can await confirmation before the service pauses request intake. A graceful
+stop drains admitted work. On a delivery error the service stops intake, finishes
+the active serial operation and leaves pending reads for redelivery. It reports the
+first error without waiting for those reads. Handlers share the service task, so
+move blocking work off the async thread.
 
 Every other request keeps its documents, so name only one that writes nothing.
 For either kind of request, returning `Ok(false)` from `Unit::answer_or_later` gives
@@ -261,6 +279,24 @@ alive_every = "60s"   # the default; from 1s to 600s
   identity per host has one, and so no sign of the kit's.
 - A unit that consumes `alive.v1` reads `doc.*.alive.>`: these keys of each unit's bucket and
   no other. The harness gives it the examples under the names that their values have.
+
+## Windows services
+
+For an own-process service call `service::scm::dispatch` from main before starting
+the runtime. Its callback runs one worker. In this mode `Service` reports running
+after publishing `up` and passing the same checks as for systemd. A healthy standby
+qualifies. Match the instance ID of `up` and health to verify takeover separately.
+
+Feed `Stop::recv` into the worker’s orderly stop path. Stop and preshutdown together
+produce one signal. Call `scm::progress` on actual startup or drain milestones.
+At startup the host reads `[kit]` settings `scm_start_hint` (default `90s`) and
+`scm_stop_hint` (default `60s`). Set each to cover the longest expected gap
+between progress reports for that phase. Both accept 1 to 4294967 seconds.
+These estimates do not change the worker’s deadlines.
+
+Finish cleanup before returning. Only success after a stop reports a clean exit.
+Configure SCM restart actions and `SERVICE_CONFIG_FAILURE_ACTIONS_FLAG` so a
+reported failure also restarts the service. The dispatcher never restarts a worker.
 
 ## Ready, for systemd
 

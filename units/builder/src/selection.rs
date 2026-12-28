@@ -305,8 +305,8 @@ const RECIPE_FILES: [&str; 2] = [":(top,glob)recipe.toml", ":(top,glob)tests.tom
 
 /// The plan of a change to a whole repository (hgl-ai#3548), and whether it was compared
 /// with `base`. No path leaves out a step where the change touches a recipe file, or where
-/// any part of the comparison gives no answer. With `release` paths such a change may be a
-/// release cut, so it is planned as one.
+/// any part of the comparison gives no answer. With `release` paths and no comparison,
+/// run the union of the full pull-request and nightly plans.
 pub(crate) fn plan_whole<'a>(
     exec: &dyn Executor,
     ws: &Workspace,
@@ -345,12 +345,19 @@ pub(crate) fn plan_whole<'a>(
             return (planned, true);
         }
     }
-    let trigger = if release.is_some() {
-        Trigger::Nightly
-    } else {
-        Trigger::PullRequest { base: None, full }
+    let pull_request = Trigger::PullRequest {
+        base: None,
+        full: full || release.is_some(),
     };
-    (plan(&trigger), false)
+    let mut planned = plan(&pull_request);
+    if release.is_some() {
+        for ((_, pr), (_, nightly)) in planned.iter_mut().zip(plan(&Trigger::Nightly)) {
+            if pr.is_skipped() && !nightly.is_skipped() {
+                *pr = nightly;
+            }
+        }
+    }
+    (planned, false)
 }
 
 #[cfg(test)]

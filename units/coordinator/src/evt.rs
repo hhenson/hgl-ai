@@ -4,9 +4,10 @@
 //! A place orders the events of one EVT alone. `At` also orders them across an
 //! EVT that was deleted and made again, whose places start anew.
 use anyhow::Result;
-use futures::StreamExt;
+use futures::{StreamExt, future::BoxFuture};
 use hgl_ai_kit::{EventStep, Hub, Message, Place, Time, hub::EVENTS};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::cmp::Ordering;
 
 /// Whether the EVT that was made at `created` gave this message its place. An
@@ -40,6 +41,48 @@ impl Origin {
         created: None,
         taken: None,
     };
+
+    /// Of a place in the EVT that was made at `created`.
+    pub fn of(created: Time) -> Self {
+        Self {
+            created: Some(created),
+            taken: None,
+        }
+    }
+
+    /// Each origin in this record whose EVT is known.
+    pub fn all_in(record: &Value) -> Vec<Self> {
+        match record {
+            Value::Object(fields) => {
+                let own = fields.keys().all(|key| key == "created" || key == "taken");
+                if own && fields.contains_key("created") {
+                    return Self::deserialize(record).into_iter().collect();
+                }
+                fields.values().flat_map(Self::all_in).collect()
+            }
+            Value::Array(items) => items.iter().flat_map(Self::all_in).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Of a place in today's EVT.
+    pub async fn today(hub: &dyn Hub) -> Result<Self> {
+        Ok(Self::of(hub.stream_state("evt.forge.pr").await?.created))
+    }
+
+    /// The origin of a saved place with nothing that tells what was there. Past
+    /// the end of today's EVT it is of one that has gone. Else it is not known.
+    pub async fn past_end(hub: &dyn Hub, seq: u64) -> Result<Option<Self>> {
+        Self::left(hub, seq, None).await
+    }
+
+    /// The same of a place in a record that was `saved` then. All places in one
+    /// from before today's EVT was made are of one that has gone.
+    pub async fn left(hub: &dyn Hub, seq: u64, saved: Option<Time>) -> Result<Option<Self>> {
+        let state = hub.stream_state("evt.forge.pr").await?;
+        let gone = seq > state.last || saved.is_some_and(|at| at < state.created);
+        Ok(gone.then_some(Self::GONE))
+    }
 
     /// The origin of a place that an earlier version saved without one. It is
     /// of today's EVT only if that holds an event of these kinds there which
@@ -93,6 +136,31 @@ impl Origin {
         self.taken.is_none_or(|at| at < created)
     }
 
+    /// Whether its EVT was there at this time.
+    pub fn since(&self, at: Time) -> bool {
+        self.created.is_some_and(|created| at >= created)
+    }
+
+    /// Whether its EVT is known to be made after this time.
+    pub fn after(&self, at: Time) -> bool {
+        self.created.is_some_and(|created| at < created)
+    }
+
+    /// What tells the IDs of this EVT from those of any other, the same at each
+    /// reading. A redelivery finds by it what was sent. None if nothing tells
+    /// which EVT it is.
+    pub fn mark(&self) -> Option<String> {
+        let at = self.created.or(self.taken)?;
+        // To the nanosecond, as two of them are told apart elsewhere.
+        let (seconds, nanos) = (at.timestamp(), at.timestamp_subsec_nanos());
+        Some(format!("{seconds:x}{nanos:08x}"))
+    }
+
+    /// Whether both are known to be of one EVT.
+    pub fn same_evt(&self, other: &Self) -> bool {
+        self.created.is_some() && self.created == other.created
+    }
+
     /// Whether this one is of an EVT that is known to be made after the other's.
     pub fn remade_since(&self, other: &Self) -> bool {
         match (self.created, other.created) {
@@ -117,13 +185,32 @@ impl Origin {
 
 /// A place of EVT with its origin. Without one, as for no place at all, it is
 /// compared as it is.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct At {
     pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
 }
 
 impl At {
+    /// A place as it is saved, beside its origin.
+    pub fn of(seq: u64, origin: Option<Origin>) -> Self {
+        Self { seq, origin }
+    }
+
+    /// What tells the IDs that are made from this place from those of another EVT.
+    pub fn mark(&self) -> Option<String> {
+        self.origin.and_then(|origin| origin.mark())
+    }
+
+    /// The place of this event.
+    pub async fn read(hub: &dyn Hub, m: &Message) -> Result<Self> {
+        Ok(Self {
+            seq: m.place.seq,
+            origin: Some(Origin::read(hub, m).await?),
+        })
+    }
+
     /// The order by origin alone.
     pub fn origins(&self, other: &Self) -> Ordering {
         match (&self.origin, &other.origin) {
@@ -139,6 +226,12 @@ impl At {
         self.seq == other.seq && known && self.origins(other).is_eq()
     }
 
+    /// Whether both name one item. Two that were saved alike do, also where
+    /// nothing tells which EVT they are of.
+    pub fn is(&self, other: &Self) -> bool {
+        self.seq == other.seq && (self.origin == other.origin || self.same_place(other))
+    }
+
     pub fn newer(&self, other: &Self) -> bool {
         self.origins(other).then(self.seq.cmp(&other.seq)) == Ordering::Greater
     }
@@ -147,6 +240,13 @@ impl At {
     pub fn or_newer(self, other: Self) -> Self {
         if other.newer(&self) { other } else { self }
     }
+}
+
+/// A part of an ID that no other one has, for what is saved before it goes out.
+/// The place of an event alone does not do: an EVT that is made again gives it to
+/// another, and what an ID stands for can outlive that.
+pub(crate) fn unique() -> String {
+    hgl_ai_kit::hub::new_id()[..16].to_owned()
 }
 
 /// These in the order of their places, across an EVT that was remade. Those of
@@ -159,6 +259,35 @@ pub(crate) fn in_order<T>(items: impl IntoIterator<Item = T>, at: impl Fn(&T) ->
         found.insert(before.map_or(0, |i| i + 1), item);
     }
     found
+}
+
+/// These with a number for each that orders them where no EVT is known. In one
+/// EVT it is the place. Across two it goes on above the older one's, so that no
+/// two places get one number.
+pub(crate) fn ranks(places: impl IntoIterator<Item = At>) -> Vec<(At, u64)> {
+    let mut found: Vec<(At, u64)> = Vec::new();
+    for at in in_order(places, |at| *at) {
+        let rank = match found.last() {
+            Some((last, rank)) if at.newer(last) => at.seq.max(rank + 1),
+            Some((_, rank)) => *rank,
+            None => at.seq,
+        };
+        found.push((at, rank));
+    }
+    found
+}
+
+/// The event at this place, unless its EVT is known to have gone. Another event
+/// can have taken the place since.
+pub(crate) fn event_at(hub: &dyn Hub, at: At) -> BoxFuture<'_, Result<Option<Message>>> {
+    Box::pin(async move {
+        if let Some(origin) = at.origin
+            && origin.created != Origin::today(hub).await?.created
+        {
+            return Ok(None);
+        }
+        Ok(hub.read_at(&Place::new(EVENTS, at.seq)).await?)
+    })
 }
 
 /// Read every EVT place after `after` through `through`, in order, with
@@ -265,6 +394,46 @@ mod tests {
         }
         assert!(!fresh.remade_since(&of(Some(100), Some(105))));
         assert!(!of(None, Some(60)).remade_since(&of(None, Some(50))));
+    }
+
+    #[test]
+    fn ranks_keep_the_places_of_one_evt_and_put_a_newer_one_above() {
+        let numbers = |given: &[At]| -> Vec<u64> {
+            let found = ranks(given.iter().copied());
+            found.iter().map(|(_, rank)| *rank).collect()
+        };
+        let new = |seq| at(seq, Some(100), Some(110));
+        let old = |seq| at(seq, Some(0), Some(50));
+        assert_eq!(numbers(&[new(54), new(52), new(90)]), [52, 54, 90]);
+        assert_eq!(numbers(&[new(1), old(81), old(80)]), [80, 81, 82]);
+        assert_eq!(
+            numbers(&[new(53), old(53), old(7), new(90)]),
+            [7, 53, 54, 90]
+        );
+        assert_eq!(numbers(&[new(53), new(53)]), [53, 53]);
+    }
+
+    #[test]
+    fn an_item_is_told_from_another_at_its_place() {
+        let (old, gone) = (at(53, Some(0), Some(50)), at(53, None, None));
+        assert!(old.is(&old) && gone.is(&gone));
+        assert!(old.is(&at(53, None, Some(50))));
+        for other in [at(53, Some(100), Some(110)), gone, at(52, Some(0), None)] {
+            assert!(!old.is(&other) && !other.is(&old));
+        }
+    }
+
+    #[test]
+    fn the_mark_of_an_evt_is_the_same_at_each_reading_and_no_others() {
+        let mark = |created, taken| at(1, created, taken).origin.unwrap().mark();
+        let fresh = mark(Some(100), Some(110));
+        assert!(fresh.is_some());
+        assert_eq!(fresh, mark(Some(100), None));
+        assert_ne!(fresh, mark(Some(0), Some(50)));
+        assert_ne!(fresh, mark(None, Some(50)));
+        let next = Origin::of(time(100) + chrono::Duration::nanoseconds(1));
+        assert_ne!(fresh, next.mark());
+        assert_eq!(mark(None, None), None);
     }
 
     #[test]

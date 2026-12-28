@@ -109,7 +109,7 @@ impl command::Command for Coordinator {
                     return Ok(command::Done::new(serde_json::Value::Null, ""));
                 };
                 let hub = connect(&reader(&path)?).await?;
-                let (done, beside) = why::why(&hub, &task, figures(ctx).history_reads).await?;
+                let (done, beside) = why::why(&hub, &task, &figures(ctx)).await?;
                 for line in beside {
                     eprintln!("coordinator: {line}");
                 }
@@ -142,6 +142,7 @@ async fn serve(path: PathBuf) -> Result<()> {
         done = running.join() => done?,
         never = hgl_ai_coordinator::expected::watch(monitor, hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
         never = hgl_ai_coordinator::watch_accounts(hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
+        never = hgl_ai_coordinator::watch_retries(hub.clone()) => match never {},
         watched = hgl_ai_coordinator::watch(hub, Live::at(path), kept) => {
             watched?;
             anyhow::bail!("the wait watch ended");

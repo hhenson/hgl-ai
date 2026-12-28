@@ -81,14 +81,38 @@ async fn invalid_closing_targets_are_refused_to_the_worker_before_creating_a_pr(
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_lost_closing_edit_reply_is_recovered_on_the_first_ready() {
+async fn a_new_pull_request_is_created_with_its_closing_block() {
+    for (text, expected) in [
+        ("Closes #41", "Closes #12\nAlso settles #41"),
+        ("Part of #12", "Part of #12"),
+        ("Closes #12", "Closes #12"),
+    ] {
+        let (bus, _) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge::default()));
+        let ingress = start(&bus, &state);
+        let mut ready = ready_note(&ingress);
+        ready.body["text"] = json!(text);
+        assert_eq!(apply(&ingress, &ready).await, Handled::Done, "{text}");
+        let state = state.lock().unwrap();
+        assert_eq!(state.posts, 1);
+        assert!(state.written.is_empty(), "{:?}", state.written);
+        let body = state.pulls.last().unwrap()["body"].as_str().unwrap();
+        assert!(
+            body.starts_with(&format!("{expected}\n\n<!-- forge-task-")),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_closing_edit_reply_is_recovered() {
     let (bus, _) = MemoryHub::scripted();
-    let state = Arc::new(StdMutex::new(Forge {
-        write_answers: vec![None],
-        ..Default::default()
-    }));
+    let state = Arc::new(StdMutex::new(Forge::default()));
     let ingress = start(&bus, &state);
+    assert_eq!(apply(&ingress, &ready_note(&ingress)).await, Handled::Done);
+    state.lock().unwrap().write_answers = vec![None];
     let mut ready = ready_note(&ingress);
+    ready.env.id = "closing-ready".into();
     ready.body["text"] = json!("Closes #41");
     assert!(matches!(apply(&ingress, &ready).await, Handled::Stuck(_)));
     assert_eq!(apply(&ingress, &ready).await, Handled::Done);
@@ -99,5 +123,30 @@ async fn a_lost_closing_edit_reply_is_recovered_on_the_first_ready() {
             .as_str()
             .unwrap()
             .starts_with("Closes #12\nAlso settles #41\n\n<!-- forge-task-")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_create_reply_keeps_the_closing_block_known() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        lose_reply: true,
+        ..Default::default()
+    }));
+    let ingress = start(&bus, &state);
+    let mut first = ready_note(&ingress);
+    first.body["text"] = json!("Closes #41");
+    assert!(matches!(apply(&ingress, &first).await, Handled::Stuck(_)));
+    let mut second = ready_note(&ingress);
+    second.env.id = "closing-ready".into();
+    second.body["text"] = json!("Closes #43");
+    assert_eq!(apply(&ingress, &second).await, Handled::Done);
+    let state = state.lock().unwrap();
+    assert_eq!(state.posts, 1);
+    assert_eq!(state.written, ["PATCH pulls/40"]);
+    let body = state.pulls.last().unwrap()["body"].as_str().unwrap();
+    assert!(
+        body.starts_with("Closes #12\nAlso settles #43\n\n<!-- forge-task-"),
+        "{body}"
     );
 }

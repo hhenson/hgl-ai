@@ -68,6 +68,19 @@ fn resolve<'a>(root: &'a Value, r: &str) -> Option<(&'a Value, &'a Value)> {
 pub fn accepts(id: &str, v: &Value) -> bool {
     FILES.get(id).is_some_and(|s| check(s, s, v, 0))
 }
+fn accepts_part(id: &str, part: &str, v: &Value) -> bool {
+    FILES
+        .get(id)
+        .and_then(|root| resolve(root, part))
+        .is_some_and(|(root, target)| check(root, target, v, 0))
+}
+pub(crate) fn gate_unit(value: &Value) -> bool {
+    accepts_part("evt.lander.landed.v1", "#/properties/units/items", value)
+}
+/// What started a build: one request or one event, whole.
+pub(crate) fn build_asked(value: &Value) -> bool {
+    accepts_part("doc.builder.build.v2", "#/properties/asked", value)
+}
 fn of_type(t: &Value, v: &Value) -> bool {
     match t.as_str() {
         Some("object") => v.is_object(),

@@ -4,8 +4,8 @@ platforms = ["linux-x86_64", "linux-arm64", "macos-arm64"]
 commands = ["install", "doctor"]
 provides = []
 consumes = [
-    "file.hub.v1", "file.unit.v1", "file.lander.landing.v1", "health.v1",
-    "doc.lander.queue.v1", "landing-attempt.v1", "landing-attempt.v2",
+    "file.hub.v1", "file.unit.v1", "file.lander.landing.v1", "health.v1", "alive.v1",
+    "doc.lander.queue.v1", "landing-attempt.v1", "landing-attempt.v2", "landing-attempt.v4",
     "evt.lander.landed.v1", "receiver-answer.v1",
     "file.release.release.v1",
     "cmd.cap.run.v2", "cmd.cli.help.v1",

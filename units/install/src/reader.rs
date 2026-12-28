@@ -29,6 +29,12 @@ pub fn accepts(id: &str, value: &Value) -> bool {
         "landing-attempt.v2" => {
             include_str!("../../../contracts/lander/landing-attempt.v2.schema.json")
         }
+        "landing-attempt.v4" => {
+            // The kit resolves the mark's references to v2 and landed events.
+            return hgl_ai_kit::testing::player::Contracts::built()
+                .is_ok_and(|mut schemas| schemas.check_value(id, value).is_empty());
+        }
+        "alive.v1" => include_str!("../../../contracts/common/alive.v1.schema.json"),
         "health.v1" => include_str!("../../../contracts/common/health.v1.schema.json"),
         "cmd.seat.describe.v1" => {
             include_str!("../../../contracts/seat/cmd.seat.describe.v1.schema.json")

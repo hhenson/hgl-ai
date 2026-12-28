@@ -22,10 +22,16 @@ impl Drop for Service {
 
 impl Service {
     fn launch(root: &Path, tree: &Path, prefix: &str) -> Self {
+        Self::spawn(root, tree, prefix, "--prepared")
+    }
+
+    fn spawn(root: &Path, tree: &Path, prefix: &str, mode: &str) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_hgl-ai-builder"))
-            .args(["builder", "serve", "--prepared"])
+            .args(["builder", "serve", mode])
             .arg(root)
             .arg(tree)
+            .env("GIT_DIR", tree.join(".git"))
+            .env("JOB_PROBE", std::env::current_exe().unwrap())
             .env("EVENTS", prefix)
             .env("PID_FILE", tree.join("pids"))
             .env(
@@ -174,4 +180,324 @@ fn handover_keeps_work_live_and_routes_cancellation_to_the_owner() {
 #[test]
 fn restart_after_service_death_waits_for_cleanup_before_reuse() {
     exercise(true);
+}
+
+#[test]
+fn fetch_publishes_the_requested_commit_log_artifact_and_failures() {
+    use crate::revision::{ABSENT, revisions};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("builder root");
+    let source = dir.path().join("git source");
+    let (good, bad) = revisions(&source);
+    let mut service = Service::spawn(&root, &source, "fetch", "--fetch");
+    assert_eq!(service.read()["status"], "active");
+    service.ask(json!({"cmd":"run","id":FIRST,"head":"HEAD"}), "refused");
+    service.ask(json!({"cmd":"run","id":FIRST,"step":"prepare"}), "refused");
+    service.ask(
+        json!({"cmd":"run","id":FIRST,"head":good,"source":"other"}),
+        "refused",
+    );
+    let mut settled = Vec::new();
+    for (id, head, expected) in [
+        (FIRST, good.as_str(), "pass"),
+        (SECOND, bad.as_str(), "fail"),
+        (THIRD, ABSENT, "not-run"),
+    ] {
+        service.ask(json!({"cmd":"run","id":id,"head":head}), "running");
+        let reply = service.ask(json!({"cmd":"wait","id":id}), expected);
+        assert_eq!(reply["head"], head);
+        assert_eq!(reply["verified"], head != ABSENT);
+        let result = root.join("results").join(id);
+        assert_eq!(reply["result"], format!("results/{id}/result.json"));
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(result.join("result.json")).unwrap()).unwrap();
+        assert_eq!(manifest["status"], expected);
+        assert_eq!(manifest["head"], head);
+        assert_eq!(manifest["id"], id);
+        let log = fs::read_to_string(result.join("build.log")).unwrap();
+        if id == FIRST {
+            assert_eq!(reply["code"], 0);
+            assert!(
+                log.contains("prepared requested revision") && log.contains("collected"),
+                "{log}"
+            );
+            let item = "artifacts/collect/commit.txt";
+            assert_eq!(manifest["artifacts"], json!([item]));
+            assert_eq!(fs::read_to_string(result.join(item)).unwrap(), good);
+        } else if id == SECOND {
+            assert_eq!(reply["code"], 37);
+            assert_eq!(reply["step"], "broken");
+            assert!(log.contains("failed at the new tip"), "{log}");
+            assert_eq!(manifest["artifacts"], json!([]));
+        } else {
+            assert!(reply["code"].is_null());
+            assert!(log.contains("revision unavailable"), "{log}");
+            assert!(!log.contains("failed at the new tip"));
+            assert_eq!(manifest["artifacts"], json!([]));
+        }
+        settled.push((id, expected, reply));
+    }
+    service.ask(json!({"cmd":"handover"}), "handover");
+    service.exit(true);
+    let mut restarted = Service::spawn(&root, &source, "fetch", "--fetch");
+    assert_eq!(restarted.read()["status"], "active");
+    for (id, expected, reply) in settled {
+        assert_eq!(
+            restarted.ask(json!({"cmd":"status","id":id}), expected),
+            reply
+        );
+    }
+    restarted.ask(json!({"cmd":"run","id":FIRST,"head":bad}), "refused");
+    restarted.ask(json!({"cmd":"handover"}), "handover");
+    restarted.exit(true);
+}
+
+#[test]
+fn fetch_cancellation_across_handover_and_reparse_artifact_refusal() {
+    use crate::revision::{commit, revisions};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let source = dir.path().join("source");
+    revisions(&source);
+    let hold = commit(&source, RECIPE);
+    let link = commit(
+        &source,
+        r#"
+repo = "tiny"
+[[step]]
+name = "redirect"
+run.windows = '''
+$ErrorActionPreference = 'Stop'
+New-Item -ItemType Junction -Path alias -Target $env:HGL_AI_BUILD_DIR | Out-Null
+Set-Content "$env:HGL_AI_BUILD_DIR\secret.txt" "not an artifact"
+'''
+artifacts = ["alias/secret.txt"]
+"#,
+    );
+    let prefix = format!(r"Local\fetch-{}", std::process::id());
+    let ready = Event::new(&prefix, "ready");
+    let _finish = Event::new(&prefix, "finish");
+    let _rescue = Event::new(&prefix, "rescue");
+    let mut old = Service::spawn(&root, &source, &prefix, "--fetch");
+    assert_eq!(old.read()["status"], "active");
+    old.ask(json!({"cmd":"run","id":FIRST,"head":hold}), "running");
+    wait_for_first(&[&ready.0, &old.0], "fetched step to start");
+    let storage = BuilderRoot::open(&root).unwrap();
+    assert!(storage.try_build(FIRST).unwrap().is_none());
+    let result = root.join("results").join(FIRST);
+    assert!(!result.exists());
+    old.ask(json!({"cmd":"handover"}), "handover");
+    let mut next = Service::spawn(&root, &source, &prefix, "--fetch");
+    assert_eq!(next.read()["status"], "active");
+    next.ask(json!({"cmd":"status","id":FIRST}), "running");
+    next.ask(json!({"cmd":"run","id":FIRST,"head":link}), "refused");
+    let stopped = next.ask(json!({"cmd":"cancel","id":FIRST}), "stopped");
+    assert_eq!(stopped["head"], hold);
+    assert!(result.join("result.json").is_file());
+    assert!(result.join("build.log").is_file());
+    old.exit(true);
+
+    next.ask(json!({"cmd":"run","id":SECOND,"head":link}), "running");
+    let refused = next.ask(json!({"cmd":"wait","id":SECOND}), "fail");
+    assert!(
+        refused["code"].is_null(),
+        "expected a successful script and rejected artifact: {refused}"
+    );
+    assert_eq!(refused["artifacts"], json!([]));
+    let output = root.join("results").join(SECOND);
+    assert!(!output.join("artifacts/redirect/secret.txt").exists());
+    assert!(
+        fs::read_to_string(output.join("build.log"))
+            .unwrap()
+            .contains("artifact collection failed")
+    );
+    next.ask(json!({"cmd":"handover"}), "handover");
+    next.exit(true);
+}
+
+// Re-enter this test binary as a PowerShell child. A distinct exit code
+// proves that the harness actually ran the probe, even if a filter changes.
+#[test]
+fn step_job_memory_limit() {
+    use windows_sys::Win32::System::JobObjects::{
+        JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        QueryInformationJobObject,
+    };
+    if std::env::var_os("JOB_PROBE").is_some() {
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        // SAFETY: NULL selects our immediate job. The buffer has the
+        // information class's size and stays live through the query.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                ptr::null_mut(),
+                JobObjectExtendedLimitInformation,
+                ptr::from_mut(&mut info).cast(),
+                size_of_val(&info) as u32,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+        let required = JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        assert_eq!(info.BasicLimitInformation.LimitFlags & required, required);
+        assert_eq!(info.JobMemoryLimit, 3 << 30);
+        std::process::exit(43);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let source = dir.path().join("source");
+    crate::revision::revisions(&source);
+    let head = crate::revision::commit(
+        &source,
+        r#"
+repo = "tiny"
+[[step]]
+name = "probe"
+memcap_gb = 3
+run.windows = "& $env:JOB_PROBE --exact windows::prepared::step_job_memory_limit"
+"#,
+    );
+    let status = Command::new(env!("CARGO_BIN_EXE_hgl-ai-builder"))
+        .arg("build-one")
+        .arg(&source)
+        .arg("probe")
+        .env("JOB_PROBE", std::env::current_exe().unwrap())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(43));
+    acquired(std::thread::spawn({
+        let source = source.clone();
+        move || drop(Checkout::open(&source).unwrap())
+    }));
+    for (mode, request) in [
+        ("--prepared", json!({"cmd":"run","id":FIRST,"step":"probe"})),
+        ("--fetch", json!({"cmd":"run","id":SECOND,"head":head})),
+    ] {
+        let mut service = Service::spawn(&root, &source, "limits", mode);
+        assert_eq!(service.read()["status"], "active");
+        let id = request["id"].clone();
+        service.ask(request, "running");
+        let result = service.ask(json!({"cmd":"wait","id":id}), "fail");
+        assert_eq!(result["code"], 43, "{result}");
+        service.ask(json!({"cmd":"handover"}), "handover");
+        service.exit(true);
+    }
+}
+
+#[test]
+fn native_hub_owner_serves_the_published_pack_and_individual_step_log_on_replay() {
+    use hgl_ai_builder::{windows::prepared::hub::Native, windows_hub::Backend};
+    use std::{io::Read, sync::Arc};
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    crate::revision::revisions(&source);
+    let unit = source.join("units/sample");
+    fs::create_dir_all(&unit).unwrap();
+    fs::write(unit.join("source"), "v1").unwrap();
+    crate::revision::git(&source, &["add", "units"]);
+    let version =
+        crate::revision::commit(&source, "repo='demo'\n[[step]]\nname='old'\nrun='exit 0'\n");
+    let head = crate::revision::commit(
+        &source,
+        r#"
+repo = "demo"
+unit = "sample"
+[[step]]
+name = "prepare"
+run.windows = "Write-Output 'first output'"
+[[step]]
+name = "pack"
+run.windows = '''
+New-Item -ItemType Directory tests | Out-Null
+Set-Content -Encoding ASCII tests/one.ps1 "Write-Output 'ok'"
+@'
+repo = "demo"
+unit = "sample"
+[[step]]
+name = "example"
+run.windows = "& ./tests/one.ps1"
+'@ | Set-Content -Encoding ASCII tests.toml
+Write-Output 'pack output'
+'''
+artifacts = ["./tests.toml", "./tests/*.ps1"]
+"#,
+    );
+    let root = Arc::new(BuilderRoot::open(&dir.path().join("builder")).unwrap());
+    let backend = Native::new(
+        env!("CARGO_BIN_EXE_hgl-ai-builder").into(),
+        root,
+        source.as_os_str(),
+    )
+    .unwrap();
+    let result = backend.build(FIRST, &head, "demo", "sample").unwrap();
+    assert_eq!(result["status"], "pass", "{result}");
+    assert_eq!(
+        backend.build(FIRST, &head, "demo", "sample").unwrap(),
+        result
+    );
+    assert_eq!(result["version"], version);
+    let row = json!({"id":FIRST,"repo":"demo","unit":"sample","head":head,"version":version,
+        "recipe_rev":result["recipe"]["rev"],"steps":result["steps"]});
+    let read = |path| {
+        let mut text = String::new();
+        backend
+            .read(&row, path)
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        text
+    };
+    assert!(read("artifacts/pack/tests.toml").contains("one.ps1"));
+    assert!(read("artifacts/pack/tests/one.ps1").contains("Write-Output"));
+    let log = read(result["steps"][1]["log"].as_str().unwrap());
+    assert!(
+        log.contains("pack output") && !log.contains("first output"),
+        "{log}"
+    );
+    assert!(backend.read(&row, "artifacts/../result.json").is_err());
+    let mut other = row.clone();
+    other["head"] = version.into();
+    assert!(backend.read(&other, "artifacts/pack/tests.toml").is_err());
+    let wrong = backend.build(SECOND, &head, "other", "sample").unwrap();
+    assert_eq!(wrong["status"], "not-run");
+    assert_eq!(wrong["steps"], json!([]));
+    assert!(wrong["reason"].as_str().unwrap().contains("another unit"));
+    let partial = crate::revision::commit(
+        &source,
+        r#"
+repo = "demo"
+unit = "sample"
+[[step]]
+name = "early"
+run.windows = "Write-Output 'visible password=&quot;REVIEW_ONLY_SAMPLE WIDER_MARKER&quot; after'"
+[[step]]
+name = "unstaged"
+needs = ["sdk:example", "step:early"]
+run.windows = "exit 1"
+"#,
+    );
+    let ended = backend.build(THIRD, &partial, "demo", "sample").unwrap();
+    assert_eq!(ended["status"], "not-run", "{ended}");
+    assert!(
+        ended["reason"]
+            .as_str()
+            .unwrap()
+            .contains("unstaged dependency")
+    );
+    let mut pending = row;
+    pending["id"] = THIRD.into();
+    pending["head"] = partial.into();
+    pending["steps"] = ended["steps"].clone();
+    pending["recipe_rev"] = ended["recipe"]["rev"].clone();
+    let mut early = String::new();
+    backend
+        .read(&pending, "step-0.log")
+        .unwrap()
+        .read_to_string(&mut early)
+        .unwrap();
+    assert!(
+        early.contains("visible") && !early.contains("WIDER_MARKER"),
+        "{early}"
+    );
 }

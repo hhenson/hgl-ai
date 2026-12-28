@@ -1094,6 +1094,48 @@ pub fn credentials(s: &str) -> String {
     })
 }
 
+/// The end of a text after which an absolute path can start: a separator, an escaped line
+/// end, a colour, the start of a file URL, or a compiler's option as in `-I/srv/x`. After
+/// anything else it goes on a longer path or a URL.
+static BEFORE_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?:^|[\s"'`(=\[:,;<>{|&@!]|\\[nrt]|\x1b\[[0-9;]*m|\bfile://[^/\s]*"#,
+        r#"|(?:^|[\s"'`(=\[:,;]|\\[nrt])--?[A-Za-z][A-Za-z0-9_-]*)$"#,
+    ))
+    .expect("path start pattern")
+});
+
+/// Rewrite recognized path spans. The caller supplies candidate prefixes and
+/// decides where each span ends and what replaces it.
+pub fn replace_path_matches<'a>(
+    text: &'a str,
+    matches: impl Iterator<Item = Range<usize>>,
+    mut replacement: impl FnMut(Range<usize>) -> Option<(usize, &'a str)>,
+) -> Option<String> {
+    let mut result = String::new();
+    let mut written = 0;
+    // The boundary can look back through a single earlier path in a file URL.
+    let (mut back, mut before) = (0, 0);
+    for span in matches {
+        let start = span.start;
+        let starts = BEFORE_PATH.is_match_at(&text[..start], back);
+        (back, before) = (before, start);
+        if start >= written
+            && starts
+            && let Some((end, name)) = replacement(span)
+        {
+            result.push_str(&text[written..start]);
+            result.push_str(name);
+            written = end;
+        }
+    }
+    if written == 0 {
+        return None;
+    }
+    result.push_str(&text[written..]);
+    Some(result)
+}
+
 /// Byte ranges of known credentials and local home paths in the original text.
 pub fn sensitive_ranges(s: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     spans(&SENSITIVE, s).into_iter()
@@ -1106,28 +1148,53 @@ pub fn redact_range(
     range: Range<usize>,
     additional: impl Iterator<Item = Range<usize>>,
 ) -> Vec<u8> {
-    let source = s.as_bytes();
-    let mut out = Vec::with_capacity(range.len());
-    if range.is_empty() {
-        return out;
-    }
-    let mut masks: Vec<_> = sensitive_ranges(s)
-        .take_while(|m| m.start < range.end)
-        .chain(additional)
-        .filter(|m| m.start < range.end && m.end > range.start)
-        .collect();
-    masks.sort_unstable_by_key(|m| m.start);
-    let mut start = range.start;
-    for m in masks {
-        let mask_start = m.start.max(range.start);
-        if mask_start >= start {
-            out.extend_from_slice(&source[start..mask_start]);
-            out.extend_from_slice(b"[redacted]");
+    Masked::new(s, additional).excerpt(range)
+}
+
+/// Reuse the original byte offsets across excerpts of a single input.
+pub struct Masked<'a> {
+    source: &'a [u8],
+    spans: Vec<Range<usize>>,
+}
+
+impl<'a> Masked<'a> {
+    pub fn new(s: &'a str, additional: impl Iterator<Item = Range<usize>>) -> Self {
+        let mut spans: Vec<_> = sensitive_ranges(s)
+            .chain(additional)
+            .filter(|m| !m.is_empty())
+            .collect();
+        spans.sort_unstable_by_key(|m| m.start);
+        spans.dedup_by(|next, previous| {
+            if next.start >= previous.end {
+                return false;
+            }
+            previous.end = previous.end.max(next.end);
+            true
+        });
+        Self {
+            source: s.as_bytes(),
+            spans,
         }
-        start = start.max(m.end.min(range.end));
     }
-    out.extend_from_slice(&source[start..range.end]);
-    out
+
+    pub fn excerpt(&self, range: Range<usize>) -> Vec<u8> {
+        let mut out = Vec::with_capacity(range.len());
+        if range.is_empty() {
+            return out;
+        }
+        let first = self.spans.partition_point(|m| m.end <= range.start);
+        let mut start = range.start;
+        for m in self.spans[first..]
+            .iter()
+            .take_while(|m| m.start < range.end)
+        {
+            out.extend_from_slice(&self.source[start..m.start.max(range.start)]);
+            out.extend_from_slice(b"[redacted]");
+            start = m.end.min(range.end);
+        }
+        out.extend_from_slice(&self.source[start..range.end]);
+        out
+    }
 }
 
 /// As [`redact`], for a diff: a secret over several rows keeps their count and markers.

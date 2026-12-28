@@ -10,7 +10,7 @@ const BEATS: i64 = 3;
 
 /// Until when a sign written at `written` holds, for the interval that it states. `None`:
 /// past the end of the calendar.
-fn holds_until(written: Time, every_s: u64) -> Option<Time> {
+pub(super) fn holds_until(written: Time, every_s: u64) -> Option<Time> {
     let beats = i64::try_from(every_s).ok()?.checked_mul(BEATS)?;
     written.checked_add_signed(Duration::try_seconds(beats)?)
 }
@@ -26,7 +26,7 @@ pub(super) async fn committed(h: &dyn Hub, r: &Value, id: &str, way: &str) -> Re
 
 impl Worker {
     /// The hub's time now, from a write of this tester.
-    async fn hub_now(&self, h: &dyn Hub) -> Result<Time> {
+    pub(super) async fn hub_now(&self, h: &dyn Hub) -> Result<Time> {
         let name = format!("doc.tester.mark.{}", self.lane.cfg.host);
         loop {
             let written = match h.doc_get(&name).await? {
@@ -144,7 +144,7 @@ impl Worker {
             }
         };
         if !judged(&ended) {
-            announce(h, ended).await?;
+            announce(self, h, ended).await?;
         }
         get(h, id).await
     }

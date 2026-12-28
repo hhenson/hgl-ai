@@ -56,6 +56,8 @@ pub struct Binding {
     pub account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 #[derive(Default, Debug, Deserialize)]
@@ -167,6 +169,7 @@ pub struct Row {
 pub struct Offer {
     pub model: String,
     pub accounts: Vec<String>,
+    pub effort: Option<String>,
 }
 
 #[derive(Default, Debug, Deserialize)]
@@ -283,7 +286,7 @@ struct Candidate {
 /// An account that the pick passes over.
 struct Passed {
     // What it would have been, if all that stands against it can end.
-    binding: Option<Binding>,
+    binding: Option<Box<Binding>>,
     why: Refusal,
 }
 
@@ -312,13 +315,6 @@ struct Claim {
     waiting: bool,
     stage: Worker,
     options: Vec<Binding>,
-}
-
-struct StageClaims {
-    stage: Worker,
-    usable: Vec<Binding>,
-    waiting: Vec<Vec<Binding>>,
-    recorded: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -357,7 +353,11 @@ impl Rules {
                 .any(|s| scopes.contains(&s))
     }
 
-    fn offers<'a>(&'a self, w: &'a Worker, class: Complexity) -> impl Iterator<Item = &'a Offer> {
+    pub(crate) fn offers<'a>(
+        &'a self,
+        w: &'a Worker,
+        class: Complexity,
+    ) -> impl Iterator<Item = &'a Offer> {
         self.offered(w, Some(class))
     }
 
@@ -405,7 +405,6 @@ impl Rules {
         self.accounts.get(&o.account).is_some_and(|account| {
             !account.signed_out(&o.account, out)
                 && self
-                    .usage_dispatch
                     .against(&o.account, account, &o.model, usage, now)
                     .is_ok()
         })
@@ -538,9 +537,15 @@ impl Pool<'_> {
         named: Option<Named<'_>>,
         passed: Vec<Passed>,
     ) -> Refusal {
-        let texts: BTreeSet<_> = passed.iter().map(|p| p.why.why.clone()).collect();
+        let mut texts: BTreeSet<_> = passed.iter().map(|p| p.why.why.clone()).collect();
         let refusal = match cause::any(Self::in_choice(passed, false)) {
-            Some(first) => first.told(|_| texts.into_iter().collect::<Vec<_>>().join(", ")),
+            Some(first) => first.told(|why| {
+                texts.remove(&why);
+                std::iter::once(why)
+                    .chain(texts)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }),
             None => Refusal::wrong(match named {
                 Some(Named {
                     account: Some(account),
@@ -610,6 +615,7 @@ impl Pool<'_> {
                     host: host.clone(),
                     account: None,
                     model: None,
+                    effort: None,
                 },
                 aside: Vec::new(),
                 continuity: 0,
@@ -643,7 +649,8 @@ impl Pool<'_> {
                     if let Some(old) = last {
                         if request == Request::Bind
                             && (old.account.as_ref() != Some(login)
-                                || old.model.as_ref() != Some(model))
+                                || old.model.as_ref() != Some(model)
+                                || old.effort != offer.effort)
                         {
                             return Err(Refusal::plain("worker already bound elsewhere").into());
                         }
@@ -686,6 +693,7 @@ impl Pool<'_> {
                     let binding = Binding {
                         host: host.clone(),
                         model: Some(model.clone()),
+                        effort: offer.effort.clone(),
                         account: Some(login.clone()),
                         number: if request == Request::Bind {
                             last.map_or(number, |b| b.number)
@@ -717,7 +725,7 @@ impl Pool<'_> {
                         if !holders.is_empty() {
                             why = why.told(|why| format!("{why} (held for {holders})"));
                         }
-                        let binding = Some(binding);
+                        let binding = Some(Box::new(binding));
                         return Err(Passed { binding, why });
                     }
                     Ok(Candidate {
@@ -865,15 +873,24 @@ impl Pool<'_> {
             }
             _ => b,
         };
+        // Where the binding in force has not the effort that the stage needs, the
+        // same account can still offer it, under a new binding.
+        let mut fitting = |b: Binding| {
+            let old = kept(b.clone());
+            match eligible(&old) {
+                Err(_) if b.effort.is_some() && b.effort != old.effort => eligible(&b).map(|()| b),
+                fits => fits.map(|()| old),
+            }
+        };
         let mut local_allowance = false;
         let mut stage_eligible = BTreeSet::new();
         let result = self
             .recommend_filtered(w, class, request, None, |options, passed| {
                 let mut skipped = BTreeSet::new();
                 let mut fits = Vec::new();
-                for b in options.into_iter().map(kept) {
-                    match eligible(&b) {
-                        Ok(()) => {
+                for b in options {
+                    match fitting(b) {
+                        Ok(b) => {
                             if let (Some(account), Some(model)) = (&b.account, &b.model) {
                                 stage_eligible.insert(Offered {
                                     account: account.clone(),
@@ -889,12 +906,11 @@ impl Pool<'_> {
                 }
                 // What ends on an account that the stage does not take is no help.
                 for p in passed.iter_mut() {
-                    let Some(b) = p.binding.clone() else {
+                    let Some(b) = p.binding.as_deref().cloned() else {
                         continue;
                     };
-                    let b = kept(b);
-                    match eligible(&b) {
-                        Ok(()) => {
+                    match fitting(b) {
+                        Ok(b) => {
                             if p.why.word() == Some(crate::For::Allowance) {
                                 local_allowance = true;
                             }
@@ -969,6 +985,32 @@ impl Pool<'_> {
         host: Option<&str>,
     ) -> Result<Recommendation, Refusal> {
         self.recommend_filtered(w, class, request, host, |options, _| options)
+    }
+
+    pub(crate) fn recommend_admission(
+        &self,
+        w: &Worker,
+        class: Complexity,
+        refused: impl Fn(&Binding) -> bool,
+    ) -> Result<Recommendation, Refusal> {
+        self.recommend_filtered(w, class, Request::Bind, None, |mut options, passed| {
+            options.retain(|binding| {
+                if !refused(binding) {
+                    return true;
+                }
+                let model = binding.model.as_deref().unwrap_or_default();
+                let account = binding.account.as_deref().unwrap_or_default();
+                let effort = binding
+                    .effort
+                    .as_ref()
+                    .map_or_else(String::new, |effort| format!(" at effort {effort}"));
+                passed.push(
+                    Refusal::plain(format!("bridge refused {model}{effort} on {account}")).into(),
+                );
+                false
+            });
+            options
+        })
     }
 
     fn recommend_filtered(
@@ -1073,7 +1115,7 @@ impl Pool<'_> {
                 let why = crate::standing::no_answer(&b.host);
                 Passed {
                     why: why.told(|why| format!("{login}: {why}")),
-                    binding: Some(b),
+                    binding: Some(Box::new(b)),
                 }
             }));
         } else {
@@ -1152,7 +1194,7 @@ impl Pool<'_> {
         // An author that comes back helps only if the reviews can follow it.
         if start {
             for p in &mut passed {
-                if let Some(binding) = &p.binding
+                if let Some(binding) = p.binding.as_deref()
                     && let Err(why) = self.can_start(active, w, class, binding)
                 {
                     p.why = cause::all([p.why.clone(), why]).expect("two refusals");
@@ -1160,7 +1202,13 @@ impl Pool<'_> {
             }
         }
         if refused.is_empty() {
-            return Err(ordered(Self::none_left(w, class, None, passed)));
+            let why = Self::none_left(w, class, None, passed);
+            if review(&w.role)
+                && matches!(why.word(), Some(crate::For::Allowance | crate::For::Family))
+            {
+                return Err(why.told(|why| format!("{}#{} {why}", w.task.repo, w.task.issue)));
+            }
+            return Err(ordered(why));
         }
         let refused = refused.into_iter().chain(Self::in_choice(passed, true));
         Err(cause::any(refused).expect("all candidates refused"))
@@ -1326,27 +1374,6 @@ impl Pool<'_> {
             .join(", ")
     }
 
-    /// Whether an active task has an unbound review stage whose entire
-    /// configured mix is barred by its writer families.
-    fn family_blocked(&self, reviews: &Reviews) -> bool {
-        reviews.stages.iter().any(|stage| {
-            let mut offers = self.rules.offers(stage, reviews.class).filter(|offer| {
-                offer
-                    .accounts
-                    .iter()
-                    .any(|a| self.rules.accounts.contains_key(a))
-            });
-            offers.next().is_some_and(|first| {
-                std::iter::once(first).chain(offers).all(|offer| {
-                    matches!(
-                        self.barred(stage, reviews.class, &reviews.writers, &offer.model),
-                        Ok(Some(_))
-                    )
-                })
-            })
-        })
-    }
-
     fn offered_in(b: &Binding, allowed: &BTreeSet<Offered>) -> bool {
         let (Some(account), Some(model)) = (&b.account, &b.model) else {
             return false;
@@ -1355,15 +1382,19 @@ impl Pool<'_> {
         allowed.iter().any(matches)
     }
 
-    /// Account claims of older active tasks' unbound review stages that fit in
-    /// `counts`. First place all runnable stages jointly; any stage with no
-    /// usable candidate or that cannot fit jointly alongside other runnable
-    /// stages claims one slot on each configured independent waiting account
-    /// so whichever comes back first is not taken by a newer task.
+    /// Place the remaining stages of tasks in hand on accounts open now.
+    /// A task with a stage that cannot run holds only its existing bindings.
     fn fit_claims(&self, active: &BTreeSet<Task>, worker: &Worker, counts: &Counts) -> Vec<Claim> {
-        let mut stages = Vec::new();
-        for task in active {
-            if *task == worker.task {
+        let mut room = crate::cap::Room::default();
+        let mut claims = Vec::new();
+        'task: for task in active {
+            if *task == worker.task
+                || self
+                    .snapshot
+                    .bindings(&task.worker("impl"))
+                    .next()
+                    .is_none()
+            {
                 continue;
             }
             let Some(other_class) = self.snapshot.tasks.get(task).and_then(|w| w.class) else {
@@ -1372,111 +1403,42 @@ impl Pool<'_> {
             let Ok(reviews) = self.reviews(task, other_class, worker, None) else {
                 continue;
             };
-            if reviews.conflict.is_some() || self.family_blocked(&reviews) {
+            if reviews.conflict.is_some() {
+                continue;
+            }
+            let policy = self.snapshot.review_offers.get(task);
+            if policy.is_some_and(BTreeMap::is_empty) {
                 continue;
             }
             let own = self.kept(task, worker, None);
+            let mut task_room = room.clone();
+            let mut task_claims = Vec::new();
             for stage in reviews.stages {
-                let Ok((found, passed)) = self.candidates(
-                    &stage,
-                    reviews.class,
-                    Request::Bind,
-                    counts,
-                    &own,
-                    &reviews.writers,
-                    None,
-                    None,
-                ) else {
-                    continue;
+                let Ok(mut usable) =
+                    self.pick(&stage, reviews.class, counts, &own, &reviews.writers)
+                else {
+                    continue 'task;
                 };
                 let recorded = self.snapshot.waiting_for(&stage);
-                let mut usable: Vec<Binding> = found.into_iter().map(|c| c.binding).collect();
-                let mut by_account: BTreeMap<String, Vec<Binding>> = BTreeMap::new();
-                for p in passed {
-                    if p.why.cause == Some(Cause::Off) {
-                        continue;
-                    }
-                    if let Some(b) = p.binding
-                        && let Some(login) = b.account.clone()
-                    {
-                        by_account.entry(login).or_default().push(b);
-                    }
+                let allowed_by_policy = policy.and_then(|offers| offers.get(&stage.role));
+                usable.retain(|b| {
+                    !self.snapshot.silent.contains(&b.host)
+                        && recorded.is_none_or(|allowed| Self::offered_in(b, allowed))
+                        && allowed_by_policy.is_none_or(|allowed| Self::offered_in(b, allowed))
+                });
+                if !task_room.reserve(self.rules, counts, &stage, &usable) {
+                    continue 'task;
                 }
-                if let Some(allowed) = recorded {
-                    usable.retain(|b| Self::offered_in(b, allowed));
-                    for list in by_account.values_mut() {
-                        list.retain(|b| Self::offered_in(b, allowed));
-                    }
-                    by_account.retain(|_, list| !list.is_empty());
-                }
-                stages.push(StageClaims {
+                task_claims.push(Claim {
+                    waiting: recorded.is_some(),
                     stage,
-                    usable,
-                    waiting: by_account.into_values().collect(),
-                    recorded: recorded.is_some(),
+                    options: usable,
                 });
             }
+            room = task_room;
+            claims.extend(task_claims);
         }
-        stages.sort_by(|a, b| {
-            (a.stage.priority(), &a.stage.task, &a.stage.role).cmp(&(
-                b.stage.priority(),
-                &b.stage.task,
-                &b.stage.role,
-            ))
-        });
-
-        let mut room = crate::cap::Room::default();
-        let mut fitted = Vec::new();
-        let mut waiting = Vec::new();
-        let mut saved_waiting: BTreeMap<Worker, Vec<Vec<Binding>>> = BTreeMap::new();
-        let mut claim_id = 0usize;
-        for entry in stages {
-            if !entry.usable.is_empty() {
-                let res =
-                    room.reserve_claim(self.rules, counts, &entry.stage, claim_id, &entry.usable);
-                match res {
-                    Ok(()) => {
-                        claim_id += 1;
-                        if !entry.waiting.is_empty() {
-                            saved_waiting.insert(entry.stage.clone(), entry.waiting);
-                        }
-                        fitted.push(Claim {
-                            waiting: entry.recorded,
-                            stage: entry.stage,
-                            options: entry.usable,
-                        });
-                        continue;
-                    }
-                    Err(blockers) => {
-                        for blocker in blockers {
-                            if let Some(alts) = saved_waiting.remove(&blocker) {
-                                for options in alts {
-                                    waiting.push((blocker.clone(), options));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            claim_id += 1;
-            for options in entry.waiting {
-                waiting.push((entry.stage.clone(), options));
-            }
-        }
-        for (stage, options) in waiting {
-            if room
-                .reserve_claim(self.rules, counts, &stage, claim_id, &options)
-                .is_ok()
-            {
-                fitted.push(Claim {
-                    waiting: true,
-                    stage,
-                    options,
-                });
-            }
-            claim_id += 1;
-        }
-        fitted
+        claims
     }
 
     /// Claims to protect against displacement by a subsequent pick: every
@@ -1569,7 +1531,7 @@ impl Pool<'_> {
 
     /// Whether a new task can start with `binding`: its own reviews have room,
     /// and neither `binding` nor its reviews take an account slot claimed by an
-    /// older active task (including accounts an older task waits for).
+    /// older active task on an open account.
     fn can_start(
         &self,
         active: &BTreeSet<Task>,
@@ -1710,6 +1672,7 @@ impl Pool<'_> {
                             host: account.host.clone(),
                             account: Some(login.clone()),
                             model: Some(offer.model.clone()),
+                            effort: offer.effort.clone(),
                         });
                     }
                 }

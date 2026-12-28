@@ -38,19 +38,24 @@ async fn health_shows_the_values_in_force_and_what_was_refused() {
                     document_reads 64 (default 64), \
                     not_run_wait_seconds 60 (default 60), \
                     override_request_seconds 300 (default 300), \
-                    again_request_seconds 70 (default 70)";
+                    again_request_seconds 70 (default 70), \
+                    ready_linux_weight 1 (default 1), ready_macos_weight 1 (default 1), \
+                    seat_failure_threshold 3 (default 3), triage_retry_seconds 600 (default 600)";
     let now = shown().await;
     assert_eq!((now.level, now.detail.as_str()), (Level::Ok, defaults));
 
-    file.set("history_reads = 8");
+    file.set("history_reads = 8\nready_linux_weight = 2\nready_macos_weight = 3");
     let now = shown().await;
-    let eight = defaults.replacen("64", "8", 1);
+    let eight = defaults
+        .replacen("64", "8", 1)
+        .replace("ready_linux_weight 1", "ready_linux_weight 2")
+        .replace("ready_macos_weight 1", "ready_macos_weight 3");
     assert_eq!((now.level, &now.detail), (Level::Ok, &eight));
 
     // The rest of a file with one bad value still applies.
     file.set("history_reads = 0\nescalation_bytes = 512");
     let now = shown().await;
-    let mixed = eight.replacen("1024", "512", 1);
+    let mixed = defaults.replacen("64", "8", 1).replacen("1024", "512", 1);
     assert_eq!(now.level, Level::Warn);
     assert_eq!(
         now.detail,
@@ -392,4 +397,129 @@ async fn a_long_review_escalation_is_cut_to_the_note_limit_and_names_its_decisio
     assert!(text.contains("cut here"), "{text}");
     assert!(answering.findings().is_empty());
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn ready_placement_uses_the_current_os_weights() {
+    let file = HostFile::new("ready-placement");
+    let (_p, _, ctx, mut request) = setup_route(19, true, false).await;
+    let d = file.start(service());
+    request.env.kind = "req.coordinator.ready-placement".into();
+    request.env.sender = "builder.linux".into();
+    request.env.v = 1;
+    let host = |label, platform, waiting| {
+        json!({
+            "host": label,
+            "platform": platform,
+            "build": {"slots": 4, "used": 0, "waiting": 0},
+            "test": {"slots": 3, "used": 0, "waiting": waiting}
+        })
+    };
+    request.body = json!({
+        "candidates": [host("linux", "linux", 0), host("mac", "macos", 1)]
+    });
+    let before = d.request(&ctx, &request).await;
+    let before = before.value.unwrap();
+    assert_eq!(before["host"], "linux");
+    assert!(before["reason"].as_str().unwrap().contains("weight 1"));
+
+    file.set("ready_macos_weight = 3");
+    let after = d.request(&ctx, &request).await;
+    let after = after.value.unwrap();
+    assert_eq!(after["host"], "mac");
+    assert!(after["reason"].as_str().unwrap().contains("weight 3"));
+    assert!(contract::check(&contracts(), "ready-placement-answer.v1", &after).is_empty());
+}
+
+#[tokio::test]
+async fn ready_only_ranks_the_builders_current_candidates() {
+    let (_p, _, ctx, _) = setup_route(19, true, false).await;
+    let d = service();
+    let input =
+        example("coordinator/req.coordinator.ready-placement.v1.examples/ok/three-hosts.json");
+    let mut req =
+        Message::decode(&serde_json::to_vec(&input).unwrap(), Place::new("REQ", 1)).unwrap();
+    let chosen = async |req: &Message| d.request(&ctx, req).await.value.unwrap();
+    assert_eq!(chosen(&req).await["host"], "host-b");
+    for missing in ["about", "repo", "issue", "head"] {
+        let mut incomplete = input.clone();
+        let parent = if missing == "about" {
+            &mut incomplete["env"]
+        } else {
+            &mut incomplete["env"]["about"]
+        };
+        parent.as_object_mut().unwrap().remove(missing).unwrap();
+        let incomplete = Message::decode(
+            &serde_json::to_vec(&incomplete).unwrap(),
+            Place::new("REQ", 1),
+        )
+        .unwrap();
+        let reply = d.request(&ctx, &incomplete).await;
+        assert_eq!(
+            reply.state,
+            hgl_ai_kit::way::State::Refused,
+            "missing {missing}"
+        );
+        assert!(reply.reason.is_some());
+    }
+    req.body["platform"] = json!("linux");
+    assert_eq!(chosen(&req).await["host"], "host-c");
+    req.body.as_object_mut().unwrap().remove("platform");
+    let mut peer = req.body["candidates"][1].clone();
+    peer["host"] = json!("host-c");
+    req.body["candidates"][2] = peer;
+    req.body["author"] = json!("host-c");
+    let tied = chosen(&req).await;
+    assert_eq!(tied["host"], "host-c");
+    assert!(tied["reason"].as_str().unwrap().contains("author"));
+    req.body["candidates"][2]["host"] = json!("host-b");
+    assert!(
+        d.request(&ctx, &req)
+            .await
+            .reason
+            .unwrap()
+            .contains("duplicate")
+    );
+    req.body = input["body"].clone();
+    req.env.sender = "bridge.host-c".into();
+    assert!(d.request(&ctx, &req).await.value.is_none());
+}
+
+#[tokio::test]
+async fn why_limits_build_reads_independently_of_event_history() {
+    let (p, _, ctx, _) = setup().await;
+    caught_up(&p, 1).await;
+    let task = hgl_ai_coordinator::Task {
+        repo: "demo".into(),
+        issue: 12,
+    };
+    let builder = p.connect("builder.host-b");
+    let mut build = example("builder/doc.builder.build.v2.examples/ok/ready-placed.json");
+    build["notify_parts"]["issue"] = json!(task.issue);
+    build["asked"]["request"]["env"]["about"]["issue"] = json!(task.issue);
+    build["asked"]["request"]["env"]["seat_parts"]["issue"] = json!(task.issue);
+    build["asked"]["request"]["body"]["issue"] = json!(task.issue);
+    for n in 0..8 {
+        let id = format!("20261228-051000-{n:06x}");
+        build["id"] = json!(id);
+        build["asked"]["request"]["env"]["id"] = json!(format!("ask-{n}"));
+        build["asked"]["request"]["body"]["id"] = json!(id);
+        builder
+            .doc_create(&format!("doc.builder.build.{id}"), build.clone())
+            .await
+            .unwrap();
+    }
+    for (history_reads, document_reads) in [(64, 1), (1, 3)] {
+        let tuning = Tuning {
+            history_reads,
+            document_reads,
+            ..Tuning::default()
+        };
+        let hub = Altered::new(&ctx);
+        let (done, _) = hgl_ai_coordinator::why::why(&hub, &task, &tuning)
+            .await
+            .unwrap();
+        assert_eq!(done.value["ready_placements"].as_array().unwrap().len(), 8);
+        assert_eq!(*hub.gets.lock().unwrap(), (0, document_reads));
+    }
 }

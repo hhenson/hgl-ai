@@ -80,7 +80,7 @@ the command line.
 
    | Figure | Default | Acts on |
    | --- | --- | --- |
-   | `command_seconds` | 60, at least 10 | Any other command of `stage`, `login` and `doctor`. The probes of cap get three quarters of it. Before the first stage it is 60. |
+   | `command_seconds` | 60, at least 10 | Any other command of `stage`, `login` and `doctor`. Of a sign-in it bounds each step of the end of a failed one. The probes of cap get three quarters of it. Before the first stage it is 60. |
    | `health_seconds` | 20 | Doctor's question to a service for its health. On the hub's host alone. |
    | `start_health_seconds` | 90, 1 to 3600 | How long `install start` waits for a started service's health report when no wait is given on the command line. On the hub's host alone. |
    | `usage_age_seconds` | 300 | The oldest reading of a login's usage that doctor accepts. |
@@ -207,6 +207,8 @@ the command line.
    `--pasted`. A successful sign-in records the runtime, user and
    `login_dir` capability under `[install.logins.<account>]`. Each host
    file write also generates `[bridge.logins.<account>]` for discovery.
+   A failed sign-in shows the adaptor's reason. It shows only "login refused"
+   where the reason has a code, an address, a credential or control characters.
    A retry verifies the registered sign-in with usage. Use `--reauth`
    for an explicit new sign-in. Native logins are limited to one per
    user and runtime. AGY needs `--pasted`, and its one account selected before
@@ -1518,6 +1520,13 @@ tester.
 - **Its login** is in `worker_file`, which the v3 user's Git settings include. The
   command replaces an earlier login for the same forge there and no other file. It
   refuses if Git has a second login for the forge from elsewhere, for Git would send both.
+- **Submodule URLs.** Landing writes redirects for the public URLs in
+  `submodule-pins.gitmodules` beside the worker login, including when it keeps the token.
+  On seat and build accounts, stage uses the forge clone template in `[tree]`
+  and keeps redirects in `.config/hgl-v3/submodule-redirects.gitconfig` under the
+  account home. The separate include survives rotation of the forge login. Install
+  removes older exact rules for those pins from the account's Git configuration.
+  Doctor names the host and any pin that Git does not resolve to the configured forge.
 - **The token of the go-live**, `hgl-v3-worker-...` of v2's user, is removed on the
   forge, once the new login is in place and the forge has taken its token. The forge
   removes another user's token only for a password. So in a run that finds such a
@@ -1544,7 +1553,8 @@ tester.
 root has put there. In FILE, the file of the first landing, give `landing.path` and
 `landing.sha256` of the new reviewed rules. Nothing else in it needs to change.
 
-1. It checks the new rules against their contract, the file in force against the
+1. It checks the new rules against their contract, also that each tier path can match
+   a file (`install landing FILE` does too). It checks the file in force against the
    pin, and that each staged reader (lander, coordinator, forge adaptor) names that
    path. Each must run and be enabled, or be stopped. A refusal has changed nothing.
 2. It stops the readers. Then it replaces the file at `policy`, and then the pin.
@@ -2015,10 +2025,21 @@ A host that is named again later gets a new key.
 
 Singleton wildcard durables can cause JetStream 10100 even after a stop.
 Doctor checks each staged singleton independently. A persistent worker
-health ask requires both a waiting pull on that route and an active local
-service. Doctor reports remote worker liveness as unverified and skips
-those asks. During a per-host switch it requires the complete reader set
-for both workers before sending asks.
+health ask requires a waiting pull on its route and either an active local
+service or a fresh per-host worker heartbeat on the hub. The heartbeat
+comes from the worker itself, including on a build-only host. During a
+per-host switch doctor requires the complete reader set for both workers
+before sending asks.
+
+For a host that can sleep or go offline, set `intermittent_hosts = ["portable-build"]`
+at the top level of the hub's `install stage` input. Use labels already in
+the hub's `other_hosts`. Stage can take this setting on its own and an empty
+list clears it. The exemption applies to the current registration. Stage
+the list again to exempt a host that has been removed and registered anew.
+An expired heartbeat on a listed host gives an away warning and doctor
+queues no health request. A fresh heartbeat lets doctor check
+health again. Expired heartbeats on required hosts, missing or malformed
+heartbeats, reader errors, and failed health checks still fail.
 A staged singleton pins its credential in the private service file. `prepare`
 and `apply` refuse grants that this file does not fit, before they withdraw a
 grant or retire a reader.

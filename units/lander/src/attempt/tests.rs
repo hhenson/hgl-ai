@@ -254,6 +254,21 @@ fn answers_and_refusals_are_read_as_their_contracts_have_them() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_missing_repository_needs_a_single_receiver_diagnostic() {
+    let missing = "remote: Error: the forge has no repository 7";
+    let refusal = NoAnswer(format!("{missing}    \nerror: failed to push\n"));
+    assert!(refusal.missing_repository());
+    assert!(!refusal.lasts(12));
+    for text in [
+        format!("{missing}x"),
+        format!("{missing}\nremote: Error: database is locked"),
+        "remote: Error: cannot check whether the forge has no repository 7".into(),
+    ] {
+        assert!(!NoAnswer(text).missing_repository());
+    }
+}
+
 /// As the receiver prints an error, and Git passes it on.
 #[test]
 fn only_a_refusal_that_stays_is_kept() {
@@ -279,12 +294,12 @@ fn only_a_refusal_that_stays_is_kept() {
             "the source branch's history is empty or expired: push a new commit to it",
             "",
         ),
-        ("the forge has no repository 7", ""),
     ] {
         assert!(lasts(why, cause), "{why}");
     }
     for (why, cause) in [
         ("", ""),
+        ("the forge has no repository 7", ""),
         ("pull request 13 is not open onto main", ""),
         ("the source branch still moves: ask again", ""),
         ("the branch history does not end at the head", ""),
@@ -295,4 +310,78 @@ fn only_a_refusal_that_stays_is_kept() {
         assert!(!lasts(why, cause), "{why}");
     }
     assert!(!NoAnswer("fatal: the remote end hung up unexpectedly\n".into()).lasts(12));
+}
+
+#[test]
+fn a_unit_train_keeps_the_complete_accepted_gate_even_for_one_member() -> Result<()> {
+    for good in [
+        example!("lander/landing-attempt.v4.examples/ok/units"),
+        example!("lander/landing-attempt.v4.examples/ok/one-member"),
+    ] {
+        let text = format!("lander mark\n\n{good}\n");
+        assert!(Attempt::of_message(&text).is_err());
+        let Mark::Train(train) = Mark::read(&text)? else {
+            panic!("expected unit train");
+        };
+        assert_eq!(serde_json::to_value(&train)?, good);
+        let Mark::Train(reread) = Mark::read(&train.message()?)? else {
+            panic!("expected unit train");
+        };
+        assert_eq!(reread, train);
+        let mut other = good;
+        other["land"]["gate"][0]["build"] = 3999.into();
+        assert_ne!(train, Train::read(other)?);
+    }
+    let old = example!("lander/landing-attempt.v2.examples/ok/train");
+    let mut extended = old.clone();
+    extended["land"]["gate"] = "unknown".into();
+    assert_eq!(Train::read(old)?, Train::read(extended)?);
+    Ok(())
+}
+
+#[test]
+fn a_unit_train_refuses_incomplete_or_ambiguous_evidence() {
+    macro_rules! reject {
+        ($($name:literal),+) => {
+            $(assert!(Train::read(serde_json::from_str(include_str!(concat!(
+                "../../../../contracts/lander/landing-attempt.v4.examples/bad/", $name, ".json"
+            ))).unwrap()).is_err(), $name);)+
+        }
+    }
+    reject!(
+        "empty-gate",
+        "empty-members",
+        "invalid-platform",
+        "no-build",
+        "no-gate",
+        "no-hub",
+        "no-settings",
+        "no-tree",
+        "no-unit",
+        "no-verdict",
+        "no-visit",
+        "waiver",
+        "zero-build",
+        "zero-verdict"
+    );
+    let good = example!("lander/landing-attempt.v4.examples/ok/units");
+    for (path, bad) in [
+        ("/land/gate/1/platform", "linux-x86_64".into()),
+        ("/land/gate/1/build", 4002.into()),
+        ("/land/gate/1/verdict", 4000.into()),
+        ("/land/evidence/hub/8/after", 4004.into()),
+        ("/land/evidence/hub/10/after", 4005.into()),
+        (
+            "/land/evidence/hub/10/created",
+            "2026-12-22T04:15:30Z".into(),
+        ),
+        ("/land/evidence/hub/6/subject", "evt.forge.other".into()),
+        ("/land/evidence/hub/7/subject", "evt.forge.pr".into()),
+        ("/land/members/1/pr", 12.into()),
+        ("/land/members/0/merge", good["land"]["tip"].clone()),
+    ] {
+        let mut value = good.clone();
+        *value.pointer_mut(path).unwrap() = bad;
+        assert!(Train::read(value).is_err(), "{path}");
+    }
 }

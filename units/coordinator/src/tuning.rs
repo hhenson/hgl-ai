@@ -60,6 +60,10 @@ pub struct Tuning {
     pub not_run_tries: usize,
     /// How often in a row a worker's failed turn is run again.
     pub failed_turn_tries: usize,
+    /// Consecutive failing turns before the operator is told.
+    pub seat_failure_threshold: usize,
+    /// Seconds before a failed triage pass is tried once more.
+    pub triage_retry_seconds: usize,
     /// Seconds from one look at the accounts' state to the next, at least.
     pub accounts_look_seconds: usize,
     /// 1 if the forge adaptor states that a head does not merge only once the
@@ -79,6 +83,9 @@ pub struct Tuning {
     /// Seconds that the command `again` waits for its answer. In a turn the
     /// bridge sets the request's own deadline, and this ends only the command.
     pub again_request_seconds: usize,
+    /// Relative shares for ready builds eligible to run on either OS.
+    pub ready_linux_weight: usize,
+    pub ready_macos_weight: usize,
 }
 
 /// The part of the unit's table that a command needs. The host file of an
@@ -110,6 +117,8 @@ impl Default for Tuning {
             step_reason_bytes: 4096,
             not_run_tries: 3,
             failed_turn_tries: 3,
+            seat_failure_threshold: 3,
+            triage_retry_seconds: 600,
             accounts_look_seconds: 5,
             forge_conflicts: 0,
             seat_repeat_s: 300,
@@ -117,6 +126,8 @@ impl Default for Tuning {
             not_run_wait_seconds: 60,
             override_request_seconds: 300,
             again_request_seconds: 70,
+            ready_linux_weight: 1,
+            ready_macos_weight: 1,
         }
     }
 }
@@ -127,7 +138,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut usize,
 }
 
-const KEYS: [Key; 26] = [
+const KEYS: [Key; 30] = [
     Key {
         name: "history_reads",
         range: 1..=1024,
@@ -263,6 +274,26 @@ const KEYS: [Key; 26] = [
         name: "again_request_seconds",
         range: 1..=3600,
         slot: |t| &mut t.again_request_seconds,
+    },
+    Key {
+        name: "ready_linux_weight",
+        range: 1..=1000,
+        slot: |t| &mut t.ready_linux_weight,
+    },
+    Key {
+        name: "ready_macos_weight",
+        range: 1..=1000,
+        slot: |t| &mut t.ready_macos_weight,
+    },
+    Key {
+        name: "seat_failure_threshold",
+        range: 1..=10_000,
+        slot: |t| &mut t.seat_failure_threshold,
+    },
+    Key {
+        name: "triage_retry_seconds",
+        range: 1..=86_400,
+        slot: |t| &mut t.triage_retry_seconds,
     },
 ];
 
@@ -446,7 +477,8 @@ mod tests {
                     accounts_look_seconds = 9\nforge_conflicts = 1\n\
                     seat_repeat_s = 60\ndocument_reads = 16\n\
                     not_run_wait_seconds = 20\noverride_request_seconds = 40\n\
-                    again_request_seconds = 50";
+                    again_request_seconds = 50\n\
+                    ready_linux_weight = 3\nready_macos_weight = 2";
         assert!(t.apply(Some(&table(good))).is_empty());
         let first = Tuning {
             history_reads: 8,
@@ -468,6 +500,8 @@ mod tests {
             step_reason_bytes: 500,
             not_run_tries: 1,
             failed_turn_tries: 2,
+            seat_failure_threshold: 3,
+            triage_retry_seconds: 600,
             accounts_look_seconds: 9,
             forge_conflicts: 1,
             seat_repeat_s: 60,
@@ -475,6 +509,8 @@ mod tests {
             not_run_wait_seconds: 20,
             override_request_seconds: 40,
             again_request_seconds: 50,
+            ready_linux_weight: 3,
+            ready_macos_weight: 2,
         };
         assert_eq!(t, first);
 
@@ -491,12 +527,14 @@ mod tests {
                      accounts_look_seconds = 0\nforge_conflicts = 2\n\
                      seat_repeat_s = 86401\ndocument_reads = 0\n\
                      not_run_wait_seconds = 0\noverride_request_seconds = 0\n\
-                     again_request_seconds = 3601\nother = 1";
+                     again_request_seconds = 3601\n\
+                     ready_linux_weight = 0\nready_macos_weight = 4\nother = 1";
         let bad = t.apply(Some(&table(mixed)));
         assert_eq!(
             t,
             Tuning {
                 escalation_bytes: 512,
+                ready_macos_weight: 4,
                 ..first
             }
         );
@@ -528,6 +566,7 @@ mod tests {
                 "not_run_wait_seconds is 0, not an integer from 1 to 86400",
                 "override_request_seconds is 0, not an integer from 1 to 86400",
                 "again_request_seconds is 3601, not an integer from 1 to 3600",
+                "ready_linux_weight is 0, not an integer from 1 to 1000",
                 "unknown key other",
             ]
         );

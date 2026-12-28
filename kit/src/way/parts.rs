@@ -249,7 +249,7 @@ pub(crate) fn short_refusal(why: &str) -> String {
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Base64 with its padding (RFC 4648, section 4).
-fn encode(bytes: &[u8]) -> String {
+pub(crate) fn encode(bytes: &[u8]) -> String {
     let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for three in bytes.chunks(3) {
         let mut group = [0; 3];
@@ -266,7 +266,7 @@ fn encode(bytes: &[u8]) -> String {
 }
 
 /// Read it strictly: whole groups, padding at the end alone, unused bits zero.
-fn decode(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode(text: &str) -> Option<Vec<u8>> {
     let text = text.as_bytes();
     let padding = text.iter().rev().take_while(|c| **c == b'=').count();
     if text.is_empty() || !text.len().is_multiple_of(4) || padding > 2 {

@@ -599,6 +599,11 @@ fn bind_requests(p: &Player) -> Vec<Message> {
 /// Handle the event while this host's bridge gives no answer. A bind on any
 /// other host is done.
 async fn with_silence(d: Dispatch, p: &Player, ctx: &Ctx, m: &Message, silent: &str) -> Handled {
+    in_silence(p, silent, d.handle(ctx, m)).await
+}
+
+/// Do this while the bridge of the `silent` host answers no bind.
+async fn in_silence<T>(p: &Player, silent: &str, work: impl Future<Output = T>) -> T {
     let mut n = bind_requests(p).len();
     let answers = async {
         loop {
@@ -615,7 +620,7 @@ async fn with_silence(d: Dispatch, p: &Player, ctx: &Ctx, m: &Message, silent: &
         }
     };
     tokio::select! {
-        outcome = d.handle(ctx, m) => outcome,
+        outcome = work => outcome,
         _ = answers => unreachable!(),
     }
 }
@@ -993,7 +998,13 @@ async fn a_late_retry_refusal_cannot_undo_an_existing_bind() {
 
 #[tokio::test]
 async fn a_fenced_binding_ends_the_retry_without_another_void() {
-    for fence in ["cleared", "other", "later", "void"] {
+    for (fence, rules_refusal) in [
+        ("cleared", false),
+        ("other", false),
+        ("later", false),
+        ("void", false),
+        ("void", true),
+    ] {
         let (mut p, unit, ctx, m) = setup().await;
         let d = dispatch();
         let (result, request) = tokio::join!(d.handle(&ctx, &m), async {
@@ -1005,6 +1016,16 @@ async fn a_fenced_binding_ends_the_retry_without_another_void() {
         assert_eq!(result, Handled::Done);
         let mut binding = request.body;
         let worker = binding.as_object_mut().unwrap().remove("worker").unwrap();
+        let reason = if rules_refusal {
+            format!(
+                "the mix gives {} no {} on {}",
+                worker["role"],
+                binding["model"].as_str().unwrap(),
+                binding["account"].as_str().unwrap()
+            )
+        } else {
+            "late".into()
+        };
         let mut seat = json!({"seat":worker,"repo":worker["repo"],
             "issue":worker["issue"],"bindings":[]});
         if fence == "cleared" {
@@ -1026,15 +1047,15 @@ async fn a_fenced_binding_ends_the_retry_without_another_void() {
             .unwrap();
         p.fixtures = p
             .fixtures
-            .reply("req.bridge.bind.v1", Reply::refused("late"));
+            .reply("req.bridge.bind.v1", Reply::refused(reason.clone()));
         let answering = p.answer_requests(&unit).await;
         assert_eq!(
             d.handle(&ctx, &m).await,
-            Handled::Refused("late".into()),
+            Handled::Refused(reason),
             "{fence}"
         );
         assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
-        assert_eq!(p.hub.stored().len(), 2);
+        assert_eq!(p.hub.stored().len(), 2 + usize::from(rules_refusal));
         let journal = ctx
             .hub
             .doc_get("doc.coordinator.pool")
@@ -1042,6 +1063,10 @@ async fn a_fenced_binding_ends_the_retry_without_another_void() {
             .unwrap()
             .unwrap();
         assert!(journal.value["row"]["pending"].is_null());
+        assert_eq!(
+            journal.value["row"]["refused_offers"].is_array(),
+            rules_refusal
+        );
         assert_eq!(journal.value["reservations"], json!([]));
         assert!(answering.findings().is_empty());
     }
@@ -1285,20 +1310,16 @@ async fn a_turn_completed_during_skip_retries_only_a_voided_bind() {
         } else {
             latest.place.seq
         };
-        for (subject, id) in [
-            (
-                "evt.coordinator.decision".to_owned(),
-                format!("route-{trigger}"),
-            ),
-            (IMPL_INBOX.to_owned(), format!("assign-{trigger}")),
-        ] {
-            let ids: Vec<_> = log
-                .iter()
-                .filter(|s| s.subject == subject)
-                .map(|s| s.decode().unwrap().env.id)
-                .collect();
-            assert_eq!(ids, [id]);
-        }
+        // One of each, whose IDs have the same part of their own.
+        let own = |subject: &str, kind: &str| {
+            let sent = log.iter().filter(|s| s.subject == subject);
+            let ids: Vec<_> = sent.map(|s| s.decode().unwrap().env.id).collect();
+            assert_eq!(ids.len(), 1, "{ids:?}");
+            let own = ids[0].strip_prefix(&format!("{kind}-{trigger}-"));
+            own.unwrap().to_owned()
+        };
+        let decided = own("evt.coordinator.decision", "route");
+        assert_eq!(decided, own(IMPL_INBOX, "assign"));
     }
 }
 
@@ -1424,7 +1445,8 @@ async fn a_second_wait_during_skip_recovers_a_label_between_turn_ends() {
     assert_eq!(pool.value["row"]["work"]["labels_at"], skipped.place.seq);
     let log = p.hub.stored();
     let note = log.last().unwrap().decode().unwrap();
-    assert_eq!(note.env.id, format!("assign-{}", second.place.seq));
+    let id = format!("assign-{}-", second.place.seq);
+    assert!(note.env.id.starts_with(&id), "{}", note.env.id);
 }
 
 #[tokio::test]
@@ -1957,6 +1979,8 @@ mod late_state;
 mod question;
 #[path = "contracts/reads.rs"]
 mod reads;
+#[path = "contracts/remade.rs"]
+mod remade;
 #[path = "contracts/review.rs"]
 mod review;
 #[path = "contracts/room.rs"]

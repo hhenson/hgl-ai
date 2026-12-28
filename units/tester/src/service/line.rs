@@ -3,97 +3,195 @@
 //! place there. A run that waits for the result of another is not in the
 //! line: it needs no place.
 use super::*;
+use crate::{config::Builder, driver::figures};
 
 /// How the reason starts where the run waits for another one, whose id follows.
 pub(super) const WAITS_FOR_RUN: &str = "waits for test run ";
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum At {
-    /// Another run of the same task goes first.
-    Task,
     /// Every place of this host is taken.
     Place,
     Runs,
+    /// It runs in an extra place, which only short runs get.
+    Short,
+}
+
+/// How many runs may run at a time.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct Limits {
+    slots: u32,
+    /// Places beside those for runs whose usual time is at most `short_minutes`.
+    short_slots: u32,
+    short_minutes: u32,
+}
+
+impl Limits {
+    /// By the host file alone, until the figures are followed.
+    pub(super) fn of_file(cfg: &Builder) -> Self {
+        Self {
+            slots: cfg.slots.unwrap_or(cfg.concurrency.max(1)),
+            short_slots: cfg.short_slots.unwrap_or(figures::SHORT_SLOTS),
+            short_minutes: cfg.short_minutes.unwrap_or(figures::SHORT_MINUTES),
+        }
+    }
+
+    /// By the figures in force, as `Lane::step_figures` reports them.
+    pub(super) fn of_figures(figures: &Value) -> Option<Self> {
+        let of = |name: &str| figures[name].as_u64().map(|n| n as u32);
+        Some(Self {
+            slots: of("slots")?,
+            short_slots: of("short_slots")?,
+            short_minutes: of("short_minutes")?,
+        })
+    }
+}
+
+/// How long such a run usually takes here.
+#[derive(Clone, Copy, PartialEq)]
+enum Usual {
+    /// It is being looked up.
+    Pending,
+    /// Nothing tells. The run counts as long.
+    Unknown,
+    Known(u64),
 }
 
 struct Entry {
     id: String,
-    task: Option<String>,
+    gate: bool,
     at: At,
+    usual: Usual,
 }
 
 /// Those that wait for a place are in the order in which they get one.
 #[derive(Default)]
 pub(super) struct Line {
     entries: Vec<Entry>,
-    slots: u32,
+    limits: Limits,
+    pub(super) draining: bool,
+    pub(super) returned: BTreeSet<String>,
+    pub(super) starts: u64,
 }
 
 impl Line {
-    pub(super) fn new(slots: u32) -> Self {
+    pub(super) fn with(limits: Limits) -> Self {
         Self {
-            entries: Vec::new(),
-            slots,
+            limits,
+            ..Self::default()
         }
     }
 
+    /// Ordinary places. The extra ones are never part of this.
     pub(super) fn limit(&self) -> u64 {
-        self.slots.into()
+        self.limits.slots.into()
     }
 
-    pub(super) fn resize(&mut self, slots: u32) -> bool {
-        std::mem::replace(&mut self.slots, slots) != slots
+    pub(super) fn resize(&mut self, limits: Limits) -> bool {
+        std::mem::replace(&mut self.limits, limits) != limits
     }
 
+    fn count(&self, at: At) -> usize {
+        self.entries.iter().filter(|e| e.at == at).count()
+    }
+
+    /// The runs in ordinary places, and those that wait.
     pub(super) fn counts(&self) -> (usize, usize) {
-        let used = self.entries.iter().filter(|e| e.at == At::Runs).count();
-        (used, self.entries.len() - used)
+        (self.count(At::Runs), self.count(At::Place))
     }
 
+    fn ids(&self, which: impl Fn(At) -> bool) -> Vec<&str> {
+        let those = self.entries.iter().filter(|e| which(e.at));
+        those.map(|e| e.id.as_str()).collect()
+    }
+
+    /// Every run that runs, in whichever place.
+    pub(super) fn running(&self) -> Vec<&str> {
+        self.ids(|at| at != At::Place)
+    }
+
+    pub(super) fn running_short(&self) -> Vec<&str> {
+        self.ids(|at| at == At::Short)
+    }
+
+    /// Whether an extra place may be for this run. While its time is looked up it may
+    /// be, so that those behind it do not pass it by a faster answer.
+    fn may_be_short(&self, entry: &Entry) -> bool {
+        let most = u64::from(self.limits.short_minutes) * 60_000;
+        match entry.usual {
+            Usual::Pending => true,
+            Usual::Unknown => false,
+            Usual::Known(ms) => ms <= most,
+        }
+    }
+
+    /// An ordinary place goes to the first that waits. With none free, an extra one
+    /// goes to the first of the short ones, once its time is known.
     fn take(&mut self, id: &str) -> bool {
-        if self.counts().0 >= self.slots as usize {
+        if self.draining {
             return false;
         }
-        let Some(next) = self.entries.iter_mut().find(|e| e.at == At::Place) else {
+        let at = if self.count(At::Runs) < self.limits.slots as usize {
+            At::Runs
+        } else if self.count(At::Short) < self.limits.short_slots as usize {
+            At::Short
+        } else {
             return false;
         };
-        if next.id != id {
+        let may = |e: &Entry| e.at == At::Place && (at == At::Runs || self.may_be_short(e));
+        let Some(next) = self.entries.iter().position(may) else {
+            return false;
+        };
+        let next = &mut self.entries[next];
+        if next.id != id || (at == At::Short && next.usual == Usual::Pending) {
             return false;
         }
-        next.at = At::Runs;
+        next.at = at;
         true
     }
 
-    fn step(&mut self, id: &str, at: At) {
-        if let Some(i) = self.entries.iter().position(|e| e.id == id) {
-            let e = self.entries.remove(i);
-            self.entries.push(Entry { at, ..e });
-        }
+    /// The lookup for a run in the line has ended. Whether that changes anything.
+    fn learn(&mut self, id: &str, usual: Usual) -> bool {
+        let Some(own) = self.entries.iter_mut().find(|e| e.id == id) else {
+            return false;
+        };
+        std::mem::replace(&mut own.usual, usual) != usual
+    }
+
+    fn insert(&mut self, entry: Entry) {
+        // Keep arrival order within each class. A promoted leader joins the other gates.
+        let at = self.entries.partition_point(|e| e.gate || !entry.gate);
+        self.entries.insert(at, entry);
+    }
+
+    fn promote(&mut self, id: &str) -> bool {
+        let Some(i) = self.entries.iter().position(|e| e.id == id && !e.gate) else {
+            return false;
+        };
+        let mut leader = self.entries.remove(i);
+        leader.gate = true;
+        self.insert(leader);
+        true
+    }
+
+    fn leave(&mut self, id: &str) {
+        self.entries.retain(|e| e.id != id);
     }
 
     /// The position of a run that waits, from 1, and what it waits for.
-    fn of(&self, id: &str, host: &str, places: usize) -> Option<(usize, String)> {
+    pub(super) fn of(&self, id: &str, host: &str, places: usize) -> Option<(usize, String)> {
         let own = self.entries.iter().find(|e| e.id == id)?;
         let ahead = |at| {
             let same = self.entries.iter().filter(move |e| e.at == at);
             same.take_while(|e| e.id != id).count()
         };
         match own.at {
-            At::Runs => None,
+            At::Runs | At::Short => None,
             At::Place => {
                 let runs = if places == 1 { "run" } else { "runs" };
                 let why =
                     format!("waits for a free place: {host} has {places} test {runs} at a time");
                 Some((ahead(At::Place) + 1, why))
-            }
-            // It joins the others only once its task is free.
-            At::Task => {
-                let mut others = self.entries.iter().filter(|e| e.task == own.task);
-                let why = match others.find(|e| e.at != At::Task) {
-                    Some(first) => format!("{WAITS_FOR_RUN}{} of the same task", first.id),
-                    None => "waits for another test run of the same task".into(),
-                };
-                Some((ahead(At::Place) + ahead(At::Task) + 1, why))
             }
         }
     }
@@ -101,6 +199,9 @@ impl Line {
 
 /// A run in the line, until it is dropped.
 pub(super) struct Turn {
+    // Holding a place does not mean the run has left the durable queue.
+    pub(super) queued: bool,
+    pool: Option<Arc<crate::driver::admission::Host>>,
     line: Arc<tokio::sync::watch::Sender<Line>>,
     id: String,
 }
@@ -121,16 +222,19 @@ impl Turn {
             }
         }
     }
-
-    pub fn step(&self, at: At) {
-        self.line.send_modify(|line| line.step(&self.id, at));
-    }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        self.line
-            .send_modify(|line| line.entries.retain(|e| e.id != self.id));
+        self.line.send_modify(|line| {
+            if line.draining && self.queued {
+                line.returned.insert(self.id.clone());
+            }
+            line.leave(&self.id);
+        });
+        if let Some(pool) = &self.pool {
+            pool.forget_gate(&self.id);
+        }
     }
 }
 
@@ -150,14 +254,23 @@ pub(super) fn clear(r: &mut Value) {
     if let Some(r) = r.as_object_mut() {
         r.remove("waiting_jobs");
         r.remove("held_jobs");
+        r.remove("admission");
+        r.remove("fetching");
         r.remove("queue_position");
         r.remove("reason");
     }
 }
 
 /// Write what a queued run waits for, once.
-pub(super) async fn state(h: &dyn Hub, id: &str, at: Option<usize>, why: &str) -> Result<()> {
+pub(super) async fn state(
+    h: &dyn Hub,
+    id: &str,
+    claim: (&str, usize),
+    at: Option<usize>,
+    why: &str,
+) -> Result<()> {
     amend(h, id, |r| {
+        ensure!(rescue::claim(r) == claim, "claim changed");
         ensure!(r["status"] == "queued", "ended");
         clear(r);
         if let Some(at) = at {
@@ -171,40 +284,89 @@ pub(super) async fn state(h: &dyn Hub, id: &str, at: Option<usize>, why: &str) -
 }
 
 impl Worker {
-    pub(super) fn enter(&self, id: &str, task: Option<String>) -> Turn {
-        let at = if task.is_some() { At::Task } else { At::Place };
+    pub(super) fn promote(&self, id: &str) {
+        self.line.send_if_modified(|line| {
+            if !line.promote(id) {
+                return false;
+            }
+            if let Some(pool) = self.lane.pool() {
+                pool.promote(id);
+            }
+            true
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn enter(&self, id: &str) -> Turn {
+        self.enter_run(id, false)
+    }
+
+    pub(super) fn enter_run(&self, id: &str, gate: bool) -> Turn {
         let id = id.to_owned();
         let entry = Entry {
             id: id.clone(),
-            task,
-            at,
+            gate,
+            at: At::Place,
+            usual: Usual::Pending,
         };
-        self.line.send_modify(|line| line.entries.push(entry));
+        self.line.send_modify(|line| line.insert(entry));
         Turn {
+            queued: true,
+            pool: self.lane.pool().cloned(),
             line: self.line.clone(),
             id,
         }
     }
 
-    /// `acquire`, and until then the record states what the run waits for. A
-    /// hub that does not take that holds up no run.
-    pub(super) async fn wait_for<'a>(
-        &self,
-        h: &dyn Hub,
-        id: &str,
-        permits: &'a tokio::sync::Semaphore,
-        cancel: &Cancel,
-    ) -> Result<tokio::sync::SemaphorePermit<'a>> {
-        beside(acquire(permits, cancel), self.keep_stated(h, id)).await
-    }
-
+    /// `acquire`, and until then the record states what the run waits for, and
+    /// its usual time is looked up. A hub that is away holds up neither the
+    /// run nor those behind it.
     pub(super) async fn wait_for_place(
         &self,
         h: &dyn Hub,
+        r: &Value,
+        b: &Value,
         turn: &Turn,
         cancel: &Cancel,
     ) -> Result<()> {
-        beside(turn.acquire(cancel), self.keep_stated(h, &turn.id)).await
+        let aside = async {
+            tokio::join!(self.keep_stated(h, &turn.id), self.learn_usual(h, r, b));
+        };
+        beside(turn.acquire(cancel), aside).await
+    }
+
+    /// Tell the line how long the run `r` of the build `b` usually takes here. Those
+    /// behind it wait for that, so all of the lookup has one deadline: it ends as
+    /// unknown also while the hub is away.
+    pub(super) async fn learn_usual(&self, h: &dyn Hub, r: &Value, b: &Value) {
+        let id = r["id"].as_str().unwrap_or_default();
+        let clock = h.clock();
+        let end = clock.now() + self.lane.artifact_wait();
+        let found = tokio::select! {
+            biased;
+            found = self.usual(h, id, r, b) => found,
+            () = clock.until(end) => Err(anyhow::anyhow!("not looked up in time")),
+        };
+        let usual = match found {
+            Ok(ms) => ms.map_or(Usual::Unknown, Usual::Known),
+            Err(e) => {
+                tracing::warn!(%id, %e, "usual length not known, the run counts as long");
+                Usual::Unknown
+            }
+        };
+        self.line.send_if_modified(|line| line.learn(id, usual));
+    }
+
+    /// By the passes of the same tests with the recipe that the build has. Without
+    /// any such pass, the builder is not asked for that recipe.
+    async fn usual(&self, h: &dyn Hub, id: &str, r: &Value, b: &Value) -> Result<Option<u64>> {
+        let runs = retry_unreachable(h, id, || self.history(h)).await?;
+        let passes = progress::passes(r, runs.values().map(|d| &d.value));
+        if passes.is_empty() {
+            return Ok(None);
+        }
+        let recipe = self.lane.recipe_rev(h, b).await?;
+        Ok(progress::median_ms(&passes, Some(recipe)))
     }
 
     async fn keep_stated(&self, h: &dyn Hub, id: &str) {
@@ -212,7 +374,7 @@ impl Worker {
         let mut stated = None;
         let now = |line: &tokio::sync::watch::Receiver<Line>| {
             let current = line.borrow();
-            current.of(id, &self.lane.cfg.host, current.slots as usize)
+            current.of(id, &self.lane.cfg.host, current.limits.slots as usize)
         };
         loop {
             line.mark_unchanged();
@@ -221,7 +383,7 @@ impl Worker {
                 let write = || async {
                     let said = now(&line);
                     if let Some((at, why)) = &said {
-                        state(h, id, Some(*at), why).await?;
+                        state(h, id, self.claim(), Some(*at), why).await?;
                     }
                     Ok(said)
                 };
@@ -237,34 +399,282 @@ impl Worker {
     }
 }
 
+#[cfg(test)]
+fn line(slots: u32) -> Line {
+    Line::with(Limits {
+        slots,
+        ..Limits::default()
+    })
+}
+
+#[test]
+fn queue_times_with_and_without_the_task_lock() {
+    // One task on one host, in arrival order. The old task permit had to
+    // be acquired before joining the host line and lasted until completion.
+    fn waits(slots: u32, trace: &[(u64, u64)], task_lock: bool) -> Vec<u64> {
+        let mut line = self::line(slots);
+        let mut ends = HashMap::<String, u64>::new();
+        let mut next_start = 0;
+        let mut waits = Vec::new();
+        for (n, &(arrival, duration)) in trace.iter().enumerate() {
+            let id = n.to_string();
+            let mut start = arrival.max(next_start);
+            line.insert(Entry {
+                id: id.clone(),
+                gate: false,
+                at: At::Place,
+                usual: Usual::Unknown,
+            });
+            loop {
+                ends.retain(|_, end| *end > start);
+                let active = |e: &Entry| e.id == id || ends.contains_key(&e.id);
+                line.entries.retain(active);
+                if line.take(&id) {
+                    break;
+                }
+                start = *ends.values().min().unwrap();
+            }
+            waits.push(start - arrival);
+            let end = start + duration;
+            ends.insert(id, end);
+            // FIFO permits simultaneous starts, but once a completion has
+            // freed places the next arrival cannot use them in the past.
+            next_start = if task_lock { end } else { start };
+        }
+        waits
+    }
+
+    // Staggered arrivals, a short run freeing the second place, then a gap.
+    let trace = [(0, 10), (2, 3), (3, 1), (20, 4)];
+    assert_eq!(waits(2, &trace, true), [0, 8, 10, 0]);
+    assert_eq!(waits(2, &trace, false), [0, 0, 2, 0]);
+    assert_eq!(waits(1, &trace, true), waits(1, &trace, false));
+
+    // Synthetic replay: thirteen distinct units arrive together and each
+    // occupies a place for one tick. Compare at identical host capacity.
+    let trace = [(0, 1); 13];
+    for (slots, total) in [(1, 78), (2, 36), (13, 0)] {
+        let before = waits(slots, &trace, true);
+        let after = waits(slots, &trace, false);
+        for (n, (&old, &new)) in before.iter().zip(&after).enumerate() {
+            assert_eq!(old, n as u64);
+            assert_eq!(new, n as u64 / u64::from(slots));
+        }
+        assert_eq!(before.iter().sum::<u64>(), 78);
+        assert_eq!(after.iter().sum::<u64>(), total);
+    }
+}
+
 #[test]
 fn each_run_that_waits_has_its_own_position_and_reason() {
-    let mut line = Line::default();
-    let mut add = |id: &str, task: &str, at| {
-        line.entries.push(Entry {
+    let mut line = self::line(1);
+    for id in ["a", "b", "c"] {
+        line.insert(Entry {
             id: id.into(),
-            task: Some(task.into()),
-            at,
-        })
-    };
-    add("a", "one", At::Runs);
-    add("b", "one", At::Task);
-    add("c", "two", At::Place);
-    add("d", "three", At::Place);
+            gate: false,
+            at: At::Place,
+            usual: Usual::Unknown,
+        });
+    }
+    assert!(line.take("a"));
     let of = |line: &Line, id: &str| line.of(id, "test-a", 1);
     let place = "waits for a free place: test-a has 1 test run at a time";
     assert_eq!(of(&line, "a"), None);
-    let task = "waits for test run a of the same task";
-    assert_eq!(of(&line, "b"), Some((3, task.into())));
+    assert_eq!(of(&line, "b"), Some((1, place.into())));
+    assert_eq!(of(&line, "c"), Some((2, place.into())));
+    line.leave("a");
+    assert!(!line.take("c"));
+    assert!(line.take("b"));
     assert_eq!(of(&line, "c"), Some((1, place.into())));
-    assert_eq!(of(&line, "d"), Some((2, place.into())));
-    // Free of its task, a run goes behind those that waited for a place.
-    line.entries.retain(|e| e.id != "a");
-    line.step("c", At::Runs);
-    line.step("b", At::Place);
-    assert_eq!(of(&line, "c"), None);
-    assert_eq!(of(&line, "d"), Some((1, place.into())));
-    assert_eq!(of(&line, "b"), Some((2, place.into())));
-    let two = line.of("d", "test-a", 2).unwrap().1;
+    let two = line.of("c", "test-a", 2).unwrap().1;
     assert!(two.ends_with("test-a has 2 test runs at a time"), "{two}");
+}
+
+#[test]
+fn a_promoted_gate_cannot_take_a_place_released_during_drain() {
+    let mut line = self::line(1);
+    for id in ["active", "waiting"] {
+        line.insert(Entry {
+            id: id.into(),
+            gate: false,
+            at: At::Place,
+            usual: Usual::Unknown,
+        });
+        if id == "active" {
+            assert!(line.take(id));
+        }
+    }
+    line.draining = true;
+    assert!(line.promote("waiting"));
+    line.leave("active");
+    assert!(!line.take("waiting"));
+    assert_eq!(line.counts(), (0, 1));
+}
+
+#[test]
+fn gates_and_promoted_leaders_take_free_places_in_order() {
+    let mut line = self::line(1);
+    for id in ["used", "ordinary", "gate", "leader", "other", "second"] {
+        line.insert(Entry {
+            id: id.into(),
+            gate: matches!(id, "gate" | "second"),
+            at: At::Place,
+            usual: Usual::Unknown,
+        });
+        if id == "used" {
+            assert!(line.take(id));
+        }
+    }
+    assert!(line.promote("leader"));
+    assert!(!line.promote("leader"));
+    assert!(!line.take("gate"));
+    assert_eq!(line.of("used", "test-a", 1), None);
+    let order = ["gate", "second", "leader", "ordinary", "other"];
+    for (i, id) in order.iter().enumerate() {
+        assert_eq!(line.of(id, "test-a", 1).unwrap().0, i + 1);
+    }
+    line.leave("used");
+    for id in order {
+        assert!(line.take(id));
+        line.leave(id);
+    }
+}
+
+#[test]
+fn promoting_a_running_leader_keeps_its_place() {
+    let mut line = self::line(2);
+    for id in ["leader", "ordinary", "gate"] {
+        line.insert(Entry {
+            id: id.into(),
+            gate: id == "gate",
+            at: At::Place,
+            usual: Usual::Unknown,
+        });
+        if id == "leader" {
+            assert!(line.take(id));
+        }
+    }
+    assert!(line.promote("leader"));
+    assert_eq!(line.counts(), (1, 2));
+    assert!(!line.take("ordinary"));
+    assert!(line.take("gate"));
+    assert!(!line.take("ordinary"));
+    line.leave("leader");
+    assert!(line.take("ordinary"));
+}
+
+#[cfg(test)]
+fn short_line(short_slots: u32, runs: &[(&str, bool, Option<u64>)]) -> Line {
+    let mut line = Line::with(Limits {
+        slots: 1,
+        short_slots,
+        short_minutes: 6,
+    });
+    for &(id, gate, usual_ms) in runs {
+        line.insert(Entry {
+            id: id.into(),
+            gate,
+            at: At::Place,
+            usual: usual_ms.map_or(Usual::Unknown, Usual::Known),
+        });
+    }
+    line
+}
+
+#[test]
+fn a_landing_check_takes_the_extra_place_before_an_older_short_run() {
+    let minute = Some(60_000);
+    let mut line = short_line(1, &[("long", false, None)]);
+    assert!(line.take("long"));
+    for (id, gate, usual_ms) in [
+        ("older", false, minute),
+        ("newer", false, minute),
+        ("long-gate", true, Some(6 * 60_000 + 1)),
+        ("gate", true, Some(6 * 60_000)),
+    ] {
+        line.insert(Entry {
+            id: id.into(),
+            gate,
+            at: At::Place,
+            usual: usual_ms.map_or(Usual::Unknown, Usual::Known),
+        });
+    }
+    for id in ["long-gate", "older", "newer"] {
+        assert!(!line.take(id), "{id}");
+    }
+    assert!(line.take("gate"));
+    assert!(!line.take("older"));
+    assert_eq!(line.running(), ["gate", "long"]);
+    assert_eq!(line.running_short(), ["gate"]);
+    assert_eq!(line.counts(), (1, 3));
+    line.leave("gate");
+    assert!(!line.take("newer"));
+    assert!(line.take("older"));
+    // The ordinary place still goes to the first in the line, short or not.
+    line.leave("long");
+    assert!(!line.take("newer"));
+    assert!(line.take("long-gate"));
+}
+
+#[test]
+fn a_free_ordinary_place_is_used_before_an_extra_one() {
+    let minute = Some(60_000);
+    let mut line = short_line(1, &[("a", false, minute), ("b", false, minute)]);
+    assert!(!line.take("b"));
+    assert!(line.take("a"));
+    assert!(line.running_short().is_empty());
+    assert!(line.take("b"));
+    assert_eq!(line.running_short(), ["b"]);
+    // The extra place holds up nothing in the ordinary one.
+    line.leave("a");
+    line.insert(Entry {
+        id: "c".into(),
+        gate: false,
+        at: At::Place,
+        usual: Usual::Unknown,
+    });
+    assert!(line.take("c"));
+    line.draining = true;
+    line.leave("b");
+    line.insert(Entry {
+        id: "d".into(),
+        gate: false,
+        at: At::Place,
+        usual: Usual::Known(60_000),
+    });
+    assert!(!line.take("d"));
+}
+
+#[test]
+fn no_run_passes_one_whose_usual_time_is_looked_up() {
+    let mut line = short_line(1, &[("long", false, None), ("newer", false, Some(60_000))]);
+    assert!(line.take("long"));
+    for (id, gate) in [("gate", true), ("other-gate", true)] {
+        line.insert(Entry {
+            id: id.into(),
+            gate,
+            at: At::Place,
+            usual: Usual::Pending,
+        });
+    }
+    // The answer for the second comes first.
+    assert!(line.learn("other-gate", Usual::Known(60_000)));
+    for id in ["gate", "other-gate", "newer"] {
+        assert!(!line.take(id), "{id}");
+    }
+    assert!(line.learn("gate", Usual::Unknown));
+    assert!(!line.learn("gate", Usual::Unknown));
+    assert!(!line.take("gate"));
+    assert!(!line.take("newer"));
+    assert!(line.take("other-gate"));
+    // An ordinary place needs no such answer.
+    line.insert(Entry {
+        id: "last".into(),
+        gate: true,
+        at: At::Place,
+        usual: Usual::Pending,
+    });
+    line.leave("gate");
+    line.leave("long");
+    assert!(line.take("last"));
 }

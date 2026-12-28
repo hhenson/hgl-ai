@@ -93,9 +93,16 @@ async fn run(options: Options, args: &[String]) -> Result<Done> {
                     true
                 }
                 _ = upgrade::fired(&mut watch) => {
-                    running.stop().await?;
-                    // The service manager can ask while the last message is finished.
-                    term.recv().now_or_never().is_some()
+                    let mut asked = false;
+                    // The service manager can ask while the last message is finished:
+                    // from then on that message has `[kit] stop_for`.
+                    let signal = async {
+                        tracing::info!("stopping for the replaced binary, with no limit until SIGTERM");
+                        term.recv().await;
+                        asked = true;
+                    };
+                    running.stop_in_time_on(signal).await?;
+                    asked || term.recv().now_or_never().is_some()
                 }
                 _ = running.wait(|_| false) => {
                     running.join().await?;

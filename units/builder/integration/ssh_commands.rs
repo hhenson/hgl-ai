@@ -74,6 +74,10 @@ impl Remote {
     }
 
     fn unowned_with(&self, waits: Live) -> Ssh {
+        self.unrecorded(waits).recorded()
+    }
+
+    fn unrecorded(&self, waits: Live) -> Ssh {
         let proxy = self.root.join("proxy");
         let alias = self.root.to_str().unwrap();
         let conn = Conn::direct(
@@ -94,7 +98,6 @@ impl Remote {
         )
         .with_cap(&self.path("cap"))
         .with_waits(waits)
-        .recorded()
     }
 
     fn ssh(&self, owner: i128) -> Ssh {
@@ -422,14 +425,51 @@ fn a_stop_or_the_time_limit_ends_the_setup_of_a_step() {
 }
 
 #[test]
+fn an_unrecorded_step_cannot_start_unless_ssh_delivers_its_pid() {
+    let remote = Remote::new();
+    let ssh = remote.unrecorded(Live::of(remote.root.join("host.toml")));
+    let ws = remote.workspace();
+    let log = remote.root.join("unrecorded-step.log");
+    let step = StepSpec {
+        script: "touch ../build/ran; exit 23".into(),
+        ..remote.waiting_step()
+    };
+    for fault in ["step-start-fails", "step-hide-pid"] {
+        remote.set(fault, "");
+        let run = ssh.run_step(&ws, &step, &log, &Cancel::default());
+        remote.unset(fault);
+        assert!(run.unreachable, "{fault}: {run:?}");
+        assert_eq!(fs::read_dir(&ws.tmp).unwrap().count(), 0);
+        assert!(!Path::new(&ws.build).join("ran").exists());
+        ssh.settle(None).unwrap();
+        assert!(!ssh.unsettled());
+    }
+    assert!(
+        fs::read_to_string(remote.root.join("hidden-pid"))
+            .unwrap()
+            .starts_with("hgl-ai-pid ")
+    );
+}
+
+#[test]
 fn a_step_whose_kill_fails_stays_tracked() {
     let remote = Remote::new();
     let ssh = remote.ssh(1);
     let settled = || ssh.settle(remote.place.to_str());
 
-    // Control: the kill works.
-    let (nonce, run) = remote.step(&ssh, |_, _, cancel| cancel.cancel());
+    // The runner scratch exists before cancellation and goes with the stopped command.
+    let scratch = |nonce: &str| {
+        remote
+            .place
+            .join("tmp")
+            .join(format!(".step-runner-{nonce}"))
+    };
+    let (nonce, run) = remote.step(&ssh, |nonce, _, cancel| {
+        assert!(scratch(nonce).is_dir());
+        cancel.cancel();
+    });
     assert!(run.stopped && !runs(&nonce), "{run:?}");
+    assert!(!scratch(&nonce).exists());
     settled().unwrap();
 
     remote.set("kill-fails", "all\n");
@@ -443,7 +483,83 @@ fn a_step_whose_kill_fails_stays_tracked() {
     assert_eq!(remote.kills(), 0);
     remote.unset("kill-fails");
     settled().unwrap();
-    assert!(!runs(&nonce));
+    assert!(!runs(&nonce) && !scratch(&nonce).exists());
+}
+
+#[test]
+fn a_successor_recovers_step_scratch_after_the_former_owner_cannot_remove_it() {
+    let remote = Remote::new();
+    let old = Remote::owned(
+        remote
+            .unowned()
+            .with_journal(remote.root.join("old-journal")),
+        1,
+    );
+    let tools = remote.root.join("step-cleanup-tools");
+    fs::create_dir(&tools).unwrap();
+    executable(
+        &tools.join("rm"),
+        r#"#!/bin/sh
+for arg do case "$arg" in */.step-runner-*) exit 1 ;; esac; done
+exec /bin/rm "$@"
+"#,
+    );
+
+    let ws = remote.workspace();
+    let step = StepSpec {
+        script: "exit 23".into(),
+        ..remote.waiting_step()
+    };
+    let log = remote.root.join("completed-step.log");
+    remote.set("step-exit-lost", "");
+    let run = old.run_step(&ws, &step, &log, &Cancel::default());
+    remote.unset("step-exit-lost");
+    assert_eq!(run.exit, Some(23), "{run:?}");
+    let (cancelled, run) = remote.step(&old, |_, _, cancel| cancel.cancel());
+    assert!(run.stopped && !runs(&cancelled), "{run:?}");
+
+    let records = remote.root.join("records/1.1");
+    let scratch = Path::new(&ws.tmp);
+    let runner_dirs = || {
+        fs::read_dir(scratch)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".step-runner-")
+            })
+            .count()
+    };
+    let command_records = || {
+        fs::read_dir(&records).map_or_else(
+            |e| {
+                assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+                0
+            },
+            |files| {
+                files
+                    .filter(|entry| {
+                        entry
+                            .as_ref()
+                            .unwrap()
+                            .path()
+                            .extension()
+                            .is_some_and(|ext| ext == "json")
+                    })
+                    .count()
+            },
+        )
+    };
+    assert_eq!((runner_dirs(), command_records()), (2, 2));
+    fs::remove_dir_all(tools).unwrap();
+    let _successor = remote.ssh(2);
+    assert_eq!((runner_dirs(), command_records()), (0, 0));
+    assert!(old.unsettled());
+    old.settle(None).unwrap();
+    assert!(!old.unsettled());
 }
 
 #[test]
@@ -980,17 +1096,36 @@ async fn a_restarted_builder_frees_a_kept_checkout_when_its_retry_is_due() {
     worker.shutdown_remote().await;
 }
 
+/// End each wait at the FIFO `reply`, as the runtime of a failed test waits for its threads.
+/// `open` may not have begun: both ends stay open until it has returned, and whoever comes
+/// later finds a plain file.
+async fn let_go(reply: &Path, open: Option<tokio::task::JoinHandle<fs::File>>) {
+    let both = fs::File::options().read(true).write(true).open(reply);
+    let _ = fs::remove_file(reply);
+    let _ = fs::write(reply, "{}");
+    if let Some(open) = open {
+        let _ = open.await;
+    }
+    drop(both);
+}
+
 /// hgl-ai#3028, item 2: the new owner has the same remote root, and so the same tree.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_displaced_builder_leaves_its_checkout_to_the_new_owner_of_the_root() {
+    use futures::StreamExt as _;
+    // Write directly to stderr so the release log names the handoff wait
+    // the test reached if it is cut off before libtest reports a result.
+    let checkpoint = |event: &str| {
+        writeln!(std::io::stderr(), "remote checkout handoff: {event}").unwrap();
+    };
+    checkpoint("setting up the remote fixture");
     let remote = Remote::new();
     let head = remote.repo();
     let lane = remote.lane().await;
     let exec = lane.exec.clone();
     let reply = remote.root.join("response.json");
     fs::remove_file(&reply).unwrap();
-    let made = Command::new("mkfifo").arg(&reply).status();
-    assert!(made.unwrap().success());
+    mkfifo(&reply);
     let examples = examples::Examples::new();
     let player = hgl_ai_kit::testing::player::Player::new(&examples.roots()).unwrap();
     let hub = player.connect("builder");
@@ -1000,10 +1135,52 @@ async fn a_displaced_builder_leaves_its_checkout_to_the_new_owner_of_the_root() 
     let name = format!("doc.builder.build.{ID}");
     hub.doc_create(&name, record).await.unwrap();
     let worker = Worker::new(lane);
-    let ownership = worker.start(hub.clone()).await.unwrap();
+    // Without a TEST slot the build would stay queued and never ask tree (hgl-ai#6137).
+    let rules = player.connect("rules");
+    let slots = json!({"builder":{"test_slots":{"host-a":{"demo":1}}}});
+    rules.doc_create("doc.rules.rules", slots).await.unwrap();
+    worker.follow_resources(hub.clone()).await.abort();
+    let mut rows = hub.doc_watch(&name).await.unwrap();
+    checkpoint("starting the worker");
+    let mut ownership = match worker.start(hub.clone()).await {
+        Ok(ownership) => ownership,
+        Err(error) => {
+            let_go(&reply, None).await;
+            panic!("the worker did not start: {error:#}");
+        }
+    };
     // It opens once tree has the request for the checkout.
-    let open = move || fs::File::options().write(true).open(reply).unwrap();
-    let asked = tokio::task::spawn_blocking(open).await.unwrap();
+    checkpoint("waiting for tree to open the checkout response FIFO");
+    let fifo = reply.clone();
+    let open = move || fs::File::options().write(true).open(fifo).unwrap();
+    let mut open = tokio::task::spawn_blocking(open);
+    // Nothing else runs here, so a build that waits or has ended never gets to tree.
+    let stuck = async {
+        while let Some(row) = rows.next().await {
+            let row = match row {
+                Ok(d) => d.value,
+                Err(error) => return error.to_string(),
+            };
+            let goes_on = matches!(row["status"].as_str(), Some("queued" | "running"));
+            if !goes_on || row["reason"].is_string() {
+                return row.to_string();
+            }
+        }
+        "the watch of its record ended".to_owned()
+    };
+    let asked = tokio::select! {
+        asked = &mut open => asked.map_err(|error| format!("no FIFO to open: {error}")),
+        ended = &mut ownership => Err(format!("the worker ended: {ended:?}")),
+        row = stuck => Err(format!("the build does not ask tree: {row}")),
+    };
+    let asked = match asked {
+        Ok(asked) => asked,
+        Err(why) => {
+            let_go(&reply, (!open.is_finished()).then_some(open)).await;
+            panic!("{why}");
+        }
+    };
+    checkpoint("checkout response FIFO opened");
     assert!(!exec.superseded());
 
     let owner = "doc.builder.owner.host-a";
@@ -1011,17 +1188,23 @@ async fn a_displaced_builder_leaves_its_checkout_to_the_new_owner_of_the_root() 
     hub.doc_update(owner, json!({"epoch":i64::MAX}), old.revision)
         .await
         .unwrap();
+    checkpoint("waiting for the ownership task to report takeover");
     let error = ownership.await.unwrap().unwrap_err();
     assert_eq!(error.to_string(), "successor took over");
     // It ends the request, and refuses each later command of the former owner.
+    checkpoint("taking over the remote root");
     drop(remote.ssh(i128::from(i64::MAX)));
     drop(asked);
     worker.quiesce();
+    checkpoint("checkout response FIFO closed, waiting for the worker to drain");
     worker.drained().await;
+    checkpoint("worker drained, checking the checkout and late notice");
     assert!(exec.superseded() && !remote.freed());
     let told = hub.doc_get("doc.builder.late.host-a").await.unwrap();
     assert!(told.is_some());
+    checkpoint("waiting for remote shutdown");
     worker.shutdown_remote().await;
+    checkpoint("remote shutdown finished");
 }
 
 /// Before the second try, and only then, the file is removed.

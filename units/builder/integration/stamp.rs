@@ -131,7 +131,7 @@ impl Rig {
     async fn build(&mut self, purpose: &str, head: &str) -> Value {
         let key = match purpose {
             "gate" => format!("host-a={}=12", self.repo),
-            _ => format!("host-a={}", self.repo),
+            _ => format!("host-a={}=9300000000000000000", self.repo),
         };
         let answer = |name: &str, body: Value| {
             fs::write(self.root.join(name), body.to_string()).unwrap();

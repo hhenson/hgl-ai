@@ -7,12 +7,17 @@ use std::{panic::AssertUnwindSafe, time::Duration};
 use tokio::sync::watch;
 
 #[derive(Clone, Copy)]
-struct Budget {
+pub(super) struct Budget {
     start: Time,
     usual: Option<u64>,
 }
 
 impl Budget {
+    /// The limit counted from `start`, without a history.
+    pub(super) fn from(start: Time) -> Self {
+        Self { start, usual: None }
+    }
+
     fn limit(self, configured: Duration) -> Duration {
         if !configured.is_zero() {
             return configured;
@@ -124,6 +129,11 @@ fn escalate_after(
 #[error("{0}")]
 pub(super) struct Interrupted(String);
 
+/// A cleanup reached its limit, this many seconds. Its writer can go on.
+#[derive(Debug, thiserror::Error)]
+#[error("checkout recovery exceeded {0}s")]
+pub(super) struct Expired(u64);
+
 impl Worker {
     /// A blocking writer can outlive its async waiter and even the last
     /// Worker on shutdown. A successor must still see its live build file
@@ -143,7 +153,12 @@ impl Worker {
         .await
     }
 
-    async fn limit(&self, h: &dyn Hub, mut budget: watch::Receiver<Option<Budget>>) -> Duration {
+    /// Wait until the budget is spent. Nothing counts while there is none.
+    pub(super) async fn limit(
+        &self,
+        h: &dyn Hub,
+        mut budget: watch::Receiver<Option<Budget>>,
+    ) -> Duration {
         let clock = h.clock();
         let mut settings = self.lane.cfg.waits.changes();
         loop {
@@ -179,8 +194,19 @@ impl Worker {
             if let Err(error) = self.run_job(h.clone(), id, cancel, asked).await {
                 tracing::warn!(%id,%error,"builder could not finish");
                 if !self.lost(h.as_ref(), id).await {
-                    self.insist(h.as_ref(), id, || {
-                        self.recover(h.as_ref(), id, Some(&error))
+                    let error = &error;
+                    self.insist(h.as_ref(), id, || async {
+                        loop {
+                            // A queue report that was cut short can still arrive.
+                            match self.recover(h.as_ref(), id, Some(error)).await {
+                                Err(e)
+                                    if matches!(
+                                        e.downcast_ref(),
+                                        Some(HubError::Conflict { .. })
+                                    ) => {}
+                                result => return result,
+                            }
+                        }
                     })
                     .await?;
                 }
@@ -229,15 +255,12 @@ impl Worker {
         }
         let stop = crate::exec::BuildStop::default();
         let mut guard = RecoveryStop(Some(stop.clone()));
-        let (_budget, changes) = watch::channel(Some(Budget {
-            start: h.clock().now(),
-            usual: None,
-        }));
+        let (_budget, changes) = watch::channel(Some(Budget::from(h.clock().now())));
         tokio::select! {
             biased;
             limit = self.limit(h, changes) => {
                 self.stop_writer(h, guard.0.take().unwrap());
-                bail!("checkout recovery exceeded {}s", limit.as_secs())
+                Err(Expired(limit.as_secs()).into())
             }
             result = crate::exec::BUILD_STOP.scope(stop, work) => {
                 guard.0 = None;
@@ -254,7 +277,7 @@ impl Worker {
             self.check_owner(&d.value)?;
             if !pending(&d.value) {
                 self.keep(h, &d.value).await;
-                return publish(h, &d.value).await;
+                return publish(h, &d.value, &self.lane).await;
             }
             let mut reason = why.to_string();
             if reason != "ended"

@@ -245,8 +245,9 @@ async fn a_second_stall_at_the_same_head_is_the_owners_and_a_push_the_controller
 /// It speaks while its turn runs, so only the turn's end gives the head.
 #[tokio::test]
 async fn a_blocked_worker_is_judged_at_the_head_where_its_turn_ends() {
-    for end in ["same", "new", "lost", "task over"] {
+    for end in ["same", "new", "lost", "both lost", "remade", "task over"] {
         let (p, _, ctx) = coding().await;
+        upgrade(&p, 60);
         let play = async |m: &Message| {
             assert_eq!(played(false).handle(&ctx, m).await, Handled::Done);
         };
@@ -278,6 +279,13 @@ async fn a_blocked_worker_is_judged_at_the_head_where_its_turn_ends() {
                 continue;
             }
             "lost" => turn(&p, "started", "turn-3", |_| ()),
+            // The start of the later turn is lost too, here or with its EVT.
+            "both lost" => turn(&p, "ended", "turn-3", |_| ()),
+            "remade" => {
+                crate::review::routing::landing::restored::remake(&p);
+                upgrade(&p, 20);
+                turn(&p, "ended", "turn-3", |_| ())
+            }
             _ => turn(&p, "ended", "turn-2-end", |m| {
                 m.body["id"] = id.clone();
                 m.body["end_head"] = json!(if end == "new" { NEXT } else { HEAD });
@@ -286,7 +294,12 @@ async fn a_blocked_worker_is_judged_at_the_head_where_its_turn_ends() {
         for _ in 0..2 {
             play(&next).await;
         }
-        let said = told(&p);
+        let mut said = told(&p);
+        if end == "remade" {
+            // What was said before has gone with its EVT.
+            assert!(next.place.seq < spoke.place.seq);
+            said.insert(0, spoke.clone());
+        }
         assert_eq!(said.len(), 2, "{end}");
         assert_eq!(said[1].body["trigger"], spoke.place.seq);
         let notes = all(&p, "note.escalate");

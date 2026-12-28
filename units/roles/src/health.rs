@@ -274,6 +274,7 @@ pub(crate) fn check_settings_from(
     var: impl Fn(&str) -> Option<OsString>,
 ) -> Check {
     let invalid_fix = "correct [roles] in the host file";
+    let tree_fix = "correct clone_url in [tree] of the host file";
     if let Some(path) = host_file {
         let shown = path.display();
         return match limits::inspect_file(path) {
@@ -288,6 +289,7 @@ pub(crate) fn check_settings_from(
                 Check::warn("settings", detail, fix)
             }
             SettingsInspect::Invalid(why) => Check::fail("settings", why, invalid_fix),
+            SettingsInspect::InvalidTreeUrl(why) => Check::fail("settings", why, tree_fix),
         };
     }
 
@@ -305,6 +307,7 @@ pub(crate) fn check_settings_from(
                     Check::ok("settings", detail)
                 }
                 SettingsInspect::Invalid(why) => Check::fail("settings", why, invalid_fix),
+                SettingsInspect::InvalidTreeUrl(why) => Check::fail("settings", why, tree_fix),
             }
         }
         Err(err) => {
@@ -953,6 +956,8 @@ mod tests {
             "git_busy_tries=200",
             "diagnostic_bytes=300",
             "turn_gib=16",
+            "cargo_build_jobs=4",
+            "rust_test_threads=4",
             "record_bytes=24576",
             "ask_words=150",
             "merge_main=true",
@@ -1044,6 +1049,19 @@ mod tests {
             assert!(!d.contains("s3cret-val"), "{bad}: {d}");
             assert!(!d.contains('\n'), "{bad}: {d}");
         }
+
+        std::fs::write(
+            &file,
+            "[tree]\nclone_url = 'https://s3cret-val.invalid/fixed'\n",
+        )
+        .unwrap();
+        let inherited = check_settings_from(Some(&file), |_| None);
+        assert_eq!(inherited.level, Level::Fail);
+        assert_eq!(
+            inherited.fix.as_deref(),
+            Some("correct clone_url in [tree] of the host file")
+        );
+        assert!(!inherited.detail.contains("s3cret-val"));
 
         // FIFO path fails without blocking.
         let fifo = dir.path().join("host.fifo");

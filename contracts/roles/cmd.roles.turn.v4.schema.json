@@ -1,0 +1,317 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "args": {
+      "$ref": "./cmd.roles.turn.v3.schema.json#/properties/args"
+    },
+    "request": {
+      "$ref": "./cmd.roles.turn.v3.schema.json#/properties/request",
+      "properties": {
+        "silent_turn_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "Added (hgl-ai#5886, v2 #5709): initial silent-turn alert threshold in minutes from doc.rules.v2 `stall_limits.silent_turn_minutes`. Absent uses 15. Applies to any v3 role that runs a model; live updates arrive on `control.in`."
+        }
+      }
+    },
+    "control": {
+      "type": "object",
+      "properties": {
+        "out": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "oneOf": [
+              {
+                "description": "A checked evt.roles.limit for the bridge to stamp under this `id` and publish at once.",
+                "required": [
+                  "warning"
+                ],
+                "properties": {
+                  "warning": {
+                    "$ref": "./cmd.roles.turn.v3.schema.json#/properties/control/properties/out/items/properties/warning"
+                  },
+                  "silent": {
+                    "enum": []
+                  },
+                  "child_result": {
+                    "enum": []
+                  }
+                }
+              },
+              {
+                "description": "Added (hgl-ai#5886): a checked evt.roles.silent for the bridge to stamp under this `id` and publish at once while the turn continues.",
+                "required": [
+                  "silent"
+                ],
+                "properties": {
+                  "silent": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "pattern": "^silent-[A-Za-z0-9_-]{1,153}$",
+                        "description": "The silent-turn alert envelope id, unique per quiet period and reused on retry."
+                      },
+                      "kind": {
+                        "const": "evt.roles.silent"
+                      },
+                      "body": {
+                        "$ref": "evt.roles.silent.v1.schema.json"
+                      },
+                      "about": {
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "kind",
+                      "body"
+                    ]
+                  },
+                  "warning": {
+                    "enum": []
+                  },
+                  "child_result": {
+                    "enum": []
+                  }
+                }
+              },
+              {
+                "description": "Added (hgl-ai#5886): the outcome of one `kill_child` control line, reported back to the bridge so it can finish the override record and reply while the turn continues. The bridge accepts a result only if its request, turn, pid and start all match the pending override. It ignores a result that fails this correlation.",
+                "required": [
+                  "child_result"
+                ],
+                "properties": {
+                  "child_result": {
+                    "type": "object",
+                    "required": [
+                      "request",
+                      "turn",
+                      "pid",
+                      "start",
+                      "outcome"
+                    ],
+                    "properties": {
+                      "request": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                        "description": "The `req.bridge.override` envelope id from `kill_child.request`."
+                      },
+                      "turn": {
+                        "$ref": "../bridge/evt.bridge.turn.v3.schema.json#/properties/id",
+                        "description": "The turn id as `kill_child.turn` gave it, also where roles refuses it as another turn's."
+                      },
+                      "pid": {
+                        "$ref": "./evt.roles.silent.v1.schema.json#/properties/processes/items/properties/pid",
+                        "description": "The targeted descendant PID."
+                      },
+                      "start": {
+                        "$ref": "./evt.roles.silent.v1.schema.json#/properties/processes/items/properties/start",
+                        "description": "The targeted OS process start token."
+                      },
+                      "outcome": {
+                        "enum": [
+                          "signalled",
+                          "already_signalled",
+                          "refused"
+                        ],
+                        "description": "`signalled`: verified live descendant below the agent received SIGKILL through its process handle; `already_signalled`: `(pid, start)` was already signalled earlier in this turn under another `request`; `refused`: target did not match active turn, failed live ancestry verification below the agent, had a mismatched start token (recycled PID), exited before signalling, or the signal through the verified process handle failed."
+                      },
+                      "signal": {
+                        "const": "SIGKILL",
+                        "description": "Present on `signalled` only."
+                      },
+                      "name": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f/\\\\]+$",
+                        "description": "Optional executable basename of the signalled process (never argv)."
+                      },
+                      "reason": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512,
+                        "description": "Why no signal was sent (`already_signalled` or `refused`). For a signal failure, report why the handle rejected the signal."
+                      }
+                    },
+                    "oneOf": [
+                      {
+                        "properties": {
+                          "outcome": {
+                            "const": "signalled"
+                          },
+                          "reason": {
+                            "enum": []
+                          }
+                        },
+                        "required": [
+                          "signal"
+                        ]
+                      },
+                      {
+                        "properties": {
+                          "outcome": {
+                            "enum": [
+                              "already_signalled",
+                              "refused"
+                            ]
+                          },
+                          "signal": {
+                            "enum": []
+                          }
+                        },
+                        "required": [
+                          "reason"
+                        ]
+                      }
+                    ]
+                  },
+                  "warning": {
+                    "enum": []
+                  },
+                  "silent": {
+                    "enum": []
+                  }
+                }
+              }
+            ]
+          },
+          "description": "Lines on stdout before the result, `{\"warning\": ...}`: one per soft limit the run passes (v2 soft_limit::beside, crates/roles/src/soft_limit.rs). A go-on that is applied makes the next warning a new id. Stdout also carries `{\"silent\": ...}` for silent-turn alerts and `{\"child_result\": ...}` for kill-child outcomes while the turn continues."
+        },
+        "in": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "oneOf": [
+              {
+                "$ref": "./cmd.roles.turn.v3.schema.json#/properties/control/properties/in/items",
+                "properties": {
+                  "silent_turn_minutes": {
+                    "enum": []
+                  },
+                  "kill_child": {
+                    "enum": []
+                  }
+                }
+              },
+              {
+                "description": "Added (hgl-ai#5886, v2 #5709): live update to the silent-turn alert threshold from doc.rules.v2 `stall_limits.silent_turn_minutes`. Shifts the deadline relative to the last agent event without manufacturing another event.",
+                "required": [
+                  "turn",
+                  "silent_turn_minutes"
+                ],
+                "properties": {
+                  "turn": {
+                    "type": "string",
+                    "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+                    "description": "The running turn's turn_id."
+                  },
+                  "silent_turn_minutes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 4294967295,
+                    "description": "New positive threshold in minutes."
+                  },
+                  "decision": {
+                    "enum": []
+                  },
+                  "warning": {
+                    "enum": []
+                  },
+                  "kill_child": {
+                    "enum": []
+                  }
+                }
+              },
+              {
+                "description": "Added (hgl-ai#5886, v2 #5709): authorized operator request from `override.bridge.v4` `kill-child` to signal one verified live descendant strictly below the active turn's agent process while the turn continues. The bridge records the override claim before sending this line.",
+                "required": [
+                  "kill_child"
+                ],
+                "properties": {
+                  "kill_child": {
+                    "type": "object",
+                    "required": [
+                      "request",
+                      "turn",
+                      "pid",
+                      "start",
+                      "reason",
+                      "by"
+                    ],
+                    "properties": {
+                      "request": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                        "description": "Envelope id of the `req.bridge.override` request. If roles has already answered this `request` in this turn, it sends the same `child_result` again without signalling."
+                      },
+                      "turn": {
+                        "$ref": "../bridge/evt.bridge.turn.v3.schema.json#/properties/id",
+                        "description": "Active turn id (v2 turns::check_id); roles refuses if it does not match its own turn_id. Before accepting the request, roles must establish the live agent identity against the active launch as specified by cmd.seat.run.v2. If it cannot, roles refuses without signalling."
+                      },
+                      "pid": {
+                        "$ref": "./evt.roles.silent.v1.schema.json#/properties/processes/items/properties/pid",
+                        "description": "Target descendant OS PID (> 1, <= i32::MAX)."
+                      },
+                      "start": {
+                        "$ref": "./evt.roles.silent.v1.schema.json#/properties/processes/items/properties/start",
+                        "description": "Target OS process start token (`Process::start_token()`), preventing action on a recycled PID."
+                      },
+                      "reason": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512,
+                        "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s\\x00-\\x1f\\x7f-\\x9f][^\\x00-\\x1f\\x7f-\\x9f]*$",
+                        "description": "Recorded single-line non-blank operator reason. Reader check: at most 512 UTF-8 bytes."
+                      },
+                      "by": {
+                        "const": "operator",
+                        "description": "Authenticated hub sender checked by the hub and bridge (`operator` only)."
+                      }
+                    }
+                  },
+                  "turn": {
+                    "enum": []
+                  },
+                  "decision": {
+                    "enum": []
+                  },
+                  "warning": {
+                    "enum": []
+                  },
+                  "silent_turn_minutes": {
+                    "enum": []
+                  }
+                }
+              }
+            ]
+          },
+          "description": "Lines on stdin, one JSON object each: the bridge writes each req.bridge.run decision for a turn, after the hub checked its sender (req.bridge.run's senders), to the one running `roles turn` whose request has that turn_id, and to no other. Roles ignores a soft-limit decision or silence threshold update whose `turn` is not its turn_id. For a mismatched `kill_child.turn`, roles sends a refused `child_result` echoing the request identity. A warning-scoped answer applies only to its newest warning, not yet answered, before the hard limit, and is otherwise ignored, as v2 does; go-on moves only the next soft deadline. A turn-level end applies at once. An applied end stops the run, which fails with the ending controller-ended and the reason. The bridge also sends live `silent_turn_minutes` updates and authorized operator `kill_child` requests to the matching turn."
+        }
+      },
+      "description": "Added (card): the live control exchange of a running turn, on the command's stdio and keyed by the turn id: soft-limit warnings and decisions, silent-turn alerts and live threshold updates, and operator kill-child requests with their outcomes. It ends with the result."
+    },
+    "exit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+    }
+  },
+  "required": [
+    "args",
+    "exit"
+  ],
+  "description": "cmd.roles.turn: `roles turn --request FILE --json`: one turn. Level: the task's. The turn request in (`request`, the file's contents); soft-limit warnings out and the controller's answers in while it runs (`control`); the checked messages and the turn result out last. Exit 0 where the turn ran, whatever its outcome; exit 1 where the request is missing or bad, with no turn. From v2 RoleService::turn (crates/bridge/src/role_service.rs), an in-process call today. A turn's end has one order, which the bridge keeps (doc.bridge.seat): the outcome is decided there first, then published (evt.bridge.turn), then marked published; it is published once. Every turn ends with the round end, so between turns every tree of a task is clean at a pushed head; the chain of turns that wrote a change, linked by their heads, is what the lander reads. The failure's note `from` is seat-ref.v1: a seat's parts, or v2's written name, which is legacy only (hgl-ai#2465). v3 (hgl-ai#4960): `result.record` is evt.bridge.turn.v3's, whose closed `ending.kind` gains `refused`, so the command takes the next major number; `matched` is doc.bridge.seat.v3's ask, the same as v2's. Nothing else differs from cmd.roles.turn.v2, which stays while a unit.toml or a schema names it. v4 (hgl-ai#5886, v2 #5709) adds `request.silent_turn_minutes` (default 15, configurable from doc.rules.v2 `stall_limits.silent_turn_minutes`), live `silent_turn_minutes` updates and authorized operator `kill_child` requests on `control.in`, and observational `silent` (`evt.roles.silent.v1`) and `child_result` lines on `control.out`. Any v3 role can report a silent turn with its live processes and end one verified descendant while the turn continues. cmd.roles.turn.v3 stays while a unit.toml or schema names it.",
+  "oneOf": [
+    {
+      "$ref": "./cmd.roles.turn.v3.schema.json#/oneOf/0"
+    },
+    {
+      "$ref": "./cmd.roles.turn.v3.schema.json#/oneOf/1"
+    }
+  ]
+}

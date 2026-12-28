@@ -257,6 +257,9 @@ outbound TCP to SSH and the default egress proxy port (3128). The Seatbelt
 fetch profile also denies `.git`, after every grant, and uses a private writable cache.
 Seatbelt profiles cannot nest. When already confined, cap refuses a new
 profile or writable grant before starting the command.
+Every profile denies the keychains and the start of `/usr/bin/security`. Under seat-claude's
+profile, `security add-generic-password` opened a dialog on the screen and waited, for an
+account without a login keychain (hgl-ai#6561). It was not reproduced under cap's profiles.
 
 On macOS cap adds the single-user rules (`profiles/single-user.sb`, for a seat also
 `single-user-seat.sb`) to every profile when `single-user` in its `HOME` is a directory,
@@ -266,6 +269,12 @@ that is a link or a file is an error, and the command does not start. The rules 
 `/bin/launchctl`, the account's preferences and all process information. A seat then
 connects on loopback to one port only: that of `HGL_AI_NOTE_ENDPOINT`, its turn's bridge,
 or 443 without it. An endpoint that is not a loopback address is an error.
+
+No profile grants the account's own Darwin temporary directory. A compiler run in one
+step from source to program keeps its intermediate objects in `TMPDIR`, if it is the real
+one of Xcode or the Command Line Tools. `/usr/bin/cc` and Apple's other starters of that
+kind set `TMPDIR` back to the account's directory, so there such a run is refused
+(hgl-ai#6440). The builder and the tester put the real tools before `/usr/bin` on `PATH`.
 
 Cap counts and limits such a run as any other, since it is itself outside the rules. A
 plain cap inside the run cannot read its processes. Its result, time limit and stop work as

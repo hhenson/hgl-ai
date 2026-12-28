@@ -1,9 +1,12 @@
 //! Facts for admission. Unknown fields are ignored. Refuse an incomplete
 //! writer stamp before it can change review eligibility.
-use crate::{Complexity, Recommendation, Refusal, Requirement, Task, Worker};
+use crate::{
+    Complexity, Recommendation, Refusal, Requirement, Task, Worker,
+    evt::{At, Origin, unique},
+};
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{
-    About, Draft, Message, Seat,
+    About, Draft, Hub, Message, Seat, Time,
     clock::parse_stamp,
     hub::{is_head, is_host, is_id, is_repo, is_seat, new_id},
 };
@@ -12,7 +15,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 /// What a landing's own note says of it.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Landing {
     pub repo: String,
     pub issue: Option<u64>,
@@ -63,6 +66,8 @@ impl NotRun {
 pub(crate) struct Said {
     pub id: String,
     pub seq: u64,
+    /// The EVT that `seq` is of, once dispatch has read it.
+    pub origin: Option<Origin>,
     pub sender: String,
     pub seat: Seat,
     pub step: String,
@@ -103,6 +108,7 @@ impl Said {
         let said = Self {
             id: m.env.id.clone(),
             seq: m.place.seq,
+            origin: None,
             sender: m.env.sender.clone(),
             seat,
             step: step.clone(),
@@ -114,6 +120,14 @@ impl Said {
             objects,
         };
         Ok(Some((task, said)))
+    }
+
+    /// Its EVT place.
+    pub fn at(&self) -> At {
+        At {
+            seq: self.seq,
+            origin: self.origin,
+        }
     }
 }
 
@@ -788,17 +802,30 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
     }
 }
 
+pub(crate) type OfferRevision = (hgl_ai_kit::Revision, u64);
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Step {
     pub trigger: u64,
+    // The EVT that this place is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_in: Option<Origin>,
+    // What no other assignment has in its IDs, also one at the same place of
+    // another EVT. One that an earlier version saved keeps the IDs that it had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<String>,
     // Latest matching turn end acknowledged while this bind was uncertain.
     pub completed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_in: Option<Origin>,
     // A reservation still needs its last complete class for capacity
     // planning. An unstarted task cannot use that class after a void.
     #[serde(default)]
     pub incomplete_labels: bool,
     // Original delivery when this step replaces a voided bind.
     pub replay: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_in: Option<Origin>,
     // The task, where another one's event made the room. That event can admit
     // several, each under its own IDs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -812,6 +839,8 @@ pub(crate) struct Step {
     pub worker: Worker,
     pub class: Complexity,
     pub choice: Result<Recommendation, Refusal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer_revision: Option<OfferRevision>,
 }
 
 /// What the implementor was asked when its turn ended on a spent allowance
@@ -839,6 +868,31 @@ pub(crate) struct Resent {
     /// The send-back of a refused commit, and no repeat of a request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refused: bool,
+}
+
+/// Length of what a note says of a failed turn before its request, in bytes.
+const FAILURE_LEAD: &str = "retry_failure_lead_bytes";
+/// Byte offset of the failed build or test that the text of a repeated note ends with.
+pub(crate) const FAILURE_LOG_OFFSET: &str = "retry_failure_log_offset";
+
+/// Begin the text of this note with `lead`, in place of one that it has.
+pub(crate) fn lead_with(body: &mut Value, lead: Option<&str>) {
+    let size = |v: &Value| v.as_u64().and_then(|n| usize::try_from(n).ok());
+    let Some(text) = body["text"].as_str() else {
+        return;
+    };
+    let old = size(&body[FAILURE_LEAD]).unwrap_or(0);
+    let lead = lead.unwrap_or_default();
+    let text = format!("{lead}{}", text.get(old..).unwrap_or(text));
+    if let Some(log) = size(&body[FAILURE_LOG_OFFSET]) {
+        body[FAILURE_LOG_OFFSET] = json!(log.saturating_sub(old) + lead.len());
+    }
+    body["text"] = json!(text);
+    if !lead.is_empty() {
+        body[FAILURE_LEAD] = json!(lead.len());
+    } else if let Some(body) = body.as_object_mut() {
+        body.remove(FAILURE_LEAD);
+    }
 }
 
 /// The rule of what follows a refused commit.
@@ -899,6 +953,10 @@ pub(crate) struct AskedBy {
     /// step, so that a note which may be out never changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict: Option<Box<crate::refusal::Conflicted>>,
+    /// What the note says first of the worker's failed turn. Saved with the step
+    /// as well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
     /// `--over`: the bridge of the worker's host does not answer, so the bind
     /// is written over the turn, or the owed round end, that is shown there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -974,6 +1032,7 @@ impl AskedBy {
         if let Some(class) = class {
             body["class"] = json!(class);
         }
+        lead_with(&mut body, self.failed.as_deref());
         Draft::new(kind, body)
             .id(format!("assign-{}", self.key()))
             .about(About {
@@ -988,17 +1047,75 @@ impl AskedBy {
 }
 
 impl Step {
-    pub fn delivery(&self) -> u64 {
-        self.replay.unwrap_or(self.trigger)
+    /// The place of the event that it is made for.
+    pub fn at(&self) -> At {
+        At {
+            seq: self.trigger,
+            origin: self.trigger_in,
+        }
     }
 
-    fn scoped_key(trigger: u64, scope: &str) -> String {
-        format!("{trigger}-{scope}")
+    /// The place of the event whose delivery finishes it.
+    pub fn delivery(&self) -> At {
+        match self.replay {
+            Some(seq) => At {
+                seq,
+                origin: self.delivered_in,
+            },
+            None => self.at(),
+        }
     }
 
-    pub fn offer_id(trigger: u64, task: &Task) -> String {
-        let key = Self::scoped_key(trigger, &crate::review::scope(task));
-        format!("route-{key}")
+    pub fn completed(&self) -> Option<At> {
+        self.completed.map(|seq| At {
+            seq,
+            origin: self.completed_in,
+        })
+    }
+
+    /// Keep this end of a turn, if it is the newest.
+    pub fn complete(&mut self, at: At) {
+        let newest = self.completed().map_or(at, |old| old.or_newer(at));
+        (self.completed, self.completed_in) = (Some(newest.seq), newest.origin);
+    }
+
+    /// Find the EVT of each place that an earlier version saved without it, as
+    /// far as can be told. An operator's step has no place.
+    pub async fn date(&mut self, hub: &dyn Hub, saved: Option<Time>) -> Result<()> {
+        if self.trigger > 0 && self.trigger_in.is_none() {
+            self.trigger_in = Origin::left(hub, self.trigger, saved).await?;
+        }
+        if let Some(at) = self.replay.filter(|_| self.delivered_in.is_none()) {
+            self.delivered_in = Origin::left(hub, at, saved).await?;
+        }
+        if let Some(at) = self.completed.filter(|_| self.completed_in.is_none()) {
+            self.completed_in = Origin::left(hub, at, saved).await?;
+        }
+        Ok(())
+    }
+
+    /// The mark of a new step for the event at this place. An offer of room is
+    /// looked up by its ID when its event comes again, so its mark is the EVT's.
+    pub fn new_mark(at: At, offer: bool) -> Option<String> {
+        if offer { at.mark() } else { Some(unique()) }
+    }
+
+    fn key_of(trigger: u64, mark: Option<&str>, scope: Option<&str>) -> String {
+        let mut key = trigger.to_string();
+        for part in [mark, scope].into_iter().flatten() {
+            key = format!("{key}-{part}");
+        }
+        key
+    }
+
+    /// The ID that the decision on an offer of room by this event has, and the
+    /// one that an earlier version gave it.
+    pub fn offer_ids(at: At, task: &Task) -> [String; 2] {
+        let scope = crate::review::scope(task);
+        let mark = Self::new_mark(at, true);
+        let own = Self::key_of(at.seq, mark.as_deref(), Some(&scope));
+        let before = Self::key_of(at.seq, None, Some(&scope));
+        [format!("route-{own}"), format!("route-{before}")]
     }
 
     fn key(&self) -> String {
@@ -1008,10 +1125,7 @@ impl Step {
         if let Some(resent) = &self.resent {
             return resent.key(&self.worker.task);
         }
-        match &self.scope {
-            Some(scope) => Self::scoped_key(self.trigger, scope),
-            None => self.trigger.to_string(),
-        }
+        Self::key_of(self.trigger, self.mark.as_deref(), self.scope.as_deref())
     }
 
     pub fn id(&self) -> String {
@@ -1028,6 +1142,7 @@ impl Step {
         Bind {
             id: self.id(),
             trigger: self.trigger,
+            trigger_in: self.trigger_in,
             worker: &self.worker,
             binding: &self.choice.as_ref().unwrap().binding,
             life: None,
@@ -1089,6 +1204,8 @@ impl Step {
 pub(crate) struct Bind<'a> {
     pub id: String,
     pub trigger: u64,
+    /// The EVT that `trigger` is of, if that is known.
+    pub trigger_in: Option<Origin>,
     pub worker: &'a Worker,
     pub binding: &'a crate::Binding,
     /// The EVT place of the event that opened the task's issue again. None in
@@ -1099,6 +1216,22 @@ pub(crate) struct Bind<'a> {
 }
 
 impl Bind<'_> {
+    /// Rules refusals from the bridge's bind check can outlive a fenced number.
+    pub fn choice_refused(&self, reason: &str) -> bool {
+        let (Some(account), Some(model)) = (&self.binding.account, &self.binding.model) else {
+            return false;
+        };
+        let role = json!(self.worker.role);
+        let effort = self
+            .binding
+            .effort
+            .as_ref()
+            .map_or_else(String::new, |effort| format!(" at effort {effort}"));
+        reason == format!("the mix gives {role} no {model}{effort} on {account}")
+            || reason == format!("account {account} is not on {}", self.binding.host)
+            || reason == format!("model {model} has no family")
+    }
+
     pub fn of_life(self, life: Option<u64>) -> Self {
         Self { life, ..self }
     }
@@ -1136,6 +1269,7 @@ impl Bind<'_> {
         let body = request.body.as_object_mut().expect("binding object");
         body.remove("account");
         body.remove("model");
+        body.remove("effort");
         body.remove("again");
         body.remove("life");
         body.remove("over");
@@ -1148,5 +1282,46 @@ impl Bind<'_> {
         let mut request = self.void();
         request.body["host"] = json!(host);
         request.host(host)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assigned(at: At, mark: Option<String>) -> Step {
+        let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+        let binding = json!({"number":1,"host":"host-a"});
+        let step = json!({"trigger":at.seq,"trigger_in":at.origin,"mark":mark,"completed":null,
+            "replay":null,"worker":worker,"class":"complex",
+            "choice":{"Ok":{"binding":binding,"reason":"first"}}});
+        serde_json::from_value(step).unwrap()
+    }
+
+    /// What a restart has of it.
+    fn saved(step: &Step) -> Step {
+        serde_json::from_value(json!(step)).unwrap()
+    }
+
+    #[test]
+    fn two_assignments_of_one_task_at_one_place_keep_ids_of_their_own() {
+        let evt = |s: i64| Origin::of(Time::UNIX_EPOCH + chrono::Duration::seconds(s));
+        let steps = [0, 100].map(|s| {
+            let at = At::of(20, Some(evt(s)));
+            assigned(at, Step::new_mark(at, false))
+        });
+        let [first, second] = steps.each_ref().map(Step::note);
+        assert_eq!(first.body, second.body);
+        assert_ne!(first.id, second.id);
+        assert_ne!(steps[0].id(), steps[1].id());
+        // Each replay of either finds what it sent.
+        for (step, note) in steps.iter().zip([first, second]) {
+            let again = saved(step);
+            assert_eq!((again.id(), again.note().id), (step.id(), note.id));
+            assert_eq!(again.note().body, note.body);
+        }
+        let old = assigned(At::of(20, None), None);
+        assert_eq!(saved(&old).id(), "route-20");
+        assert_eq!(saved(&old).note().id.as_deref(), Some("assign-20"));
     }
 }

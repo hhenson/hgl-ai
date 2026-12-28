@@ -123,6 +123,54 @@ fn reasons(p: &Player, rule: &str) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn fold_live_keeps_initial_limits_across_refresh() {
+    // Each kind of evidence arrives once during the refresh and once after it.
+    for review_first in [true, false] {
+        let file = Arc::new(HostFile::new(&format!("fold-limits-{review_first}")));
+        file.set("round_evidence_bytes = 900\nescalation_bytes = 900");
+        let (p, unit, ctx, m) = contract(19).await;
+        let answering = p.answer_requests(&unit).await;
+        let d = Arc::new(file.start(reads()));
+        assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+
+        let (review_at, edits_at) = if review_first { (41, 42) } else { (42, 41) };
+        let mut review = receipt(&asks(&p)[0], review_at, NEON, "clean");
+        review.body["evidence"] = json!("x".repeat(500));
+        let mut edits = word(&requests(&p)[0], edits_at, true);
+        edits.body["text"] = json!("y".repeat(500));
+        let (first, next) = if review_first {
+            (&review, &edits)
+        } else {
+            (&edits, &review)
+        };
+        let live = d.clone();
+        let host = file.clone();
+        let loading = during(
+            &ctx,
+            |key, value| key == "doc.coordinator.pool" && value.is_null(),
+            Box::pin(async move {
+                host.set("round_evidence_bytes = 64\nescalation_bytes = 64");
+                live.tuning.refresh();
+            }),
+        );
+        assert_eq!(d.handle(&loading, first).await, Handled::Done);
+        assert_eq!(d.tuning.get().round_evidence_bytes, 64);
+        assert_eq!(d.handle(&ctx, next).await, Handled::Done);
+
+        let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
+        let row = &pool.unwrap().value["row"];
+        let evidence = &row["proofs"]["seen"][review.env.id.as_str()]["evidence"];
+        let objection = &row["routing"]["read"]["objection"]["text"];
+        let lengths = (
+            evidence.as_str().unwrap().len(),
+            objection.as_str().unwrap().len(),
+        );
+        assert_eq!(lengths, if review_first { (500, 64) } else { (64, 500) });
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn one_request_goes_out_and_the_last_review_follows_the_read() {
     for order in ["read-first", "review-first", "end-before-done"] {
         let (mut p, unit, ctx, m) = contract(19).await;
@@ -188,6 +236,77 @@ async fn one_request_goes_out_and_the_last_review_follows_the_read() {
         assert_eq!(decisions(&p, "escalate").len(), shown, "{order}");
         assert!(answering.findings().is_empty());
         keeps_contracts(&mut p, &unit);
+    }
+}
+
+/// The designer's word is at 60 of an EVT that has gone since.
+/// The first review is clean, and the designer was done or objected at 60 of an EVT
+/// that has gone since. Gives the request that the designer has.
+async fn spoke_before(objects: bool, marked: bool) -> (Player, Ctx, Answering, Message) {
+    use super::landing::restored::{remake, unmark};
+    let (p, unit, ctx, m) = contract(19).await;
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    give(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
+    let note = requests(&p).remove(0);
+    let mut old = word(&note, 60, objects);
+    old.env.id = "word-1".into();
+    give(&ctx, &old).await;
+    if !marked {
+        unmark(&ctx).await;
+    }
+    remake(&p);
+    (p, ctx, answering, note)
+}
+
+#[tokio::test]
+async fn what_the_designer_says_is_put_in_order_across_a_remade_evt() {
+    for (objects, place, marked) in [
+        (false, 20, true),
+        (false, 20, false),
+        (false, 60, true),
+        (true, 20, true),
+        (true, 60, true),
+        (true, 60, false),
+    ] {
+        let (p, ctx, answering, note) = spoke_before(objects, marked).await;
+        if objects {
+            // A later done of the same turn lifts what it said.
+            let mut done = word(&note, place, false);
+            done.env.id = "word-2".into();
+            give(&ctx, &done).await;
+        }
+        assert_eq!(asks(&p).len(), 1, "{objects} {place} {marked}");
+        let mut end = ended(&note, place + 1);
+        end.env.id = "designer-ended".into();
+        for _ in 0..2 {
+            give(&ctx, &end).await;
+            assert_eq!(asks(&p).len(), 2, "{objects} {place} {marked}");
+        }
+        assert!(all(&p, "note.sendback").is_empty());
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_objection_of_a_later_evt_stands_against_an_older_done() {
+    for (place, marked) in [(20, true), (20, false), (60, true), (60, false)] {
+        let (p, ctx, answering, note) = spoke_before(false, marked).await;
+        let mut objection = word(&note, place, true);
+        objection.env.id = "word-2".into();
+        give(&ctx, &objection).await;
+        // One of the same EVT that comes late does not lift it.
+        let mut late = word(&note, place - 1, false);
+        late.env.id = "word-3".into();
+        give(&ctx, &late).await;
+        let mut end = ended(&note, place + 1);
+        end.env.id = "designer-ended".into();
+        for _ in 0..2 {
+            give(&ctx, &end).await;
+            assert_eq!(asks(&p).len(), 1, "{place} {marked}");
+            assert_eq!(all(&p, "note.sendback").len(), 1, "{place} {marked}");
+        }
+        assert!(answering.findings().is_empty());
     }
 }
 
@@ -332,7 +451,7 @@ async fn edits_go_to_the_author_whole_and_a_second_refusal_to_a_person() {
     let note = requests(&p).remove(0);
     upgrade(&p, 20);
     // Longer than the reason of a decision can be.
-    let long = "the bound is written out again. ".repeat(60);
+    let long = "the bound is written out again. ".repeat(10_000);
     let edits =
         format!("[claude] (designer) Three edits.\n1. `a.json:1` {long}\n2. b\n3. the third");
     let edits = says(&p, &note, "edits-1", &edits);
@@ -429,7 +548,7 @@ async fn a_round_that_did_not_reach_the_author_whole_is_not_counted() {
         give(&ctx, &m).await;
         let note = requests(&p).remove(0);
         upgrade(&p, 20);
-        let long = "1. an edit of the text.\n".repeat(400);
+        let long = "1\n".repeat(230_000);
         let edits = match case {
             "gone" => word(&note, 41, true),
             _ => says(&p, &note, "edits-1", &long),
@@ -457,7 +576,13 @@ async fn a_round_that_did_not_reach_the_author_whole_is_not_counted() {
             } else {
                 "EVT no longer has"
             };
-            assert!(text.contains(sign), "{case}: {text}");
+            assert!(text.contains(sign), "{case}");
+            if case == "cut" {
+                assert!(
+                    text.len() > 750_000,
+                    "the cut fell back to the ordinary budget"
+                );
+            }
         }
         pushed(&ctx, at + 2).await;
         let again = requests(&p).pop().unwrap();
@@ -470,36 +595,45 @@ async fn a_round_that_did_not_reach_the_author_whole_is_not_counted() {
 }
 
 #[tokio::test]
-async fn long_findings_leave_the_edits_whole() {
-    let file = HostFile::new("read-room");
-    file.set("sendback_note_bytes = 4096");
-    let (p, unit, ctx, m) = contract(19).await;
-    let answering = p.answer_requests(&unit).await;
-    let d = file.start(reads());
-    let give = async |m: &Message| assert_eq!(d.handle(&ctx, m).await, Handled::Done);
-    give(&m).await;
-    let note = requests(&p).remove(0);
-    upgrade(&p, 20);
-    let mut finding = receipt(&asks(&p)[0], 0, NEON, "findings");
-    finding.env.id = "finding-1".into();
-    finding.body["evidence"] = json!("`src/b.rs:1` is wrong.\n".repeat(400));
-    inject(&p, &mut finding);
-    give(&finding).await;
-    let edits = says(
-        &p,
-        &note,
-        "edits-1",
-        &format!("{}the last", "an edit\n".repeat(100)),
-    );
-    give(&edits).await;
-    give(&ended(&note, edits.place.seq + 1)).await;
-    let back = all(&p, "note.sendback").pop().unwrap();
-    assert!(back.body["text"].to_string().len() <= 4096 + 2);
-    let text = back.body["text"].as_str().unwrap();
-    for part in ["\n> the last\n", "\n> `src/b.rs:1` is wrong.\n"] {
-        assert!(text.contains(part), "{part}: {text}");
+async fn designer_edits_take_priority_over_long_findings_within_the_note_limit() {
+    for (budget, lines, limit, whole) in [
+        (4096, 100, 4096, true),
+        (262_144, 88_800, 960 << 10, true),
+        (262_144, 90_000, 960 << 10, false),
+    ] {
+        let file = HostFile::new("read-room");
+        file.set(&format!("sendback_note_bytes = {budget}"));
+        let (p, unit, ctx, m) = contract(19).await;
+        let answering = p.answer_requests(&unit).await;
+        let d = file.start(reads());
+        let give = async |m: &Message| assert_eq!(d.handle(&ctx, m).await, Handled::Done);
+        give(&m).await;
+        let note = requests(&p).remove(0);
+        upgrade(&p, 20);
+        let mut finding = receipt(&asks(&p)[0], 0, NEON, "findings");
+        finding.env.id = "finding-1".into();
+        finding.body["evidence"] = json!("`src/b.rs:1` is wrong.\n".repeat(1600));
+        inject(&p, &mut finding);
+        give(&finding).await;
+        let edits = says(
+            &p,
+            &note,
+            "edits-1",
+            &format!("{}the last", "an edit\n".repeat(lines)),
+        );
+        give(&edits).await;
+        give(&ended(&note, edits.place.seq + 1)).await;
+        let back = all(&p, "note.sendback").pop().unwrap();
+        assert!(back.body["text"].to_string().len() <= limit + 2);
+        let text = back.body["text"].as_str().unwrap();
+        assert_eq!(text.contains("\n> the last\n"), whole);
+        assert_eq!(text.contains("\n> `src/b.rs:1` is wrong.\n"), whole);
+        if !whole {
+            assert!(text.contains("cut here; the EVT place has the rest"));
+            assert!(!text.contains("and 1 more"));
+        }
+        assert!(answering.findings().is_empty());
     }
-    assert!(answering.findings().is_empty());
 }
 
 /// A pin update has no author to answer, and its takeover is refused.
@@ -549,7 +683,7 @@ async fn a_read_that_could_not_be_made_goes_to_a_person() {
         (
             "whole",
             1024,
-            "[claude] (designer) Could not read the contract: its card is gone.",
+            "[claude] (designer) Could not read the contract: its card is gone…",
             "the designer could not read this contract: [claude] (designer) Could not",
         ),
         ("short", 64, late.as_str(), ""),
@@ -570,6 +704,13 @@ async fn a_read_that_could_not_be_made_goes_to_a_person() {
         assert_eq!(shown.len(), 1, "{name}: {shown:?}");
         for part in [format!("EVT {} has", word.place.seq).as_str(), shows] {
             assert!(shown[0].contains(part), "{name}: {shown:?}");
+        }
+        if name == "short" {
+            let excerpt = format!("Excerpt: EVT {} has the whole text", word.place.seq);
+            assert!(shown[0].contains(&excerpt), "{shown:?}");
+        } else {
+            assert!(shown[0].ends_with("its card is gone…"), "{shown:?}");
+            assert!(!shown[0].contains("Excerpt: "), "{shown:?}");
         }
         assert!(all(&p, "note.sendback").is_empty() && asks(&p).is_empty());
         assert!(answering.findings().is_empty());

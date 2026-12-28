@@ -6,14 +6,25 @@ unit = "repository"
 
 [[step]]
 name = "test-plans"
+platforms = ["linux", "macos"]
 run = "cargo run --locked --manifest-path units/checks/Cargo.toml -- units --rule tests"
 needs = ["tool:cargo", "tool:git"]
+time = "30m"
+
+# AGENTS.md is this project's context layer (units/checks/README.md, "Context layers"). The
+# step has no `paths`: a path that a line names as its record can go with any change.
+[[step]]
+name = "layers"
+platforms = ["linux", "macos"]
+run = "cargo run --locked --manifest-path units/checks/Cargo.toml -- layers --root . AGENTS.md"
+needs = ["tool:cargo"]
 time = "30m"
 
 # v2's guard, with its list ci/deployment-literals.tsv, while it exists: that of
 # units/checks reads contracts/, kit/ and units/ alone.
 [[step]]
 name = "literals"
+platforms = ["linux", "macos"]
 run = "cargo run --locked -p hgl-ai-ci -- deployment-literals"
 needs = ["tool:cargo", "tool:git"]
 memcap_gb = 4
@@ -25,6 +36,7 @@ time = "10m"
 # then main.
 [[step]]
 name = "structure"
+platforms = ["linux", "macos"]
 env = { HGL_AI_REQUIRES_BASE = "fallback" }
 run = """
 [ "$HGL_AI_BASE_SHA" = none ] || export HGL_AI_STRUCTURE_BASE="$HGL_AI_BASE_SHA"
@@ -37,9 +49,31 @@ time = "10m"
 # The regression tests of units/checks/src/tiers.rs, compiled in the checks library.
 [[step]]
 name = "compile"
+platforms = ["linux", "macos"]
 run = "cargo test --locked --manifest-path units/checks/Cargo.toml --lib --no-run --message-format=json"
 env = { CARGO_PROFILE_TEST_DEBUG = "false" }
 parser = "cargo"
 needs = ["tool:cargo"]
+memcap_gb = 8
+time = "30m"
+
+# The Windows artifact service collects the pack explicitly. Use the executable
+# Cargo reports for this build, even when the target directory has older tests.
+[[step]]
+name = "pack"
+run.windows = '''
+$ErrorActionPreference = 'Stop'
+$program = @(cargo test --locked --manifest-path units/checks/Cargo.toml --lib --no-run --message-format=json-render-diagnostics |
+    ForEach-Object { $_ | ConvertFrom-Json } |
+    Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'hgl_ai_checks' -and $_.profile.test -and $_.executable })
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
+if ($program.Count -ne 1) { throw 'Expected one checks test program' }
+$tests = Join-Path $env:HGL_AI_BUILD_DIR 'tests'
+New-Item -ItemType Directory -Path $tests | Out-Null
+Copy-Item -LiteralPath $program[0].executable -Destination (Join-Path $tests 'hgl_ai_checks.exe')
+'''
+env = { CARGO_PROFILE_TEST_DEBUG = "false" }
+needs = ["tool:cargo"]
+artifacts = ["tests.toml", "$HGL_AI_BUILD_DIR/tests/hgl_ai_checks.exe"]
 memcap_gb = 8
 time = "30m"

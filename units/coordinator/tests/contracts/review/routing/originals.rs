@@ -301,6 +301,253 @@ async fn a_post_cutoff_answer_needs_the_history_between_its_request_and_the_cuto
     }
 }
 
+/// The text of the task's issue was edited.
+fn edited(seq: u64) -> Message {
+    let mut m = event("forge/evt.forge.issue.v1.examples/ok/edited", seq);
+    m.env.about.as_mut().unwrap().repo = Some("demo".into());
+    m.body["number"] = json!(12);
+    m
+}
+
+/// The reviewer answers in today's EVT, whose places through the cutoff at 30 hold
+/// no copy. How often a review was asked for, how often history was missing, and how
+/// many EVTs the row knows of.
+async fn answered_now(p: &Player, ctx: &Ctx) -> (usize, usize, usize) {
+    // The hub takes the answer after this EVT was made, so that it is of this one.
+    p.clock.advance(chrono::Duration::seconds(1));
+    upgrade(p, 38);
+    let mut answer = receipt(&asks(p)[0], 41, SOL, "clean");
+    inject(p, &mut answer);
+    let d = revoke("bridge.host-b", 30);
+    assert_eq!(d.handle(ctx, &answer).await, Handled::Done);
+    let today = ctx.hub.stream_state("evt.forge.pr").await.unwrap().created;
+    let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
+    let proofs = pool.unwrap().value["row"]["proofs"].clone();
+    let seen = &proofs["seen"][answer.env.id.as_str()];
+    assert_eq!(seen["origin"]["created"], json!(today));
+    let evts = proofs["evts"].as_array().unwrap().len();
+    (asks(p).len(), unproved(p).len(), evts)
+}
+
+/// What `answered_now` gives if the task had an event in the EVT between, and if not.
+fn known(between: bool) -> (usize, usize, usize) {
+    if between { (1, 1, 3) } else { (2, 0, 2) }
+}
+
+/// The one event of the task in the EVT between is a question's. While it is handled
+/// the next EVT is made.
+#[tokio::test]
+async fn an_evt_that_goes_while_its_event_is_handled_is_known() {
+    for between in [false, true] {
+        let (p, unit, ctx, mut m) = setup_route(19, false, false).await;
+        let answering = p.answer_requests(&unit).await;
+        upgrade(&p, 60);
+        inject(&p, &mut m);
+        play(&ctx, &m).await;
+        let mut asked = decisions(&p, "review").remove(0);
+        asked.env.id = "question-asked".into();
+        asked.place = hgl_ai_kit::Place::new("EVT", 40);
+        asked.body = json!({"trigger":0,"rule":"owner-question-asked","action":"again",
+            "state":"not-acted","to":null,"candidates":[],"reason":"a question holds the task"});
+        p.hub.remake_stream("EVT");
+        if between {
+            let hub = p.hub.clone();
+            let remade = Box::pin(async move { hub.remake_stream("EVT") });
+            let pool: altered::Call = |name, read| name == "doc.coordinator.pool" && read.is_null();
+            play(&during(&ctx, pool, remade), &asked).await;
+        } else {
+            p.hub.remake_stream("EVT");
+        }
+        assert_eq!(answered_now(&p, &ctx).await, known(between));
+        assert!(answering.findings().is_empty());
+    }
+}
+
+/// Both are made within one tick of the clock, and one process sees the only event
+/// of the task in each.
+#[tokio::test]
+async fn two_evts_of_one_moment_are_told_apart() {
+    for between in [false, true] {
+        let (p, unit, ctx, mut m) = setup_route(19, false, false).await;
+        let answering = p.answer_requests(&unit).await;
+        upgrade(&p, 60);
+        inject(&p, &mut m);
+        play(&ctx, &m).await;
+        let d = service();
+        let idle = event("bridge/evt.bridge.seat.v1.examples/ok/idle", 40);
+        for given in [true, between] {
+            if given {
+                assert_eq!(d.handle(&ctx, &idle).await, Handled::Done);
+            }
+            p.hub.remake_stream("EVT");
+        }
+        assert_eq!(answered_now(&p, &ctx).await, known(between));
+        assert!(answering.findings().is_empty());
+    }
+}
+
+/// The request went out in an EVT that has gone since, at this place. An answer
+/// of today's needs the history of each that the cutoff at 30 reaches into, also of
+/// one between the two that the task had an event in.
+#[tokio::test]
+async fn an_answer_of_a_later_evt_needs_the_history_of_its_own() {
+    use super::landing::restored::remake;
+    for (through, between, copied, credit) in [
+        (60, None, false, true),
+        (60, None, true, false),
+        (60, Some("reviewer"), false, false),
+        (60, Some("implementor"), false, false),
+        (60, Some("migrated"), false, false),
+        (60, Some("repeated"), false, false),
+        (60, Some("aside"), false, false),
+        (60, Some("edited"), false, false),
+        (20, None, false, false),
+    ] {
+        let (p, unit, ctx, mut m) = setup_route(19, false, false).await;
+        let answering = p.answer_requests(&unit).await;
+        upgrade(&p, through);
+        inject(&p, &mut m);
+        play(&ctx, &m).await;
+        assert_eq!(m.place.seq > 30, through == 60);
+        if between == Some("repeated") {
+            play(&ctx, &super::seats::now(70, "idle")).await;
+        }
+        remake(&p);
+        if let Some(what) = between {
+            let mut seat = match what {
+                "repeated" => super::seats::now(40, "idle"),
+                // What an implementor does now is not taken up.
+                "aside" => event("bridge/evt.bridge.seat.v1.examples/ok/idle", 40),
+                "edited" => edited(40),
+                _ => effort(40, "high"),
+            };
+            seat.env.id = "between".into();
+            if what == "implementor" {
+                seat.body["seat"]["role"] = json!("impl");
+                seat.body["role"] = json!(what);
+            }
+            if what == "migrated" {
+                // The row keeps what is said of a seat only if that is bound.
+                bound_astra(&p).await;
+            }
+            play(&ctx, &seat).await;
+            if what == "migrated" {
+                // Only what the row keeps of the seat tells of that EVT.
+                revise(&p, "coordinator", "doc.coordinator.pool", |pool| {
+                    let proofs = &mut pool["row"]["proofs"];
+                    let seen = &proofs["observed"]["review-final"]["origin"];
+                    assert!(seen["created"].is_string());
+                    let proofs = proofs.as_object_mut().unwrap();
+                    assert!(proofs.remove("evts").is_some());
+                })
+                .await;
+            }
+            remake(&p);
+        }
+        upgrade(&p, 18);
+        let mut answer = receipt(&asks(&p)[0], 41, SOL, "clean");
+        if copied {
+            let mut original = answer.clone();
+            original.env.id = "stored-and-never-given".into();
+            inject(&p, &mut original);
+            assert!(original.place.seq < 30);
+        }
+        upgrade(&p, 38);
+        inject(&p, &mut answer);
+        let d = || revoke("bridge.host-b", 30);
+        for event in [&answer, &changed(70)] {
+            assert_eq!(d().handle(&ctx, event).await, Handled::Done);
+            assert_eq!(
+                asks(&p).len(),
+                1 + usize::from(credit),
+                "{through} {between:?} {copied}"
+            );
+        }
+        // What cannot be read any more is said once.
+        let missing = between.is_some() || through == 20;
+        assert_eq!(unproved(&p).len(), usize::from(missing));
+        assert!(answering.findings().is_empty());
+    }
+}
+
+/// The request and its answer were saved by an earlier version, each in an EVT that
+/// has gone since. Nothing tells that it was one.
+#[tokio::test]
+async fn two_places_of_which_no_evt_is_known_are_not_of_one() {
+    use super::landing::restored::{remake, unmark};
+    let (p, unit, ctx, mut m) = setup_route(19, false, false).await;
+    let answering = p.answer_requests(&unit).await;
+    upgrade(&p, 60);
+    inject(&p, &mut m);
+    play(&ctx, &m).await;
+    remake(&p);
+    upgrade(&p, 38);
+    let mut answer = receipt(&asks(&p)[0], 41, SOL, "clean");
+    inject(&p, &mut answer);
+    play(&ctx, &answer).await;
+    assert_eq!(asks(&p).len(), 2);
+    unmark(&ctx).await;
+    remake(&p);
+    let d = || revoke("bridge.host-b", 30);
+    for _ in 0..2 {
+        assert_eq!(d().handle(&ctx, &changed(70)).await, Handled::Done);
+        assert_eq!(unproved(&p).len(), 1);
+    }
+    assert!(answering.findings().is_empty());
+}
+
+/// The request is at 22 of an EVT that has gone, and an earlier version saved the row
+/// again since. Neither its place nor its note tells which EVT that is.
+#[tokio::test]
+async fn a_request_of_which_no_evt_is_known_leaves_a_gap() {
+    use super::landing::restored::{remake, unmark};
+    let (p, unit, ctx, m) = requested(19).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    assert!(m.place.seq < 30);
+    remake(&p);
+    upgrade(&p, 38);
+    unmark(&ctx).await;
+    let mut answer = receipt(&asks(&p)[0], 41, SOL, "clean");
+    inject(&p, &mut answer);
+    let mut ctx = ctx.clone();
+    ctx.hub = Arc::new(Altered {
+        notes_expired: true,
+        ..Altered::new(&ctx)
+    });
+    let d = || revoke("bridge.host-b", 30);
+    for event in [&answer, &changed(70)] {
+        assert_eq!(d().handle(&ctx, event).await, Handled::Done);
+        assert_eq!((asks(&p).len(), unproved(&p).len()), (1, 1));
+    }
+    assert!(answering.findings().is_empty());
+}
+
+/// Each place that is read then holds an event of the new EVT.
+#[tokio::test]
+async fn history_that_is_read_while_evt_is_remade_proves_nothing() {
+    let (p, unit, ctx, m) = requested(19).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    upgrade(&p, 38);
+    let mut answer = receipt(&asks(&p)[0], 41, SOL, "clean");
+    inject(&p, &mut answer);
+    let hub = p.hub.clone();
+    let remade = Box::pin(async move {
+        hub.remake_stream("EVT");
+        for n in 0..60 {
+            let mut other = changed(0);
+            other.env.id = format!("other-{n}");
+            hub.inject(&other.env.kind, other.encode());
+        }
+    });
+    let ctx = during(&ctx, |name, _| name == "read_at", remade);
+    let d = revoke("bridge.host-b", 30);
+    assert_eq!(d.handle(&ctx, &answer).await, Handled::Done);
+    assert_eq!((asks(&p).len(), unproved(&p).len()), (1, 1));
+    assert!(answering.findings().is_empty());
+}
+
 #[tokio::test]
 async fn a_raised_cutoff_needs_the_history_up_to_it() {
     let (p, unit, ctx, m) = requested(19).await;

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// Keep the prior prefix as well as the desired one until the next edit.
-/// A lost PATCH reply can leave either prefix on the forge.
+/// A lost reply to the create or the PATCH can leave either prefix on the forge.
 #[derive(Serialize, Deserialize)]
 pub(super) struct Edit {
     before: String,
@@ -201,6 +201,22 @@ impl Ready<'_> {
 }
 
 impl Intent {
+    /// Before the create that carries this block. An earlier create can still appear
+    /// with the block that it had, so that one stays known.
+    pub(super) fn create_closing(&mut self, block: &str) {
+        let generated = format!("Closes #{}\n\n", self.issue);
+        let before = match self.closing_edit.take() {
+            Some(edit) if edit.after == block => edit.before,
+            Some(edit) => edit.after,
+            None if generated == block => return,
+            None => generated,
+        };
+        self.closing_edit = Some(Edit {
+            before,
+            after: block.into(),
+        });
+    }
+
     pub(super) fn edit_closing(
         &self,
         pull: &Value,

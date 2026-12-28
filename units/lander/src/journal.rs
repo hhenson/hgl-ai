@@ -2,6 +2,7 @@
 //! The queue and record share a kit lease. The Git mark fences remote pushes.
 use crate::{
     attempt::{self, Attempt, By, Land},
+    builds::DispatchPass,
     count::{Counted, Fate},
     landing::{Allowed, Remotes, Staged},
     overrides::{Aside, Outcome as Said, SET_ASIDE},
@@ -39,16 +40,21 @@ pub(crate) struct Admission {
     pub staged: Staged,
     /// Earlier PRs in this train that touched a path of this member.
     pub overlaps: Vec<u64>,
+    /// For v4, the member's own gate followed by the other targets of a wide gate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<GateUnit>,
 }
 
 /// Once recorded, this prefix owns the gate even as the queue grows.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TrainGate {
     pub members: Vec<Admission>,
+    /// Repository-only trains keep their original wire shape and request digest.
+    /// Empty for unit trains, whose targets belong to each admission.
     pub platforms: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search: Option<Search>,
-    /// A discarded search cannot reuse the gate whose documents changed.
+    /// A new admission or discarded search starts a distinct set of requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart: Option<String>,
 }
@@ -134,7 +140,7 @@ impl TrainGate {
         };
         let mut seen = BTreeSet::new();
         let sound = !gate.members.is_empty()
-            && !gate.platforms.is_empty()
+            && gate.targets().is_ok()
             && gate.search.as_ref().is_none_or(|s| {
                 s.bad <= gate.members.len()
                     && s.good.saturating_add(1) < s.bad
@@ -161,6 +167,9 @@ impl TrainGate {
 /// if the last PR (which routed the job) is withdrawn or the reply is lost.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TrainJob {
+    /// Only legacy repository jobs omit the unit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
     pub build: String,
     pub platform: String,
     pub until: Time,
@@ -180,6 +189,20 @@ struct Proved {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     main: Option<String>,
     records: BTreeMap<String, u64>,
+}
+
+impl Proved {
+    fn of(unit: &str, platform: &str, pass: &DispatchPass, main: Option<String>) -> Self {
+        let records = pass.records.iter();
+        Self {
+            unit: unit.to_owned(),
+            platform: platform.to_owned(),
+            build: pass.build,
+            verdict: pass.verdict,
+            main,
+            records: records.map(|(key, rev)| (key.clone(), rev.0)).collect(),
+        }
+    }
 }
 
 /// What the landing of an override rests on, in place of evidence. The request is
@@ -339,7 +362,7 @@ pub(crate) use gate::{current_visit, platforms};
 pub(crate) use landed::landed_id;
 pub(crate) use renew::{NotRenewed, Renewal, Renewed};
 use train::SavedTrain;
-pub(crate) use train::{MemberCheck, TrainWork, train_key};
+pub(crate) use train::{MemberCheck, TrainWork, publication_key, train_key};
 
 const OTHER_PRIMARY: &str = "attempt is not bound to this primary";
 const UNSETTLED: &str = "an earlier attempt is not settled";
@@ -632,6 +655,22 @@ pub enum Ended {
     SetAside,
 }
 
+/// The nonce of an attempt of this override. The mark commit has it, so the forge itself says
+/// whose landing it is once the saved attempt is lost (hgl-ai#5283). It is as long as any other
+/// nonce, since the command past an attempt has it and stays whole ([Record::stuck]).
+fn override_nonce(request: &str) -> String {
+    format!("{}-{}", &hub::new_id()[..15], request_digest(request))
+}
+
+fn request_digest(request: &str) -> String {
+    attempt::digest(request.as_bytes())[..16].into()
+}
+
+/// The [request_digest] in this nonce. One from before it was there has none.
+fn nonce_request(nonce: &str) -> Option<&str> {
+    nonce.split_once('-').map(|(_, request)| request)
+}
+
 /// What an override landed.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Merged {
@@ -752,6 +791,49 @@ struct Refusal {
     body: Value,
 }
 
+/// A gate request, saved before it leaves (hgl-ai#5798). It stays when its entry leaves: the
+/// builder can still be admitting it, and then only this names the build that a new head
+/// or a failed sibling has to stop.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SentGate {
+    pub build: String,
+    /// The ID of the gate request, not of the ask.
+    pub request: String,
+    pub pr: u64,
+    pub head: String,
+    /// The main or the staged merge that it names.
+    pub base: String,
+    /// The life that it names, as its ID binds that too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub life: Option<u64>,
+}
+
+impl SentGate {
+    pub(crate) fn of(ask: &LandAsk, request: &Draft) -> Result<Self> {
+        let text = |key: &str| {
+            let text = request.body[key].as_str().map(str::to_owned);
+            text.with_context(|| format!("a gate request without {key}"))
+        };
+        Ok(Self {
+            build: text("id")?,
+            request: request.id.clone().context("missing gate ID")?,
+            pr: ask.pr,
+            head: ask.head.clone(),
+            base: text("base")?,
+            life: request.body["life"].as_u64(),
+        })
+    }
+
+    fn is_sound(&self) -> bool {
+        crate::builds::valid_id(&self.build)
+            && self.pr > 0
+            && self.life != Some(0)
+            && [&self.head, &self.base]
+                .iter()
+                .all(|sha| crate::git::full_head(sha))
+    }
+}
+
 /// All that one fenced write replaces.
 #[derive(Clone)]
 struct Kept {
@@ -765,6 +847,8 @@ struct Kept {
     counted: Counted,
     /// The gates of the open asks.
     gates: Vec<AskedOn>,
+    /// The gate requests whose builds may not be recorded yet, also of entries that left.
+    sent: Vec<SentGate>,
     /// Open requests in the order first admitted to the train. This grants
     /// no standing: every look proves each member again.
     train: Vec<Admission>,
@@ -793,6 +877,7 @@ impl Kept {
             refusal: None,
             counted: Counted::default(),
             gates: Vec::new(),
+            sent: Vec::new(),
             train: Vec::new(),
             train_place: false,
             train_gate: None,
@@ -830,6 +915,9 @@ impl Kept {
         }
         if !self.gates.is_empty() {
             value["gates"] = json!(self.gates);
+        }
+        if !self.sent.is_empty() {
+            value["sent"] = json!(self.sent);
         }
         if !self.train.is_empty() {
             value["train"] = json!(self.train);
@@ -1466,6 +1554,12 @@ impl Journal {
                 .into_iter()
                 .collect(),
         };
+        let sent: Vec<SentGate> = part(value, "sent")?.unwrap_or_default();
+        let sound = match sent.iter().all(SentGate::is_sound) {
+            true => Ok(()),
+            false => Err(anyhow::anyhow!("a row is not valid")),
+        };
+        in_part("sent", sound)?;
         let untold: Option<String> = part(value, "untold")?;
         let pending = queue.dropping().map(|ask| &ask.request);
         let named = match untold.is_none() || untold.as_ref() == pending {
@@ -1482,6 +1576,7 @@ impl Journal {
             refusal,
             counted: part(value, "counted")?.unwrap_or_default(),
             gates: part(value, "gates")?.unwrap_or_default(),
+            sent,
             train: part(value, "train")?.unwrap_or_default(),
             // Damage can drop the mark alone. The gate still owns its place.
             train_place: part(value, "train_place")?.unwrap_or(false) || train_gate.is_some(),
@@ -1982,6 +2077,10 @@ impl Journal {
         &self.kept.gates
     }
 
+    pub(crate) fn sent(&self) -> &[SentGate] {
+        &self.kept.sent
+    }
+
     pub(crate) fn train(&self) -> &[Admission] {
         &self.kept.train
     }
@@ -2028,19 +2127,24 @@ impl Journal {
                 .as_str()
                 .context("missing train build ID")?;
             let platform = crate::builds::platform(&request.body);
+            let unit = request.body["unit"]
+                .as_str()
+                .context("missing train unit")?;
             ensure!(
-                gate.platforms.contains(&platform),
-                "unexpected train platform"
+                gate.unit_train() || unit == crate::plan::REPOSITORY,
+                "unexpected train unit"
             );
             kept.train_jobs.insert(
                 id.clone(),
                 TrainJob {
+                    unit: gate.unit_train().then(|| unit.to_owned()),
                     build: build.into(),
                     platform,
                     until,
                 },
             );
         }
+        gate.check_jobs(&kept.train_jobs)?;
         self.save(kept).await
     }
 
@@ -2104,6 +2208,17 @@ impl Journal {
     /// Like [Self::ask_gates], promoting any matching `pending` row on the same `main` to
     /// live in place so a request claimed before a timeout keeps its original dispatch order.
     pub async fn promote_gates(&mut self, gates: Vec<AskedOn>) -> Result<()> {
+        self.send_gates(gates, Vec::new(), &BTreeSet::new()).await
+    }
+
+    /// [Self::promote_gates], with the requests that are to leave now. `over`: the builds of
+    /// earlier ones that need no row any more. That alone is worth no write.
+    pub(crate) async fn send_gates(
+        &mut self,
+        gates: Vec<AskedOn>,
+        sent: Vec<SentGate>,
+        over: &BTreeSet<String>,
+    ) -> Result<()> {
         let mut kept = self.kept.clone();
         for new in gates {
             let of = |old: &AskedOn| old.is_of(&new.request, &new.unit, &new.platform);
@@ -2128,9 +2243,15 @@ impl Journal {
                 None => kept.gates.push(new),
             }
         }
-        if kept.gates == self.kept.gates {
+        for new in sent {
+            if !kept.sent.contains(&new) {
+                kept.sent.push(new);
+            }
+        }
+        if kept.gates == self.kept.gates && kept.sent == self.kept.sent {
             return Ok(());
         }
+        kept.sent.retain(|row| !over.contains(&row.build));
         self.save(kept).await
     }
 
@@ -2725,12 +2846,13 @@ impl Journal {
         ensure!(receiver == primary, OTHER_PRIMARY);
         self.follows(remote, &primary).await?;
         self.unspent(&staged, &mark, &primary)?;
+        let nonce = override_nonce(&ask.request);
         let record = Record {
             ask,
             staged,
             primary,
             mark,
-            nonce: hub::new_id(),
+            nonce,
             unit: GateUnit {
                 unit: crate::plan::REPOSITORY.into(),
                 platforms: Vec::new(),

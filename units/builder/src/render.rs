@@ -230,6 +230,10 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
     if let Some(r) = &s.reason {
         let _ = writeln!(o, "  {}", cut(r, width));
     }
+    // Before the steps: a long list of them is cut at its end.
+    if let Some(why) = &s.cxx_cache_unsaved {
+        let _ = writeln!(o, "  C++ cache not saved: {}", cut(why, width));
+    }
     if !s.steps.is_empty() {
         let (passed, failed, skipped) = step_counts(s);
         let _ = writeln!(
@@ -1238,6 +1242,9 @@ fn status_warnings(out: &mut String, row: &Value) {
 }
 
 fn status_extras(out: &mut String, row: &Value) {
+    if let Some(why) = opt_str(row, "cxx_cache_unsaved") {
+        let _ = writeln!(out, "C++ cache not saved: {}", clean(why, 240));
+    }
     if let Some(plan) = row.get("test_plan").and_then(Value::as_array)
         && !plan.is_empty()
     {
@@ -1325,7 +1332,13 @@ pub fn waits(host: &str, doc: &Value) -> String {
         out.push_str("no waits in force\n");
         return out;
     };
-    let mut entries: Vec<_> = in_force.iter().collect();
+    if let Some(enabled) = in_force.get("ready_placement").and_then(Value::as_bool) {
+        let _ = writeln!(out, "ready_placement = {enabled}");
+    }
+    let mut entries: Vec<_> = in_force
+        .iter()
+        .filter(|(k, _)| k.as_str() != "ready_placement")
+        .collect();
     entries.sort_by_key(|(k, _)| k.as_str());
     let cells: Vec<[String; 2]> = entries
         .into_iter()
@@ -1861,18 +1874,23 @@ demo/tester/macos-aarch64      1  2m05s  2m05s  2m05s  -
         doc["owner"] = json!(1_734_540_000_000_000_000i64);
         let want = "\
 waits on host-a (owner 1734540000000000000)
+ready_placement = false
 WAIT            DURATION
+absent_for      45m
 alive_every     30s
 alive_for       2m
 artifact_copy   1m
 artifact_retry  5s
 build_limit     0s
 cap_grace       25s
+claim_late      1h
+claim_look      2m
 fault_known     7d
 fetch_main      10m
 kept_retry      30s
 look_retry      30s
 owner_retry     30s
+ready_ask       30s
 remote_grace    10s
 reply_kept      30s
 reread          30s

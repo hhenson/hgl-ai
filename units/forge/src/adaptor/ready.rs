@@ -278,10 +278,17 @@ impl Intent {
         Some(Rejected { ready, refusal })
     }
 
-    /// Of the create that is sent now. The landing closes the task's issue if the pull
-    /// request still says so then.
-    fn body(&self) -> String {
-        self.text("Closes", self.starts.len())
+    /// Of the create that is sent now, with the Ready's closing block if it names one. The
+    /// landing closes the task's issue if the pull request still says so then.
+    fn body(&self, closing: Option<&str>) -> String {
+        let generated = self.text("Closes", self.starts.len());
+        match closing {
+            Some(block) => {
+                let marker = generated.lines().last().unwrap_or_default();
+                format!("{block}{marker}")
+            }
+            None => generated,
+        }
     }
 
     fn text(&self, verb: &str, again: usize) -> String {
@@ -1353,6 +1360,9 @@ async fn publish(
                 },
             };
             intent.unsent = false;
+            if let Some(block) = closing.as_deref() {
+                intent.create_closing(block);
+            }
             let last_sent = intent.sent.replace(hub.clock().now());
             let last_dispatched = intent.dispatched_at.take();
             if again {
@@ -1374,7 +1384,13 @@ async fn publish(
                 }
             };
             match ready
-                .open(hub.clock().as_ref(), &mut intent, &base, &files)
+                .open(
+                    hub.clock().as_ref(),
+                    &mut intent,
+                    &base,
+                    &files,
+                    closing.as_deref(),
+                )
                 .await
             {
                 Ok(()) => (),

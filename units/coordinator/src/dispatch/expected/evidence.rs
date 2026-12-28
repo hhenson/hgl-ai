@@ -1,6 +1,6 @@
 //! The newest automatic ticks and the passes that they started.
 use super::{
-    late::{Pass, Seen},
+    late::{Pass, Seen, State},
     *,
 };
 use crate::schema::accepts;
@@ -13,6 +13,9 @@ const TICKS: usize = 8;
 struct Ticks {
     /// Newest first.
     ticks: Vec<Tick>,
+    /// The producers that began a pass of a tick which is no longer kept.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    began: BTreeSet<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -43,8 +46,7 @@ fn slot(m: &Message) -> Option<Time> {
 }
 
 /// The oldest slot whose pass can still count for a row of this schedule.
-async fn horizon(hub: &dyn Hub, schedule: &str) -> Result<i64> {
-    let rules = read(hub, RULES).await?;
+fn horizon(rules: &Value, schedule: &str, now: i64) -> i64 {
     let jobs = rules["expected_work"]["jobs"].as_array();
     let longest = jobs
         .into_iter()
@@ -55,8 +57,7 @@ async fn horizon(hub: &dyn Hub, schedule: &str) -> Result<i64> {
             seconds("every_seconds").saturating_add(seconds("grace_seconds"))
         })
         .max();
-    let now = hub.clock().now().timestamp();
-    Ok(now.saturating_sub(longest.unwrap_or(0)))
+    now.saturating_sub(longest.unwrap_or(0))
 }
 
 /// Only authenticated ticks reach here.
@@ -79,9 +80,34 @@ pub(in crate::dispatch) async fn observe(hub: &dyn Hub, m: &Message) -> Result<(
         at: m.env.time.timestamp(),
     });
     kept.ticks.sort_by_key(|t| std::cmp::Reverse(t.due));
-    let oldest = horizon(hub, schedule).await?;
-    let needed = kept.ticks.partition_point(|t| t.due > oldest);
-    kept.ticks.truncate(needed.max(TICKS));
+    let rules = read(hub, RULES).await?;
+    let now = hub.clock().now().timestamp();
+    let oldest = horizon(&rules, schedule, now);
+    let needed = kept.ticks.partition_point(|t| t.due > oldest).max(TICKS);
+    let evicted = kept.ticks.split_off(needed.min(kept.ticks.len()));
+    let jobs = rules["expected_work"]["jobs"].as_array();
+    let jobs = jobs.into_iter().flatten();
+    let jobs: Vec<_> = jobs
+        .filter_map(|j| Job::deserialize(j).ok())
+        .filter(|j| j.schedule == schedule && j.source != "triage")
+        .collect();
+    // Only with its tick can a pass be told from any other document.
+    for tick in evicted {
+        let mut unread = false;
+        for job in &jobs {
+            match job.pass(hub, &tick, now).await {
+                Ok(Some(_)) => {
+                    kept.began.insert(job.producer());
+                }
+                Ok(None) => (),
+                // As long as it cannot be read, the check says so.
+                Err(_) => unread = true,
+            }
+        }
+        if unread {
+            kept.ticks.push(tick);
+        }
+    }
     crate::evidence::save(hub, &key, revision, json!(kept)).await?;
     Ok(())
 }
@@ -91,9 +117,14 @@ pub(in crate::dispatch) async fn observe(hub: &dyn Hub, m: &Message) -> Result<(
 struct Daily {
     /// The automatic tick that began the last one: its place, schedule and slot.
     began: Option<(u64, String, i64)>,
-    /// By schedule, the newest pass that counts. A schedule is listed once a
-    /// pass of it began.
+    /// By schedule, the newest pass that counts. An earlier version also listed
+    /// a schedule before any pass of it was saved, so one without a pass says
+    /// nothing.
     newest: BTreeMap<String, Option<Pass>>,
+    /// The schedules of which a tick is known to have started a pass that was
+    /// saved. That of the last pass can be missing.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    started: BTreeSet<String>,
 }
 
 async fn daily(hub: &dyn Hub, repo: &str) -> Result<(Daily, Option<Doc>)> {
@@ -114,7 +145,18 @@ pub(in crate::dispatch) async fn began(hub: &dyn Hub, repo: &str, m: &Message) -
     let schedule = m.body["schedule"].as_str().context("missing schedule")?;
     let (mut daily, old) = daily(hub, repo).await?;
     daily.began = Some((m.place.seq, schedule.into(), due.timestamp()));
-    daily.newest.entry(schedule.into()).or_default();
+    save(hub, &daily_key(repo)?, old.as_ref(), json!(daily)).await
+}
+
+/// Keep that the automatic pass from this place was saved, before another one
+/// replaces it.
+pub(in crate::dispatch) async fn started(hub: &dyn Hub, repo: &str, place: u64) -> Result<()> {
+    let (mut daily, old) = daily(hub, repo).await?;
+    let began = daily.began.as_ref().filter(|b| b.0 == place);
+    let Some(schedule) = began.map(|b| b.1.clone()) else {
+        return Ok(());
+    };
+    daily.started.insert(schedule);
     save(hub, &daily_key(repo)?, old.as_ref(), json!(daily)).await
 }
 
@@ -144,9 +186,43 @@ pub(in crate::dispatch) async fn ended(
 }
 
 impl Job {
-    /// The newest pass that counts, if it is newer than the one known.
-    pub(super) async fn seen(&self, hub: &dyn Hub, known: Option<i64>, now: i64) -> Result<Seen> {
-        let Ticks { ticks } = match hub.doc_get(&ticks_key(&self.schedule)?).await? {
+    /// Who reports the passes of this row.
+    fn producer(&self) -> String {
+        format!("{}/{}", self.unit.as_deref().unwrap_or_default(), self.repo)
+    }
+
+    /// The pass that this tick began, if the job's unit saved one, and whether it
+    /// passed. Its times have to be in order.
+    async fn pass(&self, hub: &dyn Hub, tick: &Tick, now: i64) -> Result<Option<(Value, bool)>> {
+        let unit = self.unit.as_deref().context("missing daily unit")?;
+        let key = format!(
+            "doc.{unit}.pass.{}.{}.{}",
+            token(&self.schedule)?,
+            token(&self.repo)?,
+            tick.id
+        );
+        let pass = read(hub, &key).await?;
+        if pass["repo"] != self.repo || pass["tick"] != tick.id {
+            return Ok(None);
+        }
+        ensure!(accepts("work-pass.v1", &pass), "invalid daily result");
+        let started = stamp(&pass["started_at"]).context("invalid start")?;
+        let started = started.timestamp();
+        ensure!(tick.at <= started && started <= now, "start out of order");
+        let end = &pass["ended"];
+        if !end.is_null() {
+            let ended = stamp(&end["at"]).context("invalid end")?.timestamp();
+            ensure!(started <= ended && ended <= now, "end out of order");
+        }
+        let passed = end["result"] == "passed";
+        Ok(Some((pass, passed)))
+    }
+
+    /// The newest pass that counts, if it is newer than the one known, and
+    /// whether any began.
+    pub(super) async fn seen(&self, hub: &dyn Hub, state: &State, now: i64) -> Result<Seen> {
+        let known = state.newest.as_ref().map(|p| p.due);
+        let Ticks { ticks, began } = match hub.doc_get(&ticks_key(&self.schedule)?).await? {
             Some(d) => crate::evidence::decode(hub, d.value).await?,
             None => Ticks::default(),
         };
@@ -155,38 +231,28 @@ impl Job {
             ..Seen::default()
         };
         if self.source == "triage" {
-            let newest = daily(hub, &self.repo)
-                .await?
-                .0
-                .newest
-                .remove(&self.schedule);
-            seen.started = newest.is_some();
-            seen.newest = newest.flatten();
+            let (mut daily, _) = daily(hub, &self.repo).await?;
+            seen.newest = daily.newest.remove(&self.schedule).flatten();
+            // The tick is kept before its pass is saved, so that has to be there.
+            seen.started = seen.newest.is_some()
+                || daily.started.contains(&self.schedule)
+                || match &daily.began {
+                    Some((place, schedule, _)) if *schedule == self.schedule => {
+                        triage::began(hub, &self.repo, *place).await?
+                    }
+                    _ => false,
+                };
             return Ok(seen);
         }
-        let unit = self.unit.as_deref().context("missing daily unit")?;
-        let prefix = format!(
-            "doc.{unit}.pass.{}.{}",
-            token(&self.schedule)?,
-            token(&self.repo)?
-        );
+        ensure!(self.unit.is_some(), "missing daily unit");
+        seen.started = began.contains(&self.producer());
         for tick in ticks.iter().take_while(|t| Some(t.due) > known) {
-            let pass = read(hub, &format!("{prefix}.{}", tick.id)).await?;
-            if pass["repo"] != self.repo || pass["tick"] != tick.id {
+            let Some((pass, passed)) = self.pass(hub, tick, now).await? else {
                 continue;
-            }
-            ensure!(accepts("work-pass.v1", &pass), "invalid daily result");
-            let time = |v: &Value| Some(stamp(v)?.timestamp());
-            let started = time(&pass["started_at"]).context("invalid start")?;
-            ensure!(tick.at <= started && started <= now, "start out of order");
+            };
             seen.started = true;
-            let end = &pass["ended"];
-            if end.is_null() {
-                continue;
-            }
-            let ended = time(&end["at"]).context("invalid end")?;
-            ensure!(started <= ended && ended <= now, "end out of order");
-            if end["result"] == "passed" {
+            if passed {
+                let end = &pass["ended"];
                 seen.newest = Some(Pass {
                     due: tick.due,
                     started_at: serde_json::from_value(pass["started_at"].clone())?,

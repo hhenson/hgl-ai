@@ -3,14 +3,14 @@
 use crate::{
     Binding, Candidate, LandingSettings, Task, Worker,
     events::commit,
-    evt::{At, Origin, in_order},
+    evt::{At, Origin, in_order, ranks},
     redact::{bound, line, single_line},
     review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt},
     review_judge::{possible, takes},
     tuning::Tuning,
     worker::valid_family as family,
 };
-use hgl_ai_kit::{Hub, Message, Seat, hub};
+use hgl_ai_kit::{Hub, Message, Place, Seat, Time, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -22,6 +22,10 @@ pub(crate) struct Proofs {
     requests: BTreeMap<u64, Request>,
     #[serde(default)]
     observed: BTreeMap<String, EffortHistory>,
+    // Each role and binding number for which a bound event did not state the
+    // effort of the bridge's document. No later event or binding ends it.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    contradicted: BTreeSet<(String, u64)>,
     conflict: bool,
     // Contradictory reviewer answers block the review stage for their PR
     // and head, on every visit, but leave an independent architect signoff
@@ -32,9 +36,19 @@ pub(crate) struct Proofs {
     // answer names the NOTE, so no copy of that answer can precede this place.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     request_at: BTreeMap<u64, u64>,
-    // EVT history read for this task, by the place each read starts after.
+    // The EVT of each of these places.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    request_in: BTreeMap<u64, Origin>,
+    // EVT history read for this task, as an earlier version saved it: by the
+    // place each read starts after, and with no EVT.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     history: BTreeMap<u64, Read>,
+    // The same, each of one EVT.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reads: Vec<Stretch>,
+    // Each EVT that the task is known to have had an event in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    evts: Vec<Origin>,
     // Unproved proofs already reported.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     reported: BTreeSet<String>,
@@ -98,7 +112,8 @@ impl Withheld {
         Some((task, said))
     }
 
-    fn at(&self) -> At {
+    /// Its EVT place.
+    pub fn at(&self) -> At {
         At {
             seq: self.seq,
             origin: self.origin,
@@ -144,11 +159,6 @@ impl Withheld {
         Some((&self.repo, self.pr?))
     }
 
-    /// Its EVT place.
-    pub fn place(&self) -> u64 {
-        self.seq
-    }
-
     pub fn seat(&self) -> &str {
         &self.seat
     }
@@ -158,9 +168,16 @@ impl Withheld {
         &self.text
     }
 
+    pub fn named(&self) -> Named {
+        // The same words can be against another head.
+        let whole = json!([self.repo, self.pr, self.head, self.seat, self.text]);
+        Named::new(self.at(), &whole)
+    }
+
     pub fn objection(&self) -> Objection {
         Objection {
             seq: self.seq,
+            named: self.named(),
             reviewer: self.seat.clone(),
             role: ARCHITECT.into(),
             model: String::new(),
@@ -178,12 +195,31 @@ struct Read {
     gap: Option<u64>,
 }
 
+/// What was read of one EVT after `from`.
+#[derive(Debug, Serialize, Deserialize)]
+struct Stretch {
+    from: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<Origin>,
+    #[serde(flatten)]
+    read: Read,
+}
+
+/// Whether both are known to be of one EVT. Two of which nothing tells are not.
+fn one_evt(a: Option<Origin>, b: Option<Origin>) -> bool {
+    a.zip(b).is_some_and(|(a, b)| a.same_evt(&b))
+}
+
 /// The history that a proof after its sender's cutoff still needs. An
 /// earlier copy of its original would be in `(from, cutoff]`: after the
 /// trigger of the request it answers, or anywhere for a proof without one.
+/// If the request is of an EVT before the proof's, that is so in the one, and
+/// anywhere in the other and in each that is known to have been between.
 pub(crate) struct Unproved {
     pub id: String,
     pub seq: u64,
+    /// The EVT to read. Nothing can be read of one that is not known.
+    pub evt: Option<Origin>,
     pub from: u64,
     pub read: u64,
     pub cutoff: u64,
@@ -193,8 +229,24 @@ pub(crate) struct Unproved {
 #[derive(Default, Debug, Serialize, Deserialize)]
 struct EffortHistory {
     at: u64,
+    /// The number of the binding that the event at `at` is of. None for one
+    /// that ends a life, and in a row from before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    number: Option<u64>,
+    /// The EVT that `at` is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<Origin>,
     available: bool,
     evidence: Option<SeatEffort>,
+}
+
+impl EffortHistory {
+    fn at(&self) -> At {
+        At {
+            seq: self.at,
+            origin: self.origin,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -211,8 +263,20 @@ struct Request {
     /// The Ready that it rests on. #2946 kept the place its visit started
     /// after, which `Visit::holds` reads the same way.
     visit: u64,
+    /// The EVT that `visit` is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<Origin>,
     worker: Worker,
     binding: Binding,
+}
+
+impl Request {
+    fn visit(&self) -> At {
+        At {
+            seq: self.visit,
+            origin: self.origin,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -299,6 +363,30 @@ fn identity(m: &Message, t: &Task, signoff: bool) -> Result<Seat, &'static str> 
     })
 }
 
+/// A finding or an objection, as a send-back or a dispute saves it. Where two EVTs
+/// have gone, the place does not tell theirs apart, so its content does.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Named {
+    pub at: At,
+    /// Empty where an earlier version left more than one that it can be. Then it is
+    /// none of them.
+    #[serde(default)]
+    what: String,
+}
+
+impl Named {
+    fn new(at: At, whole: &Value) -> Self {
+        Self {
+            at,
+            what: format!("{:x}", Sha256::digest(whole.to_string())),
+        }
+    }
+
+    pub fn is(&self, other: &Self) -> bool {
+        !self.what.is_empty() && self.what == other.what && self.at.is(&other.at)
+    }
+}
+
 /// What a send-back tells its author about one review, or about an architect's
 /// objection.
 pub(crate) struct Objection {
@@ -309,12 +397,33 @@ pub(crate) struct Objection {
     /// Empty for an architect's objection, which names none.
     pub model: String,
     pub summary: String,
+    pub named: Named,
+}
+
+impl Objection {
+    pub fn at(&self) -> At {
+        self.named.at
+    }
 }
 
 impl Seen {
+    pub fn named(&self) -> Named {
+        if !self.original.is_empty() {
+            return Named {
+                at: self.at(),
+                what: self.original.clone(),
+            };
+        }
+        // A very old row has no digest of the whole, and its evidence can be cut.
+        let said = json!([self.model, self.verdict, self.evidence]);
+        let whole = json!([self.reviewer, self.request, self.pr, self.head, said]);
+        Named::new(self.at(), &whole)
+    }
+
     pub fn objection(&self, model_bytes: usize) -> Objection {
         Objection {
             seq: self.seq,
+            named: self.named(),
             reviewer: self
                 .reviewer
                 .as_ref()
@@ -327,11 +436,7 @@ impl Seen {
     }
 
     /// Its EVT place.
-    pub fn place(&self) -> u64 {
-        self.seq
-    }
-
-    fn at(&self) -> At {
+    pub fn at(&self) -> At {
         At {
             seq: self.seq,
             origin: self.origin,
@@ -379,7 +484,7 @@ impl Seen {
     }
 
     fn same_original(&self, other: &Seen) -> bool {
-        !self.original.is_empty() && self.original == other.original && self.seq < other.seq
+        !self.original.is_empty() && self.original == other.original && other.at().newer(&self.at())
     }
 
     // The bridge resolves a tier from its host configuration. Check the
@@ -517,9 +622,9 @@ pub(crate) struct Checked<'a> {
     /// matched rule takes answers it.
     pub open_finding: Option<u64>,
     /// The newest place of a credited receipt or signoff at this head.
-    pub evidence: u64,
-    /// The newest of those places, across an EVT that was remade.
     pub newest: At,
+    /// The receipts of this PR that an own request asked for, at any head,
+    /// oldest first.
     past: Vec<&'a Seen>,
     /// The receipts whose reviewer's family may review this change.
     credit: Vec<&'a Seen>,
@@ -528,8 +633,18 @@ pub(crate) struct Checked<'a> {
 
 impl Proofs {
     /// Find the EVT of each answer and objection that an earlier version saved
-    /// without it.
-    pub async fn date(&mut self, hub: &dyn Hub, task: &Task) -> anyhow::Result<()> {
+    /// without it, and of the Ready that each request rests on.
+    pub async fn date(
+        &mut self,
+        hub: &dyn Hub,
+        task: &Task,
+        history: &crate::review::History,
+        saved: Option<Time>,
+    ) -> anyhow::Result<()> {
+        self.date_reads(hub, saved).await?;
+        for r in self.requests.values_mut().filter(|r| r.origin.is_none()) {
+            r.origin = history.ready_origin(hub, &r.head, r.visit).await?;
+        }
         for (id, s) in &mut self.seen {
             if s.origin.is_none() {
                 let same = |m: &Message| match crate::events::fact(m) {
@@ -543,6 +658,70 @@ impl Proofs {
         for (id, o) in &mut self.withheld {
             o.date(hub, id, Some(task)).await?;
         }
+        for (role, seen) in &mut self.observed {
+            if seen.at > 0 && seen.origin.is_none() {
+                let left = Origin::left(hub, seen.at, saved).await?;
+                let (worker, available) = (task.worker(role), seen.available);
+                // Only a statement of its binding makes a worker available. One that
+                // does not fit the binding leaves it unavailable.
+                let same = |m: &Message| match crate::events::fact(m) {
+                    Ok(crate::events::Fact::Seat(w)) => {
+                        w == worker && (!available || m.body["state"] == "bound")
+                    }
+                    _ => false,
+                };
+                seen.origin = Some(match left {
+                    Some(gone) => gone,
+                    None => Origin::of_place(hub, &["evt.bridge.seat"], seen.at, same).await?,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the task is known to have had an event in this EVT.
+    pub fn noted(&self, evt: &Origin) -> bool {
+        self.evts.iter().any(|old| old.same_evt(evt))
+    }
+
+    /// Whether none is kept, as in a row of an earlier version.
+    pub fn none_noted(&self) -> bool {
+        self.evts.is_empty()
+    }
+
+    /// Keep that the task had an event in this EVT. True if that is new.
+    pub fn note(&mut self, evt: Option<Origin>) -> bool {
+        let new = evt.filter(|evt| evt.same_evt(evt) && !self.noted(evt));
+        self.evts.extend(new);
+        new.is_some()
+    }
+
+    /// Find the EVT of each request's trigger. A history read that names no EVT
+    /// proves nothing, so today's is read again.
+    async fn date_reads(&mut self, hub: &dyn Hub, saved: Option<Time>) -> anyhow::Result<()> {
+        for (&note, &at) in &self.request_at {
+            if self.request_in.contains_key(&note) {
+                continue;
+            }
+            let found = match Origin::left(hub, at, saved).await? {
+                Some(gone) => Some(gone),
+                // The note went out right after its trigger.
+                None => {
+                    let today = Origin::today(hub).await?;
+                    let sent = hub.read_at(&Place::new(hub::NOTES, note)).await?;
+                    let sent = sent.and_then(|m| m.accepted_at());
+                    match sent {
+                        Some(at) if today.since(at) => Some(today),
+                        sent => sent.map(|_| Origin::GONE),
+                    }
+                }
+            };
+            if let Some(origin) = found {
+                self.request_in.insert(note, origin);
+            }
+        }
+        self.history.clear();
+        self.reads.retain(|r| r.origin.is_some());
         Ok(())
     }
 
@@ -553,14 +732,72 @@ impl Proofs {
 
     /// The newest objection of an architect at this head after that EVT place,
     /// whether or not a later signoff answers it.
-    pub fn withheld(&self, pr: u64, head: &str, after: u64) -> Option<&Withheld> {
-        let here = |o: &&Withheld| o.head == head && o.seq > after && o.pr.is_none_or(|n| n == pr);
+    pub fn withheld(&self, pr: u64, head: &str, after: At) -> Option<&Withheld> {
+        let here =
+            |o: &&Withheld| o.head == head && o.at().newer(&after) && o.pr.is_none_or(|n| n == pr);
         let all = self.withheld.values().filter(here);
         all.reduce(|a, b| if a.at().newer(&b.at()) { a } else { b })
     }
 
+    /// What this role said against the head at a place that an earlier version saved
+    /// alone. Those have to be dated first. If two EVTs each have such a word there,
+    /// or none is known, it is none of them.
+    pub fn said(&self, pr: u64, head: &str, role: &str, seq: u64) -> Named {
+        let mut found: Vec<_> = if role == ARCHITECT {
+            let held = self.withheld.values();
+            held.filter(|o| o.seq == seq && o.head == head)
+                .map(Withheld::named)
+                .collect()
+        } else {
+            let seen = self.seen.values();
+            seen.filter(|s| s.seq == seq && s.pr == pr && s.head == head)
+                .filter(|s| s.role() == Some(role))
+                .map(Seen::named)
+                .collect()
+        };
+        match found.pop() {
+            Some(one) if found.is_empty() => one,
+            _ => Named {
+                at: At {
+                    seq,
+                    origin: Some(Origin::GONE),
+                },
+                what: String::new(),
+            },
+        }
+    }
+
+    /// The findings at this head that a send-back's note names. One
+    /// whose heading fits another as well is not taken to be named.
+    pub fn named_in(&self, note: &str, pr: u64, head: &str) -> Vec<Named> {
+        // A quoted line begins with its mark, so none can pass for a heading.
+        let named = |s: &&Seen| {
+            let Some(seat) = &s.reviewer else {
+                return false;
+            };
+            let start = format!("Findings from {} (", seat.written());
+            let end = format!("), receipt at EVT {}:", s.seq);
+            let mut models = note.lines().filter_map(|l| {
+                let rest = l.strip_prefix(&start)?;
+                rest.strip_suffix(&end)
+            });
+            models.any(|model| single_line(&s.model, model.len()) == model)
+        };
+        let all = self.seen.values();
+        let found: Vec<_> = all
+            .filter(|s| s.pr == pr && s.head == head && s.verdict == "findings")
+            .filter(named)
+            .collect();
+        let one = found.iter().filter(|s| {
+            let alike = |o: &&&Seen| o.seq == s.seq && o.reviewer == s.reviewer;
+            found.iter().filter(alike).count() == 1
+        });
+        one.map(|s| s.named()).collect()
+    }
+
     /// Keep `evidence_bytes` of the evidence for a later round.
     pub fn record(&mut self, id: &str, mut seen: Seen, evidence_bytes: usize) {
+        self.note(seen.origin);
         seen.evidence = bound(seen.evidence, evidence_bytes);
         if let Some(old) = self.seen.get_mut(id) {
             let mut copy = seen;
@@ -600,22 +837,54 @@ impl Proofs {
             .any(|s| s.seq <= cutoff && s.same_original(seen))
     }
 
+    /// The EVT place that triggered this request NOTE.
+    fn request_place(&self, note: u64) -> Option<At> {
+        let seq = *self.request_at.get(&note)?;
+        Some(At::of(seq, self.request_in.get(&note).copied()))
+    }
+
     fn needs(&self, id: &str, s: &Seen, settings: &LandingSettings) -> Option<Unproved> {
         let cutoff = s.revoked_before(settings)?;
-        let from = s
-            .request
-            .or(s.signoff_request)
-            .and_then(|q| self.request_at.get(&q).copied())
-            .unwrap_or(0);
-        let done = self.history.get(&from);
-        let read = done.map_or(from, |r| r.through);
-        (read < cutoff && !self.has_earlier(s, cutoff)).then(|| Unproved {
-            id: id.to_owned(),
-            seq: s.seq,
-            from,
-            read,
-            cutoff,
-            gap: done.and_then(|r| r.gap),
+        if self.has_earlier(s, cutoff) {
+            return None;
+        }
+        let asked = s.request.or(s.signoff_request);
+        let asked = asked.and_then(|q| self.request_place(q));
+        let mut parts = Vec::new();
+        match asked {
+            Some(at) if one_evt(at.origin, s.origin) => parts.push((at.seq, s.origin)),
+            _ => {
+                // Its own can still be read, and hold more than this proof needs.
+                // What is missing of another must not keep that from being read.
+                parts.push((0, s.origin));
+                let since = asked.and_then(|at| at.origin);
+                let between = self.evts.iter().filter(|evt| {
+                    s.origin.is_some_and(|own| own.remade_since(evt))
+                        && since.is_none_or(|since| evt.remade_since(&since))
+                });
+                parts.extend(between.map(|evt| (0, Some(*evt))));
+                // One of which no EVT is known leaves a gap that nothing fills.
+                parts.extend(asked.map(|at| (at.seq, at.origin)));
+            }
+        }
+        parts.into_iter().find_map(|(from, evt)| {
+            let mut all = self.reads.iter();
+            let done = all.find(|r| r.from == from && one_evt(r.origin, evt));
+            let read = done.map_or(from, |r| r.read.through);
+            let gap = if one_evt(evt, evt) {
+                done.and_then(|r| r.read.gap)
+            } else {
+                Some(from + 1)
+            };
+            (read < cutoff).then(|| Unproved {
+                id: id.to_owned(),
+                seq: s.seq,
+                evt,
+                from,
+                read,
+                cutoff,
+                gap,
+            })
         })
     }
 
@@ -627,11 +896,11 @@ impl Proofs {
             .collect()
     }
 
-    /// Fold the proofs found by reading on from `from` through `through`,
-    /// or up to the first place that could not be read.
+    /// Fold the proofs found by reading this EVT on from `from` through
+    /// `through`, or up to the first place that could not be read.
     pub fn folded(
         &mut self,
-        from: u64,
+        (from, origin): (u64, Option<Origin>),
         through: u64,
         gap: Option<u64>,
         found: Vec<(String, Seen)>,
@@ -641,7 +910,13 @@ impl Proofs {
             self.record(&id, seen, evidence_bytes);
         }
         let through = gap.map_or(through, |at| at - 1);
-        self.history.insert(from, Read { through, gap });
+        self.reads
+            .retain(|r| r.from != from || !one_evt(r.origin, origin));
+        self.reads.push(Stretch {
+            from,
+            origin,
+            read: Read { through, gap },
+        });
     }
 
     /// Whether this proof has not been reported before.
@@ -658,31 +933,43 @@ impl Proofs {
     }
 
     /// A request NOTE went out, triggered by this EVT place.
-    pub fn requested(&mut self, seq: u64, trigger: u64) {
-        let at = self.request_at.entry(seq).or_insert(trigger);
-        *at = (*at).min(trigger);
+    pub fn requested(&mut self, seq: u64, trigger: At) {
+        self.note(trigger.origin);
+        let old = self.request_place(seq);
+        if old.is_some_and(|old| !old.newer(&trigger)) {
+            return;
+        }
+        self.request_at.insert(seq, trigger.seq);
+        match trigger.origin {
+            Some(origin) => self.request_in.insert(seq, origin),
+            None => self.request_in.remove(&seq),
+        };
     }
 
     pub fn sent(
         &mut self,
         seq: u64,
-        trigger: u64,
+        trigger: At,
         head: &str,
-        visit: u64,
+        visit: At,
         worker: &Worker,
         binding: &Binding,
     ) {
         self.requested(seq, trigger);
         let r = Request {
-            visit,
+            visit: visit.seq,
+            origin: visit.origin,
             head: head.into(),
             worker: worker.clone(),
             binding: binding.clone(),
         };
-        self.conflict |= self
-            .requests
-            .insert(seq, r.clone())
-            .is_some_and(|old| old != r);
+        // What is known of its EVT can differ. That is no other request.
+        let old = self.requests.insert(seq, r.clone());
+        let old = old.map(|old| Request {
+            origin: r.origin,
+            ..old
+        });
+        self.conflict |= old.is_some_and(|old| old != r);
     }
 
     /// The NOTE place of the newest review request that went out, or 0.
@@ -729,9 +1016,22 @@ impl Proofs {
         }
     }
 
-    pub fn seat(&mut self, m: &Message, worker: &Worker, history: Option<&crate::History>) {
+    pub fn seat(&mut self, m: &Message, at: At, worker: &Worker, history: Option<&crate::History>) {
         // A proposed number cannot become evidence later when a bind writes.
         let v = &m.body;
+        // Also of a binding that another has followed: a receipt of its turns
+        // can still come.
+        if v["state"] == "bound"
+            && v["role"] == "reviewer"
+            && let Some(b) = v["binding"]["number"]
+                .as_u64()
+                .and_then(|n| history?.written.get(&n))
+            && v["host"] == b.host
+            && m.env.sender.strip_prefix("bridge.") == Some(&b.host)
+            && v["effort"].as_str() != b.effort.as_deref()
+        {
+            self.contradicted.insert((worker.role.clone(), b.number));
+        }
         // Activity does not change a binding. A release is for one
         // particular copy, often the predecessor on another host.
         let current = history.and_then(|h| h.current.as_ref());
@@ -752,6 +1052,9 @@ impl Proofs {
         }
         let observation = history.and_then(|history| {
             let b = history.current.as_ref()?;
+            // The event states the effort beside its binding, not in it.
+            let mut stated = serde_json::from_value::<Binding>(v["binding"].clone()).ok()?;
+            stated.effort = stated.effort.or_else(|| b.effort.clone());
             if history.cleared
                 || history.observed != Some(b.number)
                 || v["state"] != "bound"
@@ -761,10 +1064,7 @@ impl Proofs {
                 || v["host"] != b.host
                 || v["account"] != json!(b.account)
                 || v["model"] != json!(b.model)
-                || serde_json::from_value::<Binding>(v["binding"].clone())
-                    .ok()
-                    .as_ref()
-                    != Some(b)
+                || stated != *b
             {
                 return None;
             }
@@ -774,7 +1074,7 @@ impl Proofs {
                 binding: b.clone(),
                 family: family.into(),
                 effort: effort.into(),
-                conflict: false,
+                conflict: b.effort.as_deref() != Some(effort),
             })
         });
         let record = self.observed.entry(worker.role.clone()).or_default();
@@ -784,10 +1084,13 @@ impl Proofs {
             && let Some(new) = &observation
             && old.binding == new.binding
         {
-            old.conflict |= old.effort != new.effort || old.family != new.family;
+            old.conflict |= new.conflict || old.effort != new.effort || old.family != new.family;
         }
-        if record.at < m.place.seq {
-            record.at = m.place.seq;
+        if at.newer(&record.at()) {
+            (record.at, record.origin) = (at.seq, at.origin);
+            record.number = v["binding"]["number"]
+                .as_u64()
+                .filter(|_| v["state"] != "cleared");
             record.available = observation.is_some();
             if let Some(new) = observation
                 && record
@@ -800,6 +1103,29 @@ impl Proofs {
         }
     }
 
+    /// The effort of this binding by the bridge's document, unless an event of
+    /// the bridge said otherwise.
+    fn bound_effort<'a>(&self, w: &Worker, b: &'a Binding) -> Option<&'a String> {
+        let contradicted = self.contradicted.contains(&(w.role.clone(), b.number))
+            || self
+                .observed
+                .get(&w.role)
+                .and_then(|r| r.evidence.as_ref())
+                .is_some_and(|e| e.binding == *b && e.conflict);
+        b.effort.as_ref().filter(|_| !contradicted)
+    }
+
+    /// Whether this binding is in force and not released, at an effort that the
+    /// bridge acknowledged.
+    pub fn holds(&self, w: &Worker, b: &Binding, snapshot: &crate::Snapshot) -> bool {
+        self.bound_effort(w, b).is_some()
+            && snapshot.workers.get(w).is_some_and(|h| {
+                !h.cleared && h.observed == Some(b.number) && h.current.as_ref() == Some(b)
+            })
+    }
+
+    /// The effort that the bridge acknowledged for the binding in force. Its
+    /// document has it, and its seat event has to agree once that is here.
     pub fn effort(
         &self,
         w: &Worker,
@@ -807,19 +1133,35 @@ impl Proofs {
         family: &str,
         snapshot: &crate::Snapshot,
     ) -> Fact<String> {
-        if let Some(record) = self.observed.get(&w.role)
-            && record.available
-            && let Some(e) = &record.evidence
-            && !e.conflict
-            && &e.binding == b
-            && e.family == family
-            && snapshot.workers.get(w).is_some_and(|h| {
-                !h.cleared && h.observed == Some(b.number) && h.current.as_ref() == Some(b)
-            })
-        {
-            Fact::Known(e.effort.clone())
+        let stated = self.observed.get(&w.role).filter(|r| {
+            r.number == Some(b.number) || r.evidence.as_ref().is_some_and(|e| e.binding == *b)
+        });
+        let agrees = stated.is_none_or(|r| {
+            r.available
+                && r.evidence.as_ref().is_some_and(|e| {
+                    e.binding == *b && e.family == family && Some(&e.effort) == b.effort.as_ref()
+                })
+        });
+        self.bound_effort(w, b)
+            .filter(|_| agrees && self.holds(w, b, snapshot))
+            .map_or_else(
+                || Fact::Unknown("no matching current bridge seat effort".into()),
+                |effort| Fact::Known(effort.clone()),
+            )
+    }
+
+    /// The effort that a receipt states, where the binding that its request was
+    /// sent to ran at that same effort.
+    fn receipt_effort(&self, s: &Seen) -> Fact<String> {
+        let Some(stated) = &s.effort else {
+            return Fact::Unknown("not recorded".into());
+        };
+        let request = s.request.and_then(|q| self.requests.get(&q));
+        let bound = request.and_then(|r| self.bound_effort(&r.worker, &r.binding));
+        if bound == Some(stated) {
+            Fact::Known(stated.clone())
         } else {
-            Fact::Unknown("no matching current bridge seat effort".into())
+            Fact::Unknown(format!("the receipt's {stated} is not that of its binding"))
         }
     }
 
@@ -865,10 +1207,7 @@ impl Proofs {
             seat,
             family: s.family.clone(),
             model: s.model.clone(),
-            effort: s
-                .effort
-                .clone()
-                .map_or_else(|| Fact::Unknown("not recorded".into()), Fact::Known),
+            effort: self.receipt_effort(s),
             runtime: Fact::Unknown("not recorded by receipt".into()),
             verdict: s.verdict.clone(),
             // A later writing turn revokes stage credit, while the
@@ -901,7 +1240,7 @@ impl Proofs {
             // Without its history this could be a copy of a revoked original.
             // It earns no credit, but a finding still ends earlier credit.
             let needs = self.needs(id, s, settings);
-            let here = s.head == c.head && s.seq > after;
+            let here = s.head == c.head && s.at().newer(&after);
             let unproved = needs.is_some();
             if unproved && s.verdict != "findings" {
                 signoff_unproved |= here && s.signoff() && needs.is_some_and(|u| u.gap.is_some());
@@ -974,7 +1313,7 @@ impl Proofs {
                 continue;
             }
             past.push(s);
-            if !here || !visit.as_ref().is_some_and(|v| v.holds(request.visit)) {
+            if !here || !visit.as_ref().is_some_and(|v| v.holds(request.visit())) {
                 continue;
             }
             if s.verdict == "findings" {
@@ -983,11 +1322,7 @@ impl Proofs {
             newest = newest.or_newer(s.at());
             given.push((receipt(s, key, Carry::Exact), s));
         }
-        let evidence = given.iter().map(|(r, _)| r.seq).max().unwrap_or(0);
-        // They are in the order of their EVT, which tells what is newest. The
-        // judge knows no EVT, so it gets the highest place of them all.
-        let highest = |found: &[At]| found.iter().map(|at| at.seq).max();
-        let mut last_finding = highest(&findings);
+        // They are in the order of their EVT, which tells what is newest.
         let found_here = findings.last().copied();
         let mut found_before = None;
         if let Some(after) = carry
@@ -996,7 +1331,6 @@ impl Proofs {
             && !self.review_conflicts.contains(&(c.pr, old.head.clone()))
         {
             found_before = earlier_findings.last().copied();
-            last_finding = last_finding.max(highest(&earlier_findings));
             for s in past
                 .iter()
                 .filter(|s| s.head == old.head && s.at().newer(&after))
@@ -1006,6 +1340,21 @@ impl Proofs {
             }
             given = in_order(given, |(_, s)| s.at());
         }
+        // The judge knows no EVT, so it gets numbers that have the same order.
+        let last_finding = match (found_here, found_before) {
+            (Some(here), Some(before)) => Some(here.or_newer(before)),
+            (here, before) => here.or(before),
+        };
+        let numbers = ranks(given.iter().map(|(_, s)| s.at()).chain(last_finding));
+        let number = |at: At| {
+            let mut all = numbers.iter();
+            all.find(|(n, _)| n.is(&at))
+                .map_or(at.seq, |(_, rank)| *rank)
+        };
+        for (receipt, s) in &mut given {
+            receipt.seq = number(s.at());
+        }
+        let last_finding = last_finding.map(number);
         let (receipts, sources): (Vec<_>, Vec<_>) = given.into_iter().unzip();
         let withheld = self.withheld(c.pr, &c.head, after);
         let withheld = withheld.filter(|o| o.at().newer(&signed_at));
@@ -1064,7 +1413,6 @@ impl Proofs {
             signoff_unproved,
             objections,
             open_finding,
-            evidence: evidence.max(signed_at.seq),
             newest,
             conflict: conflict || self.review_conflicts.contains(&(c.pr, c.head.clone())),
             past,
@@ -1096,12 +1444,13 @@ impl Checked<'_> {
         Some(newest.main.clone())
     }
 
-    /// The EVT places of the receipts whose request is at or before this NOTE
-    /// place, or not known.
+    /// The receipts whose request is at or before this NOTE place, or not known,
+    /// by the number that each has for the judge.
     pub fn requested_through(&self, through: u64) -> BTreeSet<u64> {
-        let past = self.past.iter();
-        past.filter(|s| s.request.is_none_or(|q| q <= through))
-            .map(|s| s.seq)
+        let given = self.receipts.iter().zip(&self.sources);
+        given
+            .filter(|(_, s)| s.request.is_none_or(|q| q <= through))
+            .map(|(r, _)| r.seq)
             .collect()
     }
 
@@ -1114,23 +1463,19 @@ impl Checked<'_> {
             .max()
     }
 
-    /// The keys of the reviewers with a receipt on this PR, at any head.
-    pub fn reviewers(&self) -> BTreeSet<String> {
-        let seats = self.past.iter().filter_map(|s| s.reviewer.as_ref());
-        seats.filter_map(|seat| seat.key().ok()).collect()
-    }
-
     /// Whether this reviewer has a receipt of this visit after that EVT place.
-    pub fn answered_after(&self, reviewer: &Seat, at: u64) -> bool {
+    pub fn answered_after(&self, reviewer: &Seat, at: At) -> bool {
         let key = reviewer.key().ok();
-        self.receipts
-            .iter()
-            .any(|r| r.carry == Carry::Exact && r.seq > at && Some(&r.seat) == key.as_ref())
+        let mut given = self.receipts.iter().zip(&self.sources);
+        given.any(|(r, s)| {
+            r.carry == Carry::Exact && s.at().newer(&at) && Some(&r.seat) == key.as_ref()
+        })
     }
 
     /// Whether this reviewer gave one of these findings under this binding.
-    pub fn found_by(&self, reviewer: &Seat, b: &Binding, findings: &BTreeSet<u64>) -> bool {
-        let mut mine = self.past.iter().filter(|s| findings.contains(&s.seq));
+    pub fn found_by(&self, reviewer: &Seat, b: &Binding, findings: &[Named]) -> bool {
+        let named = |s: &&&Seen| findings.iter().any(|f| f.is(&s.named()));
+        let mut mine = self.past.iter().filter(named);
         mine.any(|s| {
             let request = s.request.and_then(|q| self.requests.get(&q));
             s.reviewer.as_ref() == Some(reviewer) && request.is_some_and(|r| &r.binding == b)
@@ -1144,7 +1489,7 @@ impl Checked<'_> {
         reviewer: &Seat,
         c: &Candidate,
         task: &Task,
-        findings: &BTreeSet<u64>,
+        findings: &[Named],
     ) -> Value {
         let mine = self
             .past
@@ -1152,22 +1497,22 @@ impl Checked<'_> {
             .filter(|s| s.reviewer.as_ref() == Some(reviewer));
         let heads: BTreeSet<_> = mine.clone().map(|s| &s.head).collect();
         let disputed: Vec<_> = mine
-            .filter(|s| s.head == c.head && findings.contains(&s.seq))
+            .filter(|s| s.head == c.head && findings.iter().any(|f| f.is(&s.named())))
             .copied()
             .collect();
-        match disputed.iter().max_by_key(|s| s.seq) {
+        match disputed.last() {
             Some(latest) => round(heads.len() + 1, latest, disputed.clone(), c, task),
             None => json!({"round":1}),
         }
     }
 
     pub fn stamp(&self, reviewer: &Seat, c: &Candidate, task: &Task) -> Value {
-        let mine = self
+        let mut mine = self
             .past
             .iter()
             .filter(|s| s.reviewer.as_ref() == Some(reviewer) && s.head != c.head);
         let heads: BTreeSet<_> = mine.clone().map(|s| &s.head).collect();
-        let Some(latest) = mine.max_by_key(|s| s.seq) else {
+        let Some(latest) = mine.next_back() else {
             return json!({"round":1});
         };
         let found = self.past.iter().copied();
@@ -1176,9 +1521,8 @@ impl Checked<'_> {
     }
 }
 
-/// A round after the first, with the findings that it is to check.
-fn round(n: usize, latest: &Seen, mut findings: Vec<&Seen>, c: &Candidate, task: &Task) -> Value {
-    findings.sort_by_key(|s| s.seq);
+/// A round after the first, with the findings that it is to check, oldest first.
+fn round(n: usize, latest: &Seen, findings: Vec<&Seen>, c: &Candidate, task: &Task) -> Value {
     let findings: Vec<_> = findings
         .iter()
         .take(6) // note.review.v2 holds at most six.
@@ -1188,4 +1532,87 @@ fn round(n: usize, latest: &Seen, mut findings: Vec<&Seen>, c: &Candidate, task:
         })
         .collect();
     json!({"round":n,"earlier":latest.head,"earlier_scope":[latest.main,latest.base],"findings":findings})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEAD: &str = "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f";
+
+    fn finding(role: &str, origin: Origin) -> Seen {
+        let seat = json!({"kind":"worker","role":role,"repo":"demo","issue":12});
+        serde_json::from_value(
+            json!({"seq":53,"origin":origin,"sender":"bridge.host-b","pr":40,
+            "head":HEAD,"main":HEAD,"reviewer":seat,"original":role,"model":"model-a",
+            "family":"one","verdict":"findings","evidence":"P2"}),
+        )
+        .unwrap()
+    }
+
+    /// What an earlier version folded before it was replaced, at one place.
+    #[test]
+    fn a_note_tells_only_the_finding_that_its_heading_fits() {
+        let today = Origin::of(hgl_ai_kit::Time::UNIX_EPOCH);
+        let old = finding("review", Origin::GONE);
+        let seat = old.reviewer.as_ref().unwrap().written();
+        let note =
+            format!("Sendback\n\nFindings from {seat} (model-a), receipt at EVT 53:\n\n> P2\n");
+        let mut proofs = Proofs::default();
+        proofs.seen.insert("old".into(), old.clone());
+        assert_eq!(proofs.named_in(&note, 40, HEAD), [old.named()]);
+        let quoted = format!("> {}", note.lines().nth(2).unwrap());
+        assert!(proofs.named_in(&quoted, 40, HEAD).is_empty());
+
+        // Another reviewer's is not told, also if both EVTs have gone.
+        for origin in [today, Origin::GONE] {
+            let other = finding("review-final", origin);
+            proofs.seen.insert("other".into(), other.clone());
+            assert_eq!(proofs.named_in(&note, 40, HEAD), [old.named()]);
+            assert!(!old.named().is(&other.named()));
+            assert_eq!(proofs.said(40, HEAD, "review", 53), old.named());
+            assert_eq!(proofs.said(40, HEAD, "review-final", 53), other.named());
+        }
+
+        // A very old row has no digest, and both can say the same.
+        let bare = |role| {
+            let mut found = finding(role, Origin::GONE);
+            found.original.clear();
+            found
+        };
+        let (first, last) = (bare("review"), bare("review-final"));
+        assert!(first.named().is(&first.named()) && !first.named().is(&last.named()));
+        let asked = |request| Seen {
+            request: Some(request),
+            ..first.clone()
+        };
+        assert!(!asked(7).named().is(&asked(9).named()));
+
+        // The same reviewer at the same place: which one it was is not known.
+        let mut again = finding("review", Origin::GONE);
+        again.original = "again".into();
+        proofs.seen.insert("again".into(), again.clone());
+        assert!(proofs.named_in(&note, 40, HEAD).is_empty());
+        let unknown = proofs.said(40, HEAD, "review", 53);
+        for one in [&old, &again] {
+            assert!(!unknown.is(&one.named()) && one.named().is(&one.named()));
+        }
+    }
+
+    #[test]
+    fn an_objection_to_one_head_is_none_to_another() {
+        let against = |head: &str| -> Withheld {
+            let origin = Origin::GONE;
+            let said = json!({"seq":53,"origin":origin,"seat":"arch","repo":"demo","pr":40,
+                "head":head,"text":"Withheld."});
+            serde_json::from_value(said).unwrap()
+        };
+        let next = HEAD.replace('0', "1");
+        let (first, second) = (against(HEAD), against(&next));
+        let mut proofs = Proofs::default();
+        proofs.withhold("first", first.clone());
+        proofs.withhold("second", second.clone());
+        let disputed = proofs.said(40, HEAD, ARCHITECT, 53);
+        assert!(disputed.is(&first.named()) && !disputed.is(&second.named()));
+    }
 }

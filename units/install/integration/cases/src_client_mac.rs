@@ -175,6 +175,114 @@ echo confined
         }
     }
 
+    /// The Git that the bootstrap provides: the system's, with a record of each call.
+    struct OwnGit {
+        log: PathBuf,
+    }
+
+    impl OwnGit {
+        fn new(f: &Fixture) -> Result<Self> {
+            let dir = f.home.git_tools()?;
+            let git = dir.join("git");
+            let script = format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.log\"\nPATH={SYSTEM_PATH}\nexec git \"$@\"\n"
+            );
+            put(&git, &script, 0o755)?;
+            // The installer does not retry a program that a sibling test's fork still holds
+            // open for writing. Once it ran, none does.
+            assert!(Command::new(&git).arg("--version").run()?.success());
+            let own = Self {
+                log: dir.join("git.log"),
+            };
+            assert_eq!(own.calls("--version")?.len(), 1);
+            Ok(own)
+        }
+
+        /// The calls since the last time that start with `what`.
+        fn calls(&self, what: &str) -> Result<Vec<String>> {
+            let text = if self.log.try_exists()? {
+                fs::read_to_string(&self.log)?
+            } else {
+                String::new()
+            };
+            fs::write(&self.log, "")?;
+            let calls = text.lines().filter(|line| line.starts_with(what));
+            Ok(calls.map(str::to_owned).collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn fresh_build_account_checks_both_ssh_submodule_redirects() -> Result<()> {
+        both_ssh_redirects(false).await
+    }
+
+    #[tokio::test]
+    async fn stage_and_doctor_ask_the_git_of_the_bootstrap_for_both_redirects() -> Result<()> {
+        both_ssh_redirects(true).await
+    }
+
+    /// With `provided`, each question about a redirect goes to the bootstrap's Git. Without
+    /// it the system's answers.
+    async fn both_ssh_redirects(provided: bool) -> Result<()> {
+        let f = Fixture::new(BUILD_DIRS)?;
+        let own = provided.then(|| OwnGit::new(&f)).transpose()?;
+        let layout = crate::hub::workers(true)?;
+        let all = (f.tools()? + &f.workers(FOUND, "")?).replace(
+            "https://example.invalid/{repo}",
+            "ssh://git@127.0.0.1:1/mirror/{repo}.git",
+        );
+        let path = f
+            .home
+            .path
+            .join(".config/hgl-v3/submodule-redirects.gitconfig");
+        assert!(!path.exists());
+        let reads = [
+            r"config --includes --show-origin -z --get-regexp ^url\..*\.insteadof$".to_owned(),
+            "config --global --includes --path --get-all include.path".to_owned(),
+        ];
+        let add = format!("config --global --add include.path {}", path.display());
+        f.stage(&layout, &all, false)?;
+        if let Some(own) = &own {
+            assert_eq!(own.calls("config ")?, [&reads[..], &[add]].concat());
+        }
+        let text = fs::read_to_string(&path)?;
+        // Again: it asks the same Git and has nothing to add.
+        f.stage(&layout, &all, false)?;
+        if let Some(own) = &own {
+            assert_eq!(own.calls("config ")?, reads);
+        }
+        assert_eq!(fs::read_to_string(&path)?, text);
+        let spec = "https://github.com/hhenson/hgl_spec.git";
+        let core = "https://github.com/hhenson/hgl_core.git";
+        assert!(text.contains("ssh://git@127.0.0.1:1/mirror/hgl_spec.git"));
+        assert!(text.contains("ssh://git@127.0.0.1:1/mirror/hgl_core.git"));
+        let asked = || -> Result<()> {
+            if let Some(own) = &own {
+                let mut calls = own.calls("ls-remote --get-url ")?;
+                calls.sort();
+                let both = [core, spec].map(|url| format!("ls-remote --get-url -- {url}"));
+                assert_eq!(calls, both);
+            }
+            Ok(())
+        };
+        let host = f.home.open()?;
+        let level = |rows: &[Check], source| {
+            rows.iter()
+                .find(|row| row.name == format!("one submodule {source}"))
+                .map(|row| row.level)
+        };
+        let (rows, _) = crate::doctor::run(&host).await?;
+        assert_eq!(level(&rows, spec), Some(hgl_ai_kit::Level::Ok));
+        assert_eq!(level(&rows, core), Some(hgl_ai_kit::Level::Ok));
+        asked()?;
+
+        fs::write(&path, text.replace(&format!("\tinsteadOf = {core}\n"), ""))?;
+        let (rows, _) = crate::doctor::run(&host).await?;
+        assert_eq!(level(&rows, spec), Some(hgl_ai_kit::Level::Ok));
+        assert_eq!(level(&rows, core), Some(hgl_ai_kit::Level::Fail));
+        asked()
+    }
+
     #[test]
     fn both_workers_are_staged_in_the_bootstrap_home_and_find_their_tools() -> Result<()> {
         let f = Fixture::new(BUILD_DIRS)?;

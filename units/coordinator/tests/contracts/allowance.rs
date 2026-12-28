@@ -392,6 +392,38 @@ async fn logins_that_are_signed_out_get_no_worker_until_they_are_signed_in() {
 }
 
 #[tokio::test]
+async fn a_newer_observation_does_not_consume_an_interrupted_sign_in() {
+    let (p, unit, ctx, m) = setup().await;
+    roomy(&p, 1).await;
+    revise(&p, "rules", "doc.rules.rules", |rules| {
+        rules["mix"][0]["models"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        rules["mix"][0]["models"][0]["accounts"] = json!(["claude-a"]);
+    })
+    .await;
+    let signed_out = read_login(10, "host-a", "claude-a", false);
+    assert_eq!(dispatch().handle(&ctx, &signed_out).await, Handled::Done);
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    let answering = p.answer_requests(&unit).await;
+
+    let signed_in = read_login(20, "host-a", "claude-a", true);
+    p.hub.cut("doc.coordinator.pool", 0);
+    assert!(matches!(
+        dispatch().handle(&ctx, &signed_in).await,
+        Handled::Stuck(_)
+    ));
+    let observed = read_login(30, "host-a", "claude-a", true);
+    assert_eq!(dispatch().handle(&ctx, &observed).await, Handled::Done);
+    assert!(assigned(&p).is_empty());
+
+    assert_eq!(dispatch().handle(&ctx, &signed_in).await, Handled::Done);
+    assert_eq!(assigned(&p), [2385]);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
 async fn a_login_of_another_host_that_is_signed_out_changes_nothing() {
     let (p, unit, ctx, m) = setup().await;
     roomy(&p, 1).await;
@@ -458,6 +490,68 @@ async fn a_quota_end_spends_only_the_login_on_the_host_of_the_turn() {
         assert!(waiting(&ctx).await.is_empty());
         assert!(answering.findings().is_empty());
     }
+}
+
+#[tokio::test]
+async fn a_quota_end_blocks_both_logins_until_a_later_shared_reading() {
+    for target in ["claude-b", "other"] {
+        shared_quota_end(target, false).await;
+    }
+}
+
+#[tokio::test]
+async fn a_guarded_peer_waits_for_a_reading_after_the_unguarded_writer_ran_out() {
+    shared_quota_end("other", true).await;
+}
+
+// claude-b ran out on host-a. It writes the reading in the unguarded case.
+async fn shared_quota_end(target: &str, unguarded_writer: bool) {
+    let (p, unit, ctx, m) = quota_end("host-a").await;
+    let answering = p.answer_requests(&unit).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["accounts"]["other"] = r["accounts"]["claude-b"].clone();
+        r["accounts"]["other"]["host"] = json!("host-b");
+        r["mix"][0]["models"][0]["accounts"] = json!([target]);
+        let guard = |login| {
+            json!({
+                "runtime":"claude","profile":login,"model":"claude-opus-5-5",
+                "account":"000000000001","max_age_s":1800,
+                "limits":[{"scope":"all","window":"week","stop_at_pct":90}]
+            })
+        };
+        r["usage_dispatch"] = json!({"guards":{"peer":guard("other")}});
+        if !unguarded_writer {
+            r["usage_dispatch"]["guards"]["b"] = guard("claude-b");
+        }
+    })
+    .await;
+    let key = "doc.usage.account.claude.000000000001";
+    let ended = ctx.hub.clock().now();
+    let second = chrono::Duration::seconds(1);
+    for at in [ended - second, ended, ended + second] {
+        p.clock.set(at.max(ended));
+        revise(&p, "usage", key, |r| {
+            if !unguarded_writer {
+                r["host"] = json!("host-b");
+                r["login"] = json!("other");
+            }
+            r["observed_at"] = json!(utc_stamp(at));
+            r["collected_at"] = json!(utc_stamp(at));
+        })
+        .await;
+        if at < ended {
+            assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+            assert_eq!(binds(&p), 0);
+            assert_eq!(waiting(&ctx).await.len(), 1);
+        } else {
+            hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+            assert_eq!(resets(&p).len(), usize::from(at > ended));
+        }
+    }
+    let wake = resets(&p).remove(0);
+    assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+    assert_eq!(assigned(&p), [2385]);
+    assert!(answering.findings().is_empty());
 }
 
 #[tokio::test]

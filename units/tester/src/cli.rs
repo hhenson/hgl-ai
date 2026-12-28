@@ -4,15 +4,17 @@ use crate::{
     build::{Platform, StepStatus, check_build_id, check_repo, new_build_id},
     lane::{Lane, Settings},
     lock::FileLock,
-    service::{Tester, Worker, records, resources::IN_FORCE, way_out},
+    service::{Tester, Worker, records, resources, resources::IN_FORCE, way_out},
 };
 use anyhow::{Context, Result, bail, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{Stream, StreamExt, stream};
 use hgl_ai_kit::{
     Answer, Draft, Hub, Reply, Running, State, UtcClock,
     command::{self, Command, Ctx, Done},
-    hub::nats::NatsHub,
+    hub::{
+        log::{self, LogContent},
+        nats::NatsHub,
+    },
     settings::{self, HubSettings},
     testing::player::Contracts,
     way::{self, SKIP, UNSKIP},
@@ -45,6 +47,7 @@ resources [HOST]                            the step figures in force, and what 
 recipe FILE                                 read a tests.toml
 health                                      check the settings of this host
 serve                                       be this host's tester
+serve --service                             run under the Windows service control manager
 A worker reads the logs of its own task alone.";
 /// `test override` alone. `skip` and `unskip` are the kit's.
 const WAYS: &str = "\
@@ -114,31 +117,76 @@ impl Command for Test {
         } else if cmd == "resources" {
             parse_resources_args(args)?;
         }
-        // Before all waits: a roll can replace the file meanwhile.
-        let program = (cmd == "serve").then(crate::exec::own::running);
-        tokio::runtime::Runtime::new()?.block_on(async {
-            let Some(program) = program else {
-                // In a turn this is the turn's relay, and no setting is read.
-                let hub = command::hub(ctx, || Ok(settings::load_from(&ctx.host_file()?, "hub")?))
-                    .await?;
-                return client(hub.as_ref(), cmd, args, ctx.request.clone()).await;
-            };
-            let program = program.context("cannot open the tester's own program")?;
+        if cmd == "serve" {
+            #[cfg(windows)]
+            if args == ["--service"] {
+                // The kit has parsed --host-file. Dispatch on the main thread,
+                // before creating a runtime or opening a connection.
+                hgl_ai_kit::service::scm::dispatch(|stop| {
+                    run_tester(settings::process_path()?, || Ok(service_stop(stop.recv())))
+                        .map(drop)
+                })?;
+                return Ok(Done::new(Value::Null, ""));
+            }
             ensure!(args.is_empty(), "unexpected arguments");
-            let path = ctx.host_file()?;
-            let config: HubSettings = settings::load_from(&path, "hub")?;
-            let credential = config.credential_path()?;
-            let hub = NatsHub::connect(&config.url, &credential, Arc::new(UtcClock)).await?;
-            let mut cfg: Settings = settings::load_from(&path, "tester")?;
-            cfg.host_file = Some(path);
-            serve(Arc::new(hub), program, cfg, stops()?).await
+            return run_tester(ctx.host_file()?, stops);
+        }
+        tokio::runtime::Runtime::new()?.block_on(async {
+            // In a turn this is the turn's relay, and no setting is read.
+            let hub =
+                command::hub(ctx, || Ok(settings::load_from(&ctx.host_file()?, "hub")?)).await?;
+            client(hub.as_ref(), cmd, args, ctx.request.clone()).await
         })
     }
 }
+
+fn run_tester<S: Stream<Item = ()> + Unpin>(
+    path: std::path::PathBuf,
+    stops: impl FnOnce() -> Result<S>,
+) -> Result<Done> {
+    // Before all waits: a roll can replace the file meanwhile.
+    let program = crate::exec::own::running().context("cannot open the tester's own program")?;
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let config: HubSettings = settings::load_from(&path, "hub")?;
+        let credential = config.credential_path()?;
+        let hub = NatsHub::connect(&config.url, &credential, Arc::new(UtcClock)).await?;
+        let mut cfg: Settings = settings::load_from(&path, "tester")?;
+        cfg.host_file = Some(path);
+        progress();
+        serve(Arc::new(hub), program, cfg, stops()?).await
+    })
+}
+
+/// Only the console has a second signal that can cut a drain short.
+#[cfg(any(windows, test))]
+pub(crate) fn service_stop(stop: impl Future<Output = ()>) -> impl Stream<Item = ()> + Unpin {
+    Box::pin(stream::once(stop))
+}
+
+fn progress() {
+    #[cfg(windows)]
+    if let Err(error) = hgl_ai_kit::service::scm::progress() {
+        tracing::warn!(%error, "cannot report tester progress to SCM");
+    }
+}
+
 fn display(value: Value) -> Result<Done> {
     let text = serde_json::to_string_pretty(&value)?;
     Ok(Done::new(value, text))
 }
+#[cfg(windows)]
+fn stops() -> Result<impl Stream<Item = ()> + Unpin> {
+    let mut interrupt = tokio::signal::windows::ctrl_c()?;
+    let mut handover = tokio::signal::windows::ctrl_break()?;
+    Ok(stream::poll_fn(move |cx| {
+        if interrupt.poll_recv(cx).is_ready() || handover.poll_recv(cx).is_ready() {
+            Poll::Ready(Some(()))
+        } else {
+            Poll::Pending
+        }
+    }))
+}
+#[cfg(unix)]
 /// SIGTERM, as from the service manager, and SIGINT. Each one is a stop.
 fn stops() -> Result<impl Stream<Item = ()> + Unpin> {
     use tokio::signal::unix::{SignalKind, signal};
@@ -163,24 +211,27 @@ pub(crate) async fn serve(
     serve_lane(h, cfg, stops, |cfg| Lane::of_service(cfg, program)).await
 }
 /// `serve`, with the lane that `lane` makes of the settings once `tester.lock` was tried.
-pub(crate) async fn serve_lane(
+pub async fn serve_lane(
     h: Arc<dyn Hub>,
     cfg: Settings,
     mut stops: impl Stream<Item = ()> + Unpin,
     lane: impl FnOnce(Settings) -> Result<Lane>,
 ) -> Result<Done> {
     let contracts = Contracts::built().map_err(anyhow::Error::msg)?;
+    #[cfg(windows)]
+    let _root = hgl_ai_kit::windows::Directory::open(&cfg.root, true)?;
+    #[cfg(unix)]
     std::fs::create_dir_all(&cfg.root)?;
     let path = cfg.root.join("tester.lock");
     let mut lock = FileLock::try_lock(&path)?;
+    let mut standby = lock.is_none();
     let host = cfg.host.clone();
     let worker = Worker::new(lane(cfg)?);
     let served: Result<()> = async {
         let (hub, open) = if lock.is_some() {
             // A start waits for a cap that an earlier process left.
-            tokio::select! {
-                started = begin(&worker, &h) => started?,
-                Some(()) = stops.next() => return Ok(()),
+            if !begin_unless_stopped(&worker, &h, next_stop(&mut stops)).await? {
+                return Ok(());
             }
             (h.clone(), None)
         } else {
@@ -188,36 +239,46 @@ pub(crate) async fn serve_lane(
             let (hub, open) = worker.standby(h.clone())?;
             (hub, Some(open))
         };
+        progress();
         let mut service =
             Tester::service(hub).boot(way::boot().context("cannot read boot")?, Some(&host));
         // The kit reads the id itself only where the unit gives no boot.
         if let Some(id) = way::boot_id() {
             service = service.boot_id(&id);
         }
-        let mut running = service
-            .start(Tester::new(contracts, worker.clone()))
-            .await?;
-        if let Some(open) = open {
-            let take = async {
-                lock = Some(FileLock::wait(path).await?);
-                tracing::info!("the other tester has ended: taking work");
-                begin(&worker, &h).await
-            };
-            let begun = tokio::select! {
-                begun = take => begun,
-                _ = running.wait(|_| false) => return Ok(running.join().await?),
-                Some(()) = stops.next() => return Ok(running.stop().await?),
-            };
-            if begun.is_err() {
-                let _ = running.stop().await;
-                return begun;
+        // Recovery can already be fetching while the kit opens its streams.
+        // Before start returns there is no runner to stop.
+        let mut running = tokio::select! {
+            biased;
+            Some(()) = stops.next() => {
+                worker.quiesce();
+                drain(&worker, next_stop(&mut stops)).await;
+                return Ok(());
             }
-            open.send_replace(true);
+            up = service.start(Tester::new(contracts, worker.clone())) => up?,
+        };
+        if let Some(open) = open {
+            let begun = tokio::select! {
+                biased;
+                _ = running.wait(|_| false) => return Ok(running.join().await?),
+                begun = take_over(&worker, &h, &mut stops, &mut lock, FileLock::wait(path)) => begun,
+            };
+            match begun {
+                Ok(true) => {
+                    standby = false;
+                    open.send_replace(true);
+                }
+                Ok(false) => return Ok(running.stop().await?),
+                Err(error) => {
+                    let _ = running.stop().await;
+                    return Err(error);
+                }
+            }
         }
         tokio::select! {
-            // Closing the runner's status channel wakes this wait.
-            _ = running.wait(|_| false) => running.join().await?,
+            biased;
             Some(()) = stops.next() => finish(&worker, running, &mut stops).await?,
+            _ = running.wait(|_| false) => running.join().await?,
         }
         Ok(())
     }
@@ -226,16 +287,84 @@ pub(crate) async fn serve_lane(
     // including takeover and scratch cleanup from an interrupted start.
     worker.shutdown().await;
     drop(lock);
+    if standby {
+        use futures::FutureExt;
+        // Never wait for a second hub read on exit. An uncleared lease expires.
+        let clear = resources::standby(h.as_ref(), &worker.lane, false);
+        if let Some(Err(e)) = clear.now_or_never() {
+            tracing::warn!(%e, "could not clear standby");
+        }
+    }
+    progress();
     served?;
     display(json!({"stopped":true}))
 }
+
+/// A stop can arrive inside the poll that returns the lock or finishes
+/// recovery. Recheck after each, before writing figures or opening dispatch.
+pub(crate) async fn take_over(
+    worker: &Worker,
+    h: &Arc<dyn Hub>,
+    stops: &mut (impl Stream<Item = ()> + Unpin),
+    lock: &mut Option<FileLock>,
+    grant: impl Future<Output = std::io::Result<FileLock>>,
+) -> Result<bool> {
+    let stop = next_stop(stops);
+    tokio::pin!(stop);
+    tokio::select! {
+        biased;
+        () = &mut stop => return Ok(false),
+        guard = grant => *lock = Some(guard?),
+        () = resources::waiting(h.as_ref(), &worker.lane) => unreachable!(),
+    }
+    tokio::select! {
+        biased;
+        () = &mut stop => return Ok(false),
+        cleared = resources::standby(h.as_ref(), &worker.lane, false) => {
+            if let Err(e) = cleared {
+                tracing::warn!(%e, "could not clear standby");
+            }
+        }
+    }
+    let active = begin_unless_stopped(worker, h, stop).await?;
+    if active {
+        tracing::info!("the other tester has ended: taking work");
+    }
+    Ok(active)
+}
+
+pub(crate) async fn begin_unless_stopped(
+    worker: &Worker,
+    h: &Arc<dyn Hub>,
+    stop: impl Future<Output = ()>,
+) -> Result<bool> {
+    use futures::FutureExt;
+    tokio::pin!(stop);
+    let activate = tokio::select! {
+        biased;
+        () = &mut stop => return Ok(false),
+        ready = prepare(worker, h) => ready?,
+    };
+    if stop.now_or_never().is_some() {
+        return Ok(false);
+    }
+    activate();
+    Ok(true)
+}
+
+#[cfg(test)]
+pub(crate) async fn begin(worker: &Worker, h: &Arc<dyn Hub>) -> Result<()> {
+    begin_unless_stopped(worker, h, std::future::pending()).await?;
+    Ok(())
+}
+
 /// Take work, with `tester.lock` held. The step figures come first, however long the hub
 /// takes to give them, so that no queued run starts under those of the host file alone.
-pub(crate) async fn begin(worker: &Worker, h: &Arc<dyn Hub>) -> Result<()> {
+async fn prepare<'a>(worker: &'a Worker, h: &Arc<dyn Hub>) -> Result<impl FnOnce() + 'a> {
     // Before the host's row is written, which may be another host's.
     worker.check_identity(h.as_ref())?;
     worker.follow_figures(h.clone()).await;
-    worker.start(h.clone()).await
+    worker.prepare(h.clone()).await
 }
 /// Take no more messages and begin no more runs, and wait for those that run.
 async fn finish(
@@ -245,19 +374,21 @@ async fn finish(
 ) -> Result<()> {
     worker.quiesce();
     tracing::info!("stopping: no new test starts, a second signal ends those that run");
-    let again = async {
-        if stops.next().await.is_none() {
-            std::future::pending().await
-        }
-    };
+    let again = next_stop(stops);
     tokio::pin!(again);
     let Some(stopped) = running.stop_unless(&mut again).await else {
         return Ok(());
     };
+    progress();
     // Say so now: the exit waits for the runs.
     if let Err(error) = &stopped {
         tracing::error!(%error, "the service failed as it stopped");
     }
+    drain(worker, again).await;
+    Ok(stopped?)
+}
+
+async fn drain(worker: &Worker, again: impl Future<Output = ()>) {
     let left = worker.at_work();
     if !left.is_empty() {
         tracing::info!(runs = %left.join(" "), "the exit waits for these");
@@ -265,10 +396,33 @@ async fn finish(
     tokio::select! {
         biased;
         () = worker.drained() => {}
-        () = &mut again => tracing::warn!("stopped again: ending what still runs"),
+        () = again => tracing::warn!("stopped again: ending what still runs"),
     }
-    Ok(stopped?)
 }
+
+async fn next_stop(stops: &mut (impl Stream<Item = ()> + Unpin)) {
+    if stops.next().await.is_none() {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_second_console_signal_can_force_a_stop() {
+    use futures::FutureExt;
+
+    let stop = tokio::sync::Notify::new();
+    let mut service = service_stop(stop.notified());
+    assert!(futures::poll!(service.next()).is_pending());
+    stop.notify_one();
+    assert_eq!(service.next().await, Some(()));
+    stop.notify_one();
+    assert!(next_stop(&mut service).now_or_never().is_none());
+
+    let mut console = stream::iter([(), ()]);
+    assert_eq!(console.next().await, Some(()));
+    assert!(next_stop(&mut console).now_or_never().is_some());
+}
+
 fn override_id(value: &str) -> Result<&str> {
     ensure!(hgl_ai_kit::hub::is_id(value), "invalid request id");
     Ok(value)
@@ -748,18 +902,28 @@ pub(crate) async fn client(
     match cmd {
         "list" => {
             let filter = parse_list_args(args)?;
-            let mut rows = records(h).await?;
-            rows.retain(|r| {
+            // Keys are ordered by run id. Stop at the newest N matches,
+            // then display those in the same order as an unlimited list.
+            let mut rows = Vec::new();
+            let matches = |r: &Value| {
                 filter.unit.is_none_or(|u| r["unit"].as_str() == Some(u))
                     && filter.repo.is_none_or(|v| r["repo"].as_str() == Some(v))
                     && filter.status.is_none_or(|s| r["status"] == s.as_str())
                     && filter.platform.is_none_or(|p| p.matches(r))
                     && filter.host.is_none_or(|v| r["host"] == v)
                     && filter.purpose.is_none_or(|v| r["purpose"] == v)
-            });
-            if let Some(drop) = filter.limit.and_then(|n| rows.len().checked_sub(n)) {
-                rows.drain(..drop);
+            };
+            for name in h.doc_keys(crate::service::PREFIX).await?.into_iter().rev() {
+                if let Some(doc) = h.doc_get(&name).await?
+                    && matches(&doc.value)
+                {
+                    rows.push(doc.value);
+                    if Some(rows.len()) == filter.limit {
+                        break;
+                    }
+                }
             }
+            rows.reverse();
             let text = crate::render::runs(&rows);
             Ok(Done::new(rows.into(), text))
         }
@@ -795,9 +959,12 @@ pub(crate) async fn client(
                 let doc = h.doc_get(&name).await?;
                 let mut row = doc.with_context(|| format!("no {name}"))?.value;
                 if let Some(host) = name.strip_prefix(IN_FORCE)
-                    && let Some(load) = crate::service::resources::load(h, host).await
+                    && let Some(load) = resources::load(h, host).await
                 {
                     row["load"] = json!(load);
+                }
+                if let Some(reason) = resources::handover(h, &mut row).await {
+                    row["reason"] = reason.into();
                 }
                 rows.push(row);
             }
@@ -812,6 +979,17 @@ pub(crate) async fn client(
                 .await?
                 .context("unknown run")?
                 .value;
+            if matches!(r["status"].as_str(), Some("queued" | "running"))
+                && let Some(host) = r["host"].as_str()
+                && let Ok(Some(mut row)) = h.doc_get(&format!("{IN_FORCE}{host}")).await
+                && let Some(reason) = resources::handover(h, &mut row.value).await
+            {
+                if r["status"] == "queued" {
+                    r["reason"] = reason.clone().into();
+                    r.as_object_mut().unwrap().remove("queue_position");
+                }
+                r["handover"] = reason.into();
+            }
             let mut s: crate::build::Summary = serde_json::from_value(r.clone())?;
             s.wall_ms = s.wall_ms_at(h.clock().now());
             let way = way_out(&r);
@@ -881,6 +1059,15 @@ pub(crate) async fn client(
             {
                 draft = draft.host(host);
             }
+            if cmd == "log" {
+                let reply = log::request(h, draft).await?;
+                return match reply.content {
+                    LogContent::Bytes(bytes) => {
+                        Ok(Done::new(reply.value, String::from_utf8_lossy(&bytes)))
+                    }
+                    LogContent::GoneWithTask | LogContent::Other => display(reply.value),
+                };
+            }
             let (id, reply) = match h
                 .request(draft, h.clock().now() + chrono::Duration::minutes(5))
                 .await?
@@ -904,14 +1091,6 @@ pub(crate) async fn client(
             let v = reply.value.unwrap_or_default();
             if let Some(id) = v["id"].as_str() {
                 return Ok(Done::new(v.clone(), id));
-            }
-            if cmd == "log"
-                && let Some(data) = v["data"].as_str()
-            {
-                return Ok(Done::new(
-                    v.clone(),
-                    String::from_utf8_lossy(&STANDARD.decode(data)?),
-                ));
             }
             display(v)
         }
@@ -955,6 +1134,7 @@ fn help_reads_no_host_file_and_no_relay() {
             "resources [HOST]",
             "log RUN [--step STEP]",
             "again RUN",
+            "serve --service",
         ] {
             assert!(done.text.contains(command), "{}", done.text);
         }
@@ -1044,6 +1224,43 @@ async fn an_override_asked_again_goes_where_it_went_first() {
         assert_eq!(sent[0].host.as_deref(), first);
         // The kit binds the request to these.
         assert_eq!(sent[0].fixed(), sent[1].fixed());
+    }
+}
+
+/// hgl-ai#6414: the JSON output is the reply's own value, whatever the text shows.
+#[tokio::test]
+async fn a_log_shows_its_text_and_keeps_the_reply_as_json() {
+    let run = "20261218-181500-6e7f80";
+    let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    hub.only("req.tester.log", &["operator"]);
+    let (operator, tester) = (hub.connect("operator"), hub.connect("tester"));
+    let mut requests = tester.requests("tester").await.unwrap();
+    let args = [run, "--step", "unit", "--bytes", "0-42"].map(String::from);
+    let gone = json!({"gone":"with-task","task":{"repo":"demo","issue":12}});
+    let shown = serde_json::to_string_pretty(&gone).unwrap();
+    for (reply, want) in [
+        (Reply::value(json!({"data":"b2sK/w=="})), Ok("ok\n\u{fffd}")),
+        (Reply::value(json!({"data":""})), Ok("")),
+        (Reply::value(gone), Ok(shown.as_str())),
+        (Reply::refused("only this task"), Err("only this task")),
+    ] {
+        let value = reply.value.clone();
+        let answer = async {
+            let given = requests.next().await.unwrap().unwrap();
+            let m = given.message.clone().unwrap();
+            tester.answer(&m, reply.body(&m.env.id)).await.unwrap();
+            given.ack().await.unwrap();
+            m.body
+        };
+        let (done, sent) = tokio::join!(client(&operator, "log", &args, None), answer);
+        assert_eq!(sent, json!({"id":run,"step":"unit","bytes":"0-42"}));
+        match want {
+            Ok(text) => {
+                let done = done.unwrap();
+                assert_eq!((Some(done.value), done.text.as_str()), (value, text));
+            }
+            Err(why) => assert_eq!(done.unwrap_err().to_string(), why),
+        }
     }
 }
 
@@ -1289,6 +1506,18 @@ mod list_and_speed {
         assert_eq!(got, ["20261218-100003-000003"]);
         let got = list(&["--platform=macos-aarch64"]).await;
         assert_eq!(got, ["20261218-100003-000003"]);
+        // The third newest record must never be read for either limit.
+        let cut = crate::cut::Cut::new(Arc::new(hub.connect("tester")));
+        let older = "doc.tester.run.20261218-100003-000003";
+        cut.fail_next_read(older);
+        for args in [
+            words(&["--limit", "2"]),
+            words(&["--repo", "other", "--limit", "1"]),
+        ] {
+            let done = client(cut.as_ref(), "list", &args, None).await.unwrap();
+            assert_eq!(done.value[0]["id"], "20261218-100004-000004");
+        }
+        assert!(cut.doc_get(older).await.is_err());
         let got = list(&["--limit", "2"]).await;
         let two = ["20261218-100004-000004", "20261218-100005-000005"];
         assert_eq!(got, two);
@@ -1971,11 +2200,20 @@ mod flakes_and_resources {
             "{}",
             all.text
         );
-        let line_a = "test-a - - - 4 - 64G finish-running 5 refused rules revision 5: too many";
-        let line_b = "test-b - - - - - - - - unknown in the rules: later";
+        let line_a = "test-a - - - - - 4 - 64G finish-running 5 refused rules revision 5: too many";
+        let line_b = "test-b - - - - - - - - - - unknown in the rules: later";
         assert_eq!(cells(&all.text), [line_a, line_b]);
         let one = ask(&h, "resources", &["test-a"]).await;
         assert_eq!(one.value, json!([a]));
         assert_eq!(cells(&one.text), [line_a]);
+
+        let id = "20261218-181500-000001";
+        let c = json!({"host":"test-c","used":2,"waiting":3,"running_short":[id],
+            "in_force":{"figures":{"slots":2,"short_slots":1,"short_minutes":6,"step_jobs":8},
+            "pool_bytes":null},"refused":null,"unknown":[]});
+        h.doc_create(&format!("{IN_FORCE}test-c"), c).await.unwrap();
+        let extra = ask(&h, "resources", &["test-c"]).await;
+        let line = format!("test-c 2 2 3 1/1 6 8 - - - - ok; in extra slots: {id}");
+        assert_eq!(cells(&extra.text), [line]);
     }
 }

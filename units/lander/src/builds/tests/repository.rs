@@ -233,10 +233,24 @@ async fn a_name_twice_in_a_plan_fails_the_proof() {
     g.refused("names a step twice").await;
 }
 
+async fn requires_staged_comparison(gate: &impl Fn() -> Gate, why: &str) {
+    let old = json!("e".repeat(40));
+    gate().pass().await.unwrap();
+    let mut g = gate();
+    g.maker["compared"] = old.clone();
+    g.refused(why).await;
+    let mut g = gate();
+    for d in [&mut g.built.body, &mut g.build] {
+        d["compared"] = old.clone();
+    }
+    g.refused(why).await;
+    let mut g = gate();
+    g.without("compared");
+    g.refused(why).await;
+}
+
 #[tokio::test]
 async fn a_path_leaves_out_a_step_only_by_a_comparison_with_the_staged_main() {
-    let why = "a comparison with another commit";
-    let old = json!("e".repeat(40));
     let build_step = json!([{"name":"compile","status":"pass","selection":"matched"},
         {"name":"docs","status":"skipped","selection":"unrelated"}]);
     for by_test in [true, false] {
@@ -252,18 +266,7 @@ async fn a_path_leaves_out_a_step_only_by_a_comparison_with_the_staged_main() {
             }
             g
         };
-        gate().pass().await.unwrap();
-        let mut g = gate();
-        g.maker["compared"] = old.clone();
-        g.refused(why).await;
-        let mut g = gate();
-        for d in [&mut g.built.body, &mut g.build] {
-            d["compared"] = old.clone();
-        }
-        g.refused(why).await;
-        let mut g = gate();
-        g.without("compared");
-        g.refused(why).await;
+        requires_staged_comparison(&gate, "a comparison with another commit").await;
         for file in ["recipe.toml", "tests.toml"] {
             let mut g = gate();
             g.change = Some(change("", &["src/a", file]).unwrap());
@@ -275,7 +278,7 @@ async fn a_path_leaves_out_a_step_only_by_a_comparison_with_the_staged_main() {
     }
     // No path left out a step, so what it was compared with is nothing here.
     let mut g = Gate::planned(json!([{"name":"unit"}, by_on("full")]));
-    g.builds("compared", old);
+    g.builds("compared", json!("e".repeat(40)));
     g.pass().await.unwrap();
 }
 
@@ -376,6 +379,39 @@ async fn a_build_step_of_a_repository_can_be_left_out_by_the_landed_recipe() {
 }
 
 #[tokio::test]
+async fn a_trigger_skip_needs_a_proven_comparison_for_an_ordinary_change_with_release_paths() {
+    let why = "a trigger may have left out a pull-request step";
+    for by_test in [false, true] {
+        let gate = || {
+            let mut g = if by_test {
+                Gate::planned(json!([{"name":"unit"}, by_on("pr")]))
+            } else {
+                let mut g = Gate::planned(json!([{"name":"unit"}]));
+                g.builds(
+                    "steps",
+                    json!([{"name":"compile","status":"pass"},
+                        {"name":"pr","status":"skipped","trigger_skip":"trigger-mismatch"}]),
+                );
+                g
+            };
+            g.change = Some(change(RELEASE, &["src/a"]).unwrap());
+            g
+        };
+        requires_staged_comparison(&gate, why).await;
+        let mut g = gate();
+        g.without("compared");
+        g.change = Some(change("", &["src/a"]).unwrap());
+        g.pass().await.unwrap();
+    }
+
+    let mut g = Gate::planned(json!([{"name":"unit"},
+        {"name":"publish","trigger_skip":"release-only"}]));
+    g.change = Some(change(RELEASE, &["src/a"]).unwrap());
+    g.without("compared");
+    g.pass().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_release_cut_is_proved_by_its_steps_and_not_by_the_comparison() {
     let cut = &["docs/releases/1.md"];
     let gate = |plan: Value, compared: bool, paths: &[&str]| {
@@ -392,7 +428,7 @@ async fn a_release_cut_is_proved_by_its_steps_and_not_by_the_comparison() {
         g.refused("[release] steps did not pass").await;
         // The same plan is right for a change of no release path.
         for other in ["docs/releases-old.md", "docs"] {
-            gate(out.clone(), compared, &[other]).pass().await.unwrap();
+            gate(out.clone(), true, &[other]).pass().await.unwrap();
         }
         // `mac-full` has no row on this platform.
         let all = json!([{"name":"unit"}, {"name":"full"}]);
@@ -454,6 +490,8 @@ async fn a_ready_build_compared_behind_the_staged_main_is_not_used() {
         };
         let gate = plan::Gate {
             ask: &ask,
+            // The pass names none, and counts all the same.
+            life: Some(57),
             staged: &staged,
             unit: g.unit,
             test_recipe: 7,

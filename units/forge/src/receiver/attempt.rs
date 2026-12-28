@@ -1,5 +1,5 @@
 //! What the lander and the receiver say to each other (#2962):
-//! `landing-attempt.v1` and v2, `receiver-question.v1`, `receiver-answer.v1` and
+//! `landing-attempt.v1`, v2 and v4, `receiver-question.v1`, `receiver-answer.v1` and
 //! `receiver-refusal.v1`. A field that is not known here is ignored, so what the
 //! receiver must enforce comes with a new version.
 use super::hub::{Bound, Passed};

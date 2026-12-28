@@ -8,7 +8,7 @@ provides = [
   "evt.lander.landed.v1", "evt.lander.refused.v1", "override.lander.v1",
   "override.lander.v2", "override.lander.v3",
   "cmd.lander.pending.v1", "file.lander.landing.v1", "landing-attempt.v1",
-  "landing-attempt.v2", "receiver-question.v1"
+  "landing-attempt.v2", "landing-attempt.v4", "receiver-question.v1"
 ]
 consumes = [
   "req.builder.cancel.v1", "req.tester.cancel.v1",

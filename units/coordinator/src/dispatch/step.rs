@@ -187,6 +187,7 @@ fn asked_by(request: &str, ask: &Ask, max_bytes: usize) -> AskedBy {
         seat: None,
         supersedes: None,
         conflict: None,
+        failed: None,
         over: ask.over,
     }
 }
@@ -682,6 +683,7 @@ impl Handling<'_> {
         let main = routing::newest_main(hub, &task.repo).await?;
         let main = main.as_ref().map(|(at, main)| (*at, main.as_str()));
         asked.conflict = j.row.conflicted(main).map(Box::new);
+        asked.failed = j.row.failed_lead();
         let worker = task.worker("impl");
         if s.pending.contains_key(&worker) {
             return refused("a bind of its worker is still open".into());
@@ -738,7 +740,9 @@ impl Handling<'_> {
                 }
             }
             s.tasks.insert(task.clone(), j.row.work.clone());
-            self.reading.restore(hub, task, &mut s).await?;
+            self.reading
+                .restore(hub, task, &mut s, Some((&rules, &self.landing, tuning)))
+                .await?;
             let usage = self.reading.usage(hub).await?;
             let (signed_out, waiting) = allowance::state(hub).await?;
             s.waiting_offers = waiting;
@@ -769,15 +773,20 @@ impl Handling<'_> {
             j.reserve(&worker, &pick.binding)?;
             j.row.pending = Some(Step {
                 trigger: 0,
+                trigger_in: None,
+                mark: None,
                 completed: None,
+                completed_in: None,
                 incomplete_labels: false,
                 replay: None,
+                delivered_in: None,
                 scope: None,
                 asked: Some(asked.clone()),
                 resent: None,
                 worker,
                 class,
                 choice: Ok(pick),
+                offer_revision: None,
             });
         }
         let step = Stepped {

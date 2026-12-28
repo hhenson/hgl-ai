@@ -257,6 +257,19 @@ jobs:
             tee "$RUNNER_TEMP/v3-seatbelt.log"
           # A filter that matches no test passes too.
           grep '^test result: ok\. 1 passed' "$RUNNER_TEMP/v3-seatbelt.log"
+      - name: v3 cap keychain rule and compiler files under real Seatbelt
+        if: ${{ !cancelled() && runner.os == 'macOS' && (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag') }}
+        shell: bash
+        working-directory: units/cap
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/v3-cap
+        run: |
+          cargo test --locked --features integration --test integration -- --exact \
+            no_profile_starts_the_keychain_tool \
+            the_real_clang_keeps_its_temporary_objects_in_the_runs_directory |
+            tee "$RUNNER_TEMP/v3-cap-seatbelt.log"
+          # A filter that matches no test passes too.
+          grep '^test result: ok\. 2 passed' "$RUNNER_TEMP/v3-cap-seatbelt.log"
       - name: Print failing build log excerpts
         if: failure()
         shell: bash

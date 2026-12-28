@@ -13,11 +13,112 @@ fn name(head: &str, unit: &str) -> String {
     format!("doc.builder.placement.{head}.{unit}")
 }
 
+/// The recipes installed on one host that have a step for it: the text by repository and
+/// unit.
+pub(super) type Installed = BTreeMap<String, BTreeMap<String, String>>;
+
+/// Which recipes `host` has installed. Each text is a document of its own by its digest, as
+/// most hosts have the same ones.
+fn recipes_doc(host: &str) -> String {
+    format!("doc.builder.recipes.{host}")
+}
+
+fn text_doc(digest: &str) -> String {
+    format!("doc.builder.recipe-text.{digest}")
+}
+
+/// Tell the peers what is installed on `host`, by the start `owner`.
+pub(super) async fn share_installed(
+    h: &dyn Hub,
+    host: &str,
+    owner: i64,
+    installed: &Installed,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let mut listed = json!({});
+    for (repo, units) in installed {
+        for (unit, text) in units {
+            let digest = hex::encode(Sha256::digest(text));
+            let name = text_doc(&digest);
+            if h.doc_get(&name).await?.is_none() {
+                match h.doc_create(&name, json!({"recipe":text})).await {
+                    Ok(_) | Err(HubError::Conflict { .. }) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            listed[repo][unit] = digest.into();
+        }
+    }
+    let value = json!({"host":host,"owner":owner,"repositories":listed});
+    owner::post_own(h, &recipes_doc(host), owner, value).await
+}
+
+fn of_unit(text: &str, repo: &str, unit: &str) -> Option<crate::Recipe> {
+    crate::Recipe::parse(text)
+        .ok()
+        .filter(|r| r.repo == repo && r.unit.as_deref() == Some(unit))
+}
+
 fn optional(path: &std::path::Path) -> Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
+    }
+}
+
+impl Lane {
+    /// Only current installations count. The directories named by commit hold
+    /// snapshots, including recipes that no longer run here.
+    pub(super) fn buildable_recipes(&self) -> Result<Installed> {
+        let home = crate::unit::HOME;
+        let root = self.cfg.installed_recipes(home);
+        let mut repos = Installed::new();
+        if !root.try_exists()? {
+            return Ok(repos);
+        }
+        let units = self.units_with_step(home)?;
+        if !units.is_empty() {
+            repos.insert(home.to_owned(), units);
+        }
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(repo) = name.to_str().and_then(|n| n.strip_prefix("repo="))
+                && repo != home
+                && hgl_ai_kit::hub::is_repo(repo)
+                && entry.file_type()?.is_dir()
+            {
+                let units = self.units_with_step(repo)?;
+                if !units.is_empty() {
+                    repos.insert(repo.to_owned(), units);
+                }
+            }
+        }
+        Ok(repos)
+    }
+
+    fn units_with_step(&self, repo: &str) -> Result<BTreeMap<String, String>> {
+        let mut units = BTreeMap::new();
+        for entry in fs::read_dir(self.cfg.installed_recipes(repo))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(unit) = name.to_str().filter(|n| crate::recipe::unit_ok(n)) else {
+                continue;
+            };
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let text = fs::read_to_string(entry.path())?;
+            if of_unit(&text, repo, unit).is_some_and(|recipe| {
+                recipe.steps.iter().any(|step| {
+                    step.applies(self.exec.platform()) && step.on_arch(Some(&self.arch))
+                })
+            }) {
+                units.insert(unit.to_owned(), text);
+            }
+        }
+        Ok(units)
     }
 }
 
@@ -66,6 +167,11 @@ impl Worker {
     }
 
     pub(super) async fn share_placements(&self, h: &dyn Hub, only: Option<&str>) -> Result<()> {
+        let lane = self.lane.clone();
+        self.refresh_repositories(h, async move {
+            tokio::task::spawn_blocking(move || lane.buildable_recipes()).await?
+        })
+        .await;
         let root = self.lane.cfg.root.join("placement");
         if !root.is_dir() {
             return Ok(());
@@ -160,7 +266,77 @@ impl Worker {
             .map(|d| d.value["packages"].clone()))
     }
 
+    /// The recipe of `unit` that is installed on `host`, by the start `owner` of its builder.
+    /// `None`: that host has none with a step for it, or has not said so.
+    pub(super) async fn installed_on(
+        &self,
+        h: &dyn Hub,
+        host: &str,
+        owner: i64,
+        repo: &str,
+        unit: &str,
+    ) -> Result<Option<crate::Recipe>> {
+        if host == self.lane.cfg.host {
+            // The directory is read at once: what is removed there builds no more.
+            let text = optional(&self.lane.cfg.installed_recipes(repo).join(unit))?;
+            return Ok(text.and_then(|text| of_unit(&text, repo, unit)));
+        }
+        let Some(listed) = h.doc_get(&recipes_doc(host)).await? else {
+            return Ok(None);
+        };
+        if listed.value["host"] != host || listed.value["owner"] != owner {
+            return Ok(None);
+        }
+        let Some(digest) = listed.value["repositories"][repo][unit].as_str() else {
+            return Ok(None);
+        };
+        let text = h.doc_get(&text_doc(digest)).await?;
+        Ok(text.and_then(|d| of_unit(d.value["recipe"].as_str()?, repo, unit)))
+    }
+
+    /// The recipe of `unit` on main, or at the main that `resolved` names. Without a copy of
+    /// that one, the installed recipe does if it has the same revision: `installed`, that of
+    /// the host in question, or else the one here.
+    pub(super) async fn main_recipe(
+        &self,
+        h: &dyn Hub,
+        repo: &str,
+        unit: &str,
+        resolved: &Value,
+        installed: Option<&crate::Recipe>,
+    ) -> Result<Option<crate::Recipe>> {
+        if let Some(main) = resolved["main"].as_str()
+            && let Some(recipe) = self.exact_recipe(h, repo, unit, main).await?
+        {
+            return Ok(Some(recipe));
+        }
+        let recipe = if let Some(recipe) = installed {
+            recipe.clone()
+        } else {
+            let root = self.lane.cfg.installed_recipes(repo);
+            let Some(text) = optional(&root.join(unit))? else {
+                return Ok(None);
+            };
+            crate::Recipe::parse(&text)?
+        };
+        let same = resolved.is_null()
+            || resolved["recipe_rev"] == crate::lane::digest(&serde_json::to_vec(&recipe)?);
+        Ok(same.then_some(recipe))
+    }
+
     pub(super) async fn placement_data(&self, h: &dyn Hub, b: &Value) -> Result<PlacementData> {
+        self.placement_data_at(h, b, &Value::Null, None).await
+    }
+
+    /// [`Self::placement_data`] for a build whose former attempt chose `resolved` from main.
+    /// `installed`: as for [`Self::main_recipe`].
+    pub(super) async fn placement_data_at(
+        &self,
+        h: &dyn Hub,
+        b: &Value,
+        resolved: &Value,
+        installed: Option<&crate::Recipe>,
+    ) -> Result<PlacementData> {
         let unit = field(b, "unit")?;
         ensure!(crate::recipe::unit_ok(unit), "bad unit");
         let repo = field(b, "repo")?;
@@ -168,13 +344,6 @@ impl Worker {
         let head = field(b, "head")?;
         crate::check_head(head)?;
         let purpose = field(b, "purpose")?;
-        let root = self.lane.cfg.installed_recipes(repo);
-        let main = || -> Result<Option<crate::Recipe>> {
-            Ok(optional(&root.join(unit))?
-                .as_deref()
-                .map(crate::Recipe::parse)
-                .transpose()?)
-        };
         let base = b["base"].as_str().filter(|_| purpose == "gate");
         let mut recipe = match purpose {
             "gate" => {
@@ -184,13 +353,17 @@ impl Worker {
             "iterate" | "custom" | "artifact" | "release" => {
                 self.exact_recipe(h, repo, unit, head).await?
             }
-            _ => Some(main()?.with_context(|| {
-                format!(
-                    "missing installed placement recipe: `hgl-ai build recipe activate {unit} \
-                     --repo {repo} --host {}` installs it",
-                    self.lane.cfg.host
-                )
-            })?),
+            _ => {
+                let main = self.main_recipe(h, repo, unit, resolved, installed).await?;
+                Some(main.with_context(|| match resolved["main"].as_str() {
+                    Some(main) => format!("no copy here of the recipe of {unit} at {main}"),
+                    None => format!(
+                        "missing installed placement recipe: `hgl-ai build recipe activate \
+                         {unit} --repo {repo} --host {}` installs it",
+                        self.lane.cfg.host
+                    ),
+                })?)
+            }
         };
         let source = self.lane.cfg.placement_sources.get(repo);
         let check_omissions = recipe.as_ref().is_some_and(|r| !r.left_out.is_empty());
@@ -233,7 +406,9 @@ impl Worker {
             // disagreement makes the step mandatory here too.
             if check_omissions && !matches!(purpose, "artifact" | "release") {
                 let other = match purpose {
-                    "iterate" | "custom" => main()?,
+                    "iterate" | "custom" => {
+                        self.main_recipe(h, repo, unit, resolved, installed).await?
+                    }
                     "gate" if base != Some(head) => merged,
                     _ => self.exact_recipe(h, repo, unit, head).await?,
                 };

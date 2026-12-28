@@ -3,11 +3,14 @@
 use async_trait::async_trait;
 use futures::StreamExt;
 use hgl_ai_kit::{
-    Answer, Clock, Deliveries, Doc, Draft, Hub, HubError, Message, Place, Revision, Revisions,
-    Seat, SendReceipt, StreamState, Time, hub::Result,
+    Answer, Clock, Deliveries, Doc, Draft, Held, Hub, HubError, Message, Place, Revision,
+    Revisions, Seat, SendReceipt, StreamState, Time, hub::Result,
 };
 use serde_json::Value;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 use tokio::sync::{Notify, oneshot};
 
 pub(crate) struct Cut {
@@ -19,15 +22,20 @@ pub(crate) struct Cut {
     watch_setup: Mutex<Option<oneshot::Receiver<()>>>,
     pub setup_pending: Notify,
     full_list: Mutex<Option<String>>,
+    pub holds: AtomicUsize,
     delayed: Mutex<Option<(String, oneshot::Sender<Value>)>>,
     readback: Mutex<Option<String>>,
+    lose_update: Mutex<Option<String>>,
+    pub offline: Mutex<Option<String>>,
     pub empty_read: Notify,
+    pub stop_on_read: Mutex<Option<(String, Arc<Notify>)>>,
     denied_watches: Mutex<Option<String>>,
     pub watch_denied: Notify,
     unreadable: Mutex<Option<(String, usize)>>,
     pub read_failed: Notify,
     pub create_failed: Notify,
     pub publish_failed: Notify,
+    published: Mutex<Vec<String>>,
     stalled: Mutex<Option<String>>,
     pub publish_stalled: Notify,
     competing: Mutex<Option<(String, usize, Change)>>,
@@ -49,15 +57,20 @@ impl Cut {
             watch_setup: Mutex::default(),
             setup_pending: Notify::new(),
             full_list: Mutex::default(),
+            holds: AtomicUsize::new(0),
             delayed: Mutex::default(),
             readback: Mutex::default(),
+            lose_update: Mutex::default(),
+            offline: Mutex::default(),
             empty_read: Notify::new(),
+            stop_on_read: Mutex::default(),
             denied_watches: Mutex::default(),
             watch_denied: Notify::new(),
             unreadable: Mutex::default(),
             read_failed: Notify::new(),
             create_failed: Notify::new(),
             publish_failed: Notify::new(),
+            published: Mutex::default(),
             stalled: Mutex::default(),
             publish_stalled: Notify::new(),
             competing: Mutex::default(),
@@ -82,6 +95,10 @@ impl Cut {
         *self.writer.lock().unwrap() = Some((by, name.into()));
     }
 
+    pub fn lose_update_and_readback(&self, name: &str) {
+        *self.lose_update.lock().unwrap() = Some(name.into());
+    }
+
     pub fn fail_next_read(&self, name: &str) {
         self.fail_read_after(name, 0);
     }
@@ -92,17 +109,17 @@ impl Cut {
         tx
     }
 
-    #[cfg(feature = "integration")]
+    #[cfg(all(unix, feature = "integration"))]
     pub fn deny_watches(&self, prefix: &str) {
         *self.denied_watches.lock().unwrap() = Some(prefix.into());
     }
 
-    #[cfg(feature = "integration")]
+    #[cfg(all(unix, feature = "integration"))]
     pub fn commit_during_watch(&self, name: &str) {
         *self.watch_gap.lock().unwrap() = Some(name.into());
     }
 
-    #[cfg(feature = "integration")]
+    #[cfg(all(unix, feature = "integration"))]
     pub fn hold_watch_setup(&self) -> oneshot::Sender<()> {
         let (tx, rx) = oneshot::channel();
         *self.watch_setup.lock().unwrap() = Some(rx);
@@ -113,7 +130,7 @@ impl Cut {
         *self.full_list.lock().unwrap() = Some(prefix.into());
     }
 
-    #[cfg(feature = "integration")]
+    #[cfg(all(unix, feature = "integration"))]
     pub fn delay_create(&self, name: &str) -> oneshot::Receiver<Value> {
         let (tx, rx) = oneshot::channel();
         *self.delayed.lock().unwrap() = Some((name.into(), tx));
@@ -136,9 +153,17 @@ impl Cut {
     }
 
     /// From now on no event of `kind` gets an answer.
-    #[cfg(feature = "integration")]
+    #[cfg(all(unix, feature = "integration"))]
     pub fn stall_publish(&self, kind: &str) {
         *self.stalled.lock().unwrap() = Some(kind.into());
+    }
+
+    /// Every attempt to publish an event of `kind`: also one that failed, is still held
+    /// or repeats an event that the hub has.
+    #[cfg(all(unix, feature = "integration"))]
+    pub fn attempts(&self, kind: &str) -> usize {
+        let published = self.published.lock().unwrap();
+        published.iter().filter(|k| *k == kind).count()
     }
 
     pub fn fail_read_after(&self, name: &str, skip: usize) {
@@ -173,7 +198,8 @@ impl Hub for Cut {
         }
         let replacing = value["replaced"]["override"].is_string();
         let result = self.hub.doc_update(name, value, revision).await;
-        if replacing {
+        let lost_update = self.lose_update.lock().unwrap().take_if(|key| key == name);
+        if replacing || lost_update.is_some() {
             self.fail_next_read(name);
             return Err(lost());
         }
@@ -200,7 +226,18 @@ impl Hub for Cut {
             self.read_failed.notify_one();
             return Err(lost());
         }
+        if self.offline.lock().unwrap().as_deref() == Some(name) {
+            return Err(lost());
+        }
         let doc = self.hub.doc_get(name).await?;
+        if let Some((_, stop)) = self
+            .stop_on_read
+            .lock()
+            .unwrap()
+            .take_if(|(key, _)| key == name)
+        {
+            stop.notify_one();
+        }
         if doc.is_none()
             && self
                 .readback
@@ -224,6 +261,7 @@ impl Hub for Cut {
         self.hub.clock()
     }
     async fn publish(&self, event: Draft) -> Result<SendReceipt> {
+        self.published.lock().unwrap().push(event.kind.clone());
         if self.stalled.lock().unwrap().as_ref() == Some(&event.kind) {
             self.publish_stalled.notify_one();
             std::future::pending::<()>().await;
@@ -333,6 +371,10 @@ impl Hub for Cut {
             return Err(HubError::Invalid("consumer limit reached".into()));
         }
         Ok(rows)
+    }
+    async fn doc_hold(&self, prefix: &str) -> Result<Held> {
+        self.holds.fetch_add(1, Ordering::SeqCst);
+        self.hub.doc_hold(prefix).await
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         if self

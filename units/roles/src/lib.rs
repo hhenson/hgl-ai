@@ -15,6 +15,7 @@ mod distil;
 mod endpoint;
 mod escalate;
 mod git;
+mod git_patch;
 pub mod health;
 #[cfg(test)]
 #[path = "../tests/support/inputs.rs"]
@@ -26,6 +27,7 @@ mod limits;
 mod lines;
 mod links;
 mod merge_again;
+mod merge_loss;
 mod note_checks;
 mod note_send;
 mod open;
@@ -356,7 +358,7 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             });
             Ok(hgl_ai_kit::command::Done::new(result, ""))
         } else if args.starts_with(&["note".into(), "send".into()]) {
-            rt.block_on(note_send::send_in_turn(env, &args[2..], input))
+            rt.block_on(note_send::send_in_turn(env, &args[2..], ctx.json, input))
         } else if args.first().is_some_and(|word| word == "ask") {
             rt.block_on(ask::send_in_turn(env, &args[1..], input))
         } else if args.first().is_some_and(|word| word == "act") {

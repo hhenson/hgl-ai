@@ -7,8 +7,9 @@ use super::skip::shown;
 use super::unread::{rebuilt, spoil};
 use super::*;
 use futures::StreamExt;
-use hgl_ai_kit::LockRecord;
-use hgl_ai_lander::journal::UnreadDrop;
+use hgl_ai_kit::{LockRecord, hub::memory::Gate};
+use hgl_ai_lander::journal::{Record, UnreadDrop};
+use serde::Deserialize;
 use std::pin::Pin;
 
 mod owed;
@@ -456,22 +457,23 @@ async fn a_renewal_of_which_any_write_fails_is_done_once() -> Result<()> {
     Ok(())
 }
 
-/// Hold the hub at `point` once `when` holds there. The ask has no answer by then.
-async fn held_at(
+/// Hold the hub at `point` once `when` holds there. What asks has not ended by then, and goes
+/// on once the gate that this gives is opened.
+pub(super) async fn held_at(
     hub: &MemoryHub,
-    mut ask: Pin<&mut impl Future<Output = Result<Reply>>>,
+    mut ask: Pin<&mut impl Future<Output: std::fmt::Debug>>,
     point: &str,
     when: impl Fn(&MemoryHub) -> bool,
-) {
+) -> Gate {
     let mut gate = hub.gate(point);
     loop {
         tokio::select! {
             biased;
-            reply = ask.as_mut() => panic!("answered before {point}: {reply:?}"),
+            reply = ask.as_mut() => panic!("ended before {point}: {reply:?}"),
             () = gate.reached() => {}
         }
         if when(hub) {
-            return;
+            return gate;
         }
         let next = hub.gate(point);
         gate.open();
@@ -498,7 +500,7 @@ async fn restarted(
     Ok(next)
 }
 
-fn last_of(hub: &MemoryHub, name: &str) -> Value {
+pub(super) fn last_of(hub: &MemoryHub, name: &str) -> Value {
     let last = hub.writes().into_iter().rfind(|w| w.name == name);
     last.map_or(Value::Null, |w| w.value)
 }
@@ -969,6 +971,103 @@ async fn an_override_that_landed_is_not_refused_while_the_queue_cannot_be_read()
     assert_eq!(kept["after"]["merge_commit"], fleet.on(MAIN).await?);
     assert_eq!(stated(&hub, LANDED).len(), 1);
     running.stop().await?;
+    Ok(())
+}
+
+/// The override landed, and then its attempt cannot be read (hgl-ai#5283): as a whole, only the
+/// request in it ("part"), or all but a request that nobody made ("missing"). The event names
+/// the override where the landing was stated, else the mark on the forge. Another open request
+/// for the head ("other") never gets the landing, also where the claim of the right one is lost
+/// or does not read.
+#[tokio::test]
+async fn an_override_that_landed_is_answered_where_nothing_of_its_attempt_reads() -> Result<()> {
+    for case in [
+        "alone",
+        "other",
+        "stated",
+        "stated other",
+        "part",
+        "part stated other",
+        "missing",
+        "missing stated other",
+        "other, claim lost",
+        "other, claim unread",
+    ] {
+        let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+        let (lander, mut running) = fleet.start(fleet.site()).await?;
+        hub.cut(LANDED, 0);
+        let own = fleet.hub("lander");
+        let known = !case.contains("claim");
+        let act = async {
+            let ask = fleet.ask("operator", over(&fleet, "merge-1"));
+            tokio::pin!(ask);
+            put_off(ask.as_mut(), &mut running, 1).await;
+            let first = "doc.lander.override-claim.merge-1";
+            if case.contains("other") {
+                let mut claim = own.doc_get(first).await?.unwrap().value;
+                claim["request"] = json!("merge-2");
+                claim["env"]["id"] = json!("merge-2");
+                own.doc_create("doc.lander.override-claim.merge-2", claim)
+                    .await?;
+            }
+            let mut attempt = Value::Null;
+            // After the other claim, so the order of the two writes tells nothing.
+            let (at, _) = edit(&fleet, |value| {
+                attempt = value["attempt"].clone();
+                assert_eq!(attempt["state"], "Landed");
+                if case.starts_with("part") {
+                    value["attempt"]["ask"]["request"] = json!(7);
+                } else if case.starts_with("missing") {
+                    value["attempt"] = json!({"ask":{"request":"missing"}});
+                } else {
+                    value["attempt"] = json!(7);
+                }
+            })
+            .await?;
+            // As a lander that stopped before it saved that it had stated it.
+            if case.contains("stated") {
+                let saved = Record::deserialize(&attempt)?;
+                own.publish(saved.landed()?).await?;
+            }
+            fleet.clock.advance(seconds(RETRY));
+            put_off(ask.as_mut(), &mut running, 2).await;
+            if case.contains("claim") {
+                let mut claim = own.doc_get(first).await?.unwrap();
+                if case.ends_with("lost") {
+                    own.doc_delete(first, claim.revision).await?;
+                } else {
+                    claim.value["event"] = Value::Null;
+                    own.doc_update(first, claim.value, claim.revision).await?;
+                }
+            }
+            done(renewal(&fleet, at).await?);
+            let ends = last_of(&hub, KEY)["ends"].clone();
+            assert_eq!(ends.get("merge-1").is_some(), known, "{case}: {ends}");
+            assert!(ends.get("merge-2").is_none(), "{case}: {ends}");
+            fleet.clock.advance(seconds(RETRY));
+            ask.await
+        };
+        let reply = serving(&lander, act).await?;
+        let main = fleet.on(MAIN).await?;
+        if known {
+            done(reply);
+            let kept = record(&hub, "merge-1");
+            assert_eq!(kept["outcome"], "done", "{case}");
+            assert_eq!(kept["after"]["merge_commit"], main, "{case}");
+        } else {
+            refusal(reply);
+        }
+        let landed = stated(&hub, LANDED);
+        assert_eq!(landed.len(), 1, "{case}");
+        assert_eq!(landed[0].body["merge"]["merge_commit"], main, "{case}");
+        // What it set aside is lost with the attempt, unless that reads or it was stated before.
+        let mark = match case.contains("stated") || case == "part" {
+            true => "override",
+            false => "owner",
+        };
+        assert_eq!(landed[0].body["mark"], mark, "{case}");
+        running.stop().await?;
+    }
     Ok(())
 }
 

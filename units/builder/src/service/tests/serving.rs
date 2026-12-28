@@ -1,5 +1,6 @@
 //! The worker on a scripted hub, checkout, executor and clock.
 mod gates;
+mod rolls;
 use super::{
     faulty::{Fault, Faulty},
     *,
@@ -46,9 +47,9 @@ impl Site {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().canonicalize().unwrap();
         let task = dir.join("task");
-        let unit_dir = task.join("src").join(crate::unit::dir(unit));
-        fs::create_dir_all(&unit_dir).unwrap();
-        fs::write(unit_dir.join("tests.toml"), "").unwrap();
+        let tests = task.join("src").join(crate::unit::path(unit, "tests.toml"));
+        fs::create_dir_all(tests.parent().unwrap()).unwrap();
+        fs::write(&tests, "").unwrap();
         let mut cfg: crate::lane::Settings = serde_json::from_value(json!({
             "host":"host-a", "root":dir.join("service"), "tree":"unused", "checks":"unused",
             "toolchain":"fixture"
@@ -459,7 +460,12 @@ async fn a_handover_through_serve_keeps_one_root_and_one_ledger() {
     let h = site.h.as_ref();
     let serve = || {
         let cfg = site.worker.lane.cfg.clone();
-        crate::cli::serve(site.h.clone(), cfg, futures::stream::pending())
+        crate::cli::serve(
+            site.h.clone(),
+            cfg,
+            futures::stream::pending(),
+            Default::default(),
+        )
     };
     let reserved = |row: &Value| {
         assert_eq!(row["status"], "pass", "{row}");
@@ -559,7 +565,12 @@ async fn a_second_stop_ends_the_running_build_and_leaves_the_queued_one() {
     }
     let (stop, stops) = futures::channel::mpsc::unbounded();
     let cfg = site.worker.lane.cfg.clone();
-    let mut served = std::pin::pin!(crate::cli::serve(site.h.clone(), cfg, stops));
+    let mut served = std::pin::pin!(crate::cli::serve(
+        site.h.clone(),
+        cfg,
+        stops,
+        Default::default()
+    ));
 
     tokio::select! {
         ended = &mut served => panic!("{:?}", ended.err()),
@@ -598,7 +609,12 @@ async fn a_start_that_fails_lets_the_build_that_it_began_finish() {
     site.memory.cut(&key(SECOND), 0);
     let cfg = site.worker.lane.cfg.clone();
     let lock = cfg.root.join("builder.lock");
-    let served = crate::cli::serve(site.h.clone(), cfg, futures::stream::pending());
+    let served = crate::cli::serve(
+        site.h.clone(),
+        cfg,
+        futures::stream::pending(),
+        Default::default(),
+    );
     let mut served = std::pin::pin!(served);
 
     tokio::select! {
@@ -642,7 +658,16 @@ async fn a_step_reserves_what_the_records_show_after_a_start() {
     fs::remove_file(site.worker.lane.cfg.root.join("ledger/.peaks")).unwrap();
     site.worker = Worker::new(Lane::new(site.worker.lane.cfg.clone()).await.unwrap());
     site.worker.shows.send_replace(Some(1));
-    site.worker.reconcile_runs(site.h.clone()).await.unwrap();
+    let ended = site.saved(FIRST).await;
+    assert_eq!(ended["published"], true);
+    let name = key(FIRST);
+    let read = site.memory.gate(&format!("get:{name}"));
+    tokio::select! {
+        biased;
+        () = read.reached() => panic!("startup read a historical build by key"),
+        result = site.worker.reconcile_runs(site.h.clone()) => result.unwrap(),
+    }
+    read.open();
     let mut fresh = site.ask(SECOND);
     fresh["replaces"] = FIRST.into();
     site.worker.submit(site.h.clone(), fresh).await.unwrap();
@@ -898,6 +923,46 @@ async fn a_pass_outlives_a_hub_that_is_away_as_it_ends() {
     assert_eq!(row["status"], "pass", "{row}");
     assert!(*missed.lock().unwrap() >= 3);
     site.worker.drained().await;
+    // Nothing said then whose build it was, so that progress is not told.
+    let told = site
+        .memory
+        .stored()
+        .into_iter()
+        .map(|m| m.decode().unwrap());
+    let mut steps = told
+        .filter(|m| m.env.kind == "evt.builder.progress")
+        .map(|m| m.body["fields"][0].clone());
+    assert!(steps.all(|steps| steps["value"] != steps["total"]));
+}
+
+/// hgl-ai#6162: main has moved on since the former builder of the build chose it. And the
+/// build was here before, so its files are in the way.
+#[tokio::test(start_paused = true)]
+async fn a_build_that_moved_uses_what_its_former_attempt_had_chosen() {
+    for recipe in [None, Some(1)] {
+        let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+        let main = "9".repeat(40);
+        let mut row = site.ask(FIRST);
+        row["moved"] = json!([{"from":"host-a","at":"20261218T170000Z"},
+            {"from":"host-b","at":"20261218T180000Z"}]);
+        row["resolved"] = json!({"main":main,"recipe_rev":recipe});
+        let logs = site.root.path().join("task/logs").join(FIRST);
+        let stale = logs.join("artifacts/lint@first/report");
+        fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        fs::write(&stale, "old").unwrap();
+        site.worker.submit(site.h.clone(), row).await.unwrap();
+        let row = site.ended(FIRST).await;
+        site.worker.drained().await;
+        if recipe.is_some() {
+            assert_eq!(row["status"], "not-run", "{row}");
+            let why = row["reason"].as_str().unwrap();
+            assert!(why.starts_with("the recipe is not the one"), "{why}");
+            continue;
+        }
+        assert_eq!(row["status"], "pass", "{row}");
+        assert_eq!(row["checked_base"], main);
+        assert!(logs.is_dir() && !stale.exists());
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1330,6 +1395,227 @@ async fn wait_for_checkout(before_registration: bool) {
     let _claimed = next.await.unwrap().unwrap();
     assert_eq!(site.saved(SECOND).await["status"], "running");
     site.worker.drained().await;
+}
+
+/// #5993. The writer of an expired build may never end. Its checkout stays reserved, but a
+/// queued build of the change does not hold the landing line behind it for good.
+#[tokio::test(start_paused = true)]
+async fn a_checkout_that_is_never_freed_ends_the_builds_that_wait_for_it() {
+    const FOURTH: &str = "20261218-163500-4c2a22";
+    let mut site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.list_build();
+    let make = site.hold_make().await;
+    site.submit(SECOND).await;
+    site.worker.slots.asked().await;
+    // The wait behind a build that still runs does not count.
+    site.clock.advance(chrono::Duration::minutes(15));
+    assert_eq!(site.ended(FIRST).await["status"], "not-run");
+    let limit = std::time::Duration::from_secs(20 * 60);
+    site.worker.lane.cfg.waits.set(crate::waits::Waits {
+        build_limit: limit,
+        ..Default::default()
+    });
+    let whole = chrono::Duration::from_std(limit).unwrap();
+    while site.armed.recv().await.unwrap() != whole {}
+    assert_eq!(site.saved(SECOND).await["status"], "queued");
+
+    site.clock.advance(whole);
+    let row = site.ended(SECOND).await;
+    assert_eq!(row["status"], "not-run", "{row}");
+    // The coordinator asks again for a host fault, not for a build that was ended.
+    assert!(row["not_run_cause"].is_null(), "{row}");
+    let reason = row["reason"].as_str().unwrap();
+    assert!(reason.contains(FIRST) && reason.contains("1200s"), "{row}");
+    // Another try does not wait as long again.
+    site.submit(THIRD).await;
+    assert_eq!(site.ended(THIRD).await["status"], "not-run");
+    site.worker.drained().await;
+    assert!(site.worker.kept.has(FIRST));
+    assert!(site.script.tree.lock().unwrap().events.is_empty());
+    let told = |id: &str| {
+        let stored = site.memory.stored();
+        let of = |s: &&hgl_ai_kit::hub::memory::Stored| {
+            s.subject == "evt.builder.not_run" && s.decode().unwrap().body["id"] == id
+        };
+        stored.iter().filter(of).count()
+    };
+    assert_eq!([told(FIRST), told(SECOND), told(THIRD)], [1, 1, 1]);
+
+    drop(make);
+    let rows = site.h.doc_watch(&key(FIRST)).await.unwrap();
+    let mut free =
+        rows.filter(|row| std::future::ready(row.as_ref().unwrap().value["taking_tree"].is_null()));
+    free.next().await.unwrap().unwrap();
+    site.submit(FOURTH).await;
+    assert_eq!(site.ended(FOURTH).await["status"], "pass");
+    site.worker.drained().await;
+}
+
+/// FIRST has expired, and its writer keeps the checkout until the sender is dropped.
+async fn expired(site: &Site) -> mpsc::Sender<()> {
+    site.list_build();
+    let make = site.hold_make().await;
+    site.clock.advance(chrono::Duration::minutes(15));
+    assert_eq!(site.ended(FIRST).await["status"], "not-run");
+    make
+}
+
+/// The hub never answers the write that says what the build waits for.
+#[tokio::test(start_paused = true)]
+async fn a_stuck_queue_report_holds_up_neither_the_deadline_nor_an_end() {
+    for end in [false, true] {
+        let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+        let make = expired(&site).await;
+        let report = site.memory.gate(&format!("put:{}", key(SECOND)));
+        site.submit(SECOND).await;
+        report.reached().await;
+        let row = if end {
+            let ended = site.worker.end(site.h.as_ref(), SECOND).await;
+            ended.unwrap().value
+        } else {
+            site.clock.advance(chrono::Duration::minutes(15));
+            site.ended(SECOND).await
+        };
+        assert_eq!(row["status"], "not-run", "{row}");
+        if end {
+            assert_eq!(row["not_run_cause"], "ended", "{row}");
+        } else {
+            assert!(row["reason"].as_str().unwrap().contains(FIRST), "{row}");
+        }
+        site.worker.drained().await;
+        drop(make);
+    }
+}
+
+/// The same, but the checkout comes free. The build reads its record again and runs.
+#[tokio::test(start_paused = true)]
+async fn a_stuck_queue_report_does_not_hold_up_a_free_checkout() {
+    let mut site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let make = expired(&site).await;
+    let report = site.memory.gate(&format!("put:{}", key(SECOND)));
+    site.submit(SECOND).await;
+    report.reached().await;
+    while site.armed.try_recv().is_ok() {}
+    drop(make);
+    let retry = crate::waits::Waits::default().owner_retry;
+    let retry = chrono::Duration::from_std(retry).unwrap();
+    while site.armed.recv().await.unwrap() != retry {}
+    site.clock.advance(retry);
+    let row = site.ended(SECOND).await;
+    assert_eq!(row["status"], "pass", "{row}");
+    site.worker.drained().await;
+}
+
+/// The waiter sees the free slot first. Then the holder is kept, and the hub does not take
+/// its event, so its job does not end.
+#[tokio::test(start_paused = true)]
+async fn a_waiter_learns_of_a_kept_checkout_before_its_build_is_published() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.list_build();
+    let make = site.hold_make().await;
+    site.submit(SECOND).await;
+    site.worker.slots.asked().await;
+    let save = site.memory.gate(&format!("put:{}", key(FIRST)));
+    let publish = site.memory.gate("publish:evt.builder.not_run");
+    site.clock.advance(chrono::Duration::minutes(15));
+    save.reached().await;
+    assert_eq!(site.worker.slots.available_permits(), 1);
+    // Let the waiter look at the line without the slot.
+    tokio::task::yield_now().await;
+    save.open();
+    publish.reached().await;
+    assert!(site.worker.kept.has(FIRST));
+    assert!(site.worker.active.lock().unwrap().contains_key(FIRST));
+    site.clock.advance(chrono::Duration::minutes(15));
+    let row = site.ended(SECOND).await;
+    assert_eq!(row["status"], "not-run", "{row}");
+    assert!(row["reason"].as_str().unwrap().contains(FIRST), "{row}");
+    publish.open();
+    site.worker.drained().await;
+    drop(make);
+}
+
+/// A former process has stated the end of its build, before this start or after it, and
+/// still holds it for a writer. Or it lets the build go, with or without a stated end, and
+/// this builder cannot read the record. The deadline counts, but nothing is freed.
+#[tokio::test(start_paused = true)]
+async fn a_checkout_that_a_former_process_never_frees_ends_the_builds_that_wait_for_it() {
+    use hgl_ai_kit::Clock as _;
+    for (before, after, lets_go) in [
+        (true, false, false),
+        (false, true, false),
+        (true, false, true),
+        (false, false, true),
+    ] {
+        let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+        site.list_build();
+        let (h, next) = (site.h.as_ref(), &site.worker);
+        let former = crate::live::Live::new(&next.lane.cfg.root);
+        assert!(former.take(FIRST).unwrap());
+        let mut r = site.ask(FIRST);
+        r["status"] = "running".into();
+        r["taking_tree"] = true.into();
+        h.doc_create(&key(FIRST), r).await.unwrap();
+        let end = async || {
+            let mut d = get(h, FIRST).await.unwrap();
+            d.value["status"] = "not-run".into();
+            d.value["reason"] = "build limit".into();
+            d.value["ended_at"] = utc_stamp(site.clock.now()).into();
+            d.value["published"] = true.into();
+            h.doc_update(&d.name, d.value, d.revision).await.unwrap();
+        };
+        if before {
+            end().await;
+        }
+        let beside = next.look_beside(h).await.unwrap();
+        next.reconcile_runs(site.h.clone()).await.unwrap();
+        let waits = async {
+            site.submit(SECOND).await;
+            next.slots.asked().await;
+            if after {
+                // A build that still runs there has a limit of its own.
+                site.clock.advance(chrono::Duration::hours(1));
+                end().await;
+                let mut ended = next.beside.ended();
+                ended.wait_for(|e| e.contains_key(FIRST)).await.unwrap();
+                assert_eq!(site.saved(SECOND).await["status"], "queued");
+            }
+            let mut finished = next.finished.subscribe();
+            let mut read = None;
+            if lets_go {
+                let held = site.memory.gate(&format!("get:{}", key(FIRST)));
+                former.release(FIRST);
+                held.reached().await;
+                read = Some(held);
+            }
+            site.clock.advance(chrono::Duration::minutes(15));
+            let row = site.ended(SECOND).await;
+            assert_eq!(row["status"], "not-run", "{row}");
+            assert!(row["reason"].as_str().unwrap().contains(FIRST), "{row}");
+            assert_eq!(next.held_beside(FIRST), !lets_go);
+            assert!(!next.kept.has(FIRST));
+            assert_eq!(next.slots.available_permits(), 0);
+            assert_eq!(site.saved(FIRST).await["taking_tree"], true);
+            assert!(site.script.tree.lock().unwrap().events.is_empty());
+
+            // Once that process lets it go, this one frees the checkout.
+            match read {
+                Some(held) => held.open(),
+                None => former.release(FIRST),
+            }
+            while next.held_beside(FIRST) || next.slots.available_permits() == 0 {
+                finished.changed().await.unwrap();
+            }
+            assert!(site.saved(FIRST).await["taking_tree"].is_null());
+            site.submit(THIRD).await;
+            assert_eq!(site.ended(THIRD).await["status"], "pass");
+        };
+        tokio::select! {
+            ended = next.follow_beside(&site.h, beside) => panic!("{ended:?}"),
+            () = waits => {}
+        }
+        next.drained().await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1864,6 +2150,127 @@ async fn a_stop_does_not_wait_for_a_command_that_may_never_end() {
     ownership.abort();
 }
 
+/// The cleanup of FIRST, a lost build, has reached its limit, and the successor hears of
+/// it. Its writer has the checkout until the sender is dropped.
+async fn expired_cleanup(site: &Site) -> mpsc::Sender<()> {
+    site.list_build();
+    let make = site.hold_make().await;
+    let (entered, freeing) = oneshot::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    *site.script.free.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered.send(());
+        let _ = wait.recv();
+    }));
+    let wake = owner::late_doc("host-a");
+    let mut told = site.h.doc_watch(&wake).await.unwrap();
+    site.worker.fence();
+    drop(make);
+    freeing.await.unwrap();
+    site.clock.advance(chrono::Duration::minutes(15));
+    // The successor hears of it only after the limit.
+    told.next().await.unwrap().unwrap();
+    go
+}
+
+/// hgl-ai#6013: the cleanup of a lost build reaches its limit, and its writer goes on. The
+/// tree is freed once, whether a stop comes first or the writer ends.
+#[tokio::test(start_paused = true)]
+async fn an_expired_cleanup_of_a_lost_build_holds_up_no_stop() {
+    for stop in [true, false] {
+        let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+        let go = expired_cleanup(&site).await;
+        let worker = &site.worker;
+        assert!(worker.drained().now_or_never().is_none());
+        if stop {
+            worker.quiesce();
+            worker.drained().await;
+            assert!(worker.slots.writing(FIRST));
+            let next = crate::live::Live::new(&worker.lane.cfg.root);
+            assert!(!next.take(FIRST).unwrap());
+            drop(go);
+            worker.slots.writer_done(FIRST).await;
+        } else {
+            // It goes on at the writer's end, without the next try being due.
+            site.script.tree.lock().unwrap().list = Some(json!([]));
+            drop(go);
+            worker.drained().await;
+            assert!(worker.reserved.lock().unwrap().is_empty());
+        }
+        let events = site.script.tree.lock().unwrap().events.clone();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["user"]["build"], FIRST);
+    }
+}
+
+/// hgl-ai#6013: the new owner of a remote root frees the checkout, so this worker tries no
+/// more. Its expired writer still goes on, and the exit does not wait for it.
+#[tokio::test(start_paused = true)]
+async fn an_expired_cleanup_on_a_superseded_root_holds_up_no_exit() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.script
+        .superseded
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let go = expired_cleanup(&site).await;
+    let worker = &site.worker;
+    // Without a stop.
+    worker.drained().await;
+    assert!(worker.slots.writing(FIRST));
+    assert_eq!(worker.leaves_writers().now_or_never(), Some(true));
+    let next = crate::live::Live::new(&worker.lane.cfg.root);
+    assert!(!next.take(FIRST).unwrap());
+    drop(go);
+    worker.slots.writer_done(FIRST).await;
+    assert!(!worker.leaves_writers().await);
+}
+
+/// hgl-ai#6013: one sweep has freed the checkout and still writes the record when another
+/// one starts, which then fails.
+#[tokio::test(start_paused = true)]
+async fn a_failed_sweep_beside_one_that_freed_the_checkout_leaves_no_live_file() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.list_build();
+    let mut row = site.ask(FIRST);
+    row["status"] = "not-run".into();
+    row["taking_tree"] = true.into();
+    site.h.doc_create(&key(FIRST), row.clone()).await.unwrap();
+    let worker = &site.worker;
+    assert!(worker.live.take(FIRST).unwrap());
+    worker.kept.add(&row);
+    let place = owner::place(&row);
+
+    let update = site.memory.gate(&format!("put:{}", key(FIRST)));
+    let mut first = Box::pin(worker.free_kept(site.h.as_ref(), Some(&place)));
+    tokio::select! {
+        () = update.reached() => {}
+        () = &mut first => panic!("the sweep wrote no record"),
+    }
+    let (entered, listing) = oneshot::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    *site.script.list.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered.send(());
+        let _ = wait.recv();
+    }));
+    let mut second = Box::pin(worker.free_kept(site.h.as_ref(), Some(&place)));
+    tokio::select! {
+        listing = listing => listing.unwrap(),
+        () = &mut second => panic!("the second sweep did not list"),
+    }
+    update.open();
+    first.await;
+    let file = worker.lane.cfg.root.join("live").join(FIRST);
+    assert!(worker.kept.has(FIRST) && file.exists());
+    // Its list fails, so the next sweep has to let the build go.
+    site.script.tree.lock().unwrap().list = None;
+    drop(go);
+    second.await;
+    assert!(!worker.slots.writing(FIRST));
+    assert!(worker.kept.has(FIRST) && file.exists());
+    site.script.tree.lock().unwrap().list = Some(json!([]));
+    worker.free_kept(site.h.as_ref(), Some(&place)).await;
+    assert!(!worker.kept.has(FIRST) && !file.exists());
+    assert!(site.saved(FIRST).await["taking_tree"].is_null());
+}
+
 /// hgl-ai#4390: from the drain to the build that waited for its end.
 #[tokio::test(start_paused = true)]
 async fn a_build_that_waits_on_a_drained_builder_runs_after_a_resume() {
@@ -2278,6 +2685,133 @@ async fn figures_are_followed_into_a_rules_bucket_made_again() {
     follow.abort();
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_kept_writer_only_blocks_its_own_pool_checkout() {
+    let site = Site::new("").await;
+    let lane = &site.worker.lane;
+    let first = crate::lane::FIRST_POOL_TREE;
+    let second = format!("host-a=demo={}", first + 1);
+    let kept = site.root.path().canonicalize().unwrap();
+    let dir = kept.join("busy");
+    fs::create_dir(&dir).unwrap();
+    *site.script.kept_dir.lock().unwrap() = Some(dir.to_str().unwrap().into());
+    site.script
+        .kept
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    {
+        let mut tree = site.script.tree.lock().unwrap();
+        tree.checkout["key"] = second.clone().into();
+        tree.list = Some(json!([
+            {"host":"host-a","key":format!("host-a=demo={first}"),"path":dir,
+             "user":{"kind":"build","build":FIRST}},
+            {"host":"host-a","key":second,"path":tree.checkout["dir"]}
+        ]));
+    }
+    let row = landed_artifact(SECOND, "two", 1);
+    let cancel = Cancel::default();
+    // An unknown writer still fences even the second directory.
+    let scoped = site.script.kept_dir.lock().unwrap().take();
+    assert!(lane.take(&row, &cancel).is_err());
+    *site.script.kept_dir.lock().unwrap() = scoped;
+    let (_, taken) = lane.take(&row, &cancel).unwrap();
+    assert_eq!(taken, second);
+    assert!(lane.free(&taken, SECOND).unwrap());
+    let tree = site.script.tree.lock().unwrap();
+    assert_eq!(tree.makes.len(), 1);
+    assert_eq!(tree.makes[0]["task"]["issue"], first + 1);
+}
+
+fn landed_artifact(id: &str, unit: &str, seq: u64) -> Value {
+    let mut r = record(id, "queued");
+    r["purpose"] = "artifact".into();
+    r["unit"] = unit.into();
+    r["landing"] = 12.into();
+    r["landing_seq"] = seq.into();
+    r["head"] = HEAD.into();
+    r
+}
+
+#[tokio::test(start_paused = true)]
+async fn landed_units_run_together_and_a_later_unit_waits_for_activation() {
+    let site = Site::with("", |r| r.slots = Some(3)).await;
+    let (worker, h) = (&site.worker, site.h.as_ref());
+    let cancel = Cancel::default();
+    let slots = &worker.slots;
+    let one = landed_artifact(FIRST, "one", 1);
+    let running = slots.for_build(&one, &cancel).await.unwrap();
+    let two = landed_artifact(SECOND, "two", 1);
+    let other = slots.for_build(&two, &cancel).await.unwrap();
+    let next = landed_artifact(THIRD, "one", 2);
+    h.doc_create(&key(THIRD), next).await.unwrap();
+    let mut d = get(h, THIRD).await.unwrap();
+    let mut waits = Box::pin(worker.claim(h, &mut d, &cancel));
+    assert!(waits.as_mut().now_or_never().is_none());
+    assert_eq!(
+        site.saved(THIRD).await["reason"],
+        format!("waits for build {FIRST} of the same unit")
+    );
+    assert_eq!(slots.available_permits(), 1);
+
+    // No waiting or running landing holds main. Earlier turns still proceed.
+    let refresh = slots.try_activation().unwrap();
+    drop(running);
+    let _held = waits.await.unwrap().unwrap();
+    drop(other);
+    let later = landed_artifact(SECOND, "two", 3);
+    h.doc_create(&key(SECOND), later).await.unwrap();
+    let mut later = get(h, SECOND).await.unwrap();
+    let mut waits = Box::pin(worker.claim(h, &mut later, &cancel));
+    assert!(waits.as_mut().now_or_never().is_none());
+    assert_eq!(
+        site.saved(SECOND).await["reason"],
+        "waits for recipe activation on host-a"
+    );
+    assert_eq!(slots.available_permits(), 2);
+    drop(refresh);
+    assert!(waits.await.unwrap().is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_newer_landing_during_a_slot_wait_ends_the_old_build_before_checkout() {
+    let site = Site::new("").await;
+    let (worker, h) = (&site.worker, site.h.as_ref());
+    let old = landed_artifact(SECOND, "one", 7);
+    h.doc_create(&key(SECOND), old.clone()).await.unwrap();
+    let mut d = get(h, SECOND).await.unwrap();
+    let busy = worker.slots.acquire().await.unwrap();
+    let cancel = Cancel::default();
+    let mut waits = Box::pin(worker.claim(h, &mut d, &cancel));
+    assert!(waits.as_mut().now_or_never().is_none());
+    let mut new = landed_artifact(FIRST, "one", 8);
+    new["landing"] = 3.into();
+    new["head"] = "c".repeat(40).into();
+    for field in ["repo", "unit", "platform", "arch", "purpose", "status"] {
+        let mut different = new.clone();
+        different[field] = "not-run".into();
+        assert_eq!(landing::newer(&old, [&different].into_iter()), None);
+    }
+    assert_eq!(landing::newer(&new, [&old].into_iter()), None);
+    let mut retry = old.clone();
+    retry["retry_of"] = THIRD.into();
+    assert_eq!(landing::newer(&retry, [&new].into_iter()), None);
+    h.doc_create(&key(FIRST), new).await.unwrap();
+    drop(busy);
+    assert!(waits.await.unwrap().is_none());
+    let saved = site.saved(SECOND).await;
+    assert_eq!(saved["status"], "not-run");
+    assert_eq!(saved["superseded_by"], FIRST);
+    assert_eq!(saved["published"], true);
+    assert!(saved["queue_position"].is_null());
+    assert!(saved["reason"].as_str().unwrap().contains(FIRST));
+    assert!(site.script.tree.lock().unwrap().makes.is_empty());
+    assert_eq!(worker.slots.available_permits(), 1);
+    worker
+        .record_landing(h, "demo", 12, json!({"ended":true,"builds":[SECOND]}))
+        .await
+        .unwrap();
+    assert_eq!(site.script.tree.lock().unwrap().removed, ["host-a=demo=12"]);
+}
+
 /// hgl-ai#3465: the kit fences the hub of an unskipped landing once its handler returns,
 /// and the build that the handler queued is claimed only after that.
 #[tokio::test(start_paused = true)]
@@ -2290,7 +2824,13 @@ async fn an_unskipped_landing_builds_once_when_its_claim_comes_after_the_handler
         }
         let root = site.root.path();
         let landed = HEAD;
-        site.script.tree.lock().unwrap().checkout["key"] = "host-a=hgl-ai".into();
+        let first_tree = crate::lane::FIRST_POOL_TREE;
+        let checkout = format!("host-a=hgl-ai={}", first_tree + 1);
+        {
+            let mut tree = site.script.tree.lock().unwrap();
+            tree.busy = 1;
+            tree.checkout["key"] = checkout.clone().into();
+        }
         // Of all waits, only that for a claim that failed has this length.
         let waits = "[builder.waits]\nowner_retry = '7m'\n";
         fs::write(root.join("host.toml"), waits).unwrap();
@@ -2370,6 +2910,16 @@ async fn an_unskipped_landing_builds_once_when_its_claim_comes_after_the_handler
         let row = site.saved(&id).await;
         assert_eq!(row["status"], "pass", "{row}");
         assert_eq!(row["published"], true, "{row}");
+        {
+            let tree = site.script.tree.lock().unwrap();
+            assert_eq!(tree.makes.len(), 2);
+            for (make, issue) in tree.makes.iter().zip([first_tree, first_tree + 1]) {
+                assert_eq!(make["task"], json!({"repo":"hgl-ai","issue":issue}));
+                assert_eq!(make["at"], HEAD);
+                assert_eq!(make["user"]["build"], id);
+            }
+            assert!(tree.events.iter().any(|e| e["key"] == checkout));
+        }
         let sent = site.memory.stored();
         assert_eq!(sent.iter().filter(|s| s.subject == BUILT).count(), 1);
         service.stop().await.unwrap();
@@ -2403,7 +2953,8 @@ async fn the_lane_passes_the_checks_proof_base_only_to_proof_compile() {
         )
         .await;
         if purpose == "artifact" {
-            site.script.tree.lock().unwrap().checkout["key"] = format!("host-a={HOME}").into();
+            site.script.tree.lock().unwrap().checkout["key"] =
+                format!("host-a={HOME}={}", crate::lane::FIRST_POOL_TREE).into();
         }
         let record = json!({
             "id": FIRST, "repo": HOME, "unit": "checks", "head": HEAD, "base": base,

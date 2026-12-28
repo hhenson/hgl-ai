@@ -17,7 +17,7 @@ lock files, locks with unknown status, or leftover temporary directories under
 a running process are not flagged as stale), rejecting extra arguments or
 `--request` before reading any request payload with usage exit 2.
 `list [--local] [--stale] [--repo REPO] [--seat SEAT]
-[--kind task|review|test|debug|gate|main] [--limit N] [--json]` is local;
+[--kind task|review|test|debug|gate|main] [--limit N] [--no-size] [--json]` is local;
 staleness uses age only. `--repo` matches the repository of task, review and
 main trees; `--seat` matches a legacy tree's seat or the seat of the turn
 holding a v3 tree (written name or seat key); `--kind` selects primary task
@@ -31,12 +31,17 @@ escaped table (`KEY`, `KIND`, `REPO`, `BRANCH`, `USER`, `SIZE`, `PATH`) or
 JSON row has `size_bytes` and `build_bytes`, the size of the tree's own `build`
 directory (`null` if absent or a link), and for a task's trees `life`, the
 place's current life (absent where unknown, or for a main or legacy tree). Both
-sizes are measured after the place lock is released.
+sizes are measured after the place lock is released. The walk lists every
+directory of each tree and reads the metadata of each entry for its length, so on a
+host with many trees it takes minutes. `--no-size` leaves out the walk and both
+fields, for a caller that reads only keys, paths and users (hgl-ai#6569); the table
+then has `-` under `SIZE`.
 
 Under the work root, `.tasks/<repo>#N` holds the primary tree and its
 `-test`, `-debug` and `-gate` siblings. Each directory has `src`, `build`
 and `tmp`. The first copy seeds its build directory from the idle build
-output of the primary tree. Main builds use `.main/<repo>`. One bare clone
+output of the primary tree, and takes along the builder's record of the roots
+of that output (`tmp/build-generation`). Main builds use `.main/<repo>`. One bare clone
 serves the repository. Legacy seat directories still list, rebind and remove.
 
 A stable lock serializes changes to the place. `make` and `copy` leave the

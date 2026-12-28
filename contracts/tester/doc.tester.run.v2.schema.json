@@ -4,6 +4,22 @@
   "$ref": "../builder/summary.v1.schema.json",
   "type": "object",
   "properties": {
+    "fetching": {
+      "description": "While running, progress through one build's artifacts. File numbers start at one. Bytes and size concern the current file, once its length is known.",
+      "type": "object",
+      "properties": {
+        "file": {"type": "integer", "minimum": 1},
+        "files": {"type": "integer", "minimum": 1},
+        "bytes": {"type": "integer", "minimum": 0},
+        "size": {"type": "integer", "minimum": 0}
+      },
+      "required": ["file", "files"]
+    },
+    "ready_rebuild": {
+      "type": "boolean",
+      "const": true,
+      "description": "Added (hgl-ai#6509). For a placed Ready pass, testers ensure one durable automatic release run for the build, even when its host disappeared before claiming it. Only that host executes it. After peer_grace_seconds of absence by the tester takeover rule, a peer rechecks absence and atomically ends the pending run as not-run with this flag at its current revision. A completed result or newer claim wins against that write. Never set it for a cancelled, ended or replaced task or work. Keep the build, asked.event and original ask id. The flag is permanent. No later claim, result, test note or retry against those artifacts may count. The coordinator leaves this not-run to the builders, which reconcile the document even if its event is lost (doc.builder.build.v2 replaced.ready_run)."
+    },
     "automatic_retry": {
       "description": "The coordinator requested this retry. Without this stamp a retry may be manual and the lander leaves it alone.",
       "type": "boolean"

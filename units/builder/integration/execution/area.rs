@@ -82,7 +82,10 @@ async fn fetch(home: &Home, row: &Value) -> tempfile::TempDir {
             let mut ask = ask.clone();
             ask["bytes"] = format!("{}-{}", held.len(), held.len() + 65536).into();
             let h = home.site.h.as_ref();
-            let reply = home.site.worker.local_read(h, "req.builder.artifact", &ask);
+            let reply = home
+                .site
+                .worker
+                .local_read(h, "req.builder.artifact", &ask, false);
             let value = reply.await.unwrap().value.unwrap();
             held.extend(STANDARD.decode(value["data"].as_str().unwrap()).unwrap());
             if held.len() as u64 == value["size"].as_u64().unwrap() {

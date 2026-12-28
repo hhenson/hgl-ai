@@ -152,7 +152,7 @@ async fn a_ready_that_the_hub_has_dropped_counts_by_the_newest_head() {
     for (head, times) in [(HEAD, 1), (NEXT, 0)] {
         let (p, _, ctx) = coding().await;
         // Folded, and not on the hub.
-        let mut ready = ready(30, head, None);
+        let mut ready = ready(21, head, None);
         ready.env.id = "ready-gone".into();
         play(&ctx, &ready).await;
         let mut m = refused(&p, &ready, "worker");
@@ -162,6 +162,28 @@ async fn a_ready_that_the_hub_has_dropped_counts_by_the_newest_head() {
         assert_eq!(all(&p, "note.sendback").len(), times);
         assert_eq!(handed(&p).len(), times);
     }
+}
+
+#[tokio::test]
+async fn a_dropped_ready_of_a_later_evt_counts_below_the_place_where_its_task_opened() {
+    let (p, _, ctx) = coding().await;
+    for (seq, kind) in [(59, "issue-closed"), (60, "issue-opened")] {
+        let mut m = event("forge/evt.forge.issue.v1.examples/ok/closed", seq);
+        m.env.about.as_mut().unwrap().repo = Some("demo".into());
+        m.body["number"] = json!(12);
+        m.body["kind"] = json!(kind);
+        if kind == "issue-opened" {
+            m.body.as_object_mut().unwrap().remove("closed_at");
+        }
+        play(&ctx, &m).await;
+    }
+    super::landing::restored::remake(&p);
+    upgrade(&p, 20);
+    let mut ready = ready(20, HEAD, None);
+    ready.env.id = "ready-gone".into();
+    play(&ctx, &ready).await;
+    play(&ctx, &refused(&p, &ready, "operator")).await;
+    assert_eq!(handed(&p).len(), 1);
 }
 
 #[tokio::test]
@@ -553,4 +575,43 @@ async fn a_refused_ready_is_held_back_until_its_repository_is_served() {
             assert_eq!(notes.map(|n| n.len()), want, "{to}");
         }
     }
+}
+
+/// The refusal of a Ready that has gone with its EVT comes after a new one at
+/// the same head.
+#[tokio::test]
+async fn a_late_refusal_of_an_earlier_evt_is_not_of_a_newer_ready() {
+    use super::landing::restored::{kept, remake};
+    let (p, _, ctx) = coding().await;
+    upgrade(&p, 60);
+    let first = sent(&p, &ctx, "ready-1").await;
+    let late = kept(&p, refused(&p, &first, "worker"));
+    remake(&p);
+    upgrade(&p, 20);
+    let second = sent(&p, &ctx, "ready-2").await;
+    assert!(second.place.seq < late.place.seq);
+    for _ in 0..2 {
+        play(&ctx, &late).await;
+    }
+    silent(&p);
+    play(&ctx, &refused(&p, &second, "worker")).await;
+    sent_back(&p);
+}
+
+/// The hand-back was kept by an earlier version, and EVT was made again since.
+#[tokio::test]
+async fn a_newer_ready_of_a_later_evt_takes_back_a_kept_hand_back() {
+    use super::landing::restored::{remake, unmark};
+    let (p, _, ctx) = coding().await;
+    let first = sent(&p, &ctx, "ready-1").await;
+    let m = refused(&p, &first, "worker");
+    assert_eq!(follows().handle(&ctx, &m).await, Handled::Done);
+    silent(&p);
+    unmark(&ctx).await;
+    remake(&p);
+    let second = sent(&p, &ctx, "ready-2").await;
+    assert!(second.place.seq < first.place.seq);
+    let served = offer(&p, "rules-1");
+    assert_eq!(played(false).handle(&ctx, &served).await, Handled::Done);
+    silent(&p);
 }

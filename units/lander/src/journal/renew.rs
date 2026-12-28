@@ -4,6 +4,7 @@
 //! done, so that a repeat does the same.
 use super::*;
 use crate::{
+    evidence::carry,
     follow,
     history::{self, History, Remade},
     queue::Readable,
@@ -13,7 +14,7 @@ use crate::{
     standing::{End, refused, refused_id},
 };
 use hgl_ai_kit::{
-    Changed, EventStep, Override, Place, clock::utc_stamp, hub::nats::MAX_MESSAGE_BYTES, way,
+    Changed, Claim, EventStep, Override, Place, clock::utc_stamp, hub::nats::MAX_MESSAGE_BYTES, way,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
@@ -28,6 +29,8 @@ const ENTRY: usize = 256;
 const SHORTENED: &str = " (cut: the old document has the part)";
 const TOO_LARGE: &str = "the old document is too large for this record: the lander's private \
                          copy under this request has it whole";
+/// The kit's first write for each override (`way::Claim`).
+const CLAIM: &str = "doc.lander.override-claim.";
 const LOST: &str = "the lander's saved queue was lost: ask again";
 const LEASE: &str = "part `_lease`: it could not be read";
 const CHANGED: &str = "the saved document has changed since this override began: send a new one";
@@ -156,7 +159,7 @@ struct Settled {
 }
 
 struct Landed {
-    prefix: Vec<Settled>,
+    prefix: Option<Vec<Settled>>,
     settled: Settled,
     nonce: String,
     /// Of an override: its request, and what the kit is to hear.
@@ -165,7 +168,7 @@ struct Landed {
 
 impl Landed {
     fn members(&self) -> impl Iterator<Item = &Settled> {
-        self.prefix.iter().chain([&self.settled])
+        self.prefix.iter().flatten().chain([&self.settled])
     }
 }
 
@@ -174,9 +177,10 @@ impl Landed {
 struct Plan {
     /// The name of the document that has the new queue.
     queue: String,
-    /// Earlier train members in landing order. Old plans have just `landed`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    prefix: Vec<Settled>,
+    /// Earlier members in landing order. Empty for a train of one.
+    /// Absent for a single landing and for plans predating trains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefix: Option<Vec<Settled>>,
     landed: Option<Settled>,
     /// The pages of the asks to refuse, each a [LandAsk].
     lost: Vec<String>,
@@ -187,6 +191,29 @@ struct Plan {
     ended: Vec<Fence>,
     /// The pages of all that was set aside, of which the answer has as much as it can.
     listed: Vec<String>,
+}
+
+impl Plan {
+    fn members(&self) -> impl Iterator<Item = &Settled> {
+        self.prefix.iter().flatten().chain(&self.landed)
+    }
+
+    async fn publish(&self, hub: &dyn Hub, repo: &str) -> Result<()> {
+        for landed in self.members() {
+            let Some(body) = &landed.event else { continue };
+            let id = landed_id(repo, landed.ask.pr, &landed.merge);
+            let event = Draft::new("evt.lander.landed", body.clone());
+            state_once(hub, event.id(id).about(landed.ask.about())).await?;
+        }
+        if self.prefix.is_some() {
+            let tip = &self.landed.as_ref().context("missing train tip")?.merge;
+            let rows = self
+                .members()
+                .map(|m| (m.ask.pr, m.ask.head.as_str(), m.merge.as_str()));
+            train::published(hub, repo, tip, rows).await?;
+        }
+        Ok(())
+    }
 }
 
 struct Sorted {
@@ -904,7 +931,7 @@ impl Sorter<'_> {
         .await?;
         let (prefix, landed) = match landed {
             Some(landed) => (landed.prefix, Some(landed.settled)),
-            None => (Vec::new(), None),
+            None => (None, None),
         };
         Ok(Plan {
             queue,
@@ -923,13 +950,7 @@ impl Sorter<'_> {
     async fn carry_out(&self, plan: &Plan, raw: &Value) -> Result<()> {
         let hub = self.hub.as_ref();
         self.keep_drops(raw).await?;
-        let members = || plan.prefix.iter().chain(&plan.landed);
-        for landed in members() {
-            let Some(body) = &landed.event else { continue };
-            let id = landed_id(self.repo, landed.ask.pr, &landed.merge);
-            let event = Draft::new("evt.lander.landed", body.clone());
-            state_once(hub, event.id(id).about(landed.ask.about())).await?;
-        }
+        plan.publish(hub, self.repo).await?;
         for fence in &plan.ended {
             self.end_fence(fence).await?;
         }
@@ -956,7 +977,7 @@ impl Sorter<'_> {
                 done => done?,
             }
         }
-        for Settled { ask, .. } in members() {
+        for Settled { ask, .. } in plan.members() {
             // No ask for this head is among the lost ones.
             let (landed, request) = ((ask.pr, ask.head.as_str()), [ask.request.clone()]);
             let read = Readable::of(self.repo, raw);
@@ -1132,7 +1153,10 @@ impl Sorter<'_> {
         };
 
         let attempt = &raw["attempt"];
-        let shared = kept.train_gate.as_ref().filter(|g| g.members.len() > 1);
+        let shared = kept
+            .train_gate
+            .as_ref()
+            .filter(|g| g.unit_train() || g.members.len() > 1);
         let pending = shared.is_some_and(|g| {
             g.members.iter().any(|m| {
                 known
@@ -1195,7 +1219,7 @@ impl Sorter<'_> {
             && record.is_none()
             && landed
                 .as_ref()
-                .is_none_or(|l| l.settled.merge != gate.tip().merge || l.prefix.is_empty())
+                .is_none_or(|l| l.settled.merge != gate.tip().merge || l.prefix.is_none())
         {
             self.check_unstated(gate, pending, &drops).await?;
         }
@@ -1401,6 +1425,8 @@ impl Sorter<'_> {
         // Without its row the gate is asked for again.
         let sound = |gate: &AskedOn| crate::git::full_head(&gate.main);
         kept.gates = last_of_each(rows(raw, "gates", sound, dropped), dropped);
+        // Without its row a new head cannot stop a build that is not recorded yet.
+        kept.sent = rows(raw, "sent", SentGate::is_sound, dropped);
         kept.train = rows(
             raw,
             "train",
@@ -1714,23 +1740,74 @@ impl Sorter<'_> {
         Ok(false)
     }
 
-    /// The request of the override that made this landing, by what is left of its attempt and
-    /// by the claim that the kit saved of the request.
-    async fn override_of(&self, attempt: &Value, land: &Land) -> Result<Option<String>> {
-        let request = attempt["ask"]["request"].as_str();
-        let Some(id) = request.filter(|id| land.by == By::Override && hub::is_id(id)) else {
+    /// The request of the override that made this landing. The verified mark names it
+    /// (hgl-ai#5283). That of an older lander does not: then it is what the attempt names, if
+    /// the kit saved a claim of it. Nothing else says whose push it was.
+    async fn override_of(
+        &self,
+        attempt: &Value,
+        land: &Land,
+        nonce: &str,
+        ends: &BTreeMap<String, Ended>,
+    ) -> Result<Option<String>> {
+        if land.by != By::Override {
+            return Ok(None);
+        }
+        let Some(named) = nonce_request(nonce) else {
+            let Some(id) = attempt["ask"]["request"].as_str() else {
+                return Ok(None);
+            };
+            let claim = self.claim_of(id, land).await?;
+            return Ok(claim.map(|_| id.to_owned()));
+        };
+        let claims = self.hub.doc_keys(CLAIM).await?;
+        let mut ids = claims.iter().filter_map(|key| key.strip_prefix(CLAIM));
+        let Some(id) = ids.find(|id| request_digest(id) == named) else {
             return Ok(None);
         };
-        let key = format!("doc.lander.override-claim.{id}");
-        let Some(claim) = self.hub.doc_get(&key).await? else {
+        let owed = self.is_unanswered(id, land, ends).await?;
+        Ok(owed.then(|| id.to_owned()))
+    }
+
+    /// The claim of this request, if it is of a `merge` of the head that landed. The kit goes
+    /// on with none that does not read or that names another request.
+    async fn claim_of(&self, id: &str, land: &Land) -> Result<Option<Claim>> {
+        if !hub::is_id(id) {
             return Ok(None);
+        }
+        let doc = match self.hub.doc_get(&format!("{CLAIM}{id}")).await {
+            Err(HubError::Invalid(_)) => None,
+            doc => doc?,
         };
-        let (body, item) = (&claim.value["body"], &claim.value["body"]["item"]);
-        let named = body["way"] == "merge"
-            && item["repo"] == self.repo
-            && item["pr"] == land.pr
-            && item["head"] == land.head;
-        Ok(named.then(|| id.to_owned()))
+        let read = doc.and_then(|doc| Claim::deserialize(&doc.value).ok());
+        Ok(read.filter(|claim| {
+            let item = &claim.body["item"];
+            claim.request == id
+                && claim.env["id"] == id
+                && claim.body["way"] == "merge"
+                && item["repo"] == self.repo
+                && item["pr"] == land.pr
+                && item["head"] == land.head
+        }))
+    }
+
+    /// Whether this override is of the head that landed and still has no answer. Where its
+    /// record does not read, the kit can give it none.
+    async fn is_unanswered(
+        &self,
+        id: &str,
+        land: &Land,
+        ends: &BTreeMap<String, Ended>,
+    ) -> Result<bool> {
+        let claim = self.claim_of(id, land).await?;
+        let open = claim.is_some_and(|claim| claim.refusal.is_none() && !claim.published);
+        if !open || ends.contains_key(id) {
+            return Ok(false);
+        }
+        match self.hub.doc_get(&format!("doc.lander.override.{id}")).await {
+            Err(HubError::Invalid(_)) => Ok(false),
+            record => Ok(record?.is_none()),
+        }
     }
 
     /// Reconstruct one decision from the verified mark or set-aside. The entire plan is
@@ -1800,10 +1877,11 @@ impl Sorter<'_> {
             .iter()
             .enumerate()
             .find_map(|(i, m)| m.as_ref()?.body.get("train_remaining").map(|v| (i, v)));
-        let legacy = prior
-            .first()
-            .and_then(Option::as_ref)
-            .is_some_and(|m| m.body.get("train_remaining").is_none());
+        let legacy = train.v == 2
+            && prior
+                .first()
+                .and_then(Option::as_ref)
+                .is_some_and(|m| m.body.get("train_remaining").is_none());
         let remaining = saved
             .as_ref()
             .and_then(|r| r.train.as_ref())
@@ -1837,7 +1915,7 @@ impl Sorter<'_> {
             } else {
                 // Never take the current queue's task or request. Even the
                 // same head may have returned in another task lifetime.
-                let bound = landed::visit_bound(train)?;
+                let bound = train.visit_bound()?;
                 r.history.lock().await.configure(r.figures);
                 let facts =
                     history::train_pulls(self.hub.as_ref(), r.history, repo, pr, bound).await?;
@@ -1860,23 +1938,48 @@ impl Sorter<'_> {
         }
 
         let mut prefix = Vec::new();
+        let mut paths: Vec<(u64, BTreeSet<String>)> = Vec::new();
+        let mut pairs = Vec::new();
         for (i, (base, member)) in train.steps().enumerate() {
             let (pr, merge) = (member.pr, &member.merge);
             let id = landed_id(repo, pr, merge);
             let ask = &entries[i].0;
+            // Both callers verified every clean merge. Deployment follows just
+            // the first-parent change. Overlap also includes the branch paths.
+            let ws = &r.remotes.ws;
+            let changed = carry::files(ws, base, merge, false).await?;
+            let deployed = landed::changed(train, &changed)?;
+            let (_, mut files) = carry::comparison(ws, base, &member.head).await?;
+            files.extend(changed);
+            pairs.extend(
+                paths
+                    .iter()
+                    .filter(|(_, earlier)| !earlier.is_disjoint(&files))
+                    .map(|(earlier, _)| [*earlier, pr]),
+            );
+            paths.push((pr, files));
+
             let moved = json!({"previous_main":base,"merge_commit":merge,"resulting_main":tip});
             let mut body = if let Some(events) = &events {
                 events[i].body.clone()
             } else if let Some(m) = &prior[i] {
                 m.body.clone()
             } else {
-                let units = if merge == tip {
-                    follow::touched(&r.remotes.ws, r.file, repo, (&train.land.base, tip)).await?
-                } else {
-                    Vec::new()
+                let units = match &deployed {
+                    Some(units) => json!(units),
+                    None if merge == tip => {
+                        json!(follow::touched(ws, r.file, repo, (&train.land.base, tip)).await?)
+                    }
+                    None => json!([]),
                 };
                 json!({"merge":moved,"units":units,"mark":"rules"})
             };
+            if let Some(units) = deployed {
+                ensure!(
+                    body["units"] == json!(units),
+                    "conflicting train units {id}"
+                );
+            }
             body.as_object_mut()
                 .context("invalid train event")?
                 .remove("train_remaining");
@@ -1920,24 +2023,6 @@ impl Sorter<'_> {
             gate.is_none() || pin.is_some(),
             "another gate owns the train work"
         );
-        // The mark proves the exact ordered Git comparisons. Recompute the
-        // pairs even when both copies of the decision have been lost.
-        let mut paths: Vec<(u64, BTreeSet<String>)> = Vec::new();
-        let mut pairs = Vec::new();
-        for (base, m) in train.steps() {
-            let stage = crate::landing::Stage::Member {
-                base: &train.land.base,
-                merge: &m.merge,
-            };
-            let (_, files) = r.remotes.merged_paths(base, &m.head, stage).await?;
-            pairs.extend(
-                paths
-                    .iter()
-                    .filter(|(_, earlier)| !earlier.is_disjoint(&files))
-                    .map(|(pr, _)| [*pr, m.pr]),
-            );
-            paths.push((m.pr, files));
-        }
         if let Some(pin) = pin {
             ensure!(
                 pin.overlaps() == pairs,
@@ -1947,7 +2032,7 @@ impl Sorter<'_> {
         train::archive_overlaps(self.hub.as_ref(), repo, train, &pairs).await?;
         let settled = prefix.pop().context("empty train")?;
         Ok(Some(Landed {
-            prefix,
+            prefix: Some(prefix),
             settled,
             nonce: train.nonce.clone(),
             ended: None,
@@ -2024,8 +2109,9 @@ impl Sorter<'_> {
         }
         let repo = self.repo;
         let id = landed_id(repo, land.pr, &merge);
-        let stated = self.hub.fetch(&id).await?;
-        let stated = stated.is_some_and(|m| m.place.stream == hub::EVENTS);
+        let event = self.hub.fetch(&id).await?;
+        let event = event.filter(|m| m.place.stream == hub::EVENTS);
+        let stated = event.is_some();
         let attempt = &raw["attempt"];
         let named = attempt["ask"]["pr"] == land.pr && attempt["ask"]["head"] == land.head;
         let of_land = |a: &&LandAsk| a.pr == land.pr && a.head == land.head;
@@ -2059,7 +2145,18 @@ impl Sorter<'_> {
         // So does an ask that only the attempt itself names as its own.
         let mut of_own = owned().filter(|k| k.ask.as_ref().is_some_and(|a| of_land(&a)));
         let own = of_own.any(|k| !k.by_attempt || !other);
-        if !same && !own && (stated || other) {
+        // It can be stated and its override still have no answer. The event says for certain
+        // whose merge it is, whatever is left of the attempt.
+        let forced = event.as_ref().map(|m| &m.body["override"]);
+        let by_event = forced.and_then(|forced| forced["request"].as_str());
+        let owed = match by_event {
+            Some(id) if land.by == By::Override && (same || !other) => {
+                let owed = self.is_unanswered(id, &land, &kept.ends).await?;
+                owed.then(|| id.to_owned())
+            }
+            _ => None,
+        };
+        if !same && !own && owed.is_none() && (stated || other) {
             return Ok(None);
         }
         // The attempt's own ask says best what landed: another can name the same head with
@@ -2093,15 +2190,21 @@ impl Sorter<'_> {
                 }
             }
         }
-        // What an override saved, where the attempt that it is in is this one.
-        let request = match same {
-            true => self.override_of(attempt, &land).await?,
-            false => None,
+        // What an override saved, where the attempt that it is in is this one. An attempt of
+        // which nothing reads names no other.
+        let request = match owed {
+            Some(id) => Some(id),
+            None if by_event.is_none() && (same || !stated && !other) => {
+                self.override_of(attempt, &land, &made.nonce, &kept.ends)
+                    .await?
+            }
+            None => None,
         };
         let over = request.as_ref();
         let over = over.and_then(|_| Over::deserialize(&attempt["over"]).ok());
         let ended = request.clone().map(|request| {
             let unmet = over.as_ref().map(|over| over.unmet.clone());
+            let unmet = unmet.or_else(|| forced?["unmet"].as_array().cloned());
             let merged = Merged {
                 merge: merge.clone(),
                 previous_main: land.base.clone(),
@@ -2127,7 +2230,7 @@ impl Sorter<'_> {
                     "units": units,
                     "mark": mark
                 });
-                let forced = request.zip(over).map(|(request, over)| {
+                let by_override = request.zip(over).map(|(request, over)| {
                     let mut body = body.clone();
                     body["mark"] = json!("override");
                     body["override"] = json!({
@@ -2139,14 +2242,14 @@ impl Sorter<'_> {
                     body
                 });
                 let valid = |body: &Value| schema::accepts("evt.lander.landed.v1", body);
-                let body = forced.filter(valid).unwrap_or(body);
+                let body = by_override.filter(valid).unwrap_or(body);
                 ensure!(valid(&body), "invalid landed event");
                 Some(body)
             }
         };
         let settled = Settled { ask, merge, event };
         Ok(Some(Landed {
-            prefix: Vec::new(),
+            prefix: None,
             settled,
             nonce: made.nonce,
             ended,
@@ -2157,6 +2260,44 @@ impl Sorter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_keeps_a_train_of_one_through_publication_and_retry() -> Result<()> {
+        let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let hub = memory.connect("lander");
+        let train = attempt::Train::read(serde_json::from_str(include_str!(
+            "../../../../contracts/lander/landing-attempt.v4.examples/ok/one-member.json"
+        ))?)?;
+        let member = &train.land.members[0];
+        let ask = LandAsk::named("demo", "ask-12", &json!(member)).unwrap();
+        let units = landed::changed(&train, &["units/alpha/lib.rs".into()].into())?;
+        let merge = &member.merge;
+        let event = json!({"units":units, "mark":"rules", "merge":{
+            "previous_main":train.land.base, "merge_commit":merge, "resulting_main":merge
+        }});
+        let mut raw = json!({"queue":"q", "lost":[], "fences":{}, "listed":[],
+            "landed":{"ask":ask,"merge":merge,"event":event}});
+        let old: Plan = serde_json::from_value(raw.clone())?;
+        assert!(old.prefix.is_none());
+        assert_eq!(json!(old), raw);
+        raw["prefix"] = json!([]);
+        let plan: Plan = serde_json::from_value(raw.clone())?;
+        assert_eq!(json!(plan), raw);
+        let key = train::publication_key("demo", merge)?;
+        for _ in 0..2 {
+            plan.publish(&hub, "demo").await?;
+            let doc = hub.doc_get(&key).await?.unwrap();
+            assert_eq!(
+                doc.value["members"],
+                json!([{"pr":12,"head":member.head,"merge":merge}])
+            );
+        }
+        assert_eq!(memory.stored().len(), 1);
+        raw["landed"]["event"]["units"] = json!([]);
+        let conflict: Plan = serde_json::from_value(raw)?;
+        assert!(conflict.publish(&hub, "demo").await.is_err());
+        Ok(())
+    }
 
     #[test]
     fn a_drop_cannot_replace_a_confirmed_decision_with_less_or_another() {
@@ -2281,6 +2422,21 @@ mod tests {
                 "1 more parts, which only the old document shows".into()
             ]
         );
+    }
+
+    #[test]
+    fn the_nonce_of_an_override_names_its_request_and_no_other() {
+        let longest = "r".repeat(160);
+        for request in ["merge-1", &longest] {
+            let nonce = override_nonce(request);
+            assert!(hub::is_id(&nonce), "{nonce}");
+            assert_eq!(nonce.len(), hub::new_id().len(), "{nonce}");
+            assert_ne!(nonce, override_nonce(request));
+            let named = nonce_request(&nonce).unwrap();
+            assert_eq!(named, request_digest(request));
+            assert_ne!(named, request_digest("merge-2"));
+        }
+        assert!(nonce_request(&hub::new_id()).is_none());
     }
 
     #[test]

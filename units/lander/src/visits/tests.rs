@@ -310,16 +310,28 @@ async fn a_refusal_does_not_hide_that_visits_were_lost() -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
     let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
     event(&hub, 12, "pull-request-opened").await?;
+    event(&hub, 13, "pull-request-opened").await?;
     lander
         .doc_create("doc.lander.visits.demo", json!({"seen":1}))
         .await?;
-    let mut visits = Visits::load(lander, "demo").await?;
+    let mut visits = Visits::load(lander.clone(), "demo").await?;
     let evt = visits.evt().await?;
     visits.refuse(12, 1, &evt).await?;
-    visits.sure(Some((evt.created, 1))).await?;
+    visits.missing_fork(13, 2, &evt);
+    visits.sure(Some((evt.created, evt.last))).await?;
+    let mut visits = Visits::load(lander, "demo").await?;
     assert!(visits.unsure.is_none());
+    assert!(visits.refused(12, 1, &evt));
+    assert!(!visits.refused(13, 2, &evt));
+    assert!(!visits.knows(13, 2, &evt));
+    // Another miss after the rebuild must not erase the lost visit.
+    visits.missing_fork(13, 2, &evt);
     visits.note(12, "a", 2).await?;
-    assert_eq!(visits.began(12), Some(2));
+    assert_eq!(visits.began(12), Some(evt.last + 1));
+    let later = event(&hub, 12, "pull-request-edited").await?;
+    let after = visits.note(13, "returned", 2).await?;
+    assert_eq!(after, later.place.seq);
+    assert_eq!(visits.began(13), Some(after + 1));
     Ok(())
 }
 

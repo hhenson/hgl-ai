@@ -2,6 +2,10 @@
 //! push. The prefix is pinned alongside it, including each saved review.
 use super::*;
 
+#[cfg(test)]
+mod replay;
+mod units;
+
 const DISPATCH: &str = "doc.lander.dispatch.";
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -25,6 +29,8 @@ pub(super) struct Reviewed {
     pub staged: Staged,
     pub review: Judgement,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<GateUnit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read: Option<crate::contract_read::Read>,
 }
 
@@ -32,14 +38,13 @@ impl SavedTrain {
     pub(super) fn validate(&self, record: &Record) -> Result<()> {
         let train = &self.attempt;
         attempt::Train::read(json!(train))?;
+        self.validate_units(record)?;
         ensure!(
             self.aside.as_ref().is_none_or(
                 |by| hub::is_id(by) && matches!(record.state, State::Landed | State::Finished)
             ) && train.nonce == record.nonce
                 && (train.receiver == record.primary || self.aside.is_some())
                 && record.over.is_none()
-                && record.unit.unit == crate::plan::REPOSITORY
-                && record.proofs.len() == record.unit.platforms.len()
                 && record.proofs.iter().all(|p| p.main.is_none())
                 && record.staged.tree == train.land.tree
                 && record.staged.merge == train.land.tip
@@ -145,11 +150,17 @@ impl Journal {
 
 impl TrainGate {
     pub(crate) fn check_jobs(&self, jobs: &TrainJobs) -> Result<()> {
-        let tag = crate::plan::request_tag(&self.request()?, self.after());
+        let request = self.request()?;
+        let tag = crate::plan::request_tag(&request, self.after(), None);
         let prefix = format!("gate-{tag}-");
+        let targets = self.targets()?;
+        if self.unit_train() {
+            return self.check_unit_jobs(jobs, &targets, &request, &prefix);
+        }
         ensure!(
             jobs.iter()
                 .all(|(id, job)| crate::builds::valid_id(&job.build)
+                    && job.unit.is_none()
                     && self.platforms.contains(&job.platform)
                     && id.strip_prefix(&prefix).is_some_and(
                         |digest| digest.len() == 24 && digest.starts_with(&job.build[16..])
@@ -356,6 +367,29 @@ pub(crate) fn train_key(repo: &str, tip: &str) -> Result<String> {
     Ok(format!("doc.lander.overlaps.{}.{tip}", queue::token(repo)?))
 }
 
+pub(crate) fn publication_key(repo: &str, tip: &str) -> Result<String> {
+    ensure!(crate::git::full_head(tip), "invalid published train tip");
+    let token = queue::token(repo)?;
+    Ok(format!("doc.lander.published.{token}.{tip}"))
+}
+
+/// Renewal can archive membership before stating the events. Keep a
+/// separate receipt only after every member's publication was verified.
+pub(super) async fn published<'a>(
+    h: &dyn Hub,
+    repo: &str,
+    tip: &str,
+    members: impl Iterator<Item = (u64, &'a str, &'a str)>,
+) -> Result<()> {
+    let key = publication_key(repo, tip)?;
+    let mut rows = Vec::new();
+    for (pr, head, merge) in members {
+        rows.push(json!({"pr":pr,"head":head,"merge":merge}));
+    }
+    let receipt = json!({"repo":repo,"tip":tip,"members":rows});
+    write_once(h, &key, receipt).await
+}
+
 /// A later dispatch replaces the record. Keep membership even without
 /// overlaps so a replacement lacking the train mark can recognise it.
 pub(super) async fn archive_overlaps(
@@ -388,7 +422,8 @@ impl TrainGate {
     }
 
     pub(super) fn matches_mark(&self, train: &attempt::Train) -> bool {
-        self.search.is_none()
+        self.matches_targets(train)
+            && self.search.is_none()
             && self.members.len() == train.land.members.len()
             && self.tip().tree == train.land.tree
             && self
@@ -409,6 +444,12 @@ impl Record {
     pub(super) async fn archive_overlaps(&self, h: &dyn Hub) -> Result<()> {
         if let Some(saved) = &self.train {
             archive_overlaps(h, &self.ask.repo, &saved.attempt, &saved.overlaps).await?;
+            let land = &saved.attempt.land;
+            let members = land
+                .members
+                .iter()
+                .map(|m| (m.pr, m.head.as_str(), m.merge.as_str()));
+            published(h, &self.ask.repo, &land.tip, members).await?;
         }
         Ok(())
     }
@@ -422,7 +463,8 @@ impl Record {
         let (saved, gate) = match (&self.train, gate) {
             (None, None) => return Ok(()),
             (None, Some(gate))
-                if gate.search.is_none()
+                if !gate.unit_train()
+                    && gate.search.is_none()
                     && gate.platforms == self.unit.platforms
                     && gate.members.len() == 1
                     && gate.members[0].request == self.ask.request
@@ -440,7 +482,7 @@ impl Record {
             .chain([(&self.ask, &self.staged)]);
         ensure!(
             gate.matches_mark(&saved.attempt)
-                && gate.platforms == self.unit.platforms
+                && self.matches_units(gate)
                 && gate.overlaps() == saved.overlaps
                 && gate.members.iter().zip(stages).all(|(pin, (ask, staged))| {
                     pin.request == ask.request && pin.staged == *staged
@@ -475,6 +517,7 @@ impl Record {
             return Ok(false);
         }
         remote.verify_train(&saved.attempt, &main).await?;
+        self.verify_units(remote, saved).await?;
         for m in self.prefix() {
             ensure!(
                 remote.ws.tree_of(&m.staged.merge).await? == m.staged.tree,
@@ -558,11 +601,11 @@ impl Record {
     }
 }
 
-/// The pass is for the ordered membership and the exact proposed tip.
+/// The passes are for the ordered membership and the exact proposed tip: one for each
+/// unit and platform of the gate, in its order.
 pub(crate) struct TrainWork {
     pub gate: TrainGate,
-    pub unit: GateUnit,
-    pub passes: Vec<crate::builds::DispatchPass>,
+    pub passes: Vec<DispatchPass>,
 }
 
 pub(crate) struct MemberCheck<'a> {
@@ -661,10 +704,10 @@ impl Journal {
             work.gate.search.is_none()
                 && checks.len() == members.len()
                 && self.train_gate() == Some(&work.gate)
-                && self.train().starts_with(members)
-                && work.unit.platforms == work.gate.platforms,
+                && self.train().starts_with(members),
             "train changed before dispatch"
         );
+        let proofs = work.proofs()?;
         self.unspent(tip, &mark, &primary)?;
         let mut kept = self.kept.clone();
         let active = kept.queue.begin(last.ask)?;
@@ -699,6 +742,10 @@ impl Journal {
                 .await?;
             observations.push(decision.before(hub.as_ref()).await?);
             reviewed.push(Reviewed {
+                unit: match work.gate.unit_train() {
+                    true => Some(decision.changed()?.clone()),
+                    false => None,
+                },
                 ask: check.ask.clone(),
                 staged: staged.clone(),
                 review: decision.review.clone(),
@@ -725,8 +772,9 @@ impl Journal {
         }
         let nonce = hub::new_id();
         let final_review = reviewed.pop().context("missing final review")?;
-        let (train, message) = if reviewed.is_empty() {
-            // A one-member train still uses the single-landing contract.
+        let gate = work.gate.unit_train().then(|| units::mark_rows(&proofs));
+        let (train, message) = if reviewed.is_empty() && gate.is_none() {
+            // One member of a repository-only train uses the single-landing contract.
             let entry = entries.pop().context("missing member")?;
             let land = Land {
                 pr: tip.pr,
@@ -739,7 +787,7 @@ impl Journal {
             (None, Attempt::new(&primary, &nonce, Some(land)).message()?)
         } else {
             let attempt = attempt::Train {
-                v: 2,
+                v: if gate.is_some() { 4 } else { 2 },
                 receiver: primary.clone(),
                 nonce: nonce.clone(),
                 land: attempt::Batch {
@@ -748,6 +796,7 @@ impl Journal {
                     tip: tip.merge.clone(),
                     tree: tip.tree.clone(),
                     members: entries,
+                    gate,
                     evidence: combined(evidence)?,
                 },
             };
@@ -770,8 +819,8 @@ impl Journal {
             review: final_review.review,
             read: final_review.read,
             train,
-            unit: work.unit.clone(),
-            proofs: decisions.last().context("missing pass")?.proofs(),
+            unit: decisions.last().context("missing pass")?.changed()?.clone(),
+            proofs,
             over: None,
             state: State::Dispatched,
         };
@@ -834,6 +883,7 @@ mod tests {
     #[test]
     fn a_conflict_on_a_saved_job_blocks_retirement() {
         let job = TrainJob {
+            unit: None,
             build: "20261218-010000-000003".into(),
             platform: "linux-x86_64".into(),
             until: Time::UNIX_EPOCH,

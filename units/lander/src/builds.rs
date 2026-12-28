@@ -1,6 +1,7 @@
 //! The exact gate pass and the work behind both statements.
 mod repository;
 mod targets;
+mod train;
 use crate::evidence::Target;
 use crate::git::full_head;
 use crate::schema::accepts;
@@ -9,6 +10,7 @@ use hgl_ai_kit::{Hub, Message, Revision, hub};
 pub use repository::Change;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+pub(crate) use train::one_build;
 
 const BUILD: &str = "doc.builder.build";
 const RUN: &str = "doc.tester.run";
@@ -31,6 +33,8 @@ pub struct DispatchPass {
     pub build: u64,
     pub verdict: u64,
     pub records: BTreeMap<String, Revision>,
+    /// Of a unit train: the build that each event behind the tests names.
+    pub(crate) triggers: BTreeMap<String, String>,
 }
 
 fn string(v: &Value) -> &str {
@@ -458,6 +462,28 @@ impl Want<'_> {
         built: &Message,
         tested: &Message,
     ) -> Result<DispatchPass> {
+        Ok(self.judge(h, built, tested).await?.0)
+    }
+
+    /// The same, for one pair of a unit train that sent these `jobs` (`train.rs`).
+    pub(crate) async fn train_verdict(
+        &self,
+        h: &dyn Hub,
+        built: &Message,
+        tested: &Message,
+        jobs: &crate::journal::TrainJobs,
+    ) -> Result<DispatchPass> {
+        let (pass, found) = self.judge(h, built, tested).await?;
+        let triggers = self.check_train(jobs, [built, tested], &found)?;
+        Ok(DispatchPass { triggers, ..pass })
+    }
+
+    async fn judge(
+        &self,
+        h: &dyn Hub,
+        built: &Message,
+        tested: &Message,
+    ) -> Result<(DispatchPass, train::Found)> {
         let (b, v) = (&built.body, &tested.body);
         ensure!(
             stated_by(built, "builder")
@@ -547,11 +573,11 @@ impl Want<'_> {
         pass.packed_inputs(h, self, b).await?;
         let mut builds = vec![&build.record, &build.original];
         let tested_id = string(&run.original["build"]);
-        let prior;
+        let mut prior = None;
         if tested_id == b["id"] {
             check_tested_build(&run.original, &build.record)?;
         } else {
-            prior = pass.work(h, BUILD, tested_id).await?;
+            let prior = prior.insert(pass.work(h, BUILD, tested_id).await?);
             check_tested_build(&run.original, &prior.record)?;
             ensure!(
                 prior.original["id"] == build.original["id"],
@@ -560,7 +586,7 @@ impl Want<'_> {
             builds.push(&prior.record);
         }
         repository::check(self, &builds, &run.record)?;
-        Ok(pass)
+        Ok((pass, train::Found { build, run, prior }))
     }
 }
 

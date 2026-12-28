@@ -41,7 +41,7 @@ use crate::hub::{
     Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again,
     check_durable, check_event_filters, check_inbox_filters, check_message_stream, check_name,
     control_inbox_filters, covers, event_step, first_after, gap_before, is_host, is_token, matches,
-    reply_kind, stream_and_subject, unit_of,
+    needs_host, reply_kind, stream_and_subject, unit_of,
 };
 use crate::testing::layout::DUPLICATE_WINDOW;
 use crate::way::is_late;
@@ -190,12 +190,14 @@ struct State {
 }
 
 /// A point where the hub holds one call until a test opens it: `get:<doc>`, after the
-/// read and before it returns; `create:<doc>` and `put:<doc>`, a first write and an
+/// read and before it returns; `keys:<prefix>`, after listing and before returning;
+/// `create:<doc>` and `put:<doc>`, a first write and an
 /// update before it is written, and
 /// `wrote:<doc>`, after it is written and before it returns;
 /// `answer:<reply subject>`, a reply before it is stored;
 /// `newest:<prefix>`, before a held set ([`Hub::doc_hold`]) looks at the hub;
 /// `ack:<stream>/<seq>`, before the delivery is acknowledged;
+/// `nak:<stream>/<seq>`, before the delivery is returned;
 /// `term:<stream>/<seq>`, before the delivery is settled.
 #[derive(Clone, Default)]
 pub struct Gate(Arc<(watch::Sender<bool>, tokio::sync::Notify)>);
@@ -982,6 +984,7 @@ impl Acker for MemoryAck {
 
     async fn nak(&self, delay: Duration) -> Result<()> {
         self.hub.take_cut(&format!("ack:{}", self.place))?;
+        self.hub.pass(&format!("nak:{}", self.place)).await;
         self.record(Ev::Nak(delay));
         if !self.first() {
             return Ok(());
@@ -1473,6 +1476,45 @@ impl Source for HeldHere {
     }
 }
 
+impl MemoryClient {
+    /// The deliveries of [`Hub::requests`], or without the `shared` ones.
+    fn take_requests(&self, unit: &str, shared: bool) -> Result<Deliveries> {
+        let filter = format!("req.{unit}.>");
+        // One unit: a single token, as `request_consumer` reads it.
+        if unit.contains('.') {
+            return Err(HubError::Invalid(format!("{unit:?} is not a unit")));
+        }
+        check_name("req", &format!("req.{unit}.x"))?;
+        if self.hub.unit_of(&self.identity).as_deref() != Some(unit) {
+            return Err(State::denied(&self.identity, &filter));
+        }
+        let consumer = request_consumer(&filter);
+        let play = self.playing && self.host.is_some();
+        let host = self.host().filter(|_| !play).unwrap_or("*");
+        let mut filters = vec![format!("{HOST_PREFIX}.{unit}.{host}.>")];
+        if shared {
+            filters.push(filter);
+        }
+        let requests = self.hub.deliveries(consumer, filters, None);
+        if !play {
+            return Ok(requests);
+        }
+        let hub = self.hub.clone();
+        let unit = unit.to_owned();
+        Ok(requests
+            .map(move |item| {
+                let mut d = item?;
+                if let Ok(m) = &d.message
+                    && let Some(host) = &m.env.host
+                {
+                    d.instance = Some(Arc::new(hub.connect(&hub.identity_of(&unit, host))));
+                }
+                Ok(d)
+            })
+            .boxed())
+    }
+}
+
 #[async_trait]
 impl Hub for MemoryClient {
     fn identity(&self) -> &str {
@@ -1557,36 +1599,12 @@ impl Hub for MemoryClient {
     }
 
     async fn requests(&self, unit: &str) -> Result<Deliveries> {
-        let filter = format!("req.{unit}.>");
-        // One unit: a single token, as `request_consumer` reads it.
-        if unit.contains('.') {
-            return Err(HubError::Invalid(format!("{unit:?} is not a unit")));
-        }
-        check_name("req", &format!("req.{unit}.x"))?;
-        if self.hub.unit_of(&self.identity).as_deref() != Some(unit) {
-            return Err(State::denied(&self.identity, &filter));
-        }
-        let consumer = request_consumer(&filter);
-        let play = self.playing && self.host.is_some();
-        let host = self.host().filter(|_| !play).unwrap_or("*");
-        let filters = vec![filter, format!("{HOST_PREFIX}.{unit}.{host}.>")];
-        let requests = self.hub.deliveries(consumer, filters, None);
-        if !play {
-            return Ok(requests);
-        }
-        let hub = self.hub.clone();
-        let unit = unit.to_owned();
-        Ok(requests
-            .map(move |item| {
-                let mut d = item?;
-                if let Ok(m) = &d.message
-                    && let Some(host) = &m.env.host
-                {
-                    d.instance = Some(Arc::new(hub.connect(&hub.identity_of(&unit, host))));
-                }
-                Ok(d)
-            })
-            .boxed())
+        self.take_requests(unit, true)
+    }
+
+    async fn addressed_requests(&self, unit: &str) -> Result<Deliveries> {
+        needs_host(self.host())?;
+        self.take_requests(unit, false)
     }
 
     async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
@@ -1862,14 +1880,17 @@ impl Hub for MemoryClient {
             }
             (false, None) => self.check_read_as(">", prefix)?,
         }
-        let state = self.hub.lock();
-        Ok(state
+        let keys = self
+            .hub
+            .lock()
             .docs
             .range(prefix.to_owned()..)
             .map(|(k, _)| k)
             .take_while(|k| k.starts_with(prefix))
             .cloned()
-            .collect())
+            .collect();
+        self.hub.pass(&format!("keys:{prefix}")).await;
+        Ok(keys)
     }
 }
 

@@ -1,13 +1,31 @@
 //! Which tester acts, where the tester of each host has a hub identity of its
 //! own (`tester.<host>`). A run belongs to the host in its record. The first
-//! create of that record settles who that is, so each automatic test has one
-//! owner, whoever else was given the same event. With one identity for the
+//! create settles initial ownership. A transfer after silence compares the
+//! same record revision (see `rescue`). With one identity for the
 //! unit there are no peers, and nothing here changes what it does.
 use super::*;
 use crate::config::Peer;
 use std::collections::BTreeMap;
 
 impl Worker {
+    pub(super) async fn placed_build(&self, h: &dyn Hub, r: &Value) -> Result<Option<Value>> {
+        let Some(build) = self.placement(h, r).await? else {
+            return Ok(None);
+        };
+        self.lane.check_build(&build.name, &build.value)?;
+        Ok(Some(build.value))
+    }
+
+    /// The build of `r` as it is saved, if `r` is its placed Ready.
+    pub(super) async fn placement(&self, h: &dyn Hub, r: &Value) -> Result<Option<Doc>> {
+        if !plan::ready_release(r) {
+            return Ok(None);
+        }
+        let name = format!("{}{}", lane::BUILDS, field(r, "build")?);
+        let build = h.doc_get(&name).await?;
+        Ok(build.filter(|b| plan::placed_ready(r, &b.value)))
+    }
+
     /// Runs are found by the host that they name, so it has to be the one
     /// that the hub proves.
     pub(crate) fn check_identity(&self, h: &dyn Hub) -> Result<()> {
@@ -143,6 +161,12 @@ impl Worker {
             }
             "req.tester.again" => {
                 let old = get(h, id).await?.value;
+                if old["ready_rebuild"] == true {
+                    return Ok(None);
+                }
+                if let Some(build) = self.placed_build(h, &old).await? {
+                    return Ok(installed(&build));
+                }
                 match installed(&old) {
                     Some(host) if self.runs_on(h, &host, &old) => Ok(Some(host)),
                     // No tester could run it then, or its tester is gone.

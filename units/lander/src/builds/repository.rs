@@ -17,6 +17,8 @@ pub struct Change {
     train_tag: Option<String>,
     /// It touches `recipe.toml` or `tests.toml`.
     recipes: bool,
+    /// The recipe can select the nightly trigger for a release cut.
+    has_release: bool,
     /// The steps that `[release]` asks for, where the change is a release cut.
     release: Option<Vec<String>>,
 }
@@ -71,6 +73,33 @@ fn changes_recipe(paths: &BTreeSet<String>) -> bool {
 }
 
 impl Change {
+    /// A unit train asks for full path coverage, even if changes cancel
+    /// out at the tip. The builder still chooses just one trigger there.
+    pub(crate) fn unit_train(
+        tests: &str,
+        earlier: &[crate::tier::MemberPaths],
+        next: &crate::tier::MemberPaths,
+        compared: &BTreeSet<String>,
+    ) -> Result<Self> {
+        let tests = Tests::parse(tests)?;
+        let cut = |paths| tests.release.as_ref().is_some_and(|r| r.cut(paths));
+        let nightly = cut(compared);
+        for member in earlier.iter().chain([next]) {
+            for paths in [&member.branch, &member.merged] {
+                if !earlier.is_empty() && changes_recipe(paths) {
+                    return Err(crate::standing::on(5, "a recipe change needs its own gate"));
+                }
+                if cut(paths) != nightly {
+                    return Err(crate::standing::on(
+                        5,
+                        "release and pull-request triggers need separate gates",
+                    ));
+                }
+            }
+        }
+        Self::from_tests(tests, compared)
+    }
+
     /// A single comparison can cover a union only while all its paths
     /// remain visible. Park the member that would hide one from the builder.
     pub(crate) fn union(
@@ -132,6 +161,7 @@ impl Change {
     }
 
     fn from_tests(tests: Tests, paths: &BTreeSet<String>) -> Result<Self> {
+        let has_release = tests.release.is_some();
         let mut release = None;
         if let Some(rule) = tests.release {
             ensure!(
@@ -149,6 +179,7 @@ impl Change {
         Ok(Self {
             train_tag: None,
             recipes: changes_recipe(paths),
+            has_release,
             release,
         })
     }
@@ -240,7 +271,7 @@ pub(super) fn plan_agrees(run: &Value, build: &Value) -> Result<()> {
     Ok(())
 }
 
-fn left_out_by_path(build: &Value) -> bool {
+pub(super) fn left_out_by_path(build: &Value) -> bool {
     ["steps", "test_plan"]
         .iter()
         .flat_map(|key| rows(build, key))
@@ -288,6 +319,21 @@ pub(super) fn check(want: &Want<'_>, builds: &[&Value], run: &Value) -> Result<(
         );
     }
     let Some(steps) = &change.release else {
+        if change.has_release {
+            // An unproven comparison may have selected nightly. A generic
+            // trigger mismatch can then hide a step required for this PR.
+            ensure!(
+                builds.iter().all(|build| {
+                    build["compared"] == want.target.main
+                        || !["steps", "test_plan"].iter().any(|key| {
+                            rows(build, key)
+                                .iter()
+                                .any(|row| row["trigger_skip"] == "trigger-mismatch")
+                        })
+                }),
+                "a trigger may have left out a pull-request step without a comparison with staged main"
+            );
+        }
         return Ok(());
     };
     // By its steps, not by `compared` (v2: crates/gh/src/gate/release.rs).

@@ -27,6 +27,8 @@ use tokio::{
     sync::mpsc,
 };
 
+mod author;
+
 const HOST_OOM: &str = "host out of memory";
 /// 128 + SIGKILL, as cap and the adaptor report a killed command.
 const KILLED: i32 = 137;
@@ -154,6 +156,7 @@ pub fn task_dir(value: &Value) -> Result<PathBuf> {
 fn cap(
     env: &Env,
     j: &Job,
+    dir: &Path,
     (cwd, reads): (&Path, Option<&Path>),
     session: &Path,
     binding: &Path,
@@ -162,7 +165,8 @@ fn cap(
     let b = &j.binding;
     // Cap names no control role. Its seat profile is the reviewer's sandbox.
     let profile = if j.control() { "seat" } else { &j.role };
-    let gib = Limits::read(env).count(&TURN_GIB);
+    let limits = Limits::read(env);
+    let gib = limits.count(&TURN_GIB);
     let mut cmd = command(env, "hgl-ai")?;
     cmd.args([
         "cap",
@@ -181,6 +185,10 @@ fn cap(
         cmd.arg("--writable").arg(cwd);
     }
     cmd.arg("--writable").arg(session);
+    // The seat adaptor identifies the binding by the second writable grant.
+    if j.role == "implementor" {
+        author::grant(&mut cmd, env, &limits, dir, cwd)?;
+    }
     if let Some(dir) = reads {
         cmd.arg("--readable").arg(dir);
     }
@@ -219,6 +227,7 @@ pub struct Run {
     cap_spawned: bool,
     adaptor_output: bool,
     pub launched: bool,
+    pub prompt_delivered: bool,
     pub result: Value,
     pub capture: Option<crate::record::Capture>,
     pub usage: Value,
@@ -602,6 +611,7 @@ pub async fn launch(
     let mut cmd = cap(
         env,
         j,
+        dir,
         (cwd.as_path(), output.as_deref()),
         &session,
         binding.path(),
@@ -642,6 +652,7 @@ pub async fn launch(
     control.heard().await;
     unless_ended(control, run)?;
     idle.give(&mut cmd)?;
+    control.watch = soft_limit::Sample::now();
     let child = cmd.spawn();
     // From here only the run holds its lock.
     drop(cmd);
@@ -722,6 +733,7 @@ pub async fn launch(
     if let (true, Some(before)) = (unread, marked.get()) {
         handler.trees.mark_merge(dir, before)?;
     }
+    run.prompt_delivered = written.is_ok() && run.launched && !unread;
     let code = ended?;
     // A model can give a result and then exit unsuccessfully.
     if run.result["result_ok"] == true {

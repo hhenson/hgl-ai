@@ -77,8 +77,12 @@ fn an_attempt_is_read_as_the_contract_has_it() {
 }
 
 #[test]
-fn the_hook_dispatches_both_versions_and_names_even_a_refused_train() {
-    for id in ["landing-attempt.v1", "landing-attempt.v2"] {
+fn the_hook_dispatches_known_versions_and_names_even_a_refused_train() {
+    for id in [
+        "landing-attempt.v1",
+        "landing-attempt.v2",
+        "landing-attempt.v4",
+    ] {
         for kind in ["ok", "bad"] {
             for (name, body) in examples(id, kind) {
                 let mut nonce = None;
@@ -90,6 +94,71 @@ fn the_hook_dispatches_both_versions_and_names_even_a_refused_train() {
             }
         }
     }
+}
+
+#[test]
+fn a_unit_train_carries_one_bounded_pair_of_places_per_target() {
+    use crate::receiver::{Update, train::Landing};
+    let read = |body: &Value| Mark::read(&format!("lander mark\n\n{body}\n"), |_| {});
+    let (_, good) = examples("landing-attempt.v4", "ok")
+        .into_iter()
+        .find(|(name, _)| *name == "units.json")
+        .unwrap();
+    let land = read(&good).unwrap().land.unwrap();
+    let stated = &good["land"];
+    assert_eq!(
+        land.inputs().iter().map(|m| m.pr).collect::<Vec<_>>(),
+        [12, 14]
+    );
+    assert_eq!(json!(land.evidence().unwrap().1), stated["evidence"]["hub"]);
+    let Landing::Units(_, gate) = &land else {
+        panic!()
+    };
+    assert_eq!(json!(gate), stated["gate"]);
+    let main = Update {
+        name: "refs/heads/main".into(),
+        old: stated["base"].as_str().unwrap().into(),
+        new: stated["tip"].as_str().unwrap().into(),
+    };
+    assert!(
+        land.verify(
+            &main,
+            std::path::Path::new("demo.git"),
+            &crate::receiver::tests::config(
+                "judge_repository='Demo'\nunit_train_repositories=['demo']"
+            )
+            .unwrap()
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("local landing settings")
+    );
+    for (path, bad) in [
+        ("/land/gate/1/platform", json!("linux-x86_64")),
+        ("/land/gate/1/build", json!(4001)),
+        ("/land/gate/1/build", json!(4002)),
+        ("/land/gate/1/verdict", json!(4003)),
+        ("/land/gate/1/verdict", json!(4000)),
+        ("/land/evidence/hub/8/after", json!(4004)),
+        ("/land/evidence/hub/10/after", json!(4005)),
+        ("/land/evidence/hub/8/subject", json!("evt.builder.not_run")),
+        (
+            "/land/evidence/hub/10/created",
+            json!("2026-12-21T04:15:30Z"),
+        ),
+        ("/land/members/0/pr", json!(14)),
+    ] {
+        let mut body = good.clone();
+        *body.pointer_mut(path).unwrap() = bad;
+        assert!(read(&body).is_err(), "{path}");
+    }
+    let mut older = good;
+    older["v"] = json!(2);
+    older["land"]["gate"] = json!("unknown");
+    assert!(matches!(
+        read(&older).unwrap().land,
+        Some(Landing::Train(_))
+    ));
 }
 
 #[test]
@@ -234,4 +303,57 @@ fn a_refusal_states_the_nonce_and_the_place_that_the_hub_passed() {
     let lines = anyhow::anyhow!("git failed: a\nb").context("not \"read\"");
     let line = serde_json::to_string(&Refusal::of(&lines)).unwrap();
     assert!(!line.contains('\n'), "{line}");
+}
+
+#[test]
+fn the_three_gate_files_follow_the_published_contracts() {
+    for id in [
+        "file.unit.v1",
+        "file.lander.landing.v1",
+        "file.release.release.v1",
+    ] {
+        for kind in ["ok", "bad"] {
+            for (name, body) in examples(id, kind) {
+                assert_eq!(
+                    crate::schema::accepts(id, &body),
+                    kind == "ok",
+                    "{id}/{name}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unit_train_admission_is_opt_in_and_refuses_a_rules_downgrade() {
+    use crate::receiver::tests::config;
+    use std::path::Path;
+    let disabled = config("").unwrap();
+    let enabled = config("judge_repository='Demo'\nunit_train_repositories=['Demo']").unwrap();
+    for id in [
+        "landing-attempt.v1",
+        "landing-attempt.v2",
+        "landing-attempt.v4",
+    ] {
+        for (name, body) in examples(id, "ok") {
+            let mark = Mark::read(&format!("lander mark\n\n{body}\n"), |_| {}).unwrap();
+            let Some(land) = mark.land else {
+                assert_eq!(name, "mark-alone.json");
+                continue;
+            };
+            let v4 = id == "landing-attempt.v4";
+            let demo = Path::new("demo.git");
+            assert_eq!(land.version(demo, &disabled).is_ok(), !v4, "{id}/{name}");
+            assert_eq!(
+                land.version(Path::new("elsewhere.git"), &enabled).is_ok(),
+                !v4,
+                "{id}/{name}"
+            );
+            assert_eq!(
+                land.version(demo, &enabled).is_ok(),
+                v4 || name == "override.json",
+                "{id}/{name}"
+            );
+        }
+    }
 }

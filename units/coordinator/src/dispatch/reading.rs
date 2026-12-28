@@ -28,6 +28,9 @@ pub struct Kept {
     rows: Arc<Mutex<Rows>>,
     /// The documents of the other units.
     sets: Arc<Sets>,
+    /// The EVT that the row of each task is known to have on record,
+    /// if there is a row.
+    noted: Arc<Mutex<BTreeMap<Task, Origin>>>,
 }
 
 /// The tasks' rows. Only the coordinator writes them, each with a save of the
@@ -60,6 +63,16 @@ impl Rows {
 }
 
 impl Kept {
+    /// Whether this process has seen to it that the task's row knows of this EVT.
+    pub(super) fn noted(&self, task: &Task, evt: &Origin) -> bool {
+        let noted = lock(&self.noted);
+        noted.get(task).is_some_and(|known| known.same_evt(evt))
+    }
+
+    pub(super) fn note(&self, task: Task, evt: Origin) {
+        lock(&self.noted).insert(task, evt);
+    }
+
     /// The pool was read at this revision, with this row. If the copy is of
     /// another, another instance wrote. A copy that is not whole is filled here, so
     /// the first message reads the history and none after it does.
@@ -71,7 +84,9 @@ impl Kept {
             }
             kept.at
         };
-        let row = Row::deserialize(serde_json::to_value(row)?)?;
+        let saved = row.saved;
+        let mut row = Row::deserialize(serde_json::to_value(row)?)?;
+        row.saved = saved;
         // A row that cannot be read stops the steps that need every row (`rows`),
         // and not each message.
         let archived = Box::pin(archived(hub, reads)).await.ok();
@@ -142,7 +157,7 @@ impl Kept {
         }
         let journal: Journal = crate::evidence::decode(hub, doc.value).await?;
         let archived = archived(hub, reads).await?;
-        self.fill(at, journal.row, Some(archived));
+        self.fill(at, journal.row.saved(doc.created), Some(archived));
         let rows = self.open(at).context("pool moved during selection")?;
         Ok(Some((rows, at)))
     }
@@ -173,8 +188,9 @@ impl Kept {
 /// Every row that is out of the pool.
 async fn archived(hub: &dyn Hub, reads: usize) -> Result<Vec<Row>> {
     let mut rows = Vec::new();
-    for saved in documents(hub, "doc.coordinator.task.", reads).await? {
-        rows.push(crate::evidence::decode::<Archive>(hub, saved).await?.row);
+    for doc in documents(hub, "doc.coordinator.task.", reads).await? {
+        let archive: Archive = crate::evidence::decode(hub, doc.value).await?;
+        rows.push(archive.row.saved(doc.created));
     }
     Ok(rows)
 }
@@ -240,6 +256,7 @@ struct Once {
     questions: OnceCell<Arc<Questions>>,
     texts: Mutex<BTreeMap<Task, Arc<Text>>>,
     usage: OnceCell<Vec<crate::UsageRecord>>,
+    review_policy: OnceCell<Result<crate::review_policy::PolicyDoc, String>>,
 }
 
 /// The text of an issue and the edit that it stands at, from one read.
@@ -440,6 +457,7 @@ impl Reading {
         hub: &dyn Hub,
         current: &Task,
         s: &mut Snapshot,
+        review: Option<(&Rules, &crate::LandingSettings, crate::Tuning)>,
     ) -> Result<()> {
         // A bridge can clear a worker long after its task landed. Restore the
         // task's end marker and its own writers before counting its bindings.
@@ -468,11 +486,54 @@ impl Reading {
             ends.insert(task.clone(), row);
             s.tasks.insert(task, work);
         }
+        if let Some((rules, landing, tuning)) =
+            review.filter(|(rules, _, _)| rules.review.is_some())
+        {
+            let once = self.once();
+            let mut mains = BTreeMap::new();
+            for task in s.in_hand().into_iter().filter(|task| task != current) {
+                let row = &ends[&task];
+                let Some(candidate) = row
+                    .review
+                    .current(&task, rules, landing)
+                    .and_then(|step| step.choice.ok())
+                    .filter(|candidate| candidate.assessment.review_receipt)
+                else {
+                    continue;
+                };
+                let doc = once
+                    .review_policy
+                    .get_or_init(|| crate::review_policy::PolicyDoc::read(hub))
+                    .await;
+                let Ok(doc) = doc else {
+                    s.review_offers.insert(task, BTreeMap::new());
+                    continue;
+                };
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    mains.entry(task.repo.clone())
+                {
+                    entry.insert(hub.doc_get(&routing::main_key(&task.repo)?).await?);
+                }
+                let main = mains[&task.repo]
+                    .as_ref()
+                    .and_then(|d| d.value["main"].as_str());
+                let offers = routing::review_claim_offers(
+                    row,
+                    candidate,
+                    s,
+                    (rules, landing, tuning),
+                    doc,
+                    main,
+                );
+                s.review_offers.insert(task, offers);
+            }
+        }
         let task_links: BTreeMap<_, _> = s
             .task_prs
             .iter()
             .map(|(task, &pr)| ((task.repo.as_str(), pr), task))
             .collect();
+        let mut today = None;
         for pr in self.pulls(hub).await?.open() {
             // State can be behind the end that made this room. Its link can
             // be on the task document alone while the PR still looks open.
@@ -484,7 +545,11 @@ impl Reading {
                 if !ends.contains_key(task) {
                     ends.insert(task.clone(), self.row(hub, task).await?);
                 }
-                if ends[task].closing.released(pr.number, folded) {
+                let evt = match today {
+                    Some(evt) => evt,
+                    None => *today.insert(Origin::today(hub).await?),
+                };
+                if ends[task].closing.released(pr.number, folded, &evt) {
                     continue;
                 }
             }
@@ -669,6 +734,7 @@ mod tests {
         let bind = Bind {
             id: "step-1".into(),
             trigger: 1,
+            trigger_in: None,
             worker: &worker,
             binding: &binding,
             life: None,

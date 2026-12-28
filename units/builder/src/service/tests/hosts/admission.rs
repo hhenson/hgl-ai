@@ -320,6 +320,205 @@ impl Admin for Activation {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_sign_tracks_installed_recipes_at_start_and_activation() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, MAC).await;
+    let worker = site.worker.with_admin(Arc::new(Activation));
+    let h = site.h.as_ref();
+    let cfg = &worker.lane.cfg;
+    let installed = |repo: &str, unit: &str, step: &str| {
+        let dir = cfg.installed_recipes(repo);
+        fs::create_dir_all(&dir).unwrap();
+        let text = format!("repo='{repo}'\nunit='{unit}'\n[[step]]\nname='check'\n{step}\n");
+        fs::write(dir.join(unit), text).unwrap();
+    };
+    let home = crate::unit::HOME;
+    installed(home, "demo", "run='true'\nplatforms=['linux']");
+    installed("hgl_std", "repository", "run={linux='true'}");
+    installed("cross", "demo", "run='true'\narch=['x86_64']");
+    let root = cfg.installed_recipes(home);
+    let snapshot = root.join("a".repeat(40));
+    fs::create_dir(&snapshot).unwrap();
+    fs::write(
+        snapshot.join("demo"),
+        RECIPE.replace("repo='demo'", &format!("repo='{home}'")),
+    )
+    .unwrap();
+    fs::write(root.join("other"), RECIPE).unwrap();
+    worker.reconcile_runs(site.h.clone()).await.unwrap();
+    worker.admit();
+    let reported = async || {
+        let key = format!("doc.builder.sign.{MAC}");
+        let sign = h.doc_get(&key).await.unwrap().unwrap().value;
+        let errors = Contracts::built()
+            .unwrap()
+            .check_value("doc.builder.sign.v1", &sign);
+        assert!(errors.is_empty(), "{errors:?}");
+        sign["buildable_repositories"].clone()
+    };
+    worker.beat(h).await.unwrap();
+    assert_eq!(reported().await, json!(["demo"]));
+
+    let mut ask = placement::gate();
+    ask.env.host = Some(MAC.into());
+    ask.body = json!({"way":"recipe","reason":"refresh",
+        "item":{"id":"repository","repo":"hgl_std","host":MAC}});
+    let ov = serde_json::from_value(ask.body.clone()).unwrap();
+    installed("hgl_std", "repository", "run={macos='true'}");
+    worker.way(site.h.clone(), &ask, &ov).await.unwrap();
+    assert_eq!(reported().await, json!(["demo", "hgl_std"]));
+    worker.beat(h).await.unwrap();
+    assert_eq!(reported().await, json!(["demo", "hgl_std"]));
+
+    installed("demo", "demo", "run='true'\nplatforms=['linux']");
+    installed("hgl_std", "repository", "run={linux='true'}");
+    worker.way(site.h.clone(), &ask, &ov).await.unwrap();
+    assert_eq!(reported().await, json!([]));
+
+    installed(home, "demo", "run='true'");
+    installed(home, "other", "run='true'");
+    ask.body["item"] = json!({"id":"demo","host":MAC});
+    let ov = serde_json::from_value(ask.body.clone()).unwrap();
+    worker.way(site.h.clone(), &ask, &ov).await.unwrap();
+    assert_eq!(reported().await, json!([home]));
+
+    fs::write(cfg.installed_recipes("demo").join("demo"), [0xff]).unwrap();
+    worker.share_placements(h, None).await.unwrap();
+    assert_eq!(reported().await, Value::Null);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_inventory_scan_allows_beats_newer_scans_and_withdrawal() {
+    let (memory, clock) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    let h = site.h.as_ref();
+    let worker = &site.worker;
+    let key = format!("doc.builder.sign.{LINUX}");
+    let read = async || h.doc_get(&key).await.unwrap().unwrap();
+    worker.admit();
+    worker.beat(h).await.unwrap();
+    let initial = read().await;
+    let (started, scanning) = tokio::sync::oneshot::channel();
+    let (resume, released) = tokio::sync::oneshot::channel();
+    let slow = worker.refresh_repositories(h, async {
+        started.send(()).unwrap();
+        released.await.unwrap();
+        let units = BTreeMap::from([("demo".to_owned(), RECIPE.to_owned())]);
+        Ok(BTreeMap::from([("old".to_owned(), units)]))
+    });
+    let during = async {
+        scanning.await.unwrap();
+        assert!(worker.signs.try_lock().is_ok());
+        clock.advance(chrono::Duration::seconds(1));
+        worker.beat(h).await.unwrap();
+        assert_ne!(read().await.revision, initial.revision);
+        worker.share_placements(h, None).await.unwrap();
+        assert_eq!(
+            read().await.value["buildable_repositories"],
+            json!(["demo"])
+        );
+        worker.withdraw(h).await.unwrap();
+        let withdrawn = read().await;
+        assert_eq!(withdrawn.value["holds_secs"], 0);
+        resume.send(()).unwrap();
+        withdrawn.revision
+    };
+    let ((), withdrawn) = tokio::join!(slow, during);
+    assert_eq!(read().await.revision, withdrawn);
+    worker.admit();
+    worker.beat(h).await.unwrap();
+    assert_eq!(
+        read().await.value["buildable_repositories"],
+        json!(["demo"])
+    );
+}
+
+/// The hub can hold up any part of what an activation gives the peers.
+#[tokio::test(start_paused = true)]
+async fn a_slow_share_of_the_recipes_allows_beats_newer_scans_and_withdrawal() {
+    use sha2::Digest as _;
+    let (memory, clock) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    let (h, worker) = (site.h.as_ref(), &site.worker);
+    let text = format!(
+        "doc.builder.recipe-text.{}",
+        hex::encode(sha2::Sha256::digest(RECIPE))
+    );
+    let listed = format!("doc.builder.recipes.{LINUX}");
+    let key = format!("doc.builder.sign.{LINUX}");
+    let read = async || h.doc_get(&key).await.unwrap().unwrap();
+    for point in [
+        format!("get:{text}"),
+        format!("create:{text}"),
+        format!("create:{listed}"),
+    ] {
+        for name in [&text, &listed] {
+            if let Some(d) = h.doc_get(name).await.unwrap() {
+                h.doc_delete(name, d.revision).await.unwrap();
+            }
+        }
+        worker.admit();
+        let gate = memory.gate(&point);
+        let activation = worker.share_placements(h, None);
+        let during = async {
+            gate.reached().await;
+            let before = read().await.revision;
+            clock.advance(chrono::Duration::seconds(1));
+            worker.beat(h).await.unwrap();
+            let sign = read().await;
+            assert_ne!(sign.revision, before, "{point}");
+            assert_eq!(sign.value["buildable_repositories"], Value::Null, "{point}");
+            // The next activation finds no recipe any more. It waits for its turn.
+            let newer = worker.refresh_repositories(h, async { Ok(BTreeMap::new()) });
+            tokio::pin!(newer);
+            assert!(newer.as_mut().now_or_never().is_none());
+            worker.withdraw(h).await.unwrap();
+            assert_eq!(read().await.value["holds_secs"], 0, "{point}");
+            worker.admit();
+            gate.open();
+            newer.await;
+        };
+        let (got, ()) = tokio::join!(activation, during);
+        got.unwrap();
+        assert_eq!(
+            read().await.value["buildable_repositories"],
+            json!([]),
+            "{point}"
+        );
+        let recipes = h.doc_get(&listed).await.unwrap().unwrap().value;
+        assert_eq!(recipes["repositories"], json!({}), "{point}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_sign_write_still_shares_the_recipe_and_the_next_beat_repairs_the_sign() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    let head = "a".repeat(40);
+    fs::write(snapshot(&site, &head).join("demo"), RECIPE).unwrap();
+    let worker = site.worker.with_admin(Arc::new(Activation));
+    worker.admit();
+    let key = format!("doc.builder.sign.{LINUX}");
+    let h = site.h.as_ref();
+    let before = h.doc_get(&key).await.unwrap().unwrap().revision;
+    let fault = faulty::Faulty::at(&site.h, "put", &key, faulty::Fault::Away, 1);
+    let mut ask = placement::gate();
+    ask.env.host = Some(LINUX.into());
+    ask.body = json!({"way":"recipe","item":{"id":"demo","host":LINUX},"reason":"refresh"});
+    let ov = serde_json::from_value(ask.body.clone()).unwrap();
+    worker.way(fault.clone(), &ask, &ov).await.unwrap();
+    assert_eq!(h.doc_get(&key).await.unwrap().unwrap().revision, before);
+    let placement = format!("doc.builder.placement.{head}.demo");
+    assert_eq!(
+        h.doc_get(&placement).await.unwrap().unwrap().value["recipe"],
+        RECIPE
+    );
+    worker.beat(fault.as_ref()).await.unwrap();
+    let sign = h.doc_get(&key).await.unwrap().unwrap();
+    assert_eq!(sign.value["buildable_repositories"], json!(["demo"]));
+}
+
+#[tokio::test(start_paused = true)]
 async fn activation_requires_the_addressed_host_and_only_shares_unit_files() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;
@@ -447,4 +646,60 @@ async fn operator_iteration_requires_named_build_steps_and_never_hands_off_a_gat
     assert!(crate::render::status(&r).contains("TEST"));
     assert!(crate::render::list(&[r]).contains("TEST"));
     service.stop().await.unwrap();
+}
+
+/// Each read of the hub takes longer than half the time between two signs. The signs go on,
+/// and the one share still comes to its end.
+#[tokio::test(start_paused = true)]
+async fn a_share_that_outlasts_the_time_between_signs_is_finished() {
+    use sha2::Digest as _;
+    let (memory, clock) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    let (worker, h) = (&site.worker, site.h.as_ref());
+    let every = std::time::Duration::from_secs(1);
+    worker.lane.cfg.waits.set(crate::waits::Waits {
+        alive_every: every,
+        ..Default::default()
+    });
+    let dir = worker.lane.cfg.installed_recipes("demo");
+    let mut texts = Vec::new();
+    for unit in ["demo", "one", "two", "three"] {
+        let text = RECIPE.replace("unit='demo'", &format!("unit='{unit}'"));
+        fs::write(dir.join(unit), &text).unwrap();
+        let digest = hex::encode(sha2::Sha256::digest(&text));
+        texts.push(format!("get:doc.builder.recipe-text.{digest}"));
+    }
+    worker.share_placements(h, None).await.unwrap();
+    worker.admit();
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    let slow = futures::future::join_all(texts.iter().map(async |text| {
+        loop {
+            let gate = memory.gate(text);
+            gate.reached().await;
+            let n = reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            assert!(n < 4 * texts.len(), "the share begins again and again");
+            clock.advance(chrono::Duration::milliseconds(600));
+            gate.open();
+        }
+    }));
+    let name = format!("doc.builder.sign.{LINUX}");
+    let mut signs = h.doc_watch(&name).await.unwrap();
+    let mut without = BTreeSet::new();
+    let named = async {
+        loop {
+            let sign = signs.next().await.unwrap().unwrap();
+            if sign.value["buildable_repositories"] == json!(["demo"]) {
+                break;
+            }
+            without.insert(sign.created);
+        }
+    };
+    tokio::select! {
+        // The gates first.
+        biased;
+        _ = slow => unreachable!(),
+        () = named => {}
+        () = worker.beats(h) => unreachable!(),
+    }
+    assert!(without.len() > 1, "{without:?}");
 }

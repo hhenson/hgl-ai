@@ -109,7 +109,10 @@ mod tests {
         let recipe = marked_recipe();
         let (a, b) = ("a".repeat(40), "b".repeat(40));
         const LATER: &str = "20261218-163500-4c2a20";
-        assert_eq!(key(&recipe, &ws(Some(&a))), key(&recipe, &ws(Some(&a))));
+        assert_eq!(
+            key_at(&recipe, &ws(Some(&a)), ID),
+            key_at(&recipe, &ws(Some(&a)), LATER)
+        );
         assert_ne!(key(&recipe, &ws(Some(&a))), key(&recipe, &ws(Some(&b))));
         // Without a base, no job shares with another or with a based job.
         assert_ne!(

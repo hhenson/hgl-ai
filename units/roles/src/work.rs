@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 mod aside;
+mod format;
 
 use crate::pin::Want;
 use crate::{Result, TaskFile, TreeError, Trees};
@@ -112,6 +113,25 @@ pub struct WorkRecord {
     /// When `held` was set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_at: Option<String>,
+    /// One line for the next worker naming the files formatted at turn end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formatted: Option<String>,
+    /// Formatter errors for the head selected by the round end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    format_errors: Option<(String, String)>,
+    /// Archived originals to report once a round end selects a commit.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "format::read_archive_notices"
+    )]
+    pending_format_archives: Vec<String>,
+    /// Full mappings for archives reported by identifier because the paths were too long.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    long_format_archives: Vec<String>,
+    /// Original moved aside while placing a formatted file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    formatting: Option<format::Recovery>,
     /// The last Ready build that was asked for: its head, and the author's text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready: Option<(String, String)>,
@@ -157,6 +177,13 @@ pub struct Unsent {
 }
 
 impl WorkRecord {
+    pub(crate) fn format_errors(&self, head: &str) -> Option<&str> {
+        self.format_errors
+            .as_ref()
+            .filter(|(at, _)| at == head)
+            .map(|(_, text)| text.as_str())
+    }
+
     pub fn activate(&mut self, next: Successor) {
         self.stamp = Some(next.stamp);
         self.active = Some((next.turn, next.start));
@@ -741,17 +768,10 @@ fn added_lines(diff: &str) -> (Vec<(usize, u64, &str)>, usize) {
         }
         if l.starts_with("diff --git ") {
             section = Some(section.map_or(0, |i| i + 1));
-        } else if let Some(h) = l.strip_prefix("@@ ") {
-            // `@@ -a[,b] +c[,d] @@`
-            let mut parts = h.split(' ');
-            let count = |s: Option<&str>, sign: char| -> (u64, u64) {
-                let s = s.and_then(|s| s.strip_prefix(sign)).unwrap_or("0");
-                let (start, n) = s.split_once(',').unwrap_or((s, "1"));
-                (start.parse().unwrap_or(0), n.parse().unwrap_or(0))
-            };
-            let (_, o) = count(parts.next(), '-');
-            let (start, n) = count(parts.next(), '+');
-            (old_left, new_left, line) = (o, n, start);
+        } else if l.starts_with("@@ ")
+            && let Ok(hunk) = crate::git_patch::hunk(l.as_bytes())
+        {
+            (old_left, new_left, line) = (hunk.old_len, hunk.new_len, hunk.new);
         }
     }
     (out, section.map_or(0, |i| i + 1))
@@ -929,6 +949,8 @@ impl Trees {
                 Ok(Err(Refused::Busy(why.into())))
             };
         };
+        let mut format_errors = String::new();
+        let _ = format::recover(&src, dir, &git_dir, rec)?;
         // A commit a stopped step journaled: finished, or found never applied.
         if let Some(j) = rec.committing.clone() {
             self.finish_journal(dir, &src, &git_dir, local, &j, rec, &mut locks, rules)?;
@@ -986,21 +1008,28 @@ impl Trees {
             .merging
             .as_ref()
             .filter(|m| merge.as_deref() == Some(std::slice::from_ref(&m.base)));
-        let ignored = own.map_or(Default::default(), |m| m.ignored.as_slice());
-        let prepared = self.prepare_commit(
-            &src,
-            &git_dir,
-            &staged,
-            &before,
-            merge.as_deref().unwrap_or_default(),
-            &msg,
-            rules,
-            excluded,
-            stamp.pins().then_some(pins),
-            &rec.behind,
-            ignored,
-            own.and_then(|m| m.sizes.as_ref()),
-        );
+        let ignored = own.map_or_else(Vec::new, |m| m.ignored.clone());
+        let sizes = own.and_then(|m| m.sizes.clone());
+        let behind = rec.behind.clone();
+        let prepared = self
+            .prepare_commit(
+                &src,
+                dir,
+                &git_dir,
+                &staged,
+                &before,
+                merge.as_deref().unwrap_or_default(),
+                &msg,
+                rules,
+                excluded,
+                stamp.pins().then_some(pins),
+                &behind,
+                &ignored,
+                sizes.as_ref(),
+                (text.is_none() && !repair && !stamp.pins()).then_some(&mut *rec),
+                &mut format_errors,
+            )
+            .await;
         let journal = match prepared {
             Ok(Ok(Some(j))) => Some(Journal { settles, ..j }),
             Ok(Ok(None)) => None,
@@ -1127,6 +1156,14 @@ impl Trees {
             if let Err(e) = cleanup_archived(dir, rec) {
                 archived_err = Some(e);
             }
+        }
+        format_errors = format::render_diagnostics(
+            &mut rec.pending_format_archives,
+            &mut rec.long_format_archives,
+            format_errors,
+        );
+        if !format_errors.is_empty() {
+            rec.format_errors = Some((head.clone(), format_errors));
         }
         write_work(dir, rec)?;
         if let Some(e) = archived_err {
@@ -1617,9 +1654,10 @@ impl Trees {
     /// commit object on `before` without moving any ref. `Ok(None)`: nothing to commit. The
     /// tree's own index is not touched; the copy is left for [`Trees::apply`].
     #[allow(clippy::too_many_arguments)]
-    fn prepare_commit(
+    async fn prepare_commit(
         &self,
         src: &Path,
+        dir: &Path,
         git_dir: &Path,
         staged: &Path,
         before: &str,
@@ -1631,6 +1669,8 @@ impl Trees {
         behind: &Behind,
         ignored: &[String],
         sizes: Option<&std::collections::BTreeSet<usize>>,
+        format_record: Option<&mut WorkRecord>,
+        format_errors: &mut String,
     ) -> Result<std::result::Result<Option<Journal>, Refused>> {
         let index_hash = file_hash(&git_dir.join("index"))?;
         let env = [("GIT_INDEX_FILE", staged.as_os_str())];
@@ -1684,16 +1724,36 @@ impl Trees {
         if !changed && (merge.is_empty() || repair) {
             return Ok(Ok(None));
         }
-        if let Err(r) = self.check_staged(
-            src,
-            before,
-            merge,
-            sizes,
-            rules,
-            &env,
-            &mut Default::default(),
-        )? {
+        let check = || {
+            self.check_staged(
+                src,
+                before,
+                merge,
+                sizes,
+                rules,
+                &env,
+                &mut Default::default(),
+            )
+        };
+        if let Err(r) = check()? {
             return Ok(Err(r));
+        }
+        if let Some(rec) = format_record
+            && self
+                .format_staged(src, dir, git_dir, before, merge, &env, rec, format_errors)
+                .await?
+        {
+            if let Err(r) = check()? {
+                return Ok(Err(r));
+            }
+            if merge.is_empty()
+                && self
+                    .git
+                    .output_env(src, ["diff", "--cached", "--quiet", before, "--"], &env)?
+                    .ok
+            {
+                return Ok(Ok(None));
+            }
         }
         let tree = self.git.run_env(src, args(&["write-tree"]), &env)?;
         let mut a = args(&["commit-tree", tree.trim(), "-p", before]);
@@ -3920,7 +3980,9 @@ fn clear_private_indexes(git_dir: &Path) {
         let name = e.file_name();
         let name = name.to_string_lossy();
         if name.starts_with(PRIVATE_PREFIX)
-            && (name.ends_with(".index") || name.ends_with(".index.lock"))
+            && (name.ends_with(".index")
+                || name.ends_with(".index.lock")
+                || name.ends_with(".rustfmt"))
             && e.file_type().is_ok_and(|t| t.is_file())
         {
             let _ = std::fs::remove_file(e.path());
@@ -4179,7 +4241,6 @@ fn open_staged_regular(
     root_path: &Path,
     path: &[u8],
 ) -> Result<(std::fs::File, rustix::fs::Stat)> {
-    use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
     let full = root_path.join(os_path(path));
     let Some((parent, name)) = open_parent(root, root_path, path)? else {
         return Err(TreeError::Invalid(format!(
@@ -4187,17 +4248,28 @@ fn open_staged_regular(
             whole(path)
         )));
     };
+    open_regular_at(&parent, &name)
+        .map_err(|e| TreeError::io(&full, e.into()))?
+        .ok_or_else(|| {
+            TreeError::Invalid(format!(
+                "staged path is not a regular file: {}",
+                whole(path)
+            ))
+        })
+}
+
+fn open_regular_at(
+    parent: &std::os::fd::OwnedFd,
+    name: &OsStr,
+) -> rustix::io::Result<Option<(std::fs::File, rustix::fs::Stat)>> {
+    use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let fd = openat(&parent, name.as_os_str(), flags, Mode::empty())
-        .map_err(|e| TreeError::io(&full, std::io::Error::from(e)))?;
-    let st = fstat(&fd).map_err(|e| TreeError::io(&full, std::io::Error::from(e)))?;
-    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
-        return Err(TreeError::Invalid(format!(
-            "staged path is not a regular file: {}",
-            whole(path)
-        )));
-    }
-    Ok((std::fs::File::from(fd), st))
+    let fd = openat(parent, name, flags, Mode::empty())?;
+    let st = fstat(&fd)?;
+    Ok(
+        (FileType::from_raw_mode(st.st_mode) == FileType::RegularFile)
+            .then(|| (std::fs::File::from(fd), st)),
+    )
 }
 
 fn record_dirty(dir: &Path, rec: &mut WorkRecord, path: &[u8]) -> Result<()> {
@@ -4228,7 +4300,11 @@ fn clear_restoring(
 
 fn validate_archived(archived: &BTreeMap<String, Archived>) -> Result<()> {
     for name in archived.keys() {
-        if !aside::is_valid_archive_name(name) {
+        // Older formatters derived the archive name from their fixed holding slot.
+        // Keep those journal keys readable so recovery can check the original inode in place.
+        if aside::archive_base_hash(name).is_none()
+            && aside::archive_base(name) != Some(format::ORIGINAL)
+        {
             return Err(TreeError::Invalid(format!(
                 "invalid archived filename in work record: {}",
                 single_line(name, MAX_LABEL)
@@ -4443,6 +4519,7 @@ fn discard_if_untouched(
     expected_path: &Path,
     expected_print: &str,
     path: &[u8],
+    exact_mode: bool,
 ) -> Result<Discard> {
     use rustix::{
         fs::{FileType, Mode, OFlags, fstat, openat},
@@ -4469,6 +4546,7 @@ fn discard_if_untouched(
             let pre_st = fstat(&held_file).map_err(io_held)?;
             if FileType::from_raw_mode(pre_st.st_mode) != FileType::RegularFile
                 || pre_st.st_nlink != 1
+                || (exact_mode && pre_st.st_mode != expected_st.st_mode)
             {
                 return Ok(Discard::Kept(held_path.to_path_buf()));
             }
@@ -4499,7 +4577,10 @@ fn discard_if_untouched(
     }
 
     let pre_st = fstat(&held_file).map_err(io_held)?;
-    if FileType::from_raw_mode(pre_st.st_mode) != FileType::RegularFile || pre_st.st_nlink != 1 {
+    if FileType::from_raw_mode(pre_st.st_mode) != FileType::RegularFile
+        || pre_st.st_nlink != 1
+        || (exact_mode && pre_st.st_mode != expected_st.st_mode)
+    {
         return Ok(Discard::Kept(held_path.to_path_buf()));
     }
     if !files_equal(
@@ -4594,6 +4675,7 @@ fn restore_held(
             expected_path,
             expected_print,
             path,
+            false,
         )? {
             Discard::Removed => {
                 clear_restoring(dir, dir_fd, rec, path)?;
@@ -4864,6 +4946,7 @@ fn replace_one_labeled_file(
                 &expected_path,
                 &expected_print,
                 path,
+                false,
             )? {
                 Discard::Removed => {
                     clear_restoring(dir, dir_fd, rec, path)?;
@@ -4913,6 +4996,7 @@ fn replace_one_labeled_file(
         &expected_path,
         &expected_print,
         path,
+        false,
     )? {
         Discard::Removed => {}
         Discard::Kept(kept_at) => {

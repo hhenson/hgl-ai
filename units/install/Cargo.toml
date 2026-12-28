@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 publish = false
+autobins = false
+default-run = "hgl-ai-install"
 
 [workspace]
 
@@ -29,6 +31,16 @@ nkeys = "0.4"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
+
+[[bin]]
+name = "hgl-ai-install"
+path = "src/install.rs"
+
+[[bin]]
+name = "hgl-ai-install-fixture"
+path = "integration/fixture_cli.rs"
+required-features = ["integration"]
+test = false
 
 [[test]]
 name = "integration"

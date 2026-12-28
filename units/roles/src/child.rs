@@ -11,7 +11,7 @@ use std::{
     process::{Output, Stdio},
 };
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncRead, AsyncReadExt},
     process::{Child, Command},
     sync::watch,
 };
@@ -41,6 +41,9 @@ impl Stop {
     pub fn set(&self, on: bool) {
         self.on.send_replace(on);
     }
+    pub(crate) fn stopped(&self) -> bool {
+        *self.on.borrow()
+    }
     pub(crate) async fn asked(&self) {
         let _ = self.on.subscribe().wait_for(|on| *on).await;
     }
@@ -52,31 +55,44 @@ pub async fn output(
     stop: &Stop,
     limit: Option<&Wait>,
 ) -> io::Result<Result<Output, String>> {
-    run(cmd, stop, limit, Child::wait_with_output).await
+    output_with_input(cmd, stop, limit, Stdio::null()).await
+}
+
+/// Capture a child that receives its input from an already prepared descriptor.
+pub async fn output_with_input(
+    cmd: &mut Command,
+    stop: &Stop,
+    limit: Option<&Wait>,
+    input: Stdio,
+) -> io::Result<Result<Output, String>> {
+    run(cmd, stop, limit, input, Child::wait_with_output).await
 }
 
 /// [`output`] with at most the first `most` bytes that the child prints. Then its output is
-/// closed, which ends a child that still prints: its status says nothing.
+/// closed, which ends a child that still prints: its status says nothing. Stderr is
+/// drained independently and only a bounded diagnostic is retained.
 pub async fn first(
     cmd: &mut Command,
     stop: &Stop,
     limit: Option<&Wait>,
     most: u64,
 ) -> io::Result<Result<Output, String>> {
-    run(cmd, stop, limit, |child| start_of(child, most)).await
+    run(cmd, stop, limit, Stdio::null(), |child| {
+        start_of(child, most)
+    })
+    .await
 }
 
 async fn start_of(mut child: Child, most: u64) -> io::Result<Output> {
     let stdout = child.stdout.take().expect("piped by `run`");
-    let mut stderr = child.stderr.take().expect("piped by `run`");
+    let stderr = child.stderr.take().expect("piped by `run`");
     let start = async move {
         let mut start = vec![];
         stdout.take(most).read_to_end(&mut start).await?;
         Ok::<_, io::Error>(start)
     };
-    let mut told = vec![];
     // Both at once: a child that fills the one waits, and does not end the other.
-    let (start, _) = tokio::try_join!(start, stderr.read_to_end(&mut told))?;
+    let (start, told) = tokio::try_join!(start, stderr_prefix(stderr))?;
     Ok(Output {
         status: child.wait().await?,
         stdout: start,
@@ -84,14 +100,34 @@ async fn start_of(mut child: Child, most: u64) -> io::Result<Output> {
     })
 }
 
+const MAX_STDERR: usize = 64 * 1024;
+const STDERR_CUT: &[u8] = b"\n[stderr truncated]\n";
+
+async fn stderr_prefix(mut stderr: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
+    let mut prefix = Vec::new();
+    (&mut stderr)
+        .take(MAX_STDERR as u64)
+        .read_to_end(&mut prefix)
+        .await?;
+    if tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await? > 0 {
+        prefix.truncate(MAX_STDERR - STDERR_CUT.len());
+        prefix.extend_from_slice(STDERR_CUT);
+    }
+    Ok(prefix)
+}
+
 async fn run<F: Future<Output = io::Result<Output>>>(
     cmd: &mut Command,
     stop: &Stop,
     limit: Option<&Wait>,
+    input: Stdio,
     read: impl FnOnce(Child) -> F,
 ) -> io::Result<Result<Output, String>> {
+    if stop.stopped() {
+        return Ok(Err("stopped by a controller's end".into()));
+    }
     let child = cmd
-        .stdin(Stdio::null())
+        .stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
@@ -104,16 +140,10 @@ async fn run<F: Future<Output = io::Result<Output>>>(
     // Unpolled during the reap: the leader stays unwaited, so its group id stays its own.
     let done = read(child);
     tokio::pin!(done);
-    let limits = Limits::read(&stop.env);
-    let longest = limit.map(|wait| limits.get(wait)).unwrap_or_default();
     let why = tokio::select! {
         biased;
         out = &mut done => return out.map(Ok),
-        () = stop.asked() => "stopped by a controller's end".to_string(),
-        () = tokio::time::sleep(longest), if limit.is_some() => {
-            let shown = limit.map(|wait| limits.shown(wait)).unwrap_or_default();
-            format!("no answer within {}s: {shown}", longest.as_secs())
-        }
+        why = over(stop, limit) => why,
     };
     let limits = Limits::read(&stop.env);
     reap(
@@ -123,4 +153,35 @@ async fn run<F: Future<Output = io::Result<Output>>>(
     )
     .await;
     Ok(Err(why))
+}
+
+/// Why a child that gives no answer is ended, once it is time for that.
+pub(crate) async fn over(stop: &Stop, limit: Option<&Wait>) -> String {
+    let limits = Limits::read(&stop.env);
+    let longest = limit.map(|wait| limits.get(wait)).unwrap_or_default();
+    tokio::select! {
+        biased;
+        () = stop.asked() => "stopped by a controller's end".to_string(),
+        () = tokio::time::sleep(longest), if limit.is_some() => {
+            let shown = limit.map(|wait| limits.shown(wait)).unwrap_or_default();
+            format!("no answer within {}s: {shown}", longest.as_secs())
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn bounded_stderr_is_drained_and_marked_only_when_cut() {
+    let mut exact = vec![b'x'; MAX_STDERR];
+    assert_eq!(stderr_prefix(exact.as_slice()).await.unwrap(), exact);
+    exact.extend(std::iter::repeat_n(b'y', MAX_STDERR));
+    let mut input = exact.as_slice();
+    let captured = stderr_prefix(&mut input).await.unwrap();
+    assert!(input.is_empty());
+    assert_eq!(captured.len(), MAX_STDERR);
+    assert!(captured.ends_with(STDERR_CUT));
+    assert_eq!(
+        captured[..MAX_STDERR - STDERR_CUT.len()],
+        exact[..MAX_STDERR - STDERR_CUT.len()]
+    );
 }

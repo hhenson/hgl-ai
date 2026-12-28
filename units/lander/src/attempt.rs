@@ -1,5 +1,6 @@
 //! What the lander and the forge's receiver say to each other (#2962):
-//! `landing-attempt.v1`, `landing-attempt.v2`, `receiver-question.v1`, `receiver-answer.v1` and
+//! `landing-attempt.v1`, `landing-attempt.v2`, `landing-attempt.v4`,
+//! `receiver-question.v1`, `receiver-answer.v1` and
 //! `receiver-refusal.v1`. A field that is not known here is ignored.
 use crate::schema;
 use anyhow::{Context, Result, ensure};
@@ -9,7 +10,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 mod train;
-pub(crate) use train::{Batch, Bounds, Mark, Member, Train};
+pub(crate) use train::{Batch, Bounds, GatePass, Mark, Member, Train};
 
 /// The first line of every mark commit, before the attempt.
 const TITLE: &str = "lander mark";
@@ -135,6 +136,19 @@ impl std::fmt::Display for NoAnswer {
 impl std::error::Error for NoAnswer {}
 
 impl NoAnswer {
+    /// Forge uses the same lookup for the base and for a fork. The
+    /// diagnostic alone cannot establish which repository is missing.
+    pub(crate) fn missing_repository(&self) -> bool {
+        let mut errors = stated(&self.0, "Error: ");
+        let Some(id) = errors
+            .next()
+            .and_then(|line| line.strip_prefix("the forge has no repository "))
+        else {
+            return false;
+        };
+        id.parse::<u64>().is_ok() && errors.next().is_none()
+    }
+
     /// Whether it is a refusal that stays until the pull request changes on the forge.
     /// The contract has no field for that, so this goes by the receiver's own words
     /// (units/forge/src/receiver/facts.rs). Whatever else was said, such as a lost
@@ -144,7 +158,6 @@ impl NoAnswer {
         // The cause is on a line of its own.
         said(&format!("pull request {pr} is not open onto "))
             || said(&format!("pull request {pr} has no source branch"))
-            || said("the forge has no repository ")
             || said("the source branch ") && said(" is gone") && said("Needed a single revision")
             || said("the source branch has no history") && said("No such file or directory")
             || said("the source branch's history is empty or expired")

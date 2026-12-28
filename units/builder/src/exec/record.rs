@@ -419,9 +419,36 @@ fn remove(dir: &Path, nonce: &str, _lock: &FileLock) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) fn runner_name(nonce: &str) -> String {
+    format!(".step-runner-{nonce}")
+}
+
+fn remove_runner(record: &Record) -> io::Result<()> {
+    if record.what == "step" {
+        let name = runner_name(&record.nonce);
+        if let Some(path) = record
+            .roots
+            .iter()
+            .map(Path::new)
+            .find(|path| path.file_name() == Some(name.as_ref()))
+        {
+            match std::fs::symlink_metadata(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+                Ok(meta) if meta.is_dir() => {
+                    super::local::remove_dir(path).map_err(|e| io::Error::other(e.into_reason()))?
+                }
+                Ok(_) => std::fs::remove_file(path)?,
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Held {
     /// Keep the lock across retries, including when JSON unlink fails.
     pub(crate) fn try_remove(&self) -> io::Result<()> {
+        remove_runner(&self.record)?;
         remove(&self.dir, &self.record.nonce, &self.lock)
     }
 
@@ -444,6 +471,15 @@ impl Held {
 
     pub fn record(&self) -> &Record {
         &self.record
+    }
+
+    /// Record the runner's writable directory before creating it.
+    pub(super) fn add_runner(&mut self, path: &Path) -> io::Result<()> {
+        let mut next = self.record.clone();
+        next.roots.push(path.display().to_string());
+        publish(&self.dir, &next)?;
+        self.record = next;
+        Ok(())
     }
 
     /// Name the container once it is known (a session's id), the record replaced whole.
@@ -588,7 +624,12 @@ impl Dead {
     /// Its command has ended and its container is empty, or its roots are replaced.
     pub fn remove(&self) -> io::Result<()> {
         match &self.lock {
-            Some(lock) => remove(&self.dir, &self.nonce, lock),
+            Some(lock) => {
+                if let Some(record) = &self.record {
+                    remove_runner(record)?;
+                }
+                remove(&self.dir, &self.nonce, lock)
+            }
             None => Err(io::Error::other("another process may hold this record")),
         }
     }
@@ -654,6 +695,25 @@ mod tests {
         }
         assert!(records.dead().unwrap().is_empty());
         assert_eq!(std::fs::read_dir(records.dir()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn recovering_a_step_record_removes_its_runner_scratch() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = Records::new(dir.path().join("records"));
+        let scratch = dir.path().join("scratch");
+        let runner = scratch.join(runner_name(A));
+        let mut step = record(A);
+        step.what = "step".into();
+        let mut held = records.create(step).unwrap();
+        held.add_runner(&runner).unwrap();
+        std::fs::create_dir_all(&runner).unwrap();
+        std::fs::write(runner.join("temporary"), b"cap").unwrap();
+        drop(held);
+
+        let dead = records.dead().unwrap().pop().unwrap();
+        dead.remove().unwrap();
+        assert!(scratch.is_dir() && !runner.exists());
     }
 
     /// hgl-ai#4955: another builder's records are looked for while this one starts commands.

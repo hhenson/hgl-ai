@@ -9,7 +9,8 @@
 # request of each question about one; `moves` leaves the next of those without an answer;
 # `ahead` keeps each move of the staged bases and their fence, and each line of `no-ahead`
 # refuses one push of a base; while `no-drop` is there, none is deleted;
-# `on-identity` is run at each question that is about none, before its answer.
+# `on-identity` is run at each question that is about none, before its answer;
+# `unit-trains` says `on` or `off` as the forge's own list of unit trains would for this repository.
 here=$(dirname "$0")
 zero=0000000000000000000000000000000000000000
 id=$(cat "$here/id")
@@ -65,9 +66,22 @@ if [ -n "$probe" ]; then
   if [ -n "$pr" ]; then
     echo "$pr" >>"$here/questions"
     # As the receiver says it: only a refusal of a push has a line of its own.
+    if [ -e "$here/missing-base" ] || [ -e "$here/missing-base-once-$pr" ]; then
+      rm -f "$here/missing-base-once-$pr"
+      echo "Error: the forge has no repository 1" >&2
+      exit 1
+    fi
+    if [ -e "$here/missing-fork-$pr" ]; then
+      echo "Error: the forge has no repository 7" >&2
+      exit 1
+    fi
     if [ -e "$here/moves" ]; then
       rm "$here/moves"
       echo "Error: the source branch still moves: ask again" >&2
+      exit 1
+    fi
+    if [ -e "$here/retargeted-$pr" ]; then
+      echo "Error: pull request $pr is not open onto main" >&2
       exit 1
     fi
     head=$(source_of "$pr")
@@ -87,12 +101,12 @@ text=$(git show --no-patch --format=%B "$mark" -- | sed -n 3p)
 nonce=$(field nonce)
 [ "$(git show --no-patch --format=%s "$mark" --)" = "lander mark" ] || refuse "no attempt"
 version=$(field v)
-case $version in 1 | 2) ;; *) refuse "an unknown version" ;; esac
+case $version in 1 | 2 | 4) ;; *) refuse "an unknown version" ;; esac
 [ "$(field receiver)" = "$id" ] || refuse "the attempt names another receiver"
 previous=$(git rev-list --no-walk --parents "$mark" -- | cut -d' ' -f2- -s)
 [ "${previous:-$zero}" = "$mark_old" ] || refuse "the mark does not follow the previous one"
 if [ -z "$main" ]; then
-  [ "$version" = 1 ] || refuse "v2 without main"
+  [ "$version" = 1 ] || refuse "v$version without main"
   [ -z "$(field pr)" ] || refuse "a landing without main"
   [ ! -e "$here/no-fence" ] || refuse "no mark is taken"
   exit 0
@@ -110,8 +124,15 @@ if [ -e "$here/refuse" ]; then
 fi
 by=$(field by)
 case $by in rules | override) ;; *) refuse "neither by the rules nor an override" ;; esac
+if [ -e "$here/unit-trains" ] && [ "$by" = rules ]; then
+  case $(cat "$here/unit-trains")$version in
+    on4 | off1 | off2) ;;
+    on*) refuse "unit train evidence is required" ;;
+    *) refuse "unit train admission is not enabled" ;;
+  esac
+fi
 [ "$(field base)" = "$main_old" ] || refuse "main is not at the attempt's base"
-if [ "$version" = 2 ]; then
+if [ "$version" != 1 ]; then
   [ "$count" = 2 ] && [ "$by" = rules ] || refuse "expected one rules push"
   [ "$(field tip)" = "$main" ] && [ "$(field tree)" = "$(at "$main^{tree}")" ] ||
     refuse "the gate names another tip"
@@ -130,7 +151,9 @@ if [ "$version" = 2 ]; then
     parent=$merge
     n=$((n + 1))
   done
-  [ "$n" -gt 1 ] && [ "$parent" = "$main" ] || refuse "incomplete train"
+  # Only v4 covers a train of one.
+  [ "$n" -gt 1 ] || [ "$version" = 4 ] || refuse "incomplete train"
+  [ "$parent" = "$main" ] || refuse "incomplete train"
   exit 0
 fi
 [ "$(git rev-list --no-walk --parents "$main" --)" = "$main $main_old $(field head)" ] ||

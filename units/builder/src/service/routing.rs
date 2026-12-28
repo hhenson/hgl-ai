@@ -1,16 +1,22 @@
-//! Read-only placement. The kit pins the first decision. At the
+//! Placement. The kit pins the first decision. At the
 //! destination only eligibility matters, even if the load has changed, and
 //! for an artifact whether another builder has more of its packages by now.
 use super::*;
+pub(super) mod ready;
 use crate::{
     lane::{Peer, Settings, reserved_check},
     placement::{BuilderRecord, ChangeSlot, choose_serving, sdk},
 };
 
 const NOT_ELIGIBLE: &str = "builder no longer eligible: ask for a new build";
+pub(super) const NO_PAIR: &str = "no eligible Ready builder and tester";
 
 enum Target<'a> {
     Request(Option<&'a str>),
+    // A build that moves, as a request, with what its former attempt chose from main.
+    Moved(Option<&'a str>, &'a Value),
+    // A Ready on this host alone, by the recipe that is installed there.
+    Pair(&'a str, &'a Value, &'a crate::Recipe),
     // An election is provisional until the owner commits the submission.
     Claim(&'a str),
     // The kit passed the request to this builder. It stays unless another has more packages.
@@ -72,6 +78,14 @@ fn prefer_able(rows: &mut Vec<BuilderRecord>, refusing: &BTreeSet<String>, passe
         let equal = |r: &BuilderRecord| r.platform == row.platform && r.arch == row.arch;
         !refuses(row) || passed == Some(row.label.as_str()) || !able.iter().any(equal)
     });
+}
+
+/// Whether a step that `recipe` has for the builder `row` takes a name that is reserved for
+/// the generated checks. The checkout refuses it.
+fn takes_reserved(recipe: &crate::Recipe, row: &BuilderRecord) -> bool {
+    recipe.steps.iter().any(|step| {
+        reserved_check(step) && step.applies(row.platform) && step.on_arch(row.arch.as_deref())
+    })
 }
 
 /// The state that the operator gave the builder of `host`.
@@ -203,6 +217,75 @@ impl Worker {
         )
     }
 
+    /// The builder beside the worker that asked for `b`, where the ask names no platform.
+    fn own_builder<'a>(&self, b: &Value, sender: Option<&'a str>) -> Option<&'a str> {
+        let own = sender?.strip_prefix("bridge.")?;
+        let cfg = &self.lane.cfg;
+        (b["platform"].is_null()
+            && b["arch"].is_null()
+            && (own == cfg.host || cfg.peers.contains_key(own)))
+        .then_some(own)
+    }
+
+    /// The builder to take over the build `r`, whose own is away: the best one, or `here` if
+    /// that is fit for it. `None`: none is, or what was asked ties the build to its host.
+    /// The new one has the platform and CPU of the old one, also where the ask left them open.
+    pub(super) async fn takeover(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        here: Option<&str>,
+    ) -> Result<Option<String>> {
+        let mut b = asked_body(&r["asked"]).clone();
+        let sender = r["asked"]["request"]["env"]["sender"].as_str();
+        if self.own_builder(&b, sender).is_none() {
+            for k in ["platform", "arch"] {
+                b[k] = r[k].clone();
+            }
+        }
+        if let Some(here) = here {
+            // Without a TEST slot here it would never start. The rules can ask for one and
+            // not be in force.
+            if here == self.lane.cfg.host
+                && let Some(repo) = queue::test_repo(r)
+                && self.slots.test_slots(repo) == 0
+            {
+                return Ok(None);
+            }
+            self.refresh_inputs(h, &b).await?;
+            // A new request without the list of packages leaves the choice to the checkout.
+            // This build has a builder already, which can have them all.
+            if b["unit"] == "release" && !self.has_inputs(h, &b, r).await? {
+                return Ok(None);
+            }
+        }
+        let resolved = absent::resolved(r);
+        let (target, without) = (Target::Moved(here, &resolved), r["without"].as_str());
+        let plan = self.select_plan(h, &b, sender, target, without, task_issue(r));
+        Ok(match plan.await? {
+            Placement::Run(host) => Some(host),
+            _ => None,
+        })
+    }
+
+    /// Whether every package that the release `r` with the ask `b` needs is known and here.
+    async fn has_inputs(&self, h: &dyn Hub, b: &Value, r: &Value) -> Result<bool> {
+        let resolved = absent::resolved(r);
+        let packages = self
+            .placement_data_at(h, b, &resolved, None)
+            .await?
+            .packages;
+        let platform = format!("{}-{}", self.lane.exec.platform().as_str(), self.lane.arch);
+        let Some(required) = packages[platform].as_object() else {
+            return Ok(false);
+        };
+        let rows = records(h).await?;
+        Ok(required.iter().all(|(unit, version)| {
+            let version = version.as_str();
+            version.is_some_and(|version| self.package(&rows, r, unit, version).is_some())
+        }))
+    }
+
     pub(super) async fn recheck_claim(
         &self,
         h: &dyn Hub,
@@ -248,13 +331,8 @@ impl Worker {
             );
             require(field(&source.value, "host")?)?;
         }
-        if pin.is_none()
-            && b["platform"].is_null()
-            && b["arch"].is_null()
-            && let Some(own) = sender.and_then(|s| s.strip_prefix("bridge."))
-            && (own == self.lane.cfg.host || self.lane.cfg.peers.contains_key(own))
-        {
-            pin = Some(own.into());
+        if pin.is_none() {
+            pin = self.own_builder(b, sender).map(String::from);
         }
         let (mut rows, why, refusing) = self.inventory(h, &target).await?;
         rows.retain(|r| {
@@ -267,7 +345,9 @@ impl Worker {
                     .is_none_or(|a| Some(a) == r.arch.as_deref())
         });
         let addressed = |row: &BuilderRecord| match target {
-            Target::Request(Some(host)) => row.label == host,
+            Target::Request(Some(host)) | Target::Moved(Some(host), _) | Target::Pair(host, ..) => {
+                row.label == host
+            }
             _ => true,
         };
         let live = |row: &BuilderRecord| row.reachable;
@@ -277,11 +357,16 @@ impl Worker {
         if rows.is_empty() || destination.is_none() && rows.iter().any(live) {
             return Ok(Placement::Unsupported);
         }
+        let (resolved, installed) = match target {
+            Target::Moved(_, resolved) => (resolved, None),
+            Target::Pair(_, resolved, recipe) => (resolved, Some(recipe)),
+            _ => (&Value::Null, None),
+        };
         let inventory::PlacementData {
             mut recipe,
             packages,
             pending_omissions,
-        } = self.placement_data(h, b).await?;
+        } = self.placement_data_at(h, b, resolved, installed).await?;
         let trigger = request::trigger(b);
         let steps: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
         let checks = b["repo"] == "hgl-ai";
@@ -347,16 +432,8 @@ impl Worker {
         // Prefer a conflict-free plan only among eligible hosts. If none
         // is clean, checkout reports the reserved name. A delivery address
         // must not change that choice during admission or retry.
-        let conflicts = |row: &BuilderRecord| {
-            checks
-                && recipe.as_ref().is_some_and(|r| {
-                    r.steps.iter().any(|step| {
-                        reserved_check(step)
-                            && step.applies(row.platform)
-                            && step.on_arch(row.arch.as_deref())
-                    })
-                })
-        };
+        let conflicts =
+            |row: &BuilderRecord| checks && recipe.as_ref().is_some_and(|r| takes_reserved(r, row));
         let all_conflict = rows.iter().all(conflicts);
         rows.retain(|row| addressed(row) && (all_conflict || !conflicts(row)));
         if rows.is_empty() {
@@ -467,7 +544,7 @@ impl Worker {
                     rows.retain(|row| rank(row) == best);
                 }
             }
-            for r in saved {
+            for r in saved.into_iter().filter(|r| !accepted::is_unplaced(r)) {
                 let Some(row) = rows.iter_mut().find(|row| r["host"] == row.label) else {
                     continue;
                 };
@@ -576,7 +653,7 @@ impl Worker {
                 }
                 if required
                     .is_none_or(|m| v["version"].is_string() && m.get(unit) == Some(&v["version"]))
-                    && package_available(saved, v, b, &row.label, os, arch)
+                    && package_available(saved.iter(), v, b, &row.label, os, arch)
                     && (if row.label == self.lane.cfg.host {
                         self.has_package(work(v))
                     } else {
@@ -633,7 +710,13 @@ impl Worker {
         crate::build::check_build_id(id)?;
         if m.env.kind == "req.builder.run" {
             if let Some(existing) = h.doc_get(&key(id)).await? {
-                return Ok(Some(field(&existing.value, "host")?.into()));
+                // Every builder can answer for one without a place.
+                let host = field(&existing.value, "host")?;
+                return Ok((!accepted::is_unplaced(&existing.value)).then(|| host.into()));
+            }
+            // Accepted here and placed later ([`Worker::accept_ready`]).
+            if self.place_ready(h, m, &m.to_json()).await? {
+                return Ok(None);
             }
             let task = m
                 .env
@@ -653,13 +736,21 @@ impl Worker {
                 .map(Placement::host);
         }
         if m.env.kind == "req.builder.again" {
-            let retry = next_id(m, "again");
+            let first = first_asked(h, m).await?;
+            let retry = next_id(first.as_ref().unwrap_or(m), "again");
             if let Some(existing) = h.doc_get(&key(&retry)).await? {
-                return Ok(Some(field(&existing.value, "host")?.into()));
+                let host = field(&existing.value, "host")?;
+                return Ok((!accepted::is_unplaced(&existing.value)).then(|| host.into()));
             }
             let old = get(h, id).await?.value;
+            if old["replaced"]["ready_run"].is_string() {
+                return Ok(None);
+            }
             if self.placed_anew(h, &old).await? {
                 let ask = &old["asked"];
+                if self.place_ready(h, m, &ask["request"]).await? {
+                    return Ok(None);
+                }
                 return self
                     .select_plan(
                         h,
@@ -780,7 +871,7 @@ impl Worker {
             }
         }
         unsupported(h, r);
-        r["reason"] = crate::redact::single_line(&why, 240).into();
+        r["reason"] = crate::build::not_run_reason(&why).into();
         Ok(())
     }
 

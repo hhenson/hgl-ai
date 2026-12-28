@@ -1,3 +1,5 @@
+mod revision;
+
 #[cfg(unix)]
 #[test]
 fn installed_program_reads_a_unit_recipe() {
@@ -347,7 +349,7 @@ run.windows = "Set-Content escaped yes"
             .unwrap();
         assert!(!out.status.success(), "{out:?}");
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains("unsafe builder path"),
+            String::from_utf8_lossy(&out.stderr).contains("unsafe Windows path"),
             "{out:?}"
         );
         assert!(!outside.join("sub/escaped").exists());

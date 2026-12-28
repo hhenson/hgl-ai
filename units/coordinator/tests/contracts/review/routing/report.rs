@@ -196,6 +196,65 @@ async fn an_idle_end_counts_only_without_a_ready_in_hand() {
     assert!(answering.findings().is_empty());
 }
 
+/// EVT was made again between the refusal of a Ready and the next one.
+#[tokio::test]
+async fn a_ready_after_one_that_an_earlier_evt_refused_is_in_hand() {
+    use super::landing::restored::{remake, unmark};
+    use super::unserved::{refused, sent};
+    for (lower, marked) in [(true, true), (true, false), (false, true)] {
+        let (p, _, ctx) = coding().await;
+        upgrade(&p, 60);
+        let first = sent(&p, &ctx, "ready-1").await;
+        play(&ctx, &refused(&p, &first, "worker")).await;
+        let back = all(&p, "note.sendback").remove(0);
+        let ends = |id| {
+            idle(&p, id, |m| {
+                m.body["notes"] = json!([{"id":back.env.id,"kind":"sendback"}]);
+            })
+        };
+        // The refused one is in nobody's hand.
+        play(&ctx, &ends("idle-1")).await;
+        assert_eq!(told(&p).len(), 1);
+        if !marked {
+            unmark(&ctx).await;
+        }
+        remake(&p);
+        upgrade(&p, if lower { 20 } else { first.place.seq - 2 });
+        let second = sent(&p, &ctx, "ready-2").await;
+        assert_eq!(second.place.seq == first.place.seq, !lower);
+        assert!(second.place.seq <= first.place.seq);
+        play(&ctx, &ends("idle-2")).await;
+        assert!(told(&p).is_empty(), "{lower} {marked}: {:?}", told(&p));
+    }
+}
+
+/// The worker takes up a note in a later EVT, below the place where it stood.
+#[tokio::test]
+async fn a_turn_of_a_later_evt_ends_what_an_earlier_one_says_of_its_worker() {
+    use super::landing::restored::{remake, unmark};
+    for marked in [true, false] {
+        let (p, _, ctx) = coding().await;
+        upgrade(&p, 60);
+        play(&ctx, &idle(&p, "idle-1", |_| ())).await;
+        assert_eq!(told(&p).len(), 1);
+        let stalls = async || {
+            let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
+            let one_more = pool.unwrap().value["row"]["one_more"].clone();
+            one_more["stalls"].as_array().unwrap().len()
+        };
+        assert_eq!(stalls().await, 1);
+        if !marked {
+            unmark(&ctx).await;
+        }
+        remake(&p);
+        upgrade(&p, 20);
+        let started = turn(&p, "started", "next", |_| ());
+        assert!(!started.body["notes"].as_array().unwrap().is_empty());
+        play(&ctx, &started).await;
+        assert_eq!(stalls().await, 0, "{marked}");
+    }
+}
+
 /// The bridge's document of the reviewer that this request went to.
 pub(super) async fn seated(p: &Player, ask: &Message) {
     let seat = ask.env.recipient().unwrap();
@@ -640,7 +699,7 @@ mod quota;
 mod failed;
 
 #[path = "landed.rs"]
-mod landed;
+pub(super) mod landed;
 
 #[path = "older.rs"]
 mod older;

@@ -81,6 +81,8 @@ pub struct Stage {
     #[serde(default)]
     skills: BTreeMap<String, Policy>,
     limits: Option<Figures>,
+    /// Remote hosts whose expired worker heartbeats doctor reports as away.
+    intermittent_hosts: Option<Vec<String>>,
     /// The workers' forge user, from `install landing` alone.
     worker: Option<crate::worker::Worker>,
     /// The contract tree of the workers' build, in a Mac's build home.
@@ -324,6 +326,9 @@ pub struct Settings {
     pub includes: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Limits::is_default")]
     pub limits: Limits,
+    /// The public registration key each intermittent host was staged against.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub intermittent_hosts: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker: Option<crate::worker::Worker>,
     /// By worker, the digest of the contract tree that its settings name.
@@ -623,6 +628,16 @@ impl Stage {
         }
         if let Some(given) = self.build_home.clone() {
             settings.build_home = given.over(settings.build_home.clone())?;
+        }
+        if let Some(hosts) = &self.intermittent_hosts {
+            ensure!(role == Role::Hub, "intermittent_hosts belongs on the hub");
+            let mut seen = std::collections::BTreeSet::new();
+            for host in hosts {
+                ensure!(
+                    is_host(host) && host != &self.host && seen.insert(host),
+                    "intermittent_hosts must name distinct remote hosts"
+                );
+            }
         }
         self.load.as_ref().map(load::Load::table).transpose()
     }
@@ -1160,8 +1175,9 @@ impl Host {
                 || !s.manifests.is_empty()
                 || s.limits.is_some_and(Figures::any)
                 || s.build_home.as_ref().is_some_and(|b| !b.is_default())
-                || s.load.is_some(),
-            "no reviewed programs, manifests, limits, load or build_home"
+                || s.load.is_some()
+                || s.intermittent_hosts.is_some(),
+            "no reviewed programs, manifests or install settings"
         );
         let mut settings = if self.tables.contains_key("install") {
             let old = self.settings()?;
@@ -1184,7 +1200,18 @@ impl Host {
                     == Some(&s.host),
                 "bootstrap host mismatch"
             );
-            self.audit_on(layout, &settings)?;
+            let (keys, _, _) = self.audit_on(layout, &settings)?;
+            if let Some(intermittent) = &s.intermittent_hosts {
+                settings.intermittent_hosts = intermittent
+                    .iter()
+                    .map(|host| {
+                        let key = keys
+                            .host_registration(host)
+                            .context("intermittent_hosts must name hosts registered on this hub")?;
+                        Ok((host.clone(), key))
+                    })
+                    .collect::<Result<_>>()?;
+            }
         }
         if let Some(policy) = s.landing.clone() {
             ensure!(
@@ -1542,6 +1569,9 @@ impl Host {
             );
         }
         self.preflight(&settings)?;
+        if self.role != Role::Hub {
+            crate::worker::stage_redirects(&self.system(), self)?;
+        }
         self.announce(prior, &ready)?;
         if let Some(contracts) = contracts {
             contracts.publish(self)?;
