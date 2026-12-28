@@ -3,7 +3,7 @@ use super::*;
 
 const ROSTER: &str = "doc.lander.trains";
 
-fn enable(run: &Run, batch: u32, trains: u32) -> Result<()> {
+pub(super) fn enable(run: &Run, batch: u32, trains: u32) -> Result<()> {
     let file = run.fleet.dir.path().join("host.toml");
     let text = std::fs::read_to_string(&file)?;
     let text = text.split("[lander.figures]").next().unwrap();

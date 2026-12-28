@@ -130,6 +130,60 @@ impl TrainGate {
     }
 }
 
+fn pairs(targets: &[GateUnit]) -> impl Iterator<Item = (&str, &str)> {
+    let each = targets.iter();
+    each.flat_map(|t| t.platforms.iter().map(|p| (&*t.unit, &**p)))
+}
+
+/// The rows of the mark, in the order of the gate.
+pub(super) fn mark_rows(proofs: &[Proved]) -> Vec<attempt::GatePass> {
+    let rows = proofs.iter().map(|p| attempt::GatePass {
+        unit: p.unit.clone(),
+        platform: p.platform.clone(),
+        build: p.build,
+        verdict: p.verdict,
+    });
+    rows.collect()
+}
+
+impl TrainWork {
+    /// The whole gate for the record: a member's own decision holds only its share.
+    pub(super) fn proofs(&self) -> Result<Vec<Proved>> {
+        let targets = self.gate.targets()?;
+        ensure!(
+            pairs(&targets).count() == self.passes.len(),
+            "incomplete train proof"
+        );
+        let rows = pairs(&targets).zip(&self.passes);
+        Ok(rows
+            .map(|((unit, platform), pass)| Proved::of(unit, platform, pass, None))
+            .collect())
+    }
+
+    /// What this member has to prove, its changed target first, and the pass of each pair.
+    pub(crate) fn of(&self, staged: &Staged) -> Result<(Vec<GateUnit>, Vec<DispatchPass>)> {
+        let mut members = self.gate.members.iter();
+        let member = members
+            .find(|m| m.staged == *staged)
+            .context("not a member of the train")?;
+        let union = self.gate.targets()?;
+        ensure!(
+            pairs(&union).count() == self.passes.len(),
+            "incomplete train proof"
+        );
+        let own = match self.gate.unit_train() {
+            true => member.targets.clone(),
+            false => union.clone(),
+        };
+        let shared: BTreeMap<_, _> = pairs(&union).zip(&self.passes).collect();
+        let passes = pairs(&own)
+            .map(|pair| shared.get(&pair).map(|pass| (*pass).clone()))
+            .collect::<Option<_>>()
+            .context("missing train pass")?;
+        Ok((own, passes))
+    }
+}
+
 impl SavedTrain {
     pub(super) fn validate_units(&self, record: &Record) -> Result<()> {
         let train = &self.attempt;

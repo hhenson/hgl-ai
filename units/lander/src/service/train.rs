@@ -1,11 +1,14 @@
-//! Form a train. Only repository-only gates can dispatch until the v4 writer lands.
+//! Form a train, send its gate and land it. A repository with units has one gate for the
+//! units of all members, and a decision of its own (`landing-attempt.v4`).
 use super::*;
-use crate::journal::{Admission, MemberCheck, TrainGate, TrainWork};
+use crate::journal::{Admission, MemberCheck, TrainGate, TrainJobs, TrainWork};
 
 pub(super) mod capacity;
 mod formation;
 mod isolate;
+mod proof;
 use formation::Tip;
+use proof::Proof;
 
 enum Progress {
     Waiting,
@@ -30,6 +33,8 @@ pub(super) struct Train {
     plan_only: bool,
     planned: Vec<(u64, Draft)>,
     targets: Vec<GateUnit>,
+    /// Of each unit and platform of `targets`, once all of them passed.
+    proofs: Vec<crate::builds::DispatchPass>,
     gate: bool,
     dispatch: bool,
     active: usize,
@@ -37,6 +42,8 @@ pub(super) struct Train {
     pub(super) again: bool,
     draining: Option<String>,
     isolating: Option<String>,
+    /// What a unit train's gate waits for, where that is more than running work.
+    refused: Option<String>,
 }
 
 impl Train {
@@ -170,6 +177,8 @@ impl Train {
             } else {
                 "waiting for the train gate"
             };
+            let refused = self.refused.iter().filter(|_| index < self.active);
+            let why = refused.fold(why.to_owned(), |why, refused| format!("{why}: {refused}"));
             standing.replace(5, on(5, why));
         }
         let line = format!(
@@ -288,6 +297,20 @@ impl Lander {
             )
             .await?
             .planned)
+    }
+
+    /// The EVT places of the build and the verdict of each pair, once the whole unit gate
+    /// passed. It writes what [Self::preview_unit_plan] does.
+    #[cfg(feature = "integration")]
+    pub async fn preview_unit_proof(&self, repo: &str) -> Result<Option<Vec<(u64, u64)>>> {
+        let train = Train {
+            gate: true,
+            plan_only: true,
+            ..Train::default()
+        };
+        let train = self.preview(repo, train).await?;
+        let places = train.proofs.iter().map(|p| (p.build, p.verdict)).collect();
+        Ok(train.passed.then_some(places))
     }
 
     #[cfg(feature = "integration")]
@@ -424,6 +447,7 @@ impl Lander {
                                 ask,
                                 answered,
                                 view,
+                                unit: judged.targets[0].unit.clone(),
                                 scope: judged.scope.clone(),
                                 rows: judged.rows.clone(),
                             });
@@ -589,7 +613,7 @@ impl Lander {
         let answers = journal.train_answers().clone();
         let jobs = journal.train_jobs().clone();
         drop(slot);
-        if let Some(gate) = gate.filter(|g| !g.unit_train() && !plans.is_empty()) {
+        if let Some(gate) = gate.filter(|_| !plans.is_empty()) {
             let remote = lane.remotes.as_ref().context("no Git remotes")?;
             let index = gate.width() - 1;
             let view = &candidates[index].view;
@@ -598,10 +622,14 @@ impl Lander {
                 plan.platforms == gate.platforms,
                 "different probe platforms"
             );
-            match self
-                .train_gate(s, r, remote, &gate, plan, view, &answers, train.live)
-                .await?
-            {
+            let progress = if gate.unit_train() {
+                self.unit_gate(s, r, remote, &gate, plan, view, (&jobs, &answers), train)
+                    .await?
+            } else {
+                self.train_gate(s, r, remote, &gate, plan, view, &answers, train.live)
+                    .await?
+            };
+            match progress {
                 Progress::Waiting => {}
                 // Replacement can make the proof complete while a
                 // superseded automatic test is still running.
@@ -616,6 +644,7 @@ impl Lander {
                 }
                 Progress::Passed(work) => {
                     train.passed = true;
+                    train.proofs.clone_from(&work.passes);
                     if train.dispatch {
                         if train.live {
                             self.check_train_enabled(&lane.repo)?;
@@ -665,10 +694,6 @@ impl Lander {
         );
         let file = landing_file(&current)?;
         ensure!(!follow::is_followed(&file, repo), follow::REFUSED);
-        ensure!(
-            plan::whole(plan::rows(&file, repo)),
-            "shared trains require a repository-only gate"
-        );
         Ok(())
     }
 
@@ -741,39 +766,91 @@ impl Lander {
             }
             return Ok(Progress::Passed(Box::new(TrainWork {
                 gate: active.clone(),
-                unit: GateUnit {
-                    unit: plan::REPOSITORY.into(),
-                    platforms: active.platforms.clone(),
-                },
                 passes: probe.passes,
             })));
         }
-        let head = &tip.ask.head;
+        self.send_train(s, r, remote, &tip.ask.repo, active, requests, live)
+            .await?;
+        Ok(Progress::Waiting)
+    }
+
+    /// The gate of a repository with units. A failure narrows nothing: line 5 names the
+    /// unit and platform, and the train waits until somebody drops a member.
+    #[allow(clippy::too_many_arguments)]
+    async fn unit_gate(
+        &self,
+        s: &Settings,
+        r: &Repo,
+        remote: &Remotes,
+        active: &TrainGate,
+        tip: Tip,
+        view: &View,
+        saved: (&TrainJobs, &plan::Asked),
+        train: &mut Train,
+    ) -> Result<Progress> {
+        let originals =
+            complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
+        let repo = tip.ask.repo.clone();
+        let proof = tip
+            .prove(self.hub.as_ref(), active, &train.planned, saved, &originals)
+            .await?;
+        let waits = match proof {
+            Proof::Passed(passes) => {
+                return Ok(Progress::Passed(Box::new(TrainWork {
+                    gate: active.clone(),
+                    passes,
+                })));
+            }
+            Proof::Waiting(waits) => waits,
+        };
+        train.refused = waits.why;
+        if !waits.requests.is_empty() && !train.plan_only {
+            self.send_train(s, r, remote, &repo, active, waits.requests, train.live)
+                .await?;
+        }
+        Ok(Progress::Waiting)
+    }
+
+    /// Keep the tip on the forge, save each job, then send them together.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_train(
+        &self,
+        s: &Settings,
+        r: &Repo,
+        remote: &Remotes,
+        repo: &str,
+        active: &TrainGate,
+        requests: Vec<Draft>,
+        live: bool,
+    ) -> Result<()> {
+        let head = &active.tip().merge;
+        let owner = active.request()?;
         let name = crate::landing::ahead_ref(head);
         match remote.ws.remote_ref(&remote.forge, &name).await? {
             Some(at) => ensure!(at == *head, "unexpected train ref"),
             None => {
                 if live {
-                    self.check_train_enabled(&tip.ask.repo)?;
+                    self.check_train_enabled(repo)?;
                 }
                 remote.keep_ahead(head).await?
             }
         }
         ensure!(
-            remote.ws.remote_ref(&remote.forge, MAIN).await?.as_ref() == Some(&tip.staged.main),
+            remote.ws.remote_ref(&remote.forge, MAIN).await?.as_ref()
+                == Some(&active.members[0].staged.main),
             "main moved before train gate"
         );
         let mut slot = r.slot.lock().await;
         ensure!(slot.held_fence().is_some(), "train ref is not fenced");
-        let journal = self.journal(&mut slot, &tip.ask.repo, &s.figures).await?;
+        let journal = self.journal(&mut slot, repo, &s.figures).await?;
         journal.refresh().await?;
         if live {
-            self.check_train_enabled(&tip.ask.repo)?;
+            self.check_train_enabled(repo)?;
         }
         let until = hgl_ai_kit::clock::whole_second_up(self.now() + seconds(s.figures.ask_seconds));
         let previous = journal.train_jobs().clone();
         journal.sending_train(active, &requests, until).await?;
-        if live && let Err(paused) = self.check_train_enabled(&tip.ask.repo) {
+        if live && let Err(paused) = self.check_train_enabled(repo) {
             journal.unsent_train(active, previous).await?;
             return Err(paused);
         }
@@ -789,21 +866,18 @@ impl Lander {
         {
             match answer {
                 Ok((id, told)) => {
-                    replies.insert(id, (tip.ask.request.clone(), told));
+                    replies.insert(id, (owner.clone(), told));
                 }
                 Err(e) => error = Some(e),
             }
         }
         if !replies.is_empty() {
             let mut slot = r.slot.lock().await;
-            let journal = self.journal(&mut slot, &tip.ask.repo, &s.figures).await?;
+            let journal = self.journal(&mut slot, repo, &s.figures).await?;
             journal.refresh().await?;
             journal.save_train_answers(active, replies).await?;
         }
-        if let Some(e) = error {
-            return Err(e);
-        }
-        Ok(Progress::Waiting)
+        error.map_or(Ok(()), Err)
     }
 }
 
@@ -811,6 +885,8 @@ struct Candidate<'a> {
     ask: &'a LandAsk,
     answered: Asked,
     view: View,
+    /// What it changes, which chose its gate.
+    unit: String,
     scope: Vec<String>,
     rows: Value,
 }
@@ -875,7 +951,7 @@ impl Lander {
                 &c.view,
                 scope,
                 &full,
-                plan::REPOSITORY,
+                &c.unit,
                 &c.rows,
                 &empty,
                 &holds,

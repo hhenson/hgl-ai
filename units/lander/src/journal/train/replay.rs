@@ -367,3 +367,59 @@ fn repository_requests_and_pre_upgrade_jobs_keep_their_identity() -> Result<()> 
     assert_eq!(json!(jobs), raw["train_jobs"]);
     Ok(())
 }
+
+/// The wide gate of the first member also proves the unit of the second.
+#[test]
+fn each_member_takes_its_own_share_of_one_proof_and_the_mark_takes_it_all() -> Result<()> {
+    let mut gate = dispatch(false)?.train_gate.unwrap();
+    let both = ["linux-x86_64", "macos-arm64"].map(String::from);
+    let unit = |unit: &str, platforms: &[String]| GateUnit {
+        unit: unit.into(),
+        platforms: platforms.to_vec(),
+    };
+    let (alpha, bravo) = (unit("alpha", &both), unit("bravo", &both[..1]));
+    let wide = vec![unit(crate::plan::KIT, &both), alpha.clone(), bravo.clone()];
+    gate.members[0].targets.clone_from(&wide);
+    gate.members[1].targets = vec![bravo.clone()];
+    let passes: Vec<_> = (1..=5)
+        .map(|n| DispatchPass {
+            build: 100 + n,
+            verdict: 200 + n,
+            records: BTreeMap::from([(format!("doc.builder.build.{n}"), Revision(n))]),
+            ..Default::default()
+        })
+        .collect();
+    let mut work = TrainWork { gate, passes };
+    let [first, second] = [0, 1].map(|i| work.gate.members[i].staged.clone());
+    assert_eq!(work.of(&first)?, (wide, work.passes.clone()));
+    assert_eq!(
+        work.of(&second)?,
+        (vec![bravo], vec![work.passes[4].clone()])
+    );
+    let proofs = work.proofs()?;
+    let rows: Vec<_> = units::mark_rows(&proofs)
+        .into_iter()
+        .map(|p| (p.unit, p.platform, p.build, p.verdict))
+        .collect();
+    let row = |unit: &str, on: usize, n: u64| (unit.to_owned(), both[on].clone(), 100 + n, 200 + n);
+    let expected = [
+        row("kit", 0, 1),
+        row("kit", 1, 2),
+        row("alpha", 0, 3),
+        row("alpha", 1, 4),
+        row("bravo", 0, 5),
+    ];
+    assert_eq!(rows, expected);
+    assert_eq!(
+        proofs[4].records,
+        BTreeMap::from([("doc.builder.build.5".into(), 5)])
+    );
+
+    let mut other = second.clone();
+    other.merge = "7".repeat(40);
+    assert!(work.of(&other).is_err());
+    work.passes.pop();
+    assert!(work.of(&second).is_err());
+    assert!(work.proofs().is_err());
+    Ok(())
+}
