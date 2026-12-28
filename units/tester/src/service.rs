@@ -2420,15 +2420,7 @@ mod tests {
         let mut p = Player::new(&examples.roots()).unwrap();
         let manifest = UnitToml::load(&examples.manifest()).unwrap();
         let hub = p.connect("tester");
-        let mut run = p
-            .contracts
-            .examples("doc.tester.run.v2")
-            .unwrap()
-            .0
-            .into_iter()
-            .find(|e| e.file.ends_with("ready-worker.json"))
-            .unwrap()
-            .value;
+        let mut run = example(&p, "doc.tester.run.v2", "ready-worker.json");
         run["status"] = "fail".into();
         run["steps"] = json!([
             {"name":"unit","status":"fail"},
@@ -2446,12 +2438,13 @@ mod tests {
         let cfg = serde_json::from_value(json!({"host":"test-a","root":dir.path()})).unwrap();
         let worker = Worker::new(Lane::new(cfg).unwrap());
         let logs = worker.lane.take(&run).unwrap();
-        let checkout = logs.join("work/artifacts/pack");
+        let checkout = "/srv/worker&scratch/work/artifacts/pack";
+        std::fs::write(logs.join(crate::log::CHECKOUT_FILE), checkout).unwrap();
+        let encoded = checkout.replace('&', "&amp;");
+        // The source tail fits 64 KiB, but its masks expand beyond that limit.
         let output = format!(
-            "{}assertion at {}:42: password=TAIL_SENTINEL\nassertion at {}:43\n",
-            "verbose build output\n".repeat(1600),
-            checkout.join("src/lib.rs").display(),
-            checkout.join("src/lib.rs").display(),
+            "{}assertion at {checkout}/src/lib.rs:42: password=TAIL_SENTINEL\nassertion at {checkout}/src/lib.rs:43\n<failure message=\"{encoded}/src/lib.rs:44\"/>\n",
+            "token=x\n".repeat(8100),
         );
         std::fs::write(logs.join("unit.log"), output).unwrap();
         std::fs::write(
@@ -2491,7 +2484,9 @@ mod tests {
         assert!(unit.contains("assertion at src/lib.rs:43"));
         assert!(unit.contains("[redacted]"));
         assert!(!unit.contains("TAIL_SENTINEL"));
-        assert!(!unit.contains(checkout.to_str().unwrap()));
+        assert!(unit.contains(r#"<failure message="src/lib.rs:44"/>"#));
+        assert!(!unit.contains(checkout));
+        assert!(!unit.contains(&encoded));
         assert!(check.ends_with("second failed step\n"));
         assert!(unit.len() + check.len() <= 24 * 1024);
         let errors = p.check_published(&manifest);

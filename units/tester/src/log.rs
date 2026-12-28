@@ -47,7 +47,7 @@ pub fn read_redacted(
     bytes: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let dir = open_dir(dir).map_err(|e| e.to_string())?;
-    read_in(&dir, summary, step, bytes, LogView::Shared(None)).map_err(|e| e.why)
+    read_in(&dir, summary, step, bytes, LogView::Shared).map_err(|e| e.why)
 }
 
 /// Read a run under a trusted local root, without following symlinks in the run path.
@@ -88,7 +88,7 @@ pub fn saved_redacted(
     if summary.id != id || summary.host != host {
         return Err(error("log unavailable".into()));
     }
-    read_in(&dir, &summary, step, bytes, LogView::Shared(None)).map_err(|e| {
+    read_in(&dir, &summary, step, bytes, LogView::Shared).map_err(|e| {
         if let Some(missing) = step.and_then(|step| NoStep::of(&summary, step)) {
             return missing.into();
         }
@@ -149,7 +149,7 @@ pub(crate) fn attach_failure_logs(path: &Path, id: &str, host: &str, body: &mut 
             &summary,
             Some(step),
             None,
-            LogView::Shared(paths.as_ref()),
+            LogView::Excerpt(paths.as_ref()),
         )
         .ok()
     });
@@ -236,7 +236,8 @@ fn read_saved(
 
 enum LogView<'a> {
     Raw,
-    Shared(Option<&'a CheckoutPaths<'a>>),
+    Shared,
+    Excerpt(Option<&'a CheckoutPaths<'a>>),
 }
 
 fn read_in(
@@ -328,9 +329,14 @@ fn read_in(
     }
     let len = metadata.len();
     let range = byte_range(bytes, len)?;
-    if let LogView::Shared(checkout) = view {
-        let mut one =
-            read_redacted_ranges(f.take(len), &[range], checkout).map_err(|e| e.to_string())?;
+    let redaction = match view {
+        LogView::Raw => None,
+        LogView::Shared => Some((None, false)),
+        LogView::Excerpt(checkout) => Some((checkout, true)),
+    };
+    if let Some((checkout, keep_tail)) = redaction {
+        let mut one = read_redacted_ranges(f.take(len), &[range], checkout, keep_tail)
+            .map_err(|e| e.to_string())?;
         return Ok(one.swap_remove(0));
     }
     f.seek(SeekFrom::Start(range.start))
@@ -347,13 +353,14 @@ fn read_in(
 // A line too large to inspect safely is masked, even across buffers.
 /// Several ranges of one input, in one pass. Each gives at most [`MAX`] bytes.
 pub(crate) fn redacted_ranges(input: impl Read, ranges: &[Range<u64>]) -> io::Result<Vec<Vec<u8>>> {
-    read_redacted_ranges(input, ranges, None)
+    read_redacted_ranges(input, ranges, None, false)
 }
 
 fn read_redacted_ranges(
     input: impl Read,
     ranges: &[Range<u64>],
     checkout: Option<&CheckoutPaths<'_>>,
+    keep_tail: bool,
 ) -> io::Result<Vec<Vec<u8>>> {
     let mut reader = BufReader::new(input);
     let mut offset = 0u64;
@@ -362,7 +369,7 @@ fn read_redacted_ranges(
     let mut private = false;
     let mut long = false;
     let open = |range: &Range<u64>, output: &Vec<u8>, offset: u64| {
-        offset < range.end && output.len() < MAX as usize
+        offset < range.end && (keep_tail || output.len() < MAX as usize)
     };
     while std::iter::zip(ranges, &outputs).any(|(r, o)| open(r, o, offset)) {
         line.clear();
@@ -413,29 +420,54 @@ fn read_redacted_ranges(
                 if !private && line[stop - 1] == b'\n' {
                     output.push(b'\n');
                 }
-            } else {
-                if let Some(relative) = checkout.and_then(|paths| paths.repository_line(text)) {
-                    if start == 0 && stop == n && credentials(&decoded) == decoded.as_ref() {
-                        output.extend(redacted_excerpt(&relative, 0..relative.len()));
-                    } else {
-                        output.extend_from_slice(b"[redacted]");
-                        if line[stop - 1] == b'\n' {
-                            output.push(b'\n');
-                        }
-                    }
-                } else {
-                    output.extend(redacted_excerpt(text, start..stop));
+            } else if let Some(relative) = checkout.and_then(|paths| {
+                let relative = paths.repository_line(&decoded);
+                match &decoded {
+                    Cow::Owned(_) => relative.or_else(|| paths.repository_line(text)),
+                    Cow::Borrowed(_) => relative,
                 }
+            }) {
+                // Both original views must pass credential masking before changing offsets.
+                if start == 0
+                    && stop == n
+                    && credentials(text) == text
+                    && credentials(&decoded) == decoded.as_ref()
+                {
+                    output.extend(redacted_excerpt(&relative, 0..relative.len()));
+                } else {
+                    output.extend_from_slice(b"[redacted]");
+                    if line[stop - 1] == b'\n' {
+                        output.push(b'\n');
+                    }
+                }
+            } else {
+                output.extend(redacted_excerpt(text, start..stop));
+            }
+            // Compact in batches so expansion cannot crowd out the end of the log.
+            if keep_tail && output.len() > 2 * MAX as usize {
+                retain_tail(output);
             }
         }
         long = continued;
         offset = end;
     }
     for output in &mut outputs {
-        output.truncate(MAX as usize);
+        if keep_tail {
+            retain_tail(output);
+        } else {
+            output.truncate(MAX as usize);
+        }
     }
     Ok(outputs)
 }
+fn retain_tail(output: &mut Vec<u8>) {
+    let mut start = output.len().saturating_sub(MAX as usize);
+    while output.get(start).is_some_and(|byte| byte & 0xc0 == 0x80) {
+        start += 1;
+    }
+    drop(output.drain(..start));
+}
+
 fn redacted_excerpt(source: &str, range: Range<usize>) -> Vec<u8> {
     // XML reports can be artifacts or can appear inside a step's log.
     let Cow::Owned(decoded) = xml::unescape(source) else {
