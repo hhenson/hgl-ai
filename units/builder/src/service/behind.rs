@@ -9,6 +9,12 @@ use super::*;
 /// was asked for, and `ended_seq`, the last end of its task that was known then.
 pub(super) const BEHIND: &str = "behind_removal";
 
+/// Tree has removed the place, and the hub does not hold that yet: the next try removes
+/// again by the same key. Until then the builds behind the removal wait.
+#[derive(Debug, thiserror::Error)]
+#[error("the place is removed, but its row does not say so")]
+pub(super) struct Unsaved;
+
 struct Removal {
     place: Place,
     number: u64,
@@ -41,10 +47,22 @@ impl Due {
         self.0.borrow().0
     }
 
-    /// Those of `by` up to the number `last` are over. One that was asked for since is not.
-    pub(super) fn over(&self, last: u64, by: impl Fn(&str) -> bool) {
+    pub(super) fn has(&self, by: impl Fn(&str) -> bool) -> bool {
+        self.0.borrow().1.keys().any(|name| by(name))
+    }
+
+    /// Those of `by`, up to the number `last` and the end `ended_seq`, are over. One that
+    /// was asked for since is not, and neither is one by an end that the hub does not hold.
+    pub(super) fn over(&self, last: u64, ended_seq: u64, by: impl Fn(&str) -> bool) {
+        let stays =
+            |name: &str, r: &Removal| r.number > last || r.ended_seq > ended_seq || !by(name);
         self.0
-            .send_modify(|(_, due)| due.retain(|name, r| r.number > last || !by(name)));
+            .send_modify(|(_, due)| due.retain(|name, r| stays(name, r)));
+    }
+
+    /// The removal `by` is over for good.
+    pub(super) fn settled(&self, by: impl Fn(&str) -> bool) {
+        self.over(u64::MAX, u64::MAX, by);
     }
 }
 

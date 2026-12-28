@@ -2665,7 +2665,8 @@ impl Worker {
         let lane = self.lane.clone();
         self.on_checkout(move || lane.remove_ended_place(&place))
             .await?;
-        self.drop_task_outputs(h, repo, issue).await
+        let dropped = self.drop_task_outputs(h, repo, issue).await;
+        dropped.context(behind::Unsaved)
     }
     async fn drop_task_outputs(&self, h: &dyn Hub, repo: &str, issue: u64) -> Result<()> {
         let rows = records(h).await?;

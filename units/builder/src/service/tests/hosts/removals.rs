@@ -229,6 +229,16 @@ impl Reopened {
         told
     }
 
+    /// The build waits, once whatever can go on without the clock has done so. Its mark goes
+    /// before it asks for anything else.
+    async fn still_behind(&self) {
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+        let row = get(self.site.h.as_ref(), SECOND).await.unwrap().value;
+        assert!(row["behind_removal"].is_object(), "{row}");
+    }
+
     async fn ask(&self, id: &str) {
         let asker = self.memory.connect("bridge.host-a");
         let mut ask = ready(id).id(id);
@@ -244,30 +254,94 @@ enum Asks {
     End,
     /// The hub takes the row of the end, and its answer is lost.
     LostEnd,
+    /// The hub does not get that row, and the landings are looked at before the event comes
+    /// again.
+    AwayEnd,
+    /// The same, where the row is there from before the end.
+    AwayKnownRow,
+    /// Tree removes the place, and the hub rejects the row that says so.
+    UnsavedEnd,
     Override,
     /// The hub takes the ask of the override, and its answer is lost.
     LostOverride,
+    /// So it is, and the hub does not say then what it holds.
+    UnknownOverride,
+    /// Tree removes the place, and the hub twice rejects the outcome.
+    UnsavedOverride,
+}
+
+impl Asks {
+    const ALL: [Asks; 9] = [
+        Asks::End,
+        Asks::LostEnd,
+        Asks::AwayEnd,
+        Asks::AwayKnownRow,
+        Asks::UnsavedEnd,
+        Asks::Override,
+        Asks::LostOverride,
+        Asks::UnknownOverride,
+        Asks::UnsavedOverride,
+    ];
+
+    /// The calls that fail, one after the other: the call, its document and its fault.
+    fn faults(self) -> Vec<(&'static str, &'static str, Fault)> {
+        match self {
+            Asks::End | Asks::Override => vec![],
+            Asks::LostEnd => vec![("create", ROW, Fault::Lost)],
+            Asks::AwayEnd => vec![("create", ROW, Fault::Away)],
+            Asks::AwayKnownRow => vec![("put", ROW, Fault::Away)],
+            Asks::UnsavedEnd => vec![("put", ROW, Fault::Invalid)],
+            Asks::LostOverride => vec![("create", WAY, Fault::Lost)],
+            Asks::UnknownOverride => {
+                vec![("create", WAY, Fault::Lost), ("get", WAY, Fault::Invalid)]
+            }
+            Asks::UnsavedOverride => vec![("put", WAY, Fault::Invalid); 2],
+        }
+    }
+
+    /// `h` with those faults, and a signal after the last one.
+    fn hub(self, h: &Bus) -> (Bus, Arc<tokio::sync::Notify>) {
+        let failed = Arc::new(tokio::sync::Notify::new());
+        let (tell, mut faults) = (failed.clone(), self.faults());
+        faults.reverse();
+        let faults = Mutex::new(faults);
+        let faulty = Faulty::picked(h, move |call, name, value| {
+            let mut faults = faults.lock().unwrap();
+            // The row is written before tree is asked, too.
+            let early =
+                matches!(faults.last(), Some((.., Fault::Invalid))) && value["done"] != true;
+            if faults.last().is_none_or(|f| (f.0, f.1) != (call, name))
+                || (call, name) == ("put", ROW) && early
+            {
+                return Fault::No;
+            }
+            let (.., fault) = faults.pop().unwrap();
+            if faults.is_empty() {
+                tell.notify_one();
+            }
+            fault
+        });
+        (faulty, failed)
+    }
 }
 
 /// A build comes behind the removals of its place that were asked for before it.
 #[tokio::test(start_paused = true)]
 async fn a_build_of_a_reopened_task_waits_for_the_removal_before_it_and_outlives_it() {
-    for asks in [Asks::End, Asks::LostEnd, Asks::Override, Asks::LostOverride] {
-        let by_override = matches!(asks, Asks::Override | Asks::LostOverride);
+    for asks in Asks::ALL {
+        let by_override = !matches!(
+            asks,
+            Asks::End | Asks::LostEnd | Asks::AwayEnd | Asks::AwayKnownRow | Asks::UnsavedEnd
+        );
         let mut at = Reopened::new().await;
-        let lost = match asks {
-            Asks::LostEnd => Some(ROW),
-            Asks::LostOverride => Some(WAY),
-            _ => None,
-        };
-        if let Some(name) = lost {
-            at.site.h = Faulty::at(&at.site.h, "create", name, Fault::Lost, 1);
-        }
+        let (hub, failed) = asks.hub(&at.site.h);
+        at.site.h = hub;
         let (memory, script, h) = (&at.memory, &at.script, at.site.h.as_ref());
         let ownership = at.site.worker.start(at.site.h.clone()).await.unwrap();
         let mut service = at.site.serve().await;
         // The removal of another task keeps tree.
         let (removes, removal) = hold(&script.remove);
+        let mut removal = Some(removal);
         inject(memory, &decision(13, "closed", 0));
         removes.await.unwrap();
         let mut made = at.at_make();
@@ -287,7 +361,7 @@ async fn a_build_of_a_reopened_task_waits_for_the_removal_before_it_and_outlives
         let beside = async {
             let over = "over".to_owned();
             match asks {
-                Asks::End => {
+                Asks::End | Asks::UnsavedEnd => {
                     inject(memory, &decision(12, "closed", 0));
                     service.wait(|s| s.handled.len() == 2).await;
                     at.ask(SECOND).await;
@@ -299,9 +373,33 @@ async fn a_build_of_a_reopened_task_waits_for_the_removal_before_it_and_outlives
                     at.clock.advance(chrono::Duration::seconds(30));
                     service.wait(|s| s.handled.len() == 2).await;
                 }
-                Asks::Override => {
+                Asks::AwayEnd | Asks::AwayKnownRow => {
+                    if asks == Asks::AwayKnownRow {
+                        let row = json!({"repo":"demo","issue":12,"builds":[]});
+                        h.doc_create(ROW, row).await.unwrap();
+                    }
+                    inject(memory, &decision(12, "closed", 0));
+                    service.wait(|s| s.stuck.is_some()).await;
+                    at.ask(SECOND).await;
+                    removal.take().unwrap().send(()).unwrap();
+                    at.site.worker.resume_landings(h).await.unwrap();
+                    at.still_behind().await;
+                    at.clock.advance(chrono::Duration::seconds(30));
+                    service.wait(|s| s.handled.len() == 2).await;
+                }
+                Asks::Override | Asks::UnsavedOverride => {
                     service.wait(|s| s.deferred.contains(&over)).await;
                     at.ask(SECOND).await;
+                }
+                Asks::UnknownOverride => {
+                    memory
+                        .until(|m| m.writes().iter().any(|w| w.name == WAY))
+                        .await;
+                    at.clock.advance(chrono::Duration::seconds(15));
+                    service.wait(|s| s.deferred.contains(&over)).await;
+                    at.ask(SECOND).await;
+                    at.clock.advance(chrono::Duration::seconds(30));
+                    service.wait(|s| s.deferred.len() == 2).await;
                 }
                 Asks::LostOverride => {
                     let asked = |m: &MemoryHub| m.writes().iter().any(|w| w.name == WAY);
@@ -322,6 +420,14 @@ async fn a_build_of_a_reopened_task_waits_for_the_removal_before_it_and_outlives
                     service.wait(|s| s.deferred.contains(&over)).await;
                 }
             }
+            let own = match by_override {
+                true => "host-a=demo=12 --salvage",
+                false => "host-a=demo=12",
+            };
+            if matches!(asks, Asks::AwayEnd | Asks::AwayKnownRow) {
+                assert_eq!(made.await.unwrap(), ["host-a=demo=13", own]);
+                return;
+            }
             let row = get(h, SECOND).await.unwrap().value;
             assert_eq!(row["status"], "queued");
             let by = &row["behind_removal"]["by"][0];
@@ -330,12 +436,17 @@ async fn a_build_of_a_reopened_task_waits_for_the_removal_before_it_and_outlives
                 false => ROW,
             }));
             assert!(made.try_recv().is_err());
-            removal.send(()).unwrap();
-            let own = match by_override {
-                true => "host-a=demo=12 --salvage",
-                false => "host-a=demo=12",
-            };
-            assert_eq!(made.await.unwrap(), ["host-a=demo=13", own]);
+            removal.take().unwrap().send(()).unwrap();
+            let mut expected = vec!["host-a=demo=13", own];
+            if matches!(asks, Asks::UnsavedEnd | Asks::UnsavedOverride) {
+                failed.notified().await;
+                at.still_behind().await;
+                at.clock.advance(chrono::Duration::seconds(30));
+                if asks == Asks::UnsavedEnd {
+                    expected.push(own);
+                }
+            }
+            assert_eq!(made.await.unwrap(), expected);
             let row = get(h, SECOND).await.unwrap().value;
             assert!(row["behind_removal"].is_null(), "{row}");
             assert_ne!(row["not_run_cause"], "ended", "{row}");
@@ -345,6 +456,28 @@ async fn a_build_of_a_reopened_task_waits_for_the_removal_before_it_and_outlives
         service.stop().await.unwrap();
         ownership.abort();
     }
+}
+
+/// The hub surely does not hold the ask, so nothing is removed and no build waits.
+#[tokio::test(start_paused = true)]
+async fn an_override_whose_ask_the_hub_rejects_is_refused_and_holds_up_no_build() {
+    let mut at = Reopened::new().await;
+    at.site.h = Faulty::at(&at.site.h, "create", WAY, Fault::Invalid, 1);
+    let ownership = at.site.worker.start(at.site.h.clone()).await.unwrap();
+    let service = at.site.serve().await;
+    let made = at.at_make();
+    at.memory.only("req.builder.override", &["operator"]);
+    let operator = at.memory.connect("operator");
+    let body = json!({"way":"tree-remove","reason":"a test",
+        "item":{"id":"host-a=demo=12","host":LINUX}});
+    let until = operator.clock().now() + chrono::Duration::minutes(5);
+    let over = Draft::new("req.builder.override", body).v(3).id("over");
+    let answer = reply(operator.request(over, until).await);
+    assert_eq!(answer.body["state"], "refused", "{}", answer.body);
+    at.ask(SECOND).await;
+    assert!(made.await.unwrap().is_empty());
+    service.stop().await.unwrap();
+    ownership.abort();
 }
 
 /// The task ends again while the build still waits for the removal by the former end.
@@ -389,7 +522,8 @@ async fn a_later_end_of_the_task_ends_the_build_that_waits_for_a_removal() {
 /// The builder stopped before it came to the removals.
 #[tokio::test(start_paused = true)]
 async fn a_restart_keeps_a_build_behind_the_removal_before_it() {
-    for by_override in [false, true] {
+    // The row of the end is there, or the event still has to write it.
+    for (by_override, there) in [(false, true), (false, false), (true, true)] {
         let at = Reopened::new().await;
         let h = at.site.h.as_ref();
         let ask = json!({"env":{"id":"original","sender":"bridge.host-a","kind":"req.builder.run",
@@ -414,9 +548,17 @@ async fn a_restart_keeps_a_build_behind_the_removal_before_it() {
                 json!({"repo":"demo","issue":12,"ended":true,"ended_seq":50,"builds":[]}),
             ),
         };
-        h.doc_create(name, row).await.unwrap();
+        if there {
+            h.doc_create(name, row).await.unwrap();
+        }
         let made = at.at_make();
         let ownership = at.site.worker.start(at.site.h.clone()).await.unwrap();
+        if !there {
+            at.still_behind().await;
+            let end = json!({"ended":true,"ended_seq":50,"builds":[]});
+            let told = worker.record_landing(h, "demo", 12, end);
+            told.await.unwrap();
+        }
         let made = made.await.unwrap();
         assert_eq!(made.len(), 1, "{made:?}");
         assert!(made[0].starts_with("host-a=demo=12"), "{made:?}");

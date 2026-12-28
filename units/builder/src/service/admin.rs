@@ -63,10 +63,14 @@ impl Worker {
             self.save_way(h.as_ref(), id, &asked, runs)
         });
         match saved.await {
-            Ok(saved) if saved["refused"].is_string() => Some(WayOutcome::Refused(
-                saved["refused"].as_str().unwrap_or_default().into(),
-            )),
+            Ok(saved) if saved["refused"].is_string() => {
+                self.due.settled(|by| by == id);
+                Some(WayOutcome::Refused(
+                    saved["refused"].as_str().unwrap_or_default().into(),
+                ))
+            }
             Ok(saved) if !saved["done"].is_null() => {
+                self.due.settled(|by| by == id);
                 let done = serde_json::from_value(saved["done"].clone());
                 Some(match done {
                     Ok(changed) => WayOutcome::Done(changed),
@@ -79,11 +83,11 @@ impl Worker {
                 }
                 None
             }
-            // The next builder is asked again.
-            Err(_) if self.fenced.is_cancelled() => None,
+            // Nothing says whether the hub holds the ask, so the builds behind it wait. The
+            // kit asks again, here or at the next builder.
             Err(error) => {
-                self.due.over(u64::MAX, |by| by == id);
-                Some(WayOutcome::Refused(error.to_string()))
+                tracing::warn!(%id, %error, "cannot tell whether an override is saved");
+                None
             }
         }
     }
@@ -92,7 +96,8 @@ impl Worker {
         format!("doc.builder.way.{}.", self.lane.cfg.host)
     }
 
-    /// What the hub holds of the override `id`, whose ask is saved if nothing is.
+    /// What the hub holds of the override `id`, whose ask is saved if nothing is. One that
+    /// the hub rejects, and surely does not hold, is `refused`.
     async fn save_way(&self, h: &dyn Hub, id: &str, asked: &Value, runs: bool) -> Result<Value> {
         let name = format!("{}{id}", self.ways_here());
         loop {
@@ -110,7 +115,12 @@ impl Worker {
             match h.doc_create(&name, asked.clone()).await {
                 Ok(_) => return Ok(Value::Null),
                 Err(HubError::Conflict { .. }) => {}
-                Err(e) => return Err(e.into()),
+                Err(e @ HubError::Unreachable { .. }) => return Err(e.into()),
+                Err(e) => {
+                    if h.doc_get(&name).await?.is_none() {
+                        return Ok(json!({"refused":e.to_string()}));
+                    }
+                }
             }
         }
     }
@@ -142,9 +152,11 @@ impl Worker {
         let worker = self.clone();
         tokio::spawn(async move {
             while let Some((h, id, asked)) = worker.next_way(&way) {
-                worker.do_way(&h, &id, asked).await;
-                worker.due.over(u64::MAX, |by| by == id);
-                worker.ways.lock().unwrap().taken.remove(&id);
+                // Else a later start does it again, and what comes behind it waits till then.
+                if worker.do_way(&h, &id, asked).await {
+                    worker.due.settled(|by| by == id);
+                    worker.ways.lock().unwrap().taken.remove(&id);
+                }
             }
         });
     }
@@ -159,15 +171,17 @@ impl Worker {
         next
     }
 
-    async fn do_way(&self, h: &Bus, id: &str, asked: Value) {
+    /// Do the override and save its outcome. `true`: the hub holds the outcome, so nothing
+    /// does it again. `false`: this builder has given up its lane.
+    async fn do_way(&self, h: &Bus, id: &str, asked: Value) -> bool {
         let removes = asked["way"] == "tree-remove";
-        let _lock = match removes {
+        let lock = match removes {
             true => Some(self.cleanup.lock().await),
             false => None,
         };
         // The next builder is asked again.
         if self.handed_over() {
-            return;
+            return false;
         }
         let item = &asked["item"];
         let done = match removes {
@@ -186,13 +200,36 @@ impl Worker {
             Err(e) => told["refused"] = e.to_string().into(),
         }
         let name = format!("{}{id}", self.ways_here());
-        let saved = self.insist(h.as_ref(), id, || async {
-            owner::replace(h.as_ref(), &name, told.clone()).await?;
-            Ok(())
-        });
-        if let Err(error) = saved.await {
-            tracing::warn!(%id, %error, "an override is done again");
+        let save = async |told: &Value| {
+            let saved = self.insist(h.as_ref(), id, || async {
+                owner::replace(h.as_ref(), &name, told.clone()).await?;
+                Ok(())
+            });
+            saved.await
+        };
+        let Err(error) = save(&told).await else {
+            return true;
+        };
+        // Other removals do not wait for the hub to take this.
+        drop(lock);
+        tracing::error!(%id, %error, %told, "the hub rejects the outcome of an override");
+        // It can be the details that the hub rejects.
+        let mut short = asked;
+        match told["refused"].is_string() {
+            true => short["refused"] = "refused; the builder's log has the reason".into(),
+            false => short["done"] = json!(Changed::default()),
         }
+        while let Err(error) = save(&short).await {
+            if self.handed_over() || self.fenced.is_cancelled() {
+                return false;
+            }
+            tracing::warn!(%id, %error, "the outcome of an override needs retry");
+            tokio::select! {
+                () = self.result_pause(h.as_ref()) => {}
+                () = cancelled(&self.fenced) => return false,
+            }
+        }
+        true
     }
 
     /// The overrides that a former start took and did not end, in the order in which it took

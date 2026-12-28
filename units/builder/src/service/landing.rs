@@ -898,7 +898,7 @@ impl Worker {
             let ended = row["ended_seq"].as_u64().max(part["ended_seq"].as_u64());
             if row["done"] == true || row["waiting_for_salvage"] == true {
                 // An earlier try to write this can have left it. No removal follows.
-                self.due.over(u64::MAX, |by| asks_for(&name, by));
+                self.due.settled(|by| asks_for(&name, by));
                 if row["ended_seq"].as_u64() == ended {
                     return Ok(());
                 }
@@ -1008,28 +1008,36 @@ impl Worker {
     }
 
     /// The build `r` that a former start left can come behind a removal by a landing row. It
-    /// waits for the first look at them.
+    /// waits for the first try of it, also where the row still has to be written: the event
+    /// then comes again.
     pub(super) fn put_behind_landings(&self, h: &dyn Hub, r: &Value) {
         let mark = &r[behind::BEHIND];
         let rows = prefix(h);
         for by in mark["by"].as_array().into_iter().flatten() {
-            if let Some(by) = by.as_str().filter(|by| pending(r) && by.starts_with(&rows)) {
-                self.due.add(by, owner::place(r), end_of(mark));
+            if let Some(by) = by.as_str().filter(|by| pending(r) && by.starts_with(&rows))
+                && let Some(ended_seq) = by.rsplit_once('@').and_then(|(_, n)| n.parse().ok())
+            {
+                self.due.add(by, owner::place(r), ended_seq);
             }
         }
     }
 
     pub(super) async fn resume_landings(&self, h: &dyn Hub) -> Result<()> {
-        let before = self.due.last();
         for name in h.doc_keys(&prefix(h)).await? {
             let _lock = self.cleanup.lock().await;
             let last = self.due.last();
-            self.attempt_remove(h, &name).await;
-            self.due.over(last, |by| asks_for(&name, by));
+            // Only the ends that the row has by now are tried here. The write of a later one
+            // can have failed, and its event comes again.
+            let known = match self.due.has(|by| asks_for(&name, by)) {
+                true => Some(h.doc_get(&name).await?.map_or(0, |d| end_of(&d.value))),
+                false => None,
+            };
+            if self.attempt_remove(h, &name).await
+                && let Some(known) = known
+            {
+                self.due.over(last, known, |by| asks_for(&name, by));
+            }
         }
-        // Also one whose row has gone.
-        let rows = prefix(h);
-        self.due.over(before, |by| by.starts_with(&rows));
         Ok(())
     }
     pub(super) async fn artifact_ended(&self, h: &dyn Hub, id: &str) -> Result<()> {
@@ -1047,11 +1055,14 @@ impl Worker {
         Ok(())
     }
 
-    async fn attempt_remove(&self, h: &dyn Hub, name: &str) {
-        if let Err(error) = self.try_remove(h, name).await {
-            tracing::warn!(%name,%error,"task cleanup needs retry");
-            self.retry_landing.notify_one();
-        }
+    /// `false`: tree has removed the place, and the row does not say so yet.
+    async fn attempt_remove(&self, h: &dyn Hub, name: &str) -> bool {
+        let Err(error) = self.try_remove(h, name).await else {
+            return true;
+        };
+        tracing::warn!(%name, error = %format!("{error:#}"), "task cleanup needs retry");
+        self.retry_landing.notify_one();
+        !error.is::<behind::Unsaved>()
     }
 
     // The override holds cleanup and tree has already removed this place.
@@ -1168,7 +1179,8 @@ impl Worker {
                 `hgl-ai build override tree-remove {place} --reason TEXT`, which saves the work");
             return self.end_removal(h, name, "waiting_for_salvage").await;
         }
-        self.end_removal(h, name, "done").await
+        let ended = self.end_removal(h, name, "done").await;
+        ended.context(behind::Unsaved)
     }
 
     /// Save how the removal ended. What events told meanwhile came too late for it, but for
