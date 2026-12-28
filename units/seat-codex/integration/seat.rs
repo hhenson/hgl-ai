@@ -1750,7 +1750,8 @@ fn renewing_a_login_updates_bindings_while_a_turn_runs() {
         )
         .as_bytes();
         // From here on, what the run leaves without a parent becomes a child of this process.
-        subreaper(true);
+        // Dropped before `h`, also when an assertion fails: later tests find it as it was.
+        let _reaper = Subreaper::set();
         let mut confined = spawn_run(&h, &binding_file, &b1, true);
         confined
             .stdin
@@ -1783,7 +1784,6 @@ fn renewing_a_login_updates_bindings_while_a_turn_runs() {
         // left. No other test has a child here ([`Host::alone`]).
         let cleanup = unverified_cleanup(&h);
         assert_no_child_left(&format!("{line}{rest}{cleanup}"));
-        subreaper(false);
         // So what the run could not read was not of it. That is the one refusal which is
         // right here: other programs have processes in this control group.
         if !status.success() && only_unread(&cleanup) {
@@ -1817,26 +1817,44 @@ fn unverified_cleanup(h: &Host) -> String {
         .collect()
 }
 
-/// Whether an orphan among the descendants of this process becomes its child, also one in a
-/// session of its own, instead of the child of a process further up.
+/// While this lives, an orphan among the descendants of this process becomes its child, also
+/// one in a session of its own, instead of the child of a process further up. The setting is
+/// the whole process's, so its drop puts back what was there.
 #[cfg(target_os = "linux")]
-fn subreaper(on: bool) {
-    let none: libc::c_ulong = 0;
-    // SAFETY: PR_SET_CHILD_SUBREAPER only sets a flag of this process.
-    let set = unsafe {
-        libc::prctl(
-            libc::PR_SET_CHILD_SUBREAPER,
-            libc::c_ulong::from(on),
-            none,
-            none,
-            none,
-        )
-    };
-    assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+struct Subreaper {
+    before: libc::c_int,
+}
+
+#[cfg(target_os = "linux")]
+impl Subreaper {
+    fn set() -> Self {
+        let mut before: libc::c_int = 0;
+        // SAFETY: PR_GET_CHILD_SUBREAPER writes one int, and `before` outlives the call.
+        let got = unsafe { libc::prctl(libc::PR_GET_CHILD_SUBREAPER, &raw mut before) };
+        assert_eq!(got, 0, "{}", std::io::Error::last_os_error());
+        assert_eq!(Self::put(1), 0, "{}", std::io::Error::last_os_error());
+        Self { before }
+    }
+
+    fn put(value: libc::c_int) -> libc::c_int {
+        // SAFETY: PR_SET_CHILD_SUBREAPER only sets a flag of this process.
+        unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, libc::c_long::from(value)) }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Subreaper {
+    fn drop(&mut self) {
+        // No assertion: this can run while a test unwinds.
+        if Self::put(self.before) != 0 {
+            let why = std::io::Error::last_os_error();
+            eprintln!("putting back the child subreaper setting: {why}");
+        }
+    }
 }
 
 /// Collect the children that have ended, and fail unless the kernel then says that this
-/// process has none (`ECHILD`). Under [`subreaper`], once a run's own process was waited
+/// process has none (`ECHILD`). Under [`Subreaper`], once a run's own process was waited
 /// for, each process that it left is a child of this one or below such a child. So this
 /// proves the run's end by no scan, no environment and no time.
 #[cfg(target_os = "linux")]
