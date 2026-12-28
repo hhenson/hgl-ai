@@ -174,9 +174,11 @@ fn plain(text: &str) -> String {
         .collect()
 }
 
+/// So many letters and digits in a row are no chance match inside other words.
+const PIECE: usize = 8;
+
 /// Whether `text` has `secret` or a piece of it.
 fn echoes(text: &str, secret: &str) -> bool {
-    const PIECE: usize = 8;
     let letters = |s: &str| plain(s).chars().collect::<Vec<_>>();
     let (text, secret) = (letters(text), letters(secret));
     let size = secret.len().min(PIECE);
@@ -218,16 +220,26 @@ const PROTOCOL: [&str; 3] = [
 ];
 
 /// Whether `text` has the address that the person was shown, without its scheme, or a
-/// value of its query, however short.
+/// value of its query. One shorter than [`PIECE`] counts only as words of its own: the
+/// value `a` is not in `account`.
 fn has_issued(text: &str, address: &str) -> bool {
     let Ok(url) = url::Url::parse(address) else {
         return true;
     };
-    let letters = plain(text);
-    let has = |part: &str| match plain(part) {
-        // Of signs alone.
-        empty if empty.is_empty() => !part.is_empty() && text.contains(part),
-        part => letters.contains(&part),
+    let words = |s: &str| {
+        let words = s.split(|c: char| !c.is_alphanumeric());
+        let words = words.filter(|word| !word.is_empty()).map(plain);
+        format!(" {} ", words.collect::<Vec<_>>().join(" "))
+    };
+    let (letters, spaced) = (plain(text), words(text));
+    let has = |part: &str| {
+        let value = plain(part);
+        match value.chars().count() {
+            // Of signs alone.
+            0 => !part.is_empty() && text.contains(part),
+            1..PIECE => spaced.contains(&words(part)),
+            _ => letters.contains(&value),
+        }
     };
     // As written and decoded. A part without a value is one itself.
     let value = |pair: &str| {
@@ -591,6 +603,29 @@ mod tests {
             "reading auth.json: Permission denied (os error 13)",
         ] {
             assert_eq!(say(why), format!("{REFUSED}: {why}"));
+        }
+    }
+
+    #[test]
+    fn a_short_issued_value_is_found_only_as_a_word_of_its_own() {
+        let say = |state: &str, why: &str| {
+            let issued = format!("https://login.example/authorize?state={state}");
+            refusal(&json!({"error": why}), Some(&issued), &[])
+        };
+        let why = "the account is locked";
+        for state in ["a", "lock", "is-lock", "count"] {
+            assert_eq!(say(state, why), format!("{REFUSED}: {why}"), "{state}");
+        }
+        for (state, why) in [
+            ("a", "invalid state a"),
+            ("a", "invalid state (A)."),
+            ("K3jd82", "K3jd82 is no valid state"),
+            ("K3jd82", "invalid state_K3jd82"),
+            ("K3-jd", "invalid state 'K3-jd'"),
+            // A long one is found inside a word too.
+            ("k3Jd82hQ", "invalid statek3Jd82hQx"),
+        ] {
+            assert_eq!(say(state, why), REFUSED, "{state} {why}");
         }
     }
 
