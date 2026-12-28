@@ -322,8 +322,10 @@ Each launch reads both counts from the host file. Under the task's
 `target` as `CARGO_TARGET_DIR`. Cap makes its private scratch under the
 task's `tmp`. Roles refuses a link, a different filesystem from the checkout
 or Cargo storage in the host temporary directory before launching the seat.
-The two directories persist on this host until tree removes the task.
-They stay outside the checkout and the builder's `build` directory.
+Both directories stay with the task's journal until tree removes the task.
+For a direct checkout, that state lives in the sibling `<name>.roles`
+directory. Both layouts keep the caches outside the checkout and the
+builder's `build` directory.
 
 ## Asking for a Ready build
 

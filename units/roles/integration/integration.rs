@@ -1553,11 +1553,22 @@ fn a_direct_checkout_keeps_its_state_outside_git_and_the_working_tree() {
     fs::rename(&f.src, f.root.join("moved")).unwrap();
     fs::rename(f.root.join("moved"), &root).unwrap();
     f.src = root;
-    f.adaptor("echo \"$HGL_AI_TASK_DIR\" >task-dir\nexec run/program \"$@\"");
+    f.adaptor(
+        r#"echo "$HGL_AI_TASK_DIR" >task-dir
+echo home >"$CARGO_HOME/marker"
+echo target >"$CARGO_TARGET_DIR/marker"
+exec run/program "$@""#,
+    );
     let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "clean", "{r}");
     f.pushed(&r);
     let dir = PathBuf::from(fs::read_to_string(f.root.join("task-dir")).unwrap().trim());
+    assert_eq!(dir, f.src.with_extension("roles"));
     assert!(!dir.starts_with(&f.src));
+    for cache in ["home", "target"] {
+        let marker = dir.join("tmp/author-cargo").join(cache).join("marker");
+        assert_eq!(fs::read_to_string(marker).unwrap().trim(), cache);
+    }
     for file in ["roles-turn.lock", "work.json"] {
         assert!(dir.join(file).is_file());
         assert!(!f.src.join(".git").join(file).exists());

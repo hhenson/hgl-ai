@@ -52,12 +52,8 @@ pub(super) fn grant(
     task: &Path,
     checkout: &Path,
 ) -> Result<()> {
-    // Checkout::open gives us the canonical task tree. Do not guess a
-    // location for a detached checkout or fall back to the host's scratch.
-    ensure!(
-        checkout == task.join("src"),
-        "author Cargo requires the checkout in the task's src directory"
-    );
+    // Checkout::open resolved both paths. The task state holds the journal
+    // and caches even when it is a sibling of a direct checkout.
     let temporary = env
         .get(OsStr::new("TMPDIR"))
         .map(PathBuf::from)
@@ -83,24 +79,6 @@ pub(super) fn grant(
     let home = child(&root, "home", device)?;
     let target = child(&root, "target", device)?;
 
-    // The adaptors normally add the login's Cargo binaries using HOME.
-    // Keep their place after service tools when we replace CARGO_HOME.
-    if let Some(user) = env
-        .get(OsStr::new("HOME"))
-        .map(Path::new)
-        .filter(|p| p.is_absolute())
-        && let Some(path) = env.get(OsStr::new("PATH"))
-    {
-        let bin = user.join(".cargo/bin");
-        let mut paths: Vec<_> = env::split_paths(path).collect();
-        if !paths.contains(&bin) {
-            paths.push(bin);
-            cmd.env(
-                "PATH",
-                env::join_paths(paths).context("cannot set the author tool path")?,
-            );
-        }
-    }
     cmd.arg("--writable")
         .arg(&home)
         .arg("--writable")

@@ -66,8 +66,7 @@ fn the_author_keeps_both_caches_and_takes_the_current_host_counts() {
         assert_eq!(env("CARGO_HOME"), home);
         assert_eq!(env("CARGO_TARGET_DIR"), target);
         assert_eq!(env("TMPDIR"), p.task.join("tmp"));
-        let bins: Vec<_> = env::split_paths(env("PATH")).collect();
-        assert_eq!(bins, [root.join("bin"), root.join("login/.cargo/bin")]);
+        assert_eq!(env("PATH"), root.join("bin"));
         let args: Vec<_> = cmd.get_args().collect();
         let grants: Vec<_> = args
             .windows(2)
