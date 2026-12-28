@@ -59,11 +59,15 @@ impl Held {
     pub fn ask(&self, asked: Value) -> TcpStream {
         self.give(&self.token, asked)
     }
-    /// Start `hgl-ai issue new` as the run would, with its environment alone.
+    /// Start `hgl-ai issue new` as the run would.
     pub fn issue(&self, args: &[&str]) -> Child {
+        self.command(&["issue", "new"], args)
+    }
+    /// Start the command `words` as the run would, with its environment alone.
+    fn command(&self, words: &[&str], args: &[&str]) -> Child {
         let env = self.env.lines().filter_map(|l| l.split_once('='));
         Command::new(program())
-            .args(["issue", "new"])
+            .args(words)
             .args(args)
             .env_clear()
             .envs(env)
@@ -416,17 +420,8 @@ fn a_worker_that_lacks_only_a_log_gets_it_and_sends_no_note() {
     const ID: &str = "20261218-170511-b07e42";
     let f = Fixture::implementor();
     let blocked = |held: &Held, args: &[&str]| {
-        let env = held.env.lines().filter_map(|l| l.split_once('='));
-        Command::new(program())
-            .args(["note", "send", "--kind", "blocked", "--body", "The log."])
-            .args(args)
-            .env_clear()
-            .envs(env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
+        let words = ["note", "send", "--kind", "blocked", "--body", "The log."];
+        held.command(&words, args)
     };
     let r = f.while_held(&assign(), |held| {
         // Refused in the command, so the bridge next takes the first request below.

@@ -44,12 +44,12 @@ pub(super) fn rebuild_of(r: &Value) -> Option<&str> {
 pub(super) const UNPROVEN: &str = "invalid Ready successor";
 
 /// Whether `next` is the rebuild that the linked pass `old` names: of the target that its ask
-/// has, for the asker, and on a pair that the ask allows.
-fn is_successor(next: &Value, old: &Value) -> bool {
+/// has, for the asker, on a pair that the ask allows, and in a record that its contract takes.
+fn is_successor(next: &Value, old: &Value) -> Result<bool> {
     let on = |k: &str| next[k].as_str().unwrap_or_default();
     let request = &old["asked"]["request"];
     let (env, b) = (&request["env"], &request["body"]);
-    next["id"] == old["replaced"]["by"]
+    if !(next["id"] == old["replaced"]["by"]
         && next["replaces"] == old["id"]
         && next["asked"] == old["asked"]
         && ["repo", "head", "unit", "purpose", "for"]
@@ -60,7 +60,14 @@ fn is_successor(next: &Value, old: &Value) -> bool {
         && next["notify_parts"] == env["seat_parts"]
         && next["without"].is_null()
         && next["ready_placement"].is_string()
-        && ready::allows(asked_body(&old["asked"]), on("platform"), on("arch"), true)
+        && ready::allows(asked_body(&old["asked"]), on("platform"), on("arch"), true))
+    {
+        return Ok(false);
+    }
+    let mut contracts = Contracts::built().map_err(anyhow::Error::msg)?;
+    Ok(contracts
+        .check_value("doc.builder.build.v2", next)
+        .is_empty())
 }
 
 /// What the rebuild of the pass `old` will be ([`ids::identity`]).
@@ -251,7 +258,7 @@ impl Worker {
             return Ok(false);
         };
         let run = run.value;
-        Ok(is_successor(next, old)
+        Ok(is_successor(next, old)?
             && run["id"] == *fence
             && matches_pass(&run, old)?
             && self.first_start(h, &run).await?)
@@ -267,6 +274,9 @@ impl Worker {
             return Ok(true);
         };
         let old = old.value;
+        if old["id"] != r["replaces"] {
+            return Ok(false);
+        }
         if old["replaced"]["ready_run"].is_null() {
             return Ok(true);
         }
@@ -280,7 +290,10 @@ impl Worker {
             let Some(d) = h.doc_get(&key(&before)).await? else {
                 return Ok(false);
             };
-            if ["asked", "replaces"].iter().any(|k| next[k] != d.value[k]) {
+            // A copy of the rebuild under another ID is not that one.
+            if d.value["id"] != before.as_str()
+                || ["asked", "replaces"].iter().any(|k| next[k] != d.value[k])
+            {
                 return Ok(false);
             }
             next = d.value;
@@ -422,7 +435,7 @@ impl Worker {
         }
         let by = field(&old["replaced"], "by")?;
         if let Some(next) = ids::held_build(hub, by, &holder(old)).await? {
-            ensure!(is_successor(&next, old), "invalid Ready successor");
+            ensure!(is_successor(&next, old)?, "invalid Ready successor");
             if next["host"] == self.lane.cfg.host
                 && next["status"] == "queued"
                 && self.takes_over(hub).await?

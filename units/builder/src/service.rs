@@ -303,22 +303,38 @@ fn fresh_of(r: &Value) -> Option<&str> {
     let replaced = r["replaced"]["override"].as_str();
     r["freshening"].as_str().or(replaced)
 }
-/// Settle the `fresh` of the build `id` by the work itself: it replaces both or neither.
+/// Whether the replacement that `source` has saved has a record of its own under the ID that
+/// `source` names. Until then that can be the ID of another build, and gives way to a new one.
+async fn is_submitted(h: &dyn Hub, source: &Value) -> Result<bool> {
+    let (by, r) = (field(&source["replaced"], "by")?, &source["replacement"]);
+    let Some(d) = h.doc_get(&key(by)).await? else {
+        return Ok(false);
+    };
+    Ok(d.value["id"] == by
+        && same_build(&d.value, r, field(source, "host")?)
+        && ids::keeps(h, &d.value).await?)
+}
+/// Settle the `fresh` of the build `id` by the work itself: it replaces both or neither. The
+/// build is told of its replacement only once that is submitted, and keeps the note till then.
 async fn settle_fresh(h: &dyn Hub, id: &str) -> Result<()> {
     loop {
         let mut d = get(h, id).await?;
         let Some(fresh) = fresh_of(&d.value).map(str::to_owned) else {
             return Ok(());
         };
-        let of = get(h, work(&d.value)).await?.value["replaced"].clone();
-        let was = d.value.clone();
+        let source = get(h, work(&d.value)).await?.value;
+        let of = &source["replaced"];
+        let noted = d.value["freshening"].is_string();
         if of["override"] == fresh {
-            d.value["replaced"] = json!({"by":of["by"],"override":fresh});
-        }
-        d.value.as_object_mut().unwrap().remove("freshening");
-        if d.value == was {
+            let replaced = json!({"by":of["by"],"override":fresh});
+            if !noted && d.value["replaced"] == replaced || !is_submitted(h, &source).await? {
+                return Ok(());
+            }
+            d.value["replaced"] = replaced;
+        } else if !noted {
             return Ok(());
         }
+        d.value.as_object_mut().unwrap().remove("freshening");
         match h.doc_update(&d.name, d.value, d.revision).await {
             Ok(_) => return Ok(()),
             Err(HubError::Conflict { .. }) => {}
@@ -2436,7 +2452,8 @@ impl Worker {
                     replace_work(h.as_ref(), m, leader, &id, &r).await
                 };
                 if let Err(error) = replaces.await {
-                    // Each of the two writes can have taken effect. A refusal leaves neither.
+                    // Each of the two writes can have taken effect. A refusal leaves neither,
+                    // and otherwise the note stays until the replacement is submitted.
                     let took = self.insist(h.as_ref(), &id, || async {
                         settle_fresh(h.as_ref(), field(old, "id")?).await?;
                         let work = get(h.as_ref(), work(old)).await?.value;

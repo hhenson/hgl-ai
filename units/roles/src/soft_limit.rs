@@ -311,7 +311,8 @@ impl<'a> Control<'a> {
         // this is the earliest, until cap's soft line tells the start.
         let soft_at = Instant::now() + Duration::from_secs(SOFT_MINS * 60);
         let left = Duration::from_secs(HARD_SECS - SOFT_MINS * 60);
-        self.hard_at = soft_at + left;
+        let earliest = soft_at + left;
+        self.hard_at = earliest;
         let mut told = false;
         tokio::pin!(turn);
         loop {
@@ -319,8 +320,10 @@ impl<'a> Control<'a> {
                 biased;
                 done=&mut turn=>return (done,None),
                 Some(passed)=limits.recv()=>{
-                    // Cap writes it once, and not before `soft_at`.
-                    if let Some(at)=passed.timed.filter(|at|!told && *at>=soft_at){
+                    // Cap writes it once, and not before `soft_at`. The command can write one
+                    // too: a limit before `earliest` is not cap's, whose line is still to come.
+                    let possible=passed.hard_at.is_none_or(|hard|hard>=earliest);
+                    if let Some(at)=passed.timed.filter(|at|!told && possible && *at>=soft_at){
                         told=true;
                         // Cap writes the line at its soft limit or later. So a limit that is
                         // further off than this is not cap's.
@@ -648,9 +651,29 @@ mod tests {
         }
     }
 
+    /// A line of the command's, read ahead of cap's, takes no valid answer away.
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_line_ahead_of_caps_leaves_the_warning_open_to_its_answer() {
+        let j = Job::parse(&example("assign")).unwrap();
+        let (mut s, mut given, mut control) = script(&j);
+        let run = control.beside(given.cap, given.limits, &mut given.out, || ());
+        tokio::pin!(run);
+        s.warned_by(run.as_mut(), 0, with_deadline(0)).await;
+        let warning = s.warned_by(run.as_mut(), 0, with_deadline(HARD_AT)).await;
+        at(s.t0, HARD_AT - 1).await;
+        let end = answer(&j.turn_id, &warning, json!({"action":"end"}));
+        s.replies.try_send(end).unwrap();
+        assert!(polled(run.as_mut()).await.is_pending());
+        s.exit.send(143).unwrap();
+        let Poll::Ready((Ok(143), ended)) = polled(run).await else {
+            panic!("the run goes on");
+        };
+        assert_eq!(ended.unwrap().reason, "as asked");
+    }
+
     /// The command shares cap's stderr, and can write such a line too.
     #[tokio::test(start_paused = true)]
-    async fn only_the_first_time_line_gives_a_hard_limit_and_none_beyond_its_own() {
+    async fn only_the_first_time_line_gives_a_hard_limit_and_only_one_that_cap_can_have() {
         let mut memory = with_deadline(HARD_AT - 9);
         memory["limit"] = json!("memory");
         for (lines, hard) in [
@@ -661,8 +684,10 @@ mod tests {
             ),
             (vec![memory], HARD_SECS),
             (vec![with_deadline(HARD_AT + 9)], HARD_AT),
-            // Already over: at once.
-            (vec![with_deadline(0)], SOFT_AT),
+            // Earlier than cap can have set it. Cap's own line still counts after it.
+            (vec![with_deadline(0)], HARD_SECS),
+            (vec![with_deadline(HARD_SECS - 1)], HARD_SECS),
+            (vec![with_deadline(0), with_deadline(HARD_AT)], HARD_AT),
         ] {
             let j = Job::parse(&example("assign")).unwrap();
             let (mut s, mut given, mut control) = script(&j);
@@ -676,18 +701,6 @@ mod tests {
             let found = control.hard_at - s.t0;
             assert_eq!(found, Duration::from_secs(hard), "{lines:?}");
         }
-    }
-
-    /// The runtime's clock and cap's are read together, so the limit is as far off on both.
-    #[test]
-    fn the_hosts_clock_is_the_one_of_cap() {
-        let now = monotonic().unwrap() + Duration::from_secs(600);
-        let line = json!({"cap":"soft","limit":"time","soft":format!("{SOFT_MINS}m"),
-            "hard_at_ms":now.as_millis() as u64});
-        let passed = Passed::read(&line).unwrap();
-        let left = passed.hard_at.unwrap() - passed.timed.unwrap();
-        assert!(left <= Duration::from_secs(600), "{left:?}");
-        assert!(!left.is_zero());
     }
 
     #[tokio::test(start_paused = true)]
@@ -865,4 +878,6 @@ mod tests {
             })
         );
     }
+
+    crate::integration_items!("src_soft_limit.rs");
 }

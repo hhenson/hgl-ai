@@ -895,6 +895,77 @@ later review (#6020). Even with no shared paths, this immutable record
 lets a replacement primary match a late Forge report at the common tip
 to the member's own landing event.
 
+#### On and off for hgl-ai alone (#6506)
+
+**Off is the default and stays so until the operator starts the trial.** Two lists switch
+it. Each program reads its file again by itself: no restart, and no other repository
+pauses. `figures.batch` (16) and `figures.trains` (4) keep their defaults. Both count for
+all repositories, so do not use them as the switch of one.
+
+Once, before the first time:
+
+- The versions above are in place, and hgl-ai is served here (`followed` is not set).
+- The Forge receiver has `landing_settings`, `[receiver.hub]` and
+  `judge_repository = "hgl-ai"`. The last alone switches nothing on.
+
+Each list has two places, and **each step below, on and off, changes both**: the live file
+that the step names, and the input file of `install landing`. Its next run writes the live
+ones from there, so a list left on in it comes back after the switch off. There the lander's
+is in `[program.lander.settings]` (also in the file of `install stage`, if that installs the
+lander), and Forge's, with `judge_repository`, in `[receiver.settings]`.
+
+**On**, in this order. A repository listed already stays in the list.
+
+1. `[lander]` in the host's settings file of every lander:
+
+   ```toml
+   train_repositories = ["hgl-ai"]
+   ```
+
+   The health check `settings` shows the list. Gates of single changes end first: line 5
+   says `waiting for individual gates to finish`, and none of them starts a
+   landing any more. Then one gate starts for the whole stack.
+2. `[receiver]` in the settings file of Forge's receiver, before that gate ends:
+
+   ```toml
+   unit_train_repositories = ["hgl-ai"]
+   judge_repository = "hgl-ai"
+   ```
+
+**Off**, at any time, also under a running gate:
+
+1. Take `hgl-ai` out of the lander's list. With no other repository in it:
+
+   ```toml
+   train_repositories = []
+   ```
+
+   The same in `[program.lander.settings]`.
+
+   The train does not land any more. Its builds and tests end by themselves, then it gives
+   up its place, and every ask that is still open gets a gate of its own. A push under way
+   is settled first.
+2. Wait until `doc.lander.trains` does not name `hgl-ai`. Then take it out of Forge's list,
+   and leave `judge_repository` as it is:
+
+   ```toml
+   unit_train_repositories = []
+   ```
+
+   The same in `[receiver.settings]`.
+
+Between the two steps Forge refuses the pushes of the other kind. That loses no ask and no
+gate: the lander tries again, and lands once the second list follows. It does not land
+anything until then, so do not leave it at one step.
+
+While it is on:
+
+- A red unit holds its train. Line 5 of each member names the unit and platform, not the
+  pull request (#6557). Find the member, and take it out with `hgl-ai land override drop`
+  and the values of `hgl-ai land pending`. The rest gets a new gate.
+- A change of `kit` or `contracts` in the stack makes its gate the wide one. The label
+  `hold` keeps such a change out.
+
 ### A gate on top of those ahead
 
 With `figures.stack_ahead` above 0, a change that depends on asks ahead of it is gated on the
@@ -1409,6 +1480,14 @@ other asks, live changes and bad values in the `settings` health check.
 `read_paths.rs` has the same read for the owner's `read_paths` in a repository whose only row is
 `repository`: with it and without it, a rename, a waived review, the architect's bar, and a line
 that is added after the gate.
+
+`ahead/train/` has the shared trains. For a repository with units `units.rs` has the plan, the
+v4 mark, a failed unit with its member dropped, and a restart after the save of the jobs (`train_sent`)
+and after that of the decision (`attempt`). `trial.rs` has the
+service loop from the switch on to the switch off (#6506): a stack that grows under its gate,
+a `main` moved by hand, a new head, a closed change, and the lists of lander and Forge a step
+apart. `receiver.sh` plays Forge's list, not its proof of the units: the tests of
+that are in `units/forge/src/receiver/train/`, and no test has the two together.
 
 `ahead.rs` has three asks whose gates overlap, a `main` that moves under a gate, also under
 one that then fails, a restart between the gates, the order of the landings, which
