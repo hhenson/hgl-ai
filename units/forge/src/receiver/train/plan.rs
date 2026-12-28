@@ -372,6 +372,7 @@ impl Unit {
                 builds.insert(name, Run);
             }
         }
+        let mut pack_index = None;
         let offset = builds.len();
         for (i, step) in self.build.step.iter().filter(here).enumerate() {
             ensure!(
@@ -384,14 +385,7 @@ impl Unit {
                 // synthetic packing. A scheduled command on the producer
                 // has a one-based index. A synthetic row never does.
                 ensure!(whole || skip.is_none(), "unit packing was skipped");
-                if skip.is_none() && doc.get("reused").is_none() {
-                    ensure!(
-                        doc["steps"].as_array().is_some_and(|rows| rows
-                            .iter()
-                            .any(|r| r["name"] == "pack" && r["index"] == offset + i + 1)),
-                        "missing scheduled pack command"
-                    );
-                }
+                pack_index = skip.is_none().then_some(offset + i + 1);
             }
             let expected = match skip {
                 Some(_) if step.name == "pack" => Run,
@@ -405,7 +399,21 @@ impl Unit {
         }
         ensure!(builds.len() > offset, "empty gate build");
         builds.entry("pack").or_insert(Run);
-        compare(&builds, &doc["steps"], false)
+        compare(&builds, &doc["steps"], false)?;
+        if doc.get("reused").is_none() {
+            let pack = doc["steps"]
+                .as_array()
+                .and_then(|steps| steps.iter().find(|s| s["name"] == "pack"))
+                .context("missing packing result")?;
+            ensure!(
+                match pack_index {
+                    Some(i) => pack["index"] == i,
+                    None => pack.get("index").is_none(),
+                },
+                "wrong scheduled or synthetic pack result"
+            );
+        }
+        Ok(())
     }
 }
 

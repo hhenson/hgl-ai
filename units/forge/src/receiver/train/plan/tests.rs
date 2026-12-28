@@ -219,6 +219,25 @@ fn synthetic_packing_cannot_stand_in_for_a_required_command() {
     unit.nightly = false;
     unit.check(&pass, Kind::Build, &doc, "M").unwrap();
 
+    // Both links touched a cut that is absent from the final diff. A PR
+    // command would run at index 2, but nightly requires synthetic packing.
+    unit.nightly = true;
+    for recipe in [
+        build.replace("nightly", "pull-request"),
+        build.replace("on=['nightly']", "platforms=['macos']"),
+        build
+            .split("[[step]]\nname='pack'")
+            .next()
+            .unwrap()
+            .to_string(),
+    ] {
+        unit.build = Recipe::parse(&recipe, BUILD).unwrap();
+        unit.check(&pass, Kind::Build, &doc, "M").unwrap();
+        doc["steps"][1]["index"] = json!(2);
+        assert!(unit.check(&pass, Kind::Build, &doc, "M").is_err());
+        doc["steps"][1].as_object_mut().unwrap().remove("index");
+    }
+    unit.nightly = false;
     let pass = Pass {
         unit: "demo".into(),
         ..pass
