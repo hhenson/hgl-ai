@@ -64,6 +64,20 @@ One loop for each repository of the landing settings, beside the kit's service:
    `builder.<host>` and `tester.<host>`. The host of a passing build or verdict has to
    be the one that it states (#3839).
 
+   A handoff cannot leave a failure or a “not run” from the former attempt
+   in flight (#6385). For a given ID, takeover and completion both write
+   against the revision of the queued or running record. If takeover wins,
+   the old write fails. If completion wins, the record can no longer move.
+   The builder publishes only after saving the result, and the tester reads
+   the saved outcome again before announcing it. Delayed delivery therefore
+   still reports the winning outcome. A peer can even report “not run” for
+   an absent host without changing the host in the record.
+
+   See `take_over` in [builder](../builder/src/service/absent.rs) and
+   `finish` in [its service](../builder/src/service.rs), and `rescue_one` in
+   [tester](../tester/src/service/rescue.rs) and `conclude` and `complete`
+   in [its service](../tester/src/service.rs).
+
    By default a failure stops the rest of that gate across all targets.
    A new head confirmed by the receiver stops older gate and Ready work
    even with `gate.stop_on_failure = false`. The lander saves the first
