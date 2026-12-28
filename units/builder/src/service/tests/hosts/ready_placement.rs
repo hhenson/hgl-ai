@@ -957,6 +957,35 @@ async fn an_operators_retry_of_a_stopped_ready_is_placed() {
     assert!(a.worker.over(a.h.as_ref(), &row).await.unwrap().is_some());
 }
 
+/// Only a new build has to know how far EVT is.
+#[tokio::test(start_paused = true)]
+async fn a_request_that_was_accepted_is_answered_again_without_a_look_at_evt() {
+    for placed in [false, true] {
+        let (memory, _) = setup();
+        let mut a = Site::new(&memory, LINUX).await;
+        if placed {
+            enable(&a);
+        }
+        offer(&memory, LINUX, json!(["demo"]), 0).await;
+        let ask = either();
+        if placed {
+            accept(&a, &ask).await.unwrap();
+        } else {
+            unrun(&a, FIRST, &ask).await;
+        }
+        let kept = get(a.h.as_ref(), FIRST).await.unwrap().value;
+        let hub = a.h.clone();
+        a.h = Faulty::picked(&hub, |call, _, _| match call {
+            "stream" => Fault::Away,
+            _ => Fault::No,
+        });
+        assert_eq!(accept(&a, &ask).await.unwrap(), FIRST, "{placed}");
+        let now = get(hub.as_ref(), FIRST).await.unwrap().value;
+        assert_eq!(now["admitted"], kept["admitted"], "{placed}");
+        assert_eq!(now["admitted"].is_object(), placed);
+    }
+}
+
 /// The kit gives a request again with a later time if its answer was lost.
 #[tokio::test(start_paused = true)]
 async fn a_retry_that_is_delivered_again_later_keeps_its_id() {

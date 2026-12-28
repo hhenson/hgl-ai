@@ -1294,7 +1294,10 @@ async fn tree_is_not_asked_to_change_a_checkout_that_is_not_proven_free() {
     fixture.lane.exec.take_over(&cancel).unwrap();
     assert!(fixture.lane.exec.unsettled());
     let lane = &fixture.lane;
-    let remove = |lane: &Lane, key: &str| lane.remove_opening(key, "first", "end").map(|_| ());
+    let remove = |lane: &Lane, key: &str| {
+        let removed = lane.remove_opening(key, "first", "end", || Ok(true));
+        removed.map(|_| ())
+    };
     let refused = |outcome: anyhow::Result<()>| {
         let why = outcome.unwrap_err().to_string();
         assert!(why.starts_with("the checkout is not free"), "{why}");

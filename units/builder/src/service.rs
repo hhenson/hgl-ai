@@ -658,13 +658,13 @@ impl Worker {
         r["asked"] = asked;
         r
     }
-    /// [`Self::initial`] of a build that is asked for now, with how far EVT is. The end of a
-    /// task is an event, and no clock but the hub's tells which of the two came first.
-    async fn admitted(&self, h: &dyn Hub, id: &str, asked: Value) -> Result<Value> {
+    /// Note in `r`, a build that is new here, how far EVT is. The end of a task is an event,
+    /// and no clock but the hub's tells which of the two came first. A build that was accepted
+    /// before keeps what its record says, so its request is answered without this.
+    async fn stamp(&self, h: &dyn Hub, r: &mut Value) -> Result<()> {
         let evt = h.stream_state(landing::EVT).await?;
-        let mut r = self.initial(h, id, asked);
         r["admitted"] = json!({"evt":evt.created,"seen":evt.last});
-        Ok(r)
+        Ok(())
     }
     async fn submit(&self, h: Bus, r: Value) -> Result<Reply> {
         let id = field(&r, "id")?;
@@ -2519,7 +2519,7 @@ impl Worker {
                 ..Reply::accepted()
             });
         }
-        let mut r = self.admitted(h.as_ref(), &id, old["asked"].clone()).await?;
+        let mut r = self.initial(h.as_ref(), &id, old["asked"].clone());
         let leader = match &now {
             Some(d) if work(old) == old["id"] => d.clone(),
             _ => get(h.as_ref(), work(old)).await?,
@@ -2547,7 +2547,11 @@ impl Worker {
         }
         // Only this build itself, saved by an earlier delivery, was looked at before.
         let saved = h.doc_get(&key(&id)).await?;
-        if saved.is_some_and(|s| same_build(&s.value, &r, &self.lane.cfg.host)) {
+        let known = saved.is_some_and(|s| same_build(&s.value, &r, &self.lane.cfg.host));
+        if !known {
+            self.stamp(h.as_ref(), &mut r).await?;
+        }
+        if known {
             // Submitted again as it is.
         } else if old["ready_placement"].is_string() && m.env.kind != "req.builder.again" {
             let b = asked_body(&r["asked"]);
@@ -2894,14 +2898,18 @@ impl Worker {
             "req.builder.run" => {
                 let id = field(&m.body, "id")?;
                 let asked = json!({"request":m.to_json()});
-                let mut r = self.admitted(h.as_ref(), id, asked).await?;
+                crate::build::check_build_id(id)?;
+                let mut r = self.initial(h.as_ref(), id, asked);
+                if h.host().is_some()
+                    && let Some(reply) = self.accept_ready(h.as_ref(), m, None).await?
+                {
+                    return Ok(reply);
+                }
+                if h.doc_get(&key(id)).await?.is_some() {
+                    return self.submit(h, r).await;
+                }
+                self.stamp(h.as_ref(), &mut r).await?;
                 if h.host().is_some() {
-                    if let Some(reply) = self.accept_ready(h.as_ref(), m, None).await? {
-                        return Ok(reply);
-                    }
-                    if h.doc_get(&key(id)).await?.is_some() {
-                        return self.submit(h, r).await;
-                    }
                     self.admit_request(h.as_ref(), m, &mut r).await?;
                     if !pending(&r) {
                         return self.submit(h, r).await;

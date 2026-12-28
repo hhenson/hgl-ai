@@ -56,7 +56,8 @@ async fn removal_records_the_whole_tree_result_or_refuses_with_its_error() {
         fs::write(root.join("remove.json"), ex["result"].to_string()).unwrap();
         fs::write(root.join("remove.exit"), ex["exit"].to_string()).unwrap();
         let opening = "01kd9m2v7q4e8r5t6y1w3z0abc";
-        let outcome = worker.lane.remove_opening("host-a=demo=12", opening, "end");
+        let holds = || Ok(true);
+        let outcome = (worker.lane).remove_opening("host-a=demo=12", opening, "end", holds);
         assert_eq!(
             fs::read_to_string(root.join("removed")).unwrap(),
             "host-a=demo=12\n"
@@ -66,9 +67,11 @@ async fn removal_records_the_whole_tree_result_or_refuses_with_its_error() {
             Some("in-use" | "not-on-forge") => {
                 assert_eq!(outcome.unwrap_err().to_string(), ex["result"]["error"]);
             }
-            Some("other-opening") => assert!(!outcome.unwrap()),
+            Some("other-opening") => {
+                assert_eq!(outcome.unwrap(), crate::lane::Removal::Other);
+            }
             // A bridge that removed the place first also completed cleanup.
-            _ => assert!(outcome.unwrap()),
+            _ => assert_eq!(outcome.unwrap(), crate::lane::Removal::Gone),
         }
     }
 }

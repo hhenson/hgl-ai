@@ -280,8 +280,9 @@ async fn an_end_and_an_opening_of_two_evts_are_not_compared_by_place() {
     let site = Ended::new().await;
     site.build(FIRST, "pass", Some(100), Some("first")).await;
     site.memory.remake_stream("EVT");
-    let end = site.end("closed", 40).await;
+    let end = site.end("landed", 40).await;
     site.handle(&end).await;
+    site.land(12, 40, json!([])).await;
     assert_eq!(site.place(), (None, 1));
     assert_eq!(site.row().await["done"], true);
 }
@@ -301,8 +302,9 @@ async fn an_owed_removal_is_dropped_once_evt_is_another_one() {
         assert_eq!(site.place(), stands("first", 0));
     }
     // An end in today's EVT is another matter, also at a lower place.
-    let end = site.end("closed", 40).await;
+    let end = site.end("landed", 40).await;
     site.handle(&end).await;
+    site.land(12, 40, json!([])).await;
     assert_eq!(site.place(), (None, 1));
     let row = site.row().await;
     assert!(row["left"].is_null() && row["done"] == true, "{row}");
@@ -487,9 +489,9 @@ async fn each_removal_looks_at_evt_again_and_keeps_new_builds_off_the_place() {
             seen.store(lane.is_fenced("host-a=demo=12=gate"), SeqCst);
         }));
         let (memory, looks) = (site.memory.clone(), AtomicUsize::new(0));
-        let h = Faulty::picked(&site.h, move |call, _, _| {
+        let h = Faulty::picked(&site.h, move |call, name, _| {
             // The decision's, the cleanup's, and the one just before tree is asked.
-            if call == "stream" && looks.fetch_add(1, SeqCst) == 2 && remade {
+            if (call, name) == ("stream", EVENT) && looks.fetch_add(1, SeqCst) == 2 && remade {
                 memory.remake_stream("EVT");
             }
             Fault::No
@@ -546,40 +548,38 @@ async fn an_event_that_only_has_the_place_of_the_end_ends_nothing() {
     }
 }
 
-/// The issue of a later life was closed at the very place, with its PR still open. Only an end
-/// before that life, in the same EVT, shows that the decision is of this one.
+/// The decision on a closure in the EVT before was cut short. The issue is closed again at the
+/// very place in this one, with its PR still open. Builds name no life after a reopening by hand.
 #[tokio::test(start_paused = true)]
-async fn a_closure_ends_a_later_life_only_where_that_began_in_this_evt() {
-    for proven in [false, true] {
-        let site = Ended::new().await;
-        if proven {
-            let first = site.end("closed", 10).await;
-            site.handle(&first).await;
-        }
-        site.event(40, "evt.demo.other", Value::Null, json!({}))
-            .await;
-        site.build(FIRST, "pass", Some(20), Some("first")).await;
-        let end = site.end("closed", 50).await;
-        for _ in 0..2 {
-            site.handle(&end).await;
-        }
-        let row = site.row().await;
-        if proven {
-            assert_eq!(site.place(), (None, 1));
-            assert!(row["left"].is_null() && row["done"] == true, "{row}");
-            // The builds of that life stay on record in the next one.
-            site.event(60, "evt.demo.other", Value::Null, json!({}))
+async fn a_closure_counts_only_in_the_first_evt_or_after_another_end_in_this_one() {
+    for life in [None, Some(20)] {
+        for (remade, before) in [(false, false), (true, false), (true, true)] {
+            let site = Ended::new().await;
+            if remade {
+                site.memory.remake_stream("EVT");
+            }
+            if before {
+                let landed = site.end("landed", 10).await;
+                site.handle(&landed).await;
+                site.land(12, 10, json!([])).await;
+                assert_eq!(site.row().await["done"], true);
+            }
+            site.event(40, "evt.demo.other", Value::Null, json!({}))
                 .await;
-            site.open("second");
-            site.build(SECOND, "pass", Some(55), Some("second")).await;
-            let end = site.end("closed", 70).await;
-            site.handle(&end).await;
-            assert_eq!(site.place(), (None, 2));
-            assert_eq!(site.row().await["done"], true);
-        } else {
-            assert_eq!(site.place(), stands("first", 0));
-            assert!(row["left"].is_string(), "{row}");
-            assert!(site.saved(FIRST).await["gone"].is_null());
+            site.build(FIRST, "pass", life, Some("first")).await;
+            let end = site.end("closed", 50).await;
+            for _ in 0..2 {
+                site.handle(&end).await;
+            }
+            let row = site.row().await;
+            if remade && !before {
+                assert_eq!(site.place(), stands("first", 0), "{life:?}");
+                assert!(row["left"].is_string(), "{row}");
+                assert!(site.saved(FIRST).await["gone"].is_null());
+            } else {
+                assert_eq!(site.place(), (None, 1), "{life:?} {remade}");
+                assert!(row["left"].is_null() && row["done"] == true, "{row}");
+            }
         }
     }
 }
@@ -609,7 +609,8 @@ async fn the_order_of_evt_tells_which_builds_an_end_covers() {
     pass_place(&site.memory);
     let (h, evt) = (site.h.as_ref(), site.made().await);
     let asked = json!({"request":{"body":{"repo":"demo","unit":"demo","purpose":"ready"}}});
-    let r = site.worker.admitted(h, FIRST, asked).await.unwrap();
+    let mut r = site.worker.initial(h, FIRST, asked);
+    site.worker.stamp(h, &mut r).await.unwrap();
     assert_eq!(r["admitted"], json!({"evt":evt.created,"seen":evt.last}));
 }
 
@@ -774,4 +775,55 @@ async fn an_older_opening_on_record_does_not_hide_a_missing_one() {
     let row = site.row().await;
     assert!(row["left"].is_string() && row["done"].is_null(), "{row}");
     assert!(site.saved(SECOND).await["gone"].is_null());
+}
+
+/// A builder claims an artifact for another host, which has not submitted it by the end.
+#[tokio::test(start_paused = true)]
+async fn artifacts_without_a_place_are_known_by_their_claim_before_they_are_submitted() {
+    let mut site = Ended::new().await;
+    site.memory.unit("builder", "builder", true);
+    site.h = Arc::new(site.memory.connect("builder.host-a"));
+    let h = site.h.as_ref();
+    site.build(FIRST, "pass", None, Some("first")).await;
+    let asked = json!({"event":{"id":"event-20"}});
+    let claim = json!({"host":"host-b","asked":asked,"landing":12});
+    let id = landing::claim_doc(THIRD);
+    h.doc_create(&id, claim).await.unwrap();
+    let name = "doc.builder.retire.host-a.demo.12";
+    let row = json!({"repo":"demo","issue":12,"builds":[THIRD]});
+    h.doc_create(name, row).await.unwrap();
+    let end = site.end("landed", 20).await;
+    site.handle(&end).await;
+    site.look().await;
+    assert_eq!(site.place(), stands("first", 0));
+    site.artifact(12).await;
+    site.change(THIRD, |r| r["asked"] = asked.clone()).await;
+    site.look().await;
+    assert_eq!(site.place(), stands("first", 0));
+    site.change(THIRD, |r| r["status"] = "pass".into()).await;
+    site.look().await;
+    assert_eq!(site.place(), (None, 1));
+    assert_eq!(h.doc_get(name).await.unwrap().unwrap().value["done"], true);
+}
+
+/// The place of an end in a former EVT is no measure for the lives of this one, also after this
+/// builder wrote to the row.
+#[tokio::test(start_paused = true)]
+async fn the_row_of_an_earlier_builder_holds_back_no_work_of_an_evt_that_was_made_since() {
+    let site = Ended::new().await;
+    let row = json!({"repo":"demo","issue":12,"builds":[],"ended":true,"ended_seq":60});
+    site.h.doc_create(ROW, row).await.unwrap();
+    site.build(FIRST, "queued", Some(20), None).await;
+    site.memory.remake_stream("EVT");
+    site.clock.advance(chrono::Duration::seconds(2));
+    site.build(SECOND, "queued", Some(20), None).await;
+    for _ in 0..2 {
+        for (id, is_over) in [(FIRST, true), (SECOND, false)] {
+            let r = site.saved(id).await;
+            let over = site.worker.task_over(site.h.as_ref(), &r).await;
+            assert_eq!(over.unwrap(), is_over, "{id}");
+        }
+        site.look().await;
+        assert!(site.row().await["left"].is_string());
+    }
 }

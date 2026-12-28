@@ -469,7 +469,8 @@ impl Worker {
         {
             return Ok(false);
         }
-        let mut next = self.admitted(hub, by, old["asked"].clone()).await?;
+        let mut next = self.initial(hub, by, old["asked"].clone());
+        self.stamp(hub, &mut next).await?;
         next["replaces"] = id.into();
         next["ready_placement"] = choice["reason"].clone();
         self.submit(h.clone(), next).await?;

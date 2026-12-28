@@ -1385,10 +1385,12 @@ The end is the event that the decision names in `trigger`, the landing or the fo
 The decision itself can come after the task was opened again. The builder reads that event at
 its place in EVT, so it consumes `evt.forge.issue` and `evt.forge.pr`, and does nothing when
 one comes. The decision does not say of which EVT the place is. A landing is the right one if
-its PR and head are the decision's. A closure of a later life counts only if the task's record
-has an end before it in the same EVT. The task's record keeps the event's place, its
-time and the time at which EVT was made (`ended_seq`, `ended_at`, `ended_evt`). They bound each
-retry, that after an override too:
+its PR and head are the decision's. A closure counts if EVT is no younger than the builder's
+bucket, as an installation makes EVT first, so this one was never made again. In an EVT that was,
+it counts only if the task's record has an end before it in the same EVT (hgl-ai#6678).
+
+The task's record keeps the event's place, its time and the time at which EVT was made
+(`ended_seq`, `ended_at`, `ended_evt`). They bound each retry, that after an override too:
 
 - An opening is from before the end if EVT was not at the event's place yet, or was an earlier
   EVT, when the build recorded it.
@@ -1409,7 +1411,7 @@ the log names the place, and it stays for the `tree-remove` override. That is so
 
 - the decision names no event, as after the operator's word, or one that EVT no longer has or
   that did not end the task;
-- a later life was closed, and nothing shows that it began in this EVT;
+- the task was closed, and nothing shows that the closure is of this EVT;
 - the end was recorded by an earlier builder and not carried out;
 - EVT was made again after the end;
 - the place stands in an opening that is not on record, and a build that had the place before
@@ -1418,7 +1420,8 @@ the log names the place, and it stays for the `tree-remove` override. That is so
   prepared at the end.
 
 A record of an end by an earlier builder removes nothing, and still keeps builds of that life
-from starting again.
+from starting again, but none that was asked for in an EVT made since its last write
+(`ended_before`).
 
 A place that only a turn had is the bridge's to clear.
 
