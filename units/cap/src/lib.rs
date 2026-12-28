@@ -1560,8 +1560,8 @@ impl CapChild {
                 out.peak_bytes = out.peak_bytes.max(Some(sample.rss));
             }
             if !exited && term.is_none() && !self.stop.load(Ordering::SeqCst) {
-                self.soft
-                    .observe(now - self.started, out.peak_bytes, hard_at_ms);
+                let elapsed = now - self.started;
+                self.soft.observe(elapsed, out.peak_bytes, hard_at_ms);
             }
             let elapsed = self.started.elapsed();
             let overdue = kill.overdue(elapsed);
@@ -1833,6 +1833,7 @@ impl CapChild {
                 reap_adopted(me)?;
             }
             let now = Instant::now();
+            let elapsed = now - self.started;
             let mut signal = |sig, spare| {
                 unproven = signal_tree(
                     me,
@@ -1864,16 +1865,14 @@ impl CapChild {
                     .is_some_and(|f| f.as_file().metadata().is_ok_and(|m| m.len() > 0));
             }
             if matches!(phase, Phase::Running) && running {
-                self.soft
-                    .observe(now - self.started, None, hard_at_ms);
+                self.soft.observe(elapsed, None, hard_at_ms);
                 if self.soft.memory.is_some()
                     && now >= next_sample
                     && let Some(cg) = &scope_cg
                 {
                     next_sample = now + SAMPLE;
                     peak = peak.max(scope_peak(cg));
-                    self.soft
-                        .observe(now - self.started, peak, hard_at_ms);
+                    self.soft.observe(elapsed, peak, hard_at_ms);
                 }
             }
             match phase {
@@ -1892,8 +1891,7 @@ impl CapChild {
                             if rss > 0 {
                                 peak = Some(peak.unwrap_or(0).max(rss));
                             }
-                            self.soft
-                                .observe(now - self.started, peak, hard_at_ms);
+                            self.soft.observe(elapsed, peak, hard_at_ms);
                             if rss > self.spec.mem_bytes {
                                 // Like the kernel at a cgroup limit: KILL, no grace. The Kill
                                 // phase repeats it until the tree is gone.

@@ -11,12 +11,7 @@ pub struct SoftLimits {
 }
 
 impl SoftLimits {
-    pub(super) fn observe(
-        &mut self,
-        elapsed: Duration,
-        peak: Option<u64>,
-        hard_at_ms: Option<u64>,
-    ) {
+    pub(super) fn observe(&mut self, elapsed: Duration, peak: Option<u64>, hard_at_ms: Option<u64>) {
         for line in self
             .crossings(elapsed, peak, hard_at_ms)
             .into_iter()
@@ -37,20 +32,16 @@ impl SoftLimits {
         peak: Option<u64>,
         hard_at_ms: Option<u64>,
     ) -> [Option<Value>; 2] {
-        [
-            self.time
-                .take_if(|(t, _)| elapsed >= *t)
-                .map(|(_, s)| {
-                    let mut line = warning("time", s);
-                    if let Some(at) = hard_at_ms {
-                        line["hard_at_ms"] = json!(at);
-                    }
-                    line
-                }),
-            self.memory
-                .take_if(|(n, _)| peak.is_some_and(|p| p >= *n))
-                .map(|(_, s)| warning("memory", s)),
-        ]
+        let time = self.time.take_if(|(t, _)| elapsed >= *t);
+        let time = time.map(|(_, s)| {
+            let mut line = warning("time", s);
+            if let Some(at) = hard_at_ms {
+                line["hard_at_ms"] = json!(at);
+            }
+            line
+        });
+        let memory = self.memory.take_if(|(n, _)| peak.is_some_and(|p| p >= *n));
+        [time, memory.map(|(_, s)| warning("memory", s))]
     }
 }
 
@@ -92,10 +83,7 @@ mod tests {
             memory: Some((512, ".5kiB".into())),
             time: Some((Duration::from_secs(60), "1m".into())),
         };
-        assert_eq!(
-            soft.crossings(Duration::ZERO, Some(511), None),
-            [None, None]
-        );
+        assert_eq!(soft.crossings(Duration::ZERO, Some(511), None), [None, None]);
         let [time, memory] = soft.crossings(Duration::ZERO, Some(512), None);
         assert!(time.is_none());
         assert_eq!(memory.unwrap()["soft"], ".5kiB");

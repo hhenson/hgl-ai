@@ -244,10 +244,8 @@ fn hard_time_limit_stops_a_term_resistant_tree() {
     let record = check(&args, &out);
     let warning = &record["lines"][0];
     assert_eq!(warning["limit"], "time", "{record}");
-    assert!(
-        warning["hard_at_ms"].as_u64().is_some_and(|at| at >= 1000),
-        "{record}"
-    );
+    let hard_at_ms = warning["hard_at_ms"].as_u64().unwrap();
+    assert!(hard_at_ms >= 1000, "{record}");
     assert_eq!(record["result"]["time_limit"], true, "{record}");
     assert_eq!(record["result"]["killed"], true);
     assert_eq!(record["exit"], 137);
