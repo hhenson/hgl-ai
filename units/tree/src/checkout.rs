@@ -932,10 +932,19 @@ pub(crate) fn unpushed() -> TreeError {
 const BUILD_ROOTS: &str = "tmp/build-generation";
 
 /// Copy the record that describes the seeded output of `primary` into the new checkout
-/// `dir`. One that is missing or cannot be read stops no checkout.
+/// `dir`, whole or not at all: the start of a damaged one could read as valid. One that is
+/// missing or cannot be read stops no checkout.
 fn seed_roots(primary: &Path, dir: &Path) -> Result<()> {
+    match real_dir(&primary.join("tmp")) {
+        Ok(true) => {}
+        Ok(false) => return Ok(()),
+        Err(e) => {
+            tracing::warn!("looking for the build's roots: {e}");
+            return Ok(());
+        }
+    }
     let source = primary.join(BUILD_ROOTS);
-    let record = match read_regular(&source) {
+    let record = match read_record(&source) {
         Ok(record) => record,
         Err(e) => {
             if e.kind() != std::io::ErrorKind::NotFound {

@@ -453,6 +453,33 @@ fn a_copy_takes_no_roots_record_that_it_cannot_use() {
     assert!(!gate.join("tmp/build-generation").exists());
 }
 
+/// The valid start of a damaged record must not pass for the record, nor one behind a link
+/// for that of this output.
+#[test]
+fn a_copy_takes_neither_a_part_of_a_roots_record_nor_another_s() {
+    let f = Fixture::new();
+    let worker = dir(&f.ok(&["make"], make()));
+    let tmp = worker.join("tmp");
+    let name = "build-generation";
+    fs::write(worker.join("build/out"), "original").unwrap();
+    let mut damaged = b"{}".to_vec();
+    damaged.resize(1 << 20, b' ');
+    damaged.extend(b"more");
+    fs::write(tmp.join(name), &damaged).unwrap();
+    let test = dir(&f.ok(&["copy"], copy("test", &f.head)));
+    assert!(test.join("build/out").is_file());
+    assert!(fs::read(test.join("tmp").join(name)).unwrap() == damaged);
+
+    let other = f.root.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join(name), "roots").unwrap();
+    fs::remove_dir_all(&tmp).unwrap();
+    std::os::unix::fs::symlink(&other, &tmp).unwrap();
+    let debug = dir(&f.ok(&["copy"], copy("debug", &f.head)));
+    assert!(debug.join("build/out").is_file());
+    assert!(!debug.join("tmp").join(name).exists());
+}
+
 #[test]
 fn copies_are_isolated_and_retired_together() {
     let f = Fixture::new();
