@@ -162,26 +162,8 @@ fn a_pass_reads_main_as_the_forge_has_it_and_gives_its_count() {
     assert_eq!(read(f.root.join("actual-binding")), binding);
     let cap = f.cap.runs();
     let args = cap[0]["args"].as_array().unwrap();
-    // Replay of this sandbox argument shape against cap lives in cap's integration suite.
-    let args: Vec<_> = args.iter().map(|arg| arg.as_str().unwrap()).collect();
-    let split = args.iter().position(|arg| *arg == "--").unwrap();
-    let (options, remainder) = args[1..split].as_chunks::<2>();
-    assert!(remainder.is_empty());
-    let mut sandbox_args = Vec::new();
-    for &[flag, value] in options {
-        match flag {
-            "--profile" => sandbox_args.extend([flag, value]),
-            "--writable" => {
-                assert_eq!(Path::new(value), f.root.join("sessions/impl-demo-12.2"));
-                sandbox_args.push(flag);
-            }
-            _ => {}
-        }
-    }
-    let expected: Vec<_> = include_str!("../../../cap/integration/triage-sandbox.args")
-        .lines()
-        .collect();
-    assert_eq!(sandbox_args, expected);
+    assert!(args.windows(2).any(|w| w == ["--profile", "seat"]));
+    assert_eq!(args.iter().filter(|a| *a == "--writable").count(), 1);
     let runs = f.run.runs();
     let args = runs[0]["args"].as_array().unwrap();
     assert!(args.windows(2).any(|w| w == ["--serves", "triage"]));

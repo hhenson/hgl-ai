@@ -1987,6 +1987,7 @@ fn codex_reads_only_the_login_linked_from_the_selected_session() {
     }
     for name in [
         "task/source",
+        "binding.json",
         "login/auth.json",
         "login/.credentials.json",
         "login/service.key",
@@ -2042,22 +2043,39 @@ done
             ("seat", &[]),
             ("seat", &["--writable", "test"]),
         ] {
-            let mut args = vec!["1G"];
-            if profile == "seat" && tree.is_empty() {
-                args.extend(include_str!("triage-sandbox.args").lines());
-            } else {
-                args.extend(["--profile", profile]);
-                args.extend_from_slice(tree);
-                args.push("--writable");
-            }
-            args.extend([
-                "login/sessions/mine",
-                "--",
-                "./seat-codex",
-                "run",
-                "--cwd",
-                "task",
-            ]);
+            // The one-root seat case mirrors the roles triage launch with fixture
+            // paths and a smaller memory reservation.
+            let args = [
+                &[
+                    "1G",
+                    "--time",
+                    "7200",
+                    "--soft-time",
+                    "90m",
+                    "--profile",
+                    profile,
+                ],
+                tree,
+                &[
+                    "--writable",
+                    "login/sessions/mine",
+                    "--",
+                    "./seat-codex",
+                    "run",
+                    "--account",
+                    "fixture",
+                    "--serves",
+                    "triage",
+                    "--binding",
+                    "binding.json",
+                    "--cwd",
+                    "task",
+                    "--model",
+                    "fixture",
+                    "--capture",
+                ],
+            ]
+            .concat();
             let out = cap(&args)
                 .current_dir(&root)
                 .env("HOME", &root)
