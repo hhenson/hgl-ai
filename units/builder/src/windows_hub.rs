@@ -59,7 +59,6 @@ pub struct Worker {
     hub: Bus,
     site: Arc<Site>,
     queue: mpsc::UnboundedReceiver<String>,
-    replies: replies::Replies,
     waits: crate::waits::Live,
 }
 
@@ -98,15 +97,14 @@ pub async fn start(
             () = crate::waits::follow_waits(clock.as_ref(), &live) => {},
         }
     });
-    let replies = replies::Replies::new(host, waits.clone(), async move {
+    let replies = replies::Replies::new(waits.clone(), async move {
         let _ = closed.changed().await;
     });
-    replies.resume(hub.clone());
     let intake = Intake {
         site: site.clone(),
         queue: tx,
         _serving: serving,
-        replies: replies.clone(),
+        replies,
         packs: Default::default(),
     };
     let running = Service::new("builder", env!("CARGO_PKG_VERSION"), hub.clone())
@@ -120,7 +118,6 @@ pub async fn start(
             hub,
             site,
             queue: rx,
-            replies,
             waits,
         },
     ))
@@ -466,7 +463,6 @@ impl Worker {
         progress: impl Fn(),
     ) -> Result<()> {
         tokio::pin!(stop);
-        let (hub, replies) = (self.hub.clone(), self.replies.clone());
         let _lead = tokio::select! {
             biased;
             () = &mut stop => return Ok(service.stop().await?),
@@ -484,7 +480,6 @@ impl Worker {
             _ = service.wait(|_| false) => (),
             result = &mut jobs => {
                 service.stop().await?;
-                replies.close(hub.as_ref()).await;
                 return result?;
             }
         }
@@ -493,8 +488,6 @@ impl Worker {
         let result = jobs.await?;
         progress();
         service.stop().await?;
-        // Before the lock goes: the next builder reads it then.
-        replies.close(hub.as_ref()).await;
         result
     }
 
@@ -516,8 +509,6 @@ impl Worker {
 
     pub async fn run(mut self) -> Result<()> {
         let mut phase = self.site.phase.subscribe();
-        // The draining owner could leave more pieces after the standby read them.
-        self.replies.resume(self.hub.clone());
         let keys = loop {
             if *phase.borrow() == Phase::Stopping {
                 return Ok(());
@@ -945,7 +936,6 @@ mod tests {
                 .contains("standby")
         );
         let blocked = bus.gate("publish:evt.builder.built");
-        let replies = worker.replies.clone();
         let drain = worker.handover();
         worker.site.activate();
         assert_eq!(
@@ -984,7 +974,6 @@ mod tests {
             assert_eq!(last["data"], STANDARD.encode([42]));
             bus.until(|m| kept(m) == ["piece2"]).await;
             service.stop().await.unwrap();
-            replies.close(h.as_ref()).await;
             up.open();
         });
         let mut changes = worker.waits.changes();
@@ -1006,10 +995,6 @@ mod tests {
         clock.advance(chrono::Duration::seconds(90));
         changes.changed().await.unwrap();
         assert_eq!(changes.borrow().in_force.result_retry.as_secs(), 3);
-        // The successor frees what the old owner left, in its own time.
-        assert_eq!(kept(&bus), ["piece2"]);
-        clock.advance(chrono::Duration::seconds(90));
-        bus.until(|m| kept(m).is_empty()).await;
         service.stop().await.unwrap();
         task.await.unwrap().unwrap();
         assert_eq!(backend.1.load(Ordering::SeqCst), 2);

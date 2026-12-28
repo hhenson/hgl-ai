@@ -570,9 +570,11 @@ impl Worker {
         let lane = Arc::new(lane);
         let shutdown = Cancel::default();
         let stop = shutdown.clone();
-        let replies = replies::Replies::new(&lane.cfg.host, lane.cfg.waits.clone(), async move {
-            cancelled(&stop).await
-        });
+        let replies =
+            replies::Replies::new(
+                lane.cfg.waits.clone(),
+                async move { cancelled(&stop).await },
+            );
         Self {
             live: Arc::new(crate::live::Live::new(&lane.cfg.root)),
             beside: Default::default(),
@@ -1495,14 +1497,6 @@ impl Worker {
         let returned = self.returned(id, freed);
         self.retire_lender(h, id).await;
         Ok(returned)
-    }
-    /// Free the pieces of artifacts that an earlier builder of this host left on the hub.
-    pub fn resume_pieces(&self, h: Bus) -> tokio::task::JoinHandle<()> {
-        self.replies.resume(h)
-    }
-    /// Leave those that wait to the next one. Once no request is answered any more.
-    pub async fn close_pieces(&self, h: &dyn Hub) {
-        self.replies.close(h).await;
     }
     pub async fn drained(&self) {
         let mut finished = self.finished.subscribe();

@@ -199,10 +199,19 @@ copy source instead. Only its first range can get a path.
 Each piece of an artifact is a reply that the hub would keep for the age of
 its stream. A short answer takes its place once the asker names it as
 `taken` in its next request, else after `reply_kept` (hgl-ai#3940). The builder holds
-in memory what it still has to free, so a piece costs no document (hgl-ai#6604).
-`doc.builder.pieces.<host>` has the pieces that wait for longer than 5 s, and all of them
-when the builder stops; the next one frees those. A builder that is killed can leave the
-pieces of its last 10 s for the age of the stream.
+in memory what it still has to free, so a piece costs no document (hgl-ai#6604). A start
+recovers nothing: what a builder had not freed when it ended stays for the age of the
+stream. That is at most, for all askers together,
+
+- **with `taken`** (the tester): askers x pieces that each asks for at once x piece size,
+  so 512 KiB for each fetch that asks for one piece after the other. The last pieces of a
+  fetch are named by no request, so one counts until its wait and `reply_kept` have ended;
+- **without** (deploy): what they asked for within their wait and `reply_kept`, up to the
+  whole file.
+
+The asker makes a transfer right, not the builder's memory of its answers. A piece can be
+asked for again at any time under a new ID, with the same bytes, and the asker checks the
+whole file at the end. The first answer to a request stays.
 
 The builder keeps what the last 16 builds asked for have packed. So a request for a piece
 of one of them that names this host comes from the file alone, without a read of the hub's

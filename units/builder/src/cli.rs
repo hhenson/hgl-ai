@@ -334,7 +334,6 @@ pub(crate) async fn serve(
     let local = lane.cfg.remote.is_none();
     let mut lock = Some(lock);
     let worker = Worker::new(lane);
-    worker.resume_pieces(h.clone());
     // From here on a start can run builds, so a stop waits for it and for them.
     let obeying = tokio::spawn(obey(worker.clone(), stops));
     let (mut resources, mut owning) = (None, None);
@@ -407,8 +406,6 @@ pub(crate) async fn serve(
         tracing::error!(%error, "the service failed; exiting after the running builds");
     }
     tracing::info!("no request is taken any more: exiting after the running builds");
-    // Before the lock goes: the next builder reads it then.
-    worker.close_pieces(h.as_ref()).await;
     worker.quiesce();
     // After a start that failed the lock stays: it may have left more than its builds.
     if let Some(ownership) = &mut owning

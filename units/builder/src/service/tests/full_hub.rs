@@ -156,8 +156,7 @@ async fn a_piece_that_arrives_after_its_short_answer_does_not_replace_it() {
     let mut freed = worker.replies.freed.subscribe();
     let late = async {
         held.reached().await;
-        clock.advance(chrono::Duration::seconds(90));
-        freed.changed().await.unwrap();
+        with_time(&clock, freed.changed()).await.unwrap();
         held.open();
     };
     let (sent, ()) = tokio::join!(worker.replies.answer(&h, &m, reply.clone()), late);
@@ -168,6 +167,68 @@ async fn a_piece_that_arrives_after_its_short_answer_does_not_replace_it() {
     // Its asker has gone: no bytes are sent.
     worker.replies.answer(&h, &m, reply).await.unwrap();
     assert_eq!(memory.replies().len(), 1);
+}
+
+/// hgl-ai#6604: whatever became of the first answer, the same bytes come under a new ID.
+#[tokio::test(start_paused = true)]
+async fn a_piece_whose_reply_was_lost_or_is_gone_is_given_again_under_a_new_id() {
+    for gone in [false, true] {
+        let (memory, clock, h) = site();
+        let root = tempfile::tempdir().unwrap();
+        let worker = log_fixture(root.path(), h.as_ref(), b"").await;
+        let (delivery, m, reply) = asked(&memory, &h, &worker).await;
+        let subject = m.env.reply.clone().unwrap();
+        if gone {
+            worker.replies.answer(&h, &m, reply.clone()).await.unwrap();
+            with_time(&clock, memory.until(|m| kept(m).is_empty())).await;
+            // Not the piece again, also where the request is delivered again.
+            worker.replies.answer(&h, &m, reply.clone()).await.unwrap();
+            assert!(kept(&memory).is_empty());
+        } else {
+            memory.cut("reply.builder.artifact", 0);
+            let lost = worker.replies.answer(&h, &m, reply.clone()).await;
+            assert!(lost.is_err() && memory.take_reply(&subject).is_none());
+        }
+        delivery.ack().await.unwrap();
+        // It checks that the answer is the piece.
+        piece(&h, &worker, &memory.connect("tester"), "b", None).await;
+        let last = memory.replies().pop().unwrap().1;
+        let again = Reply::of(&last.body).unwrap().1.value.unwrap();
+        assert_eq!(again["data"], reply.value.unwrap()["data"]);
+    }
+}
+
+/// The hub refuses the first short answer while the piece itself is still on its way.
+#[tokio::test(start_paused = true)]
+async fn a_piece_that_arrives_after_a_refused_short_answer_is_freed_too() {
+    let (memory, clock, h) = site();
+    let root = tempfile::tempdir().unwrap();
+    let worker = log_fixture(root.path(), h.as_ref(), b"").await;
+    let (_delivery, m, reply) = asked(&memory, &h, &worker).await;
+    let held = memory.gate(&format!("answer:{}", m.env.reply.as_ref().unwrap()));
+    let (refused, once) = tokio::sync::oneshot::channel();
+    let refused = Mutex::new(Some(refused));
+    let h = Faulty::picked(&h, move |call, _, body| {
+        if call == "answer"
+            && body["state"] == "refused"
+            && let Some(refused) = refused.lock().unwrap().take()
+        {
+            refused.send(()).unwrap();
+            return Fault::Invalid;
+        }
+        Fault::No
+    });
+    let mut freed = worker.replies.freed.subscribe();
+    let late = async {
+        held.reached().await;
+        with_time(&clock, once).await.unwrap();
+        held.open();
+    };
+    let (sent, ()) = tokio::join!(worker.replies.answer(&h, &m, reply), late);
+    sent.unwrap();
+    assert_eq!(kept(&memory), ["a"]);
+    with_time(&clock, freed.changed()).await.unwrap();
+    assert!(kept(&memory).is_empty());
 }
 
 /// A delivery comes again after the file was removed, before its asker read the piece.
@@ -195,102 +256,6 @@ async fn a_late_offer_of_a_file_is_refused() {
     let last = memory.replies().pop().unwrap().1;
     let reply = Reply::of(&last.body).unwrap().1;
     assert_eq!(reply, Reply::refused("late: received after its until"));
-}
-
-/// The short answer of an earlier wait is under way when the same request comes with a
-/// later one, and the stream has dropped the piece meanwhile.
-#[tokio::test(start_paused = true)]
-async fn a_short_answer_under_way_never_replaces_the_piece_of_a_later_wait() {
-    let (memory, clock, h) = site();
-    let root = tempfile::tempdir().unwrap();
-    let worker = log_fixture(root.path(), h.as_ref(), b"").await;
-    let (_delivery, m, reply) = asked(&memory, &h, &worker).await;
-    let mut earlier = m.clone();
-    earlier.env.until = m.env.until.map(|t| t - chrono::Duration::seconds(40));
-    let sent = worker.replies.answer(&h, &earlier, reply.clone()).await;
-    assert!(sent.is_err(), "the scripted hub has the later wait");
-    let held = memory.gate(&format!("answer:{}", m.env.reply.as_ref().unwrap()));
-    let mut freed = worker.replies.freed.subscribe();
-    clock.advance(chrono::Duration::seconds(50));
-    held.reached().await;
-    worker.replies.answer(&h, &m, reply).await.unwrap();
-    held.open();
-    freed.changed().await.unwrap();
-    let states = memory.replies().into_iter();
-    let states: Vec<_> = states
-        .map(|(_, m)| Reply::of(&m.body).unwrap().1.state)
-        .collect();
-    assert_eq!(
-        states,
-        [State::Refused, State::Refused],
-        "ask with a new id"
-    );
-}
-
-/// The last answer of the first builder is lost: nothing asks for it again.
-#[tokio::test(start_paused = true)]
-async fn the_next_builder_frees_the_pieces_that_one_left() {
-    const SAVED: &str = "doc.builder.pieces.host-a";
-    for (stopped, taken) in [(true, true), (true, false), (false, false)] {
-        let (memory, clock, h) = site();
-        let root = tempfile::tempdir().unwrap();
-        let first = log_fixture(root.path(), h.as_ref(), b"").await;
-        let tester = memory.connect("tester");
-        piece(&h, &first, &tester, "a", None).await;
-        if stopped {
-            first.close_pieces(h.as_ref()).await;
-        } else {
-            // Its next look at what waits begins first.
-            tokio::task::yield_now().await;
-            clock.advance(chrono::Duration::seconds(5));
-            memory
-                .until(|m| m.writes().iter().any(|w| w.name == SAVED))
-                .await;
-        }
-        first.quiesce();
-
-        let next = worker(root.path()).await;
-        next.resume_pieces(h.clone()).await.unwrap();
-        let mut freed = next.replies.freed.subscribe();
-        if taken {
-            piece(&h, &next, &tester, "b", Some("a")).await;
-            freed.changed().await.unwrap();
-            assert_eq!(kept(&memory), ["b"]);
-        } else {
-            assert_eq!(kept(&memory), ["a"]);
-            with_time(&clock, freed.changed()).await.unwrap();
-            assert!(kept(&memory).is_empty());
-        }
-        let empty = async {
-            let mut saved = h.doc_watch(SAVED).await.unwrap();
-            while saved.next().await.unwrap().unwrap().value != json!({}) {}
-        };
-        with_time(&clock, empty).await;
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_piece_stays_for_the_longest_wait_of_its_asker() {
-    let (memory, clock, h) = site();
-    let root = tempfile::tempdir().unwrap();
-    let worker = log_fixture(root.path(), h.as_ref(), b"").await;
-    let (delivery, m, reply) = asked(&memory, &h, &worker).await;
-    // An earlier wait under the same ID, whose answer the hub did not take.
-    let mut shorter = m.clone();
-    shorter.env.until = m.env.until.map(|t| t - chrono::Duration::seconds(40));
-    let sent = worker.replies.answer(&h, &shorter, reply.clone()).await;
-    assert!(sent.is_err());
-    worker.replies.answer(&h, &m, reply).await.unwrap();
-    delivery.ack().await.unwrap();
-    // The shorter wait and its grace period end here.
-    clock.advance(chrono::Duration::seconds(50));
-    let tester = memory.connect("tester");
-    piece(&h, &worker, &tester, "b", None).await;
-    piece(&h, &worker, &tester, "c", Some("b")).await;
-    memory.until(|m| !kept(m).contains(&"b".to_owned())).await;
-    assert_eq!(kept(&memory), ["a", "c"]);
-    clock.advance(chrono::Duration::seconds(40));
-    memory.until(|m| kept(m) == ["c"]).await;
 }
 
 #[tokio::test(start_paused = true)]
