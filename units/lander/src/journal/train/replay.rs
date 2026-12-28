@@ -1,0 +1,305 @@
+//! Restore through the same dispatch document and queue as a successor.
+use super::*;
+use hgl_ai_kit::{Place, hub::memory::MemoryHub};
+
+fn dispatch(single: bool) -> Result<Kept> {
+    let mark = if single {
+        include_str!(
+            "../../../../../contracts/lander/landing-attempt.v4.examples/ok/one-member.json"
+        )
+    } else {
+        include_str!("../../../../../contracts/lander/landing-attempt.v4.examples/ok/units.json")
+    };
+    let train = attempt::Train::read(serde_json::from_str(mark)?)?;
+    let passes = train.land.gate.as_ref().unwrap();
+    let mut kept = Kept::empty("demo")?;
+    let mut prefix = Vec::new();
+    for (base, m) in train.steps() {
+        let mut req: Value = serde_json::from_str(include_str!(
+            "../../../../../contracts/lander/req.lander.land.v1.examples/ok/coordinator-task.json"
+        ))?;
+        req["env"]["id"] = json!(format!("ask-{}", m.pr));
+        req["env"]["about"] = json!({"repo":"demo","pr":m.pr,"head":m.head,"issue":7});
+        let msg = Message::decode(&serde_json::to_vec(&req)?, Place::new("REQ", m.pr))
+            .map_err(anyhow::Error::msg)?;
+        kept.queue.apply(&msg, Time::UNIX_EPOCH)?;
+        let ask = kept.queue.asks().last().unwrap().clone();
+        let staged = Staged {
+            pr: m.pr,
+            main: base.into(),
+            head: m.head.clone(),
+            tree: if m.merge == train.land.tip {
+                train.land.tree.clone()
+            } else {
+                "9".repeat(40)
+            },
+            merge: m.merge.clone(),
+        };
+        let unit = if m.pr == 12 { "alpha" } else { "bravo" };
+        let target = GateUnit {
+            unit: unit.into(),
+            platforms: passes
+                .iter()
+                .filter(|p| p.unit == unit)
+                .map(|p| p.platform.clone())
+                .collect(),
+        };
+        kept.train.push(Admission {
+            request: ask.request.clone(),
+            visit: m.visit.clone(),
+            after: 10,
+            staged: staged.clone(),
+            overlaps: vec![],
+            targets: vec![target.clone()],
+        });
+        prefix.push(Reviewed {
+            ask,
+            staged,
+            unit: Some(target),
+            read: None,
+            review: Judgement {
+                revision: Some(31),
+                outcome: Outcome::Waived { tier: 1 },
+            },
+        });
+    }
+    kept.train_gate = Some(TrainGate {
+        members: kept.train.clone(),
+        platforms: vec![],
+        search: None,
+        restart: None,
+    });
+    kept.train_place = true;
+    let proofs = passes
+        .iter()
+        .enumerate()
+        .map(|(i, pass)| {
+            let n = i as u64 + 1;
+            Proved {
+                unit: pass.unit.clone(),
+                platform: pass.platform.clone(),
+                build: pass.build,
+                verdict: pass.verdict,
+                main: None,
+                records: BTreeMap::from([
+                    (
+                        format!("doc.builder.build.20261222-120000-ab000{n}"),
+                        870 + n,
+                    ),
+                    (format!("doc.tester.run.20261222-120000-cd000{n}"), 512 + n),
+                ]),
+            }
+        })
+        .collect();
+    let last = prefix.pop().unwrap();
+    kept.attempt = Some(Record {
+        ask: kept.queue.begin(&last.ask)?,
+        staged: last.staged,
+        unit: last.unit.unwrap(),
+        review: last.review,
+        read: None,
+        state: State::Landed,
+        over: None,
+        primary: train.receiver.clone(),
+        nonce: train.nonce.clone(),
+        mark: "8".repeat(40),
+        proofs,
+        train: Some(Box::new(SavedTrain {
+            attempt: train,
+            prefix,
+            overlaps: vec![],
+            remaining: true,
+            aside: None,
+        })),
+    });
+    Ok(kept)
+}
+
+#[tokio::test(start_paused = true)]
+async fn takeover_replays_the_original_units_suffix_and_receipt_after_each_event() -> Result<()> {
+    for single in [true, false] {
+        let mut kept = dispatch(single)?;
+        let record = kept.attempt.as_mut().unwrap();
+        let train = &mut record.train.as_mut().unwrap().attempt;
+        let (memory, _) = MemoryHub::scripted();
+        let hub = memory.connect("lander");
+        let evt = hub.stream_state("evt.forge.pr").await?;
+        for b in &mut train.land.evidence.hub {
+            if b.stream == "EVT" {
+                b.created = evt.created;
+                if b.subject == "evt.forge.pr" {
+                    b.after = evt.last;
+                }
+            }
+        }
+        let raw = kept.value()?;
+        let count = if single { 1 } else { 2 };
+        for cut in 0..=count {
+            let restored = Journal::restore("demo", &raw)?;
+            assert_eq!(restored.value()?, raw);
+            let record = restored.attempt.unwrap();
+            let events = record.events()?;
+            assert_eq!(events.len(), count);
+            let first = &events[0].body;
+            assert_eq!(
+                first["units"],
+                json!([{"unit":"alpha","platforms":["linux-x86_64","macos-arm64"]}])
+            );
+            if !single {
+                assert_eq!(first["train_remaining"]["members"][0]["pr"], 14);
+                assert_eq!(first["train_remaining"]["members"][0]["request"], "ask-14");
+                assert_eq!(first["train_remaining"]["after"], evt.last);
+                assert_eq!(
+                    events[1].body["units"],
+                    json!([{"unit":"bravo","platforms":["linux-x86_64"]}])
+                );
+                assert_eq!(
+                    first["merge"]["merge_commit"],
+                    events[1].body["merge"]["previous_main"]
+                );
+            }
+            assert!(events.last().unwrap().body.get("train_remaining").is_none());
+            for event in events.into_iter().take(cut) {
+                state_once(&hub, event).await?;
+            }
+            assert_eq!(memory.stored().len(), cut);
+        }
+        let record = Journal::restore("demo", &raw)?.attempt.unwrap();
+        for event in record.events()? {
+            state_once(&hub, event).await?;
+        }
+        assert_eq!(memory.stored().len(), count);
+        record.archive_overlaps(&hub).await?;
+        record.archive_overlaps(&hub).await?;
+        let key = publication_key("demo", &record.staged.merge)?;
+        let receipt = hub.doc_get(&key).await?.unwrap();
+        assert_eq!(receipt.value["members"].as_array().unwrap().len(), count);
+    }
+    Ok(())
+}
+
+#[test]
+fn restoration_refuses_missing_or_changed_proof_even_with_the_same_tip() -> Result<()> {
+    let raw = dispatch(false)?.value()?;
+    Journal::restore("demo", &raw)?;
+    for (path, value) in [
+        ("/attempt/train/remaining", json!(false)),
+        (
+            "/attempt/train/prefix/0/unit",
+            raw["attempt"]["unit"].clone(),
+        ),
+        (
+            "/attempt/unit",
+            raw["attempt"]["train"]["prefix"][0]["unit"].clone(),
+        ),
+        ("/attempt/proofs/0/build", json!(3999)),
+        ("/attempt/proofs/1/verdict", json!(4010)),
+        (
+            "/attempt/proofs/2/records/doc.tester.run.20261222-120000-cd0003",
+            json!(512),
+        ),
+        ("/attempt/train/attempt/land/gate/1/build", json!(4000)),
+        (
+            "/train_gate/members/0/targets/0/platforms",
+            json!(["linux-x86_64"]),
+        ),
+        ("/train_gate/members/1/targets", json!([])),
+        ("/train_gate/platforms", json!(["linux-x86_64"])),
+    ] {
+        let mut bad = raw.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        assert!(Journal::restore("demo", &bad).is_err(), "{path}");
+    }
+    let mut bad = dispatch(true)?.value()?;
+    bad["attempt"].as_object_mut().unwrap().remove("train");
+    assert!(Journal::restore("demo", &bad).is_err());
+    Ok(())
+}
+
+#[test]
+fn kit_and_unit_share_one_proof_but_only_the_unit_announces_a_deployment() -> Result<()> {
+    let mut kept = dispatch(false)?;
+    let record = kept.attempt.as_mut().unwrap();
+    let train = record.train.as_mut().unwrap();
+    let mut kit = kept.train[0].targets[0].clone();
+    kit.unit = "kit".into();
+    kept.train[0].targets = vec![kit.clone(), record.unit.clone()];
+    let gate = kept.train_gate.as_mut().unwrap();
+    gate.members = kept.train.clone();
+    train.prefix[0].unit = Some(kit.clone());
+    for pass in &mut train.attempt.land.gate.as_mut().unwrap()[..2] {
+        pass.unit = "kit".into();
+    }
+    for proof in &mut record.proofs[..2] {
+        proof.unit = "kit".into();
+    }
+    assert_eq!(gate.targets()?, [kit, record.unit.clone()]);
+    let original = gate.request()?;
+    let restored = Journal::restore("demo", &kept.value()?)?;
+    let events = restored.attempt.unwrap().events()?;
+    assert_eq!(events[0].body["units"], json!([]));
+    assert_eq!(events[1].body["units"][0]["unit"], "bravo");
+    let mut gate = restored.train_gate.unwrap();
+    gate.members[1].targets[0]
+        .platforms
+        .push("macos-arm64".into());
+    assert_ne!(gate.request()?, original);
+    assert!(gate.targets().is_err());
+    Ok(())
+}
+
+#[test]
+fn a_job_belongs_to_its_pair_even_when_two_units_have_the_same_platform() -> Result<()> {
+    let mut kept = dispatch(false)?;
+    let gate = kept.train_gate.as_ref().unwrap();
+    let tag = crate::plan::request_tag(&gate.request()?, gate.after());
+    let id = format!("gate-{tag}-ab0001000000000000000000");
+    let job = TrainJob {
+        unit: Some("bravo".into()),
+        build: "20261222-120000-ab0001".into(),
+        platform: "linux-x86_64".into(),
+        until: Time::UNIX_EPOCH,
+    };
+    let tip = &gate.tip().merge;
+    let base = &gate.members[0].staged.main;
+    let mut doc = json!({"asked":{"request":{
+        "env":{"kind":"req.builder.run","sender":"lander","id":id},
+        "body":{"id":job.build,"unit":"bravo","repo":"demo","head":tip,"base":base,
+            "purpose":"gate","platform":"linux","arch":"x86_64"}
+    }}});
+    let owns =
+        |b: &Value| crate::plan::owns_gate(b, "demo", tip, base, job.target(), &job.build, &id);
+    assert!(owns(&doc));
+    doc["asked"]["request"]["body"]["unit"] = json!("alpha");
+    assert!(!owns(&doc));
+    kept.train_jobs.insert(id.clone(), job);
+    let mut raw = kept.value()?;
+    assert_eq!(Journal::restore("demo", &raw)?.train_jobs, kept.train_jobs);
+    raw["train_jobs"][&id]["unit"] = json!("alpha");
+    assert!(Journal::restore("demo", &raw).is_err());
+    assert!(repair_ownership(&raw).is_err());
+    raw.as_object_mut().unwrap().remove("train_jobs");
+    assert_eq!(repair_ownership(&raw)?.1, kept.train_jobs);
+    raw["train_sent"]["train_jobs"][&id]["platform"] = json!("macos-arm64");
+    assert!(repair_ownership(&raw).is_err());
+    Ok(())
+}
+
+#[test]
+fn repository_requests_and_pre_upgrade_jobs_keep_their_identity() -> Result<()> {
+    let mut gate = dispatch(true)?.train_gate.unwrap();
+    gate.members[0].targets.clear();
+    gate.platforms = vec!["linux-x86_64".into()];
+    let old = "train-32acaa6e21094daf96621a50aaebcac468947a2471d9096270992c2cbc316393";
+    assert_eq!(gate.request()?, old);
+    let tag = crate::plan::request_tag(old, gate.after());
+    let id = format!("gate-{tag}-ab0001000000000000000000");
+    let raw = json!({"train_gate":gate,"train_jobs":{(id.clone()):{
+        "build":"20261222-120000-ab0001","platform":"linux-x86_64","until":Time::UNIX_EPOCH
+    }}});
+    let (restored, jobs) = ownership(&raw)?;
+    assert_eq!(restored.unwrap(), gate);
+    assert_eq!(jobs[&id].target(), ("repository", "linux-x86_64"));
+    assert_eq!(json!(jobs), raw["train_jobs"]);
+    Ok(())
+}

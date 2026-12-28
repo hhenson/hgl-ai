@@ -2,6 +2,10 @@
 //! push. The prefix is pinned alongside it, including each saved review.
 use super::*;
 
+#[cfg(test)]
+mod replay;
+mod units;
+
 const DISPATCH: &str = "doc.lander.dispatch.";
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -25,6 +29,8 @@ pub(super) struct Reviewed {
     pub staged: Staged,
     pub review: Judgement,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<GateUnit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read: Option<crate::contract_read::Read>,
 }
 
@@ -32,18 +38,13 @@ impl SavedTrain {
     pub(super) fn validate(&self, record: &Record) -> Result<()> {
         let train = &self.attempt;
         attempt::Train::read(json!(train))?;
-        ensure!(
-            train.v == 2 && train.land.gate.is_none(),
-            "unsupported saved gate"
-        );
+        self.validate_units(record)?;
         ensure!(
             self.aside.as_ref().is_none_or(
                 |by| hub::is_id(by) && matches!(record.state, State::Landed | State::Finished)
             ) && train.nonce == record.nonce
                 && (train.receiver == record.primary || self.aside.is_some())
                 && record.over.is_none()
-                && record.unit.unit == crate::plan::REPOSITORY
-                && record.proofs.len() == record.unit.platforms.len()
                 && record.proofs.iter().all(|p| p.main.is_none())
                 && record.staged.tree == train.land.tree
                 && record.staged.merge == train.land.tip
@@ -151,10 +152,14 @@ impl TrainGate {
     pub(crate) fn check_jobs(&self, jobs: &TrainJobs) -> Result<()> {
         let tag = crate::plan::request_tag(&self.request()?, self.after());
         let prefix = format!("gate-{tag}-");
+        let targets = self.targets()?;
         ensure!(
             jobs.iter()
                 .all(|(id, job)| crate::builds::valid_id(&job.build)
-                    && self.platforms.contains(&job.platform)
+                    && job.unit.is_some() == self.unit_train()
+                    && targets
+                        .iter()
+                        .any(|t| t.unit == job.target().0 && t.platforms.contains(&job.platform))
                     && id.strip_prefix(&prefix).is_some_and(
                         |digest| digest.len() == 24 && digest.starts_with(&job.build[16..])
                     )),
@@ -415,7 +420,7 @@ impl TrainGate {
     }
 
     pub(super) fn matches_mark(&self, train: &attempt::Train) -> bool {
-        train.v == 2
+        self.matches_targets(train)
             && self.search.is_none()
             && self.members.len() == train.land.members.len()
             && self.tip().tree == train.land.tree
@@ -456,7 +461,8 @@ impl Record {
         let (saved, gate) = match (&self.train, gate) {
             (None, None) => return Ok(()),
             (None, Some(gate))
-                if gate.search.is_none()
+                if !gate.unit_train()
+                    && gate.search.is_none()
                     && gate.platforms == self.unit.platforms
                     && gate.members.len() == 1
                     && gate.members[0].request == self.ask.request
@@ -474,7 +480,7 @@ impl Record {
             .chain([(&self.ask, &self.staged)]);
         ensure!(
             gate.matches_mark(&saved.attempt)
-                && gate.platforms == self.unit.platforms
+                && self.matches_units(gate)
                 && gate.overlaps() == saved.overlaps
                 && gate.members.iter().zip(stages).all(|(pin, (ask, staged))| {
                     pin.request == ask.request && pin.staged == *staged
@@ -509,6 +515,7 @@ impl Record {
             return Ok(false);
         }
         remote.verify_train(&saved.attempt, &main).await?;
+        self.verify_units(remote, saved).await?;
         for m in self.prefix() {
             ensure!(
                 remote.ws.tree_of(&m.staged.merge).await? == m.staged.tree,
@@ -733,6 +740,7 @@ impl Journal {
                 .await?;
             observations.push(decision.before(hub.as_ref()).await?);
             reviewed.push(Reviewed {
+                unit: None,
                 ask: check.ask.clone(),
                 staged: staged.clone(),
                 review: decision.review.clone(),
@@ -869,6 +877,7 @@ mod tests {
     #[test]
     fn a_conflict_on_a_saved_job_blocks_retirement() {
         let job = TrainJob {
+            unit: None,
             build: "20261218-010000-000003".into(),
             platform: "linux-x86_64".into(),
             until: Time::UNIX_EPOCH,

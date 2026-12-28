@@ -70,7 +70,12 @@ impl Record {
     pub(super) fn events(&self) -> Result<Vec<Draft>> {
         let mut events = Vec::new();
         for (i, member) in self.prefix().enumerate() {
-            let mut body = json!({"units":[],"mark":"rules"});
+            let units: Vec<_> = member
+                .unit
+                .iter()
+                .filter(|u| crate::plan::is_unit(&u.unit))
+                .collect();
+            let mut body = json!({"units":units,"mark":"rules"});
             if let Some(saved) = self.train.as_ref().filter(|s| s.remaining) {
                 let later = self
                     .asks()

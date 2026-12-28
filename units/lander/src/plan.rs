@@ -593,7 +593,7 @@ impl Gate<'_> {
                             &self.ask.repo,
                             &self.ask.head,
                             main,
-                            platform,
+                            (self.unit, platform),
                             &id,
                             original,
                         )
@@ -700,7 +700,7 @@ pub(crate) fn owns_gate(
     repo: &str,
     head: &str,
     base: &str,
-    platform: &str,
+    (unit, platform): (&str, &str),
     original: &str,
     request: &str,
 ) -> bool {
@@ -713,7 +713,7 @@ pub(crate) fn owns_gate(
         && body["head"] == head
         && body["base"] == base
         && body["purpose"] == "gate"
-        && body["unit"] == REPOSITORY
+        && body["unit"] == unit
         && body["id"] == original
         && stated(body) == platform
 }
