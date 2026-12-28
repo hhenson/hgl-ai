@@ -921,9 +921,11 @@ fn agent(host: &Host) -> Result<Option<toml::Table>> {
 
 /// The path of its lock, beside which it notes a roll of deploy itself.
 fn lock(host: &Host) -> Result<Option<String>> {
-    let Some(agent) = agent(host)? else {
-        return Ok(None);
-    };
+    agent(host)?.map(|agent| lock_of(&agent)).transpose()
+}
+
+/// The lock that `[deploy.agent]` names, if a service can take its path.
+fn lock_of(agent: &toml::Table) -> Result<String> {
     let lock = agent.get("lock").and_then(|v| v.as_str());
     let lock = lock.context("deploy's agent has no lock")?;
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"/._-".contains(&b);
@@ -931,7 +933,7 @@ fn lock(host: &Host) -> Result<Option<String>> {
         lock.starts_with('/') && lock.bytes().all(plain),
         "the path of the agent's lock has a character that a service cannot take"
     );
-    Ok(Some(lock.into()))
+    Ok(lock.into())
 }
 
 /// Move `name` to its pair, or bring a pair up to date with its settings.

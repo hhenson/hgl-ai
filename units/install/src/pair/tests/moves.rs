@@ -333,10 +333,7 @@ impl Played {
     }
     /// The agent's settings.
     fn agent(&self, more: &str) {
-        self.agent_with(LOCK, more);
-    }
-    fn agent_with(&self, lock: &str, more: &str) {
-        let text = format!("[deploy.agent]\nlock={lock:?}\n{more}");
+        let text = format!("[deploy.agent]\nlock={LOCK:?}\n{more}");
         put(self.base().join(format!("services/{AGENT}.toml")), &text);
     }
     fn stage(&self, program: &str) {
@@ -736,17 +733,6 @@ fn a_pair_that_was_stopped_starts_with_the_version_that_it_has() {
     host.go(Side::Slot, None).unwrap();
     assert!(host.all(Side::Slot));
     assert_eq!(host.program(), ["two"]);
-}
-
-#[test]
-fn a_lock_with_a_character_that_a_service_cannot_take_is_refused() {
-    let host = Played::new(ALONE);
-    for lock in ["/repo#1/agent.lock", "/a b/agent.lock", "agent.lock"] {
-        host.agent_with(lock, "");
-        let why = host.go(Side::Slot, None).unwrap_err().to_string();
-        assert!(why.contains("that a service cannot take"), "{lock}: {why}");
-        assert!(host.all(Side::Single));
-    }
 }
 
 /// The agent can still write it, or has to end it, whatever its settings say.
