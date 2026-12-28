@@ -159,6 +159,19 @@ fn add_spent(found: &mut Vec<Against>, spent: Against) {
     }
 }
 
+/// The lowest stop figure of each window.
+fn lowest<'a>(limits: impl Iterator<Item = &'a Limit>) -> BTreeMap<(&'a str, &'a str), f64> {
+    let mut stops = BTreeMap::new();
+    for limit in limits {
+        if let Some(stop) = limit.stop_at_pct {
+            let window = (limit.scope.as_str(), limit.window.as_str());
+            let lowest = stops.entry(window).or_insert(stop);
+            *lowest = stop.min(*lowest);
+        }
+    }
+    stops
+}
+
 impl Policy {
     /// The next reset, reservation end or collection time that the clock
     /// can reach without another reading.
@@ -227,16 +240,8 @@ impl Policy {
         runtime: &str,
         model: &str,
     ) -> BTreeMap<(&str, &str), f64> {
-        let mut stops = BTreeMap::new();
         let guards = self.guards(login, runtime, model);
-        for limit in guards.flat_map(|g| g.limits(model)) {
-            if let Some(stop) = limit.stop_at_pct {
-                let window = (limit.scope.as_str(), limit.window.as_str());
-                let lowest = stops.entry(window).or_insert(stop);
-                *lowest = stop.min(*lowest);
-            }
-        }
-        stops
+        lowest(guards.flat_map(|g| g.limits(model)))
     }
 }
 
@@ -314,21 +319,29 @@ impl Rules {
             add_spent(&mut found, spent);
         }
         let before_guards = found.len();
-        // A model with a guard of its own keeps to the age that this one takes.
-        let named = policy
-            .guards(login, &record.runtime, model)
-            .any(|g| g.model == model);
-        // Guards that name one window are one stop, at the lowest figure.
-        let stops = policy.stops(login, &record.runtime, model);
-        for guard in policy.guards(login, &record.runtime, model) {
-            let aged = !named || guard.model == model;
-            if aged
-                && ((now - observed).num_seconds() > guard.max_age_s
-                    || (now - collected).num_seconds() > guard.max_age_s)
-            {
+        let fresh = |g: &Guard| {
+            (now - observed).num_seconds() <= g.max_age_s
+                && (now - collected).num_seconds() <= g.max_age_s
+        };
+        // A model with guards of its own keeps to the age that these take. Only
+        // a guard that accepts the reading has a stop in force.
+        let guards: Vec<&Guard> = policy.guards(login, &record.runtime, model).collect();
+        let own = |g: &Guard| g.model == model;
+        let named = guards.iter().any(|g| own(g));
+        let own_fresh = guards.iter().any(|g| own(g) && fresh(g));
+        let mut accept = Vec::new();
+        for guard in guards {
+            if named && !own(guard) {
+                accept.extend(own_fresh.then_some(guard));
+            } else if fresh(guard) {
+                accept.push(guard);
+            } else {
                 found.push(stale());
-                continue;
             }
+        }
+        // Guards that name one window are one stop, at the lowest figure.
+        let stops = lowest(accept.iter().flat_map(|g| g.limits(model)));
+        for guard in accept {
             for limit in guard.limits(model) {
                 let own = |b: &&Bucket| b.scope == limit.scope && b.window == limit.window;
                 let buckets: Vec<_> = record.buckets.iter().filter(own).collect();

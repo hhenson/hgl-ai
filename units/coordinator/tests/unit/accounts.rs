@@ -352,6 +352,55 @@ fn a_stop_of_the_whole_account_stops_every_model_of_it() {
     assert_eq!(state["detail"], "usage reading is stale");
 }
 
+#[test]
+fn a_guard_that_rejects_the_reading_as_stale_has_no_stop_in_force() {
+    let mut f = two_models();
+    let aged = |model: &str, stop, age: u64| {
+        let mut guard = guard(model, "all", stop);
+        guard["max_age_s"] = json!(age);
+        guard
+    };
+    let read = |f: &Fixture, model: &str| {
+        let mut pool = f.pool();
+        pool.now += chrono::Duration::seconds(120);
+        let why = pool
+            .recommend(&task(1).worker("impl"), CLASS, Request::Bind, None)
+            .map(|p| p.binding.model)
+            .map_err(|refusal| refusal.why);
+        (json!(pool.accounts())["a"]["models"][model].clone(), why)
+    };
+    // The reading is 120 s old. The guard at 22% takes 60 s.
+    for old_first in [false, true] {
+        let (old, young) = (aged("balanced", 22, 60), aged("balanced", 50, 1800));
+        let (a, b) = if old_first {
+            (old, young)
+        } else {
+            (young, old)
+        };
+        f.rules.usage_dispatch = guards(json!({"a":a,"b":b}));
+        f.week(30., Some(LATER));
+        let (state, why) = read(&f, "balanced");
+        assert_eq!(state["detail"], "usage reading is stale");
+        // What is configured stays listed.
+        assert_eq!(state["stops"][0]["stop_at_pct"], 22.0);
+        let why = why.unwrap_err();
+        assert!(why.contains("usage reading is stale"), "{why}");
+        assert!(!why.contains("rotation limit"), "{why}");
+    }
+
+    // Another model's guard has no stop on a reading that the own guard rejects,
+    // and has one on a reading that this accepts.
+    f.week(60., Some(LATER));
+    for (own, detail) in [
+        (60, "usage reading is stale"),
+        (1800, "all week is 60% used (rotation limit 22%)"),
+    ] {
+        f.rules.usage_dispatch = guards(json!({"a":aged("balanced", 22, 60),
+            "b":aged("frontier", 90, own)}));
+        assert_eq!(read(&f, "frontier").0["detail"], detail);
+    }
+}
+
 /// `a` offers two models.
 fn two_models() -> Fixture {
     let mut f = alone(&["a"]);
