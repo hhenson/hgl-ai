@@ -1250,6 +1250,9 @@ impl Worker {
         );
         lane::check_version(r, &b)?;
         self.lane.check_placement(r, &b)?;
+        if plan::placed_ready(r, &b) {
+            ensure!(!self.fenced(h, r).await?, "Ready fenced for rebuild");
+        }
         crate::asker::check_build(r, &b)?;
         self.lane.in_force(h, &b).await?;
         Ok(b)
@@ -1685,7 +1688,11 @@ impl Worker {
         let replaced = match result {
             Ok(s) if matches!(s.status, BuildStatus::Pass | BuildStatus::Fail) => {
                 let from = json!(s.reused.as_ref().map(|reused| &reused.from));
-                in_force::why(h, &r, &from).await?
+                if self.fenced(h, &r).await? {
+                    Some("Ready fenced for rebuild".to_owned())
+                } else {
+                    in_force::why(h, &r, &from).await?
+                }
             }
             _ => None,
         };
@@ -1699,7 +1706,8 @@ impl Worker {
             (None, false)
         };
         let stop = cancel::reason(h, &r).await?;
-        let cancelled = stop.is_some()
+        let cancelled = r["closed"] == true
+            || stop.is_some()
             || was_closed
             || self
                 .active
@@ -2192,7 +2200,11 @@ impl Worker {
                         .filter_map(|id| active.get(id).map(|(c, _)| c.begin_cancel()))
                         .collect()
                 };
-                let tombstone = closing::close(h, &t, m.place.seq).await;
+                let tombstone = async {
+                    closing::close(h, &t, m.place.seq).await?;
+                    self.close_foreign_ready(h, &t).await
+                }
+                .await;
                 if tombstone.is_ok() {
                     lock.creating.remove(&name);
                 }

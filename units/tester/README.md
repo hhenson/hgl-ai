@@ -432,7 +432,10 @@ does not name is unknown there: that host would end its artifacts as not run.
 - A Ready with `ready_placement` on the build runs its automatic release
   test on the same host. Any tester can save that claim. Only its owner
   can execute it. Reuse stays on that host and a failed local file offer
-  never falls back to pack bytes over the hub.
+  never falls back to pack bytes over the hub. Local file offers require
+  Unix. Keep Windows out of placement until it supports local transfer.
+  The claim watch starts work saved by a peer even before the built event
+  reaches the owner. A fence covers every retry of that ask and build.
 - Every tester receives each build event and tick. For other automatic
   runs, among compatible testers,
   placement prefers a live host with a free slot, then lower one-minute load,

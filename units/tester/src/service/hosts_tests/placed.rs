@@ -141,3 +141,119 @@ async fn a_closed_ready_never_asks_for_a_rebuild() {
     assert_eq!(row.value["not_run_cause"], "ended");
     assert!(row.value["ready_rebuild"].is_null());
 }
+#[tokio::test(start_paused = true)]
+async fn a_placed_ready_republished_later_keeps_the_fenced_run() {
+    let mut two = Two::new();
+    let (a, peer) = two.tester("host-a", linux(), &[("host-b", mac())]);
+    let (mut m, id) = placed(&two).await;
+    peer.jobs.handle(a.as_ref(), &m).await.unwrap();
+    two.p.clock.advance(chrono::Duration::days(2));
+    peer.jobs.rescue_one(a.as_ref(), &key(&id)).await.unwrap();
+    let before = get(a.as_ref(), &id).await.unwrap();
+    assert_eq!(before.value["ready_rebuild"], true);
+    m.env.time += chrono::Duration::days(2);
+    assert_ne!(id, next_id(&m, field(&m.body, "id").unwrap()));
+    peer.jobs.handle(a.as_ref(), &m).await.unwrap();
+    assert_eq!(a.doc_keys(PREFIX).await.unwrap(), vec![key(&id)]);
+    assert_eq!(
+        get(a.as_ref(), &id).await.unwrap().revision,
+        before.revision
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_placed_ready_queued_only_by_a_peer_starts_on_the_owner_watch() {
+    let mut two = Two::new();
+    let (a, peer) = two.tester("host-a", linux(), &[("host-b", mac())]);
+    let (b, owner) = two.tester("host-b", mac(), &[("host-a", linux())]);
+    let (m, id) = placed(&two).await;
+    owner.jobs.start(b.clone()).await.unwrap();
+    owner.jobs.finish_discovery().await;
+    let started = two.p.hub.gate(&format!("put:{}", key(&id)));
+    peer.jobs.handle(a.as_ref(), &m).await.unwrap();
+    started.reached().await;
+    assert!(owner.jobs.active.lock().unwrap().contains_key(&id));
+    started.open();
+    owner.jobs.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_placed_ready_closed_during_the_second_expiry_check_stays_closed() {
+    let mut two = Two::new();
+    let (a, peer) = two.tester("host-a", linux(), &[("host-b", mac())]);
+    let (m, id) = placed(&two).await;
+    peer.jobs.handle(a.as_ref(), &m).await.unwrap();
+    let t = task(&get(a.as_ref(), &id).await.unwrap().value).unwrap();
+    two.p.clock.advance(chrono::Duration::seconds(300));
+    let name = key(&id);
+    let build = two.p.hub.gate(&format!(
+        "get:{}{}",
+        lane::BUILDS,
+        field(&m.body, "id").unwrap()
+    ));
+    let (rescued, ()) = tokio::join!(peer.jobs.rescue_one(a.as_ref(), &name), async {
+        build.reached().await;
+        let last = two.p.hub.gate("get:doc.tester.alive.host-b");
+        build.open();
+        last.reached().await;
+        let mut close = two.example("evt.coordinator.decision.v2", "assign.json");
+        close["env"]["about"] = t.clone();
+        close["body"]["action"] = "closed".into();
+        peer.jobs
+            .handle(a.as_ref(), &message(&close))
+            .await
+            .unwrap();
+        closing::open_again(a.as_ref(), &t, 2).await.unwrap();
+        last.open();
+    });
+    rescued.unwrap();
+    let row = get(a.as_ref(), &id).await.unwrap().value;
+    assert_eq!(row["closed"], true);
+    assert!(row["ready_rebuild"].is_null());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_placed_ready_fence_excludes_another_retry_of_the_original() {
+    let mut two = Two::new();
+    let (a, peer) = two.tester("host-a", linux(), &[("host-b", mac())]);
+    let (b, owner) = two.tester("host-b", mac(), &[("host-a", linux())]);
+    let (m, id) = placed(&two).await;
+    owner.jobs.handle(b.as_ref(), &m).await.unwrap();
+    amend(b.as_ref(), &id, |r| {
+        r["status"] = "not-run".into();
+        Ok(true)
+    })
+    .await
+    .unwrap();
+    let mut again = two.example("req.tester.again.v1", "coordinator.json");
+    again["body"]["id"] = id.into();
+    let retry = owner.request(&ctx(&b), &message(&again)).await;
+    let next = retry.value.unwrap()["id"].as_str().unwrap().to_owned();
+    let mut concurrent = get(b.as_ref(), &next).await.unwrap().value;
+    concurrent["id"] = OLD.into();
+    b.doc_create(&key(OLD), concurrent.clone()).await.unwrap();
+    two.p.clock.advance(chrono::Duration::seconds(300));
+    peer.jobs.rescue_one(a.as_ref(), &key(&next)).await.unwrap();
+    assert_eq!(
+        get(b.as_ref(), &next).await.unwrap().value["ready_rebuild"],
+        true
+    );
+    again["env"]["id"] = "later-retry".into();
+    let blocked = owner.request(&ctx(&b), &message(&again)).await;
+    assert_eq!(blocked.state, State::Refused);
+    let mut borrower = concurrent.clone();
+    borrower["build"] = "20261228-060000-abcdef".into();
+    borrower["asked"]["event"]["ask"] = "another-ask".into();
+    assert!(!owner.jobs.fenced(b.as_ref(), &borrower).await.unwrap());
+    let mut pass: Summary = serde_json::from_value(concurrent).unwrap();
+    pass.status = BuildStatus::Pass;
+    owner
+        .jobs
+        .conclude(b.as_ref(), OLD, &Ok(pass))
+        .await
+        .unwrap();
+    assert_eq!(
+        get(b.as_ref(), OLD).await.unwrap().value["status"],
+        "not-run"
+    );
+}

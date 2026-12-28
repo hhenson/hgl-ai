@@ -23,9 +23,25 @@ impl Worker {
         Ok(Some(build.value))
     }
 
+    /// The fence belongs to the original ask and build. A retry has
+    /// another run id, and a borrower of the pack has another build.
+    pub(super) async fn fenced(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
+        if !plan::ready_release(r) {
+            return Ok(false);
+        }
+        let ask = &r["asked"]["event"]["ask"];
+        Ok(self.history(h).await?.values().any(|d| {
+            let other = &d.value;
+            other["ready_rebuild"] == true
+                && other["build"] == r["build"]
+                && other["asked"]["event"]["ask"] == *ask
+        }))
+    }
+
     pub(super) async fn check_repeat(&self, h: &dyn Hub, r: &Value) -> Result<()> {
         ensure!(r["ready_rebuild"] != true, "Ready fenced for rebuild");
         if let Some(build) = self.placed_build(h, r).await? {
+            ensure!(!self.fenced(h, r).await?, "Ready fenced for rebuild");
             self.lane.check_placement(r, &build)?;
             self.lane.in_force(h, &build).await?;
         }
