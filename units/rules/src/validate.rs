@@ -238,15 +238,16 @@ fn bindings(doc: &Value) -> Result<()> {
     Ok(())
 }
 
-/// The accounts and models that the mix offers and no usage guard covers.
-fn unguarded(doc: &Value) -> BTreeSet<(&str, &str)> {
+/// The accounts and models that the mix offers and no usage guard covers, of the accounts
+/// that `asked` takes.
+fn unguarded(doc: &Value, asked: impl Fn(&str) -> bool) -> BTreeSet<(&str, &str)> {
     let policy: Option<Policy> = doc
         .get("usage_dispatch")
         .and_then(|v| serde_json::from_value(v.clone()).ok());
     let mut found = BTreeSet::new();
     for offer in rows(&doc["mix"]).flat_map(|row| rows(&row["models"])) {
         let model = text(&offer["model"]);
-        for account in rows(&offer["accounts"]).map(text) {
+        for account in rows(&offer["accounts"]).map(text).filter(|a| asked(a)) {
             let runtime = text(&doc["accounts"][account]["runtime"]);
             let covers = |p: &Policy| p.covers(account, runtime, model);
             if !policy.as_ref().is_some_and(covers) {
@@ -268,13 +269,14 @@ pub fn warnings(doc: &Value, keys: &Value) -> Vec<String> {
     let whole = keys.iter().any(|key| {
         *key == "accounts" || matches!(key.split('.').next(), Some("mix" | "usage_dispatch"))
     });
-    let mut found = unguarded(doc);
-    found.retain(|(account, _)| {
-        whole
-            || keys
-                .iter()
-                .any(|key| key.strip_prefix("accounts.") == Some(*account))
-    });
+    let accounts: BTreeSet<_> = keys
+        .iter()
+        .filter_map(|key| key.strip_prefix("accounts."))
+        .collect();
+    if !whole && accounts.is_empty() {
+        return vec![];
+    }
+    let found = unguarded(doc, |account| whole || accounts.contains(account));
     let mut lines: Vec<_> = found
         .iter()
         .take(MAX_WARNINGS)

@@ -238,8 +238,10 @@ async fn finish(h: &dyn Hub, claim: Revision, plan: Plan) -> Result<Option<Value
         h.publish(Draft::new("evt.rules.changed", event.clone()).id(id))
             .await?;
     }
-    let result = answer("changed", revision, &plan.document, &event["keys"]);
+    let mut result = json!({"state":"changed","revision":revision});
+    // An expiry or a recovery has no asker to warn.
     if let Some(id) = event["request"].as_str() {
+        result = answer("changed", revision, &plan.document, &event["keys"]);
         once(
             h,
             &receipt(id),
