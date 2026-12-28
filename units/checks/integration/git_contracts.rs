@@ -587,6 +587,54 @@ fn a_symlink_text_that_is_not_utf8_is_no_reference_to_a_removed_file() {
     run(&repo, 0, &["contracts: pass"]);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_non_utf8_name_does_not_mask_a_removed_symlink_payload() {
+    use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt, os::unix::fs::symlink};
+
+    for neighbor_is_link in [false, true] {
+        let repo = Fixture::new();
+        repo.init();
+        let caller = "contracts/demo/caller.v1.schema.json";
+        let payload = "contracts/demo/bad-\u{fffd}";
+        write_reference(&repo, "alias");
+        repo.write(payload, r#"{"type":"string"}"#);
+        let demo = repo.root().join("contracts/demo");
+        symlink("bad-\u{fffd}", demo.join("alias")).unwrap();
+        let neighbor = demo.join(OsStr::from_bytes(b"bad-\xff"));
+        if neighbor_is_link {
+            symlink("alias", neighbor).unwrap();
+        } else {
+            fs::write(neighbor, r#"{"type":"string"}"#).unwrap();
+        }
+        repo.commit();
+        repo.git(&["checkout", "-q", "-b", "change"]);
+
+        run(&repo, 0, &["contracts: pass"]);
+        repo.git(&["rm", "-q", payload]);
+        run(&repo, 3, &[caller, "version-in-use", payload]);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_dangling_symlink_does_not_make_a_non_utf8_neighbor_required() {
+    use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt, os::unix::fs::symlink};
+
+    let repo = Fixture::new();
+    repo.init();
+    write_reference(&repo, "alias");
+    let demo = repo.root().join("contracts/demo");
+    symlink("bad-\u{fffd}", demo.join("alias")).unwrap();
+    let neighbor = demo.join(OsStr::from_bytes(b"bad-\xff"));
+    fs::write(&neighbor, r#"{"type":"string"}"#).unwrap();
+    repo.commit();
+    repo.git(&["checkout", "-q", "-b", "change"]);
+
+    fs::remove_file(neighbor).unwrap();
+    run(&repo, 0, &["contracts: pass"]);
+}
+
 /// A link out of the contracts is not followed, and a cycle of links ends.
 #[cfg(unix)]
 #[test]

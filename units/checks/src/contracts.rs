@@ -32,7 +32,7 @@ use crate::{
     finding::{Finding, Report},
     options::Options,
     schema,
-    source::{Input, Source, checkout_path, git, nul_fields},
+    source::{Input, Source, checkout_path, git_bytes, nul_byte_fields},
 };
 
 const DIR: &str = "contracts/";
@@ -66,35 +66,44 @@ fn classify(path: &str) -> Option<(String, &'static str)> {
     }
 }
 
-fn contract_paths(tree: &dyn Source) -> Result<Vec<String>> {
-    Ok(tree
-        .paths()?
-        .into_iter()
-        .filter(|p| p.starts_with(DIR))
-        .collect())
+fn contract_paths(tree: &dyn Source) -> Result<(Vec<String>, BTreeSet<String>)> {
+    let mut files = BTreeSet::new();
+    let mut directories = BTreeSet::new();
+    for path in tree.path_bytes()? {
+        if !path.starts_with(DIR.as_bytes()) {
+            continue;
+        }
+        // A directory can have a UTF-8 name even if its children do not.
+        for (end, _) in path.iter().enumerate().filter(|(_, byte)| **byte == b'/') {
+            if let Ok(directory) = std::str::from_utf8(&path[..end]) {
+                directories.insert(directory.to_owned());
+            }
+        }
+        // Contract paths and link targets are interpreted as UTF-8.
+        if let Ok(file) = String::from_utf8(path) {
+            files.insert(file);
+        }
+    }
+    Ok((files.into_iter().collect(), directories))
 }
 
 /// Detect links in each Git snapshot by mode. The checkout can also have links
 /// on disk that differ from the index, including in place of directories.
-fn link_paths(entries: &str) -> BTreeSet<String> {
-    nul_fields(entries)
-        .filter(|entry| entry.starts_with("120000 "))
-        .filter_map(|entry| entry.split_once('\t').map(|(_, path)| path.to_owned()))
-        .collect()
-}
-
-fn directory_paths(paths: &[String]) -> BTreeSet<&str> {
-    paths
-        .iter()
-        .flat_map(|path| path.match_indices('/').map(move |(end, _)| &path[..end]))
+fn link_paths(entries: &[u8]) -> BTreeSet<Vec<u8>> {
+    nul_byte_fields(entries)
+        .filter(|entry| entry.starts_with(b"120000 "))
+        .filter_map(|entry| {
+            let tab = entry.iter().position(|&byte| byte == b'\t')?;
+            Some(entry[tab + 1..].to_vec())
+        })
         .collect()
 }
 
 struct ReferencePaths<'a> {
     windows: bool,
     files: &'a BTreeSet<&'a str>,
-    links: BTreeSet<String>,
-    directories: BTreeSet<&'a str>,
+    links: BTreeSet<Vec<u8>>,
+    directories: BTreeSet<String>,
     checkout: Option<&'a Path>,
 }
 
@@ -110,7 +119,7 @@ impl ReferencePaths<'_> {
     }
 
     fn is_link(&self, path: &str) -> bool {
-        self.links.contains(path)
+        self.links.contains(path.as_bytes())
             || self.checkout.is_some_and(|root| {
                 !checkout_path(path)
                     || std::fs::symlink_metadata(root.join(path))
@@ -232,7 +241,7 @@ impl ReferencePaths<'_> {
                 return Ok(None);
             }
             let path = parts.join("/");
-            if self.links.contains(&path) {
+            if self.links.contains(path.as_bytes()) {
                 links += 1;
                 if links > MAX_LINKS {
                     return Ok(None);
@@ -420,7 +429,7 @@ pub fn check(input: &Input) -> Result<Report> {
 fn check_with(input: &Input, diff: &Diff, windows: bool) -> Result<Report> {
     let mut report = Report::new("contracts");
     let head = input.head.as_ref();
-    let head_paths = contract_paths(head)?;
+    let (head_paths, head_directories) = contract_paths(head)?;
     let present: BTreeSet<&str> = head_paths.iter().map(String::as_str).collect();
     let mut head_schemas = BTreeMap::new();
     for path in &head_paths {
@@ -469,7 +478,7 @@ fn check_with(input: &Input, diff: &Diff, windows: bool) -> Result<Report> {
         return Ok(report);
     };
     report.set("compared", json!(true));
-    let base_paths = contract_paths(base.as_ref())?;
+    let (base_paths, base_directories) = contract_paths(base.as_ref())?;
     let [lost, added, _kept] = lost_new_kept(
         base_paths.iter().map(String::as_str),
         head_paths.iter().map(String::as_str),
@@ -531,8 +540,8 @@ fn check_with(input: &Input, diff: &Diff, windows: bool) -> Result<Report> {
         .collect();
     // Follow references through files of any suffix, in each tree by its own paths.
     let (base_links, head_links, checkout) = if let Some((root, commit)) = &input.git {
-        let base_entries = git(root, &["ls-tree", "-r", "-z", commit, "--", DIR])?;
-        let head_entries = git(root, &["ls-files", "-s", "-z", "--", DIR])?;
+        let base_entries = git_bytes(root, &["ls-tree", "-r", "-z", commit, "--", DIR])?;
+        let head_entries = git_bytes(root, &["ls-files", "-s", "-z", "--", DIR])?;
         (
             link_paths(&base_entries),
             link_paths(&head_entries),
@@ -545,14 +554,14 @@ fn check_with(input: &Input, diff: &Diff, windows: bool) -> Result<Report> {
         windows,
         files: &was,
         links: base_links,
-        directories: directory_paths(&base_paths),
+        directories: base_directories,
         checkout: None,
     };
     let head_refs = ReferencePaths {
         windows,
         files: &present,
         links: head_links,
-        directories: directory_paths(&head_paths),
+        directories: head_directories,
         checkout,
     };
     let base_aliases = aliases(base.as_ref(), &old_schemas, &base_refs)?;
@@ -1392,7 +1401,7 @@ mod tests {
         let mut refs = ReferencePaths {
             windows: true,
             files: &BTreeSet::from([state]),
-            links: BTreeSet::from(["contracts/demo/sub".into()]),
+            links: BTreeSet::from([b"contracts/demo/sub".to_vec()]),
             directories: BTreeSet::new(),
             checkout: None,
         };
