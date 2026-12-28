@@ -111,7 +111,12 @@ impl Tip {
                 },
             }
         }
-        if found.len() < planned.len() {
+        // Passes that contradict each other say nothing of any member, so this comes before
+        // each failure beside them.
+        if let Err(why) = distinct(&found) {
+            stuck.insert(0, format!("{why:#}"));
+        }
+        if found.len() < planned.len() || !stuck.is_empty() {
             waits.stuck = !stuck.is_empty();
             let failed = waits.failures.iter().map(ToString::to_string);
             let ended: Vec<_> = stuck.into_iter().chain(failed).collect();
@@ -125,11 +130,6 @@ impl Tip {
                 .then(|| ended.join("; "))
                 .or(held)
                 .or(refused);
-            return Ok(Proof::Waiting(waits));
-        }
-        if let Err(why) = distinct(&found) {
-            waits.why = Some(format!("{why:#}"));
-            waits.stuck = true;
             return Ok(Proof::Waiting(waits));
         }
         Ok(Proof::Passed(
