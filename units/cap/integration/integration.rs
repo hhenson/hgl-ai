@@ -3862,7 +3862,7 @@ fn author_runs_are_in_one_slice_with_the_weight_of_the_host_file() {
     let script = r#"case " $* " in *" set-property "*author*) echo "$*" >>"$GIVEN"; exit 0;; esac
 next "$@""#;
     let (_systemctl, path) = in_place_of("systemctl", script);
-    let run = |weight: u32, nonce: Option<&str>| {
+    let run = |weight: &str, nonce: Option<&str>| {
         let line = format!("author_cpu_weight = {weight}");
         let args = ["512M", "--", "cat", "/proc/self/cgroup"];
         let mut cmd = outermost(cap(&args));
@@ -3879,8 +3879,10 @@ next "$@""#;
         let text = String::from_utf8(out.stdout).unwrap();
         text.contains("/app-hgl_ai_author.slice/app-hgl_ai_author-hgl_ai_cap_")
     };
-    assert!(run(40, None) && run(60, None));
-    assert!(!run(80, Some("0123456789abcdef0123456789abcdef")));
+    assert!(run("40", None) && run("60", None));
+    // A refused setting leaves the weight of the slice alone.
+    assert!(run("0", None));
+    assert!(!run("80", Some("0123456789abcdef0123456789abcdef")));
     let set = "--user set-property --runtime app-hgl_ai_author.slice";
     let given = std::fs::read_to_string(&given).unwrap();
     let expected = format!("{set} CPUWeight=40\n{set} CPUWeight=60\n");

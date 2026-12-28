@@ -478,18 +478,19 @@ fn cap_level(id: &str) -> String {
 
 /// Make the slice of an admitted cap, inside the slice this process's caps join. Unlike
 /// [`make_slice`] it is a transient unit: no drop-in is left if this process is killed.
-/// That of an `author` is in [`cpu::AUTHOR_SLICE`], with a weight of its own, so that the
-/// runs in there share evenly.
-fn make_cap_slice(id: &str, spec: &CapSpec, author: bool) -> Option<String> {
+/// That of an author run is in the slice `common` ([`cpu`]), with a weight of its own, so
+/// that the runs in there share evenly.
+fn make_cap_slice(id: &str, spec: &CapSpec, common: Option<&str>) -> Option<String> {
     let mut limits = vec![
         ("MemoryMax", spec.mem_bytes.to_string()),
         ("MemorySwapMax", "0".to_owned()),
     ];
-    let parent = if author {
-        limits.push(("CPUWeight", "100".to_owned()));
-        cpu::AUTHOR_SLICE.to_owned()
-    } else {
-        container::parent_slice()
+    let parent = match common {
+        Some(common) => {
+            limits.push(("CPUWeight", "100".to_owned()));
+            common.to_owned()
+        }
+        None => container::parent_slice(),
     };
     let name = format!("{}-{}.slice", parent.strip_suffix(".slice")?, cap_level(id));
     let made = valid_slice(&name)
@@ -1859,11 +1860,11 @@ impl CapChild {
             if self.subreaper {
                 reap_adopted(me)?;
             }
-            if let Some(author) = &mut self.author {
-                author.recheck(Instant::now());
-            }
             let now = Instant::now();
             let elapsed = now - self.started;
+            if let Some(author) = &mut self.author {
+                author.recheck(elapsed, scope_cg.as_deref());
+            }
             let mut signal = |sig, spare| {
                 unproven = signal_tree(
                     me,
@@ -2759,7 +2760,8 @@ fn run_prepared(
     };
     if let Some((id, wait)) = own {
         author = cpu::author_run().then(cpu::AuthorSlice::start);
-        let Some(name) = make_cap_slice(&id, spec, author.is_some()) else {
+        let common = author.as_ref().map(cpu::AuthorSlice::name);
+        let Some(name) = make_cap_slice(&id, spec, common) else {
             if record.is_some() {
                 return Err(not_run("could not make a slice for this cap"));
             }

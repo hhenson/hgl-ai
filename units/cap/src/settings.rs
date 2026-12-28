@@ -259,41 +259,12 @@ fn author_weight(set: Option<u32>) -> Result<u32, String> {
     Ok(weight)
 }
 
-/// The `author_cpu_weight` setting in force: the last good one.
-pub(crate) struct CpuWeight {
-    file: Option<PathBuf>,
-    weight: u32,
-    refused: Option<String>,
-}
-
-impl CpuWeight {
-    pub fn new(file: Option<PathBuf>) -> Self {
-        Self {
-            file,
-            weight: DEFAULT_AUTHOR_CPU_WEIGHT,
-            refused: None,
-        }
-    }
-
-    /// The weight in force now.
-    pub fn read(&mut self) -> u32 {
-        let set = load::<ShareSettings>(self.file.as_deref());
-        match set.and_then(|set| author_weight(set.author_cpu_weight)) {
-            Ok(weight) => {
-                self.weight = weight;
-                self.refused = None;
-            }
-            Err(why) => self.refused = Some(why),
-        }
-        self.weight
-    }
-
-    /// What holds instead, where the file was refused at the last read.
-    pub fn refused(&self) -> Option<String> {
-        let refused = last_good(Some(self.refused.as_deref()?));
-        let weight = self.weight;
-        Some(format!("[cap] author_cpu_weight is {weight}{refused}"))
-    }
+/// The `author_cpu_weight` that the file has now, or the first line of why it is refused.
+pub(crate) fn author_cpu_weight(file: Option<&Path>) -> Result<u32, String> {
+    load::<ShareSettings>(file)
+        .and_then(|set| author_weight(set.author_cpu_weight))
+        // The rest of a parse error quotes the file.
+        .map_err(|why| why.lines().next().unwrap_or_default().to_owned())
 }
 
 /// The `socket_calls` setting in force: the last good one.
@@ -461,21 +432,21 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_author_weight_holds_and_a_bad_one_changes_nothing() {
+    fn an_author_weight_is_in_range_or_refused() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("host.toml");
-        let mut weight = CpuWeight::new(Some(file.clone()));
-        assert_eq!((weight.read(), weight.refused()), (25, None));
-        for (good, bad) in [(1, "0"), (10_000, "10001"), (50, "-1"), (60, "[")] {
+        let read = || author_cpu_weight(Some(&file));
+        assert_eq!(read(), Ok(25));
+        for good in [1, 60, 10_000] {
             // A bad value of another reader changes nothing here.
             let text = format!("[cap]\nauthor_cpu_weight = {good}\nsocket_calls = 0\n");
             std::fs::write(&file, text).unwrap();
-            assert_eq!((weight.read(), weight.refused()), (good, None));
+            assert_eq!(read(), Ok(good));
+        }
+        for bad in ["0", "10001", "-1", "["] {
             std::fs::write(&file, format!("[cap]\nauthor_cpu_weight = {bad}\n")).unwrap();
-            assert_eq!(weight.read(), good, "{bad}");
-            let text = weight.refused().unwrap();
-            let start = format!("[cap] author_cpu_weight is {good}, the last good values; ");
-            assert!(text.starts_with(&start) && !text.contains('\n'), "{text}");
+            let why = read().unwrap_err();
+            assert!(!why.is_empty() && !why.contains('\n'), "{bad}: {why}");
         }
     }
 
