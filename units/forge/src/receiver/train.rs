@@ -5,6 +5,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::Path};
 
+mod plan;
 mod scope;
 mod work;
 
@@ -187,6 +188,28 @@ impl Landing {
         }
     }
 
+    /// A fence moves only the mark. An individual override still needs its
+    /// own head, visit and merge, but carries no rules evidence.
+    pub(super) fn version(&self, dir: &Path, cfg: &super::Config) -> Result<()> {
+        if matches!(self, Self::Single(l) if l.by == attempt::By::Override) {
+            return Ok(());
+        }
+        let enabled = if cfg.unit_train_repositories.is_empty() {
+            false
+        } else {
+            let name = scope::destination(dir)?;
+            cfg.unit_train_repositories
+                .iter()
+                .any(|repo| repo.eq_ignore_ascii_case(name))
+        };
+        if matches!(self, Self::Units(..)) {
+            ensure!(enabled, "unit train admission is not enabled");
+        } else {
+            ensure!(!enabled, "unit train evidence is required");
+        }
+        Ok(())
+    }
+
     pub fn verify(&self, main: &Update, dir: &Path, cfg: &super::Config) -> Result<()> {
         self.verify_with(main, dir, cfg, &scope::Objects(cfg), work::verify)
     }
@@ -197,8 +220,9 @@ impl Landing {
         dir: &Path,
         cfg: &super::Config,
         src: &impl scope::Source,
-        check_work: impl FnOnce(&super::Config, &str, &Train, &[Pass]) -> Result<()>,
+        check_work: impl FnOnce(&super::Config, &str, &Train, &[Pass], &plan::Plans) -> Result<()>,
     ) -> Result<()> {
+        self.version(dir, cfg)?;
         let base = match self {
             Self::Single(l) => &l.base,
             Self::Train(t) | Self::Units(t, _) => &t.base,
@@ -233,9 +257,9 @@ impl Landing {
                     previous = &m.merge;
                 }
                 if let Some(((repo, scope), gate)) = scope {
-                    scope.verify(t, gate, src)?;
-                    check_work(cfg, &repo, t, gate)?;
-                    anyhow::bail!("unit train plan verification is not enabled")
+                    let root = scope.verify(t, gate, src)?;
+                    let plans = plan::Plans::read(src, &repo, t, gate, root)?;
+                    check_work(cfg, &repo, t, gate, &plans)?;
                 }
             }
         }

@@ -947,8 +947,25 @@ For each pair the hook reads the original build and verdict at their EVT
 sequences and the exact build and run revisions in the mark. Match the
 service, last PR, base, tip, tree, request and release trigger. A restatement
 also needs its direct producer and proof of the artifact tested. Refuse
-a missing, replaced or conflicting record. The hook still refuses every
-v4 push pending proof that the plans cover all member changes.
+a missing, replaced or conflicting record.
+
+For a unit train request full path coverage, including for `repository`.
+Compare every build step, test plan and test result with the platform's
+recipes. Include the four generated checks and packing. Read build steps
+from published main and test steps from the final tip. Check the test
+recipe revision against its exact bytes. For kit and contracts both files
+come from the reviewed plan on main. A new unit must match its reviewed
+plan there. No path skip counts. Check the release trigger of each branch
+and merge even if a later member reverses it. Split before dispatch when
+members need different triggers or a root recipe changes in a stack.
+Target and package omissions still need a separate proof.
+
+`[receiver].unit_train_repositories` lists the repositories that require
+v4 on a rules landing. Match names without regard to ASCII case. Elsewhere
+refuse v4. Keep fences and individual overrides available. Leave the list
+empty until all readers and the writer are deployed. Drain before changing
+it together with the lander's `train_repositories`. Set `landing_settings`
+and `[receiver.hub]` for the proof.
 
 In Git's `prepared` phase `main` and the mark are locked. The hook then takes
 the write lock of Forgejo's SQLite database through `sqlite3`, resolves each PR's
@@ -1079,7 +1096,8 @@ check_limit = "10s"                 # for the whole `prepared` hook, from its st
 answer_wait = "2s"                  # once per source repository, once for
                                     # the database and once for the holder
 landing_settings = "/etc/example/landing.toml" # no default
-max_gate_file_bytes = 1048576       # each manifest or release list
+unit_train_repositories = []       # require v4 here for rules landings
+max_gate_file_bytes = 1048576       # each manifest, recipe or release list
 max_gate_diff_bytes = 1048576       # each branch or merge diff (raw, both modes)
 max_gate_tree_bytes = 4194304       # each inventory or file listing
 

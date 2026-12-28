@@ -1,0 +1,383 @@
+//! A train asks for full path coverage. Even when later changes cancel a
+//! path, no step can be left out by path. Triggers still apply. The builder
+//! can select only one trigger for the whole repository on a given tip.
+use super::{Pass, Train, scope::Source, work::Kind};
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(test)]
+pub(super) mod tests;
+
+const BUILD: &str = "file.builder.recipe.v1";
+const TESTS: &str = "file.tester.tests.v1";
+const REPOSITORY: &str = "repository";
+
+#[derive(Deserialize)]
+struct Recipe {
+    repo: String,
+    unit: Option<String>,
+    step: Vec<Step>,
+    release: Option<Release>,
+}
+
+#[derive(Deserialize)]
+struct Release {
+    paths: Vec<String>,
+    steps: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Step {
+    name: String,
+    run: Value,
+    platforms: Option<Vec<String>>,
+    arch: Option<Vec<String>>,
+    on: Option<Vec<String>>,
+    paths: Option<Vec<String>>,
+}
+
+impl Step {
+    fn here(&self, os: &str, cpu: &str) -> bool {
+        let includes = |list: &Option<Vec<String>>, name: &str| {
+            list.as_ref()
+                .is_none_or(|names| names.iter().any(|n| n == name))
+        };
+        includes(&self.platforms, os)
+            && includes(&self.arch, cpu)
+            && (self.run.is_string() || self.run[os].is_string() || self.run["default"].is_string())
+    }
+
+    fn selected(&self, trigger: &str) -> bool {
+        self.on
+            .as_ref()
+            .is_none_or(|on| on.iter().any(|s| s == trigger))
+    }
+
+    fn skip(&self, trigger: &str) -> Option<&'static str> {
+        if self.selected(trigger) {
+            return None;
+        }
+        let on = self.on.as_ref()?;
+        Some(if on.iter().all(|s| s == "main") {
+            "main-only"
+        } else if on.iter().all(|s| s == "release") {
+            "release-only"
+        } else if on.iter().all(|s| s == "main" || s == "release") {
+            "main-release-only"
+        } else {
+            "trigger-mismatch"
+        })
+    }
+}
+
+impl Recipe {
+    fn parse(text: &str, schema: &str) -> Result<Self> {
+        let value: Value = toml::from_str(text).ok().context("invalid gate recipe")?;
+        ensure!(
+            hgl_ai_kit::testing::player::Contracts::built()
+                .is_ok_and(|mut schemas| schemas.check_value(schema, &value).is_empty()),
+            "invalid {schema}"
+        );
+        // The unit rules do not yet admit target or package omissions.
+        ensure!(
+            value
+                .get("left_out")
+                .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)),
+            "unproved recipe omission"
+        );
+        let recipe: Self = serde_json::from_value(value)
+            .ok()
+            .context("invalid gate recipe")?;
+        let mut names = BTreeSet::new();
+        for s in &recipe.step {
+            ensure!(
+                names.insert(&s.name)
+                    && [&s.on, &s.paths, &s.platforms, &s.arch]
+                        .iter()
+                        .all(|v| v.as_ref().is_none_or(|a| !a.is_empty()))
+                    && s.run.as_object().is_none_or(|rows| !rows.is_empty()
+                        && rows.keys().all(|k| matches!(
+                            k.as_str(),
+                            "linux" | "macos" | "windows" | "default"
+                        ))),
+                "invalid or repeated gate step"
+            );
+        }
+        if let Some(r) = &recipe.release {
+            ensure!(
+                schema == TESTS
+                    && !r.paths.is_empty()
+                    && r.paths.iter().all(|p| !p
+                        .contains(['\\', ':', '[', ']', '*', '?', '{', '}', '!'])
+                        && !p.chars().any(char::is_control)
+                        && p.split('/').all(|part| !matches!(part, "" | "." | "..")))
+                    && !r.steps.is_empty()
+                    && r.steps.iter().all(|name| recipe
+                        .step
+                        .iter()
+                        .any(|step| step.name == *name && step.selected("nightly"))),
+                "invalid release trigger"
+            );
+        }
+        Ok(recipe)
+    }
+}
+
+fn revision(text: &str) -> u64 {
+    u64::from_be_bytes(Sha256::digest(text.as_bytes())[..8].try_into().unwrap()) >> 1
+}
+
+#[derive(Default)]
+pub(super) struct Root {
+    tests: Option<(Recipe, u64)>,
+    nightly: Option<bool>,
+    stacked: bool,
+}
+
+impl Root {
+    pub(super) fn read(src: &impl Source, train: &Train, gate: &[Pass]) -> Result<Self> {
+        let mut root = Self::default();
+        if gate.iter().any(|p| p.unit == REPOSITORY) {
+            let text = src.file(&train.tip, "tests.toml")?;
+            root.tests = Some((Recipe::parse(&text, TESTS)?, revision(&text)));
+            root.stacked = train.members.len() > 1;
+        }
+        Ok(root)
+    }
+
+    /// Consume each branch and each first-parent diff before discarding
+    /// its paths. A final comparison alone cannot recover a reverted cut.
+    pub(super) fn observe(&mut self, paths: &BTreeSet<String>) -> Result<()> {
+        let Some((recipe, _)) = &self.tests else {
+            return Ok(());
+        };
+        ensure!(
+            !self.stacked || !(paths.contains("recipe.toml") || paths.contains("tests.toml")),
+            "a repository recipe change needs its own gate"
+        );
+        let cut = recipe.release.as_ref().is_some_and(|r| {
+            paths.iter().any(|path| {
+                r.paths.iter().any(|p| {
+                    path.strip_prefix(p)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                })
+            })
+        });
+        ensure!(
+            self.nightly.replace(cut).is_none_or(|old| old == cut),
+            "the train requires both release and pull-request triggers"
+        );
+        Ok(())
+    }
+}
+
+pub(super) struct Plans(BTreeMap<String, Unit>);
+
+struct Unit {
+    build: Recipe,
+    tests: Recipe,
+    test_rev: u64,
+    nightly: bool,
+}
+
+impl Plans {
+    pub(super) fn read(
+        src: &impl Source,
+        repo: &str,
+        train: &Train,
+        gate: &[Pass],
+        mut root: Root,
+    ) -> Result<Self> {
+        let units: BTreeSet<_> = gate.iter().map(|p| p.unit.as_str()).collect();
+        let inventory = src.inventory(&train.base)?;
+        let mut plans = BTreeMap::new();
+        for unit in units {
+            let area = matches!(unit, "kit" | "contracts");
+            let whole = unit == REPOSITORY;
+            let reviewed = area || (!whole && !inventory.contains(unit));
+            let dir = if reviewed {
+                format!("units/builder/plans/{repo}/{unit}/")
+            } else if whole {
+                String::new()
+            } else {
+                format!("units/{unit}/")
+            };
+            let build = src.file(&train.base, &format!("{dir}recipe.toml"))?;
+            let (tests, test_rev, nightly) = if whole {
+                let (tests, rev) = root.tests.take().context("missing repository tests")?;
+                (tests, rev, root.nightly.context("no repository trigger")?)
+            } else {
+                let at = if reviewed { &train.base } else { &train.tip };
+                let text = src.file(at, &format!("{dir}tests.toml"))?;
+                if reviewed && !area {
+                    ensure!(
+                        build == src.file(&train.tip, &format!("units/{unit}/recipe.toml"))?
+                            && text == src.file(&train.tip, &format!("units/{unit}/tests.toml"))?,
+                        "new unit differs from its reviewed plan"
+                    );
+                }
+                (Recipe::parse(&text, TESTS)?, revision(&text), false)
+            };
+            let build = Recipe::parse(&build, BUILD)?;
+            for recipe in [&build, &tests] {
+                ensure!(
+                    recipe.repo == repo
+                        && (recipe.unit.as_deref() == Some(unit) || whole && recipe.unit.is_none()),
+                    "wrong gate recipe owner"
+                );
+                ensure!(whole || recipe.release.is_none(), "unexpected release rule");
+                ensure!(
+                    !reviewed
+                        || recipe
+                            .step
+                            .iter()
+                            .all(|s| s.on.is_none() && s.paths.is_none()),
+                    "partial reviewed plan"
+                );
+            }
+            plans.insert(
+                unit.to_owned(),
+                Unit {
+                    build,
+                    tests,
+                    test_rev,
+                    nightly,
+                },
+            );
+        }
+        Ok(Self(plans))
+    }
+
+    pub(super) fn check(&self, pass: &Pass, kind: Kind, doc: &Value, base: &str) -> Result<()> {
+        self.0
+            .get(&pass.unit)
+            .context("missing unit plan")?
+            .check(pass, kind, doc, base)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Expected {
+    Run,
+    Selected(&'static str),
+    Skip(&'static str),
+}
+use Expected::{Run, Selected, Skip};
+type Rows<'a> = BTreeMap<&'a str, Expected>;
+
+impl Unit {
+    fn check(&self, pass: &Pass, kind: Kind, doc: &Value, base: &str) -> Result<()> {
+        let (os, arch) = pass
+            .platform
+            .split_once('-')
+            .context("invalid gate platform")?;
+        let cpu = if arch == "arm64" { "aarch64" } else { arch };
+        let here = |s: &&Step| s.here(os, cpu);
+        let whole = pass.unit == REPOSITORY;
+        let trigger = if self.nightly {
+            "nightly"
+        } else {
+            "pull-request"
+        };
+        let mut tests = Rows::new();
+        for step in self.tests.step.iter().filter(here) {
+            if whole {
+                tests.insert(&step.name, step.skip(trigger).map_or(Run, Skip));
+            } else if step
+                .on
+                .as_ref()
+                .is_none_or(|on| on.iter().any(|s| s != "nightly"))
+            {
+                // Without a plan the tester leaves night-only steps out of a release.
+                tests.insert(&step.name, Run);
+            }
+        }
+        ensure!(!tests.is_empty(), "empty release test plan");
+        if self.nightly {
+            let release = self
+                .tests
+                .release
+                .as_ref()
+                .context("missing release rule")?;
+            ensure!(
+                release
+                    .steps
+                    .iter()
+                    .any(|name| tests.get(name.as_str()) == Some(&Run)),
+                "no release step on this platform"
+            );
+        }
+        if whole {
+            compare(&tests, &doc["test_plan"], true)?;
+        } else {
+            ensure!(
+                doc.get("test_plan").is_none() && doc.get("compared").is_none(),
+                "unexpected repository plan"
+            );
+        }
+        if kind == Kind::Run {
+            ensure!(
+                doc["recipe_rev"] == self.test_rev && doc["full"] == true,
+                "wrong release test recipe or partial run"
+            );
+            return compare(&tests, &doc["steps"], false);
+        }
+        ensure!(
+            doc["asked"]["request"]["body"]["full"] == true && (!whole || doc["compared"] == base),
+            "gate needs full coverage at published main"
+        );
+        let mut builds = Rows::new();
+        for step in self.build.step.iter().filter(here) {
+            ensure!(!step.name.starts_with("checks-"), "reserved build step");
+            let expected = match step.skip(trigger) {
+                Some(_) if whole && step.name == "pack" => Run,
+                Some(reason) => Skip(reason),
+                None if whole && step.paths.is_some() => {
+                    Selected(if self.nightly { "nightly" } else { "full" })
+                }
+                None => Run,
+            };
+            builds.insert(&step.name, expected);
+        }
+        ensure!(!builds.is_empty(), "empty gate build");
+        // The builder prepends checks to each Batch build. Packing follows
+        // the recipe, also when no recipe step was called pack.
+        for name in [
+            "checks-change",
+            "checks-contracts",
+            "checks-units",
+            "checks-literals",
+            "pack",
+        ] {
+            builds.entry(name).or_insert(Run);
+        }
+        compare(&builds, &doc["steps"], false)
+    }
+}
+
+fn compare(expected: &Rows<'_>, rows: &Value, plan: bool) -> Result<()> {
+    let rows = rows.as_array().context("missing plan or result")?;
+    ensure!(rows.len() == expected.len(), "wrong step count");
+    let mut seen = BTreeSet::new();
+    for row in rows {
+        let name = row["name"].as_str().context("missing gate step name")?;
+        let expected = expected.get(name).context("unexpected step")?;
+        let (selection, skip) = match *expected {
+            Run => (None, None),
+            Selected(why) => (Some(why), None),
+            Skip(why) => (None, Some(why)),
+        };
+        ensure!(
+            seen.insert(name)
+                && row.get("selection").map(Value::as_str) == selection.map(Some)
+                && row.get("trigger_skip").map(Value::as_str) == skip.map(Some)
+                && (plan || row["status"] == if skip.is_some() { "skipped" } else { "pass" })
+                && (skip.is_none() || row.get("reason").is_none()),
+            "wrong step or omission"
+        );
+    }
+    Ok(())
+}

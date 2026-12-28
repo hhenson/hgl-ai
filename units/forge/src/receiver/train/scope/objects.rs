@@ -187,6 +187,11 @@ impl Source for Objects<'_> {
         )
     }
 
+    fn file(&self, at: &str, path: &str) -> Result<String> {
+        self.files(at, &[path], path)?
+            .context("missing gate recipe")
+    }
+
     fn release(&self, at: &str) -> Result<String> {
         const LIST: &str = "units/release/release.toml";
         self.files(at, &[LIST], LIST)?

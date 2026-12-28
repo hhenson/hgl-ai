@@ -124,7 +124,7 @@ fn a_unit_train_carries_one_bounded_pair_of_places_per_target() {
         land.verify(
             &main,
             std::path::Path::new("demo.git"),
-            &crate::receiver::tests::config("").unwrap()
+            &crate::receiver::tests::config("unit_train_repositories=['demo']").unwrap()
         )
         .unwrap_err()
         .to_string()
@@ -317,6 +317,40 @@ fn the_three_gate_files_follow_the_published_contracts() {
                     "{id}/{name}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn unit_train_admission_is_opt_in_and_refuses_a_rules_downgrade() {
+    use crate::receiver::tests::config;
+    use std::path::Path;
+    let disabled = config("").unwrap();
+    let enabled = config("unit_train_repositories=['Demo']").unwrap();
+    for id in [
+        "landing-attempt.v1",
+        "landing-attempt.v2",
+        "landing-attempt.v4",
+    ] {
+        for (name, body) in examples(id, "ok") {
+            let mark = Mark::read(&format!("lander mark\n\n{body}\n"), |_| {}).unwrap();
+            let Some(land) = mark.land else {
+                assert_eq!(name, "mark-alone.json");
+                continue;
+            };
+            let v4 = id == "landing-attempt.v4";
+            let demo = Path::new("demo.git");
+            assert_eq!(land.version(demo, &disabled).is_ok(), !v4, "{id}/{name}");
+            assert_eq!(
+                land.version(Path::new("elsewhere.git"), &enabled).is_ok(),
+                !v4,
+                "{id}/{name}"
+            );
+            assert_eq!(
+                land.version(demo, &enabled).is_ok(),
+                v4 || name == "override.json",
+                "{id}/{name}"
+            );
         }
     }
 }

@@ -1,6 +1,6 @@
 //! Prove each cited gate result from immutable hub positions. The final
 //! check of the same bounds under lock rejects a change or a new stream.
-use super::{Pass, Train};
+use super::{Pass, Train, plan::Plans};
 use crate::receiver::{Config, hub, wait};
 use anyhow::{Context, Result, ensure};
 use futures::{TryStreamExt, stream};
@@ -19,10 +19,16 @@ use std::{
 #[cfg(test)]
 mod tests;
 
-pub(super) fn verify(cfg: &Config, repo: &str, train: &Train, gate: &[Pass]) -> Result<()> {
+pub(super) fn verify(
+    cfg: &Config,
+    repo: &str,
+    train: &Train,
+    gate: &[Pass],
+    plans: &Plans,
+) -> Result<()> {
     hub::within(&hub::runtime()?, wait(&cfg.hub_wait)?, async {
         let source = hub::Reader::open(cfg).await?;
-        verify_all(&source, repo, train, gate, cfg.gate_parallelism).await
+        verify_all(&source, repo, train, gate, cfg.gate_parallelism, plans).await
     })
 }
 
@@ -42,9 +48,11 @@ async fn verify_all(
     train: &Train,
     gate: &[Pass],
     parallelism: NonZeroUsize,
+    plans: &Plans,
 ) -> Result<()> {
     let proof = Proof {
         source,
+        plans,
         schemas: RefCell::new(Contracts::built().ok().context("missing gate contracts")?),
         task: Cell::new(None),
         triggers: RefCell::default(),
@@ -59,6 +67,7 @@ async fn verify_all(
 
 struct Proof<'a, S> {
     source: &'a S,
+    plans: &'a Plans,
     repo: &'a str,
     train: &'a Train,
     pr: u64,
@@ -68,7 +77,7 @@ struct Proof<'a, S> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Build,
     Run,
 }
@@ -322,6 +331,7 @@ impl<S: Source> Proof<'_, S> {
                 );
             }
         }
+        self.plans.check(pass, kind, &doc, &self.train.base)?;
         Ok(doc)
     }
 

@@ -32,6 +32,8 @@ fn a_bad_figure_is_refused_and_the_defaults_are_stated() {
         "gate_parallelism=0",
         "database_wait = \"600h\"",
         "schema = []",
+        "unit_train_repositories = ['a/b']",
+        "unit_train_repositories = ['Demo','demo']",
         "max_gate_file_bytes = 0",
         "max_gate_diff_bytes = 0",
         "max_gate_tree_bytes = 0",

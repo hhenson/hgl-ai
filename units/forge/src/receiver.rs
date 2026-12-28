@@ -67,6 +67,9 @@ pub struct Config {
     /// After Git's commit: how long each lock may take to say that it was kept.
     #[serde(default = "two_seconds")]
     answer_wait: String,
+    /// The repositories where a rules landing requires a v4 proof.
+    #[serde(default)]
+    unit_train_repositories: Vec<String>,
     /// Per-read ceilings for unit train inputs, in bytes.
     #[serde(default = "one_mib")]
     max_gate_file_bytes: usize,
@@ -131,6 +134,14 @@ impl Config {
         ] {
             wait(figure)?;
         }
+        let mut named = std::collections::BTreeSet::new();
+        ensure!(
+            cfg.unit_train_repositories
+                .iter()
+                .all(|name| hgl_ai_kit::hub::is_repo(name)
+                    && named.insert(name.to_ascii_lowercase())),
+            "invalid or repeated unit train repository"
+        );
         ensure!(
             cfg.lander > 0
                 && cfg.max_gate_file_bytes > 0

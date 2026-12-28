@@ -81,6 +81,7 @@ fn classify_both_names_of_moves_and_only_the_kit_dependency_exception() {
 
 #[derive(Default)]
 struct History {
+    files: BTreeMap<(String, String), String>,
     irregular: Names,
     branch: BTreeMap<String, Names>,
     merged: BTreeMap<String, Names>,
@@ -141,6 +142,21 @@ impl Source for History {
                     "name='{unit}'\njob='Builds.'\nplatforms=['linux-x86_64']"
                 ))
             }))
+    }
+    fn file(&self, at: &str, path: &str) -> Result<String> {
+        if let Some(text) = self.files.get(&(at.to_owned(), path.to_owned())) {
+            return Ok(text.clone());
+        }
+        let step = if path == "units/alpha/recipe.toml" && at == "a".repeat(40) {
+            "compile"
+        } else if path == "units/alpha/tests.toml" && at == "c".repeat(40) {
+            "test"
+        } else {
+            anyhow::bail!("unexpected file")
+        };
+        Ok(format!(
+            "repo='Demo'\nunit='alpha'\n[[step]]\nname='{step}'\nrun='true'"
+        ))
     }
     fn release(&self, _: &str) -> Result<String> {
         Ok(RELEASE.into())
@@ -361,29 +377,73 @@ fn a_valid_bound_train_still_needs_its_work_and_plan_verified() {
     src.branch.insert("b".repeat(40), paths(&["units/alpha/a"]));
     src.merged.insert("c".repeat(40), paths(&["units/alpha/a"]));
     let landing = mark.land.unwrap();
-    for valid in [false, true] {
-        let why = landing
-            .verify_with(
-                &main,
-                Path::new("demo.git"),
-                &cfg,
-                &src,
-                |_, repo, train, passes| {
-                    assert_eq!(repo, "Demo");
-                    assert_eq!(train.tip, main.new);
-                    assert_eq!(passes.len(), 2);
-                    ensure!(valid, "work refused");
-                    Ok(())
-                },
-            )
-            .unwrap_err();
-        assert_eq!(
-            why.to_string(),
-            if valid {
-                "unit train plan verification is not enabled"
-            } else {
-                "work refused"
-            }
+    let dir = Path::new("demo.git");
+    let verify = |cfg: &_, valid| {
+        landing.verify_with(&main, dir, cfg, &src, |_, repo, train, passes, _| {
+            assert_eq!(repo, "Demo");
+            assert_eq!(train.tip, main.new);
+            assert_eq!(passes.len(), 2);
+            ensure!(valid, "work refused");
+            Ok(())
+        })
+    };
+    assert_eq!(
+        verify(&cfg, true).unwrap_err().to_string(),
+        "unit train admission is not enabled"
+    );
+    cfg.unit_train_repositories.push("Demo".into());
+    assert_eq!(verify(&cfg, false).unwrap_err().to_string(), "work refused");
+    verify(&cfg, true).unwrap();
+}
+
+#[test]
+fn areas_and_new_units_need_the_plans_of_published_main() {
+    for unit in ["kit", "contracts", "new"] {
+        let (mut src, train) = history(&["kit/change", "kit/again"]);
+        let gate = passes(&[unit]);
+        let check =
+            |src: &History| plan::Plans::read(src, "Demo", &train, &gate, plan::Root::default());
+        let mut files = Vec::new();
+        for file in ["recipe.toml", "tests.toml"] {
+            let text = format!("repo='Demo'\nunit='{unit}'\n[[step]]\nname='job'\nrun='test'");
+            let path = format!("units/builder/plans/Demo/{unit}/{file}");
+            src.files.insert(("m1".into(), path.clone()), text.clone());
+            src.files
+                .insert(("m2".into(), format!("units/{unit}/{file}")), text.clone());
+            files.push((("m0".into(), path), text));
+        }
+        assert!(check(&src).is_err());
+        src.files.extend(files);
+        check(&src).unwrap();
+        src.files.insert(
+            ("m2".into(), format!("units/{unit}/tests.toml")),
+            "other".into(),
         );
+        assert_eq!(check(&src).is_ok(), unit != "new");
+        let key = (
+            "m0".into(),
+            format!("units/builder/plans/Demo/{unit}/tests.toml"),
+        );
+        src.files
+            .get_mut(&key)
+            .unwrap()
+            .push_str("\non=['nightly']");
+        assert!(check(&src).is_err());
     }
+}
+
+#[test]
+fn release_trigger_is_checked_for_the_branch_and_the_merge_even_after_a_revert() {
+    let (mut src, train) = history(&["docs/cuts/a", "docs/cuts/a"]);
+    let rows = policy();
+    let gate = &passes(&["repository"])[..1];
+    let tests = "repo='Demo'\n[release]\npaths=['docs/cuts']\nsteps=['ship']\n[[step]]\nname='ship'\non=['nightly']\nrun='test'";
+    src.files
+        .insert(("m2".into(), "tests.toml".into()), tests.into());
+    rows.verify(&train, gate, &src).unwrap();
+    src.branch.insert("h1".into(), paths(&["docs/other"]));
+    assert!(rows.verify(&train, gate, &src).is_err());
+    src.branch.insert("h1".into(), paths(&["docs/cuts/a"]));
+    src.merged.insert("m2".into(), paths(&["docs/other"]));
+    assert!(rows.verify(&train, gate, &src).is_err());
 }

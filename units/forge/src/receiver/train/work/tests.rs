@@ -1,5 +1,6 @@
 use super::*;
 use crate::receiver::gate_parallelism;
+use crate::receiver::train::plan::tests::{demo, test_rev};
 use crate::receiver::train::{Bounds, Member};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -38,6 +39,19 @@ impl Example {
         built["body"]["tree"] = json!(tree);
         built["body"]["checkout_sha"] = built["body"]["head"].clone();
         run["tree"] = json!(tree);
+        run["recipe_rev"] = json!(test_rev());
+        for name in [
+            "checks-change",
+            "checks-contracts",
+            "checks-units",
+            "checks-literals",
+            "pack",
+        ] {
+            built["body"]["steps"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":name,"status":"pass"}));
+        }
         request["env"]["about"] = built["env"]["about"].clone();
         for key in ["id", "repo", "unit", "head"] {
             request["body"][key] = built["body"][key].clone();
@@ -145,6 +159,7 @@ impl Example {
             &self.train,
             std::slice::from_ref(&self.pass),
             gate_parallelism(),
+            &demo(),
         )
         .await
     }
@@ -308,7 +323,7 @@ async fn both_platforms_must_prove_the_last_pr_even_if_the_first_passes() {
             verdict: 104,
         },
     ];
-    verify_all(&e, "demo", &e.train, &gate, gate_parallelism())
+    verify_all(&e, "demo", &e.train, &gate, gate_parallelism(), &demo())
         .await
         .unwrap();
     for issue in [5, 7] {
@@ -317,7 +332,7 @@ async fn both_platforms_must_prove_the_last_pr_even_if_the_first_passes() {
         }
         e.at(13)["asked"]["request"]["env"]["about"]["issue"] = json!(issue);
         assert_eq!(
-            verify_all(&e, "demo", &e.train, &gate, gate_parallelism())
+            verify_all(&e, "demo", &e.train, &gate, gate_parallelism(), &demo())
                 .await
                 .is_ok(),
             issue == 7
@@ -325,13 +340,13 @@ async fn both_platforms_must_prove_the_last_pr_even_if_the_first_passes() {
     }
     e.at(104)["env"]["about"]["pr"] = json!(9);
     assert!(
-        verify_all(&e, "demo", &e.train, &gate, gate_parallelism())
+        verify_all(&e, "demo", &e.train, &gate, gate_parallelism(), &demo())
             .await
             .is_err()
     );
     e.data.remove(&104);
     assert!(
-        verify_all(&e, "demo", &e.train, &gate, gate_parallelism())
+        verify_all(&e, "demo", &e.train, &gate, gate_parallelism(), &demo())
             .await
             .is_err()
     );
@@ -365,7 +380,10 @@ async fn no_unit_test_skip_or_unexplained_build_skip_counts_even_if_repeated() {
         );
         e.at(event)["body"]["steps"][1]["trigger_skip"] = json!("trigger-mismatch");
         e.at(record)["steps"][1]["trigger_skip"] = json!("trigger-mismatch");
-        assert_eq!(e.verify().await.is_ok(), record == 11);
+        // A trigger can account for a skipped build, but the plan must still name the step.
+        let kind = if record == 11 { Build } else { Run };
+        assert_eq!(step(kind, false, &e.at(record)["steps"][1]), record == 11);
+        assert!(e.verify().await.is_err());
     }
 }
 
@@ -404,4 +422,31 @@ async fn the_pr_is_the_default_task_and_the_kit_checks_integer_fields() {
         e.at(11)["steps"][0]["wall_ms"] = json!(value);
         assert_eq!(e.verify().await.is_ok(), value == 1.0);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn agreeing_events_and_documents_cannot_drop_an_actual_step_or_change_the_test_recipe() {
+    let mut e = Example::gate();
+    e.verify().await.unwrap();
+    for (event, doc) in [(101, 11), (102, 12)] {
+        let mut e = Example::gate();
+        e.at(event)["body"]["steps"][0]["name"] = json!("something-else");
+        e.at(doc)["steps"][0]["name"] = json!("something-else");
+        assert!(
+            e.verify()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("unexpected step")
+        );
+    }
+    e.at(102)["body"]["recipe_rev"] = json!(1999);
+    e.at(12)["recipe_rev"] = json!(1999);
+    assert!(
+        e.verify()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("wrong release test recipe")
+    );
 }

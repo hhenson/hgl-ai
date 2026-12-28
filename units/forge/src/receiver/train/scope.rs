@@ -1,6 +1,6 @@
 //! Derive the unit gate from the destination and each link, independently
 //! of the list in the mark. No checkout, recipe or program from the push runs.
-use super::{Member, Pass, Train};
+use super::{Member, Pass, Train, plan};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
@@ -45,6 +45,7 @@ pub(super) trait Source {
     fn paths(&self, from: &str, to: &str) -> Result<Change>;
     fn inventory(&self, at: &str) -> Result<Names>;
     fn manifest(&self, at: &str, unit: &str, whole: bool) -> Result<Option<String>>;
+    fn file(&self, at: &str, path: &str) -> Result<String>;
     fn release(&self, at: &str) -> Result<String>;
 }
 
@@ -78,15 +79,18 @@ fn checked(text: &str, schema: &str) -> Result<Value> {
     Ok(value)
 }
 
+pub(super) fn destination(dir: &Path) -> Result<&str> {
+    // facts::bind checks this canonical directory against the destination
+    // repository ID under lock. Forge stores its name in lower case.
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_suffix(".git"))
+        .context("missing destination name")
+}
+
 impl Gate {
     pub(super) fn read(dir: &Path, file: &Path, digest: &str) -> Result<(String, Self)> {
-        // facts::bind checks this canonical directory against the destination
-        // repository ID under lock. Forge stores its name in lower case.
-        let name = dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| n.strip_suffix(".git"))
-            .context("missing destination name")?;
+        let name = destination(dir)?;
         let bytes = super::super::checked_settings(digest, file)?;
         let settings = checked(std::str::from_utf8(&bytes)?, "file.lander.landing.v1")?;
         let mut matches = settings["github"]["gate"]
@@ -214,7 +218,13 @@ impl Gate {
 
     /// Apply the single-change checks before taking the union. A later
     /// revert cannot erase a member or a platform it added.
-    pub(super) fn verify(&self, train: &Train, gate: &[Pass], src: &impl Source) -> Result<()> {
+    pub(super) fn verify(
+        &self,
+        train: &Train,
+        gate: &[Pass],
+        src: &impl Source,
+    ) -> Result<plan::Root> {
+        let mut root = plan::Root::read(src, train, gate)?;
         let mut required = BTreeSet::new();
         let mut parent = train.base.as_str();
         for m in &train.members {
@@ -226,6 +236,8 @@ impl Gate {
                 self.primary(&merged)? == primary,
                 "member changes unit on merge"
             );
+            root.observe(&branch.paths)?;
+            root.observe(&merged.paths)?;
             let mut targets = vec![primary];
             if primary == "kit" {
                 let expected: Names = self.units.keys().filter(|u| concrete(u)).cloned().collect();
@@ -267,7 +279,7 @@ impl Gate {
                     .all(|pass| required.remove(&(pass.unit.clone(), pass.platform.clone()))),
             "unit gate differs from the required targets"
         );
-        Ok(())
+        Ok(root)
     }
 }
 
