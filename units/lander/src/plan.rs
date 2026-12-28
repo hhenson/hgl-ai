@@ -306,7 +306,14 @@ impl Gate<'_> {
     }
 
     fn request(&self, main: &str, platform: &str, after: &str) -> Result<Draft> {
-        let digest = request_digest(self.ask, main, self.unit, platform, after, self.after);
+        let digest = request_digest(
+            (&self.ask.request, &self.ask.head),
+            main,
+            self.unit,
+            platform,
+            after,
+            self.after,
+        );
         let id = build_id_of(self.ask, &digest);
         let (os, arch) = platform.split_once('-').context("invalid platform")?;
         let arch = if arch == "arm64" { "aarch64" } else { arch };
@@ -718,8 +725,8 @@ pub(crate) fn owns_gate(
         && stated(body) == platform
 }
 
-fn request_digest(
-    ask: &LandAsk,
+pub(crate) fn request_digest(
+    (request, head): (&str, &str),
     main: &str,
     unit: &str,
     platform: &str,
@@ -727,8 +734,8 @@ fn request_digest(
     visit_after: u64,
 ) -> String {
     let key = [
-        ask.request.as_str(),
-        &ask.head,
+        request,
+        head,
         main,
         unit,
         platform,
@@ -862,7 +869,14 @@ async fn find_recorded_retry(
     let mut after = String::new();
     let mut walked = BTreeSet::new();
     for _ in 0..LEGACY_RETRY_CHAIN {
-        let digest = request_digest(ask, main, unit, platform, &after, visit_after);
+        let digest = request_digest(
+            (&ask.request, &ask.head),
+            main,
+            unit,
+            platform,
+            &after,
+            visit_after,
+        );
         let id = build_id_of(ask, &digest);
         if !walked.insert(id.clone()) {
             break;
@@ -942,7 +956,14 @@ pub(crate) async fn started_on(
     let mut after = String::new();
     let mut seen = BTreeSet::new();
     loop {
-        let digest = request_digest(ask, main, unit, platform, &after, visit_after);
+        let digest = request_digest(
+            (&ask.request, &ask.head),
+            main,
+            unit,
+            platform,
+            &after,
+            visit_after,
+        );
         let mut id = build_id_of(ask, &digest);
         if !seen.insert(id.clone()) {
             return Ok(false);
@@ -1766,7 +1787,14 @@ mod tests {
         let mut after = String::new();
         let mut digest = String::new();
         for _ in 0..=LEGACY_RETRY_CHAIN {
-            digest = request_digest(&ask, &main, "contracts", "linux-x86_64", &after, 0);
+            digest = request_digest(
+                (&ask.request, &ask.head),
+                &main,
+                "contracts",
+                "linux-x86_64",
+                &after,
+                0,
+            );
             after = build_id_of(&ask, &digest);
         }
         let build_id = after;

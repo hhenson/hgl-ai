@@ -150,16 +150,18 @@ impl Journal {
 
 impl TrainGate {
     pub(crate) fn check_jobs(&self, jobs: &TrainJobs) -> Result<()> {
-        let tag = crate::plan::request_tag(&self.request()?, self.after());
+        let request = self.request()?;
+        let tag = crate::plan::request_tag(&request, self.after());
         let prefix = format!("gate-{tag}-");
         let targets = self.targets()?;
+        if self.unit_train() {
+            return self.check_unit_jobs(jobs, &targets, &request, &prefix);
+        }
         ensure!(
             jobs.iter()
                 .all(|(id, job)| crate::builds::valid_id(&job.build)
-                    && job.unit.is_some() == self.unit_train()
-                    && targets
-                        .iter()
-                        .any(|t| t.unit == job.target().0 && t.platforms.contains(&job.platform))
+                    && job.unit.is_none()
+                    && self.platforms.contains(&job.platform)
                     && id.strip_prefix(&prefix).is_some_and(
                         |digest| digest.len() == 24 && digest.starts_with(&job.build[16..])
                     )),

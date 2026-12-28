@@ -13,6 +13,53 @@ impl TrainJob {
 }
 
 impl TrainGate {
+    /// Sends accumulate until the whole gate drains. Reconstruct each
+    /// pair's request chain, including every retry's predecessor, from
+    /// the union of surviving jobs. A gate tag alone covers all pairs.
+    pub(super) fn check_unit_jobs(
+        &self,
+        jobs: &TrainJobs,
+        targets: &[GateUnit],
+        request: &str,
+        prefix: &str,
+    ) -> Result<()> {
+        let base = &self.members[0].staged.main;
+        let head = &self.tip().merge;
+        let after = self.after();
+        let mut seen = BTreeSet::new();
+        for target in targets {
+            for platform in &target.platforms {
+                let mut previous = "";
+                loop {
+                    let digest = plan::request_digest(
+                        (request, head),
+                        base,
+                        &target.unit,
+                        platform,
+                        previous,
+                        after,
+                    );
+                    let id = format!("{prefix}{}", &digest[..24]);
+                    let Some(job) = jobs.get(&id) else { break };
+                    ensure!(
+                        seen.insert(id)
+                            && job.unit.as_ref() == Some(&target.unit)
+                            && job.platform == *platform
+                            && crate::builds::valid_id(&job.build)
+                            && job.build[16..] == digest[..6],
+                        "train job differs from its request"
+                    );
+                    previous = &job.build;
+                }
+            }
+        }
+        ensure!(
+            seen.len() == jobs.len(),
+            "unowned train job or missing predecessor"
+        );
+        Ok(())
+    }
+
     pub(crate) fn unit_train(&self) -> bool {
         self.platforms.is_empty()
     }

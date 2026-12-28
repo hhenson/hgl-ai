@@ -248,30 +248,75 @@ fn kit_and_unit_share_one_proof_but_only_the_unit_announces_a_deployment() -> Re
     Ok(())
 }
 
-#[test]
-fn a_job_belongs_to_its_pair_even_when_two_units_have_the_same_platform() -> Result<()> {
+#[tokio::test(start_paused = true)]
+async fn a_job_belongs_to_its_pair_even_when_two_units_have_the_same_platform() -> Result<()> {
     let mut kept = dispatch(false)?;
     let gate = kept.train_gate.as_ref().unwrap();
-    let tag = crate::plan::request_tag(&gate.request()?, gate.after());
-    let id = format!("gate-{tag}-ab0001000000000000000000");
+    let mut ask = kept.attempt.as_ref().unwrap().ask.clone();
+    ask.request = gate.request()?;
+    ask.head = gate.tip().merge.clone();
+    let mut staged = gate.tip().clone();
+    staged.main = gate.members[0].staged.main.clone();
+    staged.head = ask.head.clone();
+    let (memory, _) = MemoryHub::scripted();
+    let hub = memory.connect("lander");
+    let request = |asked| crate::plan::Gate {
+        ask: &ask,
+        staged: &staged,
+        unit: "bravo",
+        test_recipe: 1,
+        change: None,
+        originals: &[],
+        after: gate.after(),
+        asked,
+        past: None,
+        recorded: None,
+    };
+    let empty = crate::plan::Asked::new();
+    let platform = "linux-x86_64";
+    let crate::plan::State::Open(first) = request(&empty).state(&hub, platform).await? else {
+        panic!("missing first request");
+    };
+    let id = first.id.unwrap();
     let job = TrainJob {
         unit: Some("bravo".into()),
-        build: "20261222-120000-ab0001".into(),
-        platform: "linux-x86_64".into(),
+        build: first.body["id"].as_str().unwrap().to_string(),
+        platform: platform.into(),
         until: Time::UNIX_EPOCH,
     };
     let tip = &gate.tip().merge;
     let base = &gate.members[0].staged.main;
     let mut doc = json!({"asked":{"request":{
         "env":{"kind":"req.builder.run","sender":"lander","id":id},
-        "body":{"id":job.build,"unit":"bravo","repo":"demo","head":tip,"base":base,
-            "purpose":"gate","platform":"linux","arch":"x86_64"}
+        "body":first.body
     }}});
     let owns =
         |b: &Value| crate::plan::owns_gate(b, "demo", tip, base, job.target(), &job.build, &id);
     assert!(owns(&doc));
     doc["asked"]["request"]["body"]["unit"] = json!("alpha");
     assert!(!owns(&doc));
+    let mut asked = crate::plan::Asked::new();
+    asked.insert(
+        id.clone(),
+        (
+            ask.request.clone(),
+            crate::plan::Told::Late {
+                again: Time::UNIX_EPOCH,
+            },
+        ),
+    );
+    let crate::plan::State::Open(retry) = request(&asked).state(&hub, platform).await? else {
+        panic!("missing retry");
+    };
+    let second = retry.id.unwrap();
+    assert_ne!(id, second);
+    kept.train_jobs.insert(
+        second.clone(),
+        TrainJob {
+            build: retry.body["id"].as_str().unwrap().to_string(),
+            ..job.clone()
+        },
+    );
     kept.train_jobs.insert(id.clone(), job);
     let mut raw = kept.value()?;
     assert_eq!(Journal::restore("demo", &raw)?.train_jobs, kept.train_jobs);
@@ -280,6 +325,24 @@ fn a_job_belongs_to_its_pair_even_when_two_units_have_the_same_platform() -> Res
     assert!(repair_ownership(&raw).is_err());
     raw.as_object_mut().unwrap().remove("train_jobs");
     assert_eq!(repair_ownership(&raw)?.1, kept.train_jobs);
+    for key in [&id, &second] {
+        let mut damaged = raw.clone();
+        damaged["train_sent"]["train_jobs"][key]["unit"] = json!("alpha");
+        assert!(repair_ownership(&damaged).is_err(), "swapped {key}");
+    }
+    let mut gap = raw.clone();
+    gap["train_sent"]["train_jobs"]
+        .as_object_mut()
+        .unwrap()
+        .remove(&id);
+    assert!(repair_ownership(&gap).is_err());
+    let mut split = kept.value()?;
+    split["train_sent"]["train_jobs"]
+        .as_object_mut()
+        .unwrap()
+        .remove(&id);
+    split["train_jobs"].as_object_mut().unwrap().remove(&second);
+    assert_eq!(repair_ownership(&split)?.1, kept.train_jobs);
     raw["train_sent"]["train_jobs"][&id]["platform"] = json!("macos-arm64");
     assert!(repair_ownership(&raw).is_err());
     Ok(())
