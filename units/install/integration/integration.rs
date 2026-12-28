@@ -338,10 +338,21 @@ login)
     [ "$2" = --request ] && [ "$4" = --json ]
     grep -q '"account":"claude-b"' "$3" || exit 1
     echo '{}'
-    if [ -e "$HOME/cancel" ]; then exit 1; fi
+    if [ -e "$HOME/cancel" ]; then
+        cat "$HOME/cancel"
+        # With something said, stay until the input ends.
+        [ ! -s "$HOME/cancel" ] || cat >/dev/null
+        exit 1
+    fi
     if grep -q pasted "$3"; then
         read -r answer
-        [ "$answer" = correct ] || {{ echo secret-on-error >&2; exit 1; }}
+        case "$answer" in
+        correct) ;;
+        refused) echo '{{"error":"the account is locked","code":"refused"}}'; exit 1 ;;
+        refused-with-0) echo '{{"error":"the account is locked"}}'; exit 0 ;;
+        echoed-*) echo "{{\"error\":\"no such code: $answer\"}}"; exit 1 ;;
+        *) echo secret-on-error >&2; exit 1 ;;
+        esac
     fi
     echo '{}' ;;
 *) exit 1 ;;
@@ -1080,6 +1091,17 @@ fn login_is_private_before_registration_and_doctor_keeps_failing_checks() {
     let out = f.login("claude", "claude-b", "bad-paste\n");
     assert!(!out.status.success());
     assert!(!String::from_utf8_lossy(&out.stderr).contains("secret-on-error"));
+    // The adaptor's reason is shown, but not with a wrong exit or with the code in it.
+    for (code, said) in [
+        ("refused", "Error: login refused: the account is locked"),
+        ("refused-with-0", "Error: login refused"),
+        ("echoed-0f3a77", "Error: login refused"),
+    ] {
+        let out = f.login("claude", "claude-b", &format!("{code}\n"));
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(stderr.lines().last(), Some(said), "{code}");
+    }
     assert_eq!(fs::read(&f.file).unwrap(), before);
     assert!(bridge()["logins"].as_table().unwrap().is_empty());
     ok(&f.login("claude", "claude-b", "correct\n"));
@@ -1373,25 +1395,35 @@ fn cli_cap_tree_and_checks_receive_the_exact_caller_argv() {
 fn cancellation_during_paste_releases_the_install_lock() {
     let f = Fixture::new();
     f.adaptor("claude");
-    write(&f.home.join("cancel"), "yes");
-    let mut child = fixture_command(&f.home)
-        .args([
-            "install",
-            "login",
-            "claude-b",
-            "--runtime",
-            "claude",
-            "--user",
-            &f.user,
-        ])
-        .stdin(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let _hold = child.stdin.take().unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("cancelled"));
+    for (reason, said) in [
+        ("", "adaptor cancelled login"),
+        (
+            "{\"error\":\"the sign-in was not done in time\",\"code\":\"timed-out\"}\n",
+            "login refused: the sign-in was not done in time",
+        ),
+        // A part of a line, and no more of it.
+        ("{\"error\":\"the sign", "invalid adaptor output"),
+    ] {
+        write(&f.home.join("cancel"), reason);
+        let mut child = fixture_command(&f.home)
+            .args([
+                "install",
+                "login",
+                "claude-b",
+                "--runtime",
+                "claude",
+                "--user",
+                &f.user,
+            ])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _hold = child.stdin.take().unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(said));
+    }
     fs::remove_file(f.home.join("cancel")).unwrap();
     ok(&f.login("claude", "claude-b", "correct\n"));
 }
