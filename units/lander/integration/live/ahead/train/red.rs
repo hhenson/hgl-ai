@@ -962,20 +962,32 @@ async fn a_probe_does_not_leave_once_the_figure_is_zero() -> Result<()> {
 #[tokio::test]
 async fn a_saved_repeat_is_sent_beside_one_that_does_not_fit() -> Result<()> {
     let red: Rule = |_, unit| unit != "demo";
-    let mut play = stack_of(&UNITS, Work::NotRun, 1, red).await?;
+    let play = stack_of(&UNITS, Work::NotRun, 1, red).await?;
+    one_saved_and_one_due(play, |job| job.body["unit"] == "builder").await
+}
+
+#[tokio::test]
+async fn without_units_a_saved_repeat_is_sent_beside_one_that_does_not_fit() -> Result<()> {
+    let play = whole_stack_of(&FILES[..2], Work::NotRun, 1, |_, _| true).await?;
+    one_saved_and_one_due(play, |job| job.body["platform"] == "macos").await
+}
+
+/// `later`: whose end is told only once the repeat of the other one is saved.
+async fn one_saved_and_one_due(mut play: Play, later: fn(&Message) -> bool) -> Result<()> {
     let first = requests(&play.run);
-    let later = first.iter().find(|m| m.body["unit"] == "builder").unwrap();
+    let count = first.len();
+    let later = first.iter().find(|job| later(job)).unwrap();
     play.done.insert(later.env.id.clone());
     play.answer().await?;
     {
         let look = pin!(play.run.until(|_| false));
         let is_saved = |hub: &MemoryHub| {
             let jobs = &last_of(hub, KEY)["train_jobs"];
-            jobs.as_object().is_some_and(|jobs| jobs.len() == 4)
+            jobs.as_object().is_some_and(|jobs| jobs.len() == count + 1)
         };
         held_at(&play.run.hub, look, &format!("wrote:{KEY}"), is_saved).await;
     }
-    assert_eq!(requests(&play.run).len(), 3);
+    assert_eq!(requests(&play.run).len(), count);
     let saved = last_of(&play.run.hub, KEY)["train_jobs"].clone();
     play.done.remove(&later.env.id);
     play.answer().await?;
@@ -983,9 +995,8 @@ async fn a_saved_repeat_is_sent_beside_one_that_does_not_fit() -> Result<()> {
     let mut play = play.restarted().await?;
     assert!(!play.step(|_| false).await?);
     let sent = requests(&play.run);
-    assert_eq!(sent.len(), 4);
-    assert_eq!(sent[3].body["unit"], "next");
-    assert!(saved.as_object().unwrap().contains_key(&sent[3].env.id));
+    assert_eq!(sent.len(), count + 1);
+    assert!(saved.as_object().unwrap().contains_key(&sent[count].env.id));
     let under_way = |hub: &MemoryHub| holds(hub, 34, "waiting for the work under way: 1 extra");
     play.run.until(under_way).await?;
     let said = health(&play.run.fleet).await?;
@@ -993,7 +1004,35 @@ async fn a_saved_repeat_is_sent_beside_one_that_does_not_fit() -> Result<()> {
 
     let waits = |hub: &MemoryHub| holds(hub, 34, "waits for a person: 1 extra builds");
     assert!(play.step(waits).await?);
-    assert_eq!(requests(&play.run).len(), 4);
+    assert_eq!(requests(&play.run).len(), count + 1);
+    assert!(play.back().is_empty());
+    play.stop().await
+}
+
+/// An earlier lander saved the search and no count, and ended before its first probe. That
+/// probe is extra like any other, so it is the last one here.
+#[tokio::test]
+async fn a_search_that_an_earlier_lander_began_costs_from_its_first_probe() -> Result<()> {
+    let red: Rule = |prs, _| prs.contains(&37);
+    let mut play = whole_stack_of(&FILES[..4], Work::TestsFail, 1, red).await?;
+    play.answer().await?;
+    {
+        let look = pin!(play.run.until(|_| false));
+        let begun = |hub: &MemoryHub| last_of(hub, KEY)["train_gate"]["search"].is_object();
+        held_at(&play.run.hub, look, &format!("wrote:{KEY}"), begun).await;
+    }
+    let count = requests(&play.run).len();
+    edit(&play.run.fleet, |raw| {
+        assert!(raw["train_jobs"].as_object().unwrap().is_empty());
+        raw.as_object_mut().unwrap().remove("train_red").unwrap();
+    })
+    .await?;
+    let mut play = play.restarted().await?;
+    assert!(!play.step(|_| false).await?);
+    assert_eq!(requests(&play.run).len(), count + 1);
+    let waits = |hub: &MemoryHub| holds(hub, 34, "waits for a person: 1 extra builds");
+    assert!(play.step(waits).await?);
+    assert_eq!(requests(&play.run).len(), count + 1);
     assert!(play.back().is_empty());
     play.stop().await
 }
