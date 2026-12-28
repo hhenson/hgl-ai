@@ -151,7 +151,7 @@ impl Journal {
 impl TrainGate {
     pub(crate) fn check_jobs(&self, jobs: &TrainJobs) -> Result<()> {
         let request = self.request()?;
-        let tag = crate::plan::request_tag(&request, self.after());
+        let tag = crate::plan::request_tag(&request, self.after(), None);
         let prefix = format!("gate-{tag}-");
         let targets = self.targets()?;
         if self.unit_train() {
@@ -601,11 +601,11 @@ impl Record {
     }
 }
 
-/// The pass is for the ordered membership and the exact proposed tip.
+/// The passes are for the ordered membership and the exact proposed tip: one for each
+/// unit and platform of the gate, in its order.
 pub(crate) struct TrainWork {
     pub gate: TrainGate,
-    pub unit: GateUnit,
-    pub passes: Vec<crate::builds::DispatchPass>,
+    pub passes: Vec<DispatchPass>,
 }
 
 pub(crate) struct MemberCheck<'a> {
@@ -704,10 +704,10 @@ impl Journal {
             work.gate.search.is_none()
                 && checks.len() == members.len()
                 && self.train_gate() == Some(&work.gate)
-                && self.train().starts_with(members)
-                && work.unit.platforms == work.gate.platforms,
+                && self.train().starts_with(members),
             "train changed before dispatch"
         );
+        let proofs = work.proofs()?;
         self.unspent(tip, &mark, &primary)?;
         let mut kept = self.kept.clone();
         let active = kept.queue.begin(last.ask)?;
@@ -742,7 +742,10 @@ impl Journal {
                 .await?;
             observations.push(decision.before(hub.as_ref()).await?);
             reviewed.push(Reviewed {
-                unit: None,
+                unit: match work.gate.unit_train() {
+                    true => Some(decision.changed()?.clone()),
+                    false => None,
+                },
                 ask: check.ask.clone(),
                 staged: staged.clone(),
                 review: decision.review.clone(),
@@ -769,8 +772,9 @@ impl Journal {
         }
         let nonce = hub::new_id();
         let final_review = reviewed.pop().context("missing final review")?;
-        let (train, message) = if reviewed.is_empty() {
-            // A one-member train still uses the single-landing contract.
+        let gate = work.gate.unit_train().then(|| units::mark_rows(&proofs));
+        let (train, message) = if reviewed.is_empty() && gate.is_none() {
+            // One member of a repository-only train uses the single-landing contract.
             let entry = entries.pop().context("missing member")?;
             let land = Land {
                 pr: tip.pr,
@@ -783,7 +787,7 @@ impl Journal {
             (None, Attempt::new(&primary, &nonce, Some(land)).message()?)
         } else {
             let attempt = attempt::Train {
-                v: 2,
+                v: if gate.is_some() { 4 } else { 2 },
                 receiver: primary.clone(),
                 nonce: nonce.clone(),
                 land: attempt::Batch {
@@ -792,7 +796,7 @@ impl Journal {
                     tip: tip.merge.clone(),
                     tree: tip.tree.clone(),
                     members: entries,
-                    gate: None,
+                    gate,
                     evidence: combined(evidence)?,
                 },
             };
@@ -815,8 +819,8 @@ impl Journal {
             review: final_review.review,
             read: final_review.read,
             train,
-            unit: work.unit.clone(),
-            proofs: decisions.last().context("missing pass")?.proofs(),
+            unit: decisions.last().context("missing pass")?.changed()?.clone(),
+            proofs,
             over: None,
             state: State::Dispatched,
         };

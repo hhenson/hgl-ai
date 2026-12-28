@@ -1425,6 +1425,8 @@ impl Sorter<'_> {
         // Without its row the gate is asked for again.
         let sound = |gate: &AskedOn| crate::git::full_head(&gate.main);
         kept.gates = last_of_each(rows(raw, "gates", sound, dropped), dropped);
+        // Without its row a new head cannot stop a build that is not recorded yet.
+        kept.sent = rows(raw, "sent", SentGate::is_sound, dropped);
         kept.train = rows(
             raw,
             "train",

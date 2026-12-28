@@ -108,6 +108,11 @@ impl Accepted {
         self.seq
     }
 
+    /// The life of the task that this ask names. `None`: the first, or not known to its sender.
+    fn life(&self) -> Option<u64> {
+        self.body["life"].as_u64()
+    }
+
     fn entry(&self, id: &str) -> String {
         self.joined.clone().unwrap_or_else(|| id.into())
     }
@@ -281,6 +286,11 @@ fn check_land(fixed: &Value, body: &Value) -> Result<()> {
     ensure!(
         crate::schema::accepts("req.lander.land.v1", body),
         "invalid Land body"
+    );
+    ensure!(
+        body.get("life")
+            .is_none_or(|life| life.as_u64().is_some_and(|n| n > 0)),
+        "invalid task life"
     );
     Ok(())
 }
@@ -681,11 +691,13 @@ impl Queue {
     /// Take out requests that no open entry needs, the `most` oldest. One stays
     /// until it is in the `saved` queue: before that it was not taken. The one at
     /// `through` stays too, so that a restart can check the position, and the one
-    /// that has the owner's word for an open entry ([Self::word]).
+    /// that has the owner's word for an open entry ([Self::word]) or its life ([Self::life]).
     pub(crate) fn compact(&mut self, saved: &Queue, most: usize) -> BTreeMap<String, Accepted> {
         let mut open: BTreeSet<_> = self.asks.iter().map(|a| &a.request).collect();
         let words = self.asks.iter().filter_map(|a| self.worded(&a.request));
         open.extend(words.map(|(id, _)| id));
+        let lives = self.asks.iter().filter_map(|a| self.lived(&a.request));
+        open.extend(lives.map(|(id, _)| id));
         let spent = self
             .accepted
             .iter()
@@ -726,6 +738,19 @@ impl Queue {
             Some(thread) => format!("{sender}, thread {thread}"),
             None => sender.into(),
         })
+    }
+
+    /// The request of this entry that names the greatest life, its own or one that joined it.
+    fn lived(&self, entry: &str) -> Option<(&String, &Accepted)> {
+        let all = self.accepted.iter();
+        all.filter(|(id, a)| a.life().is_some() && a.entry(id) == entry)
+            .max_by_key(|(_, a)| (a.life(), a.seq))
+    }
+
+    /// The life of the task that the gates of this entry name (hgl-ai#5194). An ask that names
+    /// none or an older one takes nothing back.
+    pub fn life(&self, entry: &str) -> Option<u64> {
+        self.lived(entry)?.1.life()
     }
 
     /// The entry whose push is not settled yet.
@@ -912,5 +937,69 @@ impl Queue {
 
     pub fn pending(&self, now: Time, overdue: u32) -> Vec<PendingLandAsk> {
         pending(self.asks.clone(), now, overdue)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_kit::Place;
+
+    fn ask(seq: u64, id: &str, pr: u64, life: Option<u64>) -> Message {
+        let mut m = Message::decode(
+            include_bytes!(
+                "../../../contracts/lander/req.lander.land.v1.examples/ok/reopened-task.json"
+            ),
+            Place::new(hub::memory::REQUESTS, seq),
+        )
+        .unwrap();
+        m.env.id = id.into();
+        let about = m.env.about.as_mut().unwrap();
+        (about.pr, about.issue) = (Some(pr), Some(pr + 100));
+        m.body = match life {
+            Some(life) => json!({"life":life}),
+            None => json!({}),
+        };
+        m
+    }
+
+    /// hgl-ai#5194: absent, then 57, then 42.
+    #[test]
+    fn an_entry_keeps_the_greatest_life_through_compaction_restore_and_renewal() -> Result<()> {
+        let intake = Time::UNIX_EPOCH;
+        let mut queue = Queue::new("demo")?;
+        for (seq, id, life, kept) in [
+            (1, "own", None, None),
+            (2, "later", Some(57), Some(57)),
+            (3, "older", Some(42), Some(57)),
+            (4, "none", None, Some(57)),
+        ] {
+            queue.apply(&ask(seq, id, 1, life), intake)?;
+            assert_eq!(queue.life("own"), kept, "{id}");
+        }
+        assert_eq!(queue.asks().len(), 1);
+        // The queue moves on, so that no request stays for its place alone.
+        queue.apply(&ask(5, "other", 2, Some(3)), intake)?;
+        let saved = queue.clone();
+        let spent = queue.compact(&saved, 32);
+        assert_eq!(spent.keys().collect::<Vec<_>>(), ["none", "older"]);
+        assert_eq!(queue.life("own"), Some(57));
+        assert_eq!(queue.life("other"), Some(3));
+
+        let mut value = json!(queue);
+        let restored = Queue::restore("demo", &value)?;
+        assert_eq!(restored, queue);
+        assert_eq!(restored.life("own"), Some(57));
+        // The public queue does not name it.
+        assert!(!queue.document().to_string().contains("life"));
+
+        let read = Readable::of("demo", &value);
+        assert!(read.dropped.is_empty(), "{:?}", read.dropped);
+        let renewed = Queue::of("demo", read.asks, read.accepted, None);
+        assert_eq!(renewed.life("own"), Some(57));
+
+        value["accepted"]["later"]["body"]["life"] = json!(0);
+        assert!(Queue::restore("demo", &value).is_err());
+        Ok(())
     }
 }

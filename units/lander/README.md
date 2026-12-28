@@ -54,7 +54,13 @@ One loop for each repository of the landing settings, beside the kit's service:
    gates are saved before the next segment and recovered from recorded builds after a stop. The
    request ID follows from the ask, head, visit to that head, `main`, unit,
    platform and any replaced build, so a restart repeats the request instead
-   of adding one. Work is replaced when its own record or that of the work it
+   of adding one. Where an ask of the entry names a `life` of the task, the greatest is in the
+   body of each new request and in both IDs (#5194). A pass counts whatever life it was asked
+   for in, and a failure also stops the work asked for before a later life was named. A wide
+   gate that began in an earlier life has begun: it keeps its order, also after a restart, and
+   `wide.hours` does not hold the later one. A restart finds the retry that the builder took
+   by its record, for each target, and repeats that request.
+   Work is replaced when its own record or that of the work it
    reuses says so. The entry and the lease are checked again before a request. A standing pass
    at the same head is used again, on the same `main` or on a later one
    [where it still counts](#gates-ahead). A failed gate ends the ask while its `main`
@@ -85,7 +91,11 @@ One loop for each repository of the landing settings, beside the kit's service:
    even with `gate.stop_on_failure = false`. The lander saves the first
    reason in `doc.lander.cancel.<build>` before sending `req.builder.cancel`
    and `req.tester.cancel` to the hosts with pending work. A late pass
-   cannot start tests. Manual retries and committed results stand.
+   cannot start tests. That holds too for a build that the builder is still admitting: `sent` in
+   `doc.lander.dispatch` has the ID of each gate build from before its request leaves, also once
+   its ask has left, and each without a record is stopped before the new visit is saved (#5798).
+   A failure stops such builds of its own entry, visit and, on asks ahead, base in the same way.
+   Manual retries and committed results stand.
 5. **Land.** Have the forge read the risk again (below), check the evidence,
    save the attempt, check again, push `main`
    and the mark together, publish `evt.lander.landed`, clear the entry, delete
@@ -117,7 +127,7 @@ request, the older joins it, or is refused where it names another head or task.
 
 `doc.lander.dispatch.<repo>` holds the open asks. A request that no open entry needs
 moves to `doc.lander.spent.<repo>.<id>`: its place, its intake time, the entry that took
-it and a digest. `doc.lander.place.<repo>.<seq>` has the ID that came from a REQ place, and
+it and a digest. The one with the greatest `life` of an open entry stays. `doc.lander.place.<repo>.<seq>` has the ID that came from a REQ place, and
 `doc.lander.newest.<repo>.<pr>` the newest one of a pull request. The fence of a dropped
 head moves to `doc.lander.fence.<repo>.<pr>.<task>.<head>`, and what an override dropped or set
 aside to `doc.lander.dropped.<repo>.<override id>`. A landing marks the fences of its pull
@@ -687,6 +697,7 @@ Several asks have their gates at once, and landings stay one at a time (#4751, `
   one platform is not taken and no work runs on another. So more than the figure
   can be under way for a time once a builder is back. A gate runs once the builder has its
   record: a lost reply or a lower `gates_ahead` costs it no place.
+  An ask that waits for one late platform keeps its order while work runs on another (#5795).
 - **Which asks:** those that lack only their gate, in queue order. One with its pass takes no
   place.
 
@@ -712,9 +723,12 @@ chosen gate (not in a `repository`-only repository, which has no separate units)
 
 ### Shared trains (#6010)
 
-Off by default. Only a repository with the sole gate target `repository`
-can opt in. Roll Forge's v2 receiver, Tree on every builder, Rules,
-Coordinator and all Lander recovery readers before enabling the writer.
+Off by default. A repository with the sole gate target `repository` lands
+its trains by v2 marks, one with units by v4 marks. Roll Forge's receiver
+of that version, Tree on every builder, Rules, Coordinator and all Lander
+recovery readers before enabling the writer. For units also list the
+repository in Forge's `[receiver].unit_train_repositories`, in the same
+drained change: Forge refuses the marks of the other kind.
 Keep the newer readers through rollback. Before setting or reverting
 `train_main`, follow [the Rules procedure](../rules/README.md#switch-the-train-review-base).
 
@@ -748,8 +762,8 @@ Keep the newer readers through rollback. Before setting or reverting
    Remove the project from the list before restoring `batch = 1` for
    individual gates. These figures apply across repositories.
 
-Live multi-unit gates, local quick checks and a train override accepting
-an external pass or waiver remain separate work. Never substitute
+Local quick checks and a train override accepting an external pass or
+waiver remain separate work. Never substitute
 individual `override merge` pushes for one verified train.
 
 The dispatch journal records
@@ -797,28 +811,48 @@ member again and checks the revisions behind the shared build and tests.
 For two or more members, one v2 mark binds the earliest bound per hub
 subject and each member's Forge answer. A single push advances the mark
 and moves main from the published base to the tip. One member uses v1.
+With units it is a v4 mark, also for one member, and names the build and
+the verdict of each unit and platform of the gate. Each member proves its
+own targets by that shared gate.
 
-For a repository with units, `preview_unit_plan` forms the gate. It
-sends no gate request and lands no train. As a whole look it can move
-the mark and the ahead fence, save the journal and publish statuses, so
-run it against isolated peers only. The branch and first-parent changes must agree
+In a repository with units the branch and first-parent changes must agree
 on the target. The kit adds the inventory of that merge. Each active
 member's status shows the ordered union. Later admissions keep their own
 targets and wait for the next gate.
 
-Each pair gets a full request at the tip against published main. Read
+Each pair gets one full request at the tip against published main, sent,
+saved and retried like those of `repository`. Read
 the kit and contracts test plans on published main and other tests at
 the tip. If the gate includes the root, both changes of every member
 must select the same trigger as the comparison with published main.
 Split before a mismatch or a root recipe edit. A root recipe edit
 rides alone.
 
+A pair passes by one build and one release verdict of the services
+themselves, which answer a request that the saved gate sent, a retry
+included. Every record behind them has to be a full gate of the same
+final PR, published main, tip and tree. That includes the producers of
+reused work, which have to state the same inputs. Ready work, a prefix's
+gate and a replaced producer do not count, even with the same tree. A
+unit has one build recipe on all its platforms, and no event or record
+proves two pairs. Forge refuses the same at the push. Line 5 says why a
+pass does not count.
+
+A unit that failed or was not run narrows nothing. Line 5 of every member
+names it with its platform and work ID, nothing more is sent, and the train
+keeps its place until a member is dropped. The rest then gets a new gate.
+
+`preview_unit_plan` and `preview_unit_proof` show the plan and the event
+places. They send no gate request and land no train. As whole looks they
+can move the mark and the ahead fence, save the journal and publish
+statuses, so run them against isolated peers only.
+
 Recovery also reads accepted v4 rules trains, including a train of one
 (#6506). Check the gate pairs and event places against the mark's bounds.
 When renewing from Git, use each merge's own first-parent changes and
 the platforms in the accepted gate. A wide proof alone announces no
 change to a unit. A v4 member always carries the remaining suffix when
-there are later members. Dispatch still writes v1 and v2.
+there are later members.
 
 The v4 dispatch journal pins each member's targets, starting with the
 changed unit. Keep the first occurrence of each unit and require identical

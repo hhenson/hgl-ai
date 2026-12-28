@@ -4,17 +4,6 @@ use serde_json::json;
 
 mod repository;
 
-macro_rules! fixture {
-    ($path:literal) => {
-        serde_json::from_str::<Value>(include_str!(concat!(
-            "../../../../contracts/",
-            $path,
-            ".json"
-        )))
-        .unwrap()
-    };
-}
-
 /// The contract's row of a step that the landed recipe leaves out, as step `name`.
 fn left_out(name: &str) -> Value {
     let build =
@@ -257,6 +246,7 @@ async fn the_gate_passes_with_the_replacement_build_and_test() -> Result<()> {
     };
     let mut gate = plan::Gate {
         ask: &ask,
+        life: None,
         staged: &staged,
         unit: g.unit,
         test_recipe: 7,
