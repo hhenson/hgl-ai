@@ -210,7 +210,7 @@ async fn the_service_refuses_a_ready_that_names_a_checkout() {
     let service = a.serve().await;
     let bridge = memory.connect("bridge.host-a");
     for (id, tree, state) in [
-        (SECOND, json!(format!("{LINUX}=demo=72")), "refused"),
+        (SECOND, json!(format!("{LINUX}=demo=12=test")), "refused"),
         (THIRD, Value::Null, "accepted"),
     ] {
         let mut ask = ready(id);
