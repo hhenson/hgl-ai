@@ -86,6 +86,7 @@ the message of what a wait ended names the value. All are durations but
 | `record_bytes` | `24576` | 1024 to 1048576 | the bytes that `hgl-ai record` prints at most of a file |
 | `record_answer` | `60s` | 5 s to 10 min | for the forge to give `hgl-ai record` its file |
 | `ask_words` | `150` | 10 to 2000 | the words that a question to the owner (`hgl-ai ask`) has at most |
+| `merge_lost_lines` | `20` | 0 to 9223372036854775807 | unexpected main lines a merge can remove from one file at Ready |
 
 A journal beside the checkout records the writer and starting head before
 launch. The bridge supplies the end envelope ID in `owed.turn` to finish an
@@ -327,7 +328,9 @@ the branch's pre-merge deletions, the role refuses Ready. It reports the path,
 count, and first lost line on main. To confirm a deletion, put the line shown in
 the refusal in the Ready body with a reason:
 `Intentional merge deletion MERGE "PATH": REASON`. Use one line per file and
-merge. The statement goes to the reviewer with the Ready.
+merge. The statement goes to the reviewer with the Ready. A pin turn that
+finds excess loss reports the pushed head to the controller so an implementor
+can inspect it and submit Ready.
 
 The role reads `platforms` of `units/UNIT/unit.toml` as data and runs
 nothing of a recipe. `--platform` limits the list to one OS. Of what is

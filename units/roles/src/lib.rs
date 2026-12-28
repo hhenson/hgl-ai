@@ -15,6 +15,7 @@ mod distil;
 mod endpoint;
 mod escalate;
 mod git;
+mod git_patch;
 pub mod health;
 #[cfg(test)]
 #[path = "../tests/support/inputs.rs"]

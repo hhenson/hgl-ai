@@ -768,17 +768,10 @@ fn added_lines(diff: &str) -> (Vec<(usize, u64, &str)>, usize) {
         }
         if l.starts_with("diff --git ") {
             section = Some(section.map_or(0, |i| i + 1));
-        } else if let Some(h) = l.strip_prefix("@@ ") {
-            // `@@ -a[,b] +c[,d] @@`
-            let mut parts = h.split(' ');
-            let count = |s: Option<&str>, sign: char| -> (u64, u64) {
-                let s = s.and_then(|s| s.strip_prefix(sign)).unwrap_or("0");
-                let (start, n) = s.split_once(',').unwrap_or((s, "1"));
-                (start.parse().unwrap_or(0), n.parse().unwrap_or(0))
-            };
-            let (_, o) = count(parts.next(), '-');
-            let (start, n) = count(parts.next(), '+');
-            (old_left, new_left, line) = (o, n, start);
+        } else if l.starts_with("@@ ")
+            && let Ok(hunk) = crate::git_patch::hunk(l.as_bytes())
+        {
+            (old_left, new_left, line) = (hunk.old_len, hunk.new_len, hunk.new);
         }
     }
     (out, section.map_or(0, |i| i + 1))

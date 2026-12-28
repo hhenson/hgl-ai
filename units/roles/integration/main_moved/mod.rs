@@ -827,21 +827,7 @@ fn ready_refuses_a_merge_that_lost_the_tail_of_a_page() {
     f.at(&["fetch", "-q", "origin", "main"]);
     let cut = main_text.lines().take(159).collect::<Vec<_>>().join("\n") + "\n";
     fs::write(f.src.join(path), cut).unwrap();
-    f.at(&["add", "--", path]);
-    let tree = f.at(&["write-tree"]);
-    let merge = f.at(&[
-        "commit-tree",
-        tree.trim(),
-        "-p",
-        &branch,
-        "-p",
-        &main,
-        "-m",
-        "merge main",
-    ]);
-    let merge = merge.trim();
-    f.at(&["reset", "--hard", merge]);
-    f.at(&["push", "-q", "origin", "q12-fix"]);
+    let merge = push_resolution(&f, &branch, &main);
 
     f.model(READY);
     let refused = f.turn(&assign());
@@ -866,5 +852,152 @@ fn ready_refuses_a_merge_that_lost_the_tail_of_a_page() {
             .as_str()
             .unwrap()
             .contains(&declaration)
+    );
+}
+
+/// Install a resolution tree with the same parents a real merge would have.
+fn push_resolution(f: &Fixture, branch: &str, main: &str) -> String {
+    let merge = resolution_commit(f, branch, main);
+    f.at(&["reset", "--hard", &merge]);
+    f.at(&["push", "-q", "origin", "q12-fix"]);
+    merge
+}
+
+fn resolution_commit(f: &Fixture, first: &str, second: &str) -> String {
+    f.at(&["add", "--all"]);
+    let tree = f.at(&["write-tree"]);
+    f.at(&[
+        "commit-tree",
+        tree.trim(),
+        "-p",
+        first,
+        "-p",
+        second,
+        "-m",
+        "merge",
+    ])
+    .trim()
+    .to_owned()
+}
+
+#[test]
+fn ready_counts_text_lost_to_a_binary_resolution() {
+    let f = Fixture::new();
+    let tail: String = (2..=30).map(|n| format!("Page line {n:03}\n")).collect();
+    f.shared(&[("page", &format!("Base title\n{tail}"))]);
+    f.commit_files(&[("page", &format!("Branch title\n{tail}"))]);
+    let branch = f.head();
+    let main = f.land(&[("page", &format!("Main title\n{tail}"))]);
+    f.at(&["fetch", "-q", "origin", "main"]);
+    fs::write(f.src.join("page"), b"\0binary replacement").unwrap();
+    push_resolution(&f, &branch, &main);
+    f.model(READY);
+    let refused = f.turn(&assign());
+    assert!(find(&refused, "req.builder.run").is_none(), "{refused}");
+    let why = refused["failure"]["why"].as_str().unwrap();
+    assert!(
+        why.contains("lost 30 lines") && why.contains("first lost main line 1"),
+        "{why}"
+    );
+}
+
+#[test]
+fn ready_counts_extra_loss_after_a_branch_renames_and_shortens_a_file() {
+    let f = Fixture::new();
+    let lines = |last| {
+        (2..=last)
+            .map(|n| format!("Page line {n:03}\n"))
+            .collect::<String>()
+    };
+    f.shared(&[("page", &format!("Base title\n{}", lines(200)))]);
+    fs::remove_file(f.src.join("page")).unwrap();
+    f.commit_files(&[("moved", &format!("Base title\n{}", lines(80)))]);
+    let branch = f.head();
+    let main = f.land(&[("page", &format!("Main title\n{}", lines(200)))]);
+    f.at(&["fetch", "-q", "origin", "main"]);
+    fs::write(f.src.join("moved"), format!("Main title\n{}", lines(40))).unwrap();
+    push_resolution(&f, &branch, &main);
+    f.model(READY);
+    let refused = f.turn(&assign());
+    assert!(find(&refused, "req.builder.run").is_none(), "{refused}");
+    let why = refused["failure"]["why"].as_str().unwrap();
+    assert!(
+        why.contains("lost 40 lines") && why.contains("first lost main line 41"),
+        "{why}"
+    );
+}
+
+#[test]
+fn ready_credits_deletion_against_the_combined_merge_base() {
+    let f = Fixture::new();
+    f.shared(&[("page", "Title\n"), ("other", "before\n")]);
+    let root = f.head();
+    let block: String = (1..=30).map(|n| format!("Page line {n:03}\n")).collect();
+    f.commit_files(&[("page", &format!("Title\n{block}"))]);
+    let left = f.head();
+    f.at(&["reset", "--hard", &root]);
+    f.commit_files(&[("other", "after\n")]);
+    let right = f.head();
+
+    f.commit_files(&[("page", "Branch title\n")]);
+    let branch = resolution_commit(&f, &left, &right);
+    f.commit_files(&[("page", &format!("Title\n{block}"))]);
+    let main = resolution_commit(&f, &right, &left);
+    f.at(&["push", "-q", "origin", &format!("{main}:main")]);
+    f.at(&["reset", "--hard", &branch]);
+    fs::write(f.src.join("page"), "Branch title\n").unwrap();
+    push_resolution(&f, &branch, &main);
+
+    f.model(READY);
+    let result = f.turn(&assign());
+    assert!(find(&result, "req.builder.run").is_some(), "{result}");
+}
+
+#[test]
+fn a_topic_landed_off_the_mainline_does_not_reclassify_a_task_merge() {
+    let f = Fixture::new();
+    let tail: String = (2..=30).map(|n| format!("Page line {n:03}\n")).collect();
+    f.shared(&[("page", &format!("Base title\n{tail}"))]);
+    let root = f.head();
+    f.commit_files(&[("page", &format!("Topic title\n{tail}"))]);
+    let topic = f.head();
+    let landed = resolution_commit(&f, &root, &topic);
+    f.at(&["push", "-q", "origin", &format!("{landed}:main")]);
+
+    f.at(&["reset", "--hard", &root]);
+    f.commit_files(&[("page", &format!("Branch title\n{tail}"))]);
+    let branch = f.head();
+    fs::write(f.src.join("page"), "Branch title\n").unwrap();
+    push_resolution(&f, &branch, &topic);
+    // Keep the historical topic merge as the head under examination.
+    f.settings("[roles]\nmerge_main = false\n");
+    f.model(READY);
+    let result = f.set_turn(&assign());
+    assert!(find(&result, "req.builder.run").is_some(), "{result}");
+}
+
+#[test]
+fn a_pin_with_merge_loss_reports_the_pushed_head_for_an_implementor() {
+    let f = Fixture::pinned();
+    let tail: String = (2..=30).map(|n| format!("Page line {n:03}\n")).collect();
+    f.shared(&[("page", &format!("Base title\n{tail}"))]);
+    f.commit_files(&[("page", &format!("Branch title\n{tail}"))]);
+    let branch = f.head();
+    let main = f.land(&[("page", &format!("Main title\n{tail}"))]);
+    f.at(&["fetch", "-q", "origin", "main"]);
+    fs::write(f.src.join("page"), "Main title\n").unwrap();
+    push_resolution(&f, &branch, &main);
+
+    let result = f.turn(&super::pin::pin());
+    assert_eq!(result["outcome"], "blocked", "{result}");
+    assert_eq!(result["round_end"]["pushed"], true, "{result}");
+    assert!(find(&result, "evt.roles.ready").is_none(), "{result}");
+    let blocked = find(&result, "evt.roles.blocked").unwrap();
+    assert_eq!(blocked["about"]["head"], result["round_end"]["head"]);
+    assert!(
+        blocked["body"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Assign an implementor")
     );
 }

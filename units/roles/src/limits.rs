@@ -208,7 +208,7 @@ pub const MERGE_LOST_LINES: Count = Count {
     name: "merge_lost_lines",
     default: 20,
     least: 0,
-    most: u64::MAX,
+    most: i64::MAX as u64,
 };
 const COUNTS: [&Count; 11] = [
     &BUNDLE_LEAST,

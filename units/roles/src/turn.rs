@@ -495,18 +495,20 @@ impl Checkout {
     }
     /// The Ready of a pin updater at `head`, its round end. None: main has all of the branch,
     /// so the pins are there and a pull request would be empty (hgl-ai#3081).
-    async fn pin_ready(&self, j: &Job, head: &str) -> Result<Option<Value>, String> {
-        self.trees.check_pins(&self.file, head).await?;
-        let beyond = self.trees.beyond_main(head).await;
-        if !beyond.map_err(|e| e.to_string())? {
+    async fn pin_ready(&self, j: &Job, head: &str) -> Result<Option<Value>> {
+        self.trees
+            .check_pins(&self.file, head)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        if !self.trees.beyond_main(head).await? {
             return Ok(None);
         }
-        self.trees
-            .check_merge_loss(head, "")
-            .await
-            .map_err(|e| e.to_string())?;
-        let branch = self.file.branch.as_deref();
-        let branch = branch.ok_or("the task has no branch")?;
+        self.trees.check_merge_loss(head, "").await?;
+        let branch = self
+            .file
+            .branch
+            .as_deref()
+            .context("the task has no branch")?;
         Ok(Some(note_send::pin_ready(j, branch, head)))
     }
     /// `prepared.checkpoint`: the owed round end, with the handoff of the turn that owed it.
@@ -1345,6 +1347,21 @@ async fn pin_turn(
         match ready {
             Ok(Some(ready)) => result["messages"] = json!([ready]),
             Ok(None) => {}
+            Err(why) if why.is::<crate::merge_loss::Loss>() => {
+                // A pin turn has no author. Park the request and give the controller
+                // the information needed to hand the pushed head to an implementor.
+                let mut about = j.task();
+                about["head"] = end["head"].clone();
+                let text = format!(
+                    "[{}] Pins pushed and Ready blocked. Assign an implementor to inspect the merge and submit Ready with an explanation if the deletion is intended. {}",
+                    j.role,
+                    single_line(&why.to_string(), 1024)
+                );
+                result["outcome"] = "blocked".into();
+                result["messages"] = json!([{
+                    "kind": "evt.roles.blocked", "about": about, "body": {"text": text}
+                }]);
+            }
             // The request of a failed turn comes again, and its replay sends the Ready.
             Err(why) => {
                 let why = format!("the pins are pushed, and no Ready was sent: {why}");

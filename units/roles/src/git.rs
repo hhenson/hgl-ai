@@ -391,15 +391,31 @@ impl TreeGit {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        Ok(Out::from(
+            self.stoppable_output(cwd, args, self.answer, None).await?,
+        ))
+    }
+
+    /// Preserve Git's exit status and byte output for commands with meaningful nonzero exits.
+    pub(crate) async fn stoppable_output<I, S>(
+        &self,
+        cwd: &Path,
+        args: I,
+        wait: Option<&Wait>,
+        most: Option<u64>,
+    ) -> Result<std::process::Output>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let (args, vars) = self.args_env(cwd, args, &[])?;
         let vars: Vec<_> = vars
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_os_str()))
             .collect();
-        let out = self
-            .git
-            .stoppable_env(cwd, &args, &vars, &self.stop, self.answer, None);
-        Ok(Out::from(out.await?))
+        self.git
+            .stoppable_env(cwd, &args, &vars, &self.stop, wait, most)
+            .await
     }
 
     /// [`TreeGit::run_bytes_env`] for a local command that a controller's end stops.
@@ -422,15 +438,8 @@ impl TreeGit {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let (args, vars) = self.args_env(cwd, args, &[])?;
-        let vars: Vec<_> = vars
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_os_str()))
-            .collect();
-        let out = self
-            .git
-            .stoppable_env(cwd, &args, &vars, &self.stop, None, most);
-        let out = out.await?;
+        let args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
+        let out = self.stoppable_output(cwd, &args, None, most).await?;
         // Git fails where nobody reads on.
         let full = most.is_some_and(|most| out.stdout.len() as u64 >= most);
         if full || out.status.success() {
@@ -506,19 +515,6 @@ impl TreeGit {
             .map(|(k, v)| (k.as_str(), v.as_os_str()))
             .collect();
         self.git.run_env(cwd, args, &vars)
-    }
-
-    pub(crate) fn raw_output<I, S>(&self, cwd: &Path, args: I) -> Result<std::process::Output>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        let (args, vars) = self.args_env(cwd, args, &[])?;
-        let vars: Vec<_> = vars
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_os_str()))
-            .collect();
-        self.git.raw_output_env(cwd, args, &vars)
     }
 
     /// [`Git::read_env`] in the checkout at `cwd`.
