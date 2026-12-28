@@ -270,6 +270,12 @@ that is a link or a file is an error, and the command does not start. The rules 
 connects on loopback to one port only: that of `HGL_AI_NOTE_ENDPOINT`, its turn's bridge,
 or 443 without it. An endpoint that is not a loopback address is an error.
 
+No profile grants the account's own Darwin temporary directory. A compiler run in one
+step from source to program keeps its intermediate objects in `TMPDIR`, if it is the real
+one of Xcode or the Command Line Tools. `/usr/bin/cc` and Apple's other starters of that
+kind set `TMPDIR` back to the account's directory, so there such a run is refused
+(hgl-ai#6440). The builder and the tester put the real tools before `/usr/bin` on `PATH`.
+
 Cap counts and limits such a run as any other, since it is itself outside the rules. A
 plain cap inside the run cannot read its processes. Its result, time limit and stop work as
 elsewhere, but its memory limit does not act and it reports no peak: the outer limit holds.

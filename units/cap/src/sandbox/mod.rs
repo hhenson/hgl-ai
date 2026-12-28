@@ -859,7 +859,7 @@ impl Launch {
             Role::Source => Network::None,
         };
         let mut run = seatbelt::Launch::prepare(
-            opts.role, network, stack.mode, work, cache, &scratch, state, &scratch, &scratch,
+            opts.role, network, stack.mode, work, cache, &scratch, state,
         )?;
         run.check_roots(work, cache, state)?;
         if opts.role == Role::BuilderStep {
