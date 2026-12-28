@@ -1,12 +1,12 @@
 {
   "roles": {
     "cargo_build_jobs": {
-      "linux192": 2,
-      "mac192": 1
+      "host-1": 2,
+      "host-2": 1
     },
     "rust_test_threads": {
-      "linux192": 7,
-      "mac192": 256
+      "host-1": 7,
+      "host-2": 256
     }
   }
 }

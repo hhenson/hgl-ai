@@ -1,7 +1,7 @@
 {
   "roles": {
     "rust_test_threads": {
-      "linux192": 257
+      "host-1": 257
     }
   }
 }

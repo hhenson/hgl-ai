@@ -1,7 +1,7 @@
 {
   "roles": {
     "cargo_build_jobs": {
-      "linux192": 0
+      "host-1": 0
     }
   }
 }
