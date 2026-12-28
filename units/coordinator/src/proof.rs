@@ -1249,12 +1249,6 @@ impl Checked<'_> {
             .max()
     }
 
-    /// The keys of the reviewers with a receipt on this PR, at any head.
-    pub fn reviewers(&self) -> BTreeSet<String> {
-        let seats = self.past.iter().filter_map(|s| s.reviewer.as_ref());
-        seats.filter_map(|seat| seat.key().ok()).collect()
-    }
-
     /// Whether this reviewer has a receipt of this visit after that EVT place.
     pub fn answered_after(&self, reviewer: &Seat, at: At) -> bool {
         let key = reviewer.key().ok();

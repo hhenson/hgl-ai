@@ -862,10 +862,17 @@ within the note limit. Other findings keep up to a quarter of the ordinary
 budget when there is room after the designer’s text. If the text is cut or EVT no longer has it, the note says so and the round
 does not count as the author's. The send-back and escalation decisions name the
 EVT place of the text. An escalation whose reason cuts the designer's text starts
-with `Excerpt:`. The comment with the text on the
-pull request is for `units/forge` (#6152). Only a new head gets a new request: a
-Ready at the same one disputes nothing and records one wait. The next refusal on
-this pull request then goes to a person, until a read has held.
+with `Excerpt:`.
+
+On the pull request, look for a comment beginning with `Designer contract read`.
+Its first line gives the outcome (`passed` or `blocked`), the head and the
+designer's reply position as `EVT N`. The masked text follows. Match both
+the head and the reply position to the send-back or escalation decision,
+even if the pull request has since moved to another head.
+
+Only a new head gets a new request. A Ready at the same one disputes nothing
+and records one wait. The next refusal on this pull request then goes to a
+person, until a read has held.
 
 A last review that was asked for before the read held does not count, and is
 asked for again, once: an answer to the early one that comes later asks for no
@@ -1019,8 +1026,8 @@ Ready there, which then disputes nothing. The send-back's row lists the findings
 that its note is for, so one that the author has is told from one that came since.
 A Ready of an earlier EVT disputes nothing of a later one, however high its place is.
 
-The request for each round after a reviewer's first, at a new head too, ends
-with the author's text of the Ready that it is for, read from EVT at its place,
+Each review request, including a reviewer's first, ends with the author's
+text from the Ready for that head, read from EVT at its place,
 masked, quoted and cut at `sendback_evidence_bytes`. If EVT no longer has it,
 the note says so. The text does not make a request new: a second Ready at a head
 under review asks for no second review.
