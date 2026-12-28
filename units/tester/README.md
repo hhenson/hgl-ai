@@ -49,11 +49,11 @@ retries transient reads on the hub clock and checks the saved ask.
 A build event starts one run. `doc.tester.built.*` keeps the run's ID under the
 event's ID and the build, so the event finds its run also when the builder
 publishes it again after the hub's duplicate window (hgl-ai#6295). A run saved
-by an older tester has no such document. For those the tester keeps an index of
-the automatic runs in memory, filled by the read of all runs at its start. It
-lists the run keys again for the first new event, and then for one that the hub
-took half a duplicate window or more after the last listing. Only runs that the
-index does not know are read, so a run that goes on costs nothing here.
+by an older tester has no such document. Its ID has the time of the first
+publication, which the tester reads from the first event that the hub keeps under
+that ID. Only for a build that ended 12 days ago or more, or that does not say
+when, can that event be gone (the hub keeps it for 14). The tester then looks for
+the run by the hash in its ID, in a list of the run keys.
 `again` and `fresh` make a run of their own.
 The worker claims the run by ID on its own connection. Restart
 or redelivery picks up a queued run if the handoff was interrupted.
