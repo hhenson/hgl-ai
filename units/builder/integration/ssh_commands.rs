@@ -457,6 +457,76 @@ fn a_step_whose_kill_fails_stays_tracked() {
 }
 
 #[test]
+fn a_successor_recovers_step_scratch_after_the_former_owner_cannot_remove_it() {
+    let remote = Remote::new();
+    let old = remote.ssh(1);
+    let tools = remote.root.join("step-cleanup-tools");
+    fs::create_dir(&tools).unwrap();
+    executable(
+        &tools.join("rm"),
+        r#"#!/bin/sh
+for arg do case "$arg" in */.step-runner-*) exit 1 ;; esac; done
+exec /bin/rm "$@"
+"#,
+    );
+
+    let ws = remote.workspace();
+    let step = StepSpec {
+        script: "exit 23".into(),
+        ..remote.waiting_step()
+    };
+    let log = remote.root.join("completed-step.log");
+    let run = old.run_step(&ws, &step, &log, &Cancel::default());
+    assert_eq!(run.exit, Some(23), "{run:?}");
+    let (cancelled, run) = remote.step(&old, |_, _, cancel| cancel.cancel());
+    assert!(run.stopped && !runs(&cancelled), "{run:?}");
+
+    let records = remote.root.join("records/1.1");
+    let scratch = Path::new(&ws.tmp);
+    let runner_dirs = || {
+        fs::read_dir(scratch)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".step-runner-")
+            })
+            .count()
+    };
+    let command_records = || {
+        fs::read_dir(&records).map_or_else(
+            |e| {
+                assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+                0
+            },
+            |files| {
+                files
+                    .filter(|entry| {
+                        entry
+                            .as_ref()
+                            .unwrap()
+                            .path()
+                            .extension()
+                            .is_some_and(|ext| ext == "json")
+                    })
+                    .count()
+            },
+        )
+    };
+    assert_eq!((runner_dirs(), command_records()), (2, 2));
+    fs::remove_dir_all(tools).unwrap();
+    let _successor = remote.ssh(2);
+    assert_eq!((runner_dirs(), command_records()), (0, 0));
+    old.settle(None).unwrap();
+    remote.kills();
+    old.settle(None).unwrap();
+    assert_eq!(remote.kills(), 0);
+}
+
+#[test]
 fn a_step_whose_kill_does_not_answer_stays_tracked() {
     let remote = Remote::new();
     let ssh = remote.ssh(1);

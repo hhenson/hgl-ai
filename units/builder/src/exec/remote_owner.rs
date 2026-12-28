@@ -519,11 +519,47 @@ exit 0\n",
     }
 }
 
+pub(super) fn step_runner_setup(path: &str) -> String {
+    let path = Dialect::Posix.quote(path);
+    format!(
+        "mkdir -m 700 -- {path} || exit 1\n\
+         TMPDIR=$(cd {path} && pwd -P) || exit 1\n\
+         export TMPDIR TMP=\"$TMPDIR\" TEMP=\"$TMPDIR\"\n"
+    )
+}
+
+pub(super) fn step_marker(nonce: &str, event: &str) -> String {
+    format!("hgl-ai-step-{event} {nonce}\n")
+}
+
+pub(super) fn report_step(nonce: &str, event: &str) -> String {
+    format!(
+        "printf '%s\\n' {} >&2\n",
+        Dialect::Posix.quote(step_marker(nonce, event).trim_end()),
+    )
+}
+
+pub(super) fn step_runner_path<'a>(
+    what: &str,
+    nonce: &str,
+    roots: &'a [String],
+) -> Option<&'a str> {
+    if what != "step" {
+        return None;
+    }
+    let name = super::record::runner_name(nonce);
+    roots
+        .iter()
+        .find(|path| std::path::Path::new(path).file_name() == Some(name.as_ref()))
+        .map(String::as_str)
+}
+
 /// Build a recorded remote command: enters its container (on POSIX `sh` a session the
 /// staged remote helper `helper` starts, [`super::remote_helper`]; a named Job Object on
 /// PowerShell), writes `records/<owner>/<nonce>.json`, verifies
 /// `highest(owner/) == owner` (exiting [`FENCED_EXIT`] without running `payload` if not),
-/// runs `payload`, drains leftovers in its container, and removes its record.
+/// runs `payload` and drains leftovers in its container. A step's runner scratch must be
+/// removed before forgetting its record. Setup and cleanup live outside the payload budget.
 #[allow(clippy::too_many_arguments)]
 pub fn recorded_command(
     dialect: Dialect,
@@ -547,6 +583,24 @@ pub fn recorded_command(
             // Single-level quoting: the helper starts a new session (`sid = $$`) running
             // INNER with positional arguments, without nested quote escaping.
             let helper = posix_helper(helper)?;
+            let (run, ended, cleanup, confirmed) = match step_runner_path(what, nonce, roots) {
+                Some(path) => (
+                    format!("({}/bin/sh -c \"$1\")", step_runner_setup(path)),
+                    report_step(nonce, "ended"),
+                    format!(
+                        "if [ \"$(hgl_hi \"$odir\")\" != \"$3\" ] || \
+                         ! ({}) >/dev/null 2>&1; then exit \"$rc\"; fi\n",
+                        dialect.remove(path),
+                    ),
+                    report_step(nonce, "cleaned"),
+                ),
+                None => (
+                    "/bin/sh -c \"$1\"".into(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ),
+            };
             let inner = format!(
                 "{POSIX_HIGHEST_FN}\
 odir=\"$2/owner\"\n\
@@ -566,10 +620,12 @@ if [ -e \"$rec.cancel.part\" ]; then\n\
   rm -f \"$rec\" \"$rec.cancel.part\"\n\
   exit 1\n\
 fi\n\
-/bin/sh -c \"$1\"\n\
+{run}\n\
 rc=$?\n\
-\"$7\" {ARG} drain \"$$\" {grace_secs} \"$4\" >/dev/null 2>&1 || exit {UNPROVEN_EXIT}\n\
-rm -f \"$rec\"\n\
+{ended}\"$7\" {ARG} drain \"$$\" {grace_secs} \"$4\" >/dev/null 2>&1 || exit {UNPROVEN_EXIT}\n\
+{cleanup}rm -f \"$rec\" && {{\n\
+{confirmed}:\n\
+}}\n\
 exit $rc\n"
             );
             // The limit is on the payload alone, so that a longer wrapper refuses no recipe
@@ -691,16 +747,35 @@ pub fn highest_owner(dialect: Dialect, work_dir: &str) -> Result<RemoteCmd, Stri
 /// to be there, else `kept HIGHEST`. The marker is read first: a command that records after
 /// a higher one is there runs nothing. Only a whole listing without the name is proof: of
 /// the record's directory, or of one above it where that is gone too.
-pub(super) fn former_record(work_dir: &str, owner: OwnerMarker, nonce: &str) -> String {
+pub(super) fn former_record(
+    work_dir: &str,
+    owner: OwnerMarker,
+    nonce: &str,
+    runner_tmp: Option<&str>,
+) -> String {
     let q = |s: &str| Dialect::Posix.quote(s);
+    let scratch_absent = runner_tmp.map_or_else(
+        || "true".into(),
+        |path| format!("hgl_path_absent {}", q(path)),
+    );
     format!(
         "{POSIX_HIGHEST_FN}\
 {POSIX_LIST_FNS}\
+hgl_path_absent() {{\n\
+  path=$1\n\
+  while [ -n \"$path\" ]; do\n\
+    case $path in */*) parent=\"${{path%/*}}\" ;; *) parent=. ;; esac\n\
+    hgl_absent \"${{parent:-/}}\" \"${{path##*/}}\" && return 0\n\
+    [ \"$parent\" != . ] || break\n\
+    path=$parent\n\
+  done\n\
+  return 1\n\
+}}\n\
 work={work}\n\
 own={own}\n\
 hi=$(hgl_hi \"$work/owner\")\n\
-if hgl_absent \"$work/records/$own\" {nonce}.json ||\n\
-  hgl_absent \"$work/records\" \"$own\" || hgl_absent \"$work\" records; then\n\
+if {{ hgl_absent \"$work/records/$own\" {nonce}.json ||\n\
+  hgl_absent \"$work/records\" \"$own\" || hgl_absent \"$work\" records; }} && {scratch_absent}; then\n\
   echo \"gone $hi\"\n\
 else\n\
   echo \"kept $hi\"\n\
@@ -834,7 +909,7 @@ exit 0",
 /// timeout, or orphan cleanup): checks the owner marker FIRST, reads
 /// `records/<owner>/<nonce>.json` (printing `missing=1` if there is none), kills its
 /// container on proof (on POSIX through the staged remote helper `helper`), and removes
-/// the record when empty (`empty=1`). On POSIX it first leaves a cancellation file, which
+/// scratch and the record when empty (`empty=1`). On POSIX it first leaves a cancellation file, which
 /// a command that records later obeys: `missing=1` proves that it ended or never runs.
 pub fn guarded_kill_own_record(
     dialect: Dialect,
@@ -843,6 +918,7 @@ pub fn guarded_kill_own_record(
     helper: Option<&str>,
     nonce: &str,
     grace_secs: u64,
+    runner_tmp: Option<&str>,
 ) -> Result<RemoteCmd, String> {
     let own = owner.file_name();
     let rec = format!("{work_dir}/records/{own}/{nonce}.json");
@@ -850,6 +926,15 @@ pub fn guarded_kill_own_record(
         Dialect::Posix => {
             let helper = posix_helper(helper)?;
             let odir = format!("{work_dir}/owner");
+            let cleanup = runner_tmp.map_or_else(
+                || ":".into(),
+                |path| {
+                    format!(
+                        "[ \"$(hgl_hi \"$2\")\" = \"$3\" ] && ({})",
+                        dialect.remove(path),
+                    )
+                },
+            );
             let wrapper = format!(
                 "{POSIX_HIGHEST_FN}\
 hi=$(hgl_hi \"$2\")\n\
@@ -864,7 +949,10 @@ if [ ! -f \"$4\" ]; then\n\
 fi\n\
 out=$(\"$1\" {ARG} kill-record \"$4\" \"$5\") || exit 1\n\
 empty=0\n\
-case \" $out \" in *' left=0 '*) empty=1; rm -f \"$4\" \"$4.cancel.part\" ;; esac\n\
+case \" $out \" in *' left=0 '*)\n\
+  {{ {cleanup}; }} && rm -f \"$4\" \"$4.cancel.part\" || exit 1\n\
+  empty=1 ;;\n\
+esac\n\
 printf 'missing=0 empty=%s %s\\n' \"$empty\" \"$out\"\n"
             );
             let cmdline = format!(
@@ -1187,6 +1275,7 @@ mod tests {
             generation: u64::MAX,
         };
         let work = format!("/{}", "w".repeat(1000));
+        let runner = format!("{work}/{}", super::super::record::runner_name(NONCE));
         let command = |payload: &str| {
             recorded_command(
                 Dialect::Posix,
@@ -1195,7 +1284,7 @@ mod tests {
                 Some(HELPER),
                 NONCE,
                 "step",
-                std::slice::from_ref(&work),
+                &[work.clone(), runner.clone()],
                 payload,
                 GRACE_SECS,
             )
@@ -1230,7 +1319,15 @@ mod tests {
                 GRACE_SECS,
             ),
             guarded_kill_session(w, own, HELPER, 4242, Some("p:1"), NONCE, GRACE_SECS),
-            guarded_kill_own_record(Dialect::Posix, w, own, Some(HELPER), NONCE, GRACE_SECS),
+            guarded_kill_own_record(
+                Dialect::Posix,
+                w,
+                own,
+                Some(HELPER),
+                NONCE,
+                GRACE_SECS,
+                None,
+            ),
             create_owner_marker(Dialect::Posix, w, own, NONCE),
             guarded_script(Dialect::Posix, w, own, "exit 0"),
         ] {
@@ -1244,7 +1341,7 @@ mod tests {
             .cmdline;
         let check = ks.find("hi=$(hgl_hi \"$2\")").unwrap();
         assert!(check < ks.find("__remote-helper kill \"$4\"").unwrap());
-        let kr = guarded_kill_own_record(Dialect::Posix, w, own, Some(HELPER), NONCE, 5)
+        let kr = guarded_kill_own_record(Dialect::Posix, w, own, Some(HELPER), NONCE, 5, None)
             .unwrap()
             .cmdline;
         let check = kr.find("hi=$(hgl_hi \"$2\")").unwrap();
@@ -1263,7 +1360,9 @@ mod tests {
                 GRACE_SECS,
             );
             assert_eq!(err.unwrap_err(), "the remote helper is not staged");
-            assert!(guarded_kill_own_record(Dialect::Posix, w, own, helper, NONCE, 5).is_err());
+            assert!(
+                guarded_kill_own_record(Dialect::Posix, w, own, helper, NONCE, 5, None).is_err()
+            );
         }
         assert!(guarded_kill_session(w, own, "", 4242, None, NONCE, 5).is_err());
         // PowerShell needs no helper.
@@ -1281,7 +1380,7 @@ mod tests {
             )
             .is_ok()
         );
-        assert!(guarded_kill_own_record(Dialect::PowerShell, w, own, None, NONCE, 5).is_ok());
+        assert!(guarded_kill_own_record(Dialect::PowerShell, w, own, None, NONCE, 5, None).is_ok());
     }
 
     #[test]
@@ -1463,7 +1562,8 @@ mod tests {
                 )
                 .unwrap(),
                 guarded_script(d, work, own, "exit 0").unwrap(),
-                guarded_kill_own_record(d, work, own, Some(HELPER), NONCE, GRACE_SECS).unwrap(),
+                guarded_kill_own_record(d, work, own, Some(HELPER), NONCE, GRACE_SECS, None)
+                    .unwrap(),
                 highest_owner(d, work).unwrap(),
                 list_records(d, work, own).unwrap(),
                 read_record_file(

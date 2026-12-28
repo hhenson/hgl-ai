@@ -24,6 +24,10 @@ if [ -n "$master" ]; then
   read -r _ < "$state/never"
 fi
 [ ! -e "$state/down" ] || exit 255
+if [ -d "$state/step-cleanup-tools" ]; then
+  PATH="$state/step-cleanup-tools:$PATH"
+  export PATH
+fi
 case $* in *' dd if='*) [ ! -e "$state/copy-fails" ] || exit 255 ;; esac
 case $* in
   *'hgl-ai-boot '*) exit 0 ;;

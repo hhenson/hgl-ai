@@ -68,13 +68,7 @@ impl ShellExecutor {
     // Leave stderr to cap. Set recipe variables only inside its child,
     // preserving the remote owner's process marker.
     /// `step` under cap, for at most `time`, in whole seconds rounded up.
-    pub(super) fn capped_step(
-        &self,
-        ws: &Workspace,
-        step: &StepSpec,
-        time: Duration,
-        runner_tmp: &str,
-    ) -> String {
+    pub(super) fn capped_step(&self, ws: &Workspace, step: &StepSpec, time: Duration) -> String {
         let q = |s: &str| Dialect::Posix.quote(s);
         // Read the source, the clone that tree keeps for it, the pinned mirrors, the SDKs
         // and the checks program, as a local step does.
@@ -96,16 +90,9 @@ impl ShellExecutor {
                 "if [ -d {dir} ]; then set -- \"$@\" --readable \"$(cd {dir} && pwd -P)\"; fi\n"
             ));
         }
-        let cleanup = q(&Dialect::Posix.remove(runner_tmp));
-        let runner_tmp = q(runner_tmp);
         let scratch = q(step.scratch.as_deref().unwrap_or(&ws.tmp));
         let mut command = format!(
-            "{grants}runner_tmp={runner_tmp}\ncleanup={cleanup}\n\
-             mkdir -m 700 -- \"$runner_tmp\" || exit 1\n\
-             trap '/bin/sh -c \"$cleanup\" >/dev/null 2>&1' EXIT\n\
-             TMPDIR=$(cd \"$runner_tmp\" && pwd -P) || exit 1\n\
-             export TMPDIR TMP=\"$TMPDIR\" TEMP=\"$TMPDIR\"\n\
-             {} {}B --profile build --time {}s --kill-after 5s --writable {} --writable {}",
+            "{grants}exec {} {}B --profile build --time {}s --kill-after 5s --writable {} --writable {}",
             q(&self.cap),
             step.mem_bytes,
             time.as_millis().div_ceil(1000).max(1),
