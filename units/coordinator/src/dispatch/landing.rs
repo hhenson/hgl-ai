@@ -84,6 +84,13 @@ pub(super) struct Land {
     // The operator asks for another step at this head, in place of this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wanted: Option<AskedBy>,
+    // The entry that had failed when the operator said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wanted_for: Option<String>,
+    // The operator's requests that earlier steps acted on, and that the kit can
+    // still ask about.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    applied: Vec<String>,
     state: Standing,
 }
 
@@ -588,7 +595,7 @@ impl Land {
     /// Whether something that this answer lacked has since arrived.
     fn renewed(&self, ask: &Ask<'_>) -> bool {
         let (newest, main) = (ask.newest, ask.main);
-        if self.wanted.is_some() && self.ended_by_lander() {
+        if self.renewal().is_some() && self.ended_by_lander() {
             return true;
         }
         let moved = |old: &Option<String>| main.is_some() && main != old.as_deref();
@@ -626,6 +633,14 @@ impl Land {
                 false
             }
         }
+    }
+
+    /// The operator's word that is to renew this step. It says nothing of an
+    /// entry that failed since.
+    fn renewal(&self) -> Option<&AskedBy> {
+        let same = |entry: &String| self.names(Some(entry));
+        let holds = self.wanted_for.as_ref().is_none_or(same);
+        self.wanted.as_ref().filter(|_| holds)
     }
 
     /// Whether the lander's answer ended the ask, and no operator's drop.
@@ -883,17 +898,15 @@ impl routing::Routing {
         if pass.is_some_and(|p| p.land && p.asked.request == request) {
             return true;
         }
-        self.land.as_ref().is_some_and(|l| {
-            let by = [&l.asked, &l.wanted];
-            by.into_iter().flatten().any(|a| a.request == request)
-        })
+        let wanted = self.land.as_ref().and_then(|l| l.wanted.as_ref());
+        wanted.is_some_and(|a| a.request == request) || self.landed_by(request)
     }
 
     /// Whether the operator's word is to renew the landing that this answer
     /// ended.
     pub(super) fn lands_past(&self, now: &Visit, r: &Refusal) -> bool {
         match self.step(Some(now)) {
-            Some(l) => l.wanted.is_some() && l.names(Some(&r.request)),
+            Some(l) => l.renewal().is_some() && l.names(Some(&r.request)),
             // An entry of somebody else, before any step.
             None => {
                 let pass = self.pass.as_ref();
@@ -907,10 +920,19 @@ impl routing::Routing {
         self.step(Some(now)).map(Land::visit_at)
     }
 
-    /// Whether this request of the operator has become a step to land.
+    /// Whether this request of the operator has become a step to land, also
+    /// where another step has taken its place since.
     pub(super) fn landed_by(&self, request: &str) -> bool {
-        let asked = self.land.as_ref().and_then(|l| l.asked.as_ref());
-        asked.is_some_and(|a| a.request == request)
+        self.land.as_ref().is_some_and(|l| {
+            let asked = l.asked.as_ref().map(|a| &a.request);
+            asked.into_iter().chain(&l.applied).any(|r| r == request)
+        })
+    }
+
+    /// Take a request back whatever stands now. True if it was saved.
+    pub(super) fn forget(&mut self, request: &str) -> bool {
+        let pass = |p: &mut Box<routing::Pass>| p.land && p.asked.request == request;
+        self.pass.take_if(pass).is_some() || self.unwanted(request, None)
     }
 
     /// Whether a landing of this visit that the operator asked for has yet to
@@ -920,7 +942,7 @@ impl routing::Routing {
         let asking = |l: &Land| matches!(l.state, Standing::Asking);
         let pass = self.pass.as_ref().zip(now);
         pass.is_some_and(|(p, now)| p.land && p.covers(now) && step.is_none_or(asking))
-            || step.is_some_and(|l| l.wanted.is_some() || (l.asked.is_some() && asking(l)))
+            || step.is_some_and(|l| l.renewal().is_some() || (l.asked.is_some() && asking(l)))
     }
 
     /// Let the operator's word renew the step of this visit, or say what
@@ -969,6 +991,8 @@ impl routing::Routing {
                 Err("it conflicts with main: it waits for a new head")
             }
             Standing::Refused(_) | Standing::Denied { .. } => {
+                let entry = land.entry.as_ref().unwrap_or(&land.request);
+                land.wanted_for = Some(entry.clone());
                 land.wanted = Some(asked);
                 Ok(())
             }
@@ -1176,19 +1200,21 @@ impl Handling<'_> {
             fault: None,
             unrun: match same.and_then(|l| Some((l, l.unrun()?))) {
                 // A new Ready and the operator's word begin the count anew.
-                Some((l, r)) if l.wanted.is_none() && !ask.ready.newer(&r.at()) => Unrun {
+                Some((l, r)) if l.renewal().is_none() && !ask.ready.newer(&r.at()) => Unrun {
                     done: l.unrun.done + 1,
                     known: l.unrun.known || l.unrun.told,
                     ..Unrun::default()
                 },
                 _ => Unrun::default(),
             },
-            asked: same.and_then(|l| l.wanted.clone()).or_else(|| {
+            asked: same.and_then(|l| l.renewal().cloned()).or_else(|| {
                 let pass = row.routing.pass.as_ref();
                 let pass = pass.filter(|p| p.land && p.covers(&now));
                 pass.map(|p| p.asked.clone())
             }),
             wanted: None,
+            wanted_for: None,
+            applied: Vec::new(),
             state: Standing::Asking,
         }))
     }
@@ -1270,6 +1296,24 @@ impl Handling<'_> {
                 return Ok(Asked::Changed);
             }
             return Box::pin(self.unrun(hub, j, land, rev, ask)).await;
+        }
+        // A question held this step back, and the operator's request lets it go
+        // on. The pass is dropped after that, so the step keeps the request.
+        let pass = j
+            .row
+            .routing
+            .pass
+            .as_ref()
+            .filter(|p| p.land && p.covers(&now));
+        if matches!(land.state, Standing::Asking)
+            && let Some(by) = pass.map(|p| p.asked.request.clone())
+            && !j.row.routing.landed_by(&by)
+            && unanswered(hub, &by).await
+        {
+            if let Some(saved) = &mut j.row.routing.land {
+                saved.applied.push(by);
+            }
+            rev = put(hub, j, &land, rev).await?;
         }
         if published(hub, &land.decision(&task), None).await?.is_none() {
             if !j.fresh() {
@@ -1528,11 +1572,31 @@ async fn unchanged(hub: &dyn Hub, rules: Revision, rev: Revision) -> Result<()> 
     Ok(())
 }
 
+/// Whether the kit can still ask about this request of the operator.
+async fn unanswered(hub: &dyn Hub, request: &str) -> bool {
+    !matches!(super::step::recorded(hub, request).await, Ok(Some(_)))
+}
+
 async fn put(hub: &dyn Hub, j: &mut Journal, land: &Land, rev: Revision) -> Result<Revision> {
     // Our own request belongs to this visit, however old its trigger is.
     let at = land.trigger_at().or_newer(land.visit_at());
     j.row.refusals.asked(&land.request, at);
-    j.row.routing.land = Some(Box::new(land.clone()));
+    let mut land = Box::new(land.clone());
+    if let Some(old) = j.row.routing.land.take() {
+        let asked = old.asked.map(|a| a.request);
+        let now = land.asked.as_ref().map(|a| &a.request);
+        land.applied = old.applied;
+        land.applied.extend(asked.filter(|a| Some(a) != now));
+        // The kit takes one answer, and asks no more once it has that.
+        let mut open = Vec::new();
+        for request in std::mem::take(&mut land.applied) {
+            if unanswered(hub, &request).await {
+                open.push(request);
+            }
+        }
+        land.applied = open;
+    }
+    j.row.routing.land = Some(land);
     j.save(hub, Some(rev)).await
 }
 
