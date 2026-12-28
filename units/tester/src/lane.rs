@@ -685,10 +685,16 @@ impl Lane {
         } else {
             None
         };
+        let launcher = Launcher::recorded(records, method);
+        #[cfg(unix)]
+        let launcher = {
+            let figures = followed.clone();
+            launcher.following_weight(move || figures.read().figures.cpu_weight)
+        };
         Ok(Self {
             live: Live::new(&logs),
             here: Peer::here(),
-            launcher: Launcher::recorded(records, method),
+            launcher,
             task_dirs: Mutex::default(),
             followed,
             #[cfg(unix)]
@@ -798,7 +804,23 @@ impl Lane {
         let pool = self.admission.as_ref().map(|_| now.rules.total);
         (report, pool)
     }
-    /// Told when the host file changed a step figure.
+    /// Whether all steps are below one slice, whose weight [`Lane::weigh`] sets.
+    #[cfg(unix)]
+    pub(crate) fn has_slice(&self) -> bool {
+        self.launcher.share().slice().is_some()
+    }
+    /// Give the slice of the steps the weight that the host file has now. Blocks.
+    #[cfg(unix)]
+    pub(crate) fn weigh(&self) {
+        let weight = self.figures().cpu_weight;
+        self.launcher.share().apply(weight);
+    }
+    /// How the steps share the processors, for those who ask the running service.
+    #[cfg(unix)]
+    pub(crate) fn weight_check(&self) -> hgl_ai_kit::Check {
+        self.launcher.share().check(self.figures().cpu_weight)
+    }
+    /// Told when the host file changed a step figure or the CPU weight.
     pub(crate) fn step_figure_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.followed.changes()
     }

@@ -55,7 +55,7 @@ pub(super) struct Followed {
     /// What of it the start's settings keep for scratch.
     scratch: u64,
     now: Mutex<InForce>,
-    /// Told when the host file changed a step figure.
+    /// Told when the host file changed a step figure or the CPU weight.
     changed: watch::Sender<()>,
 }
 
@@ -122,6 +122,7 @@ impl Followed {
                 if figures != now.figures || rules != now.rules {
                     let from = now.to_string();
                     let reported = rules != now.rules
+                        || figures.cpu_weight != now.figures.cpu_weight
                         || figures.after_failure != now.figures.after_failure
                         || figures.after_failure_minutes != now.figures.after_failure_minutes;
                     (now.figures, now.rules) = (figures, rules);
@@ -221,6 +222,19 @@ mod tests {
             followed.read().rules.report()["jobs_by_step"],
             good["jobs_by_step"]
         );
+    }
+
+    #[test]
+    fn a_new_cpu_weight_is_told_and_a_bad_one_changes_nothing() {
+        let (dir, path, followed) = setup();
+        let mut changes = followed.changes();
+        for (weight, force, told) in [(40, 40, true), (0, 40, false), (40, 40, false)] {
+            let body = format!("artifact_tries = 5\ncpu_weight = {weight}\n");
+            std::fs::write(&path, host_toml(dir.path(), &body)).unwrap();
+            assert_eq!(followed.read().figures.cpu_weight, force, "{weight}");
+            assert_eq!(changes.has_changed().unwrap(), told, "{weight}");
+            changes.mark_unchanged();
+        }
     }
 
     #[test]

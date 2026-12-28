@@ -50,6 +50,9 @@ impl Worker {
             following.pause(h.as_ref()).await;
             watch = following.open(h.as_ref()).await;
         }
+        // The first step finds the weight set.
+        #[cfg(unix)]
+        weigh(&self.lane).await;
         self.lane.open_pool();
         // A change of the host file reaches the waiting steps also while the hub is away.
         let wake = async move {
@@ -57,12 +60,45 @@ impl Worker {
                 lane.wake_steps();
             }
         };
+        #[cfg(unix)]
+        let weight = follow_weight(self.lane.clone(), h.clone());
+        #[cfg(not(unix))]
+        let weight = async {};
         let task = tokio::spawn(async move {
-            tokio::join!(wake, following.run(h, watch));
+            tokio::join!(wake, weight, following.run(h, watch));
         });
         if let Some(former) = self.figures.lock().unwrap().replace(task) {
             former.abort();
         }
+    }
+}
+
+/// Give the slice of the steps its weight, if they have one.
+#[cfg(unix)]
+async fn weigh(lane: &Arc<Lane>) {
+    if lane.has_slice() {
+        let lane = lane.clone();
+        let _ = tokio::task::spawn_blocking(move || lane.weigh()).await;
+    }
+}
+
+/// Keep the weight of the steps' slice as the host file has it, also while long steps run
+/// and nothing else reads the file. A failed try is made again.
+#[cfg(unix)]
+async fn follow_weight(lane: Arc<Lane>, h: Bus) {
+    if !lane.has_slice() {
+        return;
+    }
+    let mut file = lane.step_figure_changes();
+    loop {
+        let wait = lane.figures().rules_retry_seconds;
+        let clock = h.clock();
+        let until = clock.now() + chrono::Duration::seconds(wait.into());
+        tokio::select! {
+            Ok(()) = file.changed() => {}
+            () = clock.until(until) => {}
+        }
+        weigh(&lane).await;
     }
 }
 
