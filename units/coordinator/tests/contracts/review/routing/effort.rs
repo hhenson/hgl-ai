@@ -83,7 +83,7 @@ async fn a_fresh_reviewer_at_the_needed_effort_completes_the_review() {
         // Astra is not offered at that effort, so the other path is taken.
         (vec![(ASTRA, None), (CARBON, Some("high"))], CARBON),
     ] {
-        let (p, unit, ctx, m) = due(&offers).await;
+        let (mut p, unit, ctx, m) = due(&offers).await;
         assert_eq!(bound_as(&p, &ctx, &m, |_| true).await, Handled::Done);
         let binds = all(&p, "req.bridge.bind");
         assert_eq!(binds.len(), 1, "{model}");
