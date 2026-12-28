@@ -3,18 +3,20 @@
 //! write of the record decides: it is for the revision that the peer read, so of two peers
 //! one gets it, and every later write of the former builder fails. That builder may come
 //! back at any time. It then stops its attempt and frees the checkout.
+use super::routing::ready::For;
 use super::*;
 use hgl_ai_kit::clock::Time;
 use std::time::Duration;
 
 /// What to keep of a build that starts anew elsewhere, besides what was asked. The rest is
 /// of the former attempt.
-const KEPT: [&str; 7] = [
+pub(super) const KEPT: [&str; 8] = [
     "started_at",
     "landing",
     "landing_seq",
     "retry_of",
     "automatic_retry",
+    "again_of",
     "without",
     "replaces",
 ];
@@ -83,14 +85,18 @@ impl Worker {
         Ok(())
     }
 
-    /// Whether a build that is taken over could start here now, but for its turn.
-    async fn takes_over(&self, h: &dyn Hub) -> Result<bool> {
+    /// Whether a build could start here now, but for its turn and for a drain.
+    pub(super) async fn can_start(&self, h: &dyn Hub) -> Result<bool> {
         Ok(*self.admits.borrow()
             && !self.starts_none()
             && self.lane.available()
             && !self.lane.refuses()
-            && self.leads(h).await?
-            && routing::control(h, &self.lane.cfg.host).await? == "active")
+            && self.leads(h).await?)
+    }
+
+    /// Whether this builder takes on builds that nobody sent here.
+    pub(super) async fn takes_over(&self, h: &dyn Hub) -> Result<bool> {
+        Ok(self.can_start(h).await? && routing::control(h, &self.lane.cfg.host).await? == "active")
     }
 
     /// One look at the builders that are away, and at what each of them left.
@@ -181,7 +187,8 @@ impl Worker {
                 None => return Ok(()),
             },
         };
-        if row["host"] != host || judged(&row) {
+        // One without a place waits for a choice, which every builder follows.
+        if row["host"] != host || judged(&row) || accepted::is_unplaced(&row) {
             return Ok(());
         }
         if saved.is_some() && !pending(&row) {
@@ -201,7 +208,20 @@ impl Worker {
             return Ok(());
         }
         let over = self.task_over(hub, &row).await?;
-        if !over {
+        let resolved = resolved(&row);
+        let mut r = self.initial(hub, id, row["asked"].clone());
+        if !over && row["ready_placement"].is_string() {
+            let request = &row["asked"]["request"];
+            let choice = self
+                .choose_ready(hub, request, &resolved, For::Recovery)
+                .await?;
+            if choice["host"] != here {
+                return Ok(());
+            }
+            self.verify_ready(hub, &request["body"], &resolved, For::Recovery)
+                .await?;
+            r["ready_placement"] = choice["reason"].clone();
+        } else if !over {
             match self.takeover(hub, &row, None).await? {
                 None => return Ok(()),
                 // Each looks by its own data, so the best one may not see itself as that. A
@@ -214,13 +234,11 @@ impl Worker {
                 return Ok(());
             }
         }
-        let mut r = self.initial(hub, id, row["asked"].clone());
         for k in KEPT {
             if !row[k].is_null() {
                 r[k] = row[k].clone();
             }
         }
-        let resolved = resolved(&row);
         if !resolved.is_null() {
             r["resolved"] = resolved;
         }
@@ -228,6 +246,9 @@ impl Worker {
         moved.push(json!({"from":host,"at":utc_stamp(h.clock().now())}));
         r["moved"] = moved.into();
         if over {
+            if row["ready_placement"].is_string() {
+                r["ready_placement"] = row["ready_placement"].clone();
+            }
             not_run(hub, &mut r, TASK_OVER, Some("ended"));
         }
         self.forget_attempt(id)?;
