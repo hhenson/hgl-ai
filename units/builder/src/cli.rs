@@ -282,7 +282,7 @@ pub(crate) async fn serve(
             .boot(boot, Some(&host))
             .start(unit.clone())
     };
-    // Health is answered during startup too, before the lane reads the working copies
+    // Health is answered during startup too, before the lane ends what was left
     // (hgl-ai#5257). Other requests are returned and no event is taken until it finishes.
     let mut running = Some(start().await?);
     // Nothing of the lane is touched without the lock, not even its connection.
@@ -337,7 +337,7 @@ pub(crate) async fn serve(
     // From here on a start can run builds, so a stop waits for it and for them.
     let obeying = tokio::spawn(obey(worker.clone(), stops));
     let (mut resources, mut owning) = (None, None);
-    // A start that fails can have builds that run too, so it ends as any other failure.
+    // A start that fails ends as any other failure. Its builds are still queued.
     let served: Result<()> = async {
         // First, so that no recovered build starts under the host file's figures alone. To
         // the end of the process, so that a change reaches the steps of a handover too.

@@ -640,7 +640,9 @@ async fn an_accepted_build_stays_queued_while_its_owner_cannot_be_read() {
     let h: Bus = Arc::new(memory.connect("lane"));
     let root = tempfile::tempdir().unwrap();
     let worker = worker(root.path()).await;
-    worker.start(h.clone()).await.unwrap().abort();
+    let ownership = worker.start(h.clone()).await.unwrap();
+    worker.slots.first_look().await;
+    ownership.abort();
     let _busy = worker.slots.acquire().await.unwrap();
     let asked = memory.gate("get:doc.builder.owner.host-a");
     let mut r = record(FIRST, "queued");

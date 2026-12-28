@@ -87,6 +87,11 @@ pub(super) struct Recovery {
 }
 
 impl Worker {
+    /// The task that follows the others begins: something in it may wait for their builds.
+    pub(super) fn follows_from_now(&self) {
+        self.beside.followed.store(true, SeqCst);
+    }
+
     /// Whether another process of this host runs the build `id`. Then nothing here may
     /// start, end or free it.
     pub(super) fn held_beside(&self, id: &str) -> bool {
@@ -166,7 +171,6 @@ impl Worker {
 
     /// Take up what the others leave. Returns only with an error.
     pub(super) async fn follow_beside(&self, h: &Bus, beside: Beside) -> Result<()> {
-        self.beside.followed.store(true, SeqCst);
         let mut all = FuturesUnordered::<BoxFuture<'_, Result<()>>>::new();
         let Beside {
             end,

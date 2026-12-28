@@ -1078,7 +1078,13 @@ async fn a_restarted_builder_frees_a_kept_checkout_when_its_retry_is_due() {
     let free = fs::read_to_string(remote.root.join("free.json")).unwrap();
     remote.set("free.json", &json!({"error":"busy"}).to_string());
     remote.set("free.exit", "1");
+    // The look at the landings comes after that at the checkouts.
+    let landing = "doc.builder.landing.demo.99";
+    hub.doc_create(landing, json!({"done":true})).await.unwrap();
+    let looked = player.hub.gate(&format!("get:{landing}"));
     let running = worker.start(hub.clone()).await.unwrap();
+    looked.reached().await;
+    looked.open();
     // The takeover has ended the command, but tree has not taken the checkout back.
     let row = hub.doc_get(&name).await.unwrap().unwrap().value;
     assert!(!runs(&nonce) && row["taking_tree"] == true && remote.freed());
@@ -1162,7 +1168,13 @@ async fn a_displaced_builder_leaves_its_checkout_to_the_new_owner_of_the_root() 
                 Err(error) => return error.to_string(),
             };
             let goes_on = matches!(row["status"].as_str(), Some("queued" | "running"));
-            if !goes_on || row["reason"].is_string() {
+            // The start looks at the checkouts first. Then it is this build's turn.
+            let passes = |why: &str| {
+                why.ends_with("has looked at its checkouts")
+                    || why.starts_with("waits for its turn")
+            };
+            let waits = row["reason"].as_str().is_some_and(|why| !passes(why));
+            if !goes_on || waits {
                 return row.to_string();
             }
         }

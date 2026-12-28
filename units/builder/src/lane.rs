@@ -869,6 +869,12 @@ impl Lane {
             .send_if_modified(|was| std::mem::replace(was, refuses) != refuses);
     }
 
+    /// Before the first look, which asks tree: a command that is not proven gone may keep it.
+    pub(crate) fn expect_refusal(&self) {
+        let may = self.ssh.is_none() && self.exec.unsettled();
+        self.refuses.send_replace(may);
+    }
+
     /// Whether it did at the last look, and may still.
     pub(crate) fn refuses(&self) -> bool {
         *self.refuses.borrow() && self.exec.unsettled()

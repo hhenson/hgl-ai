@@ -596,40 +596,29 @@ async fn a_second_stop_ends_the_running_build_and_leaves_the_queued_one() {
     assert!(control.is_none(), "{control:?}");
 }
 
-/// The start fails at the second record, once the build of the first one runs.
+/// The start fails at the second record. The build of the first one is accepted by then, and
+/// waits for the look at the checkouts, which such a start never comes to.
 #[tokio::test(start_paused = true)]
-async fn a_start_that_fails_lets_the_build_that_it_began_finish() {
+async fn a_start_that_fails_begins_no_build() {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
-    let (up, go) = site.hold_step();
     for id in [FIRST, SECOND] {
         let ask = site.ask(id);
         site.h.doc_create(&key(id), ask).await.unwrap();
     }
-    let second = site.memory.gate(&format!("put:{}", key(SECOND)));
     site.memory.cut(&key(SECOND), 0);
     let cfg = site.worker.lane.cfg.clone();
-    let lock = cfg.root.join("builder.lock");
     let served = crate::cli::serve(
         site.h.clone(),
         cfg,
         futures::stream::pending(),
         Default::default(),
     );
-    let mut served = std::pin::pin!(served);
-
-    tokio::select! {
-        ended = &mut served => panic!("{:?}", ended.err()),
-        row = site.ended(FIRST) => panic!("ended before the step started: {row}"),
-        (up, ()) = async { tokio::join!(up, second.reached()) } => up.unwrap(),
-    }
-    assert!(crate::lock::FileLock::try_lock(&lock).unwrap().is_none());
-
-    second.open();
-    go.send(()).unwrap();
     assert!(served.await.is_err());
-    let [first, left] = [site.saved(FIRST).await, site.saved(SECOND).await];
-    assert_eq!(first["status"], "pass", "{first}");
-    assert_eq!(left["status"], "queued", "{left}");
+    for id in [FIRST, SECOND] {
+        let left = site.saved(id).await;
+        assert_eq!(left["status"], "queued", "{left}");
+    }
+    assert!(site.script.tree.lock().unwrap().makes.is_empty());
 }
 
 /// hgl-ai#4399: a builder that starts with an empty disk knows from the hub's records what
@@ -1986,6 +1975,7 @@ impl Late {
         next.waits = crate::waits::Live::of(file);
         let next = Worker::new(Lane::new(next).await.unwrap());
         let ownership = next.start(site.h.clone()).await.unwrap();
+        next.slots.first_look().await;
         let ended = site.saved(FIRST).await;
         assert!(
             !pending(&ended) && ended["taking_tree"].is_null(),
@@ -2090,6 +2080,7 @@ async fn a_checkout_is_given_back_when_the_build_is_lost_during_its_recovery() {
     let root = site.root.path();
     // It does not hear of the takeover.
     let ownership = site.worker.start(site.h.clone()).await.unwrap();
+    site.worker.slots.first_look().await;
     ownership.abort();
     // Tree gives the checkout, but the answer is lost.
     let made = site.script.tree.lock().unwrap().checkout.take();

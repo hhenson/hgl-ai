@@ -50,6 +50,8 @@ pub(super) struct Held {
     stopped: usize,
     /// No build may start any more. See [`Places::close`].
     closed: bool,
+    /// No build may start yet. See [`Places::await_look`].
+    unlooked: bool,
     /// By how many. A build of another builder can have freed its checkout, and is counted
     /// until it ends.
     trees: BTreeMap<Tree, Users>,
@@ -341,6 +343,7 @@ impl Asker<'_> {
             if held.free <= 0
                 || held.stopped > 0
                 || held.closed
+                || held.unlooked
                 || held.order().first() != Some(&own)
             {
                 return false;
@@ -437,6 +440,7 @@ impl Places {
             testing: Default::default(),
             stopped: 0,
             closed: false,
+            unlooked: false,
             trees: Default::default(),
             writers: Default::default(),
             left: Default::default(),
@@ -518,6 +522,25 @@ impl Places {
     pub(super) fn pause(&self) -> Stopped {
         self.0.send_modify(|held| held.stopped += 1);
         Stopped(self.clone())
+    }
+
+    /// Start no build until [`Places::looked`]: ended builds may still have checkouts. Unlike
+    /// [`Places::pause`] this lets those be freed.
+    pub(super) fn await_look(&self) {
+        self.0.send_modify(|held| held.unlooked = true);
+    }
+
+    /// The first look at the checkouts is over.
+    pub(super) fn looked(&self) {
+        self.0.send_modify(|held| held.unlooked = false);
+    }
+
+    /// Wait for [`Places::looked`].
+    #[cfg(test)]
+    pub(super) async fn first_look(&self) {
+        let mut changes = self.0.subscribe();
+        let looked = changes.wait_for(|held| !held.unlooked).await.map(drop);
+        looked.expect("the sender lives in self");
     }
 
     /// Start no build any more: what others hold is no longer known.
@@ -797,6 +820,9 @@ impl Worker {
                 format!("waits for build {id} of the same unit")
             }
             (For::Tree(id), _) => format!("waits for the checkout of {id}"),
+            (For::Slot, _) if self.slots.0.borrow().unlooked => {
+                format!("waits until {host} has looked at its checkouts")
+            }
             (For::Slot, 1) => {
                 format!("waits for its turn on {host}, which runs one build at a time")
             }
