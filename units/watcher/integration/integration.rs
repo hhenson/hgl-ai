@@ -36,15 +36,6 @@ fn example(path: &str) -> Value {
     serde_json::from_str(&CONTRACTS[path]).unwrap()
 }
 
-fn layout() -> Layout {
-    let hubs: Vec<_> = CONTRACTS
-        .iter()
-        .filter(|(name, _)| name.ends_with("/hub.toml"))
-        .map(|(name, text)| (name.clone(), text.clone()))
-        .collect();
-    Layout::from_files(&hubs).unwrap()
-}
-
 fn program() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
     let dir = exe.parent().unwrap();
@@ -57,7 +48,7 @@ fn program() -> PathBuf {
 
 #[tokio::test]
 async fn live_tick_stalls_dedup_restart_raised_limits_and_cli() {
-    let layout = layout();
+    let layout = Layout::built().unwrap();
     let live = LaidOut::start(
         &layout,
         &["watcher", "scheduler", "rules", "state", "operator"],
@@ -185,6 +176,12 @@ async fn live_tick_stalls_dedup_restart_raised_limits_and_cli() {
             .is_none(),
         "watcher check must not write the ledger"
     );
+
+    // Both spellings of health read the hub and pass.
+    for args in [&["health"][..], &["watcher", "health"]] {
+        let health = command().args(args).output().unwrap();
+        assert!(health.status.success(), "{health:?}");
+    }
 
     let mut stalls_stream = state_hub
         .consume("watch-test", &["evt.watcher.stall".to_owned()])

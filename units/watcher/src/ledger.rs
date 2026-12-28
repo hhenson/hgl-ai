@@ -1,16 +1,17 @@
 //! The watcher's incident ledger (`doc.watcher.ledger`), moved from v2
 //! `crates/gh/src/coord/fleet_health.rs` (`Ledger`, `Fault`, `round`).
 //!
-//! Each active stall is recorded under its incident key with a fixed `event_id` before
-//! `evt.watcher.stall.v2` is published, so a crash or redelivery resends under the same
-//! id. Absent keys clear. Gate `not_run_wait` keys keep the work `ids` already named, so
+//! Each active stall is recorded under its incident key. Its event is written to the
+//! `outbox`, whole and under a fixed id, before `evt.watcher.stall.v2` is published, and
+//! leaves it once the hub has it. So a crash or redelivery resends the same event under the
+//! same id, also where the condition has cleared or changed since. Absent keys clear. Gate `not_run_wait` keys keep the work `ids` already named, so
 //! new work not run on the same `(repo, pr, head, main)` reopens reporting.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use hgl_ai_kit::clock::{parse_stamp, utc_stamp};
-use hgl_ai_kit::{Draft, Hub, HubError, Revision};
+use hgl_ai_kit::{About, Draft, Hub, HubError, Revision};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, to_value};
 
@@ -20,6 +21,7 @@ use crate::schema;
 use crate::stall::Stall;
 
 pub const LEDGER_KEY: &str = "doc.watcher.ledger";
+const STALL: &str = "evt.watcher.stall.v2";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ledger {
@@ -27,6 +29,9 @@ pub struct Ledger {
     pub next: u64,
     #[serde(default)]
     pub active: BTreeMap<String, Fault>,
+    /// The events whose publication is not confirmed, in the order they are owed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outbox: Vec<Pending>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub first_seen: FirstSeen,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -49,25 +54,56 @@ pub struct Fault {
     pub gate_ids: BTreeSet<String>,
 }
 
+/// One event as it was first to be published. It never changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pending {
+    /// The incident that it reports.
+    pub key: String,
+    pub event_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<About>,
+    pub body: Value,
+}
+
+impl Pending {
+    fn new(event_id: &str, stall: &Stall) -> Self {
+        Self {
+            key: stall.key.clone(),
+            event_id: event_id.to_owned(),
+            about: stall.about.clone(),
+            body: stall.body.clone(),
+        }
+    }
+
+    fn draft(&self) -> Draft {
+        let mut draft = Draft::new("evt.watcher.stall", self.body.clone())
+            .v(2)
+            .id(&self.event_id);
+        draft.about.clone_from(&self.about);
+        draft
+    }
+}
+
 impl Ledger {
     pub fn is_empty(&self) -> bool {
         self.next == 0
             && self.active.is_empty()
+            && self.outbox.is_empty()
             && self.first_seen.is_empty()
             && self.schedules.is_empty()
             && self.idle.seats.is_empty()
             && self.idle.checked_at.is_empty()
     }
 
-    /// Reconcile `self.active` against `stalls` at `now`. Returns `true` if `self.active`
-    /// or `self.next` changed.
+    /// Reconcile `self.active` against `stalls` at `now` and put each new event in
+    /// `self.outbox`. Returns `true` if any of them or `self.next` changed.
     pub fn reconcile(&mut self, stalls: &[Stall], now: DateTime<Utc>) -> bool {
         self.reconcile_scoped(stalls, now, |_| true)
     }
 
-    fn reconcile_scoped(
+    fn reconcile_scoped<'a>(
         &mut self,
-        stalls: &[Stall],
+        stalls: impl IntoIterator<Item = &'a Stall>,
         now: DateTime<Utc>,
         in_scope: impl Fn(&str) -> bool,
     ) -> bool {
@@ -85,6 +121,7 @@ impl Ledger {
                 None => {
                     let event_id = format!("stall-{since}-{}", self.next);
                     self.next += 1;
+                    self.outbox.push(Pending::new(&event_id, stall));
                     self.active.insert(
                         key.to_owned(),
                         Fault {
@@ -113,10 +150,17 @@ impl Ledger {
                     if new_gate_work || level_changed || repeat_due {
                         let event_id = format!("stall-{since}-{}", self.next);
                         self.next += 1;
+                        self.outbox.push(Pending::new(&event_id, stall));
                         fault.event_id = event_id;
                         fault.notified = false;
                         fault.level = stall.level_tag.clone();
                         fault.gate_ids.extend(stall.gate_ids.iter().cloned());
+                        changed = true;
+                    } else if !fault.notified
+                        && !self.outbox.iter().any(|p| p.event_id == fault.event_id)
+                    {
+                        // Written before the outbox was: its id is owed, its body is lost.
+                        self.outbox.push(Pending::new(&fault.event_id, stall));
                         changed = true;
                     }
                 }
@@ -148,8 +192,9 @@ pub async fn save(
     }
 }
 
-/// Reconcile, persist before publish, publish every unannounced stall as
-/// `evt.watcher.stall.v2`, and mark announced.
+/// Reconcile, persist before publish, publish every event of the outbox as
+/// `evt.watcher.stall.v2`, and take out what the hub has. A stall that does not pass the
+/// contract is an error: it is not recorded, and its incident stays as it was.
 pub async fn publish_stalls(
     hub: &dyn Hub,
     ledger: &mut Ledger,
@@ -170,45 +215,36 @@ pub(crate) async fn publish_scoped(
     force_save: bool,
     in_scope: impl Fn(&str) -> bool,
 ) -> Result<usize, HubError> {
-    let reconciled = ledger.reconcile_scoped(stalls, now, in_scope);
+    let (valid, invalid): (Vec<&Stall>, Vec<&Stall>) = stalls
+        .iter()
+        .partition(|stall| schema::accepts(STALL, &stall.body));
+    let refused: BTreeSet<&str> = invalid.iter().map(|stall| stall.key.as_str()).collect();
+    let mut first_err = refused
+        .first()
+        .map(|key| HubError::Invalid(format!("{key}: invalid {STALL}")));
+    let reconciled =
+        ledger.reconcile_scoped(valid, now, |key| in_scope(key) && !refused.contains(key));
     if (reconciled || force_save) && !(revision == Revision(0) && ledger.is_empty()) {
         revision = save(hub, ledger, revision).await?;
     }
-    let mut by_key: BTreeMap<&str, &Stall> = BTreeMap::new();
-    for s in stalls {
-        by_key.entry(s.key.as_str()).or_insert(s);
-    }
     let stamp = utc_stamp(now);
     let mut published = 0;
-    let mut first_err: Option<HubError> = None;
-    for (key, fault) in &mut ledger.active {
-        if fault.notified {
-            continue;
-        }
-        let Some(stall) = by_key.get(key.as_str()) else {
-            continue;
-        };
-        if !schema::accepts("evt.watcher.stall.v2", &stall.body) {
-            first_err.get_or_insert_with(|| {
-                HubError::Invalid(format!("{key}: invalid evt.watcher.stall.v2"))
-            });
-            continue;
-        }
-        let mut draft = Draft::new("evt.watcher.stall", stall.body.clone())
-            .v(2)
-            .id(&fault.event_id);
-        if let Some(about) = &stall.about {
-            draft = draft.about(about.clone());
-        }
-        match hub.publish(draft).await {
+    for pending in std::mem::take(&mut ledger.outbox) {
+        match hub.publish(pending.draft()).await {
             Ok(_) => {
-                fault.notified = true;
-                fault.notified_at = Some(stamp.clone());
+                // The incident may have cleared, or have a later event, since.
+                if let Some(fault) = ledger.active.get_mut(&pending.key)
+                    && fault.event_id == pending.event_id
+                {
+                    fault.notified = true;
+                    fault.notified_at = Some(stamp.clone());
+                }
                 published += 1;
             }
             Err(e) => {
-                tracing::warn!(key, "publishing evt.watcher.stall: {e}");
+                tracing::warn!(key = pending.key, "publishing evt.watcher.stall: {e}");
                 first_err.get_or_insert(e);
+                ledger.outbox.push(pending);
             }
         }
     }

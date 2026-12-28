@@ -14,6 +14,24 @@ no limit in its code.
 `hgl-ai watcher check` runs the same checks once against the hub and prints what a tick
 would publish without publishing any event or writing the ledger.
 
+`hgl-ai watcher health` prints the service's own checks and fails where one does.
+
+## A stopped scheduler
+
+A stopped scheduler sends no tick. So the watcher keeps a deadline on
+`doc.scheduler.heartbeat`: its `at` plus `stall_limits.scheduler_stale`, armed again by
+each revision of the heartbeat or the rules (`src/heartbeat.rs`). No tick and no write of
+another unit is needed. A fresh heartbeat clears the incident at once. Where there is no
+heartbeat, the limit counts from when the watcher first missed it.
+This is a time-out inside a part and no timed job (hgl-ai#999, Q3, option a).
+
+## The ledger
+
+`doc.watcher.ledger` holds the active incidents and an `outbox`: each event whole, with
+its id, from before it is published until the hub has it. After a crash the same event
+goes out under the same id, also where its condition has cleared or changed by then. The
+hub keeps one event for an id for a day.
+
 ## Ways out
 
 ```
@@ -28,14 +46,14 @@ Copied and adapted from v2 at `main` `96f595fd`:
 | v2 path | v3 path | Change |
 | --- | --- | --- |
 | `crates/build-client/src/fleet_health.rs`, `crates/build-client/src/fleet_health/priority.rs` | `src/fleet_health.rs` | Pure evaluator takes `HealthLimits` from `doc.rules.v2` (no constants in code); reads `doc.state.*`; `Finding` converts to `evt.watcher.stall.v2`. |
-| `crates/gh/src/coord/fleet_health.rs` | `src/ledger.rs`, `src/service.rs` | Tick loop and write-before-publish incident ledger (`doc.watcher.ledger`) move; controller notes go to coordinator. |
+| `crates/gh/src/coord/fleet_health.rs` | `src/ledger.rs`, `src/service.rs` | Tick loop and write-before-publish incident ledger (`doc.watcher.ledger`) move; an event that is not confirmed is kept whole (#5959); controller notes go to coordinator. |
 | `crates/gh/src/fleet_priority.rs` | `src/fleet_health.rs` (`priority_join`, `snapshot_from_state`) | Reads open priority tasks and handoff times from `doc.state.task.*` and holds from `doc.rules.v2`. |
 | `crates/gh/src/coord/idle.rs`, `crates/gh/src/coord/repo_idle.rs` | `src/checks.rs` (`idle`) | Standing-seat idle tracking and repo incident cursor move; notes become `dispatch_idle` stalls; v3 worker stalls (`unbound_work`, `bound_after_task`, `handover_open`, `round_end_owed`) added per `#2445`. |
 | `crates/gh/src/routing/watchdog.rs`, `crates/gh/src/coord/operator.rs` | `src/checks.rs` (`check_ready_stalled`, `operator`) | Reads `doc.state.pr.*` (`waits`, `unread_ready`) for `ready_stalled` (`review` and `landing`). |
 | `crates/gh/src/tasks.rs` (`inbox_watch`) | `src/checks.rs` (`check_unread_inbox`) | Reads `doc.state.seat.*` and `doc.state.task.*`; emits `unread_inbox` stall instead of owner `Status`. |
 | `crates/gh/src/disk_watch.rs`, `crates/watchers/src/host_disk.rs` | `src/disk.rs` | Merged disk level, repeat rule, `largest`, and `over_budget` over `doc.state.host.*` and `doc.rules.v2`. |
 | `crates/gh/src/buildwatch.rs` | `src/checks.rs` (`buildwatch`) | Pure candidate filter kept; triage note delivery goes to coordinator. |
-| `crates/proto/src/timer/engine.rs`, `crates/install/src/doctor.rs` | `src/checks.rs` (`check_scheduler_stale`, `check_schedules_missed`, `scheduler_logic`) | `scheduler_stale` from `doc.scheduler.heartbeat` (checked on ticks and `doc.state.host.*` changes) and `schedule_missed` from `doc.rules.schedules`. |
+| `crates/proto/src/timer/engine.rs`, `crates/install/src/doctor.rs` | `src/heartbeat.rs`, `src/checks.rs` (`check_scheduler_stale`, `check_schedules_missed`, `scheduler_logic`) | `scheduler_stale` from `doc.scheduler.heartbeat` (checked on ticks and at its own deadline) and `schedule_missed` from `doc.rules.schedules`. |
 | `crates/hgl-ai/src/cmd/gh.rs`, `crates/hgl-ai/src/cmd/fleet.rs` | `src/command.rs`, `src/main.rs` | `hgl-ai watcher serve` and `hgl-ai watcher check`. |
 
 Added for v3 contracts: `not_run_wait` (all three targets: `build`, `run`, `gate`, with
@@ -56,10 +74,11 @@ both `seat` and `parts` and gate `ids` reopening), `restart_hold`, `reboot_pendi
 The first unit follows the owner's December 26 scope in #2399, comment 179949.
 
 - #5958 tracks evidence and behavior still needed for B22. Queued moves, builder
-  failures and repeated Ready on watched heads need build and run history.
-  Held inbox tests need unread and admission records. Worker lifecycle, dispatch,
-  PR acknowledgements, reboot transitions, missed slots and disk/idle observations
-  need the source evidence or parity tests described there.
-- #5959 tracks durable pending event payloads, reconnecting host prefix watches,
-  shared kit helpers, and remaining service and restart proofs.
-- #5883 tracks scheduler failure when neither ticks nor host updates arrive.
+  failures and repeated Ready on watched heads need build and run history. No document
+  gives each Ready of a head with its time: `doc.state.pr` has only an unread one, and a
+  row of `doc.state.timeline` names no head. Held inbox tests need unread and admission
+  records. Worker lifecycle, dispatch, PR acknowledgements, reboot transitions, missed
+  slots and disk/idle observations need the source evidence or parity tests described
+  there.
+- #6292 tracks queued tests beside free places. `evt.watcher.stall.v2` has no kind for it,
+  and `doc.tester.resources.v1` does not name `idle_since`.
