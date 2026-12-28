@@ -609,8 +609,7 @@ mod tests {
         Plain,
         /// No answer reaches the hub, and the agent's wait ends.
         Lost,
-        /// All that the agent can read. Whether bytes were there before makes no
-        /// difference to it: a subject holds one answer, as the kit's hub suite shows.
+        /// This refusal replaces the bytes before the agent reads them.
         Refused(&'static str),
     }
     struct Fetched {
@@ -652,15 +651,16 @@ mod tests {
                 let ask = asks.next().await.unwrap().unwrap();
                 let m = ask.message.as_ref().unwrap();
                 asked.push(m.clone());
-                let reply = match plays.next().unwrap_or(Play::Bytes) {
-                    Play::Bytes => Some(part(m, 0o755)),
-                    Play::Plain => Some(part(m, 0o644)),
-                    Play::Refused(why) => Some(Reply::refused(why)),
-                    Play::Lost => None,
-                };
-                match reply {
-                    Some(reply) => builder.answer(m, reply.body(&m.env.id)).await.unwrap(),
-                    None => clock.set(m.env.until.unwrap()),
+                let body = |reply: Reply| reply.body(&m.env.id);
+                match plays.next().unwrap_or(Play::Bytes) {
+                    Play::Bytes => builder.answer(m, body(part(m, 0o755))).await.unwrap(),
+                    Play::Plain => builder.answer(m, body(part(m, 0o644))).await.unwrap(),
+                    Play::Refused(why) => {
+                        builder.answer(m, body(part(m, 0o755))).await.unwrap();
+                        let (target, gone) = (m.reply_target().unwrap(), Reply::refused(why));
+                        builder.replace_reply(&target, body(gone)).await.unwrap();
+                    }
+                    Play::Lost => clock.set(m.env.until.unwrap()),
                 }
                 ask.ack().await.unwrap();
             }
