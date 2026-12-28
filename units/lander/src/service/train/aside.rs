@@ -4,6 +4,7 @@
 use super::*;
 use crate::contract_read::by_operator;
 use crate::evidence::{Target, ready};
+use crate::journal::SetAside;
 
 /// The place of what a member was set aside for. Another visit has another.
 fn key_of(repo: &str, pr: u64, visit: &str) -> Result<String> {
@@ -57,28 +58,23 @@ impl Lander {
             why.with_context(|| format!("{key} has no reason"))?.into(),
         ))
     }
+}
 
-    /// From here on this head only ends, whoever holds the lease. `through`: the place that
-    /// EVT was read to.
-    pub(super) async fn set_aside(
-        &self,
-        ask: &LandAsk,
-        visit: &str,
-        (through, made): (u64, Time),
-        why: &str,
-    ) -> Result<()> {
-        let key = key_of(&ask.repo, ask.pr, visit)?;
-        let row = json!({
+/// What keeps this visit out once the decision that has it is saved. `through`: the place that
+/// EVT was read to. The reason is bounded as on the line of the refusal.
+pub(super) fn set_aside(
+    ask: &LandAsk,
+    visit: &str,
+    (through, made): (u64, Time),
+    why: &str,
+) -> Result<SetAside> {
+    Ok(SetAside {
+        key: key_of(&ask.repo, ask.pr, visit)?,
+        row: json!({
             "repo":ask.repo, "pr":ask.pr, "head":ask.head, "visit":visit,
-            "through":through, "made":made, "why":crate::redact::redact(why)
-        });
-        // One that is there was lifted, or its member would not have been in the train.
-        match self.hub.doc_get(&key).await? {
-            Some(old) => self.hub.doc_update(&key, row, old.revision).await?,
-            None => self.hub.doc_create(&key, row).await?,
-        };
-        Ok(())
-    }
+            "through":through, "made":made, "why":crate::standing::line(why)
+        }),
+    })
 }
 
 #[cfg(test)]

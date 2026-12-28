@@ -2,11 +2,11 @@
 //! prefix is never landed. Keep the original order, halve the unresolved interval and regate
 //! the survivors as one group.
 //!
-//! Only the members that touch the failed unit are suspects, and a probe builds that unit on
-//! that platform alone. A repository without units is one unit that everybody touches. The
-//! search ends at the first member with which the stack is red, so a fault that needs two of
-//! them is of the later one. No member goes back without a build that shows it: either the
-//! failed gate had no other suspect, or a probe parted it from them.
+//! A member goes back only when the stack that ends with it failed and the one right below it is
+//! known green (#6557), in a repository with units and in one without (#6624). Which unit or step
+//! failed names nobody: the shared checks and a unit such as `checks` read the whole checkout. A
+//! fault that needs two members is so of the later one. The stack below is green by the failed
+//! unit if it holds that, and else by its whole gate, as if it had landed first.
 use super::*;
 use crate::journal::Search;
 
@@ -15,38 +15,25 @@ pub(super) const FAILED: End = End {
     kind: "BLOCKED",
 };
 
-/// The members that a failure leaves no choice about, each with what
-/// failed. `search`: its bounds, and every failure at the upper one.
-fn alone<'a>(gate: &TrainGate, search: &'a Search) -> BTreeMap<usize, Vec<&'a plan::TrainFailure>> {
-    let mut found = BTreeMap::<_, Vec<_>>::new();
-    for failure in std::iter::once(&search.failure).chain(&search.siblings) {
-        if let [only] = gate.suspects(failure.unit(), search.good, search.bad)[..] {
-            found.entry(only).or_default().push(failure);
-        }
-    }
-    found
+/// The failure to search with: of the unit that a member touches first, as that can be built
+/// alone at the most tips.
+fn searched(gate: &TrainGate, mut failures: Vec<plan::TrainFailure>) -> Vec<plan::TrainFailure> {
+    let all = gate.members.len();
+    failures.sort_by_key(|f| gate.touching(f.unit(), 0, all).first().copied());
+    failures
 }
 
-/// What a member at fault is told: each failure, and the earlier changes with which alone
+/// What the member at fault is told: each failure, and the earlier changes with which alone
 /// the same passes. Nobody built this change without those, so it can be at fault by itself.
-async fn blame(
-    h: &dyn Hub,
-    gate: &TrainGate,
-    search: &Search,
-    index: usize,
-    failed: &[&plan::TrainFailure],
-) -> Result<String> {
+async fn blame(h: &dyn Hub, gate: &TrainGate, search: &Search) -> Result<String> {
     let mut why = Vec::new();
-    for failure in failed {
+    for failure in std::iter::once(&search.failure).chain(&search.siblings) {
         let told = failure.told(&failure.evidence(h).await?);
         why.push(format!("{failure}, {told}"));
     }
-    let suspects = |good, bad| gate.suspects(search.failure.unit(), good, bad);
-    // Only the last one of a search has a pass right before it.
-    let proven = search.good > 0 && suspects(search.good, index).is_empty();
-    let before: Vec<_> = suspects(0, if proven { index } else { 0 })
-        .into_iter()
-        .map(|i| format!("#{}", gate.members[i].staged.pr))
+    let before: Vec<_> = gate.members[..search.good]
+        .iter()
+        .map(|m| format!("#{}", m.staged.pr))
         .collect();
     let without = match &before[..] {
         [] => String::new(),
@@ -165,6 +152,7 @@ impl Lander {
             .map(|c| c.view.through)
             .min()
             .context("missing history")?;
+        let failures = searched(gate, failures);
         let search = if let Some(failure) = failures.first() {
             Search {
                 good: gate.search.as_ref().map_or(0, |search| search.good),
@@ -199,33 +187,21 @@ impl Lander {
             None => true,
         };
         if !previous_current || !search.current(h).await? {
-            let mut full = gate.clone();
-            full.restart();
             enabled()?;
-            journal
-                .save_train(journal.train().to_vec(), Some(full))
-                .await?;
+            journal.restart_train(gate).await?;
             return Ok(true);
         }
         let through = self.train_tail(candidates, through).await?;
-        let mut first = None;
-        for (index, failed) in alone(gate, &search) {
-            let why = blame(h, gate, &search, index, &failed).await?;
-            let Candidate { ask, answered, .. } = &candidates[index];
-            enabled()?;
-            // Saved before the refusal, so a crash between them takes nobody again.
-            self.set_aside(ask, &answered.visit, (through, made), &why)
-                .await?;
-            first.get_or_insert((*ask, refused(ask, FAILED, &why, Some(main))));
-        }
-        // The others that are set aside end at the next look.
-        let decision = first.map_or_else(
-            || {
-                let siblings = Vec::new();
-                Ok(Search { siblings, ..search })
-            },
-            Err,
-        );
+        let decision = if search.good + 1 == search.bad {
+            let Candidate { ask, answered, .. } = &candidates[search.good];
+            let why = blame(h, gate, &search).await?;
+            let aside = aside::set_aside(ask, &answered.visit, (through, made), &why)?;
+            Err((*ask, refused(ask, FAILED, &why, Some(main)), Some(aside)))
+        } else {
+            // Those of other units and platforms say nothing of a lower tip.
+            let siblings = Vec::new();
+            Ok(Search { siblings, ..search })
+        };
         enabled()?;
         journal.narrow_train(gate, decision).await?;
         Ok(true)
@@ -257,19 +233,23 @@ mod tests {
 
     /// The third is the kit, which has every unit.
     #[test]
-    fn a_probe_ends_at_a_member_of_the_failed_unit_and_builds_that_alone() -> Result<()> {
+    fn a_probe_builds_the_failed_unit_or_the_whole_gate_of_a_tip_without_it() -> Result<()> {
         let units = ["bravo", "alpha", "kit", "alpha", "bravo", "bravo"];
         let (_, _, mut gate) = gated(&units)?;
         let whole = gate.targets()?;
         assert!(whole.len() > 2, "{whole:?}");
-        for (unit, bounds, suspects, width) in [
+        for (unit, bounds, touching, width) in [
             ("bravo", (0, 6), vec![0, 2, 4, 5], 3),
             ("bravo", (0, 3), vec![0, 2], 1),
+            // The one left, the one right below it, and any other that is left then.
+            ("bravo", (1, 6), vec![2, 4, 5], 3),
             ("bravo", (3, 6), vec![4, 5], 5),
+            ("bravo", (3, 5), vec![4], 4),
+            ("alpha", (3, 6), vec![3], 4),
             ("alpha", (0, 6), vec![1, 2, 3], 2),
-            ("alpha", (2, 6), vec![2, 3], 3),
+            ("alpha", (4, 6), vec![], 5),
         ] {
-            assert_eq!(gate.suspects(unit, bounds.0, bounds.1), suspects);
+            assert_eq!(gate.touching(unit, bounds.0, bounds.1), touching);
             gate.search = Some(search(unit, bounds));
             assert_eq!(gate.width(), width, "{unit} {bounds:?}");
             let [target] = &gate.targets()?[..] else {
@@ -281,31 +261,24 @@ mod tests {
             );
             // The rest of the gate stays what it is.
             assert_eq!(gate.whole()?, whole);
-            assert!(alone(&gate, gate.search.as_ref().unwrap()).is_empty());
         }
+        gate.search = Some(search("alpha", (0, 2)));
+        assert_eq!(gate.width(), 1);
+        assert_eq!(gate.targets()?, gate.members[0].targets);
         gate.search = Some(search("later", (0, 6)));
         assert!(gate.targets().is_err());
         Ok(())
     }
 
-    /// Everybody is a suspect there, and nobody goes back before a build parts the last two.
+    /// Everybody touches the only unit there.
     #[test]
     fn without_units_the_halves_are_of_all_members_on_the_failed_platform() -> Result<()> {
         let mut gate = whole(6)?;
         let all = gate.targets()?;
         assert_eq!(all[0].platforms.len(), 2);
-        for (bounds, width, only) in [
-            ((0, 6), 3, None),
-            ((0, 3), 1, None),
-            ((3, 6), 4, None),
-            ((4, 6), 5, None),
-            ((0, 1), 1, Some(0)),
-            ((5, 6), 6, Some(5)),
-        ] {
+        for (bounds, width) in [((0, 6), 3), ((0, 3), 1), ((3, 6), 4), ((4, 6), 5)] {
             let mut found = search("bravo", bounds);
             found.failure.unit = None;
-            let named: Vec<_> = alone(&gate, &found).into_keys().collect();
-            assert_eq!(named, Vec::from_iter(only), "{bounds:?}");
             gate.search = Some(found);
             assert_eq!(gate.width(), width, "{bounds:?}");
             let [target] = &gate.targets()?[..] else {
@@ -320,19 +293,15 @@ mod tests {
         Ok(())
     }
 
+    /// Whichever of them is told first, the same one is searched with.
     #[test]
-    fn each_failure_with_one_suspect_names_it() -> Result<()> {
-        let (_, _, gate) = gated(&["bravo", "alpha", "alpha", "later"])?;
-        let mut found = search("bravo", (0, 4));
-        found.siblings = vec![failure("alpha"), failure("later"), failure("later")];
-        let named: Vec<_> = alone(&gate, &found)
-            .into_iter()
-            .map(|(i, failed)| (i, failed.len()))
-            .collect();
-        assert_eq!(named, [(0, 1), (3, 2)]);
-        // The first of the two passes, so it is the other one.
-        let found = search("alpha", (2, 3));
-        assert_eq!(alone(&gate, &found).into_keys().collect::<Vec<_>>(), [2]);
+    fn a_search_goes_on_with_the_unit_that_is_touched_first() -> Result<()> {
+        let (_, _, gate) = gated(&["bravo", "alpha", "later"])?;
+        for order in [["later", "alpha", "bravo"], ["bravo", "later", "alpha"]] {
+            let found = searched(&gate, order.map(failure).to_vec());
+            let units: Vec<_> = found.iter().filter_map(|f| f.unit.as_deref()).collect();
+            assert_eq!(units, ["bravo", "alpha", "later"]);
+        }
         Ok(())
     }
 

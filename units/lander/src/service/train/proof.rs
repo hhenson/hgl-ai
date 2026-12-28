@@ -21,22 +21,28 @@ pub(super) struct Waits {
     pub(super) why: Option<String>,
     /// The pairs that failed. Empty while something else has to be cleared up first.
     pub(super) failures: Vec<plan::TrainFailure>,
-    /// A request is itself at fault, so it is not sent once more. Nobody else gets on.
-    pub(super) over: bool,
+    /// `why` is of a request at fault or of evidence that disagrees. Nothing that the train
+    /// does ends that.
+    pub(super) stuck: bool,
 }
 
-/// What the gate of now has to prove, in the order of the whole one. A lander before #6624
+/// What the gate of now has to prove, in the order of its targets. A lander before #6624
 /// asked for a probe of a repository without units on every platform. Such a probe ends as
 /// it began.
 fn pairs(gate: &TrainGate, jobs: &TrainJobs) -> Result<Vec<(String, String)>> {
     let now = gate.targets()?;
+    let all = if gate.unit_train() {
+        now.clone()
+    } else {
+        gate.whole()?
+    };
     let asked = |unit: &str, platform: &String| {
         now.iter()
             .any(|t| t.unit == unit && t.platforms.contains(platform))
             || jobs.values().any(|job| job.target() == (unit, platform))
     };
     let mut pairs = Vec::new();
-    for GateUnit { unit, platforms } in gate.whole()? {
+    for GateUnit { unit, platforms } in all {
         let of = platforms.into_iter().filter(|p| asked(&unit, p));
         pairs.extend(of.map(|platform| (unit.clone(), platform)));
     }
@@ -148,22 +154,24 @@ impl Tip {
             }
         }
         if found.len() < pairs.len() {
-            waits.over = waits.failures.is_empty() && !ended.is_empty();
+            waits.stuck = stuck.is_some() || (waits.failures.is_empty() && !ended.is_empty());
             if !ended.is_empty() || stuck.is_some() {
                 waits.requests.clear();
             }
             if stuck.is_some() {
                 waits.failures.clear();
             }
-            waits.why = (!ended.is_empty())
-                .then(|| ended.join("; "))
-                .or(stuck)
+            // What nobody can clear up here comes first, whatever else failed beside it.
+            let ends: Vec<_> = stuck.into_iter().chain(ended).collect();
+            waits.why = (!ends.is_empty())
+                .then(|| ends.join("; "))
                 .or(held)
                 .or(refused);
             return Ok(Proof::Waiting(waits));
         }
         if units && let Err(why) = distinct(&found) {
             waits.why = Some(format!("{why:#}"));
+            waits.stuck = true;
             return Ok(Proof::Waiting(waits));
         }
         Ok(Proof::Passed(

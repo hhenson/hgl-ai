@@ -429,13 +429,13 @@ fn each_member_takes_its_own_share_of_one_proof_and_the_mark_takes_it_all() -> R
 fn what_a_red_train_cost_is_kept_until_main_moves() -> Result<()> {
     let mut kept = dispatch(false)?;
     let gate = kept.train_gate.clone().context("no gate")?;
-    let main = gate.members[0].staged.main.clone();
-    let ask = |kept: &mut Kept, n: u32, told: Option<Told>| {
+    let again = Time::UNIX_EPOCH;
+    let ask = |kept: &mut Kept, n: u32, unit: &str, told: Option<Told>| {
         let job = TrainJob {
-            unit: Some("bravo".into()),
+            unit: Some(unit.into()),
             build: format!("20261218-010000-{n:06x}"),
             platform: "linux-x86_64".into(),
-            until: Time::UNIX_EPOCH,
+            until: again,
         };
         kept.train_jobs.insert(format!("gate-{n}"), job);
         if let Some(told) = told {
@@ -443,38 +443,113 @@ fn what_a_red_train_cost_is_kept_until_main_moves() -> Result<()> {
             kept.train_answers.insert(format!("gate-{n}"), answer);
         }
     };
-    let builds = |kept: &Kept| kept.train_red.as_ref().map(|red| red.builds);
-
-    // No gate was red yet.
-    ask(&mut kept, 1, Some(Told::Accepted));
-    kept.replace_gate(Some(gate.clone()));
-    assert_eq!(builds(&kept), None);
-
-    let red = Red {
-        main: main.clone(),
-        builds: 2,
+    let refused = || Told::Refused {
+        why: "full".into(),
+        again,
     };
-    kept.train_red = Some(red);
-    // One was taken, one has no answer yet, and two were not taken.
-    let again = Time::UNIX_EPOCH;
-    let why = "full".to_owned();
-    ask(&mut kept, 1, Some(Told::Accepted));
-    ask(&mut kept, 2, None);
-    ask(&mut kept, 3, Some(Told::Late { again }));
-    ask(&mut kept, 4, Some(Told::Refused { why, again }));
+    let red = |kept: &Kept| kept.train_red.as_ref().map(|red| (red.builds, red.charged));
+
+    // The first of each pair costs nothing, nor does one that no builder took.
+    ask(&mut kept, 1, "alpha", Some(Told::Late { again }));
+    ask(&mut kept, 2, "alpha", Some(Told::Accepted));
+    ask(&mut kept, 3, "bravo", None);
     kept.replace_gate(Some(gate.clone()));
-    assert_eq!(builds(&kept), Some(4));
+    assert_eq!(red(&kept), None);
     assert!(kept.train_jobs.is_empty() && kept.train_answers.is_empty());
 
+    // A repeat counts before anything failed, and the same members again are extra.
+    ask(&mut kept, 1, "alpha", Some(Told::Accepted));
+    ask(&mut kept, 2, "alpha", None);
+    ask(&mut kept, 3, "bravo", Some(refused()));
+    ask(&mut kept, 4, "bravo", Some(Told::Accepted));
+    kept.replace_gate(Some(gate.clone()));
+    assert_eq!(red(&kept), Some((1, true)));
+    ask(&mut kept, 1, "alpha", Some(Told::Accepted));
+    ask(&mut kept, 2, "bravo", None);
+    ask(&mut kept, 3, "bravo", Some(refused()));
     // Between two gates there is none.
     kept.replace_gate(None);
-    assert_eq!(builds(&kept), Some(4));
+    assert_eq!(red(&kept).map(|red| red.0), Some(3));
     let saved = json!({"train_red":kept.train_red});
     assert_eq!(part::<Red>(&saved, "train_red")?, kept.train_red);
+
+    // One that a refusal left is extra. One that a person made is not.
+    let mut left = gate.clone();
+    let gone = left.members.pop().context("no member")?.request;
+    for (back, charged) in [(Some(gone), true), (None, false)] {
+        let mut kept = kept.clone();
+        kept.train_red.as_mut().context("no count")?.back = back;
+        kept.replace_gate(Some(left.clone()));
+        assert_eq!(red(&kept), Some((3, charged)));
+    }
+    kept.replace_gate(Some(left));
+    kept.replace_gate(Some(gate.clone()));
+    assert_eq!(red(&kept), Some((3, false)));
 
     let mut moved = gate;
     moved.members[0].staged.main = "7".repeat(40);
     kept.replace_gate(Some(moved));
-    assert_eq!(builds(&kept), None);
+    assert_eq!(red(&kept), None);
+    Ok(())
+}
+
+/// What is to be sent is weighed before it leaves, and what is saved already is not again.
+#[test]
+fn the_cost_of_a_request_is_known_before_it_is_sent() -> Result<()> {
+    let of = |unit: &str, id: &str| {
+        let body = json!({"unit":unit, "platform":"linux", "arch":"x86_64"});
+        Draft::new("req.builder.run", body).id(id)
+    };
+    let job = TrainJob {
+        unit: Some("alpha".into()),
+        build: "20261218-010000-000001".into(),
+        platform: "linux-x86_64".into(),
+        until: Time::UNIX_EPOCH,
+    };
+    let jobs = TrainJobs::from([("gate-1".to_owned(), job)]);
+    let asked = [
+        of("alpha", "gate-1"),
+        of("alpha", "gate-2"),
+        of("bravo", "gate-3"),
+    ];
+    for (charged, extra, more) in [(false, 0, 1), (true, 1, 2)] {
+        let cost = Cost::of(&jobs, &crate::plan::Asked::new(), charged);
+        assert_eq!(
+            (cost.extra(), cost.more(&asked)),
+            (extra, more),
+            "{charged}"
+        );
+    }
+    Ok(())
+}
+
+/// A holder that lost its lease comes late with an earlier decision. Read with that place, the
+/// Ready between the two would count once more.
+#[tokio::test]
+async fn an_earlier_decision_does_not_replace_a_later_one() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let hub = hub.connect("lander");
+    let made = |days| Time::UNIX_EPOCH + chrono::Duration::days(days);
+    let aside = |through: u64, days| SetAside {
+        key: "doc.lander.aside.demo.12.0".into(),
+        row: json!({"visit":"visit-12", "through":through, "made":made(days)}),
+    };
+    // One of an earlier lander names no place.
+    let mut unplaced = aside(0, 0);
+    unplaced.row = json!({"visit":"visit-12"});
+    // `through` in an EVT that was made later says nothing about an earlier one.
+    for (write, kept) in [
+        (unplaced.clone(), unplaced.clone()),
+        (aside(40, 1), aside(40, 1)),
+        (aside(60, 1), aside(60, 1)),
+        (aside(40, 1), aside(60, 1)),
+        (unplaced, aside(60, 1)),
+        (aside(3, 2), aside(3, 2)),
+        (aside(70, 1), aside(3, 2)),
+    ] {
+        write.write(&hub).await?;
+        let doc = hub.doc_get(&write.key).await?.context("no row")?;
+        assert_eq!(doc.value, kept.row);
+    }
     Ok(())
 }

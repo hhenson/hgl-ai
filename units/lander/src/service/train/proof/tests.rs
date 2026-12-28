@@ -472,6 +472,40 @@ async fn a_failed_pair_is_named_and_one_that_was_not_run_is_asked_for_again() ->
     assert!(waits.requests.is_empty() && waits.failures.is_empty());
     let why = "alpha linux-x86_64: build not run: no builder for this platform";
     assert_eq!(waits.why.as_deref(), Some(why));
+    assert!(waits.stuck);
+    Ok(())
+}
+
+/// A role can have asked for tests of its own on the build of the gate.
+#[tokio::test(start_paused = true)]
+async fn only_the_tests_of_the_gate_itself_are_asked_for_again() -> Result<()> {
+    let own = |scene: &mut Scene, kind: &str| {
+        let pair = &mut scene.pairs[1];
+        pair.verdict["env"]["kind"] = json!("evt.tester.not_run");
+        pair.verdict["env"]["time"] = json!("19700101T000000Z");
+        for (key, value) in [("status", "stopped"), ("reason", "ended"), ("kind", kind)] {
+            pair.verdict["body"][key] = json!(value);
+        }
+        pair.run["status"] = json!("running");
+    };
+    let mut scene = Scene::new().await?;
+    own(&mut scene, "release");
+    assert_eq!(scene.waits().await.requests.len(), 1);
+
+    // Its record says what it was, whatever the event is of.
+    let asked = scene.pairs[1].run["asked"].clone();
+    scene.pairs[1].run["asked"] = json!({"request":{"env":{"id":"custom-1"}}});
+    scene.pairs[1].run["kind"] = json!("custom");
+    let waits = scene.waits().await;
+    assert!(waits.requests.is_empty() && waits.why.is_none());
+
+    // Of a peer's run there is no record here.
+    scene.pairs[1].run["asked"] = asked;
+    scene.pairs[1].run["id"] = json!("20261219-120000-d10001");
+    for (kind, requests) in [("custom", 0), ("rehearsal", 0), ("release", 1)] {
+        own(&mut scene, kind);
+        assert_eq!(scene.waits().await.requests.len(), requests, "{kind}");
+    }
     Ok(())
 }
 

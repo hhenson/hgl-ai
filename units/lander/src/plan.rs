@@ -718,10 +718,14 @@ impl Gate<'_> {
                 let why = refusals.get(&id).map_or("no reason known", String::as_str);
                 anyhow::bail!("{platform}: the pass {id} does not prove this gate: {why}");
             }
-            if let Some(m) = self
-                .events("tester", "evt.tester.not_run")
-                .find(|m| m.body["build"] == id)
-            {
+            let mut unrun = None;
+            let told = self.events("tester", "evt.tester.not_run");
+            for m in told.filter(|m| m.body["build"] == id) {
+                if unrun.is_none() && tests_of_gate(hub, &m.body).await? {
+                    unrun = Some(m);
+                }
+            }
+            if let Some(m) = unrun {
                 held = Some(later(m).ok_or_else(|| not_run("tests", platform, &m.body))?);
                 after = id;
                 continue;
@@ -733,6 +737,27 @@ impl Gate<'_> {
 
 const BUILD: &str = "doc.builder.build";
 const RUN: &str = "doc.tester.run";
+
+/// Whether this record is of the tests that a build starts by itself, or of a repeat of them
+/// that the tester made. Nobody asked for either.
+pub(crate) fn automatic_release(r: &Value) -> bool {
+    r["kind"] == "release"
+        && r["replaces"].is_null()
+        && r["asked"]["event"]["kind"] == "evt.builder.built"
+        && r["asked"]["event"]["build"] == r["build"]
+        && r["asked"]["request"].is_null()
+        && (r["retry_of"].is_null() || r["automatic_retry"] == true)
+}
+
+/// Whether these tests that were not run are those of the gate. A role can have asked for
+/// tests of its own on the same build. A peer can tell of a run that has no record here.
+async fn tests_of_gate(hub: &dyn Hub, told: &Value) -> Result<bool> {
+    let run = told["id"].as_str().unwrap_or_default();
+    Ok(match hub.doc_get(&format!("{RUN}.{run}")).await? {
+        Some(doc) => automatic_release(&doc.value),
+        None => !matches!(told["kind"].as_str(), Some("custom" | "rehearsal")),
+    })
+}
 
 /// Automatic retries retain the original request and get a new build ID.
 pub(crate) fn owns_gate(
@@ -1912,7 +1937,8 @@ pub(crate) mod tests {
                     .await?;
                 events.push(hub.read_at(&sent.place).await?.unwrap());
                 let run = "20261218-000000-cccccc";
-                let row = json!({"id":run,"build":id,"host":"test-a",
+                let row = json!({"id":run,"build":id,"host":"test-a","kind":"release",
+                    "asked":{"event":{"kind":"evt.builder.built","build":id}},
                     "status":"not-run","reason":"host fault"});
                 memory
                     .connect("tester.test-b")
