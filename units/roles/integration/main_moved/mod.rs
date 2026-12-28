@@ -913,13 +913,18 @@ fn a_loss_in_the_merge_that_waits_is_refused_at_once_and_mended_in_that_turn() {
 fn a_loss_declared_while_the_merge_waits_holds_to_the_ready() {
     let f = Fixture::new();
     let main = conflicting_page(&f);
-    let declaration = format!("Intentional merge deletion {main} \"page\": It moved.");
+    // As an author does it: the line of the refusal, with a reason for its last word.
     f.model(&format!(
-        "{CUT}; hgl-ai note send --kind ready --headline Shorter. --body '{declaration}' --json >../../../ack"
+        "{CUT}; if {READY} 2>../../../refusal; then exit 1; fi; \
+         sed -n 's/.*include `\\(.*\\)REASON`.*/\\1It moved./p' ../../../refusal >../../../body; \
+         hgl-ai note send --kind ready --headline Shorter. --body-file ../../../body --json >../../../ack"
     ));
     let asked = f.turn(&assign());
+    let declared = fs::read_to_string(f.root.join("body")).unwrap();
+    let start = format!("Intentional merge deletion {main} ");
+    assert!(declared.starts_with(&start), "{declared}");
     assert_eq!(f.rev("HEAD^2"), Some(main));
-    assert_ready_remark(&f, &asked, &declaration);
+    assert_ready_remark(&f, &asked, declared.trim());
 }
 
 #[test]

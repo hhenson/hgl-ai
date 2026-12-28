@@ -216,7 +216,7 @@ impl Worker {
                     "ended before a builder took it",
                     Some("ended"),
                 );
-                claim.value["host"] = self.lane.cfg.host.clone().into();
+                landing::assign(&mut claim, &self.lane.cfg.host);
                 claim.value["unsupported"] = true.into();
                 claim.value["submission"] = r;
                 match h.doc_update(&name, claim.value, claim.revision).await {

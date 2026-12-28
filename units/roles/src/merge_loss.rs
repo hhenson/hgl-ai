@@ -463,9 +463,19 @@ impl Merge<'_> {
     }
 
     /// Whether `author` gives a reason for the deletion. A merge that waited when the Ready
-    /// was asked for is named by its main, also once it has its commit.
+    /// was asked for is named by its main, also once it has its commit. The author copies the
+    /// line from a refusal, which each unit that hands it on escapes once more.
     fn declared(&self, path_label: &str, author: &str) -> bool {
-        let named = [self.commit, self.main].map(|name| declaration(name, path_label));
+        const MOST_ESCAPED: usize = 3;
+        let labels: Vec<_> = std::iter::successors(Some(path_label.to_owned()), |label| {
+            Some(crate::redact::escape(label))
+        })
+        .take(1 + MOST_ESCAPED)
+        .collect();
+        let named: Vec<_> = [self.commit, self.main]
+            .iter()
+            .flat_map(|name| labels.iter().map(|label| declaration(name, label)))
+            .collect();
         author.lines().any(|line| {
             named
                 .iter()
@@ -659,6 +669,25 @@ mod tests {
         ] {
             assert_eq!(merge.declared("\"a\"", text), declared, "{text}");
             assert_eq!(waiting.declared("\"a\"", text), declared, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_declaration_copied_from_an_escaped_refusal_holds() {
+        let merge = Merge {
+            commit: "c1",
+            main: "m1",
+            waits: false,
+        };
+        for path in ["src/a.rs", "it's \"a\" \\ b", "tab\there"] {
+            let label = path_label(path.as_bytes());
+            let mut line = format!("{} moved", declaration("c1", &label));
+            // As told in the turn, then in a failed turn's reason, then by the coordinator.
+            for times in 0..=3 {
+                assert!(merge.declared(&label, &line), "{times}: {line}");
+                assert!(!merge.declared("\"other\"", &line), "{times}: {line}");
+                line = crate::redact::single_line(&line, 1024);
+            }
         }
     }
 

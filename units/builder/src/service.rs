@@ -419,7 +419,7 @@ impl Builder {
 }
 #[async_trait]
 impl Unit for Builder {
-    async fn checks(&self, _: &Ctx) -> Vec<hgl_ai_kit::Check> {
+    async fn checks(&self, ctx: &Ctx) -> Vec<hgl_ai_kit::Check> {
         use hgl_ai_kit::Check;
         let lane = &self.jobs.lane;
         if self.jobs.shutdown.is_cancelled() || !lane.available() {
@@ -429,7 +429,11 @@ impl Unit for Builder {
                 "check builder service and connection",
             )]
         } else {
-            vec![Check::ok("executor", &lane.cfg.host)]
+            let mut checks = vec![Check::ok("executor", &lane.cfg.host)];
+            if ctx.hub.host().is_some() {
+                checks.push(self.jobs.claims_check());
+            }
+            checks
         }
     }
     async fn request_host(
@@ -544,6 +548,8 @@ pub struct Worker {
     reserved: Arc<Mutex<BTreeMap<String, queue::Hold>>>,
     replies: Arc<replies::Replies>,
     unsubmitted: Arc<Mutex<BTreeSet<String>>>,
+    /// What the last look at the ages of the claims found.
+    claims_seen: Arc<tokio::sync::watch::Sender<Option<hgl_ai_kit::Check>>>,
     retry_landing: Arc<tokio::sync::Notify>,
     /// A build has met a fault of main to tell.
     faults: Arc<tokio::sync::Notify>,
@@ -607,6 +613,7 @@ impl Worker {
             reserved: Default::default(),
             replies: Default::default(),
             unsubmitted: Default::default(),
+            claims_seen: Default::default(),
             retry_landing: Default::default(),
             faults: Default::default(),
             cleanup: Default::default(),

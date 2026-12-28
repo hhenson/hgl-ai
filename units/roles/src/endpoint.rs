@@ -235,9 +235,10 @@ pub async fn submit(
         addr.ip().is_loopback(),
         "note send endpoint is not loopback"
     );
+    let request = serde_json::json!({"token":token,name:asked});
+    let longest = longest(name, &request[name]);
     let exchange = async {
         let mut stream = TcpStream::connect(addr).await?;
-        let request = serde_json::json!({"token":token,name:asked});
         let mut encoded = serde_json::to_vec(&request)?;
         encoded.push(b'\n');
         stream.write_all(&encoded).await?;
@@ -255,12 +256,17 @@ pub async fn submit(
             _ => anyhow::bail!("malformed note send answer"),
         }
     };
-    let longest = match name {
-        "draft" | "merge_again" | "ask" | "act" => GIT_TIMEOUT,
+    timeout(longest, exchange).await?
+}
+
+/// How long a command waits for its answer. Of the drafts only a Ready waits for Git.
+fn longest(name: &str, asked: &Value) -> Duration {
+    match name {
+        "merge_again" | "ask" | "act" => GIT_TIMEOUT,
+        "draft" if asked["kind"] == "ready" => GIT_TIMEOUT,
         "record" => RECORD_TIMEOUT,
         _ => EXCHANGE_TIMEOUT,
-    };
-    timeout(longest, exchange).await?
+    }
 }
 
 /// Compare the per-turn token without an early exit on a mismatch.
@@ -310,6 +316,14 @@ mod tests {
             r#"{"prepared":null,"read":{}}"#,
         ] {
             assert_eq!(one(bad), None, "{bad}");
+        }
+    }
+    #[test]
+    fn only_a_ready_among_the_drafts_waits_for_git() {
+        let draft = |kind: &str| longest("draft", &serde_json::json!({"kind":kind}));
+        assert_eq!(draft("ready"), GIT_TIMEOUT);
+        for kind in ["receipt", "signoff", "blocked", "done", "report"] {
+            assert_eq!(draft(kind), EXCHANGE_TIMEOUT, "{kind}");
         }
     }
     #[test]

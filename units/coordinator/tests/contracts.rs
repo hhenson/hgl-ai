@@ -599,6 +599,11 @@ fn bind_requests(p: &Player) -> Vec<Message> {
 /// Handle the event while this host's bridge gives no answer. A bind on any
 /// other host is done.
 async fn with_silence(d: Dispatch, p: &Player, ctx: &Ctx, m: &Message, silent: &str) -> Handled {
+    in_silence(p, silent, d.handle(ctx, m)).await
+}
+
+/// Do this while the bridge of the `silent` host answers no bind.
+async fn in_silence<T>(p: &Player, silent: &str, work: impl Future<Output = T>) -> T {
     let mut n = bind_requests(p).len();
     let answers = async {
         loop {
@@ -615,7 +620,7 @@ async fn with_silence(d: Dispatch, p: &Player, ctx: &Ctx, m: &Message, silent: &
         }
     };
     tokio::select! {
-        outcome = d.handle(ctx, m) => outcome,
+        outcome = work => outcome,
         _ = answers => unreachable!(),
     }
 }

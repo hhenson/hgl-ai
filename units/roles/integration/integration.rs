@@ -129,8 +129,14 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::below("")
+    }
+
+    /// The fixture in the directory `below` of its temporary one.
+    fn below(below: &str) -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join(below);
+        fs::create_dir_all(&root).unwrap();
         let src = root.join("work/demo-12/src");
         let forge = root.join("forge.git");
         // Model the host's scratch separately from the task filesystem.
@@ -2118,7 +2124,8 @@ fn a_failed_free_does_not_retire_the_ready_wait() {
 
 #[test]
 fn turn_end_formats_only_changed_source_and_keeps_a_file_rustfmt_refuses() {
-    let f = Fixture::new();
+    // As a worker's own directory is, so that each absolute path in it is masked.
+    let f = Fixture::below("home/someone");
     fs::write(
         f.src.join("rust-toolchain.toml"),
         "[toolchain]\nchannel = \"1.100.99\"\n",
@@ -2307,12 +2314,9 @@ exec run/program "$@""#,
     assert_eq!(refused["round_end"]["pushed"], false, "{refused}");
     let journal = read(&work);
     assert!(journal.get("formatting").is_none());
-    assert!(
-        journal["pending_format_archives"][0]
-            .as_str()
-            .unwrap()
-            .contains(&saved_name)
-    );
+    let notice = journal["pending_format_archives"][0].as_str().unwrap();
+    assert!(notice.contains(&saved_name), "{notice}");
+    assert!(!notice.contains("home/someone"), "{notice}");
 
     fs::remove_file(git_dir.join("CHERRY_PICK_HEAD")).unwrap();
     next["turn_id"] = "20261219T130000Z-host-a-impl-demo-12-1-4".into();
@@ -2325,6 +2329,7 @@ exec run/program "$@""#,
     assert_eq!(journal["format_errors"][0], f.head());
     let warnings = journal["format_errors"][1].as_str().unwrap();
     assert!(warnings.contains(&saved_name), "{warnings}");
+    assert!(!warnings.contains("home/someone"), "{warnings}");
     assert_eq!(
         fs::read_to_string(git_dir.join(saved_name)).unwrap(),
         unformatted
