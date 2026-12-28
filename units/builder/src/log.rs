@@ -108,18 +108,12 @@ pub(crate) fn attach_failure(location: &LogLocation, id: &str, host: &str, body:
         ) else {
             continue;
         };
-        let formatter = !failure.diff.is_empty();
         for text in [failure.diagnostics, failure.diff] {
             if !text.is_empty() {
                 priority.push(json!({"step": step.name, "message": text.trim_end_matches('\n')}));
             }
         }
-        // A formatter suffix can start in a different file's hunk. The priority
-        // block has its own header and can be shortened from the end by kit.
-        tails.insert(
-            step.name.as_str(),
-            if formatter { b"\n".to_vec() } else { tail },
-        );
+        tails.insert(step.name.as_str(), tail);
     }
 
     // Give kit the original log lines before the summary messages. Keep the
@@ -146,7 +140,6 @@ struct FailureLines {
     ranges: Vec<Range<u64>>,
     diagnostics: String,
     diff: String,
-    diff_ended: bool,
 }
 
 impl FailureLines {
@@ -171,7 +164,6 @@ impl FailureLines {
             ranges,
             diagnostics: String::new(),
             diff: String::new(),
-            diff_ended: false,
         }
     }
 
@@ -186,13 +178,7 @@ impl FailureLines {
             .is_some_and(|(_, line)| {
                 !line.is_empty() && line.bytes().all(|byte| byte.is_ascii_digit())
             });
-        if header && !self.diff.is_empty() {
-            self.diff_ended = true;
-        }
-        (
-            diagnostic,
-            !self.diff_ended && (header || !self.diff.is_empty()),
-        )
+        (diagnostic, header || !self.diff.is_empty())
     }
 }
 

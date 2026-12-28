@@ -136,8 +136,10 @@ async fn a_recovered_ready_failure_sends_the_format_diff_to_its_worker() {
     let file = checkout.join("src/some file.rs");
     let header = format!("Diff in {}:10:", file.display());
     let outside = ["/", "home", "/other/private.txt"].concat();
+    let second = checkout.join("src/second.rs");
     let log = format!(
-        "{header}\n-fn f(){{}}\n+fn f() {{}}\nartifact {outside}\npassword=&quot;SAMPLE_CREDENTIAL&quot;\n{}",
+        "{header}\n-fn f(){{}}\n+fn f() {{}}\nartifact {outside}\npassword=&quot;SAMPLE_CREDENTIAL&quot;\nDiff in {}:22:\n-old\n+new\n{}",
+        second.display(),
         "+formatting output\n".repeat(crate::log::MAX as usize / 12),
     );
     let diagnostic = format!(
@@ -211,6 +213,7 @@ async fn a_recovered_ready_failure_sends_the_format_diff_to_its_worker() {
         )),
         "{format}"
     );
+    assert!(format.contains("Diff in src/second.rs:22:\n-old\n+new\n"));
     assert_eq!(compile["step"], "compile");
     let compile = compile["text"].as_str().unwrap();
     assert!(
