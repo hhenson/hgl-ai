@@ -171,6 +171,16 @@ neither `request-claim` nor `request-host`.
   passed copy names its host, so it is not passed on. An original given again may be answered
   beside its pass, and a pass repeated after the window is one more read.
 
+Each read-only name has room for sixteen concurrent deliveries, from routing through
+acknowledgement. They may finish out of order. A full set of artifact reads leaves room
+for log reads, health and requests that write. The service returns excess deliveries
+to the hub for retry after `Service::retry`, with a minimum delay of one second. Up to sixteen
+returns can await confirmation before the service pauses request intake. A graceful
+stop drains admitted work. On a delivery error the service stops intake, finishes
+the active serial operation and leaves pending reads for redelivery. It reports the
+first error without waiting for those reads. Handlers share the service task, so
+move blocking work off the async thread.
+
 Every other request keeps its documents, so name only one that writes nothing.
 For either kind of request, returning `Ok(false)` from `Unit::answer_or_later` gives
 back that delivery for retry after `Service::retry`. The service continues handling

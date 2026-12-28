@@ -1096,7 +1096,10 @@ async fn a_retry_of_a_direct_ask_is_of_the_task_in_its_request_until_that_closes
     let reply = ask(&mut p, &mut service, "req.tester.again.v1", &again).await;
     assert_eq!(reply.state, State::Refused, "{reply:?}");
     assert_eq!(reply.reason.as_deref(), Some("run is for another task"));
-    assert_eq!(h.doc_keys("doc.tester.run.").await.unwrap(), [name.clone()]);
+    assert_eq!(
+        h.doc_keys("doc.tester.run.").await.unwrap(),
+        std::slice::from_ref(&name)
+    );
     h.doc_update(&name, old.clone(), revision).await.unwrap();
     let row = retried(&mut p, &mut service, &w, &old).await;
     assert_eq!(row["status"], "pass", "{row}");

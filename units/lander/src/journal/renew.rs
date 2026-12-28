@@ -2364,7 +2364,8 @@ mod tests {
         let longest = "r".repeat(160);
         for request in ["merge-1", &longest] {
             let nonce = override_nonce(request);
-            assert!(hub::is_id(&nonce) && nonce.len() <= 128, "{nonce}");
+            assert!(hub::is_id(&nonce), "{nonce}");
+            assert_eq!(nonce.len(), hub::new_id().len(), "{nonce}");
             assert_ne!(nonce, override_nonce(request));
             let named = nonce_request(&nonce).unwrap();
             assert_eq!(named, request_digest(request));

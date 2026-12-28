@@ -633,14 +633,14 @@ pub enum Ended {
 }
 
 /// The nonce of an attempt of this override. The mark commit has it, so the forge itself says
-/// whose landing it is once the saved attempt is lost (hgl-ai#5283).
+/// whose landing it is once the saved attempt is lost (hgl-ai#5283). It is as long as any other
+/// nonce, since the command past an attempt has it and stays whole ([Record::stuck]).
 fn override_nonce(request: &str) -> String {
-    format!("{}-{}", hub::new_id(), request_digest(request))
+    format!("{}-{}", &hub::new_id()[..15], request_digest(request))
 }
 
-/// As short as it can be: a request's ID can be longer than a nonce.
 fn request_digest(request: &str) -> String {
-    attempt::digest(request.as_bytes())[..32].into()
+    attempt::digest(request.as_bytes())[..16].into()
 }
 
 /// The [request_digest] in this nonce. One from before it was there has none.
