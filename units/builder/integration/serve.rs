@@ -99,7 +99,12 @@ fn sigterm(daemon: &Daemon) {
 
 fn is_standby(health: &Value) -> bool {
     let checks = health["checks"].as_array().unwrap();
-    assert!(checks.iter().all(|c| c["level"] == "ok"), "{health}");
+    assert!(
+        checks
+            .iter()
+            .all(|c| c["level"] == "ok" || (c["level"] == "warn" && c["name"] == "builder work")),
+        "{health}"
+    );
     checks.iter().any(|c| c["name"] == "standby")
 }
 

@@ -90,8 +90,9 @@ impl ShellExecutor {
                 "if [ -d {dir} ]; then set -- \"$@\" --readable \"$(cd {dir} && pwd -P)\"; fi\n"
             ));
         }
+        let scratch = q(&ws.tmp);
         let mut command = format!(
-            "{grants}exec {} {}B --profile build --time {}s --kill-after 5s --writable {} --writable {}",
+            "{grants}TMPDIR=$(cd {scratch} && pwd -P) || exit 1\nexport TMPDIR TMP=\"$TMPDIR\" TEMP=\"$TMPDIR\"\nexec {} {}B --profile build --time {}s --kill-after 5s --writable {} --writable {}",
             q(&self.cap),
             step.mem_bytes,
             time.as_millis().div_ceil(1000).max(1),
@@ -102,7 +103,7 @@ impl ShellExecutor {
             command.push_str(" --no-address-limit");
         }
         let mut child = format!(
-            "exec 2>&1\ncd {} || exit 1\nexec /usr/bin/env -i PATH=\"$PATH\" HOME=\"$HOME\" {}",
+            "exec 2>&1\ncd {} || exit 1\nexec /usr/bin/env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" {}",
             q(&format!("{}/{}", ws.src, step.cwd)),
             crate::exec::local::NO_GIT_CONFIG
         );

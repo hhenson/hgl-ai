@@ -68,7 +68,10 @@ impl Command for Test {
             .and_then(|p| Ok(settings::load_from::<Settings>(&p, "tester")?))
         {
             Ok(cfg) if cfg.root.is_dir() => {
-                vec![Check::ok("tester", cfg.host)]
+                let checks = vec![Check::ok("tester", &cfg.host)];
+                #[cfg(unix)]
+                let checks = checks.into_iter().chain(cfg.work_filesystems()).collect();
+                checks
             }
             _ => vec![Check::fail(
                 "tester",

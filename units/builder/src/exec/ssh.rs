@@ -2971,7 +2971,15 @@ impl Executor for Ssh {
             let cap = crate::cap::CapSpec::new(step.mem_bytes)
                 .with_time(step.time)
                 .with_address_limit(step.address_limit);
-            return super::local::run_capped(&cmd, cap, log, cancel);
+            let run = || -> std::io::Result<StepRun> {
+                let mut launch = super::launch::Launcher::unrecorded().start("step", &[], &[])?;
+                let _temp = launch.step_temp(Path::new(&ws.tmp))?;
+                Ok(launch.run(&cmd, cap, log, cancel))
+            };
+            return run().unwrap_or_else(|e| StepRun {
+                error: Some(format!("starting the step: {e}")),
+                ..Default::default()
+            });
         };
         let started = Instant::now();
         let mut r = StepRun::default();

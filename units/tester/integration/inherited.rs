@@ -29,6 +29,43 @@ fn drive(recipe: &str, script: &str) -> (tempfile::TempDir, crate::build::Summar
     (dir, done.summary)
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn step_and_packed_parent_use_run_scratch() {
+    let recipe = "repo='fixture'\n[[step]]\nname='probe'\nrun='tests/check'\n";
+    for exit in [0, 3] {
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+parent=$(tr '\000' '\n' <"/proc/$PPID/environ" | sed -n 's/^TMPDIR=//p')
+test -d "$parent"
+test -d "$TMPDIR"
+printf 'step-tmp=%s\nparent-tmp=%s\n' "$TMPDIR" "$parent"
+exit {exit}
+"#
+        );
+        let (dir, summary) = drive(recipe, &script);
+        assert_eq!(summary.steps[0].exit, Some(exit), "{summary:?}");
+        let log = std::fs::read_to_string(dir.path().join("probe.log")).unwrap();
+        let scratch = dir.path().canonicalize().unwrap().join("scratch");
+        let printed = |key: &str| {
+            let value = log.lines().find_map(|line| line.strip_prefix(key)).unwrap();
+            let path = std::path::Path::new(value);
+            assert!(path.starts_with(&scratch), "{log}");
+            path
+        };
+        printed("step-tmp=");
+        assert!(!printed("parent-tmp=").exists(), "{log}");
+        assert!(std::fs::read_dir(scratch).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".step-runner-")
+        }));
+    }
+}
+
 /// hgl-ai#3206: the failure in a prerequisite's report started a retry of the dependent.
 #[test]
 fn a_report_of_a_prerequisite_does_not_judge_the_first_attempt() {

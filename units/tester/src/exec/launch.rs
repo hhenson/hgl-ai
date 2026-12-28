@@ -275,6 +275,8 @@ pub struct Launch {
     /// The command may open a pseudo-terminal.
     pub(super) terminal: bool,
     diagnostics: Option<PathBuf>,
+    /// Private temporary directory owned by the step caller until cap exits.
+    pub(super) temp: Option<PathBuf>,
     pub(super) registration: Option<crate::driver::SliceRegistration>,
 }
 /// What a takeover found in the records of former holders.
@@ -385,6 +387,7 @@ impl Launcher {
             sockets: None,
             terminal: false,
             diagnostics: None,
+            temp: None,
             registration: None,
         })
     }
@@ -659,6 +662,12 @@ impl Launch {
         if let Some(dir) = cmd.get_current_dir() {
             command.current_dir(dir);
         }
+        if let Some(temp) = &self.temp {
+            command
+                .env("TMPDIR", temp)
+                .env("TMP", temp)
+                .env("TEMP", temp);
+        }
         let mut gated = gate(&self.tag(&command));
         gated.stdin(Stdio::piped()).stdout(Stdio::piped());
         // SAFETY: setsid is async signal safe and has no arguments.
@@ -678,6 +687,8 @@ impl Launch {
             // closes it before invoking the test, even through env -i.
             let evidence = if let Some((held, _)) = &self.recorded {
                 std::fs::File::create_new(held.evidence())?
+            } else if let Some(temp) = &self.temp {
+                tempfile::tempfile_in(temp)?
             } else {
                 tempfile::tempfile()?
             };

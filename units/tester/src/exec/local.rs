@@ -172,6 +172,10 @@ impl Local {
         let roots = self.step_roots(ws, step)?;
         let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
         let mut launch = self.launcher.start("step", &roots)?;
+        let temp = tempfile::Builder::new()
+            .prefix(".step-runner-")
+            .tempdir_in(Path::new(&ws.tmp).canonicalize()?)?;
+        launch.temp = Some(temp.path().to_owned());
         launch.registration = step.slice.clone();
         launch.log_budget = step.log_budget;
         launch.packed = true;

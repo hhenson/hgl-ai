@@ -504,7 +504,12 @@ async fn a_five_minute_tree_list_reports_starting_health_and_takes_work_after() 
     };
     let is_starting = |report: &Value| {
         let checks = report["checks"].as_array().unwrap();
-        assert!(checks.iter().all(|c| c["level"] == "ok"), "{report}");
+        assert!(
+            checks.iter().all(
+                |c| c["level"] == "ok" || (c["level"] == "warn" && c["name"] == "builder work")
+            ),
+            "{report}"
+        );
         let starting =
             |c: &Value| c["name"] == "starting" && c["detail"] == "reads the working copies";
         checks.iter().any(starting)
