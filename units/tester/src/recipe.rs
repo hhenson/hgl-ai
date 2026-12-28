@@ -771,6 +771,13 @@ impl Recipe {
         }
         for s in &self.steps {
             let at = |m: &str| RecipeError::Invalid(format!("step {:?}: {m}", s.name));
+            if s.env
+                .get(crate::driver::test_retry::MODE)
+                .is_some_and(|value| value == "1")
+                && matches!(s.parser, ParserKind::Junit | ParserKind::Catch2)
+            {
+                return Err(at("program retries require a non-XML parser"));
+            }
             if s.arch
                 .as_ref()
                 .is_some_and(|a| a.iter().any(|v| !arch_ok(v)))
@@ -982,6 +989,26 @@ impl Recipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn program_retries_require_a_non_xml_parser() {
+        for parser in ["junit", "catch2"] {
+            let recipe = format!(
+                r#"
+repo = "demo"
+[[step]]
+name = "suite"
+run = "tests/suite"
+parser = "{parser}"
+env = {{ HGL_AI_RETRY_PROGRAMS = "1" }}
+"#
+            );
+            assert!(
+                matches!(Recipe::parse(&recipe), Err(RecipeError::Invalid(message))
+                if message.contains("program retries require a non-XML parser"))
+            );
+        }
+    }
 
     const R: &str = r#"
 repo = "demo"

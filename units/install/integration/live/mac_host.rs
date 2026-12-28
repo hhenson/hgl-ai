@@ -334,19 +334,32 @@ esac
 
 #[test]
 fn fresh_pairs_refuse_conflicts_before_writes_resume_and_withdraw() {
+    for mask in ["0002", "0022"] {
+        check_fresh_pairs(mask);
+    }
+}
+
+fn check_fresh_pairs(mask: &str) {
     let dir = OwnedDir::new("fresh-mac").unwrap();
     let root = dir.path().canonicalize().unwrap();
-    for d in [
-        "bin",
-        "state",
-        "Library/LaunchDaemons",
-        "sudoers.d",
-        "dev/SDKs/MacOSX.sdk",
-        "dev/usr/bin",
-    ] {
+    for d in ["bin", "state", "dev/SDKs/MacOSX.sdk", "dev/usr/bin"] {
         fs::create_dir_all(root.join(d)).unwrap();
     }
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let created = Command::new("/bin/sh")
+        .current_dir(&root)
+        .args([
+            "-ec",
+            "umask \"$1\"; mkdir -p Library/LaunchDaemons sudoers.d",
+            "sh",
+            mask,
+        ])
+        .status()
+        .unwrap();
+    assert!(created.success(), "fixture directories under umask {mask}");
+    for d in ["Library", "Library/LaunchDaemons", "sudoers.d"] {
+        fs::set_permissions(root.join(d), fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let executable = |path: &str, data: &str| {
         write(&root.join(path), data);
         fs::set_permissions(root.join(path), fs::Permissions::from_mode(0o700)).unwrap();
@@ -662,10 +675,10 @@ esac
         assert_eq!(
             out.status.success(),
             expected.starts_with("DONE"),
-            "{text} {:?}",
+            "umask {mask}: {text} {:?}",
             out.stderr
         );
-        assert!(text.contains(expected), "{text}");
+        assert!(text.contains(expected), "umask {mask}: {text}");
     };
     let old = root.join("state/example.builder");
     let parent = root.join("Library/fixture-v3");

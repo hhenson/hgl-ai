@@ -27,11 +27,11 @@ fn binary() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_hgl-ai-install").into())
 }
+fn fixture_binary() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_hgl-ai-install-fixture"))
+}
 fn run(home: &Path, args: &[&str], input: &str) -> Output {
-    let mut child = Command::new(binary())
-        .env_clear()
-        .env("HOME", home)
-        .env("PATH", "/usr/bin:/bin")
+    let mut child = fixture_command(home)
         .args(args)
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
@@ -40,6 +40,14 @@ fn run(home: &Path, args: &[&str], input: &str) -> Output {
         .unwrap();
     let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
     child.wait_with_output().unwrap()
+}
+fn fixture_command(home: &Path) -> Command {
+    let mut command = Command::new(fixture_binary());
+    command
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin");
+    command
 }
 fn identity(program: &str, arg: &str) -> String {
     let o = Command::new(program).arg(arg).output().unwrap();
@@ -370,6 +378,21 @@ fn pinned_no_arg_entrypoints_are_idempotent_and_do_not_enable_any_job() {
     let script = "#!/bin/sh\n[ \"$#\" = 0 ]\n";
     let stage = f.stage("bridge", script);
     let args = ["install", "stage"];
+    if cfg!(target_os = "linux") {
+        let kept = f.home.join("by-root");
+        fs::create_dir(&kept).unwrap();
+        let record = kept.join("console-key.toml");
+        write(&record, "");
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o666)).unwrap();
+        let out = run(&f.home, &args, &stage);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("must be a plain file that only root can change"),
+            "{stderr}"
+        );
+        fs::remove_file(&record).unwrap();
+    }
     assert!(
         !run(&f.home, &args, &stage.replace("bridge.one", "bridge.other"))
             .status
@@ -757,7 +780,7 @@ fn a_growing_archive_stays_within_a_fixed_descriptor_budget() {
             .env("HOME", &f.home)
             .env("PATH", "/usr/bin:/bin")
             .args(["-c", "ulimit -n 64 && exec \"$0\" \"$@\""])
-            .arg(binary())
+            .arg(fixture_binary())
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1351,10 +1374,7 @@ fn cancellation_during_paste_releases_the_install_lock() {
     let f = Fixture::new();
     f.adaptor("claude");
     write(&f.home.join("cancel"), "yes");
-    let mut child = Command::new(binary())
-        .env_clear()
-        .env("HOME", &f.home)
-        .env("PATH", "/usr/bin:/bin")
+    let mut child = fixture_command(&f.home)
         .args([
             "install",
             "login",
@@ -1644,7 +1664,7 @@ cat "$(dirname "$(command -v hgl-ai)")/../skills/worker/SKILL.md"
         Command::new(f.base.join("bin/hgl-ai"))
             .env_clear()
             .env("HOME", &f.home)
-            .env("INSTALL_BINARY", binary().canonicalize().unwrap())
+            .env("INSTALL_BINARY", fixture_binary().canonicalize().unwrap())
             .env("PATH", "/usr/bin:/bin")
             .args(args)
             .output()

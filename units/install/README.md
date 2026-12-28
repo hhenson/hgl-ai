@@ -1518,6 +1518,13 @@ tester.
 - **Its login** is in `worker_file`, which the v3 user's Git settings include. The
   command replaces an earlier login for the same forge there and no other file. It
   refuses if Git has a second login for the forge from elsewhere, for Git would send both.
+- **Submodule URLs.** Landing writes redirects for the public URLs in
+  `submodule-pins.gitmodules` beside the worker login, including when it keeps the token.
+  On seat and build accounts, stage uses the forge clone template in `[tree]`
+  and keeps redirects in `.config/hgl-v3/submodule-redirects.gitconfig` under the
+  account home. The separate include survives rotation of the forge login. Install
+  removes older exact rules for those pins from the account's Git configuration.
+  Doctor names the host and any pin that Git does not resolve to the configured forge.
 - **The token of the go-live**, `hgl-v3-worker-...` of v2's user, is removed on the
   forge, once the new login is in place and the forge has taken its token. The forge
   removes another user's token only for a password. So in a run that finds such a
