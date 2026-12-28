@@ -425,21 +425,30 @@ fn a_stop_or_the_time_limit_ends_the_setup_of_a_step() {
 }
 
 #[test]
-fn an_ssh_disconnect_before_the_unrecorded_shell_starts_does_not_hold_cleanup() {
+fn an_unrecorded_step_cannot_start_unless_ssh_delivers_its_pid() {
     let remote = Remote::new();
     let ssh = remote.unrecorded(Live::of(remote.root.join("host.toml")));
-    remote.set("step-start-fails", "");
     let ws = remote.workspace();
     let log = remote.root.join("unrecorded-step.log");
     let step = StepSpec {
-        script: "exit 23".into(),
+        script: "touch ../build/ran; exit 23".into(),
         ..remote.waiting_step()
     };
-    let run = ssh.run_step(&ws, &step, &log, &Cancel::default());
-    assert!(run.unreachable, "{run:?}");
-    assert_eq!(fs::read_dir(&ws.tmp).unwrap().count(), 0);
-    ssh.settle(None).unwrap();
-    assert!(!ssh.unsettled());
+    for fault in ["step-start-fails", "step-hide-pid"] {
+        remote.set(fault, "");
+        let run = ssh.run_step(&ws, &step, &log, &Cancel::default());
+        remote.unset(fault);
+        assert!(run.unreachable, "{fault}: {run:?}");
+        assert_eq!(fs::read_dir(&ws.tmp).unwrap().count(), 0);
+        assert!(!Path::new(&ws.build).join("ran").exists());
+        ssh.settle(None).unwrap();
+        assert!(!ssh.unsettled());
+    }
+    assert!(
+        fs::read_to_string(remote.root.join("hidden-pid"))
+            .unwrap()
+            .starts_with("hgl-ai-pid ")
+    );
 }
 
 #[test]

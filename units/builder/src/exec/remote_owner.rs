@@ -766,13 +766,6 @@ const POSIX_PATH_ABSENT: &str = r#"hgl_path_absent() {
 }
 "#;
 
-pub(super) fn step_scratch_absent(path: &str) -> String {
-    format!(
-        "{POSIX_LIST_FNS}{POSIX_PATH_ABSENT}hgl_path_absent {}",
-        Dialect::Posix.quote(path),
-    )
-}
-
 /// Print `gone HIGHEST` if the record of the POSIX command `nonce` of `owner` is proven not
 /// to be there, else `kept HIGHEST`. The marker is read first: a command that records after
 /// a higher one is there runs nothing. Only a whole listing without the name is proof: of

@@ -31,7 +31,18 @@ fi
 case $* in *' dd if='*) [ ! -e "$state/copy-fails" ] || exit 255 ;; esac
 case $* in
   *'hgl-ai-boot '*) exit 0 ;;
-  *'hgl-ai-pid '*) [ ! -e "$state/step-start-fails" ] || exit 255 ;;
+  *'hgl-ai-pid '*)
+    [ ! -e "$state/step-start-fails" ] || exit 255
+    if [ -e "$state/step-hide-pid" ]; then
+      exec 3<&0
+      sh -c "$*" <&3 3<&- | {
+        IFS= read -r pid || exit 1
+        printf '%s\n' "$pid" > "$state/hidden-pid"
+        printf '%s\n' 'ssh lost the remote PID'
+        cat
+      }
+      exit 255
+    fi ;;
   *' kill-record '*)
     echo kill >> "$state/kills"
     # The nonces whose kill fails, or hangs, one a line; `all` for each.
