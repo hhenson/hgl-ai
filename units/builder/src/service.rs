@@ -165,6 +165,8 @@ fn same_build(old: &Value, r: &Value, host: &str) -> bool {
 struct Later {
     /// Each replacement, after the ID of the record that saved it.
     replacements: Vec<(String, Value)>,
+    /// The builds whose `fresh` is to be settled, once the replacements have their last IDs.
+    fresh: Vec<String>,
     /// The queued builds of the unit `release`.
     releases: Vec<String>,
 }
@@ -291,23 +293,32 @@ async fn replace_work(
         }
     }
 }
-/// Whether the build `r`, which borrowed its result, says that a `fresh` replaces it.
-fn marked_fresh(r: &Value) -> bool {
-    work(r) != r["id"] && rebuild::overridden(r) && r["replaced"]["override"].is_string()
+/// The `fresh` that replaces, or may yet, the build `r`, which borrowed its result. As long as
+/// it has not replaced the work itself, only `freshening` says so: no asker, tester or reader
+/// goes by that, and `replaced` is never taken back.
+fn fresh_of(r: &Value) -> Option<&str> {
+    if work(r) == r["id"] {
+        return None;
+    }
+    let replaced = r["replaced"]["override"].as_str();
+    r["freshening"].as_str().or(replaced)
 }
-/// Take the mark of a `fresh` off the build `id` if that never replaced the work itself: no
-/// build comes from it then.
-async fn undo_fresh(h: &dyn Hub, id: &str) -> Result<()> {
+/// Settle the `fresh` of the build `id` by the work itself: it replaces both or neither.
+async fn settle_fresh(h: &dyn Hub, id: &str) -> Result<()> {
     loop {
         let mut d = get(h, id).await?;
-        if !marked_fresh(&d.value) {
+        let Some(fresh) = fresh_of(&d.value).map(str::to_owned) else {
+            return Ok(());
+        };
+        let of = get(h, work(&d.value)).await?.value["replaced"].clone();
+        let was = d.value.clone();
+        if of["override"] == fresh {
+            d.value["replaced"] = json!({"by":of["by"],"override":fresh});
+        }
+        d.value.as_object_mut().unwrap().remove("freshening");
+        if d.value == was {
             return Ok(());
         }
-        let source = get(h, work(&d.value)).await?.value;
-        if source["replaced"]["override"] == d.value["replaced"]["override"] {
-            return Ok(());
-        }
-        d.value.as_object_mut().unwrap().remove("replaced");
         match h.doc_update(&d.name, d.value, d.revision).await {
             Ok(_) => return Ok(()),
             Err(HubError::Conflict { .. }) => {}
@@ -510,8 +521,6 @@ pub struct Worker {
     admin: Arc<dyn Admin>,
     history: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     artifact_claims: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
-    /// The testers' runs, once one of them has fenced a build.
-    runs: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     active: Arc<Mutex<HashMap<String, Cancel>>>,
     slots: queue::Places,
     /// From taking the checkout through its verified release, even across
@@ -534,8 +543,8 @@ pub struct Worker {
     signs: Arc<tokio::sync::Mutex<alive::Signs>>,
     /// Held while the recipes here are shared, which no sign waits for.
     sharing: Arc<tokio::sync::Mutex<()>>,
-    /// Held from the mark of a `fresh` on a build that borrowed its result until the work
-    /// itself says so too, and while a mark that a failure left is taken back.
+    /// Held from the note of a `fresh` on a build that borrowed its result until the work
+    /// itself is replaced, and while such a note that a former start left is settled.
     marking: Arc<tokio::sync::Mutex<()>>,
     /// A stop has come: no queued build starts any more. Requests are still answered.
     closing: Cancel,
@@ -576,7 +585,6 @@ impl Worker {
             admin: lane.clone(),
             history: Default::default(),
             artifact_claims: Default::default(),
-            runs: Default::default(),
             lane,
             active: Default::default(),
             slots: queue::Places::new(slots),
@@ -1551,6 +1559,12 @@ impl Worker {
                 self.pass_over(h.as_ref(), &old, error).await?;
             }
         }
+        for id in later.fresh {
+            let _marking = self.marking.lock().await;
+            if let Err(error) = settle_fresh(h.as_ref(), &id).await {
+                self.pass_over(h.as_ref(), &id, error).await?;
+            }
+        }
         for id in later.releases {
             self.dispatch(h.clone(), id);
         }
@@ -1582,9 +1596,8 @@ impl Worker {
             self.refresh_presence(h.as_ref(), id).await?;
         }
         let id = id.to_owned();
-        if marked_fresh(&d.value) {
-            let _marking = self.marking.lock().await;
-            undo_fresh(h.as_ref(), &id).await?;
+        if fresh_of(&d.value).is_some() {
+            later.fresh.push(id.clone());
         }
         let r = &d.value["replacement"];
         let replaced = &d.value["replaced"];
@@ -2413,17 +2426,19 @@ impl Worker {
                 );
                 let _marking = self.marking.lock().await;
                 let replaced = &leader.value["replaced"];
-                if work(old) != old["id"]
+                let borrowed = work(old) != old["id"]
                     && old["ready_placement"].is_string()
-                    && (replaced.is_null() || replaced["override"] == m.env.id)
-                {
-                    self.mark_fresh(h.as_ref(), m, old, &leader.value, &id)
-                        .await?;
-                }
-                if let Err(error) = replace_work(h.as_ref(), m, leader, &id, &r).await {
-                    // A refusal leaves no mark, and the write can have taken effect.
+                    && (replaced.is_null() || replaced["override"] == m.env.id);
+                let replaces = async {
+                    if borrowed {
+                        self.note_fresh(h.as_ref(), m, old).await?;
+                    }
+                    replace_work(h.as_ref(), m, leader, &id, &r).await
+                };
+                if let Err(error) = replaces.await {
+                    // Each of the two writes can have taken effect. A refusal leaves neither.
                     let took = self.insist(h.as_ref(), &id, || async {
-                        undo_fresh(h.as_ref(), field(old, "id")?).await?;
+                        settle_fresh(h.as_ref(), field(old, "id")?).await?;
                         let work = get(h.as_ref(), work(old)).await?.value;
                         Ok(work["replaced"]["override"] == m.env.id)
                     });
@@ -2462,59 +2477,31 @@ impl Worker {
         }
         if way == "fresh" {
             let of = field(&r, "replaces")?.to_owned();
-            let reply = self.submit_replacement(&h, &of, r).await?;
-            // The ID was not reserved, so it can be another one by now.
-            let made = reply.value.as_ref().map(|made| made["id"].clone());
-            if let Some(made) = made.filter(|made| *made != id)
-                && work(old) != old["id"]
-            {
-                self.follow_fresh(h.as_ref(), m, old, made).await?;
-            }
-            return Ok(reply);
+            let reply = self.submit_replacement(&h, &of, r).await;
+            // Now, as the ID was not reserved and could change.
+            let old = field(old, "id")?;
+            self.insist(h.as_ref(), old, || settle_fresh(h.as_ref(), old))
+                .await?;
+            return reply;
         }
         self.submit(h, r).await
     }
-    /// `fresh` of the placed Ready `old`, which took over the work of `leader`: its own record
-    /// says first that `by` answers it, so that the fence of its tester cannot too.
-    async fn mark_fresh(
-        &self,
-        h: &dyn Hub,
-        m: &Message,
-        old: &Value,
-        leader: &Value,
-        by: &str,
-    ) -> Result<()> {
+    /// `fresh` of the placed Ready `old`, which borrowed its result: its own record says first
+    /// that this one is about to answer it, so that the fence of its tester cannot too.
+    async fn note_fresh(&self, h: &dyn Hub, m: &Message, old: &Value) -> Result<()> {
         loop {
             let mut d = get(h, field(old, "id")?).await?;
             let replaced = &d.value["replaced"];
             let now = replaced["by"].as_str().unwrap_or("another");
-            // A `fresh` that stopped before it replaced the work itself is made up for.
             ensure!(
-                replaced["ready_run"].is_null()
-                    && (replaced.is_null()
-                        || replaced["override"] == m.env.id
-                        || leader["replaced"].is_null()),
+                replaced.is_null() || replaced["override"] == m.env.id,
                 "already replaced by {now}; name that build, and see `hgl-ai build status {now}`"
             );
-            if replaced["override"] == m.env.id {
+            if !replaced.is_null() || d.value["freshening"] == m.env.id {
                 return Ok(());
             }
-            d.value["replaced"] = json!({"by":by,"override":m.env.id});
-            match h.doc_update(&d.name, d.value, d.revision).await {
-                Ok(_) => return Ok(()),
-                Err(HubError::Conflict { .. }) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-    }
-    /// The replacement of the work of `old` has another ID by now.
-    async fn follow_fresh(&self, h: &dyn Hub, m: &Message, old: &Value, by: Value) -> Result<()> {
-        loop {
-            let mut d = get(h, field(old, "id")?).await?;
-            if d.value["replaced"]["override"] != m.env.id || d.value["replaced"]["by"] == by {
-                return Ok(());
-            }
-            d.value["replaced"]["by"] = by.clone();
+            // In the place of one that stopped before it replaced the work.
+            d.value["freshening"] = m.env.id.clone().into();
             match h.doc_update(&d.name, d.value, d.revision).await {
                 Ok(_) => return Ok(()),
                 Err(HubError::Conflict { .. }) => {}
@@ -2528,8 +2515,8 @@ impl Worker {
     async fn linked_or_kept(&self, h: &dyn Hub, id: &str) -> Result<Option<String>> {
         loop {
             let d = get(h, id).await?;
-            if d.value["replaced"]["ready_run"].is_string() {
-                return field(&d.value["replaced"], "by").map(|by| Some(by.to_owned()));
+            if let Some(by) = rebuild::rebuild_of(&d.value) {
+                return Ok(Some(by.to_owned()));
             }
             match h.doc_update(&d.name, d.value, d.revision).await {
                 Ok(_) => return Ok(None),
