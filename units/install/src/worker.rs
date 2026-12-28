@@ -67,7 +67,7 @@ fn render(api: &str, user: &str, token: &str) -> Result<String> {
 
 // Upstream URLs recorded by the language submodules. The destination comes
 // from the forge settings of the account that fetches them.
-const PINS: &str = include_str!("../../../golive/submodule-pins.txt");
+const PINS: &str = include_str!("../submodule-pins.gitmodules");
 const START: &str = "# hgl-ai install submodule redirects";
 const END: &str = "# End hgl-ai install submodule redirects";
 
@@ -77,6 +77,7 @@ impl Redirects {
     fn new(template: &str) -> Self {
         Self(
             PINS.lines()
+                .filter_map(|line| line.trim().strip_prefix("url = "))
                 .map(|source| {
                     let repo = source.rsplit('/').next().unwrap().trim_end_matches(".git");
                     (source, template.replace("{repo}", repo))
