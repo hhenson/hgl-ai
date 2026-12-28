@@ -1286,10 +1286,13 @@ each filter given, also a landed artifact that no builder has taken yet, whose s
 `--json` it prints the JSON array of matching records. `--limit N` gives the N newest of
 these by the time in the ID, newest first; without it the order is not fixed. A bad value,
 a repeated flag or an unknown option is a usage error.
-The claim of a landed artifact stays after its build has ended. So `list` and `resources`
-read all claims and all builds in one stream each, and wait until both are whole or fail:
-neither shows a state of a history that is still read (#6659). In a turn, whose relay has no
-such stream, they ask for the build itself before they take an artifact as not taken.
+The claim of a landed artifact stays after its build has ended (#6659). `list` without
+`--limit` reads all claims and all builds in one stream each, and waits until both are whole
+or fails. `list --limit` and `resources` go by the names, and look up each claim that has no
+build among them. Where that shows that the listing lacks builds, or more than 32 claims have
+none, they read the whole as `list` does. A listing that lacks only builds without a claim is
+not seen (#6663). A turn's relay has no such stream: there the build itself is asked for
+before an artifact counts as not taken.
 `speed [UNIT]` takes `--repo REPO`, `--unit UNIT`, `--platform PLATFORM` (`linux`,
 `macos`, `windows`, or `<os>-<arch>`) and `--limit N` (#5451). It summarizes matching
 passed builds that were neither reused, replaced nor run with `without`, taking the N
