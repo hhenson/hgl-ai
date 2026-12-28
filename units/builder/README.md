@@ -1385,10 +1385,12 @@ The end is the event that the decision names in `trigger`, the landing or the fo
 The decision itself can come after the task was opened again. The builder reads that event at
 its place in EVT, so it consumes `evt.forge.issue` and `evt.forge.pr`, and does nothing when
 one comes. The decision does not say of which EVT the place is. A landing is the right one if
-its PR and head are the decision's. A closure counts only if the task's record has an end before
-it in the same EVT: the coordinator tells of each end before the task can have another, so this
-one is of that EVT too. So the first closure of a task without a landing is the operator's to
-clear, and does not stop its builds, until the decision names the EVT (hgl-ai#6678).
+its PR and head are the decision's. A closure counts only if the task's record has an end of
+the same EVT whose decision has a lower place (`ended_told`): the coordinator tells of each end
+before the task can have another, so this one is of that EVT too. The order of delivery shows
+nothing, as a decision that was set aside comes later. So the first closure of a task without a
+landing is the operator's to clear, and does not stop its builds, until the decision names the
+EVT (hgl-ai#6678).
 
 The task's record keeps the event's place, its time and the time at which EVT was made
 (`ended_seq`, `ended_at`, `ended_evt`). They bound each retry, that after an override too:

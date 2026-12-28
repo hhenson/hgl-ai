@@ -181,13 +181,19 @@ fn is_end(event: &Message, m: &Message, (repo, issue): (&str, u64), pulls: &BTre
 
 /// Whether the closure `end` is the one that its decision means, which names it by its place
 /// alone. A decision that was saved before EVT was made again can come after, when another
-/// closure of the task has the place, which ended nothing while a PR was open. Only an end on
-/// record from the same EVT shows that this is none: the coordinator tells of each end before
-/// the task can have another, so what comes after that end is of this EVT too. `row` is that of
-/// the task so far. The age of the builder's bucket shows nothing, as it can be made again too.
-fn is_of_today(row: Option<&Doc>, end: &Ending) -> bool {
-    row.and_then(|row| Ending::of(&row.value))
-        .is_some_and(|had| had.evt == end.evt)
+/// closure of the task has the place, which ended nothing while a PR was open. Only an end of
+/// the same EVT that was told before, at a lower place than `told`, shows that this is none: the
+/// coordinator tells of each end before the task can have another, so it saved this one in the
+/// same EVT too. The order in which the two come here shows nothing, as a delivery that was set
+/// aside comes later. An end that is no later than the one in `row` needs no proof: it changes
+/// nothing. The age of the builder's bucket shows nothing, as that can be made again too.
+fn is_of_today(row: Option<&Doc>, end: &Ending, told: u64) -> bool {
+    row.is_some_and(|row| {
+        let before = row.value["ended_told"].as_u64();
+        Ending::of(&row.value).is_some_and(|had| {
+            had.evt == end.evt && (end.seq <= had.seq || before.is_some_and(|before| before < told))
+        })
+    })
 }
 
 /// Until when the end in `row` had come, by the hub. An earlier builder kept no EVT with it, so
@@ -1371,13 +1377,14 @@ impl Worker {
         let mut end = ending(h, m, (repo, issue), &pulls).await?;
         if closed
             && let Ok((told, _)) = end
-            && !is_of_today(row.as_ref(), &told)
+            && !is_of_today(row.as_ref(), &told, m.place.seq)
         {
             end = Err("nothing proves of which EVT the closure is that the decision names");
         }
         Ok(match end {
             Ok((end, number)) => {
                 let mut part = end.part(&m.env.id);
+                part["ended_told"] = m.place.seq.into();
                 if closed {
                     part["builds"] = json!([]);
                 } else if number != Some(issue) {

@@ -609,6 +609,53 @@ async fn a_closure_counts_only_after_another_end_in_the_same_evt() {
     }
 }
 
+/// A closure was saved in the EVT before and is told in this one, where another closure has its
+/// place. The landing that corrects it is told after it. The builder can get the two in either
+/// order, as a delivery that was set aside comes later.
+#[tokio::test(start_paused = true)]
+async fn a_closure_that_was_told_before_the_end_on_record_ends_nothing() {
+    let cases: [&[&str]; 2] = [&["EVT"], &["EVT", "KV_doc_builder"]];
+    for remade in cases {
+        for (life, late) in [
+            (None, false),
+            (None, true),
+            (Some(20), false),
+            (Some(20), true),
+        ] {
+            let site = Ended::new().await;
+            for stream in remade {
+                site.clock.advance(chrono::Duration::seconds(2));
+                site.memory.remake_stream(stream);
+            }
+            site.build(FIRST, "pass", None, Some("first")).await;
+            let mut landed = site.end("landed", 10).await;
+            site.open("second");
+            site.event(40, "evt.demo.other", Value::Null, json!({}))
+                .await;
+            site.build(SECOND, "running", life, Some("second")).await;
+            let mut closed = site.end("closed", 50).await;
+            closed.place = hgl_ai_kit::Place::new("EVT", 60);
+            landed.place = hgl_ai_kit::Place::new("EVT", 61);
+            if !late {
+                site.handle(&closed).await;
+                assert!(site.row().await["left"].is_string());
+            }
+            site.handle(&landed).await;
+            site.land(12, 10, json!([])).await;
+            assert_eq!(site.row().await["done"], true);
+            if late {
+                for _ in 0..2 {
+                    site.handle(&closed).await;
+                    site.look().await;
+                }
+                assert!(site.row().await["left"].is_string());
+            }
+            assert_eq!(site.place(), stands("second", 0), "{life:?} {remade:?}");
+            site.only_first_is_gone().await;
+        }
+    }
+}
+
 /// The coordinator had not saved that it told of the end, and tells of it again under the same
 /// ID in the next EVT.
 #[tokio::test(start_paused = true)]

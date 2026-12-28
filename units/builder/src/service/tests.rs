@@ -74,6 +74,7 @@ async fn ended_once((memory, h): (&MemoryHub, &dyn Hub), (repo, issue): (&str, u
     row["repo"] = repo.into();
     row["issue"] = issue.into();
     row["builds"] = json!([]);
+    row["ended_told"] = (seq + 1).into();
     row["done"] = true.into();
     let name = landing::landing(h, repo, issue);
     h.doc_create(&name, row).await.unwrap();
