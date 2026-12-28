@@ -200,7 +200,7 @@ impl<'a> Formatter<'a> {
 
 /// Kept outside the worktree. It must survive a stopped role until recovery has
 /// either restored the original or reported where it is held.
-const ORIGINAL: &str = "HGL_AI_RUSTFMT_ORIGINAL";
+pub(super) const ORIGINAL: &str = "HGL_AI_RUSTFMT_ORIGINAL";
 const ARCHIVE_PREFIX: &str = "hgl-ai-rustfmt-original-";
 const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -580,4 +580,78 @@ fn an_oversized_notice_reports_its_archive_name_and_keeps_the_full_mapping() {
     assert!(diagnostics.len() <= DIAGNOSTIC_LIMIT);
     assert_eq!(long_archives, [original]);
     assert!(notices.is_empty());
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn held_formatter_originals_use_path_hashes_without_leases() {
+    use super::{Discard, check_archived};
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let git_dir = dir.join("git");
+    std::fs::create_dir(&git_dir).unwrap();
+    let git = open(&git_dir, DIRECTORY, Mode::empty()).unwrap();
+    let backup = git_dir.join(ORIGINAL);
+    let mut rec = WorkRecord::default();
+    let contents = b"fn example(){}\n";
+
+    let mut writers = Vec::new();
+    let mut names = Vec::new();
+    for (path, suffix) in [(b"a.rs".as_slice(), ""), (b"b.rs", ""), (b"a.rs", ".1")] {
+        let mut expected = tempfile::tempfile().unwrap();
+        expected.write_all(contents).unwrap();
+        std::fs::write(&backup, contents).unwrap();
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&backup)
+            .unwrap();
+        let st = fstat(&writer).unwrap();
+        let print = stream_print(&mut expected, &st, &backup).unwrap();
+        let result = aside::run_without_lease(|| {
+            discard_if_untouched(
+                dir,
+                &mut rec,
+                &git,
+                ORIGINAL,
+                &backup,
+                &mut expected,
+                &st,
+                &backup,
+                &print,
+                path,
+                true,
+            )
+        });
+        assert!(matches!(result.unwrap(), Discard::Removed));
+        let name = format!("orig.{}{suffix}", aside::name_of(path));
+        assert_eq!(rec.archived[&name].path, super::path_key(path));
+        assert!(!backup.exists());
+        assert_eq!(
+            std::fs::read(dir.join(aside::ARCHIVES).join(&name)).unwrap(),
+            contents
+        );
+        names.push(name);
+        writers.push(writer);
+    }
+
+    // Reopen a journal from the affected formatter, including a numbered name.
+    let archive_dir = dir.join(aside::ARCHIVES);
+    for (name, suffix) in names.iter().rev().zip([".1", ""]) {
+        let legacy = format!("orig.{ORIGINAL}{suffix}");
+        std::fs::rename(archive_dir.join(name), archive_dir.join(&legacy)).unwrap();
+        let entry = rec.archived.remove(name).unwrap();
+        rec.archived.insert(legacy, entry);
+    }
+    write_work(dir, &rec).unwrap();
+    let mut rec = super::read_work(dir).unwrap();
+    check_archived(dir, &rec).unwrap();
+
+    writers.last_mut().unwrap().write_all(b"late edit").unwrap();
+    let edited = archive_dir.join(format!("orig.{ORIGINAL}.1"));
+    let err = check_archived(dir, &rec).unwrap_err().to_string();
+    assert!(err.contains("orig.HGL_AI_RUSTFMT_ORIGINAL.1"), "{err}");
+    let result = aside::run_without_lease(|| super::cleanup_archived(dir, &mut rec));
+    assert!(result.is_err());
+    assert!(std::fs::read(edited).unwrap().starts_with(b"late edit"));
 }
