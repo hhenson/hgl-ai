@@ -8,6 +8,7 @@ use std::{
     process::{Child, ChildStdin, Output},
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     thread,
@@ -85,6 +86,18 @@ impl Drop for Wake {
     }
 }
 
+/// Says that the role has ended, and then wakes the listener, also by a panic.
+struct Over {
+    said: Arc<AtomicBool>,
+    _wake: Wake,
+}
+
+impl Drop for Over {
+    fn drop(&mut self) {
+        self.said.store(true, Ordering::SeqCst);
+    }
+}
+
 /// The role that waits for its reply.
 pub struct Asking {
     role: Shared,
@@ -117,12 +130,26 @@ pub fn serve(
     listener: &TcpListener,
     reply: impl FnOnce(&Value) -> Option<String>,
 ) -> Option<Value> {
+    serve_until(listener, || true, reply)
+}
+
+/// The same for a connection that closes with no request: only where `ended` says so has the
+/// role ended. It can also be the [`Wake`] of another test, whose listener is gone and whose
+/// port this listener got (hgl-ai#6134).
+fn serve_until(
+    listener: &TcpListener,
+    ended: impl Fn() -> bool,
+    reply: impl FnOnce(&Value) -> Option<String>,
+) -> Option<Value> {
     let (mut stream, request) = loop {
         let (mut stream, _) = listener.accept().unwrap();
         let mut line = String::new();
         BufReader::new(&stream).read_line(&mut line).unwrap();
         if line.is_empty() {
-            return None;
+            if ended() {
+                return None;
+            }
+            continue;
         }
         let request: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(request["token"], TOKEN);
@@ -191,13 +218,19 @@ impl Fixture {
         self.asking.set(role);
         let role = self.asking.clone();
         // Its end wakes the listener, whether it asked or not.
+        let ended = Arc::new(AtomicBool::new(false));
+        let over = Over {
+            said: ended.clone(),
+            _wake: Wake(address),
+        };
         let done = thread::spawn(move || {
-            let _wake = Wake(address);
+            let _over = over;
             role.output()
         });
-        let prepared = serve(&listener, |p| reply(p, &mut asking));
+        let ended = || ended.load(Ordering::SeqCst);
+        let prepared = serve_until(&listener, ended, |p| reply(p, &mut asking));
         if prepared.is_some() {
-            let again = serve(&listener, |p| panic!("a second request: {p}"));
+            let again = serve_until(&listener, ended, |p| panic!("a second request: {p}"));
             assert_eq!(again, None);
         }
         (done.join().unwrap(), prepared)
@@ -452,7 +485,7 @@ fn an_accepted_writer_that_died_gets_its_work_and_the_next_its_own() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let cmd = f.bound_command(&turn(FIRST, None), &listener);
         thread::scope(|s| {
-            s.spawn(|| serve(&listener, accept));
+            s.spawn(|| serve_until(&listener, || false, accept));
             f.orphaned(cmd);
         });
         assert_eq!(f.journal()["active"], json!([FIRST, start]));
@@ -605,6 +638,8 @@ fn a_writer_that_died_after_its_push_is_still_named() {
     let (hold, both) = (open("hold"), open("started"));
     let mut started = BufReader::new(fs::File::open(f.root.join("started")).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    // As another test's late `Wake` does.
+    drop(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
     let mut cmd = f.bound_command(&turn(FIRST, None), &listener);
     let first = First {
         hold: hold.try_clone().unwrap(),
@@ -615,8 +650,9 @@ fn a_writer_that_died_after_its_push_is_still_named() {
                 .unwrap(),
         ),
     };
+    // Nothing wakes this listener, so what closes with no request is not the role.
     within("the first role asks the bridge", move || {
-        serve(&listener, accept).unwrap()
+        serve_until(&listener, || false, accept).unwrap()
     });
     let mut started = within("the first role starts `tree free`", move || {
         let mut line = String::new();

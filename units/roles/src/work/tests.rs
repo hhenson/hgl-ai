@@ -203,6 +203,53 @@ async fn a_busy_step_ends_with_its_limit_or_with_the_turn_and_no_other_refusal_w
     assert_eq!((tries, start.elapsed()), (1, Duration::from_secs(5)));
 }
 
+/// hgl-ai#2992: a forge that takes the connection and never answers. The whole group's end
+/// is `a_push_that_is_ended_takes_its_whole_group_with_it`'s, in the integration tier.
+#[tokio::test(start_paused = true)]
+async fn a_push_with_no_answer_ends_at_its_limit_and_stays_owed() {
+    let f = crate::scripted::fixture();
+    let head = "b".repeat(40);
+    let rec = WorkRecord {
+        branch: Some("topic".into()),
+        ..Default::default()
+    };
+    write_work(&f.dir, &rec).unwrap();
+    let push = format!("push --porcelain --no-verify origin {head}:refs/heads/topic");
+    let before_push = [
+        ("rev-parse --verify HEAD", 0, head.as_str()),
+        ("symbolic-ref --quiet HEAD", 0, "refs/heads/topic"),
+        ("ls-remote origin refs/heads/topic", 0, ""),
+    ];
+
+    f.script.expect(&before_push);
+    f.script.expect_silence(&push);
+    let start = tokio::time::Instant::now();
+    let out = f.trees.push_checkpoint(&f.dir, &f.file, &head).await;
+    let why = out.unwrap_err().to_string();
+    assert!(
+        why.contains("push")
+            && why.ends_with("no answer within 600s: [roles] forge_answer is 600s"),
+        "{why}"
+    );
+    assert_eq!(start.elapsed(), Duration::from_secs(600));
+    f.script.done();
+    let rec = read_work(&f.dir).unwrap();
+    assert_eq!((rec.pending, rec.pushed), (Some(head.clone()), None));
+
+    // One push more, and nothing is owed.
+    f.script.expect(&before_push);
+    f.script.expect(&[
+        (&push, 0, ""),
+        ("update-ref -d refs/hgl-ai/owed/topic", 0, ""),
+        ("status --porcelain=v1", 0, ""),
+    ]);
+    let out = f.trees.push_checkpoint(&f.dir, &f.file, &head).await;
+    assert_eq!(out.unwrap(), Ok(true));
+    f.script.done();
+    let rec = read_work(&f.dir).unwrap();
+    assert_eq!((rec.pending, rec.pushed), (None, Some(head)));
+}
+
 /// A task tree of `demo#7` on a new branch, its turn stamped.
 #[cfg(feature = "integration")]
 fn env() -> Env {
