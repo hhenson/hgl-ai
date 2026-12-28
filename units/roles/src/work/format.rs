@@ -328,7 +328,7 @@ fn reconcile_held_link(
             Ok(_) | Err(Errno::NOENT) => {}
             Err(e) => {
                 return Err(TreeError::io(
-                    dir.join(aside::ARCHIVES).join(name),
+                    &dir.join(aside::ARCHIVES).join(name),
                     e.into(),
                 ));
             }
