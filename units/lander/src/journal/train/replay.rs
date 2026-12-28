@@ -473,18 +473,48 @@ fn what_a_red_train_cost_is_kept_until_main_moves() -> Result<()> {
     let saved = json!({"train_red":kept.train_red});
     assert_eq!(part::<Red>(&saved, "train_red")?, kept.train_red);
 
-    // One that a refusal left is extra. One that a person made is not.
+    // One that a refusal left is extra. One that a person made is not. A member that waits
+    // beside the gate, as it conflicts with what a refusal left, has not left the train.
     let mut left = gate.clone();
     let gone = left.members.pop().context("no member")?.request;
-    for (back, charged) in [(Some(gone), true), (None, false)] {
-        let mut kept = kept.clone();
+    let asks = |kept: &Kept| kept.queue.asks().to_vec();
+    let (waits, others): (Vec<_>, Vec<_>) =
+        asks(&kept).into_iter().partition(|ask| ask.request == gone);
+    assert_eq!((waits.len(), others.len()), (1, 1));
+    let mut dropped = kept.clone();
+    dropped.queue.settle(&waits[0], true)?;
+    for (from, back, charged) in [
+        (&dropped, Some(gone), true),
+        (&dropped, None, false),
+        (&kept, None, true),
+    ] {
+        let mut kept = from.clone();
         kept.train_red.as_mut().context("no count")?.back = back;
         kept.replace_gate(Some(left.clone()));
         assert_eq!(red(&kept), Some((3, charged)));
+        // The one that waited comes in again by itself, and any other joins.
+        let own = kept.queue.asks().len() == 2;
+        kept.replace_gate(Some(gate.clone()));
+        assert_eq!(red(&kept), Some((3, own)));
     }
-    kept.replace_gate(Some(left));
-    kept.replace_gate(Some(gate.clone()));
-    assert_eq!(red(&kept), Some((3, false)));
+
+    // A search that an earlier lander saved has no count, and all of its builds are extra.
+    let mut old = dispatch(false)?;
+    let search = old.train_gate.as_mut().context("no gate")?;
+    search.search = Some(Search {
+        good: 0,
+        bad: 2,
+        failure: serde_json::from_value(json!({
+            "unit":"alpha", "platform":"linux-x86_64", "request":"gate-0",
+            "build":"20261218-010000-000000", "build_revision":3, "run":null
+        }))?,
+        siblings: vec![],
+        passed: BTreeMap::new(),
+    });
+    assert_eq!(old.spent(), (0, true));
+    ask(&mut old, 1, "alpha", Some(Told::Accepted));
+    old.replace_gate(Some(gate.clone()));
+    assert_eq!(red(&old).map(|red| red.0), Some(1));
 
     let mut moved = gate;
     moved.members[0].staged.main = "7".repeat(40);

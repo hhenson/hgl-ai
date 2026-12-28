@@ -702,6 +702,169 @@ async fn a_build_that_a_damaged_reply_denies_counts_when_it_was_not_run() -> Res
     Ok(())
 }
 
+/// The figure is set to 0 while a decision is under way, whose look began before that. Nobody
+/// goes back, and the search goes on once it may cost something again.
+#[tokio::test]
+async fn a_figure_of_zero_counts_also_for_a_look_under_way() -> Result<()> {
+    let red: Rule = |prs, unit| unit == "next" && prs.contains(&35);
+    let mut play = stack_of(&UNITS, Work::BuildFails, 24, red).await?;
+    for _ in 0..2 {
+        assert!(!play.step(|_| false).await?);
+    }
+    let search = last_of(&play.run.hub, KEY)["train_gate"]["search"].clone();
+    let build = search["failure"]["build"].as_str().unwrap();
+    play.answer().await?;
+    let waits = |hub: &MemoryHub| holds(hub, 34, "figures.red_builds is 0");
+    {
+        let mut look = pin!(play.run.until(waits));
+        let point = format!("get:doc.builder.build.{build}");
+        let gate = held_at(&play.run.hub, look.as_mut(), &point, |_| true).await;
+        figures(&play.run, 0)?;
+        gate.open();
+        look.await?;
+    }
+    assert!(play.back().is_empty());
+    figures(&play.run, 24)?;
+    let play = play.lands(&[34, 36]).await?;
+    assert_eq!(play.back().len(), 1);
+    play.stop().await
+}
+
+/// The same while a probe is being saved: it does not leave, and is not counted.
+#[tokio::test]
+async fn a_probe_does_not_leave_once_the_figure_is_zero() -> Result<()> {
+    let red: Rule = |prs, unit| unit == "next" && prs.contains(&35);
+    let mut play = stack_of(&UNITS, Work::BuildFails, 24, red).await?;
+    play.answer().await?;
+    let waits = |hub: &MemoryHub| holds(hub, 34, "figures.red_builds is 0");
+    {
+        let mut look = pin!(play.run.until(waits));
+        let is_saved = |hub: &MemoryHub| {
+            let doc = last_of(hub, KEY);
+            doc["train_red"].is_object() && doc["train_sent"].is_object()
+        };
+        let point = format!("wrote:{KEY}");
+        let gate = held_at(&play.run.hub, look.as_mut(), &point, is_saved).await;
+        figures(&play.run, 0)?;
+        gate.open();
+        look.await?;
+    }
+    assert_eq!(requests(&play.run).len(), 3);
+    assert!(last_of(&play.run.hub, KEY)["train_sent"].is_null());
+    figures(&play.run, 24)?;
+    let play = play.lands(&[34, 36]).await?;
+    assert_eq!(play.asked().await?.len(), 4);
+    play.stop().await
+}
+
+/// One repeat is saved and not sent, and after a restart another one is due that does not fit.
+/// The saved one goes out all the same, and nobody is called while it can still tell.
+#[tokio::test]
+async fn a_saved_repeat_is_sent_beside_one_that_does_not_fit() -> Result<()> {
+    let red: Rule = |_, unit| unit != "demo";
+    let mut play = stack_of(&UNITS, Work::NotRun, 1, red).await?;
+    let first = requests(&play.run);
+    let later = first.iter().find(|m| m.body["unit"] == "builder").unwrap();
+    play.done.insert(later.env.id.clone());
+    play.answer().await?;
+    {
+        let look = pin!(play.run.until(|_| false));
+        let is_saved = |hub: &MemoryHub| {
+            let jobs = &last_of(hub, KEY)["train_jobs"];
+            jobs.as_object().is_some_and(|jobs| jobs.len() == 4)
+        };
+        held_at(&play.run.hub, look, &format!("wrote:{KEY}"), is_saved).await;
+    }
+    assert_eq!(requests(&play.run).len(), 3);
+    let saved = last_of(&play.run.hub, KEY)["train_jobs"].clone();
+    play.done.remove(&later.env.id);
+    play.answer().await?;
+
+    let mut play = play.restarted().await?;
+    assert!(!play.step(|_| false).await?);
+    let sent = requests(&play.run);
+    assert_eq!(sent.len(), 4);
+    assert_eq!(sent[3].body["unit"], "next");
+    assert!(saved.as_object().unwrap().contains_key(&sent[3].env.id));
+    let under_way = |hub: &MemoryHub| holds(hub, 34, "waiting for the work under way: 1 extra");
+    play.run.until(under_way).await?;
+    let said = health(&play.run.fleet).await?;
+    assert!(!said.contains("waits for a person"), "{said}");
+
+    let waits = |hub: &MemoryHub| holds(hub, 34, "waits for a person: 1 extra builds");
+    assert!(play.step(waits).await?);
+    assert_eq!(requests(&play.run).len(), 4);
+    assert!(play.back().is_empty());
+    play.stop().await
+}
+
+/// The reply of the last repeat denies its build, and a drop ends that gate before anything
+/// looks at it. What it cost is known all the same, so the next gate has no repeat left.
+#[tokio::test]
+async fn a_repeat_with_a_damaged_reply_counts_also_after_a_drop() -> Result<()> {
+    let red: Rule = |_, unit| unit == "next";
+    let mut play = stack_of(&UNITS, Work::NotRun, 1, red).await?;
+    assert!(!play.step(|_| false).await?);
+    let id = requests(&play.run).pop().unwrap().env.id;
+    play.answer().await?;
+    let again = play.run.fleet.clock.now();
+    edit(&play.run.fleet, |raw| {
+        raw["train_answers"][&id][1] = json!({"Late":{"again":again}});
+    })
+    .await?;
+    let mut play = play.restarted().await?;
+    stack::leaves(&play.run, 36).await?;
+    assert!(!play.step(|_| false).await?);
+    assert_eq!(last_of(&play.run.hub, KEY)["train_red"]["builds"], 1);
+    let asked = requests(&play.run).len();
+    assert_eq!(asked, 6);
+    let waits = |hub: &MemoryHub| holds(hub, 34, "waits for a person: 1 extra builds");
+    assert!(play.step(waits).await?);
+    assert_eq!(requests(&play.run).len(), asked);
+    play.stop().await
+}
+
+/// The refusal is decided and nothing of it is written yet, and the operator drops its ask.
+/// The visit is kept out all the same.
+#[tokio::test]
+async fn a_drop_of_a_decided_refusal_keeps_its_visit_out() -> Result<()> {
+    let red: Rule = |prs, unit| unit == "next" && prs.contains(&35);
+    let mut play = stack_of(&UNITS, Work::BuildFails, 24, red).await?;
+    for _ in 0..2 {
+        assert!(!play.step(|_| false).await?);
+    }
+    play.answer().await?;
+    {
+        let look = pin!(play.run.until(|_| false));
+        let decided = |hub: &MemoryHub| last_of(hub, KEY)["refusal"].is_object();
+        held_at(&play.run.hub, look, &format!("wrote:{KEY}"), decided).await;
+    }
+    let aside = last_of(&play.run.hub, KEY)["refusal"]["aside"]["key"].clone();
+    let aside = aside.as_str().unwrap();
+    assert!(!play.run.hub.writes().iter().any(|w| w.name == aside));
+    let play = play.restarted().await?;
+    stack::leaves(&play.run, 35).await?;
+    assert!(play.back().is_empty());
+    assert!(play.run.hub.writes().iter().any(|w| w.name == aside));
+
+    let head = play.run.fleet.on("refs/pull/35/head").await?;
+    let mut ask = play.run.fleet.landing_of("land-35-again", 35, &head);
+    ask.about.as_mut().unwrap().issue = Some(13);
+    let reply = play.run.fleet.ask("operator", ask).await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    let play = play.lands(&[34, 36]).await?;
+    let back = play.back();
+    assert_eq!(back.iter().map(|(pr, _)| *pr).collect::<Vec<_>>(), [35]);
+    let asked = play.asked().await?;
+    let probes = [
+        row_of(&["next"], &[34, 35]),
+        row_of(&["demo"], &[34]),
+        row_of(&["demo", "builder"], &[34, 36]),
+    ];
+    assert_eq!(asked[1..], probes);
+    play.stop().await
+}
+
 /// A probe that is itself at fault is not repeated, and nothing narrows on it. Line 5 and the
 /// health check say so, also with builds left.
 #[tokio::test]

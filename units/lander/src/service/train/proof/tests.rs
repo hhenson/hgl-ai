@@ -476,6 +476,44 @@ async fn a_failed_pair_is_named_and_one_that_was_not_run_is_asked_for_again() ->
     Ok(())
 }
 
+/// A failure beside one that needs a person says nothing for sure, and does not hide it.
+#[tokio::test(start_paused = true)]
+async fn a_request_at_fault_or_a_contradiction_comes_before_a_failure() -> Result<()> {
+    type Change = fn(&mut Pair);
+    let each: [(&str, Change); 2] = [
+        (
+            "alpha linux-x86_64: build not run: no such recipe",
+            |pair| {
+                pair.said = 1;
+                pair.built["env"]["kind"] = json!("evt.builder.not_run");
+                pair.built["env"]["v"] = json!(1);
+                pair.built["env"]["time"] = json!("19700101T000000Z");
+                pair.built["body"]["reason"] = json!("no such recipe");
+                pair.built["body"]["not_run_cause"] = json!("invalid-request");
+            },
+        ),
+        ("does not prove this gate", |pair| {
+            pair.builds("tree", json!("d".repeat(40)))
+        }),
+    ];
+    for (why, change) in each {
+        for failed in [0, 2] {
+            let mut scene = Scene::new().await?;
+            change(&mut scene.pairs[1]);
+            scene.pairs[failed].builds("status", json!("fail"));
+            scene.pairs[failed].said = 1;
+            let waits = scene.waits().await;
+            assert!(waits.stuck, "{why}");
+            assert!(waits.requests.is_empty() && waits.failures.is_empty());
+            let said = waits.why.unwrap();
+            let (first, then) = said.split_once("; ").unwrap();
+            assert!(first.contains(why), "{said}");
+            assert!(then.contains(": build failed: "), "{said}");
+        }
+    }
+    Ok(())
+}
+
 /// A role can have asked for tests of its own on the build of the gate.
 #[tokio::test(start_paused = true)]
 async fn only_the_tests_of_the_gate_itself_are_asked_for_again() -> Result<()> {
