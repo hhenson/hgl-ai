@@ -573,7 +573,7 @@
             "opening": {
               "type": "string",
               "pattern": "^[A-Za-z0-9_-]{1,160}$",
-              "description": "Added (hgl-ai#6656): the id of the present opening of the task's place, drawn by tree and never used again. A new one is drawn when the place is first made, when it is opened again after a removal (by a later `life` or by `hgl-ai tree reopen`) and when a later `life` takes over a place that stands. Every other make or copy of the place gives the same one. A place from before this has one from its next make or copy on. cmd.tree.remove `--opening` names it. Absent: this tree does not know openings."
+              "description": "Added (hgl-ai#6656): the id of the present opening of the task's place, drawn by tree and never used again. A new one is drawn when the place is first made, when it is opened again after a removal (by a later `life` or by `hgl-ai tree reopen`) and when a later `life` takes over a place that stands. Every other make or copy of the place gives the same one. So an opening tells lives apart as `life` does, within one EVT: tree cannot see that EVT was made again and that life 20 is another one now. A caller that keeps a removal to do keeps the creation time of EVT with it, and drops it when EVT is another one. A place from before this has one from its next make or copy on. cmd.tree.remove `--opening` names it. Absent: this tree does not know openings."
             }
           },
           "required": [

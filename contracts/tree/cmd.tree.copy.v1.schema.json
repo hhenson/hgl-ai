@@ -463,7 +463,7 @@
             "opening": {
               "type": "string",
               "pattern": "^[A-Za-z0-9_-]{1,160}$",
-              "description": "Added (hgl-ai#6656): the id of the present opening of the task's place, as cmd.tree.make `opening`. The place has one, whichever of its trees is asked for."
+              "description": "Added (hgl-ai#6656): the id of the present opening of the task's place, as cmd.tree.make `opening`, with what is said there about another EVT. The place has one, whichever of its trees is asked for."
             }
           },
           "required": [
