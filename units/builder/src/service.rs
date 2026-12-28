@@ -442,14 +442,6 @@ impl Unit for Builder {
         ctx: &Ctx,
         m: &Message,
     ) -> hgl_ai_kit::hub::Result<Option<String>> {
-        // The journal is shared. A late take does not need its carrier's build.
-        if m.env
-            .until
-            .is_some_and(|until| until <= ctx.hub.clock().now())
-            && self.late_request(m).is_some()
-        {
-            return Ok(None);
-        }
         // Bad asks must reach request() for a refusal. A hub read failure,
         // however, must leave the shared delivery unclaimed for retry.
         if self.check(m).is_err() {
@@ -476,13 +468,6 @@ impl Unit for Builder {
             .await
             .unwrap_or_else(|e| Reply::refused(e.to_string()))
     }
-    fn late_request(&self, m: &Message) -> Option<Reply> {
-        (m.env.kind == "req.builder.artifact"
-            && m.env.reply.is_some()
-            && m.body["taken"].is_string()
-            && self.check(m).is_ok())
-        .then(Reply::accepted)
-    }
     async fn answer_or_later(
         &self,
         ctx: &Ctx,
@@ -491,19 +476,7 @@ impl Unit for Builder {
     ) -> hgl_ai_kit::hub::Result<bool> {
         let reply =
             if m.env.kind == "req.builder.artifact" && reply.state == hgl_ai_kit::State::Accepted {
-                let served = if m
-                    .env
-                    .until
-                    .is_some_and(|until| until <= ctx.hub.clock().now())
-                {
-                    match self.jobs.check_identity(ctx.hub.as_ref()) {
-                        Ok(()) => self.jobs.journal().late_piece(&ctx.hub, m).await,
-                        Err(e) => Err(e),
-                    }
-                } else {
-                    self.jobs.request(ctx.hub.clone(), m).await
-                };
-                match served {
+                match self.jobs.request(ctx.hub.clone(), m).await {
                     Ok(reply) => reply,
                     Err(error) if is_away(&error) => return Ok(false),
                     Err(error) => Reply::refused(error.to_string()),
@@ -511,7 +484,7 @@ impl Unit for Builder {
             } else {
                 reply
             };
-        match self.jobs.journal().answer_piece(&ctx.hub, m, reply).await {
+        match self.jobs.replies.answer(&ctx.hub, m, reply).await {
             Err(HubError::Unreachable { .. }) if m.env.kind == "req.builder.artifact" => Ok(false),
             result => result.map(|()| true),
         }
@@ -554,7 +527,9 @@ pub struct Worker {
     /// From taking the checkout through its verified release, even across
     /// cancellation of the async job and publication of its result.
     reserved: Arc<Mutex<BTreeMap<String, queue::Hold>>>,
-    replies: Arc<replies::Replies>,
+    replies: replies::Replies,
+    /// The builds whose pieces were asked for last, by the ID that was asked for.
+    packs: Arc<crate::pieces::Recent<Summary>>,
     unsubmitted: Arc<Mutex<BTreeSet<String>>>,
     /// What the last look at the ages of the claims found.
     claims_seen: Arc<tokio::sync::watch::Sender<Option<hgl_ai_kit::Check>>>,
@@ -615,6 +590,13 @@ impl Worker {
             .slots
             .unwrap_or(lane.cfg.resources.concurrency.max(1)) as usize;
         let lane = Arc::new(lane);
+        let shutdown = Cancel::default();
+        let stop = shutdown.clone();
+        let replies =
+            replies::Replies::new(
+                lane.cfg.waits.clone(),
+                async move { cancelled(&stop).await },
+            );
         Self {
             live: Arc::new(crate::live::Live::new(&lane.cfg.root)),
             beside: Default::default(),
@@ -627,7 +609,8 @@ impl Worker {
             active: Default::default(),
             slots: queue::Places::new(slots),
             reserved: Default::default(),
-            replies: Default::default(),
+            replies,
+            packs: Default::default(),
             unsubmitted: Default::default(),
             claims_seen: Default::default(),
             retry_landing: Default::default(),
@@ -643,7 +626,7 @@ impl Worker {
             sharing: Default::default(),
             marking: Default::default(),
             closing: Cancel::default(),
-            shutdown: Cancel::default(),
+            shutdown,
             ending: Cancel::default(),
             fenced: Cancel::default(),
             handed: Default::default(),
@@ -2335,41 +2318,61 @@ impl Worker {
         Ok(())
     }
     async fn read(&self, h: &dyn Hub, m: &Message) -> Result<Reply> {
-        let d = get(h, field(&m.body, "id")?).await?;
         if m.env.kind == "req.builder.log" {
+            let d = get(h, field(&m.body, "id")?).await?;
             of_own_task(m, &d.value)?;
+            let owner = get(h, work(&d.value)).await?;
+            ensure!(
+                owner.value["host"] == self.lane.cfg.host,
+                "different builder"
+            );
         }
-        let owner = get(h, work(&d.value)).await?;
-        ensure!(
-            owner.value["host"] == self.lane.cfg.host,
-            "different builder"
-        );
         let local = m.body["local"] == true
             && h.host() == Some(self.lane.cfg.host.as_str())
             && m.env.host.as_deref() == h.host()
             && m.env.sender.strip_prefix("tester.") == h.host();
         self.local_read(h, &m.env.kind, &m.body, local).await
     }
+    /// What the build `id` packed here. The artifacts of a passed build never change, so
+    /// only the first piece of a build asks the hub (hgl-ai#6604). Once they are removed,
+    /// the files say so.
+    async fn pack(&self, h: &dyn Hub, id: &str) -> Result<Arc<Summary>> {
+        if let Some(pack) = self.packs.get(id) {
+            return Ok(pack);
+        }
+        if let Some(reason) = self.owner_away(h, id).await? {
+            bail!(reason);
+        }
+        let d = get(h, id).await?;
+        let leader = get(h, work(&d.value)).await?;
+        ensure!(
+            leader.value["host"] == self.lane.cfg.host,
+            "different builder"
+        );
+        ensure!(
+            d.value["status"] == "pass" && leader.value["removed"] != true,
+            "no artifacts"
+        );
+        let pack = Arc::new(serde_json::from_value::<Summary>(leader.value)?);
+        self.packs.put(id, pack.clone());
+        Ok(pack)
+    }
     async fn local_read(&self, h: &dyn Hub, kind: &str, b: &Value, local: bool) -> Result<Reply> {
+        if kind == "req.builder.artifact" {
+            return Ok(Reply::value(crate::log::artifact(
+                &self.lane.cfg.root,
+                self.pack(h, field(b, "id")?).await?.as_ref(),
+                b["step"].as_str().context("no path")?,
+                b["bytes"].as_str(),
+                local,
+                b["large"] == true,
+            )?));
+        }
         let d = get(h, field(b, "id")?).await?;
         let leader = get(h, work(&d.value)).await?;
         let id = field(&leader.value, "id")?;
         let step = b["step"].as_str();
         let bytes = b["bytes"].as_str();
-        if kind == "req.builder.artifact" {
-            ensure!(
-                d.value["status"] == "pass" && leader.value["removed"] != true,
-                "no artifacts"
-            );
-            return Ok(Reply::value(crate::log::artifact(
-                &self.lane.cfg.root,
-                &serde_json::from_value(leader.value.clone())?,
-                step.context("no path")?,
-                bytes,
-                local,
-                b["large"] == true,
-            )?));
-        }
         let gone = || -> Result<Reply> {
             let issue = task_issue(&leader.value).context("log unavailable")?;
             Ok(Reply::value(
@@ -2761,15 +2764,14 @@ impl Worker {
                 }
                 self.again(h, m, &doc.value, "again").await
             }
-            "req.builder.log" | "req.builder.artifact" => {
+            "req.builder.log" => {
                 self.owner_here(h.as_ref(), m).await?;
-                if m.env.kind == "req.builder.artifact"
-                    && let Some(reply) = self.journal().piece_asked(&h, m).await?
-                {
-                    return Ok(reply);
-                }
                 self.read(h.as_ref(), m).await
             }
+            "req.builder.artifact" => match self.replies.taken(h.as_ref(), m) {
+                Some(gone) => Ok(gone),
+                None => self.read(h.as_ref(), m).await,
+            },
             _ => bail!("unknown request"),
         }
     }

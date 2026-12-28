@@ -69,3 +69,66 @@ async fn jetstream_keeps_one_piece_and_takes_a_result_once_it_has_room() {
     let row = get(h.as_ref(), SECOND).await.unwrap().value;
     assert_eq!(row["status"], "pass");
 }
+
+/// hgl-ai#6604: the pieces of one file through the service, one after the other and eight
+/// at once. Shows the rate with `--nocapture`.
+#[cfg(feature = "integration")]
+#[tokio::test(flavor = "multi_thread")]
+async fn jetstream_gives_a_file_in_pieces_without_a_document() {
+    use hgl_ai_kit::{
+        Clock,
+        testing::layout::{LaidOut, Layout},
+    };
+    const SIZE: usize = 64 << 20;
+    const PIECE: usize = 512 << 10;
+    let layout = Layout::built().unwrap();
+    let live = LaidOut::start(&layout, &["builder.host-a", "tester.host-b"]).await;
+    let clock = Arc::new(hgl_ai_kit::UtcClock);
+    let connect = async |name: &str| live.connect(name, clock.clone()).await.unwrap();
+    let h: Bus = Arc::new(connect("builder.host-a").await);
+    let tester = connect("tester.host-b").await;
+    let root = tempfile::tempdir().unwrap();
+    let worker = log_fixture(root.path(), h.as_ref(), b"").await;
+    let report = root.path().join("artifacts").join(FIRST);
+    let bytes: Vec<u8> = (0..SIZE).map(|n| (n / 7) as u8).collect();
+    std::fs::write(report.join("check/report"), &bytes).unwrap();
+    let running = Builder::service(h.clone())
+        .start(Builder::new(Contracts::built().unwrap(), worker))
+        .await
+        .unwrap();
+    let documents = async || {
+        let stream = live.admin().get_stream("KV_doc_builder").await.unwrap();
+        stream.cached_info().state.last_sequence
+    };
+    let before = documents().await;
+    for at_once in [1, 8] {
+        let start = std::time::Instant::now();
+        let pieces = futures::stream::iter((0..SIZE).step_by(PIECE)).map(|from| {
+            let (tester, clock) = (&tester, &clock);
+            async move {
+                let mut body = json!({"id":FIRST,"step":STEP,"large":true,
+                    "bytes":format!("{from}-{}", from + PIECE)});
+                if let Some(last) = from.checked_sub(at_once * PIECE) {
+                    body["taken"] = format!("{at_once}-{last}").into();
+                }
+                let draft = Draft::new("req.builder.artifact", body)
+                    .id(format!("{at_once}-{from}"))
+                    .host("host-a");
+                let until = clock.now() + chrono::Duration::seconds(60);
+                let Answer::Reply(m) = tester.request(draft, until).await.unwrap() else {
+                    panic!("no reply for {from}")
+                };
+                let value = Reply::of(&m.body).unwrap().1.value.unwrap();
+                STANDARD.decode(value["data"].as_str().unwrap()).unwrap()
+            }
+        });
+        let got: Vec<Vec<u8>> = pieces.buffered(at_once).collect().await;
+        assert!(got.concat() == bytes);
+        let rate = (SIZE >> 20) as f64 / start.elapsed().as_secs_f64();
+        println!("{at_once} at once: {rate:.0} MiB/s");
+    }
+    // A sign of life may be among them.
+    let written = documents().await - before;
+    assert!(written < 8, "{written} documents");
+    running.stop().await.unwrap();
+}
