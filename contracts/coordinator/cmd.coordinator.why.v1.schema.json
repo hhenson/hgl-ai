@@ -61,6 +61,17 @@
                 "issue"
               ]
             },
+            "ready_placements": {
+              "description": "Added (hgl-ai#6509). The task's Ready builds with a recorded placement. Each row gives the build id, host and ready_placement from the same revision of doc.builder.build.v2. Omitted when there are none.",
+              "type": "array",
+              "items": {
+                "$ref": "ready-placement-answer.v1.schema.json",
+                "required": ["build"],
+                "properties": {
+                  "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
+                }
+              }
+            },
             "decisions": {
               "type": "array",
               "items": {
