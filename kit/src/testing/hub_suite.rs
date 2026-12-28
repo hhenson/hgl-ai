@@ -18,7 +18,7 @@ use crate::hub::{
 use crate::testing::layout::DUPLICATE_WINDOW;
 use crate::{
     Clock, Ctx, EventStep, Message, Place, Reply, Running, ScriptedClock, Seat, SeatKind, Service,
-    Unit,
+    Status, Unit,
 };
 
 /// A hub to run the suite on. Its identities have the rights that follow the names, and
@@ -1687,13 +1687,21 @@ pub async fn leaves_shared_requests_to_the_others(f: &dyn Fixture) {
     }
     let b = f.connect("per-host.host-b").await;
     let mut requests = b.requests("per-host").await.unwrap();
-    let got = loop {
-        let got = next(&mut requests).await;
-        if got.message.as_ref().unwrap().env.id == "left-shared" {
-            break got;
+    let left = async {
+        loop {
+            let got = next(&mut requests).await;
+            if got.message.as_ref().unwrap().env.id == "left-shared" {
+                break got;
+            }
+            // The original of an earlier check, whose passed copy was answered.
+            got.ack().await.unwrap();
         }
-        // The original of an earlier check, whose passed copy was answered.
-        got.ack().await.unwrap();
+    };
+    // Where C settled it, as late by now, it never comes to B.
+    let taken = |s: &Status| s.settled.len() > 2 || !s.passed.is_empty() || !s.deferred.is_empty();
+    let got = tokio::select! {
+        did = c.wait(taken) => panic!("C had the shared request, or ended: {did:?}"),
+        got = left => got,
     };
     assert_eq!(got.delivered, 1, "another instance had it");
     let m = got.message.as_ref().unwrap();
