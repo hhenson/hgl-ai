@@ -138,6 +138,11 @@ before writing anything. Return `Ok(None)` to act here or `Ok(Some(host))` to na
 the owner. Only that instance checks the deadline and answers. A named request,
 `health` or `override` skips this step.
 
+`Service::addressed_only()` is for an instance that cannot do the unit's ordinary work. It
+takes only what names its host or was passed to it, `health` and `override` too, and never
+reads the shared requests. They wait at the hub for an instance that does. Such a service
+needs a per-host identity.
+
 A passed request stays with its host, with one exception: that host is away and has not
 taken its copy (hgl-ai#3122). The original stays at the hub and is looked at again each
 `Service::retry` until the copy is taken, so nobody has to ask again: an ask under the same
@@ -165,6 +170,16 @@ neither `request-claim` nor `request-host`.
   window of `REQ` (24 h, at least 600 s where set), and a delivery comes again after 300 s. A
   passed copy names its host, so it is not passed on. An original given again may be answered
   beside its pass, and a pass repeated after the window is one more read.
+
+Each read-only name has room for sixteen concurrent deliveries, from routing through
+acknowledgement. They may finish out of order. A full set of artifact reads leaves room
+for log reads, health and requests that write. The service returns excess deliveries
+to the hub for retry after `Service::retry`, with a minimum delay of one second. Up to sixteen
+returns can await confirmation before the service pauses request intake. A graceful
+stop drains admitted work. On a delivery error the service stops intake, finishes
+the active serial operation and leaves pending reads for redelivery. It reports the
+first error without waiting for those reads. Handlers share the service task, so
+move blocking work off the async thread.
 
 Every other request keeps its documents, so name only one that writes nothing.
 For either kind of request, returning `Ok(false)` from `Unit::answer_or_later` gives

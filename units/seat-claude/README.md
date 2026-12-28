@@ -260,6 +260,7 @@ For #2484, #2485 and #2486, copy these files and change the vendor hooks.
   the chosen login.
 - `integration_proc` includes the items from `kit/tests/proc.rs` at the crate root.
   Its Linux tests start the same binary with exact helper names.
+  `build.rs` takes them only below a real integration gate (`src/gate.rs`).
   `integration/seat.rs` and `tests/examples/mod.rs` exercise the built program
   and contracts.
   Replace `src/claude/`, `fixtures/` and `tests/stand-in/claude` together for

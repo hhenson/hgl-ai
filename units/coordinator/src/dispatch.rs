@@ -2763,7 +2763,9 @@ impl Handling<'_> {
             }
             return Ok(Handled::Done);
         }
-        let live = (journal, revision);
+        // Keep the limits from before the load, even if a health check
+        // refreshed them while we waited. The revision follows the last load.
+        let live = (journal, revision, &tuning);
         Box::pin(self.fold_live(hub, m, fact, initial, replay, live)).await
     }
 
@@ -2777,10 +2779,9 @@ impl Handling<'_> {
         fact: Fact,
         initial: Option<crate::pull::Staged>,
         replay: bool,
-        (mut journal, revision): (Journal, Option<Revision>),
+        (mut journal, revision, tuning): (Journal, Option<Revision>, &crate::Tuning),
     ) -> Result<Handled> {
         let task = journal.row.task.clone();
-        let tuning = self.tuning.get();
         let trigger = m.place.seq;
         if let Fact::Bound(_, seat) = &fact {
             // The bridge wrote the bind of a step that had no answer.

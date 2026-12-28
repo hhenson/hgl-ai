@@ -63,7 +63,7 @@ use crate::hub::{
     Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again,
     check_durable, check_event_filters, check_inbox_filters, check_kv_key, check_message_stream,
     check_name, control_inbox_filters, covers, event_step, first_after, gap_before, is_host,
-    is_sender, is_token, matches, reply_kind, returns, stream_and_subject, unit_of,
+    is_sender, is_token, matches, needs_host, reply_kind, returns, stream_and_subject, unit_of,
 };
 use crate::settings::{self, Every};
 use crate::way::is_late;
@@ -147,6 +147,26 @@ pub(crate) fn host_consumer(unit: &str, host: Option<&str>) -> (String, String) 
         None => format!("{HOST_PREFIX}.{unit}.>"),
     };
     (name, filter)
+}
+
+/// One of the durables of a unit's requests. They differ in name and filter alone.
+fn request_config(unit: &str, name: String, filter: String) -> Result<pull::Config> {
+    if !is_token(unit) {
+        return Err(HubError::Invalid(format!("{unit:?} is not a unit")));
+    }
+    check_name("req", &format!("req.{unit}.x"))?;
+    Ok(pull::Config {
+        durable_name: Some(name),
+        description: Some(format!("the requests of {unit}")),
+        filter_subject: filter,
+        ack_policy: AckPolicy::Explicit,
+        ack_wait: ACK_WAIT,
+        max_deliver: -1,
+        // A way that answers not yet is put off: it must not hold up the requests after
+        // it, one of which may be what it waits for (hgl-ai#4669).
+        max_ack_pending: UNCAPPED,
+        ..Default::default()
+    })
 }
 
 /// The durable consumer of `identity` under the name `durable`: `.` of the identity is
@@ -1973,31 +1993,19 @@ impl Hub for NatsHub {
     }
 
     async fn requests(&self, unit: &str) -> Result<Deliveries> {
-        if !is_token(unit) {
-            return Err(HubError::Invalid(format!("{unit:?} is not a unit")));
-        }
-        check_name("req", &format!("req.{unit}.x"))?;
-        let config = pull::Config {
-            durable_name: Some(request_consumer(unit)),
-            description: Some(format!("the requests of {unit}")),
-            filter_subject: format!("req.{unit}.>"),
-            ack_policy: AckPolicy::Explicit,
-            ack_wait: ACK_WAIT,
-            max_deliver: -1,
-            // A way that answers not yet is put off: it must not hold up the requests after
-            // it, one of which may be what it waits for (hgl-ai#4669).
-            max_ack_pending: UNCAPPED,
-            ..Default::default()
-        };
-        let shared = self.deliveries(self.reader(REQUESTS, config.clone()).await?);
-        let (name, filter_subject) = host_consumer(unit, self.host());
-        let addressed = pull::Config {
-            durable_name: Some(name),
-            filter_subject,
-            ..config
-        };
+        let shared = request_config(unit, request_consumer(unit), format!("req.{unit}.>"))?;
+        let shared = self.deliveries(self.reader(REQUESTS, shared).await?);
+        let (name, filter) = host_consumer(unit, self.host());
+        let addressed = request_config(unit, name, filter)?;
         let addressed = self.deliveries(self.reader(REQUESTS, addressed).await?);
         Ok(futures::stream::select(shared, addressed).boxed())
+    }
+
+    async fn addressed_requests(&self, unit: &str) -> Result<Deliveries> {
+        let host = needs_host(self.host())?;
+        let (name, filter) = host_consumer(unit, Some(host));
+        let addressed = request_config(unit, name, filter)?;
+        Ok(self.deliveries(self.reader(REQUESTS, addressed).await?))
     }
 
     async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
