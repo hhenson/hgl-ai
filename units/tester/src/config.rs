@@ -193,6 +193,9 @@ pub struct Figures {
     /// What a result shows of its failed tests.
     #[serde(flatten)]
     pub failed: Failed,
+    /// The CPU weight of all steps together, where any other slice has 100. Without slices,
+    /// as on macOS, a nice value for each new step.
+    pub cpu_weight: u32,
     /// Extra hub seconds after a peer falls silent before taking its claims.
     pub peer_grace_seconds: u32,
     /// The testers on the other hosts, by the host in their hub identity.
@@ -214,6 +217,7 @@ impl Default for Figures {
             step_env: vec![RUSTUP_HOME.into()],
             rustup_home: None,
             failed: Failed::default(),
+            cpu_weight: 100,
             peer_grace_seconds: 300,
             peers: BTreeMap::new(),
         }
@@ -265,6 +269,9 @@ impl Figures {
             return Err("rustup_home is not an absolute path".into());
         }
         self.failed.check()?;
+        if !(1..=10000).contains(&self.cpu_weight) {
+            return Err("cpu_weight is not 1 to 10000".into());
+        }
         if !(1..=86400).contains(&self.peer_grace_seconds) {
             return Err("peer_grace_seconds is not 1 to 86400".into());
         }
@@ -359,6 +366,7 @@ impl std::fmt::Display for Figures {
             step_env,
             rustup_home,
             failed,
+            cpu_weight,
             peer_grace_seconds,
             peers,
         } = self;
@@ -376,7 +384,7 @@ impl std::fmt::Display for Figures {
              progress_wait_seconds={progress} \
              step_artifacts_mib={step} build_artifacts_gib={build} \
              standby_return_seconds={standby} rules_retry_seconds={rules} \
-             peer_grace_seconds={peer_grace_seconds} \
+             cpu_weight={cpu_weight} peer_grace_seconds={peer_grace_seconds} \
              after_failure={after_failure} after_failure_minutes={after_failure_minutes} \
              step_env={step_env} \
              rustup_home={rustup_home} failed_tests={tests} \
@@ -426,6 +434,8 @@ fn the_limits_and_waits_are_settings() {
             .contains(" step_artifacts_mib=256 build_artifacts_gib=16 standby_return_seconds=2")
     );
     let shown = |text| read(text).to_string();
+    assert!(shown("").contains(" cpu_weight=100 "));
+    read("cpu_weight=10000").check().unwrap();
     let default = " failed_tests=10 failed_lines=40 failed_line_bytes=300";
     assert!(shown("").ends_with(default), "{}", shown(""));
     let text = "failed_tests=20\nfailed_lines=1\nfailed_line_bytes=4096";
@@ -437,6 +447,8 @@ fn the_limits_and_waits_are_settings() {
         ("build_artifacts_gib=1025", "build_artifacts_gib"),
         ("standby_return_seconds=0", "standby_return_seconds"),
         ("standby_return_seconds=301", "standby_return_seconds"),
+        ("cpu_weight=0", "cpu_weight"),
+        ("cpu_weight=10001", "cpu_weight"),
         ("peer_grace_seconds=0", "peer_grace_seconds"),
         ("peer_grace_seconds=86401", "peer_grace_seconds"),
         ("rules_retry_seconds=0", "rules_retry_seconds"),
