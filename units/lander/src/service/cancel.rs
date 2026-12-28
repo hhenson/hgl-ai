@@ -170,7 +170,7 @@ impl Work {
                 return false;
             };
             jobs.get(id).is_some_and(|job| {
-                plan::owns_gate(b, repo, tip, base, &job.platform, &job.build, id)
+                plan::owns_gate(b, repo, tip, base, job.target(), &job.build, id)
             })
         };
         let builds = self

@@ -1153,7 +1153,10 @@ impl Sorter<'_> {
         };
 
         let attempt = &raw["attempt"];
-        let shared = kept.train_gate.as_ref().filter(|g| g.members.len() > 1);
+        let shared = kept
+            .train_gate
+            .as_ref()
+            .filter(|g| g.unit_train() || g.members.len() > 1);
         let pending = shared.is_some_and(|g| {
             g.members.iter().any(|m| {
                 known

@@ -805,8 +805,15 @@ the platforms in the accepted gate. A wide proof alone announces no
 change to a unit. A v4 member always carries the remaining suffix when
 there are later members. Dispatch still writes v1 and v2.
 
-A saved train uses the final PR as
-its active queue entry and pins the earlier asks with their reviews.
+The v4 dispatch journal pins each member's targets, starting with the
+changed unit. Keep the first occurrence of each unit and require identical
+platforms on its later occurrences. Each job names its unit and platform.
+On recovery compare the ordered proof rows and work revisions with the
+mark, then check each deployment against the verified merge. Older trains
+keep their original request IDs and repository-only job records.
+
+A saved train uses the final PR as its active queue entry and pins the
+earlier asks with their reviews.
 Until publication finishes, the dispatch must match the pinned gate.
 If either half is lost, queue renewal checks the whole mark in Git.
 After a lost reply the lander checks the primary, fences late pushes and

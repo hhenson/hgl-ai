@@ -68,6 +68,12 @@ fn resolve<'a>(root: &'a Value, r: &str) -> Option<(&'a Value, &'a Value)> {
 pub fn accepts(id: &str, v: &Value) -> bool {
     FILES.get(id).is_some_and(|s| check(s, s, v, 0))
 }
+pub(crate) fn gate_unit(value: &Value) -> bool {
+    FILES
+        .get("evt.lander.landed.v1")
+        .and_then(|root| resolve(root, "#/properties/units/items"))
+        .is_some_and(|(root, target)| check(root, target, value, 0))
+}
 fn of_type(t: &Value, v: &Value) -> bool {
     match t.as_str() {
         Some("object") => v.is_object(),
