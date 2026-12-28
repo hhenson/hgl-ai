@@ -1,0 +1,7 @@
+{
+  "tester": {
+    "after_failure": {
+      "test-2": "continue"
+    }
+  }
+}
