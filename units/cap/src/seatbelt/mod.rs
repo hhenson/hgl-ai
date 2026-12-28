@@ -221,7 +221,6 @@ pub struct Launch {
 }
 
 impl Launch {
-    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         role: Role,
         network: Network,
@@ -230,8 +229,6 @@ impl Launch {
         cache: &Path,
         scratch_parent: &Path,
         cli_state: Option<&Path>,
-        darwin_tmp: &Path,
-        _darwin_cache: &Path,
     ) -> io::Result<Self> {
         use std::os::fd::{AsRawFd, FromRawFd};
         use std::os::unix::fs::OpenOptionsExt;
@@ -316,9 +313,6 @@ impl Launch {
         ] {
             launch.params.push((key.into(), path.into_os_string()));
         }
-        if mode == Mode::SingleUser {
-            launch.clang_temp(darwin_tmp)?;
-        }
         if role == Role::Fetch {
             // Never read by a fetch.
             launch
@@ -353,17 +347,6 @@ impl Launch {
         launch.set_env("TMPDIR", &tmp);
         launch.set_env("CLAUDE_CODE_TMPDIR", &tmp);
         Ok(launch)
-    }
-
-    fn clang_temp(&mut self, real_tmp: &Path) -> io::Result<()> {
-        let utf8 = real_tmp
-            .to_str()
-            .ok_or_else(|| io::Error::other("non-UTF8 Darwin temp path"))?;
-        self.params.push(("USER_DARWIN_TMP".into(), utf8.into()));
-        self.params
-            .push(("USER_DARWIN_TMP_RE".into(), escape_ere(utf8).into()));
-        self.profile.push_str(part!("clang-temp"));
-        Ok(())
     }
 
     /// Keep this launch's scratch when it is dropped: its run directory is removed as a
@@ -772,8 +755,6 @@ mod tests {
             root,
             root,
             None,
-            root,
-            root,
         )
         .unwrap()
     }
@@ -852,8 +833,6 @@ mod tests {
                 dir.path(),
                 dir.path(),
                 None,
-                dir.path(),
-                dir.path(),
             )
         };
         for (url, remote) in [
@@ -1229,6 +1208,24 @@ mod tests {
         assert!(!first.exists() && second.is_dir());
     }
 
+    /// Single-user rules grant no file (hgl-ai#6440): nothing of the person's account, such as
+    /// its Darwin temporary directory, is granted because the run has the same uid.
+    #[test]
+    fn a_single_user_run_has_no_grant_of_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        for role in [Role::Seat, Role::BuilderStep, Role::Fetch, Role::Source] {
+            let [multi, single] =
+                [Mode::MultiUser, Mode::SingleUser].map(|mode| fixture(tmp.path(), role, mode));
+            assert_eq!(single.profile, multi.profile, "{}", role.name());
+            let names = |run: &Launch| -> Vec<String> {
+                run.params.iter().map(|(name, _)| name.clone()).collect()
+            };
+            assert_eq!(names(&single), names(&multi), "{}", role.name());
+            let added = single.final_rules.strip_prefix(&multi.final_rules).unwrap();
+            assert!(added.contains("(deny ") && !added.contains("(allow file"));
+        }
+    }
+
     #[test]
     fn only_a_home_without_the_directory_is_multi_user() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1307,9 +1304,6 @@ mod tests {
         let cache = tmp.path().join("cache");
         fs::create_dir_all(&checkout).unwrap();
         fs::create_dir_all(&cache).unwrap();
-        for d in ["darwin-tmp", "darwin-cache"] {
-            fs::create_dir_all(tmp.path().join(d)).unwrap();
-        }
         let run = Launch::prepare(
             Role::Fetch,
             Network::Fetch,
@@ -1318,8 +1312,6 @@ mod tests {
             &cache,
             &cache,
             None,
-            &tmp.path().join("darwin-tmp"),
-            &tmp.path().join("darwin-cache"),
         )
         .unwrap();
         let param = |k: &str| -> PathBuf {

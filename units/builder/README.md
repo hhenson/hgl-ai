@@ -199,9 +199,14 @@ copy source instead. Only its first range can get a path.
 Each piece of an artifact is a reply that the hub would keep for the age of
 its stream. A short answer takes its place once the asker names it as
 `taken` in its next request, else after `reply_kept` (hgl-ai#3940). The builder holds
-in memory what it still has to free, so a piece costs no document. The pieces that wait
-when it ends stay for the age of the stream. Only the first piece of a build reads the
-hub's records; the others come from the file alone (hgl-ai#6604).
+in memory what it still has to free, so a piece costs no document (hgl-ai#6604).
+`doc.builder.pieces.<host>` has the pieces that wait for longer than 5 s, and all of them
+when the builder stops; the next one frees those. A builder that is killed can leave the
+pieces of its last 10 s for the age of the stream.
+
+The builder keeps what the last 16 builds asked for have packed. So a request for a piece
+of one of them that names this host comes from the file alone, without a read of the hub's
+records. One that names no host still reads them to find its builder.
 
 `serve` holds `builder.lock` in its `root` for as long as it takes work. It sends
 its `up` and answers `health` at once (#5257): while it holds `builder.lock` and reads

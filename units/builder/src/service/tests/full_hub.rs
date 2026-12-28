@@ -115,9 +115,10 @@ async fn pieces_leave_no_document_and_only_the_first_reads_the_records() {
         piece(&h, &worker, &tester, id, Some(taken)).await;
     }
     memory.until(|m| kept(m) == ["d"]).await;
-    with_time(&clock, memory.until(|m| kept(m).is_empty())).await;
     assert_eq!(*calls.lock().unwrap(), [""; 0]);
     assert_eq!(memory.writes().len(), written);
+    // Nobody takes the last one.
+    with_time(&clock, memory.until(|m| kept(m).is_empty())).await;
 
     std::fs::remove_dir_all(root.path().join("artifacts").join(FIRST)).unwrap();
     let mut ask = message(&json!({"id":FIRST,"step":STEP,"bytes":"0-6"}));
@@ -167,6 +168,105 @@ async fn a_piece_that_arrives_after_its_short_answer_does_not_replace_it() {
     // Its asker has gone: no bytes are sent.
     worker.replies.answer(&h, &m, reply).await.unwrap();
     assert_eq!(memory.replies().len(), 1);
+}
+
+/// A delivery comes again after the file was removed, before its asker read the piece.
+#[tokio::test(start_paused = true)]
+async fn the_first_answer_to_a_request_for_a_piece_stays() {
+    let (memory, _, h) = site();
+    let root = tempfile::tempdir().unwrap();
+    let worker = log_fixture(root.path(), h.as_ref(), b"").await;
+    let (_delivery, m, reply) = asked(&memory, &h, &worker).await;
+    worker.replies.answer(&h, &m, reply).await.unwrap();
+    let removed = Reply::refused("no artifacts");
+    worker.replies.answer(&h, &m, removed).await.unwrap();
+    assert_eq!(kept(&memory), ["a"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_offer_of_a_file_is_refused() {
+    let (memory, clock, h) = site();
+    let root = tempfile::tempdir().unwrap();
+    let worker = log_fixture(root.path(), h.as_ref(), b"").await;
+    let (_delivery, m, _) = asked(&memory, &h, &worker).await;
+    clock.advance(chrono::Duration::seconds(60));
+    let offer = Reply::value(json!({"path":"report","size":6}));
+    worker.replies.answer(&h, &m, offer).await.unwrap();
+    let last = memory.replies().pop().unwrap().1;
+    let reply = Reply::of(&last.body).unwrap().1;
+    assert_eq!(reply, Reply::refused("late: received after its until"));
+}
+
+/// The short answer of an earlier wait is under way when the same request comes with a
+/// later one, and the stream has dropped the piece meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_short_answer_under_way_never_replaces_the_piece_of_a_later_wait() {
+    let (memory, clock, h) = site();
+    let root = tempfile::tempdir().unwrap();
+    let worker = log_fixture(root.path(), h.as_ref(), b"").await;
+    let (_delivery, m, reply) = asked(&memory, &h, &worker).await;
+    let mut earlier = m.clone();
+    earlier.env.until = m.env.until.map(|t| t - chrono::Duration::seconds(40));
+    let sent = worker.replies.answer(&h, &earlier, reply.clone()).await;
+    assert!(sent.is_err(), "the scripted hub has the later wait");
+    let held = memory.gate(&format!("answer:{}", m.env.reply.as_ref().unwrap()));
+    let mut freed = worker.replies.freed.subscribe();
+    clock.advance(chrono::Duration::seconds(50));
+    held.reached().await;
+    worker.replies.answer(&h, &m, reply).await.unwrap();
+    held.open();
+    freed.changed().await.unwrap();
+    let states = memory.replies().into_iter();
+    let states: Vec<_> = states
+        .map(|(_, m)| Reply::of(&m.body).unwrap().1.state)
+        .collect();
+    assert_eq!(
+        states,
+        [State::Refused, State::Refused],
+        "ask with a new id"
+    );
+}
+
+/// The last answer of the first builder is lost: nothing asks for it again.
+#[tokio::test(start_paused = true)]
+async fn the_next_builder_frees_the_pieces_that_one_left() {
+    const SAVED: &str = "doc.builder.pieces.host-a";
+    for (stopped, taken) in [(true, true), (true, false), (false, false)] {
+        let (memory, clock, h) = site();
+        let root = tempfile::tempdir().unwrap();
+        let first = log_fixture(root.path(), h.as_ref(), b"").await;
+        let tester = memory.connect("tester");
+        piece(&h, &first, &tester, "a", None).await;
+        if stopped {
+            first.close_pieces(h.as_ref()).await;
+        } else {
+            // Its next look at what waits begins first.
+            tokio::task::yield_now().await;
+            clock.advance(chrono::Duration::seconds(5));
+            memory
+                .until(|m| m.writes().iter().any(|w| w.name == SAVED))
+                .await;
+        }
+        first.quiesce();
+
+        let next = worker(root.path()).await;
+        next.resume_pieces(h.clone()).await.unwrap();
+        let mut freed = next.replies.freed.subscribe();
+        if taken {
+            piece(&h, &next, &tester, "b", Some("a")).await;
+            freed.changed().await.unwrap();
+            assert_eq!(kept(&memory), ["b"]);
+        } else {
+            assert_eq!(kept(&memory), ["a"]);
+            with_time(&clock, freed.changed()).await.unwrap();
+            assert!(kept(&memory).is_empty());
+        }
+        let empty = async {
+            let mut saved = h.doc_watch(SAVED).await.unwrap();
+            while saved.next().await.unwrap().unwrap().value != json!({}) {}
+        };
+        with_time(&clock, empty).await;
+    }
 }
 
 #[tokio::test(start_paused = true)]

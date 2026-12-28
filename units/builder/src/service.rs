@@ -19,7 +19,7 @@ use hgl_ai_kit::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, Mutex},
 };
 mod absent;
@@ -504,8 +504,6 @@ impl Unit for Builder {
     }
 }
 
-type Packs = VecDeque<(String, Arc<Summary>)>;
-
 #[derive(Clone)]
 pub struct Worker {
     lane: Arc<Lane>,
@@ -519,7 +517,7 @@ pub struct Worker {
     reserved: Arc<Mutex<BTreeMap<String, queue::Hold>>>,
     replies: replies::Replies,
     /// The builds whose pieces were asked for last, by the ID that was asked for.
-    packs: Arc<Mutex<Packs>>,
+    packs: Arc<crate::pieces::Recent<Summary>>,
     unsubmitted: Arc<Mutex<BTreeSet<String>>>,
     retry_landing: Arc<tokio::sync::Notify>,
     /// A build has met a fault of main to tell.
@@ -572,11 +570,9 @@ impl Worker {
         let lane = Arc::new(lane);
         let shutdown = Cancel::default();
         let stop = shutdown.clone();
-        let replies =
-            replies::Replies::new(
-                lane.cfg.waits.clone(),
-                async move { cancelled(&stop).await },
-            );
+        let replies = replies::Replies::new(&lane.cfg.host, lane.cfg.waits.clone(), async move {
+            cancelled(&stop).await
+        });
         Self {
             live: Arc::new(crate::live::Live::new(&lane.cfg.root)),
             beside: Default::default(),
@@ -1500,6 +1496,14 @@ impl Worker {
         self.retire_lender(h, id).await;
         Ok(returned)
     }
+    /// Free the pieces of artifacts that an earlier builder of this host left on the hub.
+    pub fn resume_pieces(&self, h: Bus) -> tokio::task::JoinHandle<()> {
+        self.replies.resume(h)
+    }
+    /// Leave those that wait to the next one. Once no request is answered any more.
+    pub async fn close_pieces(&self, h: &dyn Hub) {
+        self.replies.close(h).await;
+    }
     pub async fn drained(&self) {
         let mut finished = self.finished.subscribe();
         while !self.active.lock().unwrap().is_empty() {
@@ -2302,12 +2306,7 @@ impl Worker {
     /// only the first piece of a build asks the hub (hgl-ai#6604). Once they are removed,
     /// the files say so.
     async fn pack(&self, h: &dyn Hub, id: &str) -> Result<Arc<Summary>> {
-        const MOST: usize = 16;
-        let known = |packs: &Packs| {
-            let found = packs.iter().find(|(build, _)| build == id);
-            found.map(|(_, pack)| pack.clone())
-        };
-        if let Some(pack) = known(&self.packs.lock().unwrap()) {
+        if let Some(pack) = self.packs.get(id) {
             return Ok(pack);
         }
         if let Some(reason) = self.owner_away(h, id).await? {
@@ -2324,11 +2323,7 @@ impl Worker {
             "no artifacts"
         );
         let pack = Arc::new(serde_json::from_value::<Summary>(leader.value)?);
-        let mut packs = self.packs.lock().unwrap();
-        if known(&packs).is_none() {
-            packs.truncate(MOST - 1);
-            packs.push_front((id.to_owned(), pack.clone()));
-        }
+        self.packs.put(id, pack.clone());
         Ok(pack)
     }
     async fn local_read(&self, h: &dyn Hub, kind: &str, b: &Value, local: bool) -> Result<Reply> {

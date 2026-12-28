@@ -7,8 +7,10 @@ use crate::xml;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
     borrow::Cow,
+    collections::VecDeque,
     io::{Read, Seek, SeekFrom},
     ops::Range,
+    sync::{Arc, Mutex},
 };
 
 // Hub reads must be bounded even if a different root reuses the build ID.
@@ -43,6 +45,33 @@ pub(crate) fn read_status<T: serde::de::DeserializeOwned>(
 }
 
 pub const MAX: u64 = 64 << 10;
+
+/// What the last builds asked for have packed, by the ID that was asked for. It never
+/// changes once a build has passed, so the next piece needs no record (hgl-ai#6604).
+pub(crate) struct Recent<T>(Mutex<VecDeque<(String, Arc<T>)>>);
+
+impl<T> Default for Recent<T> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+
+impl<T> Recent<T> {
+    const MOST: usize = 16;
+
+    pub(crate) fn get(&self, id: &str) -> Option<Arc<T>> {
+        let builds = self.0.lock().unwrap();
+        let found = builds.iter().find(|(build, _)| build == id);
+        found.map(|(_, pack)| pack.clone())
+    }
+
+    pub(crate) fn put(&self, id: &str, pack: Arc<T>) {
+        let mut builds = self.0.lock().unwrap();
+        builds.retain(|(build, _)| build != id);
+        builds.truncate(Self::MOST - 1);
+        builds.push_front((id.to_owned(), pack));
+    }
+}
 
 pub(crate) fn requested_range(bytes: &str) -> Result<(u64, u64), String> {
     let (a, b) = bytes.split_once('-').ok_or("--bytes START-END")?;
