@@ -172,6 +172,41 @@ async fn an_offer_of_an_earlier_evt_holds_back_none_of_todays() {
     }
 }
 
+/// The process that saved the row again before EVT was made anew goes on after that.
+#[tokio::test]
+async fn a_refused_offer_that_a_running_process_keeps_holds_back_none_of_todays() {
+    for place in [20, 60] {
+        let (p, unit, ctx, m) = setup().await;
+        roomy(&p, 1).await;
+        let answering = p.answer_requests(&unit).await;
+        let d = dispatch();
+        let waits = label(&p, &m, 60, ("hgl-ai", 77)).await;
+        for m in [&m, &waits] {
+            assert_eq!(d.handle(&ctx, m).await, Handled::Done);
+        }
+        upgrade(&p, 70);
+        older(&p, |row| {
+            assert_eq!(row["task"]["issue"], 77);
+            row["unassigned"] = json!({"at":60,"why":"no","offered":true,"told":true});
+        })
+        .await;
+        // A late label saves the row, and tells nothing of the offer.
+        let late = labelled(&waits, 59, "labels-late", true);
+        assert_eq!(d.handle(&ctx, &late).await, Handled::Done);
+        let kept = row(&ctx).await["unassigned"].clone();
+        assert_eq!((&kept["at"], &kept["at_in"]), (&json!(60), &Value::Null));
+
+        remake(&p);
+        upgrade(&p, 70);
+        let end = end(&m, place, false);
+        for _ in 0..2 {
+            assert_eq!(d.handle(&ctx, &end).await, Handled::Done);
+            assert_eq!(assigned(&p), [2385, 77], "{place}");
+        }
+        assert!(answering.findings().is_empty());
+    }
+}
+
 /// NOTES keeps the note of the first assignment, whose text can be the same.
 #[tokio::test]
 async fn an_assignment_at_the_place_of_an_earlier_one_has_ids_of_its_own() {

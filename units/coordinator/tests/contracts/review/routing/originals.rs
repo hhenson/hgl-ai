@@ -308,10 +308,12 @@ async fn a_post_cutoff_answer_needs_the_history_between_its_request_and_the_cuto
 async fn an_answer_of_a_later_evt_needs_the_history_of_its_own() {
     use super::landing::restored::remake;
     for (through, between, copied, credit) in [
-        (60, false, false, true),
-        (60, false, true, false),
-        (60, true, false, false),
-        (20, false, false, false),
+        (60, None, false, true),
+        (60, None, true, false),
+        (60, Some("reviewer"), false, false),
+        (60, Some("implementor"), false, false),
+        (60, Some("migrated"), false, false),
+        (20, None, false, false),
     ] {
         let (p, unit, ctx, mut m) = setup_route(19, false, false).await;
         let answering = p.answer_requests(&unit).await;
@@ -320,10 +322,22 @@ async fn an_answer_of_a_later_evt_needs_the_history_of_its_own() {
         play(&ctx, &m).await;
         assert_eq!(m.place.seq > 30, through == 60);
         remake(&p);
-        if between {
+        if let Some(what) = between {
             let mut seat = effort(40, "high");
             seat.env.id = "between".into();
+            if what == "implementor" {
+                seat.body["seat"]["role"] = json!("impl");
+                seat.body["role"] = json!(what);
+            }
             play(&ctx, &seat).await;
+            if what == "migrated" {
+                // Only what the row keeps of the seat tells of that EVT.
+                revise(&p, "coordinator", "doc.coordinator.pool", |pool| {
+                    let proofs = pool["row"]["proofs"].as_object_mut().unwrap();
+                    assert!(proofs.remove("evts").is_some());
+                })
+                .await;
+            }
             remake(&p);
         }
         upgrade(&p, 18);
@@ -342,11 +356,11 @@ async fn an_answer_of_a_later_evt_needs_the_history_of_its_own() {
             assert_eq!(
                 asks(&p).len(),
                 1 + usize::from(credit),
-                "{through} {copied}"
+                "{through} {between:?} {copied}"
             );
         }
         // What cannot be read any more is said once.
-        let missing = between || through == 20;
+        let missing = between.is_some() || through == 20;
         assert_eq!(unproved(&p).len(), usize::from(missing));
         assert!(answering.findings().is_empty());
     }
@@ -374,6 +388,33 @@ async fn two_places_of_which_no_evt_is_known_are_not_of_one() {
     for _ in 0..2 {
         assert_eq!(d().handle(&ctx, &changed(70)).await, Handled::Done);
         assert_eq!(unproved(&p).len(), 1);
+    }
+    assert!(answering.findings().is_empty());
+}
+
+/// The request is at 22 of an EVT that has gone, and an earlier version saved the row
+/// again since. Neither its place nor its note tells which EVT that is.
+#[tokio::test]
+async fn a_request_of_which_no_evt_is_known_leaves_a_gap() {
+    use super::landing::restored::{remake, unmark};
+    let (p, unit, ctx, m) = requested(19).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    assert!(m.place.seq < 30);
+    remake(&p);
+    upgrade(&p, 38);
+    unmark(&ctx).await;
+    let mut answer = receipt(&asks(&p)[0], 41, SOL, "clean");
+    inject(&p, &mut answer);
+    let mut ctx = ctx.clone();
+    ctx.hub = Arc::new(Altered {
+        notes_expired: true,
+        ..Altered::new(&ctx)
+    });
+    let d = || revoke("bridge.host-b", 30);
+    for event in [&answer, &changed(70)] {
+        assert_eq!(d().handle(&ctx, event).await, Handled::Done);
+        assert_eq!((asks(&p).len(), unproved(&p).len()), (1, 1));
     }
     assert!(answering.findings().is_empty());
 }

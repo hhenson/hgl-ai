@@ -671,20 +671,28 @@ impl Proofs {
         Ok(())
     }
 
-    /// Keep that the task had an event in this EVT.
-    pub fn note(&mut self, evt: Option<Origin>) {
-        if let Some(evt) = evt.filter(|evt| evt.same_evt(evt))
-            && !self.evts.iter().any(|old| old.same_evt(&evt))
-        {
-            self.evts.push(evt);
-        }
+    /// Whether the task is known to have had an event in this EVT.
+    pub fn noted(&self, evt: &Origin) -> bool {
+        self.evts.iter().any(|old| old.same_evt(evt))
+    }
+
+    /// Whether none is kept, as in a row of an earlier version.
+    pub fn none_noted(&self) -> bool {
+        self.evts.is_empty()
+    }
+
+    /// Keep that the task had an event in this EVT. True if that is new.
+    pub fn note(&mut self, evt: Option<Origin>) -> bool {
+        let new = evt.filter(|evt| evt.same_evt(evt) && !self.noted(evt));
+        self.evts.extend(new);
+        new.is_some()
     }
 
     /// Find the EVT of each request's trigger. A history read that names no EVT
     /// proves nothing, so today's is read again.
     async fn date_reads(&mut self, hub: &dyn Hub, saved: Option<Time>) -> anyhow::Result<()> {
         for (&note, &at) in &self.request_at {
-            if at == 0 || self.request_in.contains_key(&note) {
+            if self.request_in.contains_key(&note) {
                 continue;
             }
             let found = match Origin::left(hub, at, saved).await? {
@@ -847,9 +855,8 @@ impl Proofs {
                         && since.is_none_or(|since| evt.remade_since(&since))
                 });
                 parts.extend(between.map(|evt| (0, Some(*evt))));
-                if since.is_some() {
-                    parts.extend(asked.map(|at| (at.seq, at.origin)));
-                }
+                // One of which no EVT is known leaves a gap that nothing fills.
+                parts.extend(asked.map(|at| (at.seq, at.origin)));
             }
         }
         parts.into_iter().find_map(|(from, evt)| {

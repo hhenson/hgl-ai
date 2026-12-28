@@ -7,6 +7,7 @@ use anyhow::Result;
 use futures::{StreamExt, future::BoxFuture};
 use hgl_ai_kit::{EventStep, Hub, Message, Place, Time, hub::EVENTS};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::cmp::Ordering;
 
 /// Whether the EVT that was made at `created` gave this message its place. An
@@ -46,6 +47,21 @@ impl Origin {
         Self {
             created: Some(created),
             taken: None,
+        }
+    }
+
+    /// Each origin in this record whose EVT is known.
+    pub fn all_in(record: &Value) -> Vec<Self> {
+        match record {
+            Value::Object(fields) => {
+                let own = fields.keys().all(|key| key == "created" || key == "taken");
+                if own && fields.contains_key("created") {
+                    return Self::deserialize(record).into_iter().collect();
+                }
+                fields.values().flat_map(Self::all_in).collect()
+            }
+            Value::Array(items) => items.iter().flat_map(Self::all_in).collect(),
+            _ => Vec::new(),
         }
     }
 

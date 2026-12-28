@@ -531,7 +531,14 @@ impl Row {
             }
             self.routing.date_wait(hub, saved).await?;
             let routing = &mut self.routing;
-            routing.date(hub, &self.task, said, history, proofs).await
+            routing.date(hub, &self.task, said, history, proofs).await?;
+            // An earlier version kept no list of them, but the origins of much else.
+            if self.proofs.none_noted() {
+                for evt in Origin::all_in(&serde_json::to_value(&*self)?) {
+                    self.proofs.note(Some(evt));
+                }
+            }
+            Ok(())
         })
     }
 
@@ -789,7 +796,9 @@ impl Journal {
 
     async fn save(&self, hub: &dyn Hub, rev: Option<Revision>) -> Result<Revision> {
         let value = serde_json::to_value(self)?;
-        let row = Row::deserialize(&value["row"])?;
+        let mut row = Row::deserialize(&value["row"])?;
+        // What is still undated in it is no newer than it was.
+        row.saved = self.row.saved;
         let saved = crate::evidence::save(hub, KEY, rev, value).await?;
         self.reading.saved(rev, saved, row);
         Ok(saved)
@@ -2694,6 +2703,20 @@ impl Handling<'_> {
         Box::pin(self.handle_fact(hub, m, fact))
     }
 
+    /// Keep in the task's row, if there is one, that it had an event in this EVT.
+    async fn note_evt(&self, hub: &dyn Hub, m: &Message, task: &Task) -> Result<()> {
+        let evt = Origin::read(hub, m).await?;
+        if self.reading.row(hub, task).await?.proofs.noted(&evt) {
+            return Ok(());
+        }
+        let reads = self.tuning.get().history_reads;
+        let (mut j, rev) = Journal::load(hub, &self.reading, task, None, reads).await?;
+        if j.row.saved.is_some() && !j.row.work.ended && j.row.proofs.note(Some(evt)) {
+            j.save(hub, rev).await?;
+        }
+        Ok(())
+    }
+
     async fn handle_fact(&self, hub: &dyn Hub, m: &Message, fact: Fact) -> Result<Handled> {
         // Before anything picks an account by a reading from before this turn.
         if m.env.kind == "evt.bridge.turn" {
@@ -2713,6 +2736,18 @@ impl Handling<'_> {
             expected::observe(hub, m).await?;
         }
         Box::pin(self.triage(hub, m)).await?;
+        // These are not folded.
+        let aside = matches!(
+            fact,
+            Fact::StepAgain(_)
+                | Fact::BindAgain(_)
+                | Fact::Answered(_)
+                | Fact::Asked(_)
+                | Fact::HelperAsked(_)
+        );
+        if let Some(task) = fact.task().filter(|_| aside) {
+            Box::pin(self.note_evt(hub, m, task)).await?;
+        }
         if let Fact::StepAgain(task) = &fact {
             Box::pin(self.step_again(hub, task, m.place.seq)).await?;
             return Ok(Handled::Done);
@@ -3069,10 +3104,15 @@ impl Handling<'_> {
         fact: Fact,
         initial: Option<crate::pull::Staged>,
         replay: bool,
-        (mut journal, revision, tuning): (Journal, Option<Revision>, &crate::Tuning),
+        (mut journal, mut revision, tuning): (Journal, Option<Revision>, &crate::Tuning),
     ) -> Result<Handled> {
         let task = journal.row.task.clone();
         let trigger = m.place.seq;
+        let at = At::read(hub, m).await?;
+        // On record at once, also if nothing else of this event is kept.
+        if journal.row.proofs.note(at.origin) && journal.row.saved.is_some() {
+            revision = Some(journal.save(hub, revision).await?);
+        }
         if let Fact::Bound(_, seat) = &fact {
             // The bridge wrote the bind of a step that had no answer.
             if let Some(rev) = revision
@@ -3083,12 +3123,10 @@ impl Handling<'_> {
             }
             return Ok(Handled::Done);
         }
-        let at = At::read(hub, m).await?;
         if journal.row.closing.stale(at, &fact) {
             return Ok(Handled::Done);
         }
         let row = &mut journal.row;
-        row.proofs.note(at.origin);
         let previous_class = row.work.class;
         let shared = matches!(fact, Fact::WriterConflict(_));
         // Replays finish publication above. Never mint a second outcome

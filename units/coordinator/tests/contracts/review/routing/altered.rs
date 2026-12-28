@@ -18,6 +18,8 @@ pub(super) struct Altered {
     pub during: Mutex<Option<(Call, Event)>>,
     // EVT places the stream no longer holds.
     pub expired: std::collections::BTreeSet<u64>,
+    // NOTES gives no note by its place any more.
+    pub notes_expired: bool,
     // The reply that the hub kept for a request. It gives this to the next
     // try, once that is sent. The hub in memory keeps none for a new try.
     pub kept: Mutex<Option<Message>>,
@@ -39,6 +41,7 @@ impl Altered {
             race: Mutex::new(None),
             during: Mutex::new(None),
             expired: Default::default(),
+            notes_expired: false,
             kept: Mutex::new(None),
             reads: Default::default(),
             gets: Default::default(),
@@ -63,7 +66,11 @@ impl Altered {
     }
 
     fn holds(&self, place: &hgl_ai_kit::Place) -> bool {
-        place.stream != hgl_ai_kit::hub::EVENTS || !self.expired.contains(&place.seq)
+        if place.stream == hgl_ai_kit::hub::EVENTS {
+            !self.expired.contains(&place.seq)
+        } else {
+            !self.notes_expired
+        }
     }
 }
 
