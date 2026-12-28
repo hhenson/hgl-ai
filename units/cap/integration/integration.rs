@@ -196,7 +196,42 @@ fn command_exits_and_errors_are_distinct() {
 #[test]
 fn both_soft_warnings_arrive_before_the_command_is_released() {
     let args = ["1G", "--soft-time", "0s", "--soft", "1B", "--", "cat"];
-    let mut child = cap(&args)
+    check_soft_warnings(&args, None);
+}
+
+#[test]
+fn soft_time_warning_reports_the_monotonic_launch_deadline() {
+    let args = [
+        "1G",
+        "--time",
+        "1h",
+        "--soft-time",
+        "0s",
+        "--soft",
+        "1B",
+        "--",
+        "cat",
+    ];
+    check_soft_warnings(&args, Some(3_600_000));
+}
+
+fn monotonic_ms() -> u64 {
+    #[cfg(target_os = "linux")]
+    let clock = libc::CLOCK_MONOTONIC;
+    #[cfg(target_os = "macos")]
+    let clock = libc::CLOCK_UPTIME_RAW;
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: now is writable and the host supports this clock.
+    assert_eq!(unsafe { libc::clock_gettime(clock, &mut now) }, 0);
+    now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000
+}
+
+fn check_soft_warnings(args: &[&str], hard_limit_ms: Option<u64>) {
+    let before_launch = hard_limit_ms.map(|_| monotonic_ms());
+    let mut child = cap(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -209,16 +244,26 @@ fn both_soft_warnings_arrive_before_the_command_is_released() {
         let line: Value = serde_json::from_str(lines.lines().last().unwrap()).unwrap();
         assert_eq!(line["cap"], "soft");
     }
+    let after_warning = hard_limit_ms.map(|_| monotonic_ms());
     child.stdin.take().unwrap().write_all(b"continued").unwrap();
     let mut out = child.wait_with_output().unwrap();
     assert_eq!(out.stdout, b"continued");
     assert_ne!(stderr.read_line(&mut lines).unwrap(), 0);
     assert_eq!(stderr.read_line(&mut lines).unwrap(), 0);
     out.stderr = lines.into_bytes();
-    let record = check(&args, &out);
+    let record = check(args, &out);
     assert_eq!(record["exit"], 0);
     assert_eq!(record["lines"][0]["soft"], "0s");
     assert_eq!(record["lines"][1]["soft"], "1B");
+    let time = &record["lines"][0];
+    assert!(record["lines"][1].get("hard_at_ms").is_none(), "{record}");
+    if let Some(limit) = hard_limit_ms {
+        let deadline = time["hard_at_ms"].as_u64().expect("hard deadline in ms");
+        let bounds = before_launch.unwrap() + limit..=after_warning.unwrap() + limit;
+        assert!(bounds.contains(&deadline), "{record}, expected {bounds:?}");
+    } else {
+        assert!(time.get("hard_at_ms").is_none(), "{record}");
+    }
     assert!(record["result"]["peak_bytes"].as_u64().unwrap() > 0);
 }
 
