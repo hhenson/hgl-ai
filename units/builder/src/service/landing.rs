@@ -1109,6 +1109,8 @@ impl Worker {
                 .map(|r| r.value.clone())
                 .unwrap_or_else(|| json!({"repo":repo,"issue":issue}));
             let Some(row) = joined(row, &part)? else {
+                // The answer to the write can have been lost, with the cleanup still to do.
+                self.attempt_remove(h, &name).await;
                 return Ok(());
             };
             let wrote = match old {

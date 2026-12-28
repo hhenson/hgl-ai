@@ -55,6 +55,13 @@ async fn had_place(h: &dyn Hub, host: &str, repo: &str, issue: u64) {
         .await
         .unwrap();
 }
+/// Another event, which takes the next place in EVT.
+fn pass_place(memory: &MemoryHub) {
+    let next = memory.stored().len();
+    let event = json!({"env":{"id":format!("other-{next}"),"kind":"evt.demo.other","v":1,
+        "time":"20261218T000000Z","sender":"demo"},"body":{}});
+    memory.inject("evt.demo.other", event.to_string().into_bytes());
+}
 /// The decision on the end of a task, by the event at the place `seq` in EVT. That is stored
 /// if EVT is not so far yet.
 async fn decided(
@@ -66,7 +73,7 @@ async fn decided(
     let last = h.stream_state("evt.coordinator.decision").await.unwrap();
     if last.last < seq {
         for _ in last.last + 1..seq {
-            memory.inject("evt.demo.other", b"{}".to_vec());
+            pass_place(memory);
         }
         let (kind, about, body) = match action {
             "landed" => (

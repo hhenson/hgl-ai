@@ -180,8 +180,8 @@ async fn a_decision_after_the_next_opening_ends_only_what_was_before_the_landing
     site.build(FIRST, "pass", None, Some("first")).await;
     let mut end = site.end("landed", 20).await;
     site.open("second");
-    site.memory.inject("evt.demo.other", b"{}".to_vec());
-    site.memory.inject("evt.demo.other", b"{}".to_vec());
+    pass_place(&site.memory);
+    pass_place(&site.memory);
     site.build(SECOND, "running", Some(22), Some("second"))
         .await;
     end.place = hgl_ai_kit::Place::new("EVT", 24);
