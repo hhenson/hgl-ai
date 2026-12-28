@@ -1,9 +1,11 @@
-//! Form, gate and dispatch a train for a repository-only gate (#6010).
+//! Form a train. Only repository-only gates can dispatch until the v4 writer lands.
 use super::*;
 use crate::journal::{Admission, MemberCheck, TrainGate, TrainWork};
 
 pub(super) mod capacity;
+mod formation;
 mod isolate;
+use formation::Tip;
 
 enum Progress {
     Waiting,
@@ -24,6 +26,10 @@ pub(super) struct Train {
     live: bool,
     members: Vec<Staged>,
     paths: Vec<BTreeSet<String>>,
+    member_paths: Vec<crate::tier::MemberPaths>,
+    plan_only: bool,
+    planned: Vec<(u64, Draft)>,
+    targets: Vec<GateUnit>,
     gate: bool,
     dispatch: bool,
     active: usize,
@@ -53,6 +59,13 @@ impl Train {
             .filter(|(_, other)| !other.is_disjoint(&paths))
             .map(|(m, _)| m.pr)
             .collect();
+        let targets = match judged.member_paths.take() {
+            Some(member) => {
+                self.member_paths.push(member);
+                judged.targets.clone()
+            }
+            None => Vec::new(),
+        };
         self.paths.push(paths);
         self.members.push(staged.clone());
         Ok(Admission {
@@ -61,7 +74,7 @@ impl Train {
             after: judged.after,
             staged,
             overlaps,
-            targets: Vec::new(),
+            targets,
         })
     }
 
@@ -127,6 +140,9 @@ impl Train {
             standing.take::<()>(9, Err(on(9, reason)));
             return;
         };
+        if index < self.active && !self.targets.is_empty() {
+            judged.targets.clone_from(&self.targets);
+        }
         let member = &self.members[index];
         let (name, start, end) = if self.active == 0 {
             ("train", 0, self.members.len())
@@ -238,29 +254,59 @@ impl Lander {
     /// Run one look in an isolated workspace without dispatch.
     #[cfg(feature = "integration")]
     pub async fn preview_train(&self, repo: &str) -> Result<Vec<Staged>> {
-        Ok(self.preview(repo, false, false).await?.members)
+        Ok(self.preview(repo, Train::default()).await?.members)
     }
 
     /// Exercise the real gate against scripted peers. No main update.
     #[cfg(feature = "integration")]
     pub async fn preview_train_gate(&self, repo: &str) -> Result<(Vec<Staged>, bool)> {
-        let train = self.preview(repo, true, false).await?;
+        let train = self
+            .preview(
+                repo,
+                Train {
+                    gate: true,
+                    ..Train::default()
+                },
+            )
+            .await?;
         Ok((train.members, train.passed))
+    }
+
+    /// The test revision and initial request of every pair. No sends or push.
+    #[cfg(feature = "integration")]
+    pub async fn preview_unit_plan(&self, repo: &str) -> Result<Vec<(u64, Draft)>> {
+        Ok(self
+            .preview(
+                repo,
+                Train {
+                    gate: true,
+                    plan_only: true,
+                    ..Train::default()
+                },
+            )
+            .await?
+            .planned)
     }
 
     #[cfg(feature = "integration")]
     pub async fn exercise_train(&self, repo: &str) -> Result<bool> {
-        Ok(self.preview(repo, true, true).await?.passed)
+        Ok(self
+            .preview(
+                repo,
+                Train {
+                    gate: true,
+                    dispatch: true,
+                    ..Train::default()
+                },
+            )
+            .await?
+            .passed)
     }
 
     #[cfg(feature = "integration")]
-    async fn preview(&self, repo: &str, gate: bool, dispatch: bool) -> Result<Train> {
+    async fn preview(&self, repo: &str, train: Train) -> Result<Train> {
         let mut lane = Lane::new(repo.to_owned());
-        lane.train = Some(Train {
-            gate,
-            dispatch,
-            ..Train::default()
-        });
+        lane.train = Some(train);
         let (again, trouble) = self.round(&mut lane).await?;
         ensure!(
             !again && trouble.is_none(),
@@ -289,7 +335,7 @@ impl Lander {
             )
         };
         let mut plans = Vec::new();
-        let mut candidates = Vec::new();
+        let mut candidates: Vec<Candidate<'_>> = Vec::new();
         let pinned = active
             .iter()
             .flat_map(|g| g.members.iter())
@@ -359,13 +405,17 @@ impl Lander {
                 let train = lane.train.as_mut().expect("preview");
                 let answered = asked.map_err(anyhow::Error::msg)?;
                 let visit = answered.visit.clone();
-                let in_gate = match &active {
+                let units = !plan::whole(&judged.rows);
+                if let Some(first) = candidates.first() {
+                    ensure!(first.rows == judged.rows, "train gate settings changed");
+                }
+                let limit = match &active {
                     Some(_) => pinned.contains(&ask.request),
-                    None => !train.live || candidates.len() < s.figures.batch as usize,
+                    None => (!units && !train.live) || candidates.len() < s.figures.batch as usize,
                 };
-                if train.gate && in_gate {
+                if train.include(units, ready.len(), candidates.len(), limit)? {
                     let remote = lane.remotes.as_ref().context("no Git remotes")?;
-                    match train.plan(&remote.ws, &judged, ask).await {
+                    match train.plan(&remote.ws, &judged, ask, plans.last()).await {
                         Ok(next) => {
                             plans.push(next);
                             candidates.push(Candidate {
@@ -375,6 +425,11 @@ impl Lander {
                                 scope: judged.scope.clone(),
                                 rows: judged.rows.clone(),
                             });
+                            ready.push(train.admit(ask, visit, &mut judged)?);
+                        }
+                        // Close the prefix at a trigger or recipe boundary. Keep
+                        // this admission and every later one for the next gate.
+                        Err(e) if units && e.is::<Unmet>() && !plans.is_empty() => {
                             ready.push(train.admit(ask, visit, &mut judged)?);
                         }
                         Err(e) if e.is::<Unmet>() => judged.standing.replace(5, e),
@@ -469,6 +524,14 @@ impl Lander {
         if let Some(gate) = &gate {
             train.active = gate.members.len();
         }
+        if let Some(gate) = gate.as_ref().filter(|g| g.unit_train())
+            && let Some(tip) = plans.last()
+        {
+            let remote = lane.remotes.as_ref().context("no Git remotes")?;
+            (train.targets, train.planned) = tip
+                .unit_plan(gate, async |files| remote.ws.texts(files).await)
+                .await?;
+        }
         if let Some(first) = train.members.first() {
             let remote = lane.remotes.as_ref().context("no Git remotes")?;
             ensure!(
@@ -524,7 +587,7 @@ impl Lander {
         let answers = journal.train_answers().clone();
         let jobs = journal.train_jobs().clone();
         drop(slot);
-        if let Some(gate) = gate.filter(|_| !plans.is_empty()) {
+        if let Some(gate) = gate.filter(|g| !g.unit_train() && !plans.is_empty()) {
             let remote = lane.remotes.as_ref().context("no Git remotes")?;
             let index = gate.width() - 1;
             let view = &candidates[index].view;
@@ -591,52 +654,6 @@ impl Lander {
     }
 }
 
-/// A single repository target. The PR routes the job but the head of the
-/// gate is the proposed tip and every comparison starts on published main.
-struct Tip {
-    ask: LandAsk,
-    staged: Staged,
-    change: Change,
-    recipe: u64,
-    platforms: Vec<String>,
-}
-
-impl Train {
-    async fn plan(&self, ws: &GitWorkspace, judged: &Judged, ask: &LandAsk) -> Result<Tip> {
-        let [target] = judged.targets.as_slice() else {
-            return Err(on(5, "train gates need multi-unit support"));
-        };
-        if !plan::whole(&judged.rows) || target.unit != plan::REPOSITORY {
-            return Err(on(5, "train gates need multi-unit support"));
-        }
-        let paths = &judged
-            .change
-            .as_ref()
-            .context("missing member paths")?
-            .paths;
-        let mut staged = judged.staged.clone().context("missing train merge")?;
-        staged.main = judged.main.clone().context("missing published main")?;
-        staged.head = staged.merge.clone();
-        let compared =
-            crate::evidence::carry::files(ws, &staged.main, &staged.merge, false).await?;
-        let file = plan::tests_file(&ask.repo, &target.unit, &staged);
-        let tests = ws
-            .texts(&[file])
-            .await?
-            .pop()
-            .flatten()
-            .context("missing tests.toml at train tip")?;
-        let change = Change::union(&tests, &self.paths, paths, &compared)?;
-        Ok(Tip {
-            ask: ask.clone(),
-            staged,
-            change,
-            recipe: plan::recipe_rev(tests.as_bytes()),
-            platforms: target.platforms.clone(),
-        })
-    }
-}
-
 impl Lander {
     fn check_train_enabled(&self, repo: &str) -> Result<()> {
         let current = self.settings.current();
@@ -669,14 +686,14 @@ impl Lander {
             complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
         let after = active.after();
         tip.ask.request = active.request()?;
-        tip.ask.head = tip.staged.merge.clone();
-        let change = tip.change.for_train(plan::ask_tag(&tip.ask, after));
+        let (change, recipe) = tip.root.context("missing repository plan")?;
+        let change = change.for_train(plan::ask_tag(&tip.ask, after));
         let recorded = plan::recorded_for(self.hub.as_ref(), &tip.ask).await?;
         let gate = plan::Gate {
             ask: &tip.ask,
             staged: &tip.staged,
             unit: plan::REPOSITORY,
-            test_recipe: tip.recipe,
+            test_recipe: recipe,
             change: Some(&change),
             originals: &originals,
             after,
