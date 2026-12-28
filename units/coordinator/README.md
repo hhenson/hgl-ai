@@ -820,12 +820,14 @@ a later main and carries no list.
 
 A bridge states what each seat does now (`idle`, `busy`, `held`, `limited` and so
 on) over and over (#4679). Of a seat that is no reviewer such an `evt.bridge.seat`
-is done at once. For a reviewer it routes the task when it says something new: a
+is done at once, with one read, by which the task's row comes to know of each EVT
+that it had an event in. For a reviewer it routes the task when it says something new: a
 state, a hold, a binding number, a host, an account or a model. The times of its
 turns are nothing new. A repeat can find that what stood in the way of a review or
 of a closing note is gone, though no event says so. So it routes too, but only
 once the last statement that was taken up is `seat_repeat_s` old, by the times of
-the two events. Any other repeat costs one read. `doc.coordinator.seat.<seat>`
+the two events. The first statement in an EVT that was made again routes as well.
+Any other repeat costs two reads. `doc.coordinator.seat.<seat>`
 holds that last statement. It is saved after the route, so one that was cut is
 taken up when it comes again. A binding that is written, cleared or released is
 always taken up, and `cleared` removes the record.
@@ -1477,8 +1479,20 @@ the openings of its issue and pull requests, and a landing that is kept for one 
 them are ordered so too (#6238). A landing from before its pull request opened
 again in this lifetime is of the one before, however late it comes. An event can
 still show an earlier opening, so such a landing is kept and judged again. The
-record of an end and a decision on the review inputs have a part of their own in
-their ID, since a place comes again in a later EVT. State's documents name no EVT.
+record of an end, a decision on the review inputs and an assignment have a part of
+their own in their ID, since a place comes again in a later EVT. An offer of room, a
+refused Ready and a refused Ready build have a part that is of the EVT, so that the
+same event finds them again. What an earlier version saved keeps its ID.
+The issue's labels, what a bridge says of a seat, the implementor's last turn, the
+designer's word on a read and each refusal of a Ready are ordered so too (#6564). A
+label of a later EVT waits for a document of state from after that EVT was made.
+Room is offered, and an earlier refusal of an offer counts, in that order too. An
+answer that needs the history of its sender's cutoff needs that of its own EVT, of each
+between that and its request's that the task had an event in, and of the request's
+where the cutoff is past the request's place. History that has gone with an EVT, or
+that names none, gives no credit. A row that was saved before today's EVT was made has
+no place of today's.
+State's documents name no EVT.
 An end takes a pull request off the count that state still shows open only where
 the end is of today's EVT, and the document is older or folded less far. What the
 forge said of a pull

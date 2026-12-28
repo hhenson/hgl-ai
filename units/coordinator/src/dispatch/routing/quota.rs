@@ -522,11 +522,16 @@ impl Handling<'_> {
             Ok(_) if !j.fresh() => self.fail_over_anew(hub, j, rev, trigger).await,
             Ok(pick) => {
                 j.reserve(&worker, &pick.binding)?;
+                let from = self.place_of(hub, trigger).await?;
                 j.row.pending = Some(Step {
                     trigger,
+                    trigger_in: from.origin,
+                    mark: None,
                     completed: None,
+                    completed_in: None,
                     incomplete_labels: false,
                     replay: None,
+                    delivered_in: None,
                     scope: None,
                     asked: None,
                     resent: Some(Box::new(spent.request.clone())),

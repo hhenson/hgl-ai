@@ -28,6 +28,9 @@ pub struct Kept {
     rows: Arc<Mutex<Rows>>,
     /// The documents of the other units.
     sets: Arc<Sets>,
+    /// The EVT that the row of each task is known to have on record,
+    /// if there is a row.
+    noted: Arc<Mutex<BTreeMap<Task, Origin>>>,
 }
 
 /// The tasks' rows. Only the coordinator writes them, each with a save of the
@@ -60,6 +63,16 @@ impl Rows {
 }
 
 impl Kept {
+    /// Whether this process has seen to it that the task's row knows of this EVT.
+    pub(super) fn noted(&self, task: &Task, evt: &Origin) -> bool {
+        let noted = lock(&self.noted);
+        noted.get(task).is_some_and(|known| known.same_evt(evt))
+    }
+
+    pub(super) fn note(&self, task: Task, evt: Origin) {
+        lock(&self.noted).insert(task, evt);
+    }
+
     /// The pool was read at this revision, with this row. If the copy is of
     /// another, another instance wrote. A copy that is not whole is filled here, so
     /// the first message reads the history and none after it does.
@@ -71,7 +84,9 @@ impl Kept {
             }
             kept.at
         };
-        let row = Row::deserialize(serde_json::to_value(row)?)?;
+        let saved = row.saved;
+        let mut row = Row::deserialize(serde_json::to_value(row)?)?;
+        row.saved = saved;
         // A row that cannot be read stops the steps that need every row (`rows`),
         // and not each message.
         let archived = Box::pin(archived(hub, reads)).await.ok();
@@ -142,7 +157,7 @@ impl Kept {
         }
         let journal: Journal = crate::evidence::decode(hub, doc.value).await?;
         let archived = archived(hub, reads).await?;
-        self.fill(at, journal.row, Some(archived));
+        self.fill(at, journal.row.saved(doc.created), Some(archived));
         let rows = self.open(at).context("pool moved during selection")?;
         Ok(Some((rows, at)))
     }
@@ -173,8 +188,9 @@ impl Kept {
 /// Every row that is out of the pool.
 async fn archived(hub: &dyn Hub, reads: usize) -> Result<Vec<Row>> {
     let mut rows = Vec::new();
-    for saved in documents(hub, "doc.coordinator.task.", reads).await? {
-        rows.push(crate::evidence::decode::<Archive>(hub, saved).await?.row);
+    for doc in documents(hub, "doc.coordinator.task.", reads).await? {
+        let archive: Archive = crate::evidence::decode(hub, doc.value).await?;
+        rows.push(archive.row.saved(doc.created));
     }
     Ok(rows)
 }
@@ -718,6 +734,7 @@ mod tests {
         let bind = Bind {
             id: "step-1".into(),
             trigger: 1,
+            trigger_in: None,
             worker: &worker,
             binding: &binding,
             life: None,

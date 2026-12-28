@@ -246,6 +246,7 @@ async fn the_gate_passes_with_the_replacement_build_and_test() -> Result<()> {
     };
     let mut gate = plan::Gate {
         ask: &ask,
+        life: None,
         staged: &staged,
         unit: g.unit,
         test_recipe: 7,
