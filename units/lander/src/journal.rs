@@ -2,6 +2,7 @@
 //! The queue and record share a kit lease. The Git mark fences remote pushes.
 use crate::{
     attempt::{self, Attempt, By, Land},
+    builds::DispatchPass,
     count::{Counted, Fate},
     landing::{Allowed, Remotes, Staged},
     overrides::{Aside, Outcome as Said, SET_ASIDE},
@@ -188,6 +189,20 @@ struct Proved {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     main: Option<String>,
     records: BTreeMap<String, u64>,
+}
+
+impl Proved {
+    fn of(unit: &str, platform: &str, pass: &DispatchPass, main: Option<String>) -> Self {
+        let records = pass.records.iter();
+        Self {
+            unit: unit.to_owned(),
+            platform: platform.to_owned(),
+            build: pass.build,
+            verdict: pass.verdict,
+            main,
+            records: records.map(|(key, rev)| (key.clone(), rev.0)).collect(),
+        }
+    }
 }
 
 /// What the landing of an override rests on, in place of evidence. The request is

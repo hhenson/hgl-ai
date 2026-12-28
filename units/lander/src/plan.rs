@@ -467,7 +467,8 @@ impl Gate<'_> {
             return Ok(None);
         }
         let tree = base.as_ref().map(|base| base.tree.as_str());
-        match self.work(hub, platform, &main, tree, &refusals).await {
+        let at = (&*main, tree);
+        match self.work(hub, platform, at, &refusals, false).await {
             Err(e) if e.is::<HubError>() || is_end(&e) => Err(e),
             _ => Ok(None),
         }
@@ -477,7 +478,7 @@ impl Gate<'_> {
     pub async fn state(&self, hub: &dyn Hub, platform: &str) -> Result<State> {
         match self.pass(hub, platform, None).await? {
             Ok((work, _)) => Ok(State::Pass(work)),
-            Err(refusals) => self.pending(hub, platform, refusals).await,
+            Err(refusals) => self.pending(hub, platform, &refusals, false).await,
         }
     }
 
@@ -490,7 +491,7 @@ impl Gate<'_> {
         ensure!(self.past.is_none(), "a train needs its own gate");
         match self.pass(hub, platform, None).await? {
             Ok((_, pass)) => Ok(Ok(pass)),
-            Err(refusals) => Ok(Err(self.pending(hub, platform, refusals).await?)),
+            Err(refusals) => Ok(Err(self.pending(hub, platform, &refusals, false).await?)),
         }
     }
 
@@ -505,11 +506,14 @@ impl Gate<'_> {
         self.pass(hub, platform, Some(jobs)).await
     }
 
-    async fn pending(
+    /// What a pair without a pass waits for. `units`: it is of a unit train, which no
+    /// failure narrows.
+    pub(crate) async fn pending(
         &self,
         hub: &dyn Hub,
         platform: &str,
-        refusals: BTreeMap<String, String>,
+        refusals: &BTreeMap<String, String>,
+        units: bool,
     ) -> Result<State> {
         // Asked for on an earlier main, it stays there for as long as that counts.
         let on = |past: &Past<'_>| {
@@ -519,23 +523,16 @@ impl Gate<'_> {
         if let Some(main) = self.past.and_then(on)
             && let Some(base) = self.earlier_main(&main).await
         {
-            let state = self
-                .work(
-                    hub,
-                    platform,
-                    &base.main,
-                    Some(base.tree.as_str()),
-                    &refusals,
-                )
-                .await;
+            let at = (&*base.main, Some(base.tree.as_str()));
+            let state = self.work(hub, platform, at, refusals, units).await;
             // What neither proves the gate nor ends the ask is asked for anew.
             let anew = |e: &anyhow::Error| !e.is::<HubError>() && !is_end(e);
             if !state.as_ref().is_err_and(anew) {
                 return state;
             }
         }
-        self.work(hub, platform, &self.staged.main, None, &refusals)
-            .await
+        let at = (&*self.staged.main, None);
+        self.work(hub, platform, at, refusals, units).await
     }
 
     /// Where the work stands that was asked for on this main. `tree`: what a build on an
@@ -544,10 +541,11 @@ impl Gate<'_> {
         &self,
         hub: &dyn Hub,
         platform: &str,
-        main: &str,
-        tree: Option<&str>,
+        (main, tree): (&str, Option<&str>),
         refusals: &BTreeMap<String, String>,
+        units: bool,
     ) -> Result<State> {
+        let train = self.change.is_some_and(Change::is_train);
         let mut after = String::new();
         let mut seen = BTreeSet::new();
         let mut refused = false;
@@ -593,7 +591,7 @@ impl Gate<'_> {
             // A damaged negative answer cannot authorize another train
             // build. IdTaken can, even if the foreign build has events.
             let sent = request.id.as_ref().and_then(|id| self.asked.get(id));
-            let owned = if self.change.is_some_and(Change::is_train)
+            let owned = if (train || units)
                 && matches!(sent, Some((_, Told::Late { .. } | Told::Refused { .. })))
             {
                 let original = request.id.as_deref().context("missing train request")?;
@@ -664,7 +662,7 @@ impl Gate<'_> {
                 continue;
             }
             if b["status"] != "pass" {
-                if self.change.is_some_and(Change::is_train) {
+                if train && !units {
                     return Err(self.failure(hub, platform, &request, b, None).await?.into());
                 }
                 return Err(failed("build", platform, &id));
@@ -680,7 +678,7 @@ impl Gate<'_> {
                     continue;
                 }
                 if v["word"] != "pass" {
-                    if self.change.is_some_and(Change::is_train) {
+                    if train && !units {
                         return Err(self
                             .failure(hub, platform, &request, b, Some(v))
                             .await?

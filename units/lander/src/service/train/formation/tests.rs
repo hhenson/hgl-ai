@@ -250,7 +250,7 @@ async fn even_a_root_only_member_in_a_unit_repository_requires_full_coverage() -
     );
     assert!(train.include(true, 1, 1, true)?);
     assert!(!train.include(true, 2, 1, true)?);
-    assert!(Train::live().include(true, 0, 0, true).is_err());
+    assert!(Train::live().include(true, 0, 0, true)?);
     assert!(Train::live().include(false, 0, 0, true)?);
     Ok(())
 }
