@@ -218,8 +218,12 @@ impl Work {
             let Some(b) = doc.map(|d| &d.value).filter(|b| {
                 owns(b) && b["id"] == job.build && b["asked"]["request"]["env"]["id"] == *id
             }) else {
-                // IdTaken leaves a foreign record. Never stop that build.
-                if matches!(reply, Some(Told::Late { .. } | Told::Refused { .. })) {
+                // IdTaken leaves a foreign record. Never stop that build. The record says
+                // the same as the refusal, where that was lost (#6588).
+                let taken = || doc.is_some_and(|d| foreign(&d.value, &job.build, jobs));
+                if matches!(reply, Some(Told::Late { .. } | Told::Refused { .. }))
+                    || reply.is_none() && taken()
+                {
                     continue;
                 }
                 ensure!(
@@ -470,6 +474,18 @@ impl Work {
         self.stop(h, &reason, earlier, seconds(figures.ask_seconds))
             .await
     }
+}
+
+/// Whether the builder gave this ID to other work, so that no request of these jobs can run
+/// under it. `asked` is in the first write of a record and never changes. One that is not
+/// whole proves nothing.
+fn foreign(build: &Value, id: &str, jobs: &TrainJobs) -> bool {
+    let asked = &build["asked"];
+    build["id"] == id
+        && schema::build_asked(asked)
+        && asked["request"]["env"]["id"]
+            .as_str()
+            .is_none_or(|request| !jobs.contains_key(request))
 }
 
 #[cfg(test)]
