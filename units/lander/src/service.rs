@@ -1736,9 +1736,14 @@ impl Lander {
             }
             let form = self.form_train(lane, &r, &s, asks, &refused_visits);
             let result = Box::pin(form).await;
+            let alarm = lane.train.as_mut().and_then(|t| t.alarm.take());
             let again = live && lane.train.take().is_some_and(|t| t.passed || t.again);
             result?;
-            return Ok((again || more || lane.unread, behind));
+            let trouble = match (alarm, behind) {
+                (Some(why), Some(behind)) => Some(beside(&why, &behind)),
+                (why, behind) => why.or(behind),
+            };
+            return Ok((again || more || lane.unread, trouble));
         }
         ensure!(lane.train_tip.is_none(), "a train still owns the gate");
         self.bases(lane, &r, s.figures.stack_ahead).await?;

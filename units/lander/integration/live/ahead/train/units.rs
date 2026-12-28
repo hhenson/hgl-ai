@@ -221,55 +221,6 @@ async fn a_pass_that_forge_would_refuse_lands_nothing_and_line_5_says_why() -> R
     Ok(())
 }
 
-#[tokio::test]
-async fn a_failed_unit_is_named_and_holds_the_train_until_its_member_is_dropped() -> Result<()> {
-    for work in [Work::BuildFails, Work::TestsFail, Work::NotRun] {
-        // The builder records the build of `next` and does not end it. The others pass.
-        let run = unit_train(3, Work::Slow("next")).await?;
-        let (first, _) = run.lander.preview_train_gate("demo").await?;
-        let jobs = stated(&run.hub, GATE);
-        answer_jobs(&run, &jobs[1..2], &first[2].tree, work).await?;
-        if work == Work::NotRun {
-            let builder = run.fleet.hub("builder");
-            let key = format!("doc.builder.build.{}", str_of(&jobs[1], "id"));
-            let mut doc = builder.doc_get(&key).await?.unwrap();
-            doc.value["status"] = json!("not-run");
-            builder.doc_update(&key, doc.value, doc.revision).await?;
-        }
-        let run = run.restarted().await?;
-        caught_up(&run).await?;
-        for _ in 0..2 {
-            assert!(!run.lander.exercise_train("demo").await?);
-            for pr in 34..37 {
-                let status = told(&run.hub, pr).pop().unwrap();
-                let (word, why) = row(&status, 5);
-                assert_eq!(word, "missing");
-                assert!(why.contains("next linux-x86_64: "), "{why}");
-                assert_eq!(why.contains("not run"), work == Work::NotRun, "{why}");
-                assert_eq!(why.contains("failed: "), work != Work::NotRun, "{why}");
-            }
-        }
-        assert_eq!(stated(&run.hub, GATE).len(), 3);
-        assert_eq!(run.fleet.asks().await?.as_array().unwrap().len(), 3);
-        assert!(stated(&run.hub, REFUSED).is_empty());
-        assert!(attempts(&run.fleet.rig.primary).is_empty());
-
-        stack::leaves(&run, 35).await?;
-        let run = run.restarted().await?;
-        caught_up(&run).await?;
-        let (rest, passed) = run.lander.preview_train_gate("demo").await?;
-        let prs: Vec<_> = rest.iter().map(|m| m.pr).collect();
-        assert_eq!((&prs[..], passed), (&[34, 36][..], false));
-        let again = stated(&run.hub, GATE).split_off(3);
-        assert_eq!(asked_for(&again), ["demo", "builder"]);
-        caught_up(&run).await?;
-        assert!(run.lander.exercise_train("demo").await?);
-        landed_by_v4(&run, &rest, &prs, &["demo", "builder"]).await?;
-        run.running.stop().await?;
-    }
-    Ok(())
-}
-
 /// Drop the look as a crash would, right after it wrote this to the dispatch document.
 async fn cut(run: &Run, wrote: &str) {
     let look = run.lander.exercise_train("demo");

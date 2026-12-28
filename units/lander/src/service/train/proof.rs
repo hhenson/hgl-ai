@@ -16,14 +16,17 @@ pub(super) enum Proof {
 /// What a gate without its whole proof waits for.
 #[derive(Default)]
 pub(super) struct Waits {
-    /// Empty while a pair cannot pass: the train then waits for a member to be dropped.
+    /// Empty while a pair cannot pass.
     pub(super) requests: Vec<Draft>,
     pub(super) why: Option<String>,
+    /// The pairs that failed. Empty while something else has to be cleared up first.
+    pub(super) failures: Vec<plan::TrainFailure>,
 }
 
 impl Tip {
     /// `jobs`: what the saved `gate` sent, and `asked` the replies to that. `planned` is
-    /// [Tip::unit_plan] of the same gate.
+    /// [Tip::unit_plan] of the same gate. Work that was not run is asked for once more after
+    /// `again`, each time.
     pub(super) async fn prove(
         self,
         hub: &dyn Hub,
@@ -31,6 +34,7 @@ impl Tip {
         planned: &[(u64, Draft)],
         (jobs, asked): (&crate::journal::TrainJobs, &plan::Asked),
         originals: &[&Message],
+        again: chrono::Duration,
     ) -> Result<Proof> {
         gate.check_jobs(jobs)?;
         let targets = gate.targets()?;
@@ -84,7 +88,7 @@ impl Tip {
             if let Some((id, why)) = refusals.last_key_value() {
                 refused.get_or_insert(format!("{unit} {platform}: {id}: {why}"));
             }
-            match pair.pending(hub, platform, &refusals, true).await {
+            match pair.pending(hub, platform, &refusals, Some(again)).await {
                 Ok(State::Open(draft) | State::Unheard(draft)) => waits.requests.push(*draft),
                 Ok(State::Held(why)) => {
                     held.get_or_insert(format!("{unit} {platform}: {why}"));
@@ -94,14 +98,23 @@ impl Tip {
                 Err(e) if e.is::<HubError>() => return Err(e),
                 // Its text begins with the platform.
                 Err(e) if plan::is_end(&e) => ended.push(format!("{unit} {e}")),
-                Err(e) => {
-                    stuck.get_or_insert(format!("{unit} {platform}: {e}"));
-                }
+                Err(e) => match e.downcast::<plan::TrainFailure>() {
+                    Ok(failure) => {
+                        ended.push(failure.to_string());
+                        waits.failures.push(failure);
+                    }
+                    Err(e) => {
+                        stuck.get_or_insert(format!("{unit} {platform}: {e}"));
+                    }
+                },
             }
         }
         if found.len() < planned.len() {
             if !ended.is_empty() || stuck.is_some() {
                 waits.requests.clear();
+            }
+            if stuck.is_some() {
+                waits.failures.clear();
             }
             waits.why = (!ended.is_empty())
                 .then(|| ended.join("; "))

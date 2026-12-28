@@ -1468,6 +1468,10 @@ impl Sorter<'_> {
             Ok(None) => {}
             Err(e) => dropped.push(format!("train_answers: {e:#}")),
         }
+        kept.train_red = part(raw, "train_red").unwrap_or_else(|e| {
+            dropped.push(format!("train_red: {e:#}. The count begins anew"));
+            None
+        });
         Ok(kept)
     }
 

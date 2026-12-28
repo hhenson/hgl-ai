@@ -87,6 +87,9 @@ pub struct Figures {
     pub batch: u32,
     /// Maximum number of repository trains with a gate in flight.
     pub trains: u32,
+    /// How many builds a red unit train may cost on one `main` beside the gate that was red
+    /// first. 0: a person drops the member.
+    pub red_builds: u32,
     /// How many changes a gate may stand on that are to land first. 0: each gate is on
     /// `main` alone.
     pub stack_ahead: u32,
@@ -163,6 +166,7 @@ impl Default for Figures {
             gates_ahead: 6,
             batch: 16,
             trains: 4,
+            red_builds: 24,
             stack_ahead: 0,
             risk_seconds: 60,
             git_seconds: 60,
@@ -333,7 +337,8 @@ impl Figures {
     fn line(&self) -> String {
         format!(
             "lease_seconds {}, lease_refreshes {}, lease_retries {}, retry_seconds {}, \
-             recheck_seconds {}, ask_seconds {}, gates_ahead {}, batch {}, trains {}, stack_ahead {}, \
+             recheck_seconds {}, ask_seconds {}, gates_ahead {}, batch {}, trains {}, red_builds {}, \
+             stack_ahead {}, \
              risk_seconds {}, \
              git_seconds {}, override_wait_seconds {}, override_judge_seconds {}, \
              override_late_seconds {}, override_merge_tries {}, page_bytes {}, \
@@ -353,6 +358,7 @@ impl Figures {
             self.gates_ahead,
             self.batch,
             self.trains,
+            self.red_builds,
             self.stack_ahead,
             self.risk_seconds,
             self.git_seconds,
@@ -639,6 +645,7 @@ mod tests {
         assert_eq!(live.current().figures.retry_seconds, 7);
         assert_eq!(live.current().figures.batch, 16);
         assert_eq!(live.current().figures.trains, 4);
+        assert_eq!(live.current().figures.red_builds, 24);
         assert!(live.current().train_repositories.is_empty());
         assert_eq!(live.current().figures.stack_ahead, 0);
         assert!(live.shown().1.is_none());
@@ -655,6 +662,7 @@ mod tests {
             "gates_ahead=0",
             "batch=-1",
             "trains=-1",
+            "red_builds=-1",
             "stack_ahead=-1",
             "page_bytes=100000000",
             "lease_refreshes=1",

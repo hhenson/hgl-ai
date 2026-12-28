@@ -1,7 +1,7 @@
 //! Form a train, send its gate and land it. A repository with units has one gate for the
 //! units of all members, and a decision of its own (`landing-attempt.v4`).
 use super::*;
-use crate::journal::{Admission, MemberCheck, TrainGate, TrainJobs, TrainWork};
+use crate::journal::{self, Admission, MemberCheck, TrainGate, TrainJobs, TrainWork};
 
 pub(super) mod capacity;
 mod formation;
@@ -42,6 +42,8 @@ pub(super) struct Train {
     pub(super) again: bool,
     draining: Option<String>,
     isolating: Option<String>,
+    /// Why the train waits for a person, for the health check.
+    pub(super) alarm: Option<String>,
     /// What a unit train's gate waits for, where that is more than running work.
     refused: Option<String>,
 }
@@ -135,6 +137,22 @@ impl Train {
             tree,
             merge,
         })
+    }
+
+    /// Wait for a person, with the reason on line 5 and in the health check.
+    fn hold(&mut self, gate: &TrainGate, cost: usize, most: u32) {
+        let searched = gate.search.as_ref().map(|s| s.failure.to_string());
+        let why = self.refused.take().or(searched).unwrap_or_default();
+        let main = &gate.members[0].staged.main[..12];
+        let why = format!(
+            "the train waits for a person: {cost} extra builds on main {main}, and \
+             figures.red_builds is {most}. {why}"
+        );
+        self.isolating = Some(why.clone());
+        self.alarm = Some(format!(
+            "{why}. Drop the member at fault or raise the figure. If more than one change of \
+             this unit went back, look at main and at the builder first"
+        ));
     }
 
     fn describe(&self, pr: u64, judged: &mut Judged) {
@@ -348,7 +366,7 @@ impl Lander {
         mut asks: Vec<(LandAsk, (usize, usize))>,
         refused_visits: &BTreeSet<u64>,
     ) -> Result<()> {
-        let (lease, order, active, jobs, answers) = {
+        let (lease, order, active, jobs, answers, red) = {
             let mut slot = r.slot.lock().await;
             let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
             (
@@ -357,6 +375,7 @@ impl Lander {
                 journal.train_gate().cloned(),
                 journal.train_jobs().clone(),
                 journal.train_answers().clone(),
+                journal.train_red().cloned(),
             )
         };
         let mut plans = Vec::new();
@@ -431,6 +450,19 @@ impl Lander {
                 let answered = asked.map_err(anyhow::Error::msg)?;
                 let visit = answered.visit.clone();
                 let units = !plan::whole(&judged.rows);
+                // Only another visit of the branch is taken again, also on a later main.
+                if units
+                    && !train.plan_only
+                    && let Some(why) = self.set_aside_before(ask, &visit).await?
+                {
+                    if train.live {
+                        self.check_train_enabled(&lane.repo)?;
+                    }
+                    self.terminal(r, s, ask, &judged, isolate::FAILED, &why)
+                        .await?;
+                    train.again = true;
+                    return Ok(());
+                }
                 if let Some(first) = candidates.first() {
                     ensure!(first.rows == judged.rows, "train gate settings changed");
                 }
@@ -551,12 +583,13 @@ impl Lander {
             train.active = gate.members.len();
         }
         if let Some(gate) = gate.as_ref().filter(|g| g.unit_train())
-            && let Some(tip) = plans.last()
+            && let Some(tip) = plans.get(gate.width() - 1)
         {
             let remote = lane.remotes.as_ref().context("no Git remotes")?;
-            (train.targets, train.planned) = tip
+            (_, train.planned) = tip
                 .unit_plan(gate, async |files| remote.ws.texts(files).await)
                 .await?;
+            train.targets = gate.whole()?;
         }
         if let Some(first) = train.members.first() {
             let remote = lane.remotes.as_ref().context("no Git remotes")?;
@@ -623,7 +656,11 @@ impl Lander {
                 "different probe platforms"
             );
             let progress = if gate.unit_train() {
-                self.unit_gate(s, r, remote, &gate, plan, view, (&jobs, &answers), train)
+                // The count is of the main of this gate, or there is none.
+                let main = &gate.members[0].staged.main;
+                let red = red.filter(|red| red.main == *main).map(|red| red.builds);
+                let saved = (&jobs, &answers, red);
+                self.unit_gate(s, r, remote, &gate, plan, view, saved, train)
                     .await?
             } else {
                 self.train_gate(s, r, remote, &gate, plan, view, &answers, train.live)
@@ -772,8 +809,8 @@ impl Lander {
         Ok(Progress::Waiting)
     }
 
-    /// The gate of a repository with units. A failure narrows nothing: line 5 names the
-    /// unit and platform, and the train waits until somebody drops a member.
+    /// The gate of a repository with units, or a probe of one. `figures.red_builds` bounds
+    /// what a red one costs beyond its first gate. Past it the train waits for a person.
     #[allow(clippy::too_many_arguments)]
     async fn unit_gate(
         &self,
@@ -783,16 +820,29 @@ impl Lander {
         active: &TrainGate,
         tip: Tip,
         view: &View,
-        saved: (&TrainJobs, &plan::Asked),
+        (jobs, answers, red): (&TrainJobs, &plan::Asked, Option<usize>),
         train: &mut Train,
     ) -> Result<Progress> {
         let originals =
             complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
         let repo = tip.ask.repo.clone();
         let proof = tip
-            .prove(self.hub.as_ref(), active, &train.planned, saved, &originals)
+            .prove(
+                self.hub.as_ref(),
+                active,
+                &train.planned,
+                (jobs, answers),
+                &originals,
+                seconds(s.figures.retry_seconds),
+            )
             .await?;
         let waits = match proof {
+            Proof::Passed(passes) if active.search.is_some() => {
+                return Ok(Progress::Narrow(Probe {
+                    passes,
+                    ..Probe::default()
+                }));
+            }
             Proof::Passed(passes) => {
                 return Ok(Progress::Passed(Box::new(TrainWork {
                     gate: active.clone(),
@@ -802,7 +852,59 @@ impl Lander {
             Proof::Waiting(waits) => waits,
         };
         train.refused = waits.why;
-        if !waits.requests.is_empty() && !train.plan_only {
+        if train.plan_only {
+            return Ok(Progress::Waiting);
+        }
+        let ran = journal::ran(jobs, answers);
+        let cost = match red {
+            Some(before) => before + ran,
+            None => ran.saturating_sub(train.planned.len()),
+        };
+        let past = cost >= s.figures.red_builds as usize;
+        if !waits.failures.is_empty() {
+            // A search that is under way costs nothing more to end.
+            if past && active.search.is_none() {
+                train.hold(active, cost, s.figures.red_builds);
+                return Ok(Progress::Waiting);
+            }
+            return Ok(Progress::Narrow(Probe {
+                failures: waits.failures,
+                ..Probe::default()
+            }));
+        }
+        let repeats = |job: &Draft| {
+            let pair = (
+                job.body["unit"].as_str(),
+                crate::builds::platform(&job.body),
+            );
+            let mut asked = jobs.iter().filter(|(_, old)| {
+                let (unit, platform) = old.target();
+                (Some(unit), platform) == (pair.0, &*pair.1)
+            });
+            // The same request once more, or one after another that no builder took.
+            job.id.as_ref().is_none_or(|id| !jobs.contains_key(id))
+                && asked.any(|(id, _)| {
+                    let told = answers.get(id).map(|(_, told)| told);
+                    !matches!(
+                        told,
+                        Some(plan::Told::Late { .. } | plan::Told::Refused { .. })
+                    )
+                })
+        };
+        let again: Vec<_> = waits.requests.iter().filter(|job| repeats(job)).collect();
+        if past && (active.search.is_some() || !again.is_empty()) {
+            // Their wait is over, so nothing else names them.
+            if active.search.is_none() && train.refused.is_none() {
+                let name = |job: &&Draft| {
+                    let unit = job.body["unit"].as_str().unwrap_or_default();
+                    format!("{unit} {}: not run", crate::builds::platform(&job.body))
+                };
+                train.refused = Some(again.iter().map(name).collect::<Vec<_>>().join("; "));
+            }
+            train.hold(active, cost, s.figures.red_builds);
+            return Ok(Progress::Waiting);
+        }
+        if !waits.requests.is_empty() {
             self.send_train(s, r, remote, &repo, active, waits.requests, train.live)
                 .await?;
         }

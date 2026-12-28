@@ -422,3 +422,58 @@ fn each_member_takes_its_own_share_of_one_proof_and_the_mark_takes_it_all() -> R
     assert!(work.proofs().is_err());
     Ok(())
 }
+
+/// `train_red` outlives a restart and each gate on its `main`, and ends with that.
+#[test]
+fn what_a_red_train_cost_is_kept_until_main_moves() -> Result<()> {
+    let mut kept = dispatch(false)?;
+    let gate = kept.train_gate.clone().context("no gate")?;
+    let main = gate.members[0].staged.main.clone();
+    let ask = |kept: &mut Kept, n: u32, told: Option<Told>| {
+        let job = TrainJob {
+            unit: Some("bravo".into()),
+            build: format!("20261218-010000-{n:06x}"),
+            platform: "linux-x86_64".into(),
+            until: Time::UNIX_EPOCH,
+        };
+        kept.train_jobs.insert(format!("gate-{n}"), job);
+        if let Some(told) = told {
+            let answer = ("ask-12".to_owned(), told);
+            kept.train_answers.insert(format!("gate-{n}"), answer);
+        }
+    };
+    let builds = |kept: &Kept| kept.train_red.as_ref().map(|red| red.builds);
+
+    // No gate was red yet.
+    ask(&mut kept, 1, Some(Told::Accepted));
+    kept.replace_gate(Some(gate.clone()));
+    assert_eq!(builds(&kept), None);
+
+    let red = Red {
+        main: main.clone(),
+        builds: 2,
+    };
+    kept.train_red = Some(red);
+    // One was taken, one has no answer yet, and two were not taken.
+    let again = Time::UNIX_EPOCH;
+    let why = "full".to_owned();
+    ask(&mut kept, 1, Some(Told::Accepted));
+    ask(&mut kept, 2, None);
+    ask(&mut kept, 3, Some(Told::Late { again }));
+    ask(&mut kept, 4, Some(Told::Refused { why, again }));
+    kept.replace_gate(Some(gate.clone()));
+    assert_eq!(builds(&kept), Some(4));
+    assert!(kept.train_jobs.is_empty() && kept.train_answers.is_empty());
+
+    // Between two gates there is none.
+    kept.replace_gate(None);
+    assert_eq!(builds(&kept), Some(4));
+    let saved = json!({"train_red":kept.train_red});
+    assert_eq!(part::<Red>(&saved, "train_red")?, kept.train_red);
+
+    let mut moved = gate;
+    moved.members[0].staged.main = "7".repeat(40);
+    kept.replace_gate(Some(moved));
+    assert_eq!(builds(&kept), None);
+    Ok(())
+}

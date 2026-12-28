@@ -7,6 +7,7 @@ use crate::{
     landing::{Allowed, Remotes, Staged},
     overrides::{Aside, Outcome as Said, SET_ASIDE},
     past::AskedOn,
+    plan::Told,
     queue::{self, Accepted, LandAsk, Newest, NotNow, Past, Queue, Spent, Withdrawal, in_part},
     review_judge::{Judgement, Outcome},
     review_policy::{MAX_STAGES, is_id},
@@ -72,6 +73,24 @@ pub(crate) struct Search {
     pub passed: BTreeMap<String, u64>,
 }
 
+/// What a red unit train has cost on this main, beyond the gate that was red first. Kept
+/// until main moves, so that neither a member set aside nor a restart begins the count anew.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Red {
+    pub main: String,
+    /// Without those of the gate of now.
+    pub builds: usize,
+}
+
+/// How many of these requests a builder may have worked on.
+pub(crate) fn ran(jobs: &TrainJobs, answers: &crate::plan::Asked) -> usize {
+    let taken = |id: &&String| {
+        let told = answers.get(*id).map(|(_, told)| told);
+        !matches!(told, Some(Told::Late { .. } | Told::Refused { .. }))
+    };
+    jobs.keys().filter(taken).count()
+}
+
 impl Search {
     pub(crate) async fn current(&self, h: &dyn Hub) -> Result<bool> {
         if (self.good == 0) != self.passed.is_empty() {
@@ -102,6 +121,15 @@ impl Search {
 }
 
 impl TrainGate {
+    /// The members past `good` and within `bad` that touch this unit, by their places. The
+    /// builder gates a unit only at a tip where a member has it as a target.
+    pub(crate) fn suspects(&self, unit: &str, good: usize, bad: usize) -> Vec<usize> {
+        let touches = |i: &usize| self.members[*i].targets.iter().any(|t| t.unit == unit);
+        (good..bad.min(self.members.len()))
+            .filter(touches)
+            .collect()
+    }
+
     pub(crate) fn tip(&self) -> &Staged {
         &self.members[self.width() - 1].staged
     }
@@ -111,10 +139,18 @@ impl TrainGate {
         self.restart = Some(hub::new_id());
     }
 
+    /// How many members the gate of now has. A probe of a unit train ends at the last
+    /// suspect of the first half.
     pub(crate) fn width(&self) -> usize {
-        self.search
-            .as_ref()
-            .map_or(self.members.len(), Search::probe)
+        let Some(search) = &self.search else {
+            return self.members.len();
+        };
+        let Some(unit) = &search.failure.unit else {
+            return search.probe();
+        };
+        let suspects = self.suspects(unit, search.good, search.bad);
+        let half = (suspects.len() / 2).max(1);
+        suspects.get(half - 1).map_or(self.members.len(), |i| i + 1)
     }
 
     pub(crate) fn after(&self) -> u64 {
@@ -143,8 +179,15 @@ impl TrainGate {
             && gate.targets().is_ok()
             && gate.search.as_ref().is_none_or(|s| {
                 s.bad <= gate.members.len()
-                    && s.good.saturating_add(1) < s.bad
-                    && gate.platforms.contains(&s.failure.platform)
+                    && match &s.failure.unit {
+                        None => {
+                            s.good.saturating_add(1) < s.bad
+                                && gate.platforms.contains(&s.failure.platform)
+                        }
+                        Some(unit) => {
+                            gate.unit_train() && gate.suspects(unit, s.good, s.bad).len() > 1
+                        }
+                    }
             })
             && gate.members.iter().all(|m| seen.insert(&m.request))
             && gate
@@ -813,6 +856,7 @@ struct Kept {
     train_jobs: TrainJobs,
     /// Replies are separate from the membership that determines request IDs.
     train_answers: crate::plan::Asked,
+    train_red: Option<Red>,
     /// By the request of each `queue-renew` whose answer the kit has not recorded: what
     /// it set aside.
     renewed: BTreeMap<String, Vec<String>>,
@@ -837,12 +881,19 @@ impl Kept {
             train_gate: None,
             train_jobs: TrainJobs::new(),
             train_answers: BTreeMap::new(),
+            train_red: None,
             renewed: BTreeMap::new(),
             untold: None,
         })
     }
 
     fn replace_gate(&mut self, gate: Option<TrainGate>) {
+        if let Some(red) = &mut self.train_red {
+            red.builds += ran(&self.train_jobs, &self.train_answers);
+        }
+        let moved =
+            |red: &mut Red| matches!(&gate, Some(g) if g.members[0].staged.main != red.main);
+        self.train_red.take_if(moved);
         self.train_gate = gate;
         self.train_jobs.clear();
         self.train_answers.clear();
@@ -887,6 +938,9 @@ impl Kept {
             if !self.train_answers.is_empty() {
                 value["train_answers"] = json!(self.train_answers);
             }
+        }
+        if let Some(red) = &self.train_red {
+            value["train_red"] = json!(red);
         }
         if !self.renewed.is_empty() {
             value["renewed"] = json!(self.renewed);
@@ -1527,6 +1581,7 @@ impl Journal {
             train_gate,
             train_jobs,
             train_answers,
+            train_red: part(value, "train_red")?,
             renewed: part(value, "renewed")?.unwrap_or_default(),
             untold,
         })
@@ -2044,6 +2099,10 @@ impl Journal {
 
     pub(crate) fn train_answers(&self) -> &crate::plan::Asked {
         &self.kept.train_answers
+    }
+
+    pub(crate) fn train_red(&self) -> Option<&Red> {
+        self.kept.train_red.as_ref()
     }
 
     pub(crate) fn train_jobs(&self) -> &TrainJobs {

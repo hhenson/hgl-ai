@@ -469,7 +469,7 @@ impl Gate<'_> {
         }
         let tree = base.as_ref().map(|base| base.tree.as_str());
         let at = (&*main, tree);
-        match self.work(hub, platform, at, &refusals, false).await {
+        match self.work(hub, platform, at, &refusals, None).await {
             Err(e) if e.is::<HubError>() || is_end(&e) => Err(e),
             _ => Ok(None),
         }
@@ -479,7 +479,7 @@ impl Gate<'_> {
     pub async fn state(&self, hub: &dyn Hub, platform: &str) -> Result<State> {
         match self.pass(hub, platform, None).await? {
             Ok((work, _)) => Ok(State::Pass(work)),
-            Err(refusals) => self.pending(hub, platform, &refusals, false).await,
+            Err(refusals) => self.pending(hub, platform, &refusals, None).await,
         }
     }
 
@@ -492,7 +492,7 @@ impl Gate<'_> {
         ensure!(self.past.is_none(), "a train needs its own gate");
         match self.pass(hub, platform, None).await? {
             Ok((_, pass)) => Ok(Ok(pass)),
-            Err(refusals) => Ok(Err(self.pending(hub, platform, &refusals, false).await?)),
+            Err(refusals) => Ok(Err(self.pending(hub, platform, &refusals, None).await?)),
         }
     }
 
@@ -507,14 +507,14 @@ impl Gate<'_> {
         self.pass(hub, platform, Some(jobs)).await
     }
 
-    /// What a pair without a pass waits for. `units`: it is of a unit train, which no
-    /// failure narrows.
+    /// What a pair without a pass waits for. `again`: it is of a unit train, which asks for
+    /// work that was not run again after this wait.
     pub(crate) async fn pending(
         &self,
         hub: &dyn Hub,
         platform: &str,
         refusals: &BTreeMap<String, String>,
-        units: bool,
+        again: Option<chrono::Duration>,
     ) -> Result<State> {
         // Asked for on an earlier main, it stays there for as long as that counts.
         let on = |past: &Past<'_>| {
@@ -525,7 +525,7 @@ impl Gate<'_> {
             && let Some(base) = self.earlier_main(&main).await
         {
             let at = (&*base.main, Some(base.tree.as_str()));
-            let state = self.work(hub, platform, at, refusals, units).await;
+            let state = self.work(hub, platform, at, refusals, again).await;
             // What neither proves the gate nor ends the ask is asked for anew.
             let anew = |e: &anyhow::Error| !e.is::<HubError>() && !is_end(e);
             if !state.as_ref().is_err_and(anew) {
@@ -533,7 +533,7 @@ impl Gate<'_> {
             }
         }
         let at = (&*self.staged.main, None);
-        self.work(hub, platform, at, refusals, units).await
+        self.work(hub, platform, at, refusals, again).await
     }
 
     /// Where the work stands that was asked for on this main. `tree`: what a build on an
@@ -544,9 +544,16 @@ impl Gate<'_> {
         platform: &str,
         (main, tree): (&str, Option<&str>),
         refusals: &BTreeMap<String, String>,
-        units: bool,
+        again: Option<chrono::Duration>,
     ) -> Result<State> {
+        let units = again.is_some();
         let train = self.change.is_some_and(Change::is_train);
+        // Not of a request that is itself at fault: that would not run either.
+        let later = |m: &Message| {
+            let wait = again.filter(|_| m.body["not_run_cause"] != "invalid-request")?;
+            let why = m.body["reason"].as_str().unwrap_or("no reason given");
+            Some((m.env.time + wait, format!("not run: {why}")))
+        };
         let mut after = String::new();
         let mut seen = BTreeSet::new();
         let mut refused = false;
@@ -616,18 +623,20 @@ impl Gate<'_> {
             };
             // Of a unit train, an event without a record is not its own either.
             let ours = owned.unwrap_or(!(units && unproved));
-            let matches = |b: &&Value| ours && b["id"] == id;
+            let matches = |b: &Value| ours && b["id"] == id;
             // Completion and handoff compete for the same revision before publication.
             // A peer may report either service's saved not-run (README, #6385).
-            if let Some(b) = self
-                .statements("builder", "evt.builder.not_run")
-                .find(matches)
+            if let Some(m) = self
+                .events("builder", "evt.builder.not_run")
+                .find(|m| matches(&m.body))
             {
-                return Err(not_run("build", platform, b));
+                held = Some(later(m).ok_or_else(|| not_run("build", platform, &m.body))?);
+                after = id;
+                continue;
             }
             let Some(b) = self
                 .statements("builder", "evt.builder.built")
-                .find(matches)
+                .find(|b| matches(b))
             else {
                 if owned == Some(true) && sent.is_some() {
                     return Ok(State::Building(id));
@@ -668,8 +677,9 @@ impl Gate<'_> {
                 continue;
             }
             if b["status"] != "pass" {
-                if train && !units {
-                    return Err(self.failure(hub, platform, &request, b, None).await?.into());
+                if train || units {
+                    let failure = self.failure(hub, platform, &request, b, None, units);
+                    return Err(failure.await?.into());
                 }
                 return Err(failed("build", platform, &id));
             }
@@ -684,22 +694,22 @@ impl Gate<'_> {
                     continue;
                 }
                 if v["word"] != "pass" {
-                    if train && !units {
-                        return Err(self
-                            .failure(hub, platform, &request, b, Some(v))
-                            .await?
-                            .into());
+                    if train || units {
+                        let failure = self.failure(hub, platform, &request, b, Some(v), units);
+                        return Err(failure.await?.into());
                     }
                     return Err(failed("tests", platform, run));
                 }
                 let why = refusals.get(&id).map_or("no reason known", String::as_str);
                 anyhow::bail!("{platform}: the pass {id} does not prove this gate: {why}");
             }
-            if let Some(b) = self
-                .statements("tester", "evt.tester.not_run")
-                .find(|b| b["build"] == id)
+            if let Some(m) = self
+                .events("tester", "evt.tester.not_run")
+                .find(|m| m.body["build"] == id)
             {
-                return Err(not_run("tests", platform, b));
+                held = Some(later(m).ok_or_else(|| not_run("tests", platform, &m.body))?);
+                after = id;
+                continue;
             }
             return Ok(State::Testing(id));
         }

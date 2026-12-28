@@ -182,6 +182,8 @@ of another way, line 8 names none. `drop` stands for
 | A merge by hand or by another lander cannot be recorded, and those after it wait | the health check `landing`, with the command | [`skip-merge`](#a-merge-event-that-holds-up-the-others) |
 | A message cannot be taken | the kit's health check `messages` | `skip`, then `unskip` |
 | A lease of a lander that stopped | none | it ends by itself. One that the running lander could not let go of is taken again at its next use |
+| A unit train set the change aside, and it is asked for again at the same visit | `evt.lander.refused`, with the step | a new push, or `merge` |
+| [A red unit](#a-red-unit) cost `figures.red_builds` | line 5 of each member, and the health check `landing` | `drop` of the member at fault, or a higher figure |
 | The builder did not take a gate request | the health check `landing` | it is sent again by itself, or `merge` |
 | The forge gives no new mark | line 1, and the health check `landing` | the receiver's `renew` (`units/forge/README.md`) |
 | The forge, its receiver or the second host cannot be reached | the health check `landing` | none here: `merge` needs them too |
@@ -827,9 +829,34 @@ unit has one build recipe on all its platforms, and no event or record
 proves two pairs. Forge refuses the same at the push. Line 5 says why a
 pass does not count.
 
-A unit that failed or was not run narrows nothing. Line 5 of every member
-names it with its platform and work ID, nothing more is sent, and the train
-keeps its place until a member is dropped. The rest then gets a new gate.
+##### A red unit
+
+The suspects are the members with the failed unit as a target. A `kit` member has every
+unit. Nobody else can be at fault for it (#6557).
+
+- **One suspect** goes back to its author with `build_failed`: the failed step, and what
+  the record of the build or test says of it. The rest gets a new gate at once. Where
+  several units failed, each with one suspect, all of those go back before that gate.
+- **Several** are halved. A probe ends at the last suspect of the first half and builds
+  the failed unit on the failed platform alone. The search ends at the first member with
+  which the stack is red. If that takes two changes together, it is the later one, and
+  its refusal says that the unit passes with only the changes before it.
+- **Nothing lands from a probe.** What is left always gets a whole gate at its own tip.
+- **Once for each visit.** `doc.lander.aside.<repo>.<pr>.<visit digest>` is saved before
+  the refusal. A new ask for the same visit is refused again with the same words, on any
+  `main`, without a build. A new push is another visit.
+- **Not run is no failure.** That pair alone is asked for again after
+  `figures.retry_seconds`, at the same tip, and nobody goes back. A request that is itself
+  at fault (`invalid-request`) is not repeated: line 5 names it until a member is dropped.
+- **`figures.red_builds`** bounds the extra builds on one `main`: probes, repeats and the
+  gates after a member went back. `train_red` in the dispatch document has the count, over
+  restarts. Past it no new search or repeat begins and nobody more goes back. One under way
+  ends. Line 5 and the health check `landing` say what the train waits for. A drop, a
+  higher figure or a move of `main` goes on. With 0 a person drops the member at fault.
+
+A builder refuses a unit that no change at the tip touches, so the lander cannot ask
+whether `main` alone is red. If it is, each change of that unit looks at fault. The figure
+ends that, and the health check says to look at `main` and the builder first.
 
 `preview_unit_plan` and `preview_unit_proof` show the plan and the event
 places. They send no gate request and land no train. As whole looks they
@@ -941,9 +968,10 @@ anything until then, so do not leave it at one step.
 
 While it is on:
 
-- A red unit holds its train. Line 5 of each member names the unit and platform, not the
-  pull request (#6557). Find the member, and take it out with `hgl-ai land override drop`
-  and the values of `hgl-ai land pending`. The rest gets a new gate.
+- [A red unit](#a-red-unit) sends its change back, and the rest goes on. Past
+  `figures.red_builds` the train waits, and the health check `landing` names it. Then find
+  the member, and take it out with `hgl-ai land override drop` and the values of
+  `hgl-ai land pending`. The rest gets a new gate.
 - A change of `kit` or `contracts` in the stack makes its gate the wide one. The label
   `hold` keeps such a change out.
 
@@ -1229,6 +1257,7 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `train_repositories` | [] | explicit repository names for [shared trains](#shared-trains-6010) |
 | `figures.batch` | 16 | maximum members in a new train. 0 holds new repository-only gates and drains shared trains. Individual gates under way can finish |
 | `figures.trains` | 4 | concurrent shared gates across selected repositories. 0 holds fresh trains |
+| `figures.red_builds` | 24 | extra builds that [a red unit](#a-red-unit) of a shared train may cost on one `main`. Past it the train waits for a person. 0 sends no change back |
 | `figures.stack_ahead` | 0 | on how many changes ahead of it a gate [may stand](#a-gate-on-top-of-those-ahead). With 0 on none |
 | `figures.risk_seconds` | 60 | wait for the forge to read the risk again, never past the lease |
 | `figures.git_seconds` | 60 | limit of one Git command |

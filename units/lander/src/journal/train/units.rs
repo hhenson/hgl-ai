@@ -64,9 +64,26 @@ impl TrainGate {
         self.platforms.is_empty()
     }
 
+    /// What the gate of now asks for. A probe of a unit train asks only for the unit and
+    /// platform that failed.
+    pub(crate) fn targets(&self) -> Result<Vec<GateUnit>> {
+        let whole = self.whole()?;
+        let Some(search) = self.search.as_ref().filter(|_| self.unit_train()) else {
+            return Ok(whole);
+        };
+        let failure = &search.failure;
+        let unit = failure.unit.as_ref().context("a probe names no unit")?;
+        let known = |t: &GateUnit| t.unit == *unit && t.platforms.contains(&failure.platform);
+        ensure!(whole.iter().any(known), "a probe of no target");
+        Ok(vec![GateUnit {
+            unit: unit.clone(),
+            platforms: vec![failure.platform.clone()],
+        }])
+    }
+
     /// First occurrence in admission order. The same protected row must
     /// have been read for every occurrence, including the kit inventory.
-    pub(crate) fn targets(&self) -> Result<Vec<GateUnit>> {
+    pub(crate) fn whole(&self) -> Result<Vec<GateUnit>> {
         if !self.unit_train() {
             ensure!(
                 self.members.iter().all(|m| m.targets.is_empty()),
@@ -77,7 +94,6 @@ impl TrainGate {
                 platforms: self.platforms.clone(),
             }]);
         }
-        ensure!(self.search.is_none(), "unexpected repository probe");
         let mut targets = Vec::new();
         let mut by_unit = BTreeMap::new();
         for member in &self.members {
