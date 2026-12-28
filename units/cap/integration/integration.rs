@@ -1073,9 +1073,7 @@ fn in_every_profile(
     script: &str,
     params: &[&std::path::Path],
 ) {
-    let script = format!("WORK=$1; shift\n{script}\necho ok > \"$WORK/out\"");
-    let work_arg = work.to_str().unwrap();
-    for profile in [
+    let profiles = [
         "seat",
         "implementor",
         "reviewer",
@@ -1083,9 +1081,28 @@ fn in_every_profile(
         "test",
         "fetch",
         "source",
-    ] {
-        let mut args = vec!["1G", "--profile", profile, "--writable", work_arg, "--"];
-        args.extend(["/bin/sh", "-ceu", &script, "sh", work_arg]);
+    ];
+    in_profiles(&profiles, home, work, &[], script, params);
+}
+
+/// As [`in_every_profile`], under `profiles` alone and with the directories `readable`.
+#[cfg(target_os = "macos")]
+fn in_profiles(
+    profiles: &[&str],
+    home: &std::path::Path,
+    work: &std::path::Path,
+    readable: &[&std::path::Path],
+    script: &str,
+    params: &[&std::path::Path],
+) {
+    let script = format!("WORK=$1; shift\n{script}\necho ok > \"$WORK/out\"");
+    let work_arg = work.to_str().unwrap();
+    for profile in profiles {
+        let mut args = vec!["1G", "--profile", profile, "--writable", work_arg];
+        for dir in readable {
+            args.extend(["--readable", dir.to_str().unwrap()]);
+        }
+        args.extend(["--", "/bin/sh", "-ceu", &script, "sh", work_arg]);
         args.extend(params.iter().map(|p| p.to_str().unwrap()));
         let out = cap(&args)
             .env("HOME", home)
@@ -1163,7 +1180,8 @@ case $seen in *"1 passed"*) ;; *) exit 14 ;; esac"#;
 }
 
 // Apple's compiler makes an object between source and program. It belongs in the run's
-// `TMPDIR`, never in the account's Darwin temporary directory (hgl-ai#6440).
+// `TMPDIR`, never in the account's Darwin temporary directory (hgl-ai#6440). Under an outer
+// profile, as in a Mac builder step, this checks nothing: it needs an unconfined Mac.
 #[cfg(target_os = "macos")]
 #[test]
 fn the_real_clang_keeps_its_temporary_objects_in_the_runs_directory() {
@@ -1208,32 +1226,10 @@ for tmp in "$TMPDIR" "$PWD/tmp"; do
     rm program
 done"#;
     for home in [&multi, &single] {
-        for profile in ["build", "test", "implementor"] {
-            let args = [
-                "2G",
-                "--profile",
-                profile,
-                "--writable",
-                work.to_str().unwrap(),
-                "--readable",
-                developer.to_str().unwrap(),
-                "--",
-                "/bin/sh",
-                "-c",
-                script,
-                "sh",
-                clang.to_str().unwrap(),
-                sdk.to_str().unwrap(),
-                object_path.to_str().unwrap(),
-            ];
-            let out = cap(&args)
-                .env("HOME", home)
-                .current_dir(&work)
-                .output()
-                .unwrap();
-            assert!(checked_sandbox_run(&args, &out));
-            assert!(!object_path.exists());
-        }
+        let profiles = ["build", "test", "implementor"];
+        let params = [&*clang, &*sdk, &*object_path];
+        in_profiles(&profiles, home, &work, &[&developer], script, &params);
+        assert!(!object_path.exists());
     }
 }
 
