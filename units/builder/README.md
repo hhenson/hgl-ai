@@ -1310,13 +1310,16 @@ beside the requests, so no other build request and no piece of an artifact waits
 meanwhile is kept in `late`: it counts if the removal fails, and is dropped if it succeeds.
 
 A build that is asked for after the end of its task, or after a `tree-remove` of its place,
-is accepted at once and has `behind_removal` in its record. It takes no checkout before the
-first try of that removal is over, and that try does not stop it. This holds over a restart.
+is accepted at once. Its record names those removals in `behind_removal`, with the last end
+known by then. It takes no checkout before the first try of each of them is over, and they do
+not stop it. A later end of its task does: the build then ends without a checkout. This holds
+over a restart.
 
-A `tree-remove` or `recipe` override runs beside the requests too, each after those of its
-kind before it. The ask and then its outcome are in `doc.builder.way.<host>.<request>`. Its
-answer comes when the builder is asked again, up to 30 seconds after tree is done. A new
-start goes on with a `tree-remove` that a former one left.
+A `tree-remove` or `recipe` override runs beside the requests too. Those of one way run one
+after the other, in the order in which the builder took them. The ask and then its outcome are
+in `doc.builder.way.<host>.<request>`. The builder takes no other request before the hub has
+said that it holds the ask. The answer comes when the builder is asked again, up to 30 seconds
+after tree is done. A new start goes on with those that a former one left, in the same order.
 
 The builder asks `tree list --no-size`: the walk for the sizes takes minutes on a
 host with many checkouts. A tree from before that option is asked without it.

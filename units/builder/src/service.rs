@@ -565,10 +565,9 @@ pub struct Worker {
     faults: Arc<tokio::sync::Notify>,
     /// One removal at a time.
     cleanup: Arc<tokio::sync::Mutex<()>>,
-    /// One recipe activation at a time. The others wait, as they did one after the other.
-    activating: Arc<tokio::sync::Mutex<()>>,
-    /// The overrides that are done beside the requests, also those that wait for their turn.
-    beside_ways: Arc<Mutex<BTreeSet<String>>>,
+    /// The overrides that are done beside the requests, of each way in the order in which
+    /// they were taken.
+    ways: Arc<Mutex<admin::Ways>>,
     /// The removals that a later build of the same place comes behind.
     due: Arc<behind::Due>,
     /// Shared by the threads that work on a checkout for no build. See
@@ -635,8 +634,7 @@ impl Worker {
             landed: Default::default(),
             faults: Default::default(),
             cleanup: Default::default(),
-            activating: Default::default(),
-            beside_ways: Default::default(),
+            ways: Default::default(),
             due: Default::default(),
             checkouts: Default::default(),
             kept: Default::default(),
@@ -1140,8 +1138,14 @@ impl Worker {
         if let Some(reason) = self.stopped(h.as_ref(), &mut d.value).await? {
             return self.conclude(h.as_ref(), d, Some(&reason)).await;
         }
-        if !self.after_removals(h.as_ref(), &mut d, cancel).await? {
-            return Ok(());
+        match self.after_removals(h.as_ref(), &mut d, cancel).await? {
+            behind::After::Goes => {}
+            behind::After::Stays => return Ok(()),
+            behind::After::Ended => {
+                d.value["not_run_cause"] = "ended".into();
+                let why = Some(absent::TASK_OVER);
+                return self.conclude(h.as_ref(), d, why).await;
+            }
         }
         let claimed = self.claim_as(h.as_ref(), &mut d, cancel, asked).await?;
         let Some((main_guard, slot)) = claimed else {
@@ -2638,12 +2642,13 @@ impl Worker {
         }
         Ok((answers, left))
     }
-    async fn remove(&self, h: &dyn Hub, repo: &str, issue: u64) -> Result<()> {
+    /// Remove the place of a task by its end `ended_seq`.
+    async fn remove(&self, h: &dyn Hub, repo: &str, issue: u64, ended_seq: u64) -> Result<()> {
         let rows = records(h).await?;
         let own = |r: &&Value| {
             r["repo"] == repo && task_issue(r) == Some(issue) && r["host"] == self.lane.cfg.host
         };
-        let stops = |r: &&Value| pending(r) && r[behind::BEHIND] != true;
+        let stops = |r: &&Value| pending(r) && !behind::is_behind(r, ended_seq);
         for r in rows.iter().filter(own).filter(stops) {
             let id = field(r, "id")?;
             // The caller tries again.
@@ -2665,7 +2670,7 @@ impl Worker {
             r["repo"] == repo
                 && task_issue(r) == Some(issue)
                 && r["host"] == self.lane.cfg.host
-                && !(pending(r) && r[behind::BEHIND] == true)
+                && !(pending(r) && r[behind::BEHIND].is_object())
         }) {
             let id = field(r, "id")?;
             let retained = rows

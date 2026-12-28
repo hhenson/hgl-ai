@@ -1,10 +1,12 @@
 //! hgl-ai#6569: no request waits for tree, and one removal runs at a time.
+use super::super::faulty::{Fault, Faulty};
 use super::*;
 use crate::lane::scripted::Script;
 use std::sync::mpsc;
 use tokio::sync::oneshot;
 
 const ROW: &str = "doc.builder.retire.host-a.demo.12";
+const WAY: &str = "doc.builder.way.host-a.over";
 
 pub(super) type Hook = Mutex<Option<Box<dyn FnOnce() + Send>>>;
 
@@ -116,7 +118,7 @@ async fn requests_are_answered_beside_a_cleanup_a_list_and_their_own_checkout() 
         removal.send(()).unwrap();
         let told = |m: &MemoryHub| {
             let mut writes = m.writes().into_iter();
-            writes.any(|w| w.name == "doc.builder.way.host-a.over" && !w.value["done"].is_null())
+            writes.any(|w| w.name == WAY && !w.value["done"].is_null())
         };
         memory.until(told).await;
         clock.advance(chrono::Duration::minutes(2));
@@ -237,11 +239,30 @@ impl Reopened {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Asks {
+    End,
+    /// The hub takes the row of the end, and its answer is lost.
+    LostEnd,
+    Override,
+    /// The hub takes the ask of the override, and its answer is lost.
+    LostOverride,
+}
+
 /// A build comes behind the removals of its place that were asked for before it.
 #[tokio::test(start_paused = true)]
 async fn a_build_of_a_reopened_task_waits_for_the_removal_before_it_and_outlives_it() {
-    for by_override in [false, true] {
-        let at = Reopened::new().await;
+    for asks in [Asks::End, Asks::LostEnd, Asks::Override, Asks::LostOverride] {
+        let by_override = matches!(asks, Asks::Override | Asks::LostOverride);
+        let mut at = Reopened::new().await;
+        let lost = match asks {
+            Asks::LostEnd => Some(ROW),
+            Asks::LostOverride => Some(WAY),
+            _ => None,
+        };
+        if let Some(name) = lost {
+            at.site.h = Faulty::at(&at.site.h, "create", name, Fault::Lost, 1);
+        }
         let (memory, script, h) = (&at.memory, &at.script, at.site.h.as_ref());
         let ownership = at.site.worker.start(at.site.h.clone()).await.unwrap();
         let mut service = at.site.serve().await;
@@ -264,19 +285,50 @@ async fn a_build_of_a_reopened_task_waits_for_the_removal_before_it_and_outlives
             }
         };
         let beside = async {
-            if by_override {
-                let over = "over".to_owned();
-                service.wait(|s| s.deferred.contains(&over)).await;
-            } else {
-                inject(memory, &decision(12, "closed", 0));
-                service.wait(|s| s.handled.len() == 2).await;
+            let over = "over".to_owned();
+            match asks {
+                Asks::End => {
+                    inject(memory, &decision(12, "closed", 0));
+                    service.wait(|s| s.handled.len() == 2).await;
+                    at.ask(SECOND).await;
+                }
+                Asks::LostEnd => {
+                    inject(memory, &decision(12, "closed", 0));
+                    service.wait(|s| s.stuck.is_some()).await;
+                    at.ask(SECOND).await;
+                    at.clock.advance(chrono::Duration::seconds(30));
+                    service.wait(|s| s.handled.len() == 2).await;
+                }
+                Asks::Override => {
+                    service.wait(|s| s.deferred.contains(&over)).await;
+                    at.ask(SECOND).await;
+                }
+                Asks::LostOverride => {
+                    let asked = |m: &MemoryHub| m.writes().iter().any(|w| w.name == WAY);
+                    memory.until(asked).await;
+                    let retry = async {
+                        // The build is not taken before the hub has said what it holds.
+                        memory
+                            .until(|m| {
+                                m.stored()
+                                    .iter()
+                                    .any(|s| s.subject.ends_with("builder.run"))
+                            })
+                            .await;
+                        assert!(h.doc_get(&key(SECOND)).await.unwrap().is_none());
+                        at.clock.advance(chrono::Duration::seconds(15));
+                    };
+                    tokio::join!(at.ask(SECOND), retry);
+                    service.wait(|s| s.deferred.contains(&over)).await;
+                }
             }
-            at.ask(SECOND).await;
             let row = get(h, SECOND).await.unwrap().value;
-            assert_eq!(
-                (&row["status"], &row["behind_removal"]),
-                (&json!("queued"), &json!(true))
-            );
+            assert_eq!(row["status"], "queued");
+            let by = &row["behind_removal"]["by"][0];
+            assert!(by.as_str().unwrap().starts_with(match by_override {
+                true => "over",
+                false => ROW,
+            }));
             assert!(made.try_recv().is_err());
             removal.send(()).unwrap();
             let own = match by_override {
@@ -295,6 +347,45 @@ async fn a_build_of_a_reopened_task_waits_for_the_removal_before_it_and_outlives
     }
 }
 
+/// The task ends again while the build still waits for the removal by the former end.
+#[tokio::test(start_paused = true)]
+async fn a_later_end_of_the_task_ends_the_build_that_waits_for_a_removal() {
+    // The removal that tree holds is of another task, or the one that the build waits for.
+    for held in [13, 12] {
+        let at = Reopened::new().await;
+        let (memory, h) = (&at.memory, at.site.h.as_ref());
+        let ownership = at.site.worker.start(at.site.h.clone()).await.unwrap();
+        let mut service = at.site.serve().await;
+        let (removes, removal) = hold(&at.script.remove);
+        let mut made = at.at_make();
+        inject(memory, &decision(held, "closed", 0));
+        removes.await.unwrap();
+        if held != 12 {
+            inject(memory, &decision(12, "closed", 0));
+        }
+        let ends = if held == 12 { 1 } else { 2 };
+        service.wait(|s| s.handled.len() == ends).await;
+        at.ask(SECOND).await;
+        assert!(get(h, SECOND).await.unwrap().value["behind_removal"].is_object());
+
+        inject(memory, &decision(12, "closed", 1));
+        service.wait(|s| s.handled.len() == ends + 1).await;
+        let mut build = h.doc_watch(&key(SECOND)).await.unwrap();
+        removal.send(()).unwrap();
+        let row = loop {
+            let row = build.next().await.unwrap().unwrap().value;
+            if !pending(&row) {
+                break row;
+            }
+        };
+        assert_eq!(row["status"], "not-run", "{row}");
+        assert_eq!(row["not_run_cause"], "ended", "{row}");
+        assert!(made.try_recv().is_err());
+        service.stop().await.unwrap();
+        ownership.abort();
+    }
+}
+
 /// The builder stopped before it came to the removals.
 #[tokio::test(start_paused = true)]
 async fn a_restart_keeps_a_build_behind_the_removal_before_it() {
@@ -307,11 +398,15 @@ async fn a_restart_keeps_a_build_behind_the_removal_before_it() {
             "purpose":"ready","platform":"linux","arch":"x86_64"}});
         let worker = &at.site.worker;
         let mut build = worker.initial(h, SECOND, json!({"request":ask}));
-        build["behind_removal"] = true.into();
+        let by = match by_override {
+            true => "over".to_owned(),
+            false => format!("{ROW}@50"),
+        };
+        build["behind_removal"] = json!({"by":[by],"ended_seq":50});
         h.doc_create(&key(SECOND), build).await.unwrap();
         let (name, row) = match by_override {
             true => (
-                "doc.builder.way.host-a.over",
+                WAY,
                 json!({"way":"tree-remove","item":{"id":"host-a=demo=12","host":LINUX}}),
             ),
             false => (
@@ -335,25 +430,28 @@ async fn a_restart_keeps_a_build_behind_the_removal_before_it() {
     }
 }
 
+/// It notes the units whose recipe it takes. The hook holds the first one.
+#[derive(Default)]
+struct Held(Hook, Mutex<Vec<String>>);
+impl Admin for Held {
+    fn remove_place(&self, _: &str) -> Result<Value> {
+        unreachable!()
+    }
+    fn refresh(&self, _: &str, unit: &str) -> Result<()> {
+        let hook = self.0.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        self.1.lock().unwrap().push(unit.into());
+        Ok(())
+    }
+}
+
 /// A recipe activation makes a checkout, for which tree can wait as long as for a removal.
 #[tokio::test(start_paused = true)]
 async fn requests_are_answered_beside_a_recipe_activation_and_a_second_one_waits() {
-    struct Held(Hook, Mutex<Vec<String>>);
-    impl Admin for Held {
-        fn remove_place(&self, _: &str) -> Result<Value> {
-            unreachable!()
-        }
-        fn refresh(&self, _: &str, unit: &str) -> Result<()> {
-            let hook = self.0.lock().unwrap().take();
-            if let Some(hook) = hook {
-                hook();
-            }
-            self.1.lock().unwrap().push(unit.into());
-            Ok(())
-        }
-    }
     let mut at = Reopened::new().await;
-    let admin = Arc::new(Held(Default::default(), Default::default()));
+    let admin = Arc::new(Held::default());
     at.site.worker = at.site.worker.clone().with_admin(admin.clone());
     let ownership = at.site.worker.start(at.site.h.clone()).await.unwrap();
     let mut service = at.site.serve().await;
@@ -385,5 +483,27 @@ async fn requests_are_answered_beside_a_recipe_activation_and_a_second_one_waits
     tokio::join!(activate("demo"), activate("other"), beside);
     assert_eq!(*admin.1.lock().unwrap(), ["demo", "other"]);
     service.stop().await.unwrap();
+    ownership.abort();
+}
+
+/// The keys of the asks are in another order than the asks.
+#[tokio::test(start_paused = true)]
+async fn a_restart_goes_on_with_the_overrides_in_the_order_in_which_they_came() {
+    let mut at = Reopened::new().await;
+    let admin = Arc::new(Held::default());
+    at.site.worker = at.site.worker.clone().with_admin(admin.clone());
+    let h = at.site.h.as_ref();
+    for id in ["c", "a", "d", "b"] {
+        let ask = json!({"way":"recipe","item":{"id":id,"repo":"demo"},"host":LINUX});
+        let name = format!("doc.builder.way.host-a.{id}");
+        h.doc_create(&name, ask).await.unwrap();
+    }
+    let ownership = at.site.worker.start(at.site.h.clone()).await.unwrap();
+    let done = |m: &MemoryHub| {
+        let writes = m.writes().into_iter();
+        writes.filter(|w| !w.value["done"].is_null()).count() == 4
+    };
+    at.memory.until(done).await;
+    assert_eq!(*admin.1.lock().unwrap(), ["c", "a", "d", "b"]);
     ownership.abort();
 }

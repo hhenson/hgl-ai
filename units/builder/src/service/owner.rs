@@ -708,9 +708,9 @@ impl Worker {
             Ok(users) => self.looked("checkouts", self.free_listed(h.as_ref(), users).await),
             Err(_) => false,
         };
-        let left = self.left_removals(h.as_ref()).await?;
+        let left = self.left_ways(h.as_ref()).await?;
         self.reconcile_runs(h.clone()).await?;
-        self.go_on_removing(&h, left);
+        self.go_on(&h, left);
         checkouts |= match listed {
             Ok(mut users) => {
                 let freed = self.free_listed(h.as_ref(), &mut users).await;

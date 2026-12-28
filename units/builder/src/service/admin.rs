@@ -1,6 +1,16 @@
 //! Only the neighbouring commands are played when the kit exercises
 //! operator requests against the real worker.
 use super::*;
+use std::collections::VecDeque;
+
+/// The overrides that are done beside the requests.
+#[derive(Default)]
+pub(super) struct Ways {
+    /// Those that wait or are under way.
+    taken: BTreeSet<String>,
+    /// Those that wait, by their way. A way with a queue has a task that works through it.
+    queues: BTreeMap<String, VecDeque<(Bus, String, Value)>>,
+}
 
 pub trait Admin: Send + Sync + 'static {
     fn remove_place(&self, key: &str) -> Result<Value>;
@@ -44,119 +54,169 @@ impl Worker {
             return Some(WayOutcome::Refused(error.to_string()));
         }
         let id = &m.env.id;
-        let name = format!("{}{id}", self.ways_here());
-        // Asked first: the task writes the outcome before it leaves the set.
-        let runs = self.beside_ways.lock().unwrap().contains(id);
+        // Asked first: the outcome is written before the override leaves the set.
+        let runs = self.ways.lock().unwrap().taken.contains(id);
         let asked = json!({"way":ov.way,"item":m.body["item"],"host":m.env.host});
-        let saved = match h.doc_get(&name).await {
-            // Saved before a later request is taken, so that a restart keeps the order.
-            Ok(None) if !runs => h.doc_create(&name, asked.clone()).await.map(|_| None),
-            saved => saved,
-        };
-        match saved {
-            Ok(Some(d)) if !d.value["done"].is_null() => {
-                let done = serde_json::from_value(d.value["done"].clone());
-                return Some(match done {
+        // The next request is taken only once the hub has said whether it holds the ask: one
+        // that it holds is done, so a build that is asked for later has to come behind it.
+        let saved = self.insist(h.as_ref(), id, || {
+            self.save_way(h.as_ref(), id, &asked, runs)
+        });
+        match saved.await {
+            Ok(saved) if saved["refused"].is_string() => Some(WayOutcome::Refused(
+                saved["refused"].as_str().unwrap_or_default().into(),
+            )),
+            Ok(saved) if !saved["done"].is_null() => {
+                let done = serde_json::from_value(saved["done"].clone());
+                Some(match done {
                     Ok(changed) => WayOutcome::Done(changed),
                     Err(error) => WayOutcome::Refused(error.to_string()),
-                });
+                })
             }
-            Ok(Some(d)) if d.value["refused"].is_string() => {
-                return Some(WayOutcome::Refused(field(&d.value, "refused").ok()?.into()));
+            Ok(_) => {
+                if !runs {
+                    self.take_way(h, id.clone(), asked);
+                }
+                None
             }
-            Ok(_) => {}
+            // The next builder is asked again.
+            Err(_) if self.fenced.is_cancelled() => None,
             Err(error) => {
-                tracing::warn!(%id, %error, "cannot read or save an override");
-                return None;
+                self.due.over(u64::MAX, |by| by == id);
+                Some(WayOutcome::Refused(error.to_string()))
             }
         }
-        if !runs {
-            self.way_due(id, &asked);
-            self.do_beside(h, id.clone(), asked);
-        }
-        None
     }
 
     fn ways_here(&self) -> String {
         format!("doc.builder.way.{}.", self.lane.cfg.host)
     }
 
-    /// A build that is asked for from here on comes behind the removal of `asked`.
-    fn way_due(&self, id: &str, asked: &Value) {
-        self.beside_ways.lock().unwrap().insert(id.into());
-        if asked["way"] == "tree-remove"
-            && let Some(place) = behind::named(&asked["item"])
-        {
-            self.due.add(id, place);
+    /// What the hub holds of the override `id`, whose ask is saved if nothing is.
+    async fn save_way(&self, h: &dyn Hub, id: &str, asked: &Value, runs: bool) -> Result<Value> {
+        let name = format!("{}{id}", self.ways_here());
+        loop {
+            if let Some(d) = h.doc_get(&name).await? {
+                let over = !d.value["done"].is_null() || d.value["refused"].is_string();
+                if !over && !runs {
+                    self.way_is_due(h, id, asked).await?;
+                }
+                return Ok(d.value);
+            }
+            if runs {
+                return Ok(Value::Null);
+            }
+            self.way_is_due(h, id, asked).await?;
+            match h.doc_create(&name, asked.clone()).await {
+                Ok(_) => return Ok(Value::Null),
+                Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
     }
 
-    /// The caller has called [`Self::way_due`].
-    fn do_beside(&self, h: Bus, id: String, asked: Value) {
+    /// A build that is asked for from here on comes behind the removal of `asked`.
+    async fn way_is_due(&self, h: &dyn Hub, id: &str, asked: &Value) -> Result<()> {
+        if asked["way"] == "tree-remove"
+            && let Some(place) = behind::named(&asked["item"])
+        {
+            let ended_seq = self.last_end(h, &place).await?;
+            self.due.add(id, place, ended_seq);
+        }
+        Ok(())
+    }
+
+    /// Do the saved override `id` after those of its way that were taken before it.
+    fn take_way(&self, h: Bus, id: String, asked: Value) {
         let h = self.own.lock().unwrap().clone().unwrap_or(h);
+        let way = asked["way"].as_str().unwrap_or_default().to_owned();
+        let mut ways = self.ways.lock().unwrap();
+        ways.taken.insert(id.clone());
+        if let Some(queue) = ways.queues.get_mut(&way) {
+            queue.push_back((h, id, asked));
+            return;
+        }
+        ways.queues
+            .insert(way.clone(), VecDeque::from([(h, id, asked)]));
+        drop(ways);
         let worker = self.clone();
         tokio::spawn(async move {
-            let removes = asked["way"] == "tree-remove";
-            let turn = match removes {
-                true => &worker.cleanup,
-                false => &worker.activating,
-            };
-            let _turn = turn.lock().await;
-            // The next builder is asked again.
-            if !worker.handed_over() {
-                let item = &asked["item"];
-                let done = match removes {
-                    true => worker.remove_named(h.as_ref(), item).await,
-                    false => {
-                        let after = worker.activate(&h, item, asked["host"].as_str()).await;
-                        after.map(|after| Changed {
-                            after: Some(after),
-                            ..Default::default()
-                        })
-                    }
-                };
-                let mut told = asked.clone();
-                match done {
-                    Ok(changed) => told["done"] = json!(changed),
-                    Err(e) => told["refused"] = e.to_string().into(),
-                }
-                let name = format!("{}{id}", worker.ways_here());
-                let saved = worker.insist(h.as_ref(), &id, || async {
-                    owner::replace(h.as_ref(), &name, told.clone()).await?;
-                    Ok(())
-                });
-                if let Err(error) = saved.await {
-                    tracing::warn!(%id, %error, "an override is done again");
-                }
+            while let Some((h, id, asked)) = worker.next_way(&way) {
+                worker.do_way(&h, &id, asked).await;
+                worker.due.over(u64::MAX, |by| by == id);
+                worker.ways.lock().unwrap().taken.remove(&id);
             }
-            worker.due.over(u64::MAX, |by| by == id);
-            worker.beside_ways.lock().unwrap().remove(&id);
         });
     }
 
-    /// The removals that overrides asked a former start for and that it did not end. The
-    /// builds behind them wait from here on, for [`Self::go_on_removing`].
-    pub(super) async fn left_removals(&self, h: &dyn Hub) -> Result<Vec<(String, Value)>> {
+    /// The next override of `way`. `None`: its queue is empty and gone.
+    fn next_way(&self, way: &str) -> Option<(Bus, String, Value)> {
+        let mut ways = self.ways.lock().unwrap();
+        let next = ways.queues.get_mut(way)?.pop_front();
+        if next.is_none() {
+            ways.queues.remove(way);
+        }
+        next
+    }
+
+    async fn do_way(&self, h: &Bus, id: &str, asked: Value) {
+        let removes = asked["way"] == "tree-remove";
+        let _lock = match removes {
+            true => Some(self.cleanup.lock().await),
+            false => None,
+        };
+        // The next builder is asked again.
+        if self.handed_over() {
+            return;
+        }
+        let item = &asked["item"];
+        let done = match removes {
+            true => self.remove_named(h.as_ref(), item).await,
+            false => {
+                let after = self.activate(h, item, asked["host"].as_str()).await;
+                after.map(|after| Changed {
+                    after: Some(after),
+                    ..Default::default()
+                })
+            }
+        };
+        let mut told = asked.clone();
+        match done {
+            Ok(changed) => told["done"] = json!(changed),
+            Err(e) => told["refused"] = e.to_string().into(),
+        }
+        let name = format!("{}{id}", self.ways_here());
+        let saved = self.insist(h.as_ref(), id, || async {
+            owner::replace(h.as_ref(), &name, told.clone()).await?;
+            Ok(())
+        });
+        if let Err(error) = saved.await {
+            tracing::warn!(%id, %error, "an override is done again");
+        }
+    }
+
+    /// The overrides that a former start took and did not end, in the order in which it took
+    /// them. The builds behind them wait from here on, for [`Self::go_on`].
+    pub(super) async fn left_ways(&self, h: &dyn Hub) -> Result<Vec<(String, Value)>> {
         let mut left = Vec::new();
         for name in h.doc_keys(&self.ways_here()).await? {
             let Some(d) = h.doc_get(&name).await? else {
                 continue;
             };
-            let asked = d.value;
-            let over = !asked["done"].is_null() || asked["refused"].is_string();
-            if over || asked["way"] != "tree-remove" {
-                continue;
+            if d.value["done"].is_null() && !d.value["refused"].is_string() {
+                let id = name[self.ways_here().len()..].to_owned();
+                self.way_is_due(h, &id, &d.value).await?;
+                left.push((d.revision, id, d.value));
             }
-            let id = name[self.ways_here().len()..].to_owned();
-            self.way_due(&id, &asked);
-            left.push((id, asked));
         }
-        Ok(left)
+        // Each was written once, when it was taken. The hub counts its writes.
+        left.sort_by_key(|(revision, ..)| revision.0);
+        Ok(left.into_iter().map(|(_, id, asked)| (id, asked)).collect())
     }
 
-    pub(super) fn go_on_removing(&self, h: &Bus, left: Vec<(String, Value)>) {
+    pub(super) fn go_on(&self, h: &Bus, left: Vec<(String, Value)>) {
         for (id, asked) in left {
-            self.do_beside(h.clone(), id, asked);
+            self.take_way(h.clone(), id, asked);
         }
     }
 

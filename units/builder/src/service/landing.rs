@@ -81,6 +81,16 @@ fn add(row: &mut Value, part: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The last end of the task of a row, 0 for none.
+fn end_of(row: &Value) -> u64 {
+    row["ended_seq"].as_u64().unwrap_or(0)
+}
+
+/// Whether the row `name` asks for the removal `by`. See [`Worker::end_is_due`].
+fn asks_for(name: &str, by: &str) -> bool {
+    by.rsplit_once('@').is_some_and(|(row, _)| row == name)
+}
+
 fn forget_removal(row: &mut Value) {
     if let Some(row) = row.as_object_mut() {
         row.remove("removing");
@@ -887,6 +897,8 @@ impl Worker {
             // A task that was opened again ends again, also after the cleanup of its first life.
             let ended = row["ended_seq"].as_u64().max(part["ended_seq"].as_u64());
             if row["done"] == true || row["waiting_for_salvage"] == true {
+                // An earlier try to write this can have left it. No removal follows.
+                self.due.over(u64::MAX, |by| asks_for(&name, by));
                 if row["ended_seq"].as_u64() == ended {
                     return Ok(());
                 }
@@ -910,15 +922,21 @@ impl Worker {
             if ended.is_some() {
                 row["ended_seq"] = ended.into();
             }
+            let ended_seq = end_of(&row);
+            // Before the write, as its answer can be lost: a build that is asked for before
+            // the event comes again is behind this end too.
+            if ends {
+                self.end_is_due(&name, repo, issue, ended_seq);
+            }
             let wrote = match old {
                 Some(d) => h.doc_update(&name, row, d.revision).await,
                 None => h.doc_create(&name, row).await,
             };
             match wrote {
                 Ok(_) => {
-                    // Before the next request, which can be a build of the reopened task.
-                    if ends && self.own.lock().unwrap().is_some() {
-                        self.due.add(&name, (repo.into(), Some(issue)));
+                    // Again: a look at the row from before the write can have been the last.
+                    if ends {
+                        self.end_is_due(&name, repo, issue, ended_seq);
                     }
                     self.clean_up(h, &name).await;
                     return Ok(());
@@ -971,12 +989,33 @@ impl Worker {
         }
     }
 
+    /// The row `name` asks for a removal by the end `ended_seq`. Without `start` the event
+    /// itself waits for it.
+    fn end_is_due(&self, name: &str, repo: &str, issue: u64, ended_seq: u64) {
+        if self.own.lock().unwrap().is_some() {
+            let by = format!("{name}@{ended_seq}");
+            self.due.add(&by, (repo.into(), Some(issue)), ended_seq);
+        }
+    }
+
+    /// The last end of the task of `place` that is known here, 0 for none.
+    pub(super) async fn last_end(&self, h: &dyn Hub, place: &owner::Place) -> Result<u64> {
+        let (repo, Some(issue)) = place else {
+            return Ok(0);
+        };
+        let row = h.doc_get(&landing(h, repo, *issue)).await?;
+        Ok(row.map_or(0, |d| end_of(&d.value)))
+    }
+
     /// The build `r` that a former start left can come behind a removal by a landing row. It
     /// waits for the first look at them.
     pub(super) fn put_behind_landings(&self, h: &dyn Hub, r: &Value) {
-        if pending(r) && r[behind::BEHIND] == true {
-            let by = format!("{}{}", prefix(h), r["id"]);
-            self.due.add(&by, owner::place(r));
+        let mark = &r[behind::BEHIND];
+        let rows = prefix(h);
+        for by in mark["by"].as_array().into_iter().flatten() {
+            if let Some(by) = by.as_str().filter(|by| pending(r) && by.starts_with(&rows)) {
+                self.due.add(by, owner::place(r), end_of(mark));
+            }
         }
     }
 
@@ -986,7 +1025,7 @@ impl Worker {
             let _lock = self.cleanup.lock().await;
             let last = self.due.last();
             self.attempt_remove(h, &name).await;
-            self.due.over(last, |by| by == name);
+            self.due.over(last, |by| asks_for(&name, by));
         }
         // Also one whose row has gone.
         let rows = prefix(h);
@@ -1120,7 +1159,7 @@ impl Worker {
         }
         if row.value["salvaged"] == true {
             self.drop_task_outputs(h, repo, issue).await?;
-        } else if let Err(e) = self.remove(h, repo, issue).await {
+        } else if let Err(e) = self.remove(h, repo, issue, end_of(&row.value)).await {
             if !e.is::<crate::lane::NotOnForge>() {
                 return Err(e);
             }
