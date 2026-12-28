@@ -2200,11 +2200,20 @@ mod flakes_and_resources {
             "{}",
             all.text
         );
-        let line_a = "test-a - - - 4 - 64G finish-running 5 refused rules revision 5: too many";
-        let line_b = "test-b - - - - - - - - unknown in the rules: later";
+        let line_a = "test-a - - - - - 4 - 64G finish-running 5 refused rules revision 5: too many";
+        let line_b = "test-b - - - - - - - - - - unknown in the rules: later";
         assert_eq!(cells(&all.text), [line_a, line_b]);
         let one = ask(&h, "resources", &["test-a"]).await;
         assert_eq!(one.value, json!([a]));
         assert_eq!(cells(&one.text), [line_a]);
+
+        let id = "20261218-181500-000001";
+        let c = json!({"host":"test-c","used":2,"waiting":3,"running_short":[id],
+            "in_force":{"figures":{"slots":2,"short_slots":1,"short_minutes":6,"step_jobs":8},
+            "pool_bytes":null},"refused":null,"unknown":[]});
+        h.doc_create(&format!("{IN_FORCE}test-c"), c).await.unwrap();
+        let extra = ask(&h, "resources", &["test-c"]).await;
+        let line = format!("test-c 2 2 3 1/1 6 8 - - - - ok; in extra slots: {id}");
+        assert_eq!(cells(&extra.text), [line]);
     }
 }

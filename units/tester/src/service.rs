@@ -677,11 +677,7 @@ async fn announce(worker: &Worker, h: &dyn Hub, mut r: Value) -> Result<()> {
 }
 impl Worker {
     pub fn new(lane: Lane) -> Self {
-        let slots = lane
-            .cfg
-            .resources
-            .slots
-            .unwrap_or(lane.cfg.resources.concurrency.max(1));
+        let limits = line::Limits::of_file(&lane.cfg.resources);
         Self {
             generation: 0,
             return_generations: Default::default(),
@@ -690,7 +686,7 @@ impl Worker {
             active: Default::default(),
             queues: Default::default(),
             ending: Default::default(),
-            line: Arc::new(tokio::sync::watch::Sender::new(line::Line::new(slots))),
+            line: Arc::new(tokio::sync::watch::Sender::new(line::Line::with(limits))),
             intake: Default::default(),
             history: Default::default(),
             root_cleanup: Default::default(),
@@ -1320,7 +1316,8 @@ impl Worker {
         let follow = admission::follow_gate(self, h.as_ref(), id, r);
         line::beside(
             async {
-                self.wait_for_place(h.as_ref(), &turn, cancel).await?;
+                self.wait_for_place(h.as_ref(), r, &b, &turn, cancel)
+                    .await?;
                 // The newer build can be known before its event has ended this run.
                 replaced::check(h.as_ref(), r, &b).await?;
                 ensure!(!cancel.is_cancelled(), "ended");
