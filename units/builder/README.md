@@ -186,6 +186,8 @@ it, and why its table was refused, or the full JSON document with
 | `result_retry` | `15s` | 1 s to 1 h | between two tries to save the result of an ended build, to free a taken reply, to tell a fault of main and to serve requests again, after the hub did not take a write, as with its storage full |
 | `reply_kept` | `30s` | 1 s to 1 h | how long a piece of an artifact that nobody said was taken stays on the hub after its asker's wait ended |
 | `look_retry` | `30s` | 1 s to 1 h | before the landings, the queue and the left checkouts are looked at again after a look that failed |
+| `claim_look` | `2m` | 1 s to 1 h | between two looks through the landed artifacts that another builder claimed for this one, so that a lost wake costs no more than this |
+| `claim_late` | `1h` | 1 min to 7 days | how long such an artifact may stand without a build before the `artifact claims` check of `health`, which the doctor asks of every host, warns of it |
 | `artifact_copy` | `1m` | 0 s to 10 min | how long the copy of an artifact is tried again after a fault of the host, from its first fault; 0: one try |
 | `artifact_retry` | `5s` | 1 s to 60 s | between two of those tries |
 | `fault_known` | `7d` | 1 h to 90 days | how long a fault of main is known after the last build that met it; one that comes back later is told again |
@@ -820,7 +822,11 @@ current inventory. A worker defaults to its own installed builder, a
 tree pins its host and a custom build follows the named artifact. Each
 landed platform has one hub claim. Its revision fences reassignment,
 submission and terminal settlement. The committed claim can restore a
-missing build record on restart. Each host waits for all platforms
+missing build record on restart. Whoever makes or moves a claim wakes the builder it is for,
+which takes it at once: its own delivery of the landing can come much later, as a builder that
+has just joined first reads all earlier events (#6591). Each builder also looks through its
+claims every `waits.claim_look`. One without a build after `waits.claim_late` is a warning of
+the `artifact claims` check in that builder's health. Each host waits for all platforms
 before removing its own task place. Completion wakes pending cleanups. A
 pending join also retries after 30 seconds if a wake fails or tree
 removal is busy.
@@ -1137,7 +1143,7 @@ again` for each.
 `list` takes `--repo REPO`, `--status STATUS`, `--platform PLATFORM`, `--host HOST`,
 `--purpose PURPOSE` and `--limit N` (#5379, #5506). A build is shown if it fits UNIT and
 each filter given, also a landed artifact that no builder has taken yet, whose status is
-`queued`. Without `--json` it prints an aligned table (`ID`, `STATUS`, `REPO`, `UNIT`,
+`queued` and whose host is the one that it waits for. Without `--json` it prints an aligned table (`ID`, `STATUS`, `REPO`, `UNIT`,
 `PLATFORM`, `HOST`, `PURPOSE`, `STARTED`) or `no matching builds` when none match; with
 `--json` it prints the JSON array of matching records. `--limit N` gives the N newest of
 these by the time in the ID, newest first; without it the order is not fixed. A bad value,
@@ -1148,7 +1154,8 @@ passed builds that were neither reused, replaced nor run with `without`, taking 
 newest by the time in the ID when `--limit` is given; a bad value, a repeated flag or
 unit, or an unknown option is a usage error. Without `--json`, `speed` prints a table of
 group (`repo/unit/platform-arch`), count, p50, p90, max duration and hosts, and
-`resources [HOST]` shows each host's slots, slots in use, waiting builds, CPUs per
+`resources [HOST]` shows each host's slots, slots in use, waiting builds (also the landed
+artifacts claimed for it that it has not taken yet), CPUs per
 step, one-minute load, memory pool, rules revision and status. `--json` includes
 the full figures and refusal details.
 `status BUILD` prints a human-readable summary of the build (identity, commits, step

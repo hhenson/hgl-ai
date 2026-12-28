@@ -92,6 +92,93 @@ pub(super) fn starting_or_running(r: &Value) -> bool {
 }
 
 impl Worker {
+    async fn claims(&self, h: &dyn Hub) -> Result<hgl_ai_kit::HeldDocs> {
+        let held = self
+            .artifact_claims
+            .get_or_try_init(|| h.doc_hold(CLAIMS))
+            .await?;
+        Ok(held.newest().await?)
+    }
+
+    /// The claims for this host whose build has no record yet, by the ID of the build.
+    async fn untaken(&self, h: &dyn Hub) -> Result<Vec<String>> {
+        let claims = self.claims(h).await?;
+        // Second, so that a claim that was just taken has its record here.
+        let history = self.history(h).await?;
+        let ids = claims.iter().filter_map(|(name, claim)| {
+            let id = name.strip_prefix(CLAIMS)?;
+            let own = claim.value["host"] == self.lane.cfg.host;
+            (own && !history.contains_key(&key(id))).then(|| id.to_owned())
+        });
+        Ok(ids.collect())
+    }
+
+    /// Take the claims that another builder made for this one, and try again those that
+    /// this one could not submit. The landing event may come here much later: a builder
+    /// that has just joined first reads all earlier events (hgl-ai#6591).
+    pub(super) async fn take_claims(&self, h: Bus) -> Result<()> {
+        match self.untaken(h.as_ref()).await {
+            Ok(ids) => {
+                let names = ids.iter().map(|id| claim_doc(id));
+                self.unsubmitted.lock().unwrap().extend(names);
+            }
+            Err(error) => tracing::warn!(%error, "listing the artifact claims needs retry"),
+        }
+        self.resume_artifacts(h, false).await
+    }
+
+    /// Look through the claims from time to time: the hub can lose no claim, but a wake can
+    /// be missed.
+    pub(super) async fn look_at_claims(&self, h: &Bus) {
+        if h.host().is_none() {
+            return std::future::pending().await;
+        }
+        loop {
+            let waits = &self.lane.cfg.waits;
+            waits.pause(h.clock().as_ref(), |w| w.claim_look).await;
+            if let Err(error) = self.take_claims(h.clone()).await {
+                tracing::warn!(%error, "taking the artifact claims needs retry");
+            }
+        }
+    }
+
+    /// Whether a landed artifact has stood for this host longer than `waits.claim_late`
+    /// without a build. It reads the hub itself, so it also tells of a look that hangs.
+    pub(super) async fn claims_check(&self, h: &dyn Hub) -> hgl_ai_kit::Check {
+        use hgl_ai_kit::Check;
+        const NAME: &str = "artifact claims";
+        let ids = match self.untaken(h).await {
+            Ok(ids) => ids,
+            Err(error) => {
+                let why = format!("not known: {error}");
+                return Check::warn(NAME, why, "check that the hub runs");
+            }
+        };
+        let limit = self.lane.cfg.waits.get().claim_late;
+        let now = h.clock().now().naive_utc();
+        let late = |id: &&String| {
+            let asked = id.get(..15).unwrap_or_default();
+            chrono::NaiveDateTime::parse_from_str(asked, "%Y%m%d-%H%M%S")
+                .is_ok_and(|at| (now - at).to_std().is_ok_and(|age| age > limit))
+        };
+        // The IDs begin with the time of the landing.
+        match ids.iter().filter(late).min() {
+            None => Check::ok(NAME, format!("{} not started yet, none late", ids.len())),
+            Some(first) => Check::warn(
+                NAME,
+                format!(
+                    "{} of {} landed artifacts for this host have no build after {}s \
+                     (builder.waits.claim_late), first {first}",
+                    ids.iter().filter(late).count(),
+                    ids.len(),
+                    limit.as_secs()
+                ),
+                "see `hgl-ai build status ID`: a release waits for its packages; else read the \
+                 builder's log",
+            ),
+        }
+    }
+
     /// Each host announces its start before reading the others. Revisions in
     /// the builder bucket increase across keys. Of simultaneous contenders
     /// only the first can see no earlier announcement. A running build keeps
@@ -99,11 +186,7 @@ impl Worker {
     pub(super) async fn unit_turn(&self, h: &dyn Hub, d: &Doc) -> Result<UnitTurn> {
         let r = &d.value;
         let claims = if r["landing"].is_u64() && h.host().is_some() {
-            let held = self
-                .artifact_claims
-                .get_or_try_init(|| h.doc_hold(CLAIMS))
-                .await?;
-            Some(held.newest().await?)
+            Some(self.claims(h).await?)
         } else {
             None
         };
@@ -429,9 +512,17 @@ impl Worker {
                 self.select(h.as_ref(), asked_body(&asked), None, None)
                     .await?
             };
-            let candidate = json!({"host":selected.as_ref().unwrap_or(&self.lane.cfg.host),
+            let here = &self.lane.cfg.host;
+            let owner = selected.as_ref().unwrap_or(here);
+            let candidate = json!({"host":owner,
                 "unsupported":selected.is_none(), "asked":asked, "landing":issue, "landing_seq":seq});
             match h.doc_create(&name, candidate).await {
+                // Its owner may not have come to this landing yet.
+                Ok(_) if owner != here => {
+                    if let Err(error) = owner::replace(h.as_ref(), WAKE, json!({})).await {
+                        tracing::warn!(%name, %error, "claim wake failed, its owner looks again");
+                    }
+                }
                 Ok(_) | Err(HubError::Conflict { .. }) => {}
                 Err(e) => return Err(e.into()),
             }

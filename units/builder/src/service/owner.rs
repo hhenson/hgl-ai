@@ -736,7 +736,7 @@ impl Worker {
                     // KV watches can coalesce updates. Each is a hint to
                     // reconcile all pending joins, including other tasks.
                     if h.host().is_some() {
-                        worker.resume_artifacts(h.clone(), false).await?;
+                        worker.take_claims(h.clone()).await?;
                     }
                     if look.queue {
                         let moved = worker.stop_moved(h.as_ref()).await;
@@ -766,6 +766,7 @@ impl Worker {
                 result = joins => result,
                 result = worker.follow_beside(&h, beside) => result,
                 () = waits => unreachable!("the waits are read for ever"),
+                () = worker.look_at_claims(&h) => unreachable!("the claims are looked at for ever"),
                 () = kept => unreachable!("the kept checkouts are retried for ever"),
                 () = worker.tell_faults(h.as_ref()) => unreachable!("faults are told for ever"),
                 () = worker.follow_kept() => unreachable!("the kept commands are followed for ever"),

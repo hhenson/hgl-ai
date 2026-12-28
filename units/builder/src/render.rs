@@ -1876,6 +1876,8 @@ artifact_copy   1m
 artifact_retry  5s
 build_limit     0s
 cap_grace       25s
+claim_late      1h
+claim_look      2m
 fault_known     7d
 fetch_main      10m
 kept_retry      30s

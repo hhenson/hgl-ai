@@ -310,7 +310,7 @@ impl Builder {
 }
 #[async_trait]
 impl Unit for Builder {
-    async fn checks(&self, _: &Ctx) -> Vec<hgl_ai_kit::Check> {
+    async fn checks(&self, ctx: &Ctx) -> Vec<hgl_ai_kit::Check> {
         use hgl_ai_kit::Check;
         let lane = &self.jobs.lane;
         if self.jobs.shutdown.is_cancelled() || !lane.available() {
@@ -320,7 +320,11 @@ impl Unit for Builder {
                 "check builder service and connection",
             )]
         } else {
-            vec![Check::ok("executor", &lane.cfg.host)]
+            let mut checks = vec![Check::ok("executor", &lane.cfg.host)];
+            if ctx.hub.host().is_some() {
+                checks.push(self.jobs.claims_check(ctx.hub.as_ref()).await);
+            }
+            checks
         }
     }
     async fn request_host(
