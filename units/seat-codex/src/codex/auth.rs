@@ -355,8 +355,48 @@ fn sync_login(login: &Path, pending_only: bool) -> io::Result<()> {
     result
 }
 
-/// Read-only inspection of `<login>/.auth.pending` for `health`.
-pub fn pending_at(login: BorrowedFd<'_>) -> io::Result<bool> {
+/// State of `<login>/.auth.pending` for read-only `health` inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Renewal {
+    /// No marker.
+    Clean,
+    /// A live command holds the login's lock and may still clear the marker.
+    Busy,
+    /// A renewal ended without updating every binding.
+    Incomplete,
+}
+
+/// Tell a renewal in progress from one that was left incomplete. Read-only: never waits
+/// for the lock, creates it or follows a symlink. Only `health` asks this: whoever holds
+/// the lock takes [`pending_at`], which hides no marker.
+pub fn renewal_at(login: BorrowedFd<'_>) -> io::Result<Renewal> {
+    if !pending_at(login)? {
+        return Ok(Renewal::Clean);
+    }
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let lock = match openat(login, LOCK, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(Renewal::Incomplete),
+        Err(e) => return Err(e.into()),
+    };
+    if FileType::from_raw_mode(fstat(&lock)?.st_mode as _) != FileType::RegularFile {
+        return Err(io::Error::other("invalid login lock"));
+    }
+    match retry_on_intr(|| flock(&lock, FlockOperation::NonBlockingLockShared)) {
+        Ok(()) => {}
+        Err(Errno::WOULDBLOCK) => return Ok(Renewal::Busy),
+        Err(e) => return Err(e.into()),
+    }
+    // The renewal can have ended well since the first look.
+    Ok(if pending_at(login)? {
+        Renewal::Incomplete
+    } else {
+        Renewal::Clean
+    })
+}
+
+/// Whether `<login>/.auth.pending` is there, whoever holds the lock.
+fn pending_at(login: BorrowedFd<'_>) -> io::Result<bool> {
     match statat(login, PENDING, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(_) => Ok(true),
         Err(Errno::NOENT) => Ok(false),
@@ -1800,6 +1840,45 @@ mod tests {
         assert!(blocked_second);
         assert_eq!(fs::read(login.join(FILE)).unwrap(), second);
         assert_eq!(fs::read(binding.join(FILE)).unwrap(), second);
+    }
+
+    #[test]
+    fn a_renewal_is_busy_under_its_lock_and_incomplete_once_abandoned() {
+        let d = tempfile::tempdir().unwrap();
+        let login = d.path().join("login");
+        let binding = login.join("sessions/worker.impl.demo.12.1");
+        fs::create_dir_all(&binding).unwrap();
+        let first = br#"{"tokens":{"access_token":"first"}}"#;
+        let second = br#"{"tokens":{"access_token":"second"}}"#;
+        let dir = openat(CWD, &login, DIR, Mode::empty()).unwrap();
+        let state = || renewal_at(dir.as_fd()).unwrap();
+
+        assert_eq!(state(), Renewal::Clean);
+        assert!(!login.join(LOCK).exists(), "the inspection writes nothing");
+        install(&login, first).unwrap();
+        assert_eq!(state(), Renewal::Clean);
+
+        // The writer has published its marker and still holds the lock.
+        let held = lock(&login).unwrap();
+        let begun = begin_install(held.login.as_fd(), second).unwrap();
+        assert!(login.join(PENDING).is_file());
+        assert_eq!(state(), Renewal::Busy);
+        assert!(pending_at(dir.as_fd()).unwrap(), "a retry sees the marker");
+
+        // It goes without finishing.
+        drop(begun);
+        drop(held);
+        assert_eq!(state(), Renewal::Incomplete);
+        retry_pending(&login).unwrap();
+        assert_eq!(state(), Renewal::Clean);
+
+        // A marker without a lock file has no live writer, and a lock that is no regular
+        // file tells nothing.
+        fs::write(login.join(PENDING), "deadbeef").unwrap();
+        fs::remove_file(login.join(LOCK)).unwrap();
+        assert_eq!(state(), Renewal::Incomplete);
+        symlink(login.join(FILE), login.join(LOCK)).unwrap();
+        assert!(renewal_at(dir.as_fd()).is_err());
     }
 
     #[test]

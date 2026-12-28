@@ -12,7 +12,7 @@ use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, fstat, openat, stata
 use rustix::io::Errno;
 use serde_json::{Value, json};
 
-use crate::codex::auth::{self, Status};
+use crate::codex::auth::{self, Renewal, Status};
 use crate::codex::session::{self, Ending, Level};
 use crate::codex::{Config, RUNTIME, UNIT, VARIABLE, login, run};
 
@@ -923,16 +923,16 @@ fn account_checks(
 
 fn pending_checks(dir: BorrowedFd<'_>, account: &str, out: &mut Vec<Check>) {
     let name = format!("login {account} bindings");
-    match auth::pending_at(dir) {
-        Ok(false) => {}
-        Ok(true) => out.push(Check::warn(
+    match auth::renewal_at(dir) {
+        Ok(Renewal::Clean | Renewal::Busy) => {}
+        Ok(Renewal::Incomplete) => out.push(Check::warn(
             name,
             "some bindings still hold older credentials from an incomplete login renewal",
             "fix or forget broken bindings, then run seat-codex where, usage, or login",
         )),
         Err(e) => out.push(Check::warn(
             name,
-            format!("cannot inspect .auth.pending: {e}"),
+            format!("cannot inspect .auth.pending and its lock: {e}"),
             "check permissions on the account directory",
         )),
     }
@@ -1354,6 +1354,17 @@ mod tests {
         let pending = cfg.logins.create("codex-pending").unwrap();
         write_auth(&pending, r#"{"OPENAI_API_KEY":"fixture"}"#, 0o600);
         std::fs::write(pending.join(".auth.pending"), "deadbeef").unwrap();
+        // While a live command holds the login's lock, the renewal is not incomplete.
+        let held = auth::lock(&pending).unwrap();
+        let busy = checks(Ok(cfg.clone()));
+        assert_eq!(level_of(&busy, "login codex-pending"), CheckLevel::Ok);
+        assert!(
+            !busy
+                .iter()
+                .any(|c| c.name == "login codex-pending bindings"),
+            "an active renewal must not warn: {busy:?}"
+        );
+        drop(held);
         let got = checks(Ok(cfg.clone()));
         assert_eq!(level_of(&got, "login codex-pending"), CheckLevel::Ok);
         assert_eq!(

@@ -6,6 +6,7 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use hgl_ai_kit::testing::player::Contracts;
 use serde_json::{Value, json};
@@ -31,6 +32,12 @@ struct Seatbelt {
     profile: String,
 }
 
+/// Each [`Host`] shares this, and [`Host::alone`] has it to itself. A run under Landlock
+/// cannot read the environment of a process outside its domain. One of another test that is
+/// of the same control group and younger than the run could be of the run for all that the
+/// kit can tell, so the run rightly reports no verified end (#3020, #6436).
+static PROCESSES: RwLock<()> = RwLock::new(());
+
 struct Host {
     _dir: tempfile::TempDir,
     root: PathBuf,
@@ -38,6 +45,9 @@ struct Host {
     cwd: PathBuf,
     #[cfg(target_os = "macos")]
     within: Option<Seatbelt>,
+    // Last, so that they are released last.
+    _shared: Option<RwLockReadGuard<'static, ()>>,
+    _alone: Option<RwLockWriteGuard<'static, ()>>,
 }
 
 /// What one call of the program gave.
@@ -55,7 +65,22 @@ impl Out {
 }
 
 impl Host {
+    /// A test has one at a time: a second could wait for ever behind [`Host::alone`].
     fn new() -> Self {
+        let shared = PROCESSES.read().unwrap_or_else(PoisonError::into_inner);
+        Self::with(Some(shared), None)
+    }
+
+    /// A host while no other test has one, and so none has a process.
+    fn alone() -> Self {
+        let alone = PROCESSES.write().unwrap_or_else(PoisonError::into_inner);
+        Self::with(None, Some(alone))
+    }
+
+    fn with(
+        shared: Option<RwLockReadGuard<'static, ()>>,
+        alone: Option<RwLockWriteGuard<'static, ()>>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let stand_in = examples::data("codex");
@@ -78,6 +103,8 @@ impl Host {
             cwd,
             #[cfg(target_os = "macos")]
             within: None,
+            _shared: shared,
+            _alone: alone,
         }
     }
 
@@ -1525,7 +1552,8 @@ fn renewing_a_login_updates_bindings_while_a_turn_runs() {
     use std::io::BufRead as _;
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 
-    let h = Host::new();
+    // The confined turn below has to verify its own teardown.
+    let h = Host::alone();
     let login = h.signed_in("codex-a");
     let initial = std::fs::read(login.join("auth.json")).unwrap();
     let b1 = h.where_("codex-a", 1);
@@ -1741,13 +1769,29 @@ fn renewing_a_login_updates_bindings_while_a_turn_runs() {
         let mut rest = String::new();
         std::io::Read::read_to_string(&mut out, &mut rest).unwrap();
         let status = confined.wait().unwrap();
-        assert!(status.success(), "{line}{rest}");
+        let cleanup = unverified_cleanup(&h);
+        assert!(status.success(), "{line}{rest}{cleanup}");
         let last: Value = serde_json::from_str(rest.lines().last().unwrap()).unwrap();
         assert_eq!(last["line"], "result", "{rest}");
         assert_eq!(last["result_ok"], true, "{rest}");
         assert_eq!(std::fs::read(b1.join("auth-before")).unwrap(), before_ll);
         assert_eq!(std::fs::read(b1.join("auth-after")).unwrap(), after_ll);
     }
+}
+
+/// Where [`spawn_run`] keeps the program's log.
+const RUN_LOG: &str = "run-stderr";
+
+/// The log's lines on a cleanup that was not verified: the processes that were left, and
+/// those that could not be read. Nothing else of the log is shown.
+#[cfg(target_os = "linux")]
+fn unverified_cleanup(h: &Host) -> String {
+    let log = std::fs::read(h.root.join(RUN_LOG)).unwrap();
+    String::from_utf8_lossy(&log)
+        .lines()
+        .filter(|l| l.contains("could not verify run cleanup"))
+        .map(|l| format!("{l}\n"))
+        .collect()
 }
 
 fn spawn_run(
@@ -1779,7 +1823,7 @@ fn spawn_run(
     .envs(ENV)
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    .stderr(std::fs::File::create(h.root.join(RUN_LOG)).unwrap());
     #[cfg(target_os = "linux")]
     let _ruleset = if confine_landlock {
         Some(apply_landlock(&mut cmd, h, binding_file, binding_dir))
