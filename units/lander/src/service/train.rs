@@ -272,7 +272,9 @@ impl Lander {
         Ok((train.members, train.passed))
     }
 
-    /// The test revision and initial request of every pair. No sends or push.
+    /// The test revision and initial request of every pair. Sends no gate and lands no
+    /// train. It is a whole look all the same: it can move the mark and the ahead fence,
+    /// save the journal and publish statuses, so give it isolated peers.
     #[cfg(feature = "integration")]
     pub async fn preview_unit_plan(&self, repo: &str) -> Result<Vec<(u64, Draft)>> {
         Ok(self

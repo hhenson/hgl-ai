@@ -97,17 +97,26 @@ impl Tip {
         })
     }
 
+    /// `read` gets a bounded group of files at a time. Together the plans of a train can
+    /// exceed what one batch may hold, though each member's own read fits.
     pub(super) async fn unit_plan(
         &self,
         gate: &TrainGate,
-        read: impl AsyncFnOnce(&[String]) -> Result<Vec<Option<String>>>,
+        read: impl AsyncFn(&[String]) -> Result<Vec<Option<String>>>,
     ) -> Result<(Vec<GateUnit>, Vec<(u64, Draft)>)> {
         let targets = gate.targets()?;
         let files: Vec<_> = targets
             .iter()
             .map(|t| plan::tests_file(&self.ask.repo, &t.unit, &self.staged))
             .collect();
-        let recipes = read(&files).await?;
+        let mut revisions = Vec::new();
+        for group in files.chunks(crate::git::SURE_BATCH) {
+            let texts = read(group).await?;
+            ensure!(texts.len() == group.len(), "incomplete train tests");
+            for text in texts {
+                revisions.push(text.map(|text| plan::recipe_rev(text.as_bytes())));
+            }
+        }
         let mut ask = self.ask.clone();
         let tip = gate.tip();
         ensure!(
@@ -117,16 +126,15 @@ impl Tip {
                 && ask.head == tip.merge
                 && self.staged.merge == tip.merge
                 && self.staged.tree == tip.tree
-                && targets.len() == recipes.len(),
+                && targets.len() == revisions.len(),
             "unit gate differs from staged plan"
         );
         ask.request = gate.request()?;
         let after = gate.after();
         let mut planned = Vec::new();
-        for (target, tests) in targets.iter().zip(recipes) {
-            let tests =
-                tests.with_context(|| format!("missing train tests for {}", target.unit))?;
-            let revision = plan::recipe_rev(tests.as_bytes());
+        for (target, revision) in targets.iter().zip(revisions) {
+            let revision =
+                revision.with_context(|| format!("missing train tests for {}", target.unit))?;
             if target.unit == plan::REPOSITORY {
                 ensure!(
                     self.root.as_ref().is_some_and(|(_, r)| *r == revision),

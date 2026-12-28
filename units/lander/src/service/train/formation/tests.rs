@@ -156,6 +156,52 @@ async fn one_gate_uses_the_published_base_and_tip_while_the_next_train_grows() -
     Ok(())
 }
 
+/// Nine files that each fit, and that one batch refuses together.
+#[tokio::test(start_paused = true)]
+async fn the_plans_of_many_units_are_read_in_groups_that_fit() -> Result<()> {
+    let mut train = Train {
+        gate: true,
+        ..Train::default()
+    };
+    let units: Vec<_> = (1..=9).map(|n| format!("u{n}")).collect();
+    let mut members = Vec::new();
+    let mut last = None;
+    for (pr, unit) in (1..).zip(&units) {
+        let (ask, mut judged) = member(pr, unit);
+        last = Some(Tip::new(&judged, &ask)?);
+        members.push(train.admit(&ask, format!("visit-{pr}"), &mut judged)?);
+    }
+    let tip = last.unwrap();
+    let gate = TrainGate {
+        members,
+        platforms: Vec::new(),
+        search: None,
+        restart: None,
+    };
+    let asked = std::cell::RefCell::new(Vec::new());
+    let read = async |files: &[String]| {
+        ensure!(
+            files.len() * (960 << 10) <= 8 << 20,
+            "the batch is too large"
+        );
+        asked.borrow_mut().extend_from_slice(files);
+        Ok(files.iter().cloned().map(Some).collect())
+    };
+    let (targets, jobs) = tip.unit_plan(&gate, read).await?;
+    let files: Vec<_> = units
+        .iter()
+        .map(|unit| plan::tests_file("demo", unit, &tip.staged))
+        .collect();
+    assert_eq!(*asked.borrow(), files);
+    assert!(targets.iter().map(|t| &t.unit).eq(&units));
+    let revisions = files.iter().map(|file| plan::recipe_rev(file.as_bytes()));
+    assert!(jobs.iter().map(|(revision, _)| *revision).eq(revisions));
+    // The files of one group cannot stand in for those of another.
+    let short = async |files: &[String]| Ok(vec![Some(String::new()); files.len() - 1]);
+    assert!(tip.unit_plan(&gate, short).await.is_err());
+    Ok(())
+}
+
 #[test]
 fn root_triggers_are_checked_on_both_sides_and_at_the_tip() -> Result<()> {
     let tests = "[[step]]\nname='cut'\n[release]\npaths=['release']\nsteps=['cut']";

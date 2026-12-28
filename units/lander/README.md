@@ -792,8 +792,10 @@ For two or more members, one v2 mark binds the earliest bound per hub
 subject and each member's Forge answer. A single push advances the mark
 and moves main from the published base to the tip. One member uses v1.
 
-For a repository with units, `preview_unit_plan` forms the gate without
-sending work or pushing. The branch and first-parent changes must agree
+For a repository with units, `preview_unit_plan` forms the gate. It
+sends no gate request and lands no train. As a whole look it can move
+the mark and the ahead fence, save the journal and publish statuses, so
+run it against isolated peers only. The branch and first-parent changes must agree
 on the target. The kit adds the inventory of that merge. Each active
 member's status shows the ordered union. Later admissions keep their own
 targets and wait for the next gate.
