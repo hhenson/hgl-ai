@@ -329,11 +329,18 @@ async fn an_answer_of_a_later_evt_needs_the_history_of_its_own() {
                 seat.body["seat"]["role"] = json!("impl");
                 seat.body["role"] = json!(what);
             }
+            if what == "migrated" {
+                // The row keeps what is said of a seat only if that is bound.
+                bound_astra(&p).await;
+            }
             play(&ctx, &seat).await;
             if what == "migrated" {
                 // Only what the row keeps of the seat tells of that EVT.
                 revise(&p, "coordinator", "doc.coordinator.pool", |pool| {
-                    let proofs = pool["row"]["proofs"].as_object_mut().unwrap();
+                    let proofs = &mut pool["row"]["proofs"];
+                    let seen = &proofs["observed"]["review-final"]["origin"];
+                    assert!(seen["created"].is_string());
+                    let proofs = proofs.as_object_mut().unwrap();
                     assert!(proofs.remove("evts").is_some());
                 })
                 .await;
