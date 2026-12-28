@@ -270,7 +270,8 @@ accepts it only once that wake is written. The same wake has the new one
 free each checkout that tree still lists for an ended build, as does every
 start. A successor on another machine cannot see such a checkout, so the
 former builder also tries again every `waits.kept_retry`. Its stop waits for
-that, except where a command may still write there. It does not wait for the
+that, except where a command may still write there or a try has passed its
+limit and still runs. It does not wait for the
 checkout of a remote root that has a new owner: that one frees it.
 
 For an SSH lane set `host` to the executor's name. The proxy holds the

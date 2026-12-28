@@ -645,18 +645,24 @@ impl Worker {
             return;
         }
         let mut told = false;
+        // An attempt reached its limit, and its writer still has the tree. Another one
+        // would only wait for that writer.
+        let mut expired = false;
         loop {
-            let unproven = match self.release_owned(h, id).await {
-                Ok(Outcome::Freed | Outcome::Lent) => return,
-                Ok(Outcome::Kept) => {
-                    tracing::warn!(%id, "a command may still write in the tree of a lost build");
-                    true
-                }
-                Err(e) => {
-                    tracing::error!(%id,%e,"cannot give back the tree of a lost build");
-                    false
-                }
-            };
+            expired &= self.slots.writing(id);
+            let unproven = expired
+                || match self.release_owned(h, id).await {
+                    Ok(Outcome::Freed | Outcome::Lent) => return,
+                    Ok(Outcome::Kept) => {
+                        tracing::warn!(%id, "a command may still write in the tree of a lost build");
+                        true
+                    }
+                    Err(e) => {
+                        tracing::error!(%id,%e,"cannot give back the tree of a lost build");
+                        expired = e.is::<deadline::Expired>() && self.slots.writing(id);
+                        expired
+                    }
+                };
             if !told {
                 match self.wake_successor(h).await {
                     Ok(()) => told = true,
@@ -664,15 +670,23 @@ impl Worker {
                 }
             }
             // The new owner of a remote root has the same tree, and lets this worker do
-            // nothing there any more. The checkout is its to free.
+            // nothing there any more. The checkout is its to free. That does not end a writer
+            // that has expired here, and the exit must not wait for it either.
             if told && self.lane.exec.superseded() {
+                if expired {
+                    self.slots.leave_writer(id);
+                }
                 return;
             }
-            // Such a command may never end. A stop does not wait for it: the next start
-            // here finds the tree.
+            // Such a command or writer may never end. A stop does not wait for it: the next
+            // start here finds the tree. The writer keeps its hold and the build's file.
             let may_stop = unproven && told;
             tokio::select! {
-                () = cancelled(&self.shutdown), if may_stop => return,
+                () = cancelled(&self.shutdown), if may_stop => {
+                    self.slots.leave_writer(id);
+                    return;
+                }
+                () = self.slots.writer_done(id), if expired => expired = false,
                 () = self.kept_pause(h) => {}
             }
         }
