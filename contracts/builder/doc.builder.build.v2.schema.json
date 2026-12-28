@@ -4,6 +4,12 @@
   "$ref": "summary.v1.schema.json",
   "type": "object",
   "properties": {
+    "ready_placement": {
+      "description": "Added (hgl-ai#6509). Why the builder placed this Ready on the recorded host. Write it with the claim and update it with the host on takeover. The tester runs this Ready on that host using local artifacts. Reuse requires the same artifact host. Absent on other purposes and on Ready builds using the original placement policy.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
     "automatic_retry": {
       "description": "The coordinator requested this retry. Without this stamp a retry may be manual and the lander leaves it alone.",
       "type": "boolean"

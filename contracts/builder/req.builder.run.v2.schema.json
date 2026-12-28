@@ -150,6 +150,18 @@
           "description": "Ready builds the task's pushed head as it stands, as v2's `at_ready` gate job without the merge.",
           "properties": {
             "purpose": {"const": "ready"},
+            "ready_alternatives": {
+              "description": "Added (hgl-ai#6509). Only when Roles picked the default platform and arch for a unit, kit or contracts. It may also list the other supported pairs for this head. With placement enabled the builder may choose the default pair or a listed pair, subject to its own eligibility checks. With placement off it uses the default as before. Omit for an explicit platform or host. Absent or empty adds no choices. The reader requires both default fields when alternatives are given.",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["platform", "arch"],
+                "properties": {
+                  "platform": {"$ref": "#/properties/platform"},
+                  "arch": {"$ref": "#/properties/arch"}
+                }
+              }
+            },
             "base": {"type": "null"},
             "issue": {"minimum": 1}
           },
