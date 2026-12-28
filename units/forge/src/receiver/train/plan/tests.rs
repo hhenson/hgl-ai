@@ -11,10 +11,15 @@ pub(in crate::receiver::train) fn demo() -> Plans {
     Plans(BTreeMap::from([(
         "demo".into(),
         Unit {
-            build: Recipe::parse(BUILD_TEXT, BUILD).unwrap(),
+            build: Recipe::parse(
+                &format!("{BUILD_TEXT}\n[[step]]\nname='nightly'\nrun='true'\non=['nightly']"),
+                BUILD,
+            )
+            .unwrap(),
             tests: Recipe::parse(TEST_TEXT, TESTS).unwrap(),
             test_rev: test_rev(),
             nightly: false,
+            judged: false,
         },
     )]))
 }
@@ -79,6 +84,7 @@ fn release_paths_are_components_and_mixed_triggers_need_separate_gates() {
         RELEASE.replace("steps = [\"night\"]", "steps = [\"day\"]"),
         RELEASE.replace("name = \"day\"", "name = \"night\""),
         RELEASE.replace("aarch64", "arm64"),
+        RELEASE.replace("run = \"tests/night\"", "run.linux = \"tests/night\""),
     ] {
         assert!(Recipe::parse(&bad, TESTS).is_err());
     }
@@ -95,9 +101,11 @@ fn a_reverted_cut_needs_the_nightly_plan_and_the_actual_nightly_results() {
         tests: Recipe::parse(RELEASE, TESTS).unwrap(),
         test_rev: revision(RELEASE),
         nightly: true,
+        judged: true,
     };
     let plan = json!([{"name":"night"},{"name":"day","trigger_skip":"trigger-mismatch"}]);
-    let mut run = json!({"full":true,"recipe_rev":revision(RELEASE),"test_plan":plan,"steps":[
+    // Independent SHA-256 of the literal bytes, including the final newline.
+    let mut run = json!({"full":true,"recipe_rev":3_298_850_362_526_352_947u64,"test_plan":plan,"steps":[
         {"name":"night","status":"pass"},
         {"name":"day","status":"skipped","trigger_skip":"trigger-mismatch"}
     ]});
@@ -143,6 +151,7 @@ fn a_path_filter_cannot_hide_build_work_or_test_work_at_the_tip() {
         tests: Recipe::parse(RELEASE, TESTS).unwrap(),
         test_rev: revision(RELEASE),
         nightly: false,
+        judged: true,
     };
     let names = [
         "compile",
@@ -180,4 +189,49 @@ fn a_path_filter_cannot_hide_build_work_or_test_work_at_the_tip() {
     assert!(verify(&wrong).is_err());
     doc["asked"]["request"]["body"]["full"] = json!(false);
     assert!(verify(&doc).is_err());
+}
+
+#[test]
+fn synthetic_packing_cannot_stand_in_for_a_required_command() {
+    let build = "repo='demo'\nunit='repository'\n[[step]]\nname='compile'\nrun='make'\n\
+                 [[step]]\nname='pack'\nrun='ship'\non=['nightly']";
+    let tests = "repo='demo'\nunit='repository'\n[release]\npaths=['cuts']\nsteps=['smoke']\n\
+                 [[step]]\nname='smoke'\nrun='test'";
+    let mut unit = Unit {
+        build: Recipe::parse(build, BUILD).unwrap(),
+        tests: Recipe::parse(tests, TESTS).unwrap(),
+        test_rev: revision(tests),
+        nightly: true,
+        judged: false,
+    };
+    let mut doc = json!({
+        "asked":{"request":{"body":{"full":true}}}, "compared":"M",
+        "test_plan":[{"name":"smoke"}],
+        "steps":[{"name":"compile","status":"pass"},{"name":"pack","status":"pass"}]
+    });
+    let pass = whole();
+    assert!(unit.check(&pass, Kind::Build, &doc, "M").is_err());
+    doc["steps"][1]["index"] = json!(1);
+    assert!(unit.check(&pass, Kind::Build, &doc, "M").is_err());
+    doc["steps"][1]["index"] = json!(2);
+    unit.check(&pass, Kind::Build, &doc, "M").unwrap();
+    doc["steps"][1].as_object_mut().unwrap().remove("index");
+    unit.nightly = false;
+    unit.check(&pass, Kind::Build, &doc, "M").unwrap();
+
+    let pass = Pass {
+        unit: "demo".into(),
+        ..pass
+    };
+    doc.as_object_mut().unwrap().remove("compared");
+    doc.as_object_mut().unwrap().remove("test_plan");
+    doc["steps"][1] = json!({"name":"pack","status":"skipped","trigger_skip":"trigger-mismatch"});
+    unit.build = Recipe::parse(&build.replace("repository", "demo"), BUILD).unwrap();
+    unit.tests = Recipe::parse(TEST_TEXT, TESTS).unwrap();
+    assert_eq!(
+        unit.check(&pass, Kind::Build, &doc, "M")
+            .unwrap_err()
+            .to_string(),
+        "unit packing was skipped"
+    );
 }

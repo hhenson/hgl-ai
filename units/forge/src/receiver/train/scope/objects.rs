@@ -187,6 +187,26 @@ impl Source for Objects<'_> {
         )
     }
 
+    fn files_below(&self, at: &str, dir: &str) -> Result<super::Files> {
+        let listing = git(
+            &["ls-tree", "--full-tree", "-rlz", at, "--", dir],
+            self.0.max_gate_tree_bytes,
+        )?;
+        let mut files = super::Files::new();
+        for line in fields(&listing)? {
+            let (mode, _, id, _, path) = entry(line)?;
+            let name = path.strip_prefix(dir).context("unexpected gate file")?;
+            ensure!(
+                !name.is_empty()
+                    && files
+                        .insert(name.into(), (mode.into(), id.into()))
+                        .is_none(),
+                "invalid gate file list"
+            );
+        }
+        Ok(files)
+    }
+
     fn file(&self, at: &str, path: &str) -> Result<String> {
         self.files(at, &[path], path)?
             .context("missing gate recipe")

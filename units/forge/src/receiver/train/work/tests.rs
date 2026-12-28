@@ -40,18 +40,10 @@ impl Example {
         built["body"]["checkout_sha"] = built["body"]["head"].clone();
         run["tree"] = json!(tree);
         run["recipe_rev"] = json!(test_rev());
-        for name in [
-            "checks-change",
-            "checks-contracts",
-            "checks-units",
-            "checks-literals",
-            "pack",
-        ] {
-            built["body"]["steps"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!({"name":name,"status":"pass"}));
-        }
+        built["body"]["steps"].as_array_mut().unwrap().extend([
+            json!({"name":"nightly","status":"skipped","trigger_skip":"trigger-mismatch"}),
+            json!({"name":"pack","status":"pass"}),
+        ]);
         request["env"]["about"] = built["env"]["about"].clone();
         for key in ["id", "repo", "unit", "head"] {
             request["body"][key] = built["body"][key].clone();
@@ -326,6 +318,16 @@ async fn both_platforms_must_prove_the_last_pr_even_if_the_first_passes() {
     verify_all(&e, "demo", &e.train, &gate, gate_parallelism(), &demo())
         .await
         .unwrap();
+    for rev in [42, 41] {
+        e.at(103)["body"]["recipe_rev"] = json!(rev);
+        e.at(13)["recipe_rev"] = json!(rev);
+        assert_eq!(
+            verify_all(&e, "demo", &e.train, &gate, gate_parallelism(), &demo())
+                .await
+                .is_ok(),
+            rev == 41
+        );
+    }
     for issue in [5, 7] {
         for seq in [103, 104] {
             e.at(seq)["env"]["about"]["issue"] = json!(issue);
@@ -363,6 +365,22 @@ async fn matching_but_wrong_checkout_is_not_the_gated_tip() {
 
 #[tokio::test(start_paused = true)]
 async fn no_unit_test_skip_or_unexplained_build_skip_counts_even_if_repeated() {
+    let mut valid = Example::gate();
+    valid.verify().await.unwrap();
+    for reason in [Some("main-only"), None] {
+        for (seq, prefix) in [(101, "/body"), (11, "")] {
+            let step = valid
+                .at(seq)
+                .pointer_mut(&format!("{prefix}/steps/1"))
+                .unwrap();
+            if let Some(reason) = reason {
+                step["trigger_skip"] = json!(reason);
+            } else {
+                step.as_object_mut().unwrap().remove("trigger_skip");
+            }
+        }
+        assert!(valid.verify().await.is_err());
+    }
     for (event, record) in [(101, 11), (102, 12)] {
         let mut e = Example::gate();
         let index = e.at(record)["steps"].as_array().unwrap().len();

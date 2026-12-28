@@ -70,6 +70,8 @@ pub struct Config {
     /// The repositories where a rules landing requires a v4 proof.
     #[serde(default)]
     unit_train_repositories: Vec<String>,
+    /// The repository for which Builder injects the gate judge.
+    judge_repository: Option<String>,
     /// Per-read ceilings for unit train inputs, in bytes.
     #[serde(default = "one_mib")]
     max_gate_file_bytes: usize,
@@ -141,6 +143,13 @@ impl Config {
                 .all(|name| hgl_ai_kit::hub::is_repo(name)
                     && named.insert(name.to_ascii_lowercase())),
             "invalid or repeated unit train repository"
+        );
+        ensure!(
+            cfg.judge_repository.as_deref().map_or(
+                cfg.unit_train_repositories.is_empty(),
+                hgl_ai_kit::hub::is_repo
+            ),
+            "unit trains require the builder's judge repository"
         );
         ensure!(
             cfg.lander > 0

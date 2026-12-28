@@ -15,6 +15,7 @@ pub(super) use objects::Objects;
 mod tests;
 
 type Names = BTreeSet<String>;
+type Files = BTreeMap<String, (String, String)>;
 const BOTH: [&str; 2] = ["linux-x86_64", "macos-arm64"];
 
 #[derive(Deserialize)]
@@ -45,6 +46,7 @@ pub(super) trait Source {
     fn paths(&self, from: &str, to: &str) -> Result<Change>;
     fn inventory(&self, at: &str) -> Result<Names>;
     fn manifest(&self, at: &str, unit: &str, whole: bool) -> Result<Option<String>>;
+    fn files_below(&self, at: &str, dir: &str) -> Result<Files>;
     fn file(&self, at: &str, path: &str) -> Result<String>;
     fn release(&self, at: &str) -> Result<String>;
 }

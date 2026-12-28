@@ -56,6 +56,7 @@ async fn verify_all(
         schemas: RefCell::new(Contracts::built().ok().context("missing gate contracts")?),
         task: Cell::new(None),
         triggers: RefCell::default(),
+        revisions: RefCell::default(),
         repo,
         train,
         pr: train.members.last().context("no routing PR")?.pr,
@@ -74,6 +75,7 @@ struct Proof<'a, S> {
     schemas: RefCell<Contracts>,
     task: Cell<Option<u64>>,
     triggers: RefCell<BTreeMap<String, String>>,
+    revisions: RefCell<BTreeMap<String, u64>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -330,6 +332,18 @@ impl<S: Source> Proof<'_, S> {
                     "one event names different builds"
                 );
             }
+        }
+        if kind == Build {
+            // Builder takes the revision after applying pins and before
+            // filtering for the host. All pairs and producers share it.
+            let rev = doc["recipe_rev"]
+                .as_u64()
+                .context("missing build revision")?;
+            let prior = self.revisions.borrow_mut().insert(pass.unit.clone(), rev);
+            ensure!(
+                prior.is_none_or(|old| old == rev),
+                "different build revisions for one unit"
+            );
         }
         self.plans.check(pass, kind, &doc, &self.train.base)?;
         Ok(doc)

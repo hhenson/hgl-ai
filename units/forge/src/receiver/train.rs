@@ -258,7 +258,15 @@ impl Landing {
                 }
                 if let Some(((repo, scope), gate)) = scope {
                     let root = scope.verify(t, gate, src)?;
-                    let plans = plan::Plans::read(src, &repo, t, gate, root)?;
+                    let judge = cfg
+                        .judge_repository
+                        .as_deref()
+                        .context("missing judge repository")?;
+                    ensure!(
+                        judge == repo || !judge.eq_ignore_ascii_case(&repo),
+                        "ambiguous judge repository"
+                    );
+                    let plans = plan::Plans::read(src, &repo, t, gate, root, judge == repo)?;
                     check_work(cfg, &repo, t, gate, &plans)?;
                 }
             }

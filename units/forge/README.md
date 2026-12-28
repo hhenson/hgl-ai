@@ -951,11 +951,13 @@ a missing, replaced or conflicting record.
 
 For a unit train request full path coverage, including for `repository`.
 Compare every build step, test plan and test result with the platform's
-recipes. Include the four generated checks and packing. Read build steps
-from published main and test steps from the final tip. Check the test
-recipe revision against its exact bytes. For kit and contracts both files
-come from the reviewed plan on main. A new unit must match its reviewed
-plan there. No path skip counts. Check the release trigger of each branch
+recipes. Require packing to pass. A selected `pack` command also needs
+its scheduled step index on the producer. Read build steps from published
+main and test steps from the final tip. Bind one build revision per unit
+across platforms. Check the test recipe revision against its exact bytes.
+For kit and contracts both files come from the reviewed plan on main.
+A new unit in the judged repository must match the reviewed manifest,
+platforms and plan files there, including the files its commands name. No path skip counts. Check the release trigger of each branch
 and merge even if a later member reverses it. Split before dispatch when
 members need different triggers or a root recipe changes in a stack.
 Target and package omissions still need a separate proof.
@@ -965,7 +967,10 @@ v4 on a rules landing. Match names without regard to ASCII case. Elsewhere
 refuse v4. Keep fences and individual overrides available. Leave the list
 empty until all readers and the writer are deployed. Drain before changing
 it together with the lander's `train_repositories`. Set `landing_settings`
-and `[receiver.hub]` for the proof.
+and `[receiver.hub]` for the proof. With a nonempty list, set
+`[receiver].judge_repository` to the exact repository name for which
+Builder runs its judge, even if that repository is outside the list.
+Only its builds require the four generated checks and reserve `checks-` names.
 
 In Git's `prepared` phase `main` and the mark are locked. The hook then takes
 the write lock of Forgejo's SQLite database through `sqlite3`, resolves each PR's

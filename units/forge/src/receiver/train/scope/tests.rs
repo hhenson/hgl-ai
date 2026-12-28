@@ -143,6 +143,19 @@ impl Source for History {
                 ))
             }))
     }
+    fn files_below(&self, at: &str, dir: &str) -> Result<Files> {
+        Ok(self
+            .files
+            .iter()
+            .filter(|((rev, _), _)| rev == at)
+            .filter_map(|((_, name), blob)| {
+                Some((
+                    name.strip_prefix(dir)?.into(),
+                    ("100644".into(), blob.clone()),
+                ))
+            })
+            .collect())
+    }
     fn file(&self, at: &str, path: &str) -> Result<String> {
         if let Some(text) = self.files.get(&(at.to_owned(), path.to_owned())) {
             return Ok(text.clone());
@@ -392,6 +405,7 @@ fn a_valid_bound_train_still_needs_its_work_and_plan_verified() {
         "unit train admission is not enabled"
     );
     cfg.unit_train_repositories.push("Demo".into());
+    cfg.judge_repository = Some("Demo".into());
     assert_eq!(verify(&cfg, false).unwrap_err().to_string(), "work refused");
     verify(&cfg, true).unwrap();
 }
@@ -401,8 +415,9 @@ fn areas_and_new_units_need_the_plans_of_published_main() {
     for unit in ["kit", "contracts", "new"] {
         let (mut src, train) = history(&["kit/change", "kit/again"]);
         let gate = passes(&[unit]);
-        let check =
-            |src: &History| plan::Plans::read(src, "Demo", &train, &gate, plan::Root::default());
+        let check = |src: &History| {
+            plan::Plans::read(src, "Demo", &train, &gate, plan::Root::default(), true)
+        };
         let mut files = Vec::new();
         for file in ["recipe.toml", "tests.toml"] {
             let text = format!("repo='Demo'\nunit='{unit}'\n[[step]]\nname='job'\nrun='test'");
@@ -414,6 +429,19 @@ fn areas_and_new_units_need_the_plans_of_published_main() {
         }
         assert!(check(&src).is_err());
         src.files.extend(files);
+        if unit == "new" {
+            assert!(check(&src).is_err());
+            for platforms in ["'linux-x86_64'", "'linux-x86_64','macos-arm64'"] {
+                let manifest = format!("name='new'\njob='Builds.'\nplatforms=[{platforms}]");
+                src.files.insert(
+                    ("m0".into(), "units/builder/plans/Demo/new/unit.toml".into()),
+                    manifest.clone(),
+                );
+                src.files
+                    .insert(("m2".into(), "units/new/unit.toml".into()), manifest);
+                assert_eq!(check(&src).is_ok(), platforms.contains("macos"));
+            }
+        }
         check(&src).unwrap();
         src.files.insert(
             ("m2".into(), format!("units/{unit}/tests.toml")),
@@ -424,11 +452,15 @@ fn areas_and_new_units_need_the_plans_of_published_main() {
             "m0".into(),
             format!("units/builder/plans/Demo/{unit}/tests.toml"),
         );
+        let text = src.files.get_mut(&key).unwrap();
+        text.push_str("\non=['nightly']");
+        let text = text.clone();
         src.files
-            .get_mut(&key)
-            .unwrap()
-            .push_str("\non=['nightly']");
-        assert!(check(&src).is_err());
+            .insert(("m2".into(), format!("units/{unit}/tests.toml")), text);
+        assert_eq!(
+            check(&src).err().unwrap().to_string(),
+            "partial reviewed plan"
+        );
     }
 }
 
@@ -446,4 +478,132 @@ fn release_trigger_is_checked_for_the_branch_and_the_merge_even_after_a_revert()
     src.branch.insert("h1".into(), paths(&["docs/cuts/a"]));
     src.merged.insert("m2".into(), paths(&["docs/other"]));
     assert!(rows.verify(&train, gate, &src).is_err());
+}
+
+#[test]
+fn reviewed_commands_and_packaging_must_use_the_reviewed_files() {
+    let (mut src, train) = history(&["units/new/file"]);
+    let gate = passes(&["new"]);
+    let check =
+        |src: &History| plan::Plans::read(src, "Demo", &train, &gate, plan::Root::default(), true);
+    for (file, text) in [
+        (
+            "unit.toml",
+            "name='new'\njob='Builds.'\nplatforms=['linux-x86_64','macos-arm64']",
+        ),
+        (
+            "recipe.toml",
+            "repo='Demo'\nunit='new'\n[[step]]\nname='compile'\ncwd='src'\nrun='sh ../pack.sh'",
+        ),
+        (
+            "tests.toml",
+            "repo='Demo'\nunit='new'\n[[step]]\nname='test'\nrun='test'",
+        ),
+    ] {
+        src.files.insert(
+            ("m0".into(), format!("units/builder/plans/Demo/new/{file}")),
+            text.into(),
+        );
+        src.files
+            .insert(("m1".into(), format!("units/new/{file}")), text.into());
+    }
+    let script = ("m1".into(), "units/new/pack.sh".into());
+    src.files.insert(script.clone(), "one".into());
+    assert_eq!(
+        check(&src).err().unwrap().to_string(),
+        "gate command names an unreviewed file"
+    );
+    src.files.insert(
+        ("m0".into(), "units/builder/plans/Demo/new/pack.sh".into()),
+        "one".into(),
+    );
+    check(&src).unwrap();
+    src.files.insert(script.clone(), "two".into());
+    assert!(check(&src).is_err());
+    src.files.insert(script, "one".into());
+    src.files.insert(
+        ("m1".into(), "units/new/scripts/extra".into()),
+        "extra".into(),
+    );
+    assert_eq!(
+        check(&src).err().unwrap().to_string(),
+        "unreviewed packaging file"
+    );
+}
+
+#[test]
+fn root_owners_and_step_names_must_work_with_both_build_recipes() {
+    let (mut src, train) = history(&["docs/change"]);
+    let gate = &passes(&["repository"])[..1];
+    let check = |src: &History| {
+        let root = policy().verify(&train, gate, src)?;
+        plan::Plans::read(src, "Demo", &train, gate, root, false)
+    };
+    let build = "repo='Demo'\nunit='repository'\n[[step]]\nname='compile'\nrun='make'";
+    let tests = build.replace("compile", "smoke");
+    for (at, name, text) in [
+        ("m0", "recipe.toml", build),
+        ("m1", "recipe.toml", build),
+        ("m1", "tests.toml", &tests),
+    ] {
+        src.files.insert((at.into(), name.into()), text.into());
+    }
+    check(&src).unwrap();
+    for (at, name) in [
+        ("m0", "recipe.toml"),
+        ("m1", "recipe.toml"),
+        ("m1", "tests.toml"),
+    ] {
+        let key = (at.into(), name.into());
+        let original = src.files[&key].clone();
+        src.files
+            .insert(key.clone(), original.replace("unit='repository'\n", ""));
+        assert!(check(&src).is_err());
+        if name == "recipe.toml" {
+            src.files.insert(key.clone(), tests.clone());
+            assert_eq!(
+                check(&src).err().unwrap().to_string(),
+                "repository build and test steps share a name"
+            );
+        }
+        src.files.insert(key, original);
+    }
+}
+
+#[test]
+fn an_existing_unit_can_omit_the_test_owner_and_only_the_judge_reserves_checks() {
+    use crate::receiver::train::work::Kind;
+    use serde_json::json;
+    let (mut src, train) = history(&["units/alpha/code"]);
+    let gate = passes(&["alpha"]);
+    let check = |src: &History, judged| {
+        let plans = plan::Plans::read(src, "Demo", &train, &gate, plan::Root::default(), judged)?;
+        plans.check(
+            &gate[0],
+            Kind::Build,
+            &json!({
+                "asked":{"request":{"body":{"full":true}}},
+                "steps":[{"name":"checks-own","status":"pass"},{"name":"pack","status":"pass"}]
+            }),
+            "m0",
+        )
+    };
+    let tests = "repo='Demo'\n[[step]]\nname='smoke'\nrun='test'";
+    let build = "repo='Demo'\nunit='alpha'\n[[step]]\nname='checks-own'\nrun='make'";
+    src.files.insert(
+        ("m0".into(), "units/alpha/recipe.toml".into()),
+        build.into(),
+    );
+    src.files
+        .insert(("m1".into(), "units/alpha/tests.toml".into()), tests.into());
+    check(&src, false).unwrap();
+    assert_eq!(
+        check(&src, true).unwrap_err().to_string(),
+        "reserved build step"
+    );
+    src.files.insert(
+        ("m0".into(), "units/alpha/recipe.toml".into()),
+        build.replace("unit='alpha'\n", ""),
+    );
+    assert!(check(&src, false).is_err());
 }
