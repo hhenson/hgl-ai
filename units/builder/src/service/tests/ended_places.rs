@@ -798,6 +798,8 @@ async fn artifacts_without_a_place_are_known_by_their_claim_before_they_are_subm
     site.handle(&end).await;
     site.look().await;
     assert_eq!(site.place(), stands("first", 0));
+    // The landing leaves EVT before the build ends, and what it told is kept.
+    site.memory.remove(&hgl_ai_kit::Place::new("EVT", 20));
     site.artifact(12).await;
     site.change(THIRD, |r| r["asked"] = asked.clone()).await;
     site.look().await;
@@ -827,5 +829,29 @@ async fn the_row_of_an_earlier_builder_holds_back_no_work_of_an_evt_that_was_mad
         }
         site.look().await;
         assert!(site.row().await["left"].is_string());
+    }
+}
+
+/// Nothing can tell of the artifacts any more, so no look waits for them again.
+#[tokio::test(start_paused = true)]
+async fn an_end_whose_landing_left_evt_with_no_artifacts_on_record_is_left() {
+    for listed in [false, true] {
+        let site = Ended::new().await;
+        site.build(FIRST, "pass", None, Some("first")).await;
+        let end = site.end("landed", 20).await;
+        if listed {
+            // No build or claim says of which landing it is.
+            site.artifact(12).await;
+            let row = json!({"repo":"demo","issue":12,"builds":[THIRD]});
+            site.h.doc_create(ROW, row).await.unwrap();
+        }
+        site.handle(&end).await;
+        site.look().await;
+        assert!(site.row().await["left"].is_null());
+        site.memory.remove(&hgl_ai_kit::Place::new("EVT", 20));
+        site.look().await;
+        assert_eq!(site.place(), stands("first", 0));
+        let row = site.row().await;
+        assert!(row["left"].is_string() && row["done"].is_null(), "{row}");
     }
 }

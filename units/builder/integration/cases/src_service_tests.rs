@@ -3,7 +3,10 @@
 async fn task_removal_waits_for_the_landed_artifact_and_survives_restart() {
     use std::{fs, path::Path};
     for task_first in [false, true] {
-        let (_memory, h) = hub();
+        let (memory, h) = hub();
+        for _ in 0..9 {
+            pass_place(&memory);
+        }
         let place = tempfile::tempdir().unwrap();
         let root = place.path().canonicalize().unwrap();
         let tree = root.join("tree");

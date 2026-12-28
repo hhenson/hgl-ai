@@ -77,6 +77,7 @@ pub(super) const EVT: &str = "evt.coordinator.decision";
 pub(super) const REMADE: &str = "EVT was made again after the end";
 /// Any document names the builder's bucket.
 const BUCKET: &str = "doc.builder.>";
+const LOST: &str = "a landing is no longer in EVT, and its artifacts are not on record";
 const UNDATED: &str = "an earlier builder recorded the end, without the event of it";
 
 /// When EVT was made. Places of the EVT of another time do not compare with its own.
@@ -1312,6 +1313,36 @@ impl Worker {
         Ok(None)
     }
 
+    /// Put the builds of each landing that `row` waits for in it, where they are known by now.
+    /// True: it is to be written. What tells whose builds they are can be gone at a later look.
+    async fn know_builds(&self, h: &dyn Hub, row: &mut Value) -> Result<bool> {
+        let mut found = Vec::new();
+        let mut knew = false;
+        if row["builds"].is_null()
+            && let Some((_, builds)) = self.landing_builds(h, row, &own_landing(row)).await?
+        {
+            found.push(json!(builds));
+            row["builds"] = json!(builds);
+            knew = true;
+        }
+        let mut earlier = row["earlier"].as_array().cloned().unwrap_or_default();
+        for l in &mut earlier {
+            if l["builds"].is_null()
+                && let Some((_, builds)) = self.landing_builds(h, row, l).await?
+            {
+                found.push(json!(builds));
+                l["builds"] = json!(builds);
+                knew = true;
+            }
+        }
+        if knew {
+            // They have their place now.
+            earlier.retain(|l| !l["seq"].is_null() || !found.contains(&l["builds"]));
+            row["earlier"] = earlier.into();
+        }
+        Ok(knew)
+    }
+
     /// The half of a task's row that the handled landing `m` gives, with its artifact `builds`.
     /// `None`: it is of an earlier EVT, in which no end is proven any more.
     pub(super) async fn landing_part(
@@ -1485,13 +1516,16 @@ impl Worker {
             return Ok(());
         }
         keep_date(&mut row);
-        let repo = field(&row.value, "repo")?;
         if row.value["ended"] != true {
             return Ok(());
         }
         let issue = row.value["issue"].as_u64().context("missing issue")?;
         let end = Ending::of(&row.value);
         let salvaged = row.value["salvaged"] == true;
+        if self.know_builds(h, &mut row.value).await? {
+            row.revision = h.doc_update(name, row.value.clone(), row.revision).await?;
+        }
+        let repo = field(&row.value, "repo")?;
         let mut builds = Vec::new();
         let own = own_landing(&row.value);
         let earlier = row.value["earlier"].as_array().into_iter().flatten();
@@ -1506,6 +1540,12 @@ impl Worker {
                 // Only a landing of today's EVT can still come.
                 if l["evt"] != json!(evt_made(h).await?) {
                     return self.leave_place(h, row, REMADE).await;
+                }
+                // Nor one that EVT has no more: only its half would tell of the artifacts.
+                let seq = l["seq"].as_u64().context("a landing without its place")?;
+                let place = hgl_ai_kit::Place::new(hgl_ai_kit::hub::EVENTS, seq);
+                if h.read_at(&place).await?.is_none() {
+                    return self.leave_place(h, row, LOST).await;
                 }
                 return Ok(());
             };

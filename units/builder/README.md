@@ -1414,6 +1414,7 @@ the log names the place, and it stays for the `tree-remove` override. That is so
 - the task was closed, and nothing shows that the closure is of this EVT;
 - the end was recorded by an earlier builder and not carried out;
 - EVT was made again after the end;
+- EVT no longer has the landing, and its artifacts are not on record;
 - the place stands in an opening that is not on record, and a build that had the place before
   the end has none on record either. The build is from before tree told openings, the builder
   stopped between tree's answer and the record, or the first build of the place was still being
