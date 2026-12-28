@@ -157,6 +157,11 @@ There the CLI prefers the user's keychain, which on a single-user Mac is the per
 - Each start of the CLI is under a Seatbelt profile that denies the users' keychains. The
   CLI then keeps the sign-in in `.credentials.json`, as the vendor documents for a keychain
   that rejects the write. If it does not, `login` fails and nobody is signed in.
+- The profile also denies the start of `/usr/bin/security`. For an account without a login
+  keychain that program opens a dialog and waits, so the CLI did not fall back
+  (hgl-ai#6561). `cap`'s profile does not deny that start yet (hgl-ai#6562).
+- `login` that fails adds the CLI's last line on stderr to its error, on Linux too, without
+  addresses, codes and what could be a credential.
 - In a sandbox already the CLI starts as it is, since profiles do not nest. `cap`'s denies
   the keychains. In one that allows them no CLI starts, and the command says so.
 - `cap` hides the login's `.credentials.json` from a run there, so the run goes by its
@@ -335,5 +340,9 @@ from the credentials that would override a login; a login is placed by its accou
   moved into its cwd's project for `--resume`.
 - On macOS (hgl-ai#5426) nothing has run against the real CLI yet: that its sign-in falls
   back to the file under the profile, that a running worker's CLI reads the file again after
-  a renewal, and that the sign-in of a run in `cap` is found.
+  a renewal, and that the sign-in of a run in `cap` is found. Open for hgl-ai#6561,
+  by hand on an account without a login keychain, under this profile: how long
+  `security add-generic-password` takes (wanted: under a second), whether `SecurityAgent`
+  starts, and whether the CLI then writes `.credentials.json`. The same under `cap`'s
+  profile goes with hgl-ai#6562.
 - `recipe.toml` and `tests.toml` have no settled format yet.
