@@ -527,6 +527,53 @@ async fn a_held_set_misses_no_lost_deletion() {
     assert_eq!(docs.keys().collect::<Vec<_>>(), ["doc.shelf.lost.b"]);
 }
 
+/// A held set keeps untouched documents when the last revision rolls off.
+#[tokio::test]
+async fn a_held_set_goes_on_after_its_last_revision_rolled_off() {
+    let f = Nats::start().await;
+    let hub = f.connect("shelf").await;
+    let held = hub.doc_hold("doc.shelf.roll.").await.unwrap();
+    let (still, busy) = ("doc.shelf.roll.a", "doc.shelf.roll.b");
+    hub.doc_create(still, json!(0)).await.unwrap();
+    let first = hub.doc_create(busy, json!(0)).await.unwrap();
+    let was = held.newest().await.unwrap();
+    let mut last = first;
+    for n in 1..=8 {
+        last = hub.doc_update(busy, json!(n), last).await.unwrap();
+    }
+    assert_eq!(hub.doc_get_at(busy, first).await.unwrap(), None);
+    let is = held.newest().await.unwrap();
+    assert_eq!((is.len(), &is[busy].value), (2, &json!(8)));
+    assert!(Arc::ptr_eq(&was[still], &is[still]));
+}
+
+/// Removing the last revision by hand can expose an older value.
+#[tokio::test]
+async fn a_held_set_reloads_after_its_last_revision_is_removed() {
+    let f = Nats::start().await;
+    let hub = f.connect("shelf").await;
+    let held = hub.doc_hold("doc.shelf.removed.").await.unwrap();
+    let (still, other, removed) = (
+        "doc.shelf.removed.a",
+        "doc.shelf.removed.b",
+        "doc.shelf.removed.c",
+    );
+    hub.doc_create(still, json!(0)).await.unwrap();
+    let other_rev = hub.doc_create(other, json!(0)).await.unwrap();
+    let first = hub.doc_create(removed, json!(0)).await.unwrap();
+    let last = hub.doc_update(removed, json!(1), first).await.unwrap();
+    let was = held.newest().await.unwrap();
+
+    let stream = f.hub.admin().get_stream("KV_doc_shelf").await.unwrap();
+    assert!(stream.delete_message(last.0).await.unwrap());
+    hub.doc_update(other, json!(2), other_rev).await.unwrap();
+
+    let is = held.newest().await.unwrap();
+    assert_eq!(is[removed].value, json!(0));
+    assert_eq!(is[other].value, json!(2));
+    assert!(!Arc::ptr_eq(&was[still], &is[still]));
+}
+
 /// A held set that had read past the snapshot from which its bucket was put back has what
 /// was written since, and nothing that the bucket lost. The hub gives such a bucket a new
 /// creation time, on which the set relies.
