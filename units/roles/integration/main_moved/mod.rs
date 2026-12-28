@@ -811,3 +811,60 @@ fn a_merged_pin_stays_while_the_submodule_s_directory_is_behind_it() {
         assert_eq!(f.rev("HEAD:dep"), Some(own));
     }
 }
+
+#[test]
+fn ready_refuses_a_merge_that_lost_the_tail_of_a_page() {
+    let f = Fixture::new();
+    let path = "docs/cheat-sheet.md";
+    let tail: String = (2..=440).map(|n| format!("Page line {n}\n")).collect();
+    let base = format!("Original title\n{tail}");
+    let branch_text = format!("Branch title\n{tail}");
+    let main_text = format!("Main title\n{tail}");
+    f.shared(&[(path, &base)]);
+    f.commit_files(&[(path, &branch_text)]);
+    let branch = f.head();
+    let main = f.land(&[(path, &main_text)]);
+    f.at(&["fetch", "-q", "origin", "main"]);
+    let cut = main_text.lines().take(159).collect::<Vec<_>>().join("\n") + "\n";
+    fs::write(f.src.join(path), cut).unwrap();
+    f.at(&["add", "--", path]);
+    let tree = f.at(&["write-tree"]);
+    let merge = f.at(&[
+        "commit-tree",
+        tree.trim(),
+        "-p",
+        &branch,
+        "-p",
+        &main,
+        "-m",
+        "merge main",
+    ]);
+    let merge = merge.trim();
+    f.at(&["reset", "--hard", merge]);
+    f.at(&["push", "-q", "origin", "q12-fix"]);
+
+    f.model(READY);
+    let refused = f.turn(&assign());
+    assert!(find(&refused, "req.builder.run").is_none(), "{refused}");
+    let why = refused["failure"]["why"].as_str().unwrap();
+    for expected in [path, "lost 281 lines", "first lost main line 160"] {
+        assert!(why.contains(expected), "{expected}: {why}");
+    }
+
+    let declaration = format!(
+        "Intentional merge deletion {merge} \"{path}\": Move the reference tables out of this page."
+    );
+    f.model(&format!("hgl-ai note send --kind ready --headline 'Shorten the reference page.' --body '{declaration}'"));
+    let mut again = assign();
+    again["turn_id"] = LATER.into();
+    let asked = f.turn(&again);
+    let build = find(&asked, "req.builder.run").expect("Ready build for the stated deletion");
+    let passed = f.turn(&f.ready_pass(&asked["handoff"], &build["body"]["id"]));
+    let ready = find(&passed, "evt.roles.ready").expect("Ready after the release pass");
+    assert!(
+        ready["body"]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&declaration)
+    );
+}

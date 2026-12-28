@@ -455,8 +455,7 @@ impl Checkout {
         if waits || j.items().len() != 1 || j.order()? != unsent.order {
             return None;
         }
-        let check = self.trees.check_ready(&self.dir, &self.file, head);
-        let checked = check.await;
+        let checked = self.check_ready_build(head, &unsent.said.text).await;
         let build = checked.and_then(|()| {
             let build = unsent.build.at(&self.trees, head);
             build.map_err(|e| e.to_string())
@@ -469,6 +468,14 @@ impl Checkout {
             }
         }
     }
+    async fn check_ready_build(&self, head: &str, author: &str) -> Result<(), String> {
+        self.trees.check_ready(&self.dir, &self.file, head).await?;
+        self.trees
+            .check_merge_loss(head, author)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     /// The request for the Ready `build` at `head`. The Ready comes in a later turn, which
     /// runs no model.
     fn ask_build(&self, j: &Job, head: &str, build: Value, said: note_send::Said) -> Result<Value> {
@@ -494,6 +501,10 @@ impl Checkout {
         if !beyond.map_err(|e| e.to_string())? {
             return Ok(None);
         }
+        self.trees
+            .check_merge_loss(head, "")
+            .await
+            .map_err(|e| e.to_string())?;
         let branch = self.file.branch.as_deref();
         let branch = branch.ok_or("the task has no branch")?;
         Ok(Some(note_send::pin_ready(j, branch, head)))
@@ -1012,8 +1023,18 @@ async fn run_held(
                 };
                 let (said, headline) = (here(work.ready), here(work.headline));
                 let (said, headline) = (said.as_deref(), headline.as_deref());
-                let ready = note_send::stamp_ready(j, &cause, branch, &start, said, headline);
-                result["messages"] = json!([ready]);
+                let checked = control
+                    .step(ck.trees.check_merge_loss(&start, said.unwrap_or_default()))
+                    .await;
+                match (control.ended(), checked) {
+                    (Some((why, ending)), _) => fail(j, &mut result, &why, Some(ending)),
+                    (None, Err(why)) => fail(j, &mut result, &why.to_string(), None),
+                    (None, Ok(())) => {
+                        let ready =
+                            note_send::stamp_ready(j, &cause, branch, &start, said, headline);
+                        result["messages"] = json!([ready]);
+                    }
+                }
             }
             (Ok(()), None) => fail(j, &mut result, "the task has no branch", None),
         }
@@ -1172,7 +1193,7 @@ async fn run_held(
             None
         }
         Some((choice, said)) if end["refusal"].is_null() => {
-            let check = ck.trees.check_ready(&ck.dir, &ck.file, head);
+            let check = ck.check_ready_build(head, &said.text);
             let checked = control.step(check).await;
             Some(checked.and_then(|()| {
                 let build = choice.at(&ck.trees, head);

@@ -203,7 +203,14 @@ pub const ASK_WORDS: Count = Count {
     least: 10,
     most: 2000,
 };
-const COUNTS: [&Count; 10] = [
+/// Unexpected main lines a merge may remove from one file at Ready.
+pub const MERGE_LOST_LINES: Count = Count {
+    name: "merge_lost_lines",
+    default: 20,
+    least: 0,
+    most: u64::MAX,
+};
+const COUNTS: [&Count; 11] = [
     &BUNDLE_LEAST,
     &BUNDLE_MOST,
     &COMMENT_BYTES,
@@ -214,6 +221,7 @@ const COUNTS: [&Count; 10] = [
     &TURN_GIB,
     &RECORD_BYTES,
     &ASK_WORDS,
+    &MERGE_LOST_LINES,
 ];
 
 /// Counts that a kept file of an earlier version may have. The coordinator acts on them now

@@ -508,6 +508,19 @@ impl TreeGit {
         self.git.run_env(cwd, args, &vars)
     }
 
+    pub(crate) fn raw_output<I, S>(&self, cwd: &Path, args: I) -> Result<std::process::Output>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let (args, vars) = self.args_env(cwd, args, &[])?;
+        let vars: Vec<_> = vars
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_os_str()))
+            .collect();
+        self.git.raw_output_env(cwd, args, &vars)
+    }
+
     /// [`Git::read_env`] in the checkout at `cwd`.
     pub(crate) fn read<I, S, T>(
         &self,

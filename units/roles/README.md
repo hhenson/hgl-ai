@@ -58,7 +58,7 @@ acts. A bad table is refused whole, the last good one stays in force, and
 the message of what a wait ended names the value. All are durations but
 `merge_main`, the two numbers of `bundle_*`, which triage's prompt shows,
 `comment_bytes` and `since_bytes`, which a prompt shows where it cuts, `run_poll_ms`,
-`git_busy_tries`, `diagnostic_bytes`, `turn_gib`, `clone_url`, `record_repos`, `record_bytes` and `ask_words`.
+`git_busy_tries`, `diagnostic_bytes`, `turn_gib`, `clone_url`, `record_repos`, `record_bytes`, `ask_words` and `merge_lost_lines`.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -319,6 +319,15 @@ says what is wanted. Each Ready states it anew. The journal keeps it with
 the author's text, by the head. `evt.roles.ready` has it in `headline` and
 below the first line of its text. A journal from before it gives a Ready
 without one.
+
+For merges from main in the task's history, Ready checks files changed by both
+sides and paths that Git reports as conflicted when it replays the merge. If a
+file loses more than `[roles] merge_lost_lines` main lines (default 20) beyond
+the branch's pre-merge deletions, the role refuses Ready. It reports the path,
+count, and first lost line on main. To confirm a deletion, put the line shown in
+the refusal in the Ready body with a reason:
+`Intentional merge deletion MERGE "PATH": REASON`. Use one line per file and
+merge. The statement goes to the reviewer with the Ready.
 
 The role reads `platforms` of `units/UNIT/unit.toml` as data and runs
 nothing of a recipe. `--platform` limits the list to one OS. Of what is
