@@ -273,8 +273,9 @@ A probe is compiled by the builder and run by the tester.
 Why, in the owner's words: "Testing and building, whilst related are not the same thing.
 We should split the responsibility." And of the tree: "this should cache its builds so as
 we iterate builds can use natural compiler caching of the build."
-What holds in each: no role builds or tests code itself, and all building goes through a
-builder (builder 1, roles 9). Ready follows a pass at that commit (roles 5). A gate's
+In v3 an implementor may also build and test its own change with Cargo in its turn
+(hgl-ai#6517). Only the builder and tester supply proof for Ready and landing.
+In both designs Ready follows a pass at that commit (roles 5). A gate's
 evidence is about one commit merged onto one `main`, and the same work is never done
 twice (builder 6). No agent can state a result (builder 7). A reviewer does not build,
 and its challenge code runs on top of the exact commit, for it alone, with no verdict
@@ -465,7 +466,7 @@ The plan to bring the code to `design/` is hgl-ai#999. 53 of its slices were ope
 | --- | --- | --- |
 | Only the forge adaptor writes to the forge (forge 9). | The adaptor is a command with no service. Policy code holds the forge interface: 61 read and 19 write methods, 158 uses in `gh` (page 1). | Kept. |
 | The role commits, pushes and publishes Ready (roles 5). | The agent does these itself, by commands (hgl-ai#497, open). | Kept, but for who states the pass, which is drawn again. |
-| No role builds or tests code itself (builder 1, roles 9). | An agent formats, lints and tests in its own turn, under a cap (`skill/SKILL.md`). | Drawn again in part: no role does either, the **builder** builds and the **tester** tests. |
+| No role builds or tests code itself (builder 1, roles 9). | An agent formats, lints and tests in its own turn, under a cap (`skill/SKILL.md`). | Only an implementor may build and test its change in its turn. The **builder** and **tester** still supply the proof. |
 | One shared picture, built by the state projector (hub 3 and 8). | The projector's name is reserved and no service builds the picture. Three crates write the shared state (page 1). | Kept. |
 | The routine flow runs by rule, with no model turn (coordinator 3). | The coordinator service runs. The controller seat, a model, still sends each review request and send-back and asks for each landing (the decision log of that day). | Kept. |
 | The watcher publishes stalls (coordinator 15). | Stalls are not events yet (hgl-ai#1019, open). | Kept. |
