@@ -16,8 +16,9 @@ pub(super) struct Found {
     pub prior: Option<Work>,
 }
 
-fn null(d: &Value, keys: &[&str]) -> bool {
-    keys.iter().all(|k| d[*k].is_null())
+/// Forge refuses an explicit null too.
+fn absent(d: &Value, keys: &[&str]) -> bool {
+    keys.iter().all(|k| d.get(*k).is_none())
 }
 
 fn same(a: &Value, b: &Value, keys: &[&str]) -> bool {
@@ -36,9 +37,9 @@ impl Want<'_> {
                 && d["head"] == t.head
                 && d["base_sha"] == t.main
                 && d["tree"] == self.tree
-                && (d["checkout_sha"].is_null() || d["checkout_sha"] == t.head)
+                && d.get("checkout_sha").is_none_or(|sha| *sha == t.head)
                 && platform(d) == self.platform
-                && null(d, &["superseded_by"])
+                && absent(d, &["without", "replaced", "superseded_by"])
                 && d["packed"].as_array().is_none_or(Vec::is_empty),
             "{} is no gate of this train's tip",
             string(&d["id"])
@@ -62,7 +63,7 @@ impl Want<'_> {
         ensure!(
             stamped.check().is_ok()
                 && stamped.from_seat().is_none()
-                && about["ask"].is_null()
+                && absent(about, &["ask"])
                 && job.get("host").is_none_or(|host| *host == d["host"]),
             "{id} was not built as its request asked"
         );
@@ -75,7 +76,7 @@ impl Want<'_> {
             if self.unit == REPOSITORY {
                 d["compared"] == t.main && d["test_plan"].is_array()
             } else {
-                null(d, &["compared", "test_plan"])
+                absent(d, &["compared", "test_plan"])
             },
             "{id} has the plan of another target"
         );
@@ -90,7 +91,7 @@ impl Want<'_> {
                 && d["tests"]["failed"] == 0
                 && d["builder"] == build["host"]
                 && d["test_plan"] == build["test_plan"]
-                && (self.unit == REPOSITORY || null(d, &["compared", "test_plan"])),
+                && (self.unit == REPOSITORY || absent(d, &["compared", "test_plan"])),
             "{} is no full release run of its build",
             string(&d["id"])
         );
@@ -131,6 +132,10 @@ impl Want<'_> {
             f.prior.is_some() || f.run.original["asked"]["event"]["id"] == built.env.id,
             "the reused tests had another build event"
         );
+        ensure!(
+            absent(&tested.body, &["test_plan"]),
+            "a verdict states no plan"
+        );
         // The shared judge leaves these to the documents.
         for (event, doc) in [(built, record), (tested, &f.run.record)] {
             self.check_tip(&event.body)?;
@@ -166,7 +171,7 @@ fn same_inputs(work: &Work, more: &[&str]) -> Result<()> {
     let (record, original) = (&work.record, &work.original);
     let stated = |k: &&str| !string(&record[*k]).is_empty();
     ensure!(
-        record["reused"].is_null()
+        absent(record, &["reused"])
             || (stated(&"fingerprint")
                 && more.iter().all(stated)
                 && same(
