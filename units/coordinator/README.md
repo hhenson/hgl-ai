@@ -1812,9 +1812,6 @@ ask, the operator dropped this head, or the review no longer holds. Its
 decision is marked `override` and names the request. If its outcome is not known
 after `step_tries`, the request has no answer yet, since the row can have it saved.
 The kit asks again, also after a restart, until the step is made or refused.
-A refusal is given once the saved request is taken back. A request that made a step
-or let a held one go on is done, also where a later step has replaced that one. It
-renews only the entry that had failed when it came.
 
 Against a step that binds, these do not stand: N, the repository cap, account
 limits and usage, a hold, an open question to the owner, `start_labels`, a

@@ -1941,10 +1941,7 @@ impl Handling<'_> {
         ] {
             let reviewing = slot == Slot::Review;
             let mut by = None;
-            // The operator's step ends an open send-back also under a hold, so
-            // its bind is settled first.
-            let ends = by_step && slot == Slot::Sendback && want.is_none();
-            if held && !ends {
+            if held {
                 if !reviewing || !j.row.routing.reviews_by_step(visit.as_ref()) {
                     continue;
                 }
@@ -2079,7 +2076,7 @@ impl Handling<'_> {
                     }
                 }
                 // It ends with the save of the step.
-                if ends {
+                if by_step && slot == Slot::Sendback && want.is_none() {
                     continue;
                 }
                 let supersedes = match &old {

@@ -872,18 +872,15 @@ async fn a_landing_is_not_asked_for_against_an_answer_that_stands() {
 }
 
 /// A failed pin update starts an implementor. Its bind is made void before the send-back
-/// ends, and one that won is finished first. A question to the owner holds neither back.
+/// ends, and one that won is finished first.
 #[tokio::test]
 async fn an_open_takeover_of_a_failed_pin_is_settled_before_the_next_ask() {
     use super::sendbacks::pin_ready;
-    for (by, won, held) in [
-        (By::Ready, false, false),
-        (By::Ready, true, false),
-        (By::Step, false, false),
-        (By::Step, true, false),
-        (By::Step, false, true),
-    ] {
-        let at = format!("{by:?} {won} {held}");
+    for (by, won) in [By::Ready, By::Step]
+        .into_iter()
+        .flat_map(|by| [(by, false), (by, true)])
+    {
+        let at = format!("{by:?} {won}");
         let (mut p, unit, ctx, m) = pin_ready(1).await;
         let _a = p.answer_requests(&unit).await;
         give(&ctx, &m).await;
@@ -906,9 +903,6 @@ async fn an_open_takeover_of_a_failed_pin_is_settled_before_the_next_ask() {
             (&json!(false), &json!(true))
         );
         assert_eq!(binds(&p).len(), 1, "{at}");
-        if held {
-            crate::question::ask(&p, "q-0123abcd", Some("demo#12")).await;
-        }
 
         let mut again = pin_updater_ready(50, HEAD, Some(40));
         again.env.id = "ready-again".into();
@@ -941,135 +935,4 @@ async fn an_open_takeover_of_a_failed_pin_is_settled_before_the_next_ask() {
         assert!(!kept, "{at} {}", pool["reservations"]);
         keeps_contracts(&mut p, &unit);
     }
-}
-
-/// The step of an operator's request whose save was cut, and the request itself.
-async fn cut_word(once: &HostFile, p: &Player, ctx: &Ctx) -> Message {
-    let word = wants("ov-1", 40, HEAD);
-    p.hub.cut("doc.coordinator.pool", 1);
-    assert_eq!(said(&once.start(lands()), ctx, &word).await, None);
-    let land = standing(ctx).await["routing"]["land"].clone();
-    assert_eq!(land["wanted"]["request"], json!("ov-1"));
-    word
-}
-async fn said(d: &Dispatch, ctx: &Ctx, m: &Message) -> Option<WayOutcome> {
-    let ov: Override = serde_json::from_value(m.body.clone()).unwrap();
-    d.way_or_later(ctx, m, &ov).await
-}
-
-/// The coordinator starts again with the repository followed. The refusal is final, so the
-/// saved word goes with it, or the refusal waits.
-#[tokio::test]
-async fn a_refused_word_lands_nothing_once_the_repository_is_served_again() {
-    let once = HostFile::new("gate-followed");
-    once.set("step_tries = 1");
-    let (p, _, ctx, _a) = gate_failed().await;
-    let word = cut_word(&once, &p, &ctx).await;
-    let follows = || Dispatch {
-        landing: serde_json::from_value(json!({"github":{"gate":{"demo":{"followed":true}}},
-            "landing":{"overriders":[]}}))
-        .unwrap(),
-        ..once.start(lands())
-    };
-    // The word cannot be taken back, so there is no answer.
-    p.hub.cut("doc.coordinator.pool", 0);
-    assert_eq!(said(&follows(), &ctx, &word).await, None);
-
-    // This time through the kit, which records the answer.
-    let now = ctx.hub.clock().now();
-    let service = Service::new("coordinator", "v1", ctx.hub.clone());
-    let running = follows().start(service.boot(now, None).started(now));
-    let mut running = running.await.unwrap();
-    p.hub.inject(&word.env.kind, word.encode());
-    running.wait(|s| s.answered.contains(&word.env.id)).await;
-    running.stop().await.unwrap();
-    let records = all(&p, "evt.coordinator.override");
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].body["outcome"], "refused");
-
-    for seq in [51, 52] {
-        give(&ctx, &changed(seq)).await;
-    }
-    assert_eq!(asked(&p).len(), 1);
-    assert_eq!(all(&p, "note.sendback").len(), 1);
-}
-
-/// The step that a word made has its answer, and a Ready has made the next one. The word is
-/// done all the same, and makes no step again.
-#[tokio::test]
-async fn a_word_that_acted_is_done_though_another_step_has_replaced_its_own() {
-    for fails_again in [false, true] {
-        let once = HostFile::new(&format!("gate-applied-{fails_again}"));
-        once.set("step_tries = 1");
-        let (mut p, unit, ctx, _a) = gate_failed().await;
-        let word = cut_word(&once, &p, &ctx).await;
-        give(&ctx, &changed(43)).await;
-        assert_eq!(asked(&p).len(), 2);
-        let fail = async |seq| {
-            let failed = re(&p, refusal(seq, "build_failed", "BLOCKED", false));
-            queue(&p, None).await;
-            give(&ctx, &failed).await;
-        };
-        fail(52).await;
-        give(&ctx, &By::ready(ready(60, HEAD, Some(40)))).await;
-        assert_eq!(asked(&p).len(), 3);
-        if fails_again {
-            fail(62).await;
-        }
-        for _ in 0..2 {
-            let done = said(&lands(), &ctx, &word).await;
-            assert!(matches!(done, Some(WayOutcome::Done(_))), "{done:?}");
-        }
-        give(&ctx, &changed(63)).await;
-        assert_eq!(asked(&p).len(), 3, "{fails_again}");
-        keeps_contracts(&mut p, &unit);
-    }
-}
-
-/// The word was of the entry that had failed. Another one fails before it is taken up.
-#[tokio::test]
-async fn a_word_says_nothing_of_an_entry_that_failed_after_it() {
-    let once = HostFile::new("gate-other-entry");
-    once.set("step_tries = 1");
-    let (mut p, unit, ctx, _a) = gate_failed().await;
-    let word = cut_word(&once, &p, &ctx).await;
-    let failed = refusal(52, "build_failed", "BLOCKED", false);
-    for m in [names(failed, "console-ask"), changed(53)] {
-        give(&ctx, &m).await;
-    }
-    assert_eq!(asked(&p).len(), 1);
-    let why = take(&ctx, &word).await.unwrap_err();
-    assert!(why.contains("stands in the way"), "{why}");
-    give(&ctx, &changed(54)).await;
-    assert_eq!(asked(&p).len(), 1);
-    keeps_contracts(&mut p, &unit);
-}
-
-/// A question holds a step whose first ask has no answer. The operator's request lets that one
-/// go on, and it is done though the pass is gone.
-#[tokio::test]
-async fn a_word_that_let_a_held_step_go_on_is_done() {
-    let once = HostFile::new("gate-held-step");
-    once.set("step_tries = 1");
-    let (mut p, unit, ctx, _) = unanswered().await;
-    crate::question::ask(&p, "q-0123abcd", Some("demo#12")).await;
-    give(&ctx, &changed(43)).await;
-    assert_eq!(asked(&p).len(), 1);
-    let _a = p.answer_requests(&unit).await;
-    let word = wants("ov-1", 34, HEAD);
-    p.hub.cut("doc.coordinator.pool", 1);
-    assert_eq!(said(&once.start(lands()), &ctx, &word).await, None);
-    assert_eq!(asked(&p).len(), 1);
-
-    // The ask keeps its id, so the hub stores no second one.
-    for seq in [44, 45] {
-        give(&ctx, &changed(seq)).await;
-        let land = standing(&ctx).await["routing"]["land"].clone();
-        assert_eq!(land["state"], "Queued");
-    }
-    assert!(standing(&ctx).await["routing"]["pass"].is_null());
-    let done = said(&lands(), &ctx, &word).await;
-    assert!(matches!(done, Some(WayOutcome::Done(_))), "{done:?}");
-    assert_eq!(asked(&p).len(), 1);
-    keeps_contracts(&mut p, &unit);
 }

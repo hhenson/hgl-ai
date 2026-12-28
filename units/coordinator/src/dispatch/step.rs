@@ -51,7 +51,7 @@ fn with_void(why: String, voided: Option<&str>, limit: usize) -> String {
 }
 
 /// The kit's durable answer is already formatted for the operator.
-pub(super) async fn recorded(hub: &dyn Hub, request: &str) -> Result<Option<WayOutcome>> {
+async fn recorded(hub: &dyn Hub, request: &str) -> Result<Option<WayOutcome>> {
     let key = format!("doc.coordinator.override.{request}");
     let Some(doc) = hub.doc_get(&key).await? else {
         return Ok(None);
@@ -330,11 +330,7 @@ impl Handling<'_> {
             Err(why) => return Some(WayOutcome::Refused(why)),
         };
         // An end starts and lands nothing, so it is taken for any repository.
-        // An earlier try can have saved a landing, which has to be read first.
-        if let Some(why) = self.not_served(&ask.task)
-            && !ask.closes
-            && ask.land.is_none()
-        {
+        if let Some(why) = self.not_served(&ask.task).filter(|_| !ask.closes) {
             return Some(WayOutcome::Refused(why));
         }
         let tuning = self.tuning.get();
@@ -465,33 +461,27 @@ impl Handling<'_> {
         let load =
             async || Journal::load(hub, &self.reading, task, None, tuning.history_reads).await;
         let (mut j, rev) = load().await?;
-        let served = self.not_served(task);
         let Some(rev) = rev else {
-            return refused(served.unwrap_or("the coordinator has no such task".into()));
+            return refused("the coordinator has no such task".into());
         };
+        // An earlier try made the step, and the change went on since.
         let on = |now: &crate::review::Visit| (now.pr, &now.head) == (*pr, head);
-        let now = match (served, j.row.review.visit()) {
-            (Some(why), _) => Err(why),
-            _ if j.row.work.ended => Err("the task is over".into()),
-            (None, None) => Err("it has no open pull request with a known head".into()),
-            (None, Some(now)) if !on(&now) => Err(format!(
+        let still = !j.row.work.ended && j.row.review.visit().as_ref().is_some_and(on);
+        if !still && j.row.routing.landed_by(request) {
+            return Ok(Ok(Vec::new()));
+        }
+        if j.row.work.ended {
+            return refused("the task is over".into());
+        }
+        let Some(now) = j.row.review.visit() else {
+            return refused("it has no open pull request with a known head".into());
+        };
+        if (now.pr, &now.head) != (*pr, head) {
+            return refused(format!(
                 "the change has moved: it is #{} at {} now",
                 now.pr, now.head
-            )),
-            (None, Some(now)) => Ok(now),
-        };
-        let now = match now {
-            Ok(now) => now,
-            // An earlier try made the step, and things went on since.
-            Err(_) if j.row.routing.landed_by(request) => return Ok(Ok(Vec::new())),
-            Err(why) => {
-                // No later event may land by a word that is refused.
-                if j.row.routing.forget(request) {
-                    j.save(hub, Some(rev)).await?;
-                }
-                return refused(why);
-            }
-        };
+            ));
+        }
         let waits = crate::question::aside(&j.row.asks_owner(hub, &self.reading).await?);
         if !j.row.routing.lands_by(request) {
             let mut asked = asked_by(request, ask, tuning.step_reason_bytes);
