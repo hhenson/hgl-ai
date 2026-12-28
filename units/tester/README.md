@@ -784,7 +784,9 @@ program was built with (hgl-ai#4083) and reads no contract directory. A
 `resources`, `sdk` and [`scratch`](#the-place-of-the-scratch) are optional. `artifact_wait_seconds` (1 to 3600,
 default 300) is how long the builder may take to answer one read of an
 artifact or a recipe, and `artifact_tries` (1 to 100, default 3) how often
-one read is asked for before the run ends without a result. While the hub
+one read is asked for, each time with a new ID, before the run ends without a
+result. No answer in that time and a refusal of any kind count alike, and the
+run tells the last reason. While the hub
 is full or away a read waits for it. `progress_wait_seconds` (0 to 600, default 5) is
 how long an ended run waits for its last progress events.
 `step_artifacts_mib` (0 to 1048576, default 256, 0 for no limit) is what the
