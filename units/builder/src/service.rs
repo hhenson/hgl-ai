@@ -645,18 +645,24 @@ impl Worker {
             return;
         }
         let mut told = false;
+        // An attempt reached its limit, and its writer still has the tree. Another one
+        // would only wait for that writer.
+        let mut expired = false;
         loop {
-            let unproven = match self.release_owned(h, id).await {
-                Ok(Outcome::Freed | Outcome::Lent) => return,
-                Ok(Outcome::Kept) => {
-                    tracing::warn!(%id, "a command may still write in the tree of a lost build");
-                    true
-                }
-                Err(e) => {
-                    tracing::error!(%id,%e,"cannot give back the tree of a lost build");
-                    false
-                }
-            };
+            expired &= self.slots.writing(id);
+            let unproven = expired
+                || match self.release_owned(h, id).await {
+                    Ok(Outcome::Freed | Outcome::Lent) => return,
+                    Ok(Outcome::Kept) => {
+                        tracing::warn!(%id, "a command may still write in the tree of a lost build");
+                        true
+                    }
+                    Err(e) => {
+                        tracing::error!(%id,%e,"cannot give back the tree of a lost build");
+                        expired = self.slots.writing(id);
+                        expired
+                    }
+                };
             if !told {
                 match self.wake_successor(h).await {
                     Ok(()) => told = true,
@@ -668,11 +674,12 @@ impl Worker {
             if told && self.lane.exec.superseded() {
                 return;
             }
-            // Such a command may never end. A stop does not wait for it: the next start
-            // here finds the tree.
+            // Such a command or writer may never end. A stop does not wait for it: the next
+            // start here finds the tree. The writer keeps its hold and the build's file.
             let may_stop = unproven && told;
             tokio::select! {
                 () = cancelled(&self.shutdown), if may_stop => return,
+                () = self.slots.writer_done(id), if expired => {}
                 () = self.kept_pause(h) => {}
             }
         }

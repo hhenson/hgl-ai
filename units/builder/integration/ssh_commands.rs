@@ -983,6 +983,7 @@ async fn a_restarted_builder_frees_a_kept_checkout_when_its_retry_is_due() {
 /// hgl-ai#3028, item 2: the new owner has the same remote root, and so the same tree.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_displaced_builder_leaves_its_checkout_to_the_new_owner_of_the_root() {
+    use futures::StreamExt as _;
     // Write directly to stderr so the release log names the handoff wait
     // the test reached if it is cut off before libtest reports a result.
     let checkpoint = |event: &str| {
@@ -1006,12 +1007,42 @@ async fn a_displaced_builder_leaves_its_checkout_to_the_new_owner_of_the_root() 
     let name = format!("doc.builder.build.{ID}");
     hub.doc_create(&name, record).await.unwrap();
     let worker = Worker::new(lane);
+    // Without a TEST slot the build would stay queued and never ask tree (hgl-ai#6137).
+    let rules = player.connect("rules");
+    let slots = json!({"builder":{"test_slots":{"host-a":{"demo":1}}}});
+    rules.doc_create("doc.rules.rules", slots).await.unwrap();
+    worker.follow_resources(hub.clone()).await.abort();
     checkpoint("starting the worker");
-    let ownership = worker.start(hub.clone()).await.unwrap();
+    let mut ownership = worker.start(hub.clone()).await.unwrap();
     // It opens once tree has the request for the checkout.
     checkpoint("waiting for tree to open the checkout response FIFO");
-    let open = move || fs::File::options().write(true).open(reply).unwrap();
-    let asked = tokio::task::spawn_blocking(open).await.unwrap();
+    let fifo = reply.clone();
+    let open = move || fs::File::options().write(true).open(fifo).unwrap();
+    let mut open = tokio::task::spawn_blocking(open);
+    // Nothing else runs here, so a build that waits or has ended never gets to tree.
+    let mut rows = hub.doc_watch(&name).await.unwrap();
+    let stuck = async {
+        loop {
+            let row = rows.next().await.unwrap().unwrap().value;
+            let status = row["status"].as_str().unwrap();
+            if !matches!(status, "queued" | "running") || row["reason"].is_string() {
+                return row;
+            }
+        }
+    };
+    let asked = tokio::select! {
+        asked = &mut open => Ok(asked.unwrap()),
+        ended = &mut ownership => Err(format!("the worker ended: {ended:?}")),
+        row = stuck => Err(format!("the build does not ask tree: {row}")),
+    };
+    let asked = asked.unwrap_or_else(|why| {
+        // The runtime ends only after the open, which waits for a reader. A later request
+        // gets a plain file.
+        let _reader = fs::File::options().read(true).write(true).open(&reply);
+        fs::remove_file(&reply).unwrap();
+        fs::write(&reply, "{}").unwrap();
+        panic!("{why}")
+    });
     checkpoint("checkout response FIFO opened");
     assert!(!exec.superseded());
 

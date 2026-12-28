@@ -2135,6 +2135,87 @@ async fn a_stop_does_not_wait_for_a_command_that_may_never_end() {
     ownership.abort();
 }
 
+/// hgl-ai#6013: the cleanup of a lost build reaches its limit, and its writer goes on. The
+/// tree is freed once, whether a stop comes first or the writer ends.
+#[tokio::test(start_paused = true)]
+async fn an_expired_cleanup_of_a_lost_build_holds_up_no_stop() {
+    for stop in [true, false] {
+        let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+        site.list_build();
+        let make = site.hold_make().await;
+        let (entered, freeing) = oneshot::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        *site.script.free.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered.send(());
+            let _ = wait.recv();
+        }));
+        let wake = owner::late_doc("host-a");
+        let mut told = site.h.doc_watch(&wake).await.unwrap();
+        let worker = &site.worker;
+        worker.fence();
+        drop(make);
+        freeing.await.unwrap();
+        site.clock.advance(chrono::Duration::minutes(15));
+        // The successor hears of it only after the limit.
+        told.next().await.unwrap().unwrap();
+        assert!(worker.drained().now_or_never().is_none());
+        if stop {
+            worker.quiesce();
+            worker.drained().await;
+            assert!(worker.slots.writing(FIRST));
+            let next = crate::live::Live::new(&worker.lane.cfg.root);
+            assert!(!next.take(FIRST).unwrap());
+            drop(go);
+            worker.slots.writer_done(FIRST).await;
+        } else {
+            // It goes on at the writer's end, without the next try being due.
+            site.script.tree.lock().unwrap().list = Some(json!([]));
+            drop(go);
+            worker.drained().await;
+            assert!(worker.reserved.lock().unwrap().is_empty());
+        }
+        let events = site.script.tree.lock().unwrap().events.clone();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["user"]["build"], FIRST);
+    }
+}
+
+/// hgl-ai#6013: one sweep has freed the checkout and still writes the record when another
+/// one starts, which then fails.
+#[tokio::test(start_paused = true)]
+async fn a_failed_sweep_beside_one_that_freed_the_checkout_leaves_no_live_file() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.list_build();
+    let mut row = site.ask(FIRST);
+    row["status"] = "not-run".into();
+    row["taking_tree"] = true.into();
+    site.h.doc_create(&key(FIRST), row.clone()).await.unwrap();
+    let worker = &site.worker;
+    assert!(worker.live.take(FIRST).unwrap());
+    worker.kept.add(&row);
+    let place = owner::place(&row);
+
+    let update = site.memory.gate(&format!("put:{}", key(FIRST)));
+    let mut first = Box::pin(worker.free_kept(site.h.as_ref(), Some(&place)));
+    tokio::select! {
+        () = update.reached() => {}
+        () = &mut first => panic!("the sweep wrote no record"),
+    }
+    let writer = worker.slots.releasing(FIRST).await.unwrap();
+    let recovery = worker.live.recovery(FIRST).unwrap();
+    update.open();
+    first.await;
+    let file = worker.lane.cfg.root.join("live").join(FIRST);
+    assert!(worker.kept.has(FIRST) && file.exists());
+    // The second one ends without a result, so the next has to let the build go.
+    drop(recovery);
+    drop(writer);
+    site.script.tree.lock().unwrap().list = Some(json!([]));
+    worker.free_kept(site.h.as_ref(), Some(&place)).await;
+    assert!(!worker.kept.has(FIRST) && !file.exists());
+    assert!(site.saved(FIRST).await["taking_tree"].is_null());
+}
+
 /// hgl-ai#4390: from the drain to the build that waited for its end.
 #[tokio::test(start_paused = true)]
 async fn a_build_that_waits_on_a_drained_builder_runs_after_a_resume() {
