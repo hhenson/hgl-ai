@@ -168,9 +168,12 @@ neither `request-claim` nor `request-host`.
 
 Each read-only name has room for sixteen concurrent deliveries, from routing through
 acknowledgement. They may finish out of order. A full set of artifact reads leaves room
-for log reads, health and requests that write. Excess deliveries of that name return
-to the hub for retry after `Service::retry`. A graceful stop waits for admitted reads.
-Handlers share the service task, so move blocking work off the async thread.
+for log reads, health and requests that write. The service returns excess deliveries
+to the hub for retry after `Service::retry`, with a minimum delay of one second. Up to sixteen
+returns can await confirmation before the service pauses request intake. A graceful
+stop or delivery error stops intake and drains admitted work, including a write
+already in progress. Handlers share the service task, so move blocking work off the
+async thread.
 
 Every other request keeps its documents, so name only one that writes nothing.
 For either kind of request, returning `Ok(false)` from `Unit::answer_or_later` gives
