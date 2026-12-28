@@ -605,6 +605,8 @@ mod tests {
     #[derive(Clone, Copy)]
     enum Play {
         Bytes,
+        /// The bytes, of a file that nobody may execute.
+        Plain,
         /// No answer reaches the hub, and the agent's wait ends.
         Lost,
         /// This refusal replaces the answer before the agent reads it.
@@ -652,7 +654,11 @@ mod tests {
                 let left = SIZE - from.parse::<usize>().unwrap();
                 let data =
                     base64::engine::general_purpose::STANDARD.encode(vec![7; left.min(65536)]);
-                let part = json!({"size":SIZE,"mode":0o755,"data":data});
+                let mode = match play {
+                    Play::Plain => 0o644,
+                    _ => 0o755,
+                };
+                let part = json!({"size":SIZE,"mode":mode,"data":data});
                 let reply = Reply::value(part).body(&m.env.id);
                 builder.answer(m, reply).await.unwrap();
                 if let Play::Refused(why) = play {
@@ -692,8 +698,13 @@ mod tests {
         asked.iter().map(range).collect()
     }
     fn check_whole(fetched: &Fetched) {
+        use std::os::unix::fs::PermissionsExt;
         let want = vec![7u8; SIZE];
-        let staged = std::fs::read(fetched.stage.path().join("program")).unwrap();
+        let program = fetched.stage.path().join("program");
+        // Nobody runs it from the stage. The helper makes its own copy executable.
+        let mode = program.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let staged = std::fs::read(program).unwrap();
         assert!(staged == want, "{} bytes", staged.len());
         let hash = fetched.hash.as_ref().unwrap();
         assert_eq!(*hash, hex::encode(Sha256::digest(&want)));
@@ -743,6 +754,19 @@ mod tests {
             assert_eq!(passing(&e), again);
             let want = [RANGES[0], RANGES[1], RANGES[1], RANGES[1]];
             assert_eq!(ranges(&fetched.asked, &[1, 2, 3]), want);
+            assert_eq!(std::fs::read_dir(fetched.stage.path()).unwrap().count(), 0);
+        }
+    }
+    /// hgl-ai#6617: an answer to a later try is checked as the first one is.
+    #[tokio::test(start_paused = true)]
+    async fn a_piece_of_a_file_that_is_not_executable_ends_the_fetch() {
+        for first in [Play::Lost, Play::Refused("gone")] {
+            let fetched = fetch(&[Play::Bytes, first, Play::Plain]).await;
+            let e = fetched.hash.unwrap_err();
+            assert_eq!(e.to_string(), "invalid artifact");
+            assert!(!passing(&e));
+            let want = [RANGES[0], RANGES[1], RANGES[1]];
+            assert_eq!(ranges(&fetched.asked, &[1, 2]), want);
             assert_eq!(std::fs::read_dir(fetched.stage.path()).unwrap().count(), 0);
         }
     }
