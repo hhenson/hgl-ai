@@ -110,19 +110,20 @@ impl Tail {
 }
 
 /// Where `line` has one of `codes` or a part of one, however short: a pasted code is
-/// `code#state`, or the address that holds both, and the CLI may name either.
+/// `code#state`, or the address that holds both, and the CLI may name either. A place is
+/// given once, with the longest that starts there, so there are no more than characters.
 fn places(line: &str, codes: &[String]) -> Vec<Range<usize>> {
-    let parts: Vec<&str> = codes
+    let mut parts: Vec<&str> = codes
         .iter()
         .flat_map(|code| std::iter::once(code.as_str()).chain(code.split(['#', '?', '&', '='])))
         .filter(|part| !part.is_empty())
         .collect();
+    parts.sort_unstable_by_key(|part| (std::cmp::Reverse(part.len()), *part));
+    parts.dedup();
     line.char_indices()
-        .flat_map(|(at, _)| {
-            let here = parts
-                .iter()
-                .filter(move |part| line[at..].starts_with(**part));
-            here.map(move |part| at..at + part.len())
+        .filter_map(|(at, _)| {
+            let longest = parts.iter().find(|part| line[at..].starts_with(**part))?;
+            Some(at..at + longest.len())
         })
         .collect()
 }
@@ -501,6 +502,14 @@ mod tests {
         ] {
             assert_eq!(last_line(said, &[code]).unwrap(), want);
         }
+    }
+
+    #[test]
+    fn a_place_of_a_code_is_given_once_and_with_the_longest_part() {
+        let many = ["a#".repeat(2_000)];
+        assert_eq!(places(&"a".repeat(1_000), &many).len(), 1_000);
+        let codes = ["ab#abc#bcd".to_owned()];
+        assert_eq!(places("xabcd", &codes), [1..4, 2..5]);
     }
 
     /// The kit's rule finds a credential by its name, also a short one.
