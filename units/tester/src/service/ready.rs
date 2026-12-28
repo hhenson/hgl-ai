@@ -77,6 +77,14 @@ impl Worker {
         Ok(self.ready_taken(h, r).await?.as_deref() == Some(FENCED))
     }
 
+    /// Date the run `r` that a request makes, if it is a placed Ready.
+    pub(super) async fn date_ready(&self, h: &dyn Hub, r: &mut Value) -> Result<()> {
+        if self.placement(h, r).await?.is_some() {
+            closing::date(h, r).await?;
+        }
+        Ok(())
+    }
+
     /// `again` and `fresh` make no run of a build that is to be made elsewhere.
     pub(super) async fn check_repeat(&self, h: &dyn Hub, r: &Value) -> Result<()> {
         ensure!(r["ready_rebuild"] != true, FENCED);
