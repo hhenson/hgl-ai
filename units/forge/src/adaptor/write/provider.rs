@@ -722,16 +722,7 @@ impl Target<'_> {
                 "the forge put the write off (HTTP {status})"
             ))),
             // As for a new pull request: these alone are proof that nothing was written.
-            status @ (400..=407
-            | 409..=415
-            | 417
-            | 422..=424
-            | 426
-            | 428
-            | 431
-            | 451
-            | 501
-            | 505) => {
+            status if http::unwritten(status) => {
                 let mut why = format!("the forge refused the write (HTTP {status})");
                 if matches!(self.asked.op, Op::Close { .. }) && plan.method == Method::Patch {
                     let waits = match status {

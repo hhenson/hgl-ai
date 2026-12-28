@@ -1433,7 +1433,7 @@ async fn another_landing_close_does_not_confirm_a_failed_settlement() {
     ready_extras(&rig, "Also settles #41").await;
     rig.forge(|f| {
         f.plain = 3;
-        f.write_answers = vec![Some(403)];
+        f.write_answers = vec![Some(502)];
     });
     rig.hear(event(Some(12))).await;
     // Another landing has #41 as its own task: it closes it and leaves no comment there.
@@ -1447,7 +1447,7 @@ async fn another_landing_close_does_not_confirm_a_failed_settlement() {
         turn.ended("another", true).await;
         claimed
     };
-    // The close that was refused could still arrive, for all that the other knows.
+    // The gateway's answer proves nothing: the close can still arrive.
     assert!(another().await.unwrap_err().contains("can still arrive"));
     rig.clock.advance(chrono::Duration::seconds(120));
     assert_eq!(another().await, Ok(true));
@@ -1565,17 +1565,41 @@ async fn no_other_claims_an_issue_while_a_close_can_still_arrive() {
     let third = turn().await;
     assert_eq!(third.claim(writer, "c", None).await, Ok(true));
     third.ended("c", false).await;
-    // An answer to its next try says nothing of the first.
-    wait(30);
-    assert_eq!(third.claim(writer, "c", None).await, Ok(true));
-    third.ended("c", true).await;
     drop(third);
-    assert!(refused(claim("d").await));
-    wait(90);
+    // It does not send a second one either, but it knows its close once that shows.
+    wait(119);
+    assert!(refused(claim("c").await));
+    rig.forge(|f| {
+        let close = json!({"id":900,"type":"close","user":{"id":writer}});
+        f.extra_timeline.insert(41, json!([close]));
+    });
+    assert_eq!(claim("c").await, Ok(false));
+    wait(1);
     let fourth = turn().await;
     assert_eq!(fourth.claim(writer, "d", None).await, Ok(true));
     // With an answer to all that it sent nobody waits.
     fourth.ended("d", true).await;
     drop(fourth);
     assert_eq!(claim("e").await, Ok(true));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_close_that_can_still_arrive_is_not_sent_again() {
+    // The gateway's answer proves nothing, the forge's refusal does.
+    for (status, waits) in [(502, 4), (403, 1)] {
+        let rig = Rig::bound().await;
+        rig.forge(|f| {
+            f.plain = 2;
+            f.write_answers = vec![Some(status)];
+        });
+        rig.hear(event(Some(12))).await;
+        for _ in 0..waits {
+            assert_eq!(rig.written(), [COMMENT, PULL, ISSUE], "{status}");
+            assert_eq!(rig.states(), ["closed", "open"], "{status}");
+            rig.later().await;
+        }
+        assert_eq!(rig.written(), [COMMENT, PULL, ISSUE, ISSUE], "{status}");
+        assert_eq!(rig.states(), ["closed", "closed"], "{status}");
+        assert_eq!(rig.trouble(), QUIET, "{status}");
+    }
 }

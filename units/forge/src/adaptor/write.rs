@@ -577,7 +577,8 @@ async fn attempt(
         let sent_at = clock.now();
         let sending = target.send(&plan).await;
         if let Some(turn) = turn {
-            let done = matches!(sending, Ok(Sending::Made(_)));
+            // An error says that nothing was written.
+            let done = !matches!(sending, Ok(Sending::Lost));
             turn.ended(&saved.name, done).await;
         }
         let answer = match sending {

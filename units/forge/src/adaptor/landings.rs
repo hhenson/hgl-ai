@@ -6,7 +6,7 @@
 //! nothing is closed again, so what a person opens later stays open.
 use super::{
     ForgejoForge, Ingress,
-    closes::Closes,
+    closes::{Closes, Turn},
     due::{Due, Job, Trouble},
     figures::Source,
     missed::Missed,
@@ -15,7 +15,7 @@ use super::{
 use crate::{
     MAX_JSON,
     fact::{digest, exact_commit},
-    http::{Method, Request},
+    http::{Method, Request, unwritten},
     sha_at,
 };
 use hgl_ai_kit::{Check, Handled, Hub, Message, Place, Time};
@@ -754,13 +754,7 @@ async fn close_task(
         if !named.map_err(|_| "the issue's record of the pull request could not be read")? {
             return Ok(Task::Left);
         }
-        let by = landed.key();
-        // Else this landing closed it, and somebody opened it again.
-        if turn.claim(writer, &by, None).await? {
-            let shut = shut(repo, &path, &format!("issue #{issue}"), held).await;
-            turn.ended(&by, shut.is_ok()).await;
-            shut?;
-        }
+        shut_issue(&turn, repo, writer, landed, issue, held).await?;
     }
     Ok(Task::Closed)
 }
@@ -816,13 +810,7 @@ async fn settle_extra(
         held.as_deref_mut(),
     )
     .await?;
-    // Else this landing closed it, and somebody opened it again.
-    let by = landed.key();
-    if turn.claim(writer, &by, None).await? {
-        let shut = shut(repo, &path, &format!("issue #{issue}"), held).await;
-        turn.ended(&by, shut.is_ok()).await;
-        shut?;
-    }
+    shut_issue(&turn, repo, writer, landed, issue, held).await?;
     finish_extra(hub, &key).await
 }
 
@@ -895,6 +883,50 @@ async fn shut(
     let body = json!({"state":"closed"});
     let what = format!("to close {what}");
     alone(held, write(repo, Method::Patch, path, &body, &what)).await
+}
+
+/// Closes this open issue, unless this landing closed it and somebody opened it again.
+async fn shut_issue(
+    turn: &Turn<'_>,
+    repo: &ForgejoForge,
+    writer: u64,
+    landed: &Landed,
+    issue: u64,
+    held: Option<&mut ready::Held<'_>>,
+) -> Result<(), String> {
+    let by = landed.key();
+    if !turn.claim(writer, &by, None).await? {
+        return Ok(());
+    }
+    // A skip can come before anything is sent.
+    let mut done = true;
+    let what = format!("to close issue #{issue}");
+    let api = repo.repo_api(&repo.repo).map_err(|e| e.to_string())?;
+    let url = repo.url(&format!("{api}/issues/{issue}"));
+    let body = json!({"state":"closed"});
+    let authorization = repo.read_authorization();
+    let send = async {
+        let request = Request::write(
+            Method::Patch,
+            &url,
+            Some(&body),
+            Some(&authorization),
+            MAX_JSON,
+        );
+        done = false;
+        let status = repo.transport.send_status(request).await;
+        done = match &status {
+            Ok(status) => matches!(status, 200..=299) || unwritten(*status),
+            Err(err) => matches!(err, crate::Error::NotSent),
+        };
+        taken(
+            status.map_err(|_| format!("no answer to the write: {what}"))?,
+            &what,
+        )
+    };
+    let shut = alone(held, send).await;
+    turn.ended(&by, done).await;
+    shut
 }
 
 /// One write, during which a skip waits. A skip that came first lets none begin. It is

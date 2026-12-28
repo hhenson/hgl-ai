@@ -15,7 +15,7 @@ struct Claim {
     by: String,
     /// The close is sent, or about to be, and its end is not saved.
     sending: bool,
-    /// From then on no close that it sent can still arrive, but for one that is `sending`.
+    /// From then on no close that was sent before can still arrive.
     free: Time,
     /// The last record in the issue's timeline before it.
     after: u64,
@@ -62,7 +62,7 @@ impl Closes {
     ) -> Turn<'a> {
         let key = format!("doc.forge.closes.{}", digest(&(&repo.repo, issue)));
         let _turn = self.0.of(&key).await;
-        Turn {
+        let turn = Turn {
             hub,
             repo,
             issue,
@@ -70,7 +70,9 @@ impl Closes {
             settle: Duration::seconds(settle_s.into()),
             began: hub.clock().now(),
             _turn,
-        }
+        };
+        turn.recover().await;
+        turn
     }
 }
 
@@ -97,12 +99,26 @@ impl Turn<'_> {
         Ok(())
     }
 
+    /// The turn before is over, so its request has ended. Where that was not saved nobody
+    /// knows when, and the time counts from now. If this is not saved, the next turn does it.
+    async fn recover(&self) {
+        let Ok((mut claims, revision)) = self.claims().await else {
+            return;
+        };
+        if let Some(last) = claims.last_mut().filter(|last| last.sending) {
+            last.sending = false;
+            last.free = self.began + self.settle;
+            let _ = self.save(&claims, revision).await;
+        }
+    }
+
     /// Claims this open issue for `by`, before it sends the close. False: `by` has
     /// closed it before, and somebody opened it again. With `seen` `by` has looked for that
     /// itself, and nothing is read here: it is the last record from that time on, or 0.
     ///
-    /// While a close of another can still arrive, `by` does not claim the issue: that close
-    /// would be taken for its own. Nor where it looked at the issue before that was over.
+    /// While a close can still arrive nobody claims the issue, nor one that looked at it
+    /// before that was over. Another would take that close for its own. And `by` itself
+    /// would send a second one, so that the first could close what somebody opened again.
     pub(super) async fn claim(
         &self,
         writer: u64,
@@ -129,27 +145,15 @@ impl Turn<'_> {
                 return Ok(false);
             }
         }
-        let settled = self.hub.clock().now() + self.settle;
+        if claims
+            .last()
+            .is_some_and(|last| last.sending || self.began < last.free)
+        {
+            return Err(format!("a close of issue #{issue} can still arrive"));
+        }
         if let Some(last) = claims.last_mut().filter(|last| last.by == by) {
-            if last.sending {
-                last.free = settled;
-            }
             last.sending = true;
         } else {
-            if let Some(last) = claims.last_mut() {
-                let sending = std::mem::take(&mut last.sending);
-                if sending {
-                    // Its turn is over, so its request has ended, and nobody knows when.
-                    last.free = settled;
-                }
-                let free = last.free;
-                if sending {
-                    self.save(&claims, revision).await?;
-                }
-                if self.began < free {
-                    return Err(format!("another close of issue #{issue} can still arrive"));
-                }
-            }
             // Its earlier ones closed nothing, so two that keep failing do not fill the record.
             claims.retain(|claim| claim.by != by);
             let last = rows.iter().filter_map(|row| row["id"].as_u64()).max();
@@ -169,8 +173,7 @@ impl Turn<'_> {
     }
 
     /// The request that `by` claimed the issue for has ended. Only with `done` is it sure
-    /// that nothing of it can still arrive. Where this is not saved, the next one that
-    /// wants to claim the issue waits as for a request that ended just then.
+    /// that nothing of it can still arrive. Where this is not saved, the next turn sees to it.
     pub(super) async fn ended(&self, by: &str, done: bool) {
         let settled = self.hub.clock().now() + self.settle;
         let Ok((mut claims, revision)) = self.claims().await else {
