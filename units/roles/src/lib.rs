@@ -300,7 +300,11 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             Some((last, words)) if last == prepared::FLAG => (words, true),
             _ => (args, false),
         };
-        if words == ["roles", "turn"] || words == ["turn"] {
+        if words == ["check-forge"] && !bound {
+            let rules = ctx.request.as_ref().context("missing rules request")?;
+            let checks = rt.block_on(health::access(env, ctx, rules))?;
+            health::render(self, &checks)
+        } else if words == ["roles", "turn"] || words == ["turn"] {
             let request = ctx.request.as_ref().context("missing request")?;
             // A worker's closing note never reaches a model's turn.
             let closing = close::is_closing(request)

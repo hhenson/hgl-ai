@@ -62,6 +62,7 @@ impl Unit for Inbox {
                 .check_seats(self.bus.host().unwrap_or_default()),
         ];
         checks.extend(self.accounts.checks());
+        checks.extend(self.programs.roles_forge(&self.bus).await);
         checks.extend(self.rebuilt.as_ref().map(|what| {
             let fix = "nothing for the record itself: it can be read again";
             Check::warn("drains", what, fix)

@@ -108,6 +108,14 @@ pub const RECORD_ANSWER: Wait = Wait {
     least: 5,
     most: 600,
 };
+/// Keep the forge probe within the bridge's health reply window.
+pub(crate) const ACCESS_ANSWER: Wait = Wait {
+    name: "forge access probe",
+    default: 5,
+    least: 5,
+    most: 5,
+};
+
 const ALL: [&Wait; 11] = [
     &RUN_GRACE,
     &RUN_KILL_WAIT,
@@ -228,7 +236,7 @@ pub struct Switch {
 /// The role's own merge of main into the task's branch (hgl-ai#3793).
 pub const MERGE_MAIN: Switch = Switch { name: "merge_main" };
 
-/// Where the forge has a repository, for the context layers (hgl-ai#3433). It has no default.
+/// Where the forge has a repository. Defaults to the address of [tree].
 const CLONE_URL: &str = "clone_url";
 
 /// An address without the repository's place would give one repository's text for every other's.
@@ -265,7 +273,15 @@ impl Limits {
             .and_then(Kept::open)
             .inspect_err(|e| tracing::warn!("the last good [roles] settings: {e}"))
             .ok();
-        match host_table(env, "roles").and_then(|t| of(&t)) {
+        let set = match settings::host_file_from(|key| env.get(OsStr::new(key)).cloned()) {
+            Ok(path) => match read_file(&path) {
+                Ok(text) => effective(&text, &path),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Set::new()),
+                Err(source) => Err(ConfigError::Read { path, source }.to_string()),
+            },
+            Err(_) => Ok(Set::new()),
+        };
+        match set {
             Ok(set) => {
                 if let Some(kept) = kept
                     && let Err(e) = kept.keep(&set)
@@ -297,7 +313,7 @@ impl Limits {
     pub fn clone_url(&self, repo: &str) -> Result<String, String> {
         let url = self.set.get(CLONE_URL).and_then(Value::as_str);
         url.map(|url| url.replace("{repo}", repo))
-            .ok_or_else(|| self.last_good(format!("[roles] {CLONE_URL} is not set")))
+            .ok_or_else(|| self.last_good(format!("{CLONE_URL} is not set in [roles] or [tree]")))
     }
 
     /// The forge's address, with `{repo}` in the place of a repository.
@@ -428,21 +444,27 @@ pub(crate) fn inspect_file(path: &Path) -> SettingsInspect {
             return SettingsInspect::Invalid(first);
         }
     };
-    let table: BTreeMap<String, Value> = match settings::parse_at(&text, path, "roles") {
-        Ok(table) => table,
-        Err(e) => {
-            let err = e.to_string();
-            let first = err.lines().next().unwrap_or_default().to_owned();
-            return SettingsInspect::Invalid(first);
-        }
-    };
-    match of(&table) {
+    match effective(&text, path) {
         Ok(set) => SettingsInspect::Loaded(Limits { set, refused: None }),
-        Err(why) => {
-            let msg = format!("[roles] of {}: {why}", path.display());
-            SettingsInspect::Invalid(msg)
+        Err(why) => SettingsInspect::Invalid(format!("host file {}: {why}", path.display())),
+    }
+}
+
+fn effective(text: &str, path: &Path) -> Result<Set, String> {
+    let table = settings::parse_at(text, path, "roles").map_err(|e| e.to_string())?;
+    let mut set = of(&table)?;
+    if !set.contains_key(CLONE_URL) {
+        let mut tree: Set = settings::parse_at(text, path, "tree").map_err(|e| e.to_string())?;
+        if let Some(url) = tree.remove(CLONE_URL) {
+            if !names_repo(&url) {
+                return Err(format!(
+                    "[tree] {CLONE_URL} is not an address with {{repo}}"
+                ));
+            }
+            set.insert(CLONE_URL.to_owned(), url);
         }
     }
+    Ok(set)
 }
 
 impl Count {
@@ -683,20 +705,25 @@ mod tests {
             std::fs::write(&file, text).unwrap();
             Limits::read(&env).clone_url("demo")
         };
-        let unset = "[roles] clone_url is not set";
-        // Another unit's table is not read.
-        let tree = "[tree]\nclone_url = \"https://s3cret.invalid/{repo}\"\n";
-        assert_eq!(now(tree).unwrap_err(), unset);
+        let unset = "clone_url is not set in [roles] or [tree]";
+        assert_eq!(now("").unwrap_err(), unset);
         let fixed = "[roles]\nclone_url = \"https://s3cret.invalid/other\"\n";
+        assert!(
+            now(fixed)
+                .unwrap_err()
+                .contains("clone_url is not an address with {repo}")
+        );
+        let tree = "[tree]\nclone_url = \"https://s3cret.invalid/{repo}\"\n";
+        assert_eq!(now(tree).unwrap(), "https://s3cret.invalid/demo");
         assert_eq!(
-            now(fixed).unwrap_err(),
-            format!(
-                "{unset}, the last good value; the host file is refused: \
-                 clone_url is not an address with {{repo}}"
-            )
+            now(&format!("{tree}{fixed}")).unwrap(),
+            "https://s3cret.invalid/demo"
         );
         let good = "[roles]\nclone_url = \"https://forge.invalid/{repo}.git\"\n";
-        assert_eq!(now(good).unwrap(), "https://forge.invalid/demo.git");
+        assert_eq!(
+            now(&format!("{tree}{good}")).unwrap(),
+            "https://forge.invalid/demo.git"
+        );
         assert_eq!(now(fixed).unwrap(), "https://forge.invalid/demo.git");
     }
 

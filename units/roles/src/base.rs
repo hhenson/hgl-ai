@@ -424,6 +424,13 @@ pub async fn fetch(
     Ok(Fetched { scratch, commit })
 }
 
+/// Check access to the same main that records and layers read.
+pub(crate) async fn probe_main(url: &str, stop: Stop) -> Result<()> {
+    let mut scratch = Scratch::new(stop)?;
+    scratch.trees.git.answer = Some(&crate::limits::ACCESS_ANSWER);
+    scratch.tip(url).await.map(|_| ())
+}
+
 /// A repository that is deleted after the read.
 struct Scratch {
     dir: tempfile::TempDir,
@@ -661,7 +668,7 @@ mod tests {
         let mut control = Control::new(&j, rx);
         let no_places = || Ok(json!({}));
         let base = load(&env, &j, no_places(), &extra, &mut control).await;
-        let unset = Err("[roles] clone_url is not set".to_owned());
+        let unset = Err("clone_url is not set in [roles] or [tree]".to_owned());
         assert_eq!(base.layers[0].read, unset);
         // As the read of the rules does, a step takes the end.
         let end = json!({"turn":j.turn_id,"reason":"stuck","decision":{"action":"end"}});

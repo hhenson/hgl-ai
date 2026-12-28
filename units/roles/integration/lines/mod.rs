@@ -1039,6 +1039,45 @@ fn a_project_s_lines_need_no_place_in_the_rules_and_the_turn_can_propose_nothing
 }
 
 #[test]
+fn a_layer_record_uses_the_tree_address() {
+    let f = Fixture::for_lines();
+    let rev = f.layer(
+        "wrapper",
+        "roles/reviewer.md",
+        ["Old rules.", "Current rules."],
+    );
+    let url = format!("{}/layers/{{repo}}", f.root.display());
+    f.host_file(&format!("[tree]\nclone_url = '{url}'\n"));
+    fs::write(
+        f.root.join("before"),
+        "hgl-ai record wrapper roles/reviewer.md >record-result 2>&1\necho $? >record-exit\n",
+    )
+    .unwrap();
+    let context = json!({"layers":{"reviewer":{"repo":"wrapper","path":"roles/reviewer.md"}}});
+    let r = f.distilled(
+        &distil("role"),
+        |bridge| {
+            rules(bridge, &context);
+            find_none(bridge, "wrapper", "Layer: role reviewer");
+        },
+        |_| (),
+    );
+    assert_eq!(r["outcome"], "clean", "{r}");
+    let record = fs::read_to_string(f.root.join("record-result")).unwrap();
+    assert_eq!(
+        fs::read_to_string(f.root.join("record-exit"))
+            .unwrap()
+            .trim(),
+        "0",
+        "{record}"
+    );
+    assert!(
+        record.contains(&rev[1]) && record.contains("Current rules."),
+        "{record}"
+    );
+}
+
+#[test]
 fn the_prompt_starts_with_the_layers_at_their_versions_and_the_open_topics() {
     let f = Fixture::for_lines();
     let core = f.layer("wrapper", "docs/core.md", ["Core, old.", "Core, new."]);
