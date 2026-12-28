@@ -171,9 +171,10 @@ acknowledgement. They may finish out of order. A full set of artifact reads leav
 for log reads, health and requests that write. The service returns excess deliveries
 to the hub for retry after `Service::retry`, with a minimum delay of one second. Up to sixteen
 returns can await confirmation before the service pauses request intake. A graceful
-stop or delivery error stops intake and drains admitted work, including a write
-already in progress. Handlers share the service task, so move blocking work off the
-async thread.
+stop drains admitted work. On a delivery error the service stops intake, finishes
+the active serial operation and leaves pending reads for redelivery. It reports the
+first error without waiting for those reads. Handlers share the service task, so
+move blocking work off the async thread.
 
 Every other request keeps its documents, so name only one that writes nothing.
 For either kind of request, returning `Ok(false)` from `Unit::answer_or_later` gives

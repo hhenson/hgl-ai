@@ -1001,12 +1001,14 @@ impl<U: Unit> Runner<U> {
                 reader.request(d).await
             }));
         }
-        // Stream end and errors both close admission. Forced stop still drops
-        // the entire runner, including these futures, in the service task.
+        // Only a clean stream end drains reads. On failure the active serial
+        // unit has finished, so drop unsettled reads for redelivery. A sibling
+        // may never finish and there need not be a stop signal to bound it.
+        result?;
         while let Some(done) = reads.next().await {
-            result = result.and(done);
+            done?;
         }
-        result
+        Ok(())
     }
 
     async fn next_work(
@@ -2896,7 +2898,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn read_ack_failure_finishes_the_claimed_write_before_returning_the_error() {
+    async fn read_ack_failure_finishes_the_claimed_write_and_returns_a_held_sibling() {
         struct Writer;
 
         #[async_trait]
@@ -2912,6 +2914,9 @@ mod tests {
         for stopping in [false, true] {
             let (hub, clock) = MemoryHub::scripted();
             let until = clock.now() + chrono::Duration::minutes(1);
+            // Leave this first delivery blocked even after the write finishes.
+            let (sibling, subject) = inject_worker_request(&hub, &clock, "sibling", until);
+            let held = hub.gate(&format!("answer:{subject}"));
             let (read, inbox) = inject_worker_request(&hub, &clock, "read", until);
             let answer = hub.gate(&format!("answer:{inbox}"));
             hub.cut(&format!("ack:{read}"), 0);
@@ -2922,6 +2927,7 @@ mod tests {
                 .start(Writer)
                 .await
                 .unwrap();
+            held.reached().await;
             answer.reached().await;
             let (gate, reply) = inject_request(&hub, &clock, "req.worker.run", "gate", until);
             write.reached().await;
@@ -2939,6 +2945,13 @@ mod tests {
             assert_eq!(hub.events(&gate), [Ev::Ack]);
             assert_eq!(hub.take_reply(&reply).unwrap().body["state"], "done");
             assert!(hub.events(&later).is_empty());
+            assert!(hub.take_reply(&subject).is_none());
+            assert!(hub.events(&sibling).is_empty());
+            let mut requests = hub.connect("worker").requests("worker").await.unwrap();
+            let again = requests.next().await.unwrap().unwrap();
+            assert_eq!(again.place(), &sibling);
+            assert_eq!(again.delivered, 2);
+            again.ack().await.unwrap();
         }
     }
 
