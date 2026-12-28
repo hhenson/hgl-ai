@@ -81,7 +81,7 @@ impl Tip {
             return Ok(Proof::Waiting(refused));
         }
         if let Err(why) = distinct(&found) {
-            return Ok(Proof::Waiting(Some(why.to_string())));
+            return Ok(Proof::Waiting(Some(format!("{why:#}"))));
         }
         Ok(Proof::Passed(
             found.into_iter().map(|(_, (_, pass))| pass).collect(),
@@ -93,6 +93,7 @@ impl Tip {
 /// platforms: the builder takes the revision before it leaves out the steps of others.
 fn distinct(found: &[(&String, (Work, DispatchPass))]) -> Result<()> {
     let (mut places, mut records) = (BTreeSet::new(), BTreeSet::new());
+    let mut triggers = BTreeMap::new();
     let mut recipes = BTreeMap::new();
     for (unit, (work, pass)) in found {
         ensure!(
@@ -102,6 +103,10 @@ fn distinct(found: &[(&String, (Work, DispatchPass))]) -> Result<()> {
                 && pass.records.keys().all(|key| records.insert(key)),
             "{unit}: evidence of another unit or platform"
         );
+        for (event, build) in &pass.triggers {
+            crate::builds::one_build(&mut triggers, event.clone(), build.clone())
+                .with_context(|| (*unit).clone())?;
+        }
         ensure!(
             *recipes.entry(unit).or_insert(work.build_recipe) == work.build_recipe,
             "{unit}: different build recipes on its platforms"

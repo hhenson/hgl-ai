@@ -6,6 +6,7 @@ use crate::{
     journal::TrainJobs,
     plan::{REPOSITORY, owns_gate},
 };
+use hgl_ai_kit::hub::Envelope;
 
 /// Every record behind a build and its release verdict.
 pub(super) struct Found {
@@ -56,6 +57,15 @@ impl Want<'_> {
                 && job["requester"] == "lander",
             "{id} was asked for by another gate"
         );
+        let stamped: Envelope = serde_json::from_value(request["env"].clone())
+            .with_context(|| format!("{id} has an invalid request envelope"))?;
+        ensure!(
+            stamped.check().is_ok()
+                && stamped.from_seat().is_none()
+                && about["ask"].is_null()
+                && job.get("host").is_none_or(|host| *host == d["host"]),
+            "{id} was not built as its request asked"
+        );
         // Without a full request the builder of `repository` can leave out steps by path.
         ensure!(
             job["full"] == true && d["test"]["release"] == true && !repository::left_out_by_path(d),
@@ -79,7 +89,8 @@ impl Want<'_> {
                 && d["full"] == true
                 && d["tests"]["failed"] == 0
                 && d["builder"] == build["host"]
-                && d["test_plan"] == build["test_plan"],
+                && d["test_plan"] == build["test_plan"]
+                && (self.unit == REPOSITORY || null(d, &["compared", "test_plan"])),
             "{} is no full release run of its build",
             string(&d["id"])
         );
@@ -88,7 +99,13 @@ impl Want<'_> {
 
     /// `jobs`: what the saved gate sent, every retry included. A producer can come from an
     /// earlier gate of the same tip, as after a restart. The statement itself cannot.
-    pub(super) fn check_train(&self, jobs: &TrainJobs, built: &Message, f: &Found) -> Result<()> {
+    /// Gives the build that each event behind the tests names.
+    pub(super) fn check_train(
+        &self,
+        jobs: &TrainJobs,
+        [built, tested]: [&Message; 2],
+        f: &Found,
+    ) -> Result<BTreeMap<String, String>> {
         let (t, record) = (&self.target, &f.build.record);
         let request = string(&record["asked"]["request"]["env"]["id"]);
         ensure!(
@@ -106,19 +123,45 @@ impl Want<'_> {
             self.check_train_build(&work.original)?;
             same_inputs(work, &["work_key"])?;
         }
-        let tested = f.prior.as_ref().unwrap_or(&f.build);
+        let source = f.prior.as_ref().unwrap_or(&f.build);
         self.check_train_run(&f.run.record, record)?;
-        self.check_train_run(&f.run.original, &tested.record)?;
+        self.check_train_run(&f.run.original, &source.record)?;
         same_inputs(&f.run, &[])?;
         ensure!(
             f.prior.is_some() || f.run.original["asked"]["event"]["id"] == built.env.id,
             "the reused tests had another build event"
         );
-        Ok(())
+        // The shared judge leaves these to the documents.
+        for (event, doc) in [(built, record), (tested, &f.run.record)] {
+            self.check_tip(&event.body)?;
+            ensure!(
+                same(&event.body, doc, &["checkout_sha", "test"]),
+                "event differs from record"
+            );
+        }
+        let mut triggers = BTreeMap::new();
+        for run in [&f.run.record, &f.run.original] {
+            let event = &run["asked"]["event"];
+            let [id, build] = ["id", "build"].map(|k| string(&event[k]).to_owned());
+            one_build(&mut triggers, id, build)?;
+        }
+        Ok(triggers)
     }
 }
 
-/// A restatement names the inputs that it shares with its producer.
+/// An event of the builder is about one build, wherever a test names it.
+pub(crate) fn one_build(
+    triggers: &mut BTreeMap<String, String>,
+    event: String,
+    build: String,
+) -> Result<()> {
+    let prior = triggers.entry(event).or_insert_with(|| build.clone());
+    ensure!(*prior == build, "one event names different builds");
+    Ok(())
+}
+
+/// A restatement names the inputs that it shares with its producer. `more`: what it has to
+/// state beside its fingerprint.
 fn same_inputs(work: &Work, more: &[&str]) -> Result<()> {
     let (record, original) = (&work.record, &work.original);
     let stated = |k: &&str| !string(&record[*k]).is_empty();
@@ -126,8 +169,11 @@ fn same_inputs(work: &Work, more: &[&str]) -> Result<()> {
         record["reused"].is_null()
             || (stated(&"fingerprint")
                 && more.iter().all(stated)
-                && same(record, original, more)
-                && same(record, original, &["fingerprint", "compared", "test_plan"])),
+                && same(
+                    record,
+                    original,
+                    &["fingerprint", "work_key", "compared", "test_plan"]
+                )),
         "different work under reuse"
     );
     Ok(())

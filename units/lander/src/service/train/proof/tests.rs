@@ -5,17 +5,6 @@ use hgl_ai_kit::{Place, hub::memory::MemoryHub};
 
 const PLAN: &str = "[[step]]\nname='unit'\n";
 
-macro_rules! fixture {
-    ($path:literal) => {
-        serde_json::from_str::<Value>(include_str!(concat!(
-            "../../../../../../contracts/",
-            $path,
-            ".json"
-        )))
-        .unwrap()
-    };
-}
-
 /// The statements and the records of one pair. `more` is work behind a reuse.
 struct Pair {
     built: Value,
@@ -327,6 +316,33 @@ async fn partial_or_misplaced_work_does_not_prove_a_pair() -> Result<()> {
         ("asked for by another gate", |p| {
             p.build["asked"]["request"]["body"]["requester"] = json!("operator")
         }),
+        // What only the statement says, and not its record.
+        ("no gate of this train's tip", |p| {
+            p.built["body"]["superseded_by"] = json!("20261220-090000-ab0010")
+        }),
+        ("no gate of this train's tip", |p| {
+            p.built["body"]["checkout_sha"] = json!("c".repeat(40))
+        }),
+        ("no gate of this train's tip", |p| {
+            p.verdict["body"]["checkout_sha"] = json!("c".repeat(40))
+        }),
+        ("event differs from record", |p| {
+            p.build["checkout_sha"] = p.build["head"].clone();
+            drop_key(&mut p.built["body"], "checkout_sha");
+        }),
+        ("event differs from record", |p| {
+            p.built["body"]["test"]["later"] = json!(true)
+        }),
+        ("not built as its request asked", |p| {
+            p.build["asked"]["request"]["body"]["host"] = json!("build-b")
+        }),
+        ("invalid request envelope", |p| {
+            p.build["asked"]["request"]["env"]["time"] = json!("20261301T000000Z")
+        }),
+        ("no full release run", |p| {
+            let main = p.build["base_sha"].clone();
+            p.runs("compared", main)
+        }),
         ("no full release run", |p| {
             p.verdict["body"].as_object_mut().unwrap().remove("tests");
             p.run.as_object_mut().unwrap().remove("tests");
@@ -367,6 +383,12 @@ async fn partial_or_misplaced_work_does_not_prove_a_pair() -> Result<()> {
 async fn reused_work_counts_only_from_a_gate_of_the_same_tip() -> Result<()> {
     let mut scene = Scene::new().await?;
     scene.pairs[0].reused();
+    // A requested host is the one that built, and the tests can state their work key.
+    let pair = &mut scene.pairs[0];
+    pair.build["asked"]["request"]["body"]["host"] = pair.build["host"].clone();
+    for doc in [&mut pair.run, &mut pair.more[1].1] {
+        doc["work_key"] = json!("tests");
+    }
     let passes = scene.passes().await;
     assert_eq!(passes[0].records.len(), 4);
 
@@ -406,6 +428,17 @@ async fn reused_work_counts_only_from_a_gate_of_the_same_tip() -> Result<()> {
             for doc in [&mut p.build, &mut p.more[0].1] {
                 drop_key(doc, "fingerprint");
             }
+        }),
+        ("different work under reuse", |p| {
+            p.run["work_key"] = json!("tests");
+            p.more[1].1["work_key"] = json!("other-tests");
+        }),
+        ("not built as its request asked", |p| {
+            p.more[0].1["asked"]["request"]["body"]["host"] = json!("build-b")
+        }),
+        // The present build event cannot have started the tests of an earlier build.
+        ("one event names different builds", |p| {
+            p.more[1].1["asked"]["event"]["id"] = p.built["env"]["id"].clone()
         }),
         ("no gate of this train's tip", |p| {
             for (_, doc) in &mut p.more {
@@ -512,6 +545,7 @@ async fn a_unit_has_one_build_recipe_and_no_evidence_counts_twice() -> Result<()
         build,
         verdict: build + 1,
         records: BTreeMap::from([(record.to_owned(), hub::Revision(1))]),
+        ..Default::default()
     };
     let (alpha, bravo) = ("alpha".to_owned(), "bravo".to_owned());
     let check = |second| distinct(&[(&alpha, (work(1), pass(1, "a"))), (&bravo, second)]);
@@ -519,6 +553,17 @@ async fn a_unit_has_one_build_recipe_and_no_evidence_counts_twice() -> Result<()
     for second in [pass(1, "b"), pass(2, "b"), pass(3, "a")] {
         assert!(check((work(3), second)).is_err());
     }
+    let started = |mut pass: DispatchPass, build: &str| {
+        pass.triggers = BTreeMap::from([("built-earlier".to_owned(), build.to_owned())]);
+        pass
+    };
+    let check = |build| {
+        let first = (work(1), started(pass(1, "a"), "one"));
+        let second = (work(3), started(pass(3, "b"), build));
+        distinct(&[(&alpha, first), (&bravo, second)])
+    };
+    check("one")?;
+    assert!(check("two").is_err());
     Ok(())
 }
 
