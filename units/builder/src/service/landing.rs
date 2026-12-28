@@ -906,6 +906,7 @@ impl Worker {
                 false => &mut row,
             };
             add(into, &part)?;
+            let ends = row["ended"] == true;
             if ended.is_some() {
                 row["ended_seq"] = ended.into();
             }
@@ -915,6 +916,10 @@ impl Worker {
             };
             match wrote {
                 Ok(_) => {
+                    // Before the next request, which can be a build of the reopened task.
+                    if ends && self.own.lock().unwrap().is_some() {
+                        self.due.add(&name, (repo.into(), Some(issue)));
+                    }
                     self.clean_up(h, &name).await;
                     return Ok(());
                 }
@@ -966,11 +971,26 @@ impl Worker {
         }
     }
 
+    /// The build `r` that a former start left can come behind a removal by a landing row. It
+    /// waits for the first look at them.
+    pub(super) fn put_behind_landings(&self, h: &dyn Hub, r: &Value) {
+        if pending(r) && r[behind::BEHIND] == true {
+            let by = format!("{}{}", prefix(h), r["id"]);
+            self.due.add(&by, owner::place(r));
+        }
+    }
+
     pub(super) async fn resume_landings(&self, h: &dyn Hub) -> Result<()> {
+        let before = self.due.last();
         for name in h.doc_keys(&prefix(h)).await? {
             let _lock = self.cleanup.lock().await;
+            let last = self.due.last();
             self.attempt_remove(h, &name).await;
+            self.due.over(last, |by| by == name);
         }
+        // Also one whose row has gone.
+        let rows = prefix(h);
+        self.due.over(before, |by| by.starts_with(&rows));
         Ok(())
     }
     pub(super) async fn artifact_ended(&self, h: &dyn Hub, id: &str) -> Result<()> {

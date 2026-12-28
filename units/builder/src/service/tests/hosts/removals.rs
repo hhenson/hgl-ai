@@ -116,7 +116,7 @@ async fn requests_are_answered_beside_a_cleanup_a_list_and_their_own_checkout() 
         removal.send(()).unwrap();
         let told = |m: &MemoryHub| {
             let mut writes = m.writes().into_iter();
-            writes.any(|w| w.name == "doc.builder.removal.over" && !w.value["done"].is_null())
+            writes.any(|w| w.name == "doc.builder.way.host-a.over" && !w.value["done"].is_null())
         };
         memory.until(told).await;
         clock.advance(chrono::Duration::minutes(2));
@@ -195,4 +195,195 @@ async fn what_an_event_tells_during_a_removal_counts_after_it() {
         assert_eq!(removed(&script), ["host-a=demo=12"]);
         drop(memory);
     }
+}
+
+/// The place of a finished task, and a build of the task that was opened again.
+struct Reopened {
+    memory: MemoryHub,
+    clock: ScriptedClock,
+    site: Site,
+    script: Arc<Script>,
+}
+
+impl Reopened {
+    async fn new() -> Self {
+        let (memory, clock, site, script) = site().await;
+        Self {
+            memory,
+            clock,
+            site,
+            script,
+        }
+    }
+
+    /// What was removed by the time that a build asks for its checkout.
+    fn at_make(&self) -> oneshot::Receiver<Vec<String>> {
+        let (tell, told) = oneshot::channel();
+        // Weak, as the script keeps the hook.
+        let script = Arc::downgrade(&self.script);
+        *self.script.make.lock().unwrap() = Some(Box::new(move || {
+            let _ = tell.send(removed(&script.upgrade().unwrap()));
+        }));
+        told
+    }
+
+    async fn ask(&self, id: &str) {
+        let asker = self.memory.connect("bridge.host-a");
+        let mut ask = ready(id).id(id);
+        ask.body["id"] = id.into();
+        let until = asker.clock().now() + chrono::Duration::seconds(60);
+        let answer = reply(asker.request(ask, until).await);
+        assert_eq!(answer.body["state"], "accepted", "{}", answer.body);
+    }
+}
+
+/// A build comes behind the removals of its place that were asked for before it.
+#[tokio::test(start_paused = true)]
+async fn a_build_of_a_reopened_task_waits_for_the_removal_before_it_and_outlives_it() {
+    for by_override in [false, true] {
+        let at = Reopened::new().await;
+        let (memory, script, h) = (&at.memory, &at.script, at.site.h.as_ref());
+        let ownership = at.site.worker.start(at.site.h.clone()).await.unwrap();
+        let mut service = at.site.serve().await;
+        // The removal of another task keeps tree.
+        let (removes, removal) = hold(&script.remove);
+        inject(memory, &decision(13, "closed", 0));
+        removes.await.unwrap();
+        let mut made = at.at_make();
+
+        memory.only("req.builder.override", &["operator"]);
+        let operator = memory.connect("operator");
+        let over = async {
+            if by_override {
+                let body = json!({"way":"tree-remove","reason":"a test",
+                    "item":{"id":"host-a=demo=12","host":LINUX}});
+                let until = operator.clock().now() + chrono::Duration::minutes(5);
+                let over = Draft::new("req.builder.override", body).v(3).id("over");
+                let answer = reply(operator.request(over, until).await);
+                assert_eq!(answer.body["state"], "done", "{}", answer.body);
+            }
+        };
+        let beside = async {
+            if by_override {
+                let over = "over".to_owned();
+                service.wait(|s| s.deferred.contains(&over)).await;
+            } else {
+                inject(memory, &decision(12, "closed", 0));
+                service.wait(|s| s.handled.len() == 2).await;
+            }
+            at.ask(SECOND).await;
+            let row = get(h, SECOND).await.unwrap().value;
+            assert_eq!(
+                (&row["status"], &row["behind_removal"]),
+                (&json!("queued"), &json!(true))
+            );
+            assert!(made.try_recv().is_err());
+            removal.send(()).unwrap();
+            let own = match by_override {
+                true => "host-a=demo=12 --salvage",
+                false => "host-a=demo=12",
+            };
+            assert_eq!(made.await.unwrap(), ["host-a=demo=13", own]);
+            let row = get(h, SECOND).await.unwrap().value;
+            assert!(row["behind_removal"].is_null(), "{row}");
+            assert_ne!(row["not_run_cause"], "ended", "{row}");
+            at.clock.advance(chrono::Duration::minutes(2));
+        };
+        tokio::join!(over, beside);
+        service.stop().await.unwrap();
+        ownership.abort();
+    }
+}
+
+/// The builder stopped before it came to the removals.
+#[tokio::test(start_paused = true)]
+async fn a_restart_keeps_a_build_behind_the_removal_before_it() {
+    for by_override in [false, true] {
+        let at = Reopened::new().await;
+        let h = at.site.h.as_ref();
+        let ask = json!({"env":{"id":"original","sender":"bridge.host-a","kind":"req.builder.run",
+            "about":{"repo":"demo","issue":12}},
+            "body":{"id":SECOND,"repo":"demo","issue":12,"unit":"demo","head":"a".repeat(40),
+            "purpose":"ready","platform":"linux","arch":"x86_64"}});
+        let worker = &at.site.worker;
+        let mut build = worker.initial(h, SECOND, json!({"request":ask}));
+        build["behind_removal"] = true.into();
+        h.doc_create(&key(SECOND), build).await.unwrap();
+        let (name, row) = match by_override {
+            true => (
+                "doc.builder.way.host-a.over",
+                json!({"way":"tree-remove","item":{"id":"host-a=demo=12","host":LINUX}}),
+            ),
+            false => (
+                ROW,
+                json!({"repo":"demo","issue":12,"ended":true,"ended_seq":50,"builds":[]}),
+            ),
+        };
+        h.doc_create(name, row).await.unwrap();
+        let made = at.at_make();
+        let ownership = at.site.worker.start(at.site.h.clone()).await.unwrap();
+        let made = made.await.unwrap();
+        assert_eq!(made.len(), 1, "{made:?}");
+        assert!(made[0].starts_with("host-a=demo=12"), "{made:?}");
+        at.memory
+            .until(|m| {
+                let mut writes = m.writes().into_iter();
+                writes.any(|w| w.name == name && !w.value["done"].is_null())
+            })
+            .await;
+        ownership.abort();
+    }
+}
+
+/// A recipe activation makes a checkout, for which tree can wait as long as for a removal.
+#[tokio::test(start_paused = true)]
+async fn requests_are_answered_beside_a_recipe_activation_and_a_second_one_waits() {
+    struct Held(Hook, Mutex<Vec<String>>);
+    impl Admin for Held {
+        fn remove_place(&self, _: &str) -> Result<Value> {
+            unreachable!()
+        }
+        fn refresh(&self, _: &str, unit: &str) -> Result<()> {
+            let hook = self.0.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            self.1.lock().unwrap().push(unit.into());
+            Ok(())
+        }
+    }
+    let mut at = Reopened::new().await;
+    let admin = Arc::new(Held(Default::default(), Default::default()));
+    at.site.worker = at.site.worker.clone().with_admin(admin.clone());
+    let ownership = at.site.worker.start(at.site.h.clone()).await.unwrap();
+    let mut service = at.site.serve().await;
+    let (begins, go) = hold(&admin.0);
+    at.memory.only("req.builder.override", &["operator"]);
+    let operator = at.memory.connect("operator");
+    let until = operator.clock().now() + chrono::Duration::minutes(5);
+    let activate = async |unit: &str| {
+        let body = json!({"way":"recipe","item":{"id":unit,"repo":"demo"},"reason":"a test"});
+        let mut ask = Draft::new("req.builder.override", body).v(3).id(unit);
+        ask = ask.host(LINUX);
+        let answer = reply(operator.request(ask, until).await);
+        assert_eq!(answer.body["state"], "done", "{}", answer.body);
+    };
+    let beside = async {
+        begins.await.unwrap();
+        service.wait(|s| s.deferred.len() >= 2).await;
+        at.ask(SECOND).await;
+        assert!(admin.1.lock().unwrap().is_empty());
+        go.send(()).unwrap();
+        let done = |m: &MemoryHub| {
+            let writes = m.writes().into_iter();
+            let ways = writes.filter(|w| w.name.starts_with("doc.builder.way."));
+            ways.filter(|w| !w.value["done"].is_null()).count() == 2
+        };
+        at.memory.until(done).await;
+        at.clock.advance(chrono::Duration::minutes(2));
+    };
+    tokio::join!(activate("demo"), activate("other"), beside);
+    assert_eq!(*admin.1.lock().unwrap(), ["demo", "other"]);
+    service.stop().await.unwrap();
+    ownership.abort();
 }

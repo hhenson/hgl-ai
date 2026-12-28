@@ -117,12 +117,18 @@ async fn a_builder_that_joined_later_builds_the_claim_that_another_made_for_it()
         let mut joined = c.admitted().await;
         behind.reached().await;
 
-        // The claim does not wait for a removal of tree's either (hgl-ai#6569).
+        // The claim waits neither for a list nor for a removal of tree's (hgl-ai#6569).
         let script = c.worker.lane.cfg.script.clone().unwrap();
+        let (lists, list) = removals::hold(&script.list);
         let (removes, removal) = removals::hold(&script.remove);
         if wake_lost {
             memory.cut(landing::WAKE, 0);
         } else {
+            let late = owner::late_doc(JOINED);
+            owner::replace(c.h.as_ref(), &late, json!({}))
+                .await
+                .unwrap();
+            lists.await.unwrap();
             let ended = json!({"ended":true,"ended_seq":50,"builds":[]});
             let told = c.worker.record_landing(c.h.as_ref(), "demo", 12, ended);
             told.await.unwrap();
@@ -154,7 +160,7 @@ async fn a_builder_that_joined_later_builds_the_claim_that_another_made_for_it()
         assert!(landing::is_build_of(&row, &claim), "{row}");
         assert!(script.tree.lock().unwrap().removed.is_empty());
         // Without a removal nothing waits for this.
-        let _ = removal.send(());
+        let _ = (removal.send(()), list.send(()));
         // Its own delivery of either landing is not handled yet.
         joined
             .wait(|s| {

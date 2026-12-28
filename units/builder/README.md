@@ -1305,12 +1305,18 @@ the path tree returns for saved work and finishes pending cleanup, keeping
 any artifacts still used by a successful build of main.
 
 The events of a task's end only save what they tell. One removal at a time then runs
-beside the requests, so no build request and no piece of an artifact waits for tree (#6569).
-A removal is by what its row says when it begins (`removing`). What an event tells meanwhile
-is kept in `late`: it counts if the removal fails, and is dropped if it succeeds.
-A `tree-remove` runs beside the requests too, after the removals before it. Its outcome is
-in `doc.builder.removal.<request>`, and its answer comes when the builder is asked again, up
-to 30 seconds after tree is done.
+beside the requests, so no other build request and no piece of an artifact waits for tree
+(#6569). A removal is by what its row says when it begins (`removing`). What an event tells
+meanwhile is kept in `late`: it counts if the removal fails, and is dropped if it succeeds.
+
+A build that is asked for after the end of its task, or after a `tree-remove` of its place,
+is accepted at once and has `behind_removal` in its record. It takes no checkout before the
+first try of that removal is over, and that try does not stop it. This holds over a restart.
+
+A `tree-remove` or `recipe` override runs beside the requests too, each after those of its
+kind before it. The ask and then its outcome are in `doc.builder.way.<host>.<request>`. Its
+answer comes when the builder is asked again, up to 30 seconds after tree is done. A new
+start goes on with a `tree-remove` that a former one left.
 
 The builder asks `tree list --no-size`: the walk for the sizes takes minutes on a
 host with many checkouts. A tree from before that option is asked without it.

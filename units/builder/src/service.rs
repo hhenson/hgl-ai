@@ -27,6 +27,7 @@ mod accepted;
 mod admin;
 mod alive;
 pub use admin::Admin;
+mod behind;
 mod beside;
 mod cancel;
 mod deadline;
@@ -515,12 +516,12 @@ impl Unit for Builder {
             result => result.map(|()| true),
         }
     }
-    /// A removal takes as long as tree does, and waits for other removals.
+    /// These take as long as tree does, and wait for others of their kind.
     async fn way_or_later(&self, ctx: &Ctx, m: &Message, ov: &Override) -> Option<WayOutcome> {
-        if ov.way != "tree-remove" || self.check(m).is_err() {
+        if !matches!(ov.way.as_str(), "tree-remove" | "recipe") || self.check(m).is_err() {
             return Some(self.way(ctx, m, ov).await);
         }
-        self.jobs.removal(ctx.hub.clone(), m).await
+        self.jobs.way_beside(ctx.hub.clone(), m, ov).await
     }
     async fn way(&self, ctx: &Ctx, m: &Message, ov: &Override) -> WayOutcome {
         if let Err(e) = self.check(m) {
@@ -564,8 +565,12 @@ pub struct Worker {
     faults: Arc<tokio::sync::Notify>,
     /// One removal at a time.
     cleanup: Arc<tokio::sync::Mutex<()>>,
-    /// The overrides whose removals are under way or wait for `cleanup`.
-    removing: Arc<Mutex<BTreeSet<String>>>,
+    /// One recipe activation at a time. The others wait, as they did one after the other.
+    activating: Arc<tokio::sync::Mutex<()>>,
+    /// The overrides that are done beside the requests, also those that wait for their turn.
+    beside_ways: Arc<Mutex<BTreeSet<String>>>,
+    /// The removals that a later build of the same place comes behind.
+    due: Arc<behind::Due>,
     /// Shared by the threads that work on a checkout for no build. See
     /// [`Worker::on_checkout`].
     checkouts: Arc<tokio::sync::RwLock<()>>,
@@ -630,7 +635,9 @@ impl Worker {
             landed: Default::default(),
             faults: Default::default(),
             cleanup: Default::default(),
-            removing: Default::default(),
+            activating: Default::default(),
+            beside_ways: Default::default(),
+            due: Default::default(),
             checkouts: Default::default(),
             kept: Default::default(),
             admits: Default::default(),
@@ -676,6 +683,7 @@ impl Worker {
             }
         }
         r["asked"] = asked;
+        self.put_behind(&mut r);
         r
     }
     async fn submit(&self, h: Bus, r: Value) -> Result<Reply> {
@@ -1132,6 +1140,9 @@ impl Worker {
         if let Some(reason) = self.stopped(h.as_ref(), &mut d.value).await? {
             return self.conclude(h.as_ref(), d, Some(&reason)).await;
         }
+        if !self.after_removals(h.as_ref(), &mut d, cancel).await? {
+            return Ok(());
+        }
         let claimed = self.claim_as(h.as_ref(), &mut d, cancel, asked).await?;
         let Some((main_guard, slot)) = claimed else {
             return Ok(());
@@ -1570,6 +1581,7 @@ impl Worker {
             if d.value["host"] != self.lane.cfg.host || self.held_beside(id) {
                 continue;
             }
+            self.put_behind_landings(h.as_ref(), &d.value);
             if let Err(error) = self.reconcile_run(&h, d.as_ref().clone(), &mut later).await {
                 self.pass_over(h.as_ref(), id, error).await?;
             }
@@ -2631,7 +2643,8 @@ impl Worker {
         let own = |r: &&Value| {
             r["repo"] == repo && task_issue(r) == Some(issue) && r["host"] == self.lane.cfg.host
         };
-        for r in rows.iter().filter(own).filter(|v| pending(v)) {
+        let stops = |r: &&Value| pending(r) && r[behind::BEHIND] != true;
+        for r in rows.iter().filter(own).filter(stops) {
             let id = field(r, "id")?;
             // The caller tries again.
             ensure!(
@@ -2649,7 +2662,10 @@ impl Worker {
     async fn drop_task_outputs(&self, h: &dyn Hub, repo: &str, issue: u64) -> Result<()> {
         let rows = records(h).await?;
         for r in rows.iter().filter(|r| {
-            r["repo"] == repo && task_issue(r) == Some(issue) && r["host"] == self.lane.cfg.host
+            r["repo"] == repo
+                && task_issue(r) == Some(issue)
+                && r["host"] == self.lane.cfg.host
+                && !(pending(r) && r[behind::BEHIND] == true)
         }) {
             let id = field(r, "id")?;
             let retained = rows
@@ -2844,36 +2860,7 @@ impl Worker {
                 return self.set_control(h.as_ref(), m, &ov.way, host).await;
             }
             "recipe" => {
-                ensure!(
-                    item.get("host").is_none() || item["host"] == self.lane.cfg.host,
-                    "different recipe host"
-                );
-                if let Some(here) = h.host() {
-                    ensure!(
-                        m.env.host.as_deref() == Some(here),
-                        "address recipe activation to a builder host"
-                    );
-                }
-                let unit = field(item, "id")?.to_owned();
-                let repo = match item.get("repo") {
-                    Some(repo) => repo.as_str().context("invalid repository")?.to_owned(),
-                    None => crate::unit::HOME.into(),
-                };
-                let admin = self.admin.clone();
-                let (of, name) = (repo.clone(), unit.clone());
-                let guard = self
-                    .slots
-                    .try_activation()
-                    .context("another recipe activation is still running")?;
-                self.on_checkout(move || {
-                    let _guard = guard;
-                    admin.refresh(&of, &name)
-                })
-                .await?;
-                if h.host().is_some() {
-                    self.share_placements(h.as_ref(), Some(&unit)).await?;
-                }
-                change.after = Some(json!({"repo":repo,"unit":unit}));
+                change.after = Some(self.activate(&h, item, m.env.host.as_deref()).await?);
             }
             way => {
                 let id = field(item, "id")?;

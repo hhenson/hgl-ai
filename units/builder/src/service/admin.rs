@@ -32,49 +32,167 @@ impl Worker {
         done.await?
     }
 
-    /// The removal that the override `m` asks for, done beside the requests. `None`: it is
-    /// not over. The kit asks again, and then its saved outcome is here.
-    pub(super) async fn removal(&self, h: Bus, m: &Message) -> Option<WayOutcome> {
-        let id = m.env.id.clone();
-        let name = format!("doc.builder.removal.{id}");
-        // Asked first: the task writes the outcome before it leaves the set.
-        let runs = !self.removing.lock().unwrap().insert(id.clone());
-        let saved = h.doc_get(&name).await;
-        if !runs && !matches!(saved, Ok(None)) {
-            self.removing.lock().unwrap().remove(&id);
+    /// The override `m`, done beside the requests. `None`: it is not over. The kit asks
+    /// again, and then its saved outcome is here.
+    pub(super) async fn way_beside(
+        &self,
+        h: Bus,
+        m: &Message,
+        ov: &Override,
+    ) -> Option<WayOutcome> {
+        if let Err(error) = self.check_identity(h.as_ref()) {
+            return Some(WayOutcome::Refused(error.to_string()));
         }
+        let id = &m.env.id;
+        let name = format!("{}{id}", self.ways_here());
+        // Asked first: the task writes the outcome before it leaves the set.
+        let runs = self.beside_ways.lock().unwrap().contains(id);
+        let asked = json!({"way":ov.way,"item":m.body["item"],"host":m.env.host});
+        let saved = match h.doc_get(&name).await {
+            // Saved before a later request is taken, so that a restart keeps the order.
+            Ok(None) if !runs => h.doc_create(&name, asked.clone()).await.map(|_| None),
+            saved => saved,
+        };
         match saved {
-            Ok(Some(d)) => {
-                return Some(match serde_json::from_value(d.value["done"].clone()) {
+            Ok(Some(d)) if !d.value["done"].is_null() => {
+                let done = serde_json::from_value(d.value["done"].clone());
+                return Some(match done {
                     Ok(changed) => WayOutcome::Done(changed),
-                    Err(_) => WayOutcome::Refused(
-                        d.value["refused"].as_str().unwrap_or("no reason").into(),
-                    ),
+                    Err(error) => WayOutcome::Refused(error.to_string()),
                 });
             }
-            Ok(None) if !runs => {}
-            Ok(None) => return None,
+            Ok(Some(d)) if d.value["refused"].is_string() => {
+                return Some(WayOutcome::Refused(field(&d.value, "refused").ok()?.into()));
+            }
+            Ok(_) => {}
             Err(error) => {
-                tracing::warn!(%id, %error, "cannot read the outcome of a removal");
+                tracing::warn!(%id, %error, "cannot read or save an override");
                 return None;
             }
         }
-        let (worker, item) = (self.clone(), m.body["item"].clone());
+        if !runs {
+            self.way_due(id, &asked);
+            self.do_beside(h, id.clone(), asked);
+        }
+        None
+    }
+
+    fn ways_here(&self) -> String {
+        format!("doc.builder.way.{}.", self.lane.cfg.host)
+    }
+
+    /// A build that is asked for from here on comes behind the removal of `asked`.
+    fn way_due(&self, id: &str, asked: &Value) {
+        self.beside_ways.lock().unwrap().insert(id.into());
+        if asked["way"] == "tree-remove"
+            && let Some(place) = behind::named(&asked["item"])
+        {
+            self.due.add(id, place);
+        }
+    }
+
+    /// The caller has called [`Self::way_due`].
+    fn do_beside(&self, h: Bus, id: String, asked: Value) {
+        let h = self.own.lock().unwrap().clone().unwrap_or(h);
+        let worker = self.clone();
         tokio::spawn(async move {
-            let _lock = worker.cleanup.lock().await;
+            let removes = asked["way"] == "tree-remove";
+            let turn = match removes {
+                true => &worker.cleanup,
+                false => &worker.activating,
+            };
+            let _turn = turn.lock().await;
             // The next builder is asked again.
             if !worker.handed_over() {
-                let told = match worker.remove_named(h.as_ref(), &item).await {
-                    Ok(changed) => json!({"done":changed}),
-                    Err(e) => json!({"refused":e.to_string()}),
+                let item = &asked["item"];
+                let done = match removes {
+                    true => worker.remove_named(h.as_ref(), item).await,
+                    false => {
+                        let after = worker.activate(&h, item, asked["host"].as_str()).await;
+                        after.map(|after| Changed {
+                            after: Some(after),
+                            ..Default::default()
+                        })
+                    }
                 };
-                if let Err(error) = h.doc_create(&name, told).await {
-                    tracing::warn!(%id, %error, "a removal is asked for again");
+                let mut told = asked.clone();
+                match done {
+                    Ok(changed) => told["done"] = json!(changed),
+                    Err(e) => told["refused"] = e.to_string().into(),
+                }
+                let name = format!("{}{id}", worker.ways_here());
+                let saved = worker.insist(h.as_ref(), &id, || async {
+                    owner::replace(h.as_ref(), &name, told.clone()).await?;
+                    Ok(())
+                });
+                if let Err(error) = saved.await {
+                    tracing::warn!(%id, %error, "an override is done again");
                 }
             }
-            worker.removing.lock().unwrap().remove(&id);
+            worker.due.over(u64::MAX, |by| by == id);
+            worker.beside_ways.lock().unwrap().remove(&id);
         });
-        None
+    }
+
+    /// The removals that overrides asked a former start for and that it did not end. The
+    /// builds behind them wait from here on, for [`Self::go_on_removing`].
+    pub(super) async fn left_removals(&self, h: &dyn Hub) -> Result<Vec<(String, Value)>> {
+        let mut left = Vec::new();
+        for name in h.doc_keys(&self.ways_here()).await? {
+            let Some(d) = h.doc_get(&name).await? else {
+                continue;
+            };
+            let asked = d.value;
+            let over = !asked["done"].is_null() || asked["refused"].is_string();
+            if over || asked["way"] != "tree-remove" {
+                continue;
+            }
+            let id = name[self.ways_here().len()..].to_owned();
+            self.way_due(&id, &asked);
+            left.push((id, asked));
+        }
+        Ok(left)
+    }
+
+    pub(super) fn go_on_removing(&self, h: &Bus, left: Vec<(String, Value)>) {
+        for (id, asked) in left {
+            self.do_beside(h.clone(), id, asked);
+        }
+    }
+
+    /// Take the recipe that `item` of an override names from main. `to` is the host that
+    /// the override was sent to.
+    pub(super) async fn activate(&self, h: &Bus, item: &Value, to: Option<&str>) -> Result<Value> {
+        ensure!(
+            item.get("host").is_none() || item["host"] == self.lane.cfg.host,
+            "different recipe host"
+        );
+        if let Some(here) = h.host() {
+            ensure!(
+                to == Some(here),
+                "address recipe activation to a builder host"
+            );
+        }
+        let unit = field(item, "id")?.to_owned();
+        let repo = match item.get("repo") {
+            Some(repo) => repo.as_str().context("invalid repository")?.to_owned(),
+            None => crate::unit::HOME.into(),
+        };
+        let admin = self.admin.clone();
+        let (of, name) = (repo.clone(), unit.clone());
+        let guard = self
+            .slots
+            .try_activation()
+            .context("another recipe activation is still running")?;
+        self.on_checkout(move || {
+            let _guard = guard;
+            admin.refresh(&of, &name)
+        })
+        .await?;
+        if h.host().is_some() {
+            self.share_placements(h.as_ref(), Some(&unit)).await?;
+        }
+        Ok(json!({"repo":repo,"unit":unit}))
     }
 
     /// Remove the place that `item` of an override names. The caller holds `cleanup`.
