@@ -63,35 +63,16 @@ impl AskedOn {
     }
 }
 
-/// The other units whose files the build or the tests of this one read. These are the rows of
-/// `units/checks/unit-reads.tsv`, also those that only a test in a checkout reads
-/// (hgl-ai#5517). `checks units` refuses a read that has no row there.
+/// The other units whose change voids a gate of this one. It is no copy of
+/// `units/checks/unit-reads.tsv`, which has each read of another unit, also by the tests behind
+/// the feature `integration`. A gate neither builds nor runs those, so a row there needs one here
+/// only if the gate's own build or tests read it (hgl-ai#5517). Each more holds up landings:
+/// with all of them a waiting `install` would hold up nearly every unit (`stack.rs`).
 fn reads(unit: &str) -> &'static [&'static str] {
     match unit {
-        "builder" => &["cap", "checks", "usage"],
-        "install" => &[
-            "builder",
-            "cap",
-            "checks",
-            "cli",
-            "console",
-            "coordinator",
-            "deploy",
-            "forge",
-            "lander",
-            "notifier",
-            "release",
-            "roles",
-            "rules",
-            "seat-agy",
-            "seat-claude",
-            "seat-codex",
-            "state",
-            "tester",
-            "tree",
-            "usage",
-        ],
-        "tester" => &["builder", "cap"],
+        // From when the tests that read these were in the gate.
+        "install" => &["rules", "release", "deploy", "seat-agy"],
+        "tester" => &["builder"],
         _ => &[],
     }
 }
@@ -267,9 +248,12 @@ mod tests {
             ("install", "units/release/unit.toml", false),
             ("install", "units/deploy/unit.toml", false),
             ("install", "units/seat-agy/unit.toml", false),
-            ("install", "units/tree/unit.toml", false),
-            ("install", "units/lander/src/lib.rs", false),
-            ("install", "units/watcher/unit.toml", true),
+            // Only tests outside the gate read these.
+            ("install", "units/tree/unit.toml", true),
+            ("install", "units/usage/unit.toml", true),
+            ("tester", "units/cap/src/lib.rs", true),
+            ("builder", "units/cap/src/lib.rs", true),
+            ("builder", "units/usage/src/main.rs", true),
             ("tester", "units/builder/tests.toml", false),
             ("tester", "units/builder/plans/hgl-ai/kit/tests.toml", false),
             (
@@ -277,10 +261,7 @@ mod tests {
                 "units/builder/plans/hgl-ai/contracts/tests.toml",
                 false,
             ),
-            ("tester", "units/cap/src/lib.rs", false),
             ("tester", "units/tree/unit.toml", true),
-            ("builder", "units/cap/src/lib.rs", false),
-            ("builder", "units/usage/src/main.rs", false),
             ("builder", "units/tester/tests.toml", true),
             ("tree", "units/README.md", false),
             ("tree", "units", false),

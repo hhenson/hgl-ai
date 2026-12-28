@@ -651,9 +651,11 @@ Several asks have their gates at once, and landings stay one at a time (#4751, `
   the merges of the head with each. The merge with the earlier one is made again, and has to be the
   `tree` that the build states.
 - **No input of a unit** are `design/`, `docs/` and `units/<other>/`, but not
-  `units/checks/` and not a unit that this one reads, by the rows of
-  `units/checks/unit-reads.tsv`. `reads` in `src/past.rs` has the same rows: a new one goes into
-  both. So a gate of `install` outlasts a landing of few other units.
+  `units/checks/` and not a unit that `reads` in `src/past.rs` names for this one:
+  `rules`, `release`, `deploy` and `seat-agy` for `install`, and `builder` for `tester`.
+  `units/checks/unit-reads.tsv` has more rows, as it also counts the tests behind the feature
+  `integration`, which no gate builds or runs (#5517). A new row there needs one in `reads` only
+  if the gate's own build or tests read that unit.
   A gate of `units/checks` itself runs the changed checks over the whole tree, so each path is
   an input of it (#6035): it counts on a later `main` only if no path differs.
   Any other path, such as `kit/`, `contracts/`, the root's files, `.cargo/` or `ci/`,
