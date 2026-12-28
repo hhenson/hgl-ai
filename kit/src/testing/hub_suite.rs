@@ -1653,8 +1653,8 @@ pub async fn requests_by_host(f: &dyn Fixture) {
     c.stop().await.unwrap();
 }
 
-/// C takes only what names it. A shared request is there first and C passes it by, also
-/// where C is the only one up. B then takes it from the hub as a first delivery.
+/// C takes only what names it. A shared request is stored first and C, the only one up,
+/// never has it: B then gets it as a first delivery.
 pub async fn leaves_shared_requests_to_the_others(f: &dyn Fixture) {
     let single = f.connect("answerer").await;
     assert!(matches!(
@@ -1662,35 +1662,48 @@ pub async fn leaves_shared_requests_to_the_others(f: &dyn Fixture) {
         Err(HubError::Invalid(_))
     ));
     let asker = f.connect("asker").await;
-    let until = f.clock().now() + chrono::Duration::seconds(30);
+    let clock = f.clock();
+    clock.set(crate::clock::whole_second_up(clock.now()));
+    let until = clock.now() + chrono::Duration::seconds(30);
     let mut c = Service::new("per-host", "v1", f.connect("per-host.host-c").await)
-        .boot(f.clock().now(), Some("Machine-Name"))
-        .started(f.clock().now())
+        .boot(clock.now(), Some("Machine-Name"))
+        .started(clock.now())
         .addressed_only()
         .start(Worker)
         .await
         .unwrap();
     let work = |id: &str| Draft::new("req.per-host.work.item", json!({})).id(id);
-    let shared = asker.request(work("left-shared"), until);
-    tokio::pin!(shared);
+    // The immediate deadline ends the wait once the hub has stored the request.
+    let shared = asker.request(work("left-shared"), clock.now()).await;
+    let id = "left-shared".to_owned();
+    assert_eq!(shared.unwrap(), Answer::NoAnswer { id });
     for named in [
         Draft::new("req.per-host.health", json!({})).id("left-health"),
         work("left-named"),
     ] {
-        let answer = tokio::select! {
-            biased;
-            r = &mut shared => panic!("taken by one that takes no shared request: {r:?}"),
-            r = asker.request(named.host("host-c"), until) => reply(r),
-        };
+        let answer = reply(asker.request(named.host("host-c"), until).await);
         assert_eq!(answer.env.sender, "per-host.host-c");
         assert_eq!(answer.body["state"], "done");
     }
-    let b = start_worker(f, "per-host.host-b").await;
-    assert_eq!(reply(shared.await).env.sender, "per-host.host-b");
+    let b = f.connect("per-host.host-b").await;
+    let mut requests = b.requests("per-host").await.unwrap();
+    let got = loop {
+        let got = next(&mut requests).await;
+        if got.message.as_ref().unwrap().env.id == "left-shared" {
+            break got;
+        }
+        // The original of an earlier check, whose passed copy was answered.
+        got.ack().await.unwrap();
+    };
+    assert_eq!(got.delivered, 1, "another instance had it");
+    let m = got.message.as_ref().unwrap();
+    b.answer(m, Reply::done().body(&m.env.id)).await.unwrap();
+    got.ack().await.unwrap();
+    let answer = reply(asker.request(work("left-shared"), until).await);
+    assert_eq!(answer.env.sender, "per-host.host-b");
     let did = c.wait(|s| s.settled.len() == 2).await;
     assert_eq!(did.answered, ["left-health", "left-named"]);
     assert!(did.passed.is_empty() && did.deferred.is_empty(), "{did:?}");
-    b.stop().await.unwrap();
     c.stop().await.unwrap();
 }
 
