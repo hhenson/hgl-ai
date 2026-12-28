@@ -551,6 +551,15 @@ async fn a_held_set_goes_on_after_its_last_revision_rolled_off() {
 #[tokio::test]
 async fn a_held_set_reloads_after_its_last_revision_is_removed() {
     let f = Nats::start().await;
+    // The normal KV stream forbids message deletion. Allow it for this fixture.
+    let admin = f.hub.admin();
+    let bucket = "KV_doc_shelf";
+    let original = admin.get_stream(bucket).await.unwrap();
+    let mut config = original.cached_info().config.clone();
+    config.deny_delete = false;
+    admin.delete_stream(bucket).await.unwrap();
+    let stream = admin.create_stream(config).await.unwrap();
+
     let hub = f.connect("shelf").await;
     let held = hub.doc_hold("doc.shelf.removed.").await.unwrap();
     let (still, other, removed) = (
@@ -564,7 +573,6 @@ async fn a_held_set_reloads_after_its_last_revision_is_removed() {
     let last = hub.doc_update(removed, json!(1), first).await.unwrap();
     let was = held.newest().await.unwrap();
 
-    let stream = f.hub.admin().get_stream("KV_doc_shelf").await.unwrap();
     assert!(stream.delete_message(last.0).await.unwrap());
     hub.doc_update(other, json!(2), other_rev).await.unwrap();
 

@@ -104,7 +104,7 @@ impl Worker {
     }
 
     async fn try_publish_ended(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
-        publish(h, &get(h, id).await?.value).await?;
+        publish(h, &get(h, id).await?.value, &self.lane).await?;
         self.artifact_ended(h, id).await?;
         get(h, id).await
     }
@@ -156,7 +156,7 @@ impl Worker {
             let mut d = get(h, id).await?;
             if !pending(&d.value) {
                 self.keep(h, &d.value).await;
-                return publish(h, &d.value).await;
+                return publish(h, &d.value, &self.lane).await;
             }
             self.check_owner(&d.value)?;
             cut_short(&mut d.value);

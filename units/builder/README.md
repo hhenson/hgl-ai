@@ -1155,6 +1155,11 @@ is kept in `doc.builder.first-asked.<id>`.
 Build and tree overrides follow the saved owner. Use `--host HOST` for
 recipe activation and `override recipe` on a per-host installation.
 
+Failed worker build notes carry redacted step excerpts. Set
+`HGL_AI_FAILURE_LOG_BYTES` in the builder service environment to change the
+total excerpt budget. It defaults to 24 KiB, and 0 omits excerpts. The message
+size limit can reduce the available budget.
+
 ## Past a stall
 
 `build status ID` names in `way_out` the command that gets past the build's state.
