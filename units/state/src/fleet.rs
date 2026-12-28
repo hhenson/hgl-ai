@@ -493,16 +493,6 @@ impl Fleet {
             }
         }
         if e.kind == "evt.bridge.turn" {
-            if parts["kind"] == "control"
-                && b["phase"] == "ended"
-                && b["outcome"] == "clean"
-                && let Some(at) = b["ended_at"].as_str()
-                && s["last_good_turn_ended_at"]
-                    .as_str()
-                    .is_none_or(|last| at > last)
-            {
-                s["last_good_turn_ended_at"] = json!(at);
-            }
             if b["phase"] == "started" {
                 remove(s, &["held"]);
                 self.bridge_waits.remove(&key);
@@ -740,15 +730,7 @@ fn emit(v: &mut Value, e: &Event, out: &mut BTreeMap<String, Value>) {
     // Some bridge fields have a wider domain than their seat equivalent.
     // Never discard an otherwise complete binding for optional metadata.
     for field in [
-        "profile",
-        "effort",
-        "activity",
-        "held",
-        "turn",
-        "pending",
-        "waits",
-        "topics",
-        "last_good_turn_ended_at",
+        "profile", "effort", "activity", "held", "turn", "pending", "waits", "topics",
     ] {
         if let Some(value) = v.get(field)
             && !schema::field("doc.state.seat.v2", field, value)
@@ -883,39 +865,6 @@ mod tests {
     const CONTROL: &str = "doc.state.seat.control.seat_5fa";
     const WORKER: &str = "doc.state.seat.worker.impl.demo.7";
     const TOPIC: &str = "doc.state.seat.topic.seat_5fa.demo.7";
-
-    #[test]
-    fn control_seat_keeps_the_latest_clean_turn_end() {
-        let mut fleet = Fleet::default();
-        let mut docs = BTreeMap::new();
-        let seat = control_seat();
-        fold(&mut fleet, &mut docs, &seat, 1);
-        assert!(docs[CONTROL].get("last_good_turn_ended_at").is_none());
-
-        let record: Value = serde_json::from_str(include_str!(
-            "../../../contracts/bridge/doc.bridge.seat.v2.examples/ok/control-distil-end.json"
-        ))
-        .unwrap();
-        let mut end = json!({
-            "env": {"id":"turn-end","kind":"evt.bridge.turn","v":2,
-                "time":"20261220T020500Z","sender":"bridge.host-a"},
-            "body":record["turns"][0]["body"]
-        });
-        end["body"]["seat"] = seat["body"]["seat"].clone();
-        let at = "20261220T020500Z";
-        end["body"]["ended_at"] = json!(at);
-        fold(&mut fleet, &mut docs, &end, 2);
-        assert_eq!(docs[CONTROL]["last_good_turn_ended_at"], at);
-        for (seq, outcome) in [(3, "failed"), (4, "quota")] {
-            end["env"]["id"] = json!(format!("turn-end-{seq}"));
-            end["body"]["outcome"] = json!(outcome);
-            end["body"]["ended_at"] = json!("20261220T021000Z");
-            fold(&mut fleet, &mut docs, &end, seq);
-            assert_eq!(docs[CONTROL]["last_good_turn_ended_at"], at);
-        }
-        fold(&mut fleet, &mut docs, &seat, 5);
-        assert_eq!(docs[CONTROL]["last_good_turn_ended_at"], at);
-    }
 
     fn worker_seat() -> Value {
         let mut seat: Value = serde_json::from_str(include_str!(

@@ -47,16 +47,6 @@
           "minimum": 0,
           "description": "As the note has it."
         },
-        "retry_at": {
-          "type": "string",
-          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-          "description": "The earliest time at which a failed pass is tried again."
-        },
-        "retry_of": {
-          "type": "integer",
-          "minimum": 1,
-          "description": "The EVT place that started the original pass, where this is its one retry."
-        },
         "ended": {
           "type": "object",
           "description": "Its end, whatever `how` says. Absent: the note still waits, or its turn runs.",

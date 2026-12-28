@@ -764,6 +764,16 @@ impl Rig {
             .collect()
     }
 
+    fn seat_notices(&self) -> Vec<Message> {
+        self.p
+            .hub
+            .stored()
+            .into_iter()
+            .map(|s| s.decode().unwrap())
+            .filter(|m| m.env.kind == "evt.coordinator.decision" && m.body["action"] == "alert")
+            .collect()
+    }
+
     fn alerts(&self) -> Vec<Value> {
         self.p
             .hub
@@ -1571,32 +1581,41 @@ async fn a_series_reports_once_and_only_a_clean_turn_recovers_it() {
     r.end(&note, "quota").await;
     note.env.id = "second-failure".into();
     r.end(&note, "failed").await;
-    assert!(r.alerts().is_empty());
+    assert!(r.seat_notices().is_empty());
 
     note.env.id = "third-failure".into();
     let third = r.end(&note, "prep-failed").await;
     r.again(&third).await;
-    assert_eq!(r.alerts().len(), 1);
-    let opened = r.alerts().remove(0);
-    assert_eq!(opened["state"], "open");
-    assert_eq!(opened["seat"], json!({"kind":"control","name":"triage"}));
-    assert_eq!(opened["count"], 3);
-    assert_eq!(opened["since"], first.body["ended_at"]);
-    assert_eq!(opened["reason"], "could not prepare");
+    assert_eq!(r.seat_notices().len(), 1);
+    let opened = r.seat_notices().remove(0);
+    assert_eq!(opened.body["state"], "applied");
+    assert_eq!(opened.body["rule"], "seat-failures");
+    let since = first.body["ended_at"].as_str().unwrap();
+    assert_eq!(
+        opened.body["reason"],
+        format!("triage failed 3 turns since {since}: could not prepare")
+    );
 
     note.env.id = "fourth-failure".into();
     r.end(&note, "failed").await;
     note.env.id = "quota-after-notice".into();
     r.end(&note, "quota").await;
-    assert_eq!(r.alerts().len(), 1);
+    assert_eq!(r.seat_notices().len(), 1);
     note.env.id = "recovery".into();
     r.end(&note, "clean").await;
-    assert_eq!(r.alerts().len(), 2);
-    assert_eq!(r.alerts()[1]["state"], "recovered");
-    assert_eq!(r.alerts()[1]["opening"], opened["opening"]);
+    assert_eq!(r.seat_notices().len(), 2);
+    let recovered = &r.seat_notices()[1];
+    assert_eq!(recovered.body["rule"], "seat-recovered");
+    assert_eq!(recovered.env.id, format!("{}-over", opened.env.id));
+    assert!(
+        recovered.body["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("triage recovered at ")
+    );
 
     note.env.id = "new-series".into();
     r.end(&note, "failed").await;
-    assert_eq!(r.alerts().len(), 2);
+    assert_eq!(r.seat_notices().len(), 2);
     r.published();
 }

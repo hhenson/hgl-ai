@@ -43,7 +43,7 @@ impl Handling<'_> {
             None => (Series::default(), None),
         };
         if series.pending.is_some() {
-            revision = Some(flush(hub, &key, &seat, &mut series, revision).await?);
+            revision = Some(flush(hub, &key, &mut series, revision).await?);
         }
         if good && revision.is_none() {
             return Ok(());
@@ -73,63 +73,53 @@ impl Handling<'_> {
                 .filter_map(Value::as_str)
                 .find(|s| !s.trim().is_empty())
                 .unwrap_or("turn failed");
-                series.pending = Some((
-                    opening.clone(),
-                    json!({
-                        "cause":"seat_failures", "opening":opening, "state":"open", "seat":seat,
-                        "count":series.count, "since":since, "reason":crate::redact::single_line(reason, 512)
-                    }),
-                ));
+                let reason = crate::redact::single_line(reason, 512);
+                let name = seat.written();
+                let line = format!(
+                    "{name} failed {} turns since {since}: {reason}",
+                    series.count
+                );
+                series.pending = Some((opening.clone(), notice(m, "seat-failures", line)));
                 series.opening = Some(opening);
             }
         } else {
             if let Some(opening) = series.opening.take() {
-                series.pending = Some((
-                    format!("{opening}-over"),
-                    json!({
-                        "cause":"seat_failures", "opening":opening, "state":"recovered", "seat":seat,
-                        "at":b["ended_at"]
-                    }),
-                ));
+                let name = seat.written();
+                let at = b["ended_at"].as_str().unwrap_or_default();
+                let line = format!("{name} recovered at {at}");
+                series.pending =
+                    Some((format!("{opening}-over"), notice(m, "seat-recovered", line)));
             }
             series.count = 0;
             series.since = None;
         }
         let revision = save(hub, &key, revision, &series).await?;
         if series.pending.is_some() {
-            flush(hub, &key, &seat, &mut series, Some(revision)).await?;
+            flush(hub, &key, &mut series, Some(revision)).await?;
         }
         Ok(())
     }
 }
 
+fn notice(m: &Message, rule: &str, reason: String) -> Value {
+    json!({"trigger":m.place.seq,"rule":rule,"action":"alert","state":"applied",
+        "to":null,"candidates":[],"reason":reason})
+}
+
 async fn flush(
     hub: &dyn Hub,
     key: &str,
-    seat: &Seat,
     series: &mut Series,
     revision: Option<Revision>,
 ) -> Result<Revision> {
     if let Some((id, body)) = series.pending.take() {
-        let draft = Draft::new("evt.coordinator.alert", body.clone())
+        let draft = Draft::new("evt.coordinator.decision", body.clone())
             .v(2)
             .id(id);
         if routing::published(hub, &draft, None).await?.is_none() {
             hub.publish(draft).await?;
-            if body["state"] == "open" {
-                eprintln!(
-                    "coordinator: {} failed {} turns since {}: {}",
-                    seat.written(),
-                    body["count"],
-                    body["since"].as_str().unwrap_or_default(),
-                    body["reason"].as_str().unwrap_or_default()
-                );
-            } else {
-                eprintln!(
-                    "coordinator: {} recovered at {}",
-                    seat.written(),
-                    body["at"].as_str().unwrap_or_default()
-                );
+            if let Some(line) = body["reason"].as_str() {
+                eprintln!("coordinator: {line}");
             }
         }
     }
