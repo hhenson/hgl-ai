@@ -639,29 +639,43 @@ mod tests {
 
     #[test]
     fn external_redirect_conflict_leaves_both_account_files_alone() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
         let dir = OwnedDir::new("worker-conflict")?;
         let root = dir.path().canonicalize()?;
         let external = root.join("system.gitconfig");
         std::fs::write(&external, "")?;
         let home = root.join("account");
         std::fs::create_dir(&home)?;
+        let mode = |mode| std::fs::set_permissions(&home, PermissionsExt::from_mode(mode));
+        // Whatever the umask of this run left.
+        mode(0o700)?;
         let path = home.join("worker.git");
         let old = render(API, "v3-worker", "tok1")?;
         keep_secret(&home, &path, &old, false)?;
         let system = Git {
-            external: Some(external),
+            external: Some(external.clone()),
             ..Git::default()
         };
-
-        let err = keep(&system, &home, &path, &login("v3-worker", Some("tok2"))).unwrap_err();
-        assert!(err.to_string().contains("system.gitconfig"), "{err:#}");
-        assert_eq!(std::fs::read_to_string(&path)?, old);
-
         let redirects = Redirects::landing(API, "mirror")?;
-        let err = keep_staged_redirects(&system, &git(&home)?, &home, &redirects).unwrap_err();
-        assert!(err.to_string().contains("system.gitconfig"), "{err:#}");
-        assert!(!home.join(".config").exists());
-        assert!(system.logins.borrow().is_empty());
+
+        // A new directory has 0775 under the umask 0002 and 0755 under 0022. The first is
+        // refused before the conflict is looked for, so it would hide it.
+        for (made, why) in [
+            (0o775, "unsafe directory"),
+            (0o755, "system.gitconfig"),
+            (0o700, "system.gitconfig"),
+        ] {
+            mode(made)?;
+            let err = keep(&system, &home, &path, &login("v3-worker", Some("tok2"))).unwrap_err();
+            assert!(err.to_string().contains(why), "{made:o}: {err:#}");
+            assert_eq!(std::fs::read_to_string(&path)?, old);
+
+            let err = keep_staged_redirects(&system, &git(&home)?, &home, &redirects).unwrap_err();
+            assert!(err.to_string().contains("system.gitconfig"), "{err:#}");
+            assert!(!home.join(".config").exists());
+            assert_eq!(std::fs::read_to_string(&external)?, "");
+            assert!(system.logins.borrow().is_empty());
+        }
         Ok(())
     }
 
