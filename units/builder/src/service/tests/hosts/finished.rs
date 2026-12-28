@@ -1,7 +1,10 @@
 //! hgl-ai#6569: no build request waits for tree, and finished places go without an event.
 use super::*;
 use crate::lane::scripted::Script;
-use std::sync::mpsc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    mpsc,
+};
 use tokio::sync::oneshot;
 
 const PLACE: &str = "host-a=demo=12";
@@ -197,7 +200,7 @@ async fn requests_are_answered_beside_a_cleanup_a_list_and_their_own_checkout() 
         removal.send(()).unwrap();
         let told = |m: &MemoryHub| {
             let mut writes = m.writes().into_iter();
-            writes.any(|w| w.name == "doc.builder.removal.over")
+            writes.any(|w| w.name == "doc.builder.removal.over" && !w.value["done"].is_null())
         };
         memory.until(told).await;
         clock.advance(chrono::Duration::minutes(2));
@@ -207,7 +210,10 @@ async fn requests_are_answered_beside_a_cleanup_a_list_and_their_own_checkout() 
     assert_eq!(answer.body["state"], "done", "{}", answer.body);
     assert_eq!(
         removed(&script),
-        ["host-a=demo=13 --life 0", "host-a=demo=14 --salvage"]
+        [
+            "host-a=demo=13 --life 0",
+            "host-a=demo=14 --salvage --id over"
+        ]
     );
 
     let (lists, list) = hold(&script.list);
@@ -254,9 +260,8 @@ async fn the_place_of_a_task_that_is_closed_goes_without_an_event() {
         assert!(removed(&script).is_empty(), "no word of the task");
         task(&memory, &at, None).await;
         site.worker.end_finished(h).await.unwrap();
-        // The second tells tree that the lives up to the end are over.
         let expected: &[&str] = if goes {
-            &["host-a=demo=12 --life 70", "host-a=demo=12 --life 90"]
+            &["host-a=demo=12 --life 70"]
         } else {
             &[]
         };
@@ -309,10 +314,7 @@ async fn an_end_of_the_event_stream_before_ends_no_life_of_this_one() {
     clock.advance(hours(1));
     task(&memory, &at, None).await;
     site.worker.end_finished(h).await.unwrap();
-    assert_eq!(
-        removed(&script),
-        ["host-a=demo=12 --life 20", "host-a=demo=12 --life 60"]
-    );
+    assert_eq!(removed(&script), ["host-a=demo=12 --life 20"]);
     assert_eq!(journal(h).await["done"], true);
 }
 
@@ -415,9 +417,8 @@ async fn an_unfinished_end_is_settled_before_those_of_later_lives() {
             site.worker.resume_landings(h).await.unwrap();
             assert_eq!(get(h, FIRST).await.unwrap().value["gone"], true);
             assert_eq!(journal(h).await["done"], true);
-            assert_eq!(removed(&script), ["host-a=demo=12 --life 80"]);
+            assert!(removed(&script).is_empty());
             assert!(get(h, SECOND).await.unwrap().value["gone"].is_null());
-            script.tree.lock().unwrap().removed.clear();
         }
         // They are given again too.
         for m in [&second, &third, &second, &third] {
@@ -428,8 +429,6 @@ async fn an_unfinished_end_is_settled_before_those_of_later_lives() {
             all["next"] = json!({"ended":true,"builds":[id],"end":{"place":99,"evt":evt}});
             assert_eq!(journal(h).await, all);
             assert!(site.worker.finish_salvage(h, "demo", 12).await.unwrap());
-            assert_eq!(removed(&script), ["host-a=demo=12 --life 80"]);
-            script.tree.lock().unwrap().removed.clear();
         }
         // The artifact of life 85 is waited for, though life 95 landed nothing.
         assert_eq!(journal(h).await["builds"], json!([id]));
@@ -437,10 +436,7 @@ async fn an_unfinished_end_is_settled_before_those_of_later_lives() {
         assert!(removed(&script).is_empty());
         artifact(h, &landed, &id, "pass").await;
         site.worker.resume_landings(h).await.unwrap();
-        assert_eq!(
-            removed(&script),
-            ["host-a=demo=12 --life 95", "host-a=demo=12 --life 99"]
-        );
+        assert_eq!(removed(&script), ["host-a=demo=12 --life 95"]);
         let row = journal(h).await;
         assert_eq!(
             (&row["done"], &row["end"]["place"]),
@@ -478,10 +474,7 @@ async fn an_end_that_an_event_told_spares_the_life_that_came_after_it() {
     fill(&memory, 110);
     let (_, end) = close(&memory, 12);
     site.worker.handle(site.h.clone(), &end).await.unwrap();
-    assert_eq!(
-        removed(&script),
-        ["host-a=demo=12 --life 95", "host-a=demo=12 --life 110"]
-    );
+    assert_eq!(removed(&script), ["host-a=demo=12 --life 95"]);
     let gone = get(h, SECOND).await.unwrap().value;
     assert_eq!(
         (&gone["status"], &gone["gone"]),
@@ -489,14 +482,207 @@ async fn an_end_that_an_event_told_spares_the_life_that_came_after_it() {
     );
 }
 
-/// Tree marks the lives up to the end, so that a late `make` of life 70 is refused.
+/// Tree is never told an end above the life of the place: it would remove one that came since.
+/// So the builder itself refuses a late build of an ended life.
 #[tokio::test(start_paused = true)]
-async fn a_host_without_a_checkout_tells_tree_how_far_the_lives_have_ended() {
-    let (memory, _, site, script) = site().await;
+async fn a_host_without_a_checkout_makes_none_for_an_ended_life() {
+    let (memory, clock, site, script) = site().await;
+    let h = site.h.as_ref();
     fill(&memory, 80);
     let (_, end) = close(&memory, 12);
     site.worker.handle(site.h.clone(), &end).await.unwrap();
-    assert_eq!(removed(&script), ["host-a=demo=12 --life 80"]);
+    assert_eq!(removed(&script), ["host-a=demo=12 --life 0"]);
+    // An end that names no event takes nothing from that.
+    let word = inject(&memory, &decision(12, "closed", 0));
+    site.worker.handle(site.h.clone(), &word).await.unwrap();
+    assert_eq!(journal(h).await["done"], true);
+    built(h, FIRST, 70, "queued").await;
+    built(h, SECOND, 81, "queued").await;
+    built(h, THIRD, 0, "queued").await;
+    let over = async |id: &str| {
+        let r = get(h, id).await.unwrap().value;
+        let cancel = Cancel::default();
+        let Err(why) = site.worker.prepare(h, &r, &[], &cancel).await else {
+            return false;
+        };
+        why.to_string().ends_with("of the task has ended")
+    };
+    assert!(over(FIRST).await);
+    // One without a life takes the place as tree has it.
+    assert!(!over(SECOND).await && !over(THIRD).await);
+    // The numbers of an EVT made since say nothing of that end.
+    clock.advance(hours(1));
+    memory.remake_stream("EVT");
+    assert!(!over(FIRST).await);
+}
+
+/// The events of three lives come in any order, and each names its builds.
+#[test]
+fn a_late_end_keeps_its_builds_and_lowers_no_later_one() {
+    let end = |place: u64, builds: Value| json!({"ended":true,"builds":builds,"end":{"place":place,"evt":"a"}});
+    let of = |row: &Value| (row["end"]["place"].clone(), row["builds"].clone());
+    let mut row = json!({"repo":"demo","issue":12});
+    for part in [
+        end(80, json!([])),
+        end(99, json!([])),
+        end(90, json!(["b"])),
+        end(70, json!(["a"])),
+        end(90, json!(["b"])),
+    ] {
+        landing::join(&mut row, &part, false);
+    }
+    assert_eq!(of(&row), (json!(80), json!(["a"])));
+    assert_eq!(of(&row["next"]), (json!(99), json!(["b"])));
+    row["done"] = true.into();
+    assert!(landing::follow(&mut row));
+    assert_eq!(of(&row), (json!(99), json!(["b"])));
+    assert_eq!(row["past"]["place"], 80);
+}
+
+/// The operator's word on an earlier life can come after the task was opened again.
+#[tokio::test(start_paused = true)]
+async fn a_word_that_names_no_closure_does_not_show_that_nothing_landed() {
+    let (memory, clock, site, script) = site().await;
+    fill(&memory, 80);
+    inject(&memory, &decision(12, "closed", 0));
+    let at = stamp(clock_now(&memory));
+    let cause = inject(&memory, &issue_event("issue-closed", 12, &at));
+    inject(&memory, &decision(12, "closed", 0));
+    clock.advance(hours(2));
+    task(&memory, &at, None).await;
+    listed(&script, json!([row(PLACE, 70)]));
+    let h = site.h.as_ref();
+    site.worker.end_finished(h).await.unwrap();
+    assert!(journal(h).await.is_null());
+    inject(&memory, &decision(12, "closed", cause.place.seq));
+    site.worker.end_finished(h).await.unwrap();
+    assert_eq!(removed(&script), ["host-a=demo=12 --life 70"]);
+}
+
+/// Each event read costs a request to the hub, also one of another kind.
+#[tokio::test(start_paused = true)]
+async fn one_reading_of_the_events_serves_all_finished_tasks() {
+    let (memory, clock, site, script) = site().await;
+    let state = memory.connect("state");
+    let tasks = 12..52_u64;
+    let mut rows = Vec::new();
+    for issue in tasks.clone() {
+        let (at, _) = close(&memory, issue);
+        let doc = json!({"repo":"demo","issue":issue,"closed_at":at});
+        let name = format!("doc.state.task.demo.{issue}");
+        state.doc_create(&name, doc).await.unwrap();
+        rows.push(row(&format!("host-a=demo={issue}"), 0));
+        fill(&memory, issue * 60);
+    }
+    // The last closure has no decision yet.
+    let open = inject(
+        &memory,
+        &issue_event("issue-closed", 60, &stamp(clock_now(&memory))),
+    );
+    let doc = json!({"repo":"demo","issue":60,"closed_at":open.body["closed_at"]});
+    state
+        .doc_create("doc.state.task.demo.60", doc)
+        .await
+        .unwrap();
+    rows.push(row("host-a=demo=60", 0));
+    clock.advance(hours(2));
+    listed(&script, Value::Array(rows));
+    let count = Arc::new(AtomicUsize::new(0));
+    let counted = count.clone();
+    let counts = faulty::Faulty::picked(&site.h, move |call, _, _| {
+        counted.fetch_add(usize::from(call == "event_next"), Ordering::Relaxed);
+        faulty::Fault::No
+    });
+    let reads = || count.load(Ordering::Relaxed);
+    site.worker.end_finished(counts.as_ref()).await.unwrap();
+    assert_eq!(removed(&script).len(), tasks.count());
+    let events = usize::try_from(open.place.seq).unwrap();
+    let first = reads();
+    assert!(first <= events + 512, "{first} reads of {events} events");
+    // What was read is not read again.
+    site.worker.end_finished(counts.as_ref()).await.unwrap();
+    assert!(reads() - first <= 1);
+}
+
+/// The life that the request is about is known before it waits for the cleanups.
+#[tokio::test(start_paused = true)]
+async fn an_override_removes_only_the_life_that_stood_when_it_came() {
+    let ask = json!({"env":{"id":"over","kind":"req.builder.override","v":3,
+        "time":"20261218T172001Z","sender":"operator"},"body":{"way":"tree-remove",
+        "item":{"id":PLACE,"host":LINUX},"reason":"a test"}});
+    let name = "doc.builder.removal.over";
+    // What stands when it comes and when its turn has come, and what tree is asked.
+    for (before, after, args) in [
+        (
+            json!([row(PLACE, 70)]),
+            json!([row(PLACE, 90)]),
+            Some("--life 70 "),
+        ),
+        (json!([row(PLACE, 70)]), json!([]), Some("--life 70 ")),
+        (json!([]), json!([]), Some("")),
+        (json!([]), json!([row(PLACE, 90)]), None),
+        (
+            json!([row(PLACE, Value::Null)]),
+            json!([row(PLACE, 90)]),
+            None,
+        ),
+        // Opened after the request.
+        (json!([row(PLACE, 95)]), json!([row(PLACE, 95)]), None),
+    ] {
+        let (memory, clock, site, script) = site().await;
+        let h = site.h.as_ref();
+        let place = hgl_ai_kit::Place::new("REQ", 1).with_accepted_at(clock_now(&memory));
+        let m = Message::decode(ask.to_string().as_bytes(), place).unwrap();
+        clock.advance(hours(1));
+        fill(&memory, 95);
+        inject(&memory, &issue_event("issue-opened", 12, ""));
+        built(h, FIRST, 70, "pass").await;
+        built(h, SECOND, 90, "pass").await;
+        // Another end waits for the operator, that of life 90.
+        let evt = crate::service::finished::made(h).await.unwrap();
+        let waits = json!({"repo":"demo","issue":12,"ended":true,"builds":[],
+            "waiting_for_salvage":true,"end":{"place":93,"evt":evt}});
+        h.doc_create(ROW, waits.clone()).await.unwrap();
+        listed(&script, before.clone());
+        let held = site.worker.cleanup.lock().await;
+        assert!(site.worker.removal(site.h.clone(), &m).await.is_none());
+        let wrote = |m: &MemoryHub| m.writes().iter().any(|w| w.name == name);
+        memory.until(wrote).await;
+        listed(&script, after.clone());
+        // A builder that stopped before tree's answer was saved asks under the same id.
+        let saved = h.doc_get(name).await.unwrap().unwrap().value;
+        drop(held);
+        let over = |m: &MemoryHub| {
+            let mut all = m.writes().into_iter().filter(|w| w.name == name);
+            all.any(|w| !w.value["done"].is_null() || !w.value["refused"].is_null())
+        };
+        memory.until(over).await;
+        let outcome = site.worker.removal(site.h.clone(), &m).await.unwrap();
+        assert_eq!(
+            matches!(outcome, WayOutcome::Done(_)),
+            args.is_some(),
+            "{before}"
+        );
+        let expected = args.map(|life| format!("{PLACE} --salvage {life}--id over"));
+        assert_eq!(removed(&script), Vec::from_iter(expected.clone()));
+        if saved["target"]["life"] == 70 {
+            let gone = async |id| get(h, id).await.unwrap().value["gone"] == true;
+            assert!(gone(FIRST).await);
+            // The row and the builds of the later life are not what was removed.
+            let stands = !after.as_array().unwrap().is_empty();
+            assert_eq!(gone(SECOND).await, !stands);
+            assert_eq!(journal(h).await == waits, stands);
+        }
+        let Some(expected) = expected else { continue };
+        let old = h.doc_get(name).await.unwrap().unwrap();
+        h.doc_update(name, saved, old.revision).await.unwrap();
+        let writes = memory.writes().len();
+        assert!(site.worker.removal(site.h.clone(), &m).await.is_none());
+        memory
+            .until(|m: &MemoryHub| m.writes()[writes..].iter().any(|w| w.name == name))
+            .await;
+        assert_eq!(removed(&script), [expected.clone(), expected]);
+    }
 }
 
 /// The decision alone names the builds of the landing that it is by.

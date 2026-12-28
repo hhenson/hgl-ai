@@ -307,7 +307,7 @@ async fn without_and_again_keep_the_only_step_as_an_omission() {
 
 struct Activation;
 impl Admin for Activation {
-    fn remove_place(&self, _: &str) -> Result<Value> {
+    fn remove_place(&self, _: &str, _: Option<u64>, _: &str) -> Result<Value> {
         unreachable!()
     }
     fn refresh(&self, repo: &str, unit: &str) -> Result<()> {

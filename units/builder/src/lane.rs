@@ -637,6 +637,20 @@ impl Lane {
         }
         Ok(found)
     }
+    /// What tree lists of the whole place `key`: null for no tree, else its `life`, which is
+    /// null for a main tree and where tree does not know it.
+    pub(crate) fn place_listed(&self, key: &str) -> Result<Value> {
+        let rows = self.listed()?;
+        let of_place = |row: &&Value| {
+            let rest = row["key"].as_str().and_then(|k| k.strip_prefix(key));
+            // Of a repository the main tree alone: its tasks have places of their own.
+            rest.is_some_and(|r| r.is_empty() || r.starts_with('=') && key.matches('=').count() > 1)
+        };
+        let mut rows = rows.as_array().context("invalid tree list")?.iter();
+        Ok(rows
+            .find(of_place)
+            .map_or(Value::Null, |row| json!({"life":row["life"]})))
+    }
     /// At task end another service can have removed the place already. Tree
     /// removes it only where it is of `life` or an earlier one.
     pub(crate) fn remove_ended_place(&self, place: &str, life: u64) -> Result<()> {

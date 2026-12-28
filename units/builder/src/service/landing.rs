@@ -96,34 +96,60 @@ fn older(part: &Value, row: &Value) -> bool {
 /// Add `part` of an end to the task's row. Once that is whole it stays what it is until it
 /// is done, and `next` keeps what later ends tell meanwhile. `stands`: the place is there,
 /// so what is done is to be done again.
-fn join(row: &mut Value, part: &Value, stands: bool) {
+pub(super) fn join(row: &mut Value, part: &Value, stands: bool) {
     let again = stands && row["done"] == true;
-    if !again && holds(row, part) || older(part, row) {
+    if older(part, row) {
+        if row["done"] != true {
+            wait_for(row, part);
+        }
+        return;
+    }
+    if !again && holds(row, part) {
         return;
     }
     if again || row["unproven"] == true && part["end"].is_object() {
         // Nothing of the row is under way.
         let next = row["next"].take();
-        *row = json!({"repo":row["repo"],"issue":row["issue"]});
-        extend(row, &next);
+        renew(row, &next);
     }
     if row["done"] != true && !whole(row) {
         return extend(row, part);
     }
-    if !older(part, &row["next"]) {
-        extend(&mut row["next"], part);
-        follow(row);
+    if older(part, &row["next"]) {
+        return wait_for(&mut row["next"], part);
+    }
+    extend(&mut row["next"], part);
+    follow(row);
+}
+
+/// An end that comes late, after that of a later life, still names builds to wait for.
+fn wait_for(row: &mut Value, part: &Value) {
+    if row["builds"].is_array() && part["builds"].is_array() {
+        extend(row, &json!({"builds":part["builds"]}));
     }
 }
 
+/// `next` takes the place of the row. The end of the row stays known as `past`.
+fn renew(row: &mut Value, next: &Value) {
+    let ended = if row["end"].is_object() {
+        "end"
+    } else {
+        "past"
+    };
+    let past = row[ended].take();
+    *row = json!({"repo":row["repo"],"issue":row["issue"]});
+    if past.is_object() {
+        row["past"] = past;
+    }
+    extend(row, next);
+}
+
 /// Once the row is done, the end that came after it takes its place.
-fn follow(row: &mut Value) -> bool {
+pub(super) fn follow(row: &mut Value) -> bool {
     let next = row["done"] == true && whole(&row["next"]);
     if next {
-        let mut row_of_next = row["next"].take();
-        row_of_next["repo"] = row["repo"].take();
-        row_of_next["issue"] = row["issue"].take();
-        *row = row_of_next;
+        let of_next = row["next"].take();
+        renew(row, &of_next);
     }
     next
 }
@@ -813,6 +839,26 @@ impl Worker {
         Ok(row.is_some_and(|d| d.value["ended"] == true))
     }
 
+    /// Whether the life that the build `r` names has ended here. Tree knows it only where it
+    /// had a place of that life, and nothing tells it of others without the danger that it
+    /// removes a place that came meanwhile.
+    pub(super) async fn life_over(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
+        let life = life_of(r);
+        let Some(issue) = task_issue(r).filter(|_| life > 0 && !crate::lane::pooled(r)) else {
+            return Ok(false);
+        };
+        let Some(row) = h.doc_get(&landing(h, field(r, "repo")?, issue)).await? else {
+            return Ok(false);
+        };
+        let row = &row.value;
+        for end in [&row["end"], &row["next"]["end"], &row["past"]] {
+            if self.cutoff(h, end).await? >= Some(life) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Resume the saved landings. A listing that fails is tried again, also at the start.
     pub(super) async fn look_at_landings(&self, h: &dyn Hub) {
         if let Err(error) = self.resume_landings(h).await {
@@ -934,7 +980,8 @@ impl Worker {
             }
         }
         let removed = if row.value["salvaged"] == true {
-            self.forget_place(h, repo, issue, &row.value["end"]).await
+            self.drop_task_outputs(h, repo, issue, &row.value["end"])
+                .await
         } else {
             self.remove(h, repo, issue, &row.value["end"]).await
         };

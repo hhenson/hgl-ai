@@ -11,6 +11,7 @@ async fn removal_records_the_whole_tree_result_or_refuses_with_its_error() {
     .unwrap();
     let worker = worker(&root).await;
     let item = json!({"host":"host-a","id":"host-a=demo=12"});
+    let (h, m) = asked();
     for example in [
         include_str!(
             "../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/removed-with-salvage.json"
@@ -24,10 +25,12 @@ async fn removal_records_the_whole_tree_result_or_refuses_with_its_error() {
         let ex: Value = serde_json::from_str(example).unwrap();
         fs::write(root.join("remove.json"), ex["result"].to_string()).unwrap();
         fs::write(root.join("remove.exit"), ex["exit"].to_string()).unwrap();
-        let outcome = worker.remove_override(&item).await;
+        let outcome = worker
+            .remove_target(h.as_ref(), &m, &item, &json!({"life":70}))
+            .await;
         assert_eq!(
             fs::read_to_string(root.join("removed")).unwrap(),
-            "host-a=demo=12 --salvage\n"
+            "host-a=demo=12 --salvage --life 70 --id over\n"
         );
         fs::remove_file(root.join("removed")).unwrap();
         if ex["exit"] == 0 {

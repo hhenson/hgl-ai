@@ -154,7 +154,7 @@ impl Played {
     }
 }
 impl Admin for Played {
-    fn remove_place(&self, place: &str) -> Result<Value> {
+    fn remove_place(&self, place: &str, _: Option<u64>, _: &str) -> Result<Value> {
         let mut idle = self.0.lock().unwrap();
         ensure!(idle.remove(place), "unknown place");
         Ok(

@@ -1324,7 +1324,7 @@ async fn tree_is_not_asked_to_change_a_checkout_that_is_not_proven_free() {
     refused(lane.refresh_recipe("hgl-ai", "demo"));
     list(json!([at]));
     refused(lane.remove_ended_place(key, 0));
-    refused(crate::service::Admin::remove_place(lane, key).map(|_| ()));
+    refused(crate::service::Admin::remove_place(lane, key, None, "over").map(|_| ()));
 
     // It writes in a listed checkout alone, so any other can change.
     lane.remove_ended_place("host-a=hgl-ai=13", 0).unwrap();

@@ -452,7 +452,7 @@ struct Refresh {
 }
 
 impl Admin for Refresh {
-    fn remove_place(&self, _: &str) -> Result<Value> {
+    fn remove_place(&self, _: &str, _: Option<u64>, _: &str) -> Result<Value> {
         unreachable!()
     }
     fn refresh(&self, _: &str, _: &str) -> Result<()> {

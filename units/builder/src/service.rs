@@ -426,7 +426,7 @@ impl Unit for Builder {
         if ov.way != "tree-remove" || self.check(m).is_err() {
             return Some(self.way(ctx, m, ov).await);
         }
-        self.jobs.removal(ctx.hub.clone(), m, ov).await
+        self.jobs.removal(ctx.hub.clone(), m).await
     }
     async fn way(&self, ctx: &Ctx, m: &Message, ov: &Override) -> WayOutcome {
         if let Err(e) = self.check(m) {
@@ -469,7 +469,7 @@ pub struct Worker {
     cleanup: Arc<tokio::sync::Mutex<()>>,
     /// The overrides whose removals are under way or wait for `cleanup`.
     removing: Arc<Mutex<BTreeSet<String>>>,
-    searches: Arc<Mutex<BTreeMap<(String, u64), finished::Search>>>,
+    scan: Arc<tokio::sync::Mutex<finished::Scan>>,
     /// Shared by the threads that work on a checkout for no build. See
     /// [`Worker::on_checkout`].
     checkouts: Arc<tokio::sync::RwLock<()>>,
@@ -529,7 +529,7 @@ impl Worker {
             faults: Default::default(),
             cleanup: Default::default(),
             removing: Default::default(),
-            searches: Default::default(),
+            scan: Default::default(),
             checkouts: Default::default(),
             kept: Default::default(),
             admits: Default::default(),
@@ -1360,6 +1360,13 @@ impl Worker {
             .unwrap()
             .get(field(r, "id")?)
             .is_some_and(queue::Hold::reader);
+        // The end is saved before its cleanup looks for builds to stop. So either that finds
+        // this one, or this one finds the end.
+        ensure!(
+            !self.life_over(h, r).await?,
+            "life {} of the task has ended",
+            life_of(r)
+        );
         self.free_kept(h, Some(&owner::place(r))).await;
         let lane = self.lane.clone();
         let (input, landed, cancel) = (r.clone(), landed.to_vec(), cancel.clone());
@@ -2403,10 +2410,10 @@ impl Worker {
         let name = repo.to_owned();
         let stands = self.on_checkout(move || lane.place_life(&name, issue));
         let stands = stands.await?;
-        // Read after the life, so that both are of one EVT.
-        let cutoff = self.cutoff(h, end).await?;
         let life = stands.unwrap_or(0);
         let rows = records(h).await?;
+        // Read after the life and the builds, so that all are of one EVT.
+        let cutoff = self.cutoff(h, end).await?;
         let of_task = |r: &&Value| {
             r["repo"] == repo && task_issue(r) == Some(issue) && r["host"] == self.lane.cfg.host
         };
@@ -2429,34 +2436,26 @@ impl Worker {
             );
             self.stop(h, id).await?;
         }
-        if stands.is_some() || cutoff.is_none() {
-            // By its own life: tree refuses if another one has taken the place since.
-            self.remove_place(repo, issue, life).await?;
-        }
-        self.forget_place(h, repo, issue, end).await
-    }
-    async fn remove_place(&self, repo: &str, issue: u64, life: u64) -> Result<()> {
+        // By the place's own life, never by the end. After that life tree lets only a later
+        // one in, so what stands there by now is spared, also one of an EVT made since.
+        // `life_over` refuses the builds of the others up to the end.
         let place = format!("{}={repo}={issue}", self.lane.cfg.host);
         let lane = self.lane.clone();
         self.on_checkout(move || lane.remove_ended_place(&place, life))
-            .await
+            .await?;
+        self.drop_task_outputs(h, repo, issue, end).await
     }
-    /// The place is gone. Tree is told how far the lives have ended, so that no late request
-    /// of one of them makes it again.
-    async fn forget_place(&self, h: &dyn Hub, repo: &str, issue: u64, end: &Value) -> Result<()> {
-        let cutoff = self.cutoff(h, end).await?;
-        if let Some(last) = cutoff
-            && let Err(e) = self.remove_place(repo, issue, last).await
-            // It has the place by now, and keeps it.
-            && !e.is::<crate::lane::LaterLife>()
-        {
-            return Err(e);
-        }
-        self.drop_task_outputs(h, repo, issue, cutoff.unwrap_or(0))
-            .await
-    }
-    async fn drop_task_outputs(&self, h: &dyn Hub, repo: &str, issue: u64, end: u64) -> Result<()> {
+    /// The place is gone.
+    async fn drop_task_outputs(
+        &self,
+        h: &dyn Hub,
+        repo: &str,
+        issue: u64,
+        end: &Value,
+    ) -> Result<()> {
         let rows = records(h).await?;
+        // After the builds, as in `remove`.
+        let end = self.cutoff(h, end).await?.unwrap_or(0);
         for r in rows.iter().filter(|r| {
             r["repo"] == repo
                 && task_issue(r) == Some(issue)
@@ -2591,28 +2590,8 @@ impl Worker {
         let mut change = Changed::default();
         match ov.way.as_str() {
             "tree-remove" => {
-                let rows = records(h.as_ref()).await?;
-                let changed = self.remove_override(item).await?;
-                if let [_, repo, number] =
-                    field(item, "id")?.split('=').collect::<Vec<_>>().as_slice()
-                {
-                    let issue = number.parse::<u64>()?;
-                    if self.finish_salvage(h.as_ref(), repo, issue).await? {
-                        return Ok(changed);
-                    }
-                    for row in rows.iter().filter(|r| {
-                        r["repo"] == *repo
-                            && task_issue(r) == Some(issue)
-                            && r["host"] == self.lane.cfg.host
-                            && r["gone"] != true
-                            // A build that waits for another's result has freed its
-                            // tree. It still writes its answer at the revision it read.
-                            && !pending(r)
-                    }) {
-                        self.mark_gone(h.as_ref(), field(row, "id")?, true).await?;
-                    }
-                }
-                return Ok(changed);
+                let target = self.removal_target(h.as_ref(), m, item).await?;
+                return self.remove_target(h.as_ref(), m, item, &target).await;
             }
             "settle" => return self.set_aside(h.as_ref(), m, item).await,
             "retire" | "resume" => {

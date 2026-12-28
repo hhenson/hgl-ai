@@ -19,7 +19,7 @@ fn record(id: &str, status: &str) -> Value {
     "platform":"linux","arch":"x86_64","executor":"local","status":status,
     "started_at":"20261218T163500Z","log_dir":"","steps":[],"fingerprint":CLAIM})
 }
-fn hub() -> (MemoryHub, Bus) {
+pub(super) fn hub() -> (MemoryHub, Bus) {
     on(MemoryHub::scripted().0)
 }
 pub(super) fn on(hub: MemoryHub) -> (MemoryHub, Bus) {
@@ -443,7 +443,7 @@ async fn a_build_that_is_being_ended_is_not_dispatched() {
 
 struct Activation;
 impl Admin for Activation {
-    fn remove_place(&self, key: &str) -> Result<Value> {
+    fn remove_place(&self, key: &str, _: Option<u64>, _: &str) -> Result<Value> {
         Ok(json!({"key":key,"marked":true}))
     }
     fn refresh(&self, repo: &str, unit: &str) -> Result<()> {
@@ -1896,7 +1896,10 @@ async fn check_salvage(contracts: Contracts, action: &str, decision_first: bool,
     assert!(
         fs::read_to_string(root.join("removed"))
             .unwrap()
-            .ends_with("host-a=demo=12 --salvage\n")
+            .ends_with(&format!(
+                "host-a=demo=12 --salvage --id {}\n",
+                message.env.id
+            ))
     );
     assert_eq!(get(h.as_ref(), FIRST).await.unwrap().value["gone"], true);
 

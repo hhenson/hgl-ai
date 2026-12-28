@@ -35,8 +35,10 @@ case "$1" in
   remove)
     if [ "$#" = 3 ] && [ "$3" = --json ]; then
       printf '%s\n' "$2" >> "$root/removed"
-    elif [ "$#" = 4 ] && [ "$3" = --salvage ] && [ "$4" = --json ]; then
-      printf '%s %s\n' "$2" "$3" >> "$root/removed"
+    elif [ "$#" = 6 ] && [ "$3" = --salvage ] && [ "$4" = --id ] && [ "$6" = --json ]; then
+      printf '%s %s %s %s\n' "$2" "$3" "$4" "$5" >> "$root/removed"
+    elif [ "$#" = 8 ] && [ "$3" = --salvage ] && [ "$4" = --life ] && [ "$6" = --id ]; then
+      printf '%s %s %s %s %s %s\n' "$2" "$3" "$4" "$5" "$6" "$7" >> "$root/removed"
     elif [ "$#" = 5 ] && [ "$3" = --life ] && [ "$5" = --json ]; then
       printf '%s %s %s\n' "$2" "$3" "$4" >> "$root/removed"
     else
