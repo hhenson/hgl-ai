@@ -465,6 +465,7 @@ impl Row {
     fn date<'b>(&'b mut self, hub: &'b dyn Hub) -> BoxFuture<'b, Result<()>> {
         Box::pin(async move {
             self.review.date(hub, &self.task).await?;
+            self.date_labels(hub).await?;
             for back in &mut self.unserved {
                 back.date(hub, &self.review).await?;
             }
@@ -476,7 +477,6 @@ impl Row {
             self.closing
                 .date(hub, &self.task, &self.review.issue_state)
                 .await?;
-            self.date_labels(hub).await?;
             if let Some(refused) = &mut self.refused_ready {
                 refused.date(hub, &self.review).await?;
             }
