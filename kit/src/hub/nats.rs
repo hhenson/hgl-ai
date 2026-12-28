@@ -917,12 +917,12 @@ impl NatsHub {
                     let mut batch = batch.await.map_err(|e| conn.failed(what, e))?;
                     while let Some(m) = batch.next().await {
                         let m = m.map_err(|e| conn.failed(what, e))?;
-                        if visit(&m) {
-                            return Ok(true);
-                        }
                         let info = m.info().map_err(|e| HubError::Invalid(e.to_string()))?;
                         if !batches.given(info.consumer_sequence, info.pending) {
                             return Err(conn.away(format!("{what}: a message was lost")));
+                        }
+                        if visit(&m) {
+                            return Ok(true);
                         }
                     }
                     Ok(false)
@@ -2269,19 +2269,24 @@ impl Hub for NatsHub {
                 filter_subject: format!("$KV.{bucket}.{key}"),
                 ..Default::default()
             };
-            let reader = conn.open(&stream, config).await?;
-            let mut found = None;
-            self.read_to_end(&reader, &stream, &what, |m| {
-                let at = m.info().ok().filter(|i| i.stream_sequence == revision.0);
-                if let Some(i) = at
-                    && is_put(m.headers.as_ref())
-                {
-                    found = Some(doc_of(name, &m.payload, revision.0, i.published));
+            for _ in 0..=REOPENS {
+                let reader = conn.open(&stream, config.clone()).await?;
+                let mut found = None;
+                // The first that comes is the revision, or a later one where it is gone.
+                let whole = self.read_to_end(&reader, &stream, &what, |m| {
+                    let at = m.info().ok().filter(|i| i.stream_sequence == revision.0);
+                    if let Some(i) = at
+                        && is_put(m.headers.as_ref())
+                    {
+                        found = Some(doc_of(name, &m.payload, revision.0, i.published));
+                    }
+                    true
+                });
+                if whole.await? {
+                    return found.transpose();
                 }
-                true
-            })
-            .await?;
-            return found.transpose();
+            }
+            return Err(conn.away(format!("{what}: no read of it was whole")));
         }
         // Not the store's own get by revision, which prints where the subject differs.
         let subject = format!("{API_PREFIX}.DIRECT.GET.{stream}");
