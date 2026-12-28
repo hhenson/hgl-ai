@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct TrainFailure {
-    /// Of a unit train. A train of the whole repository has one target.
+    /// Of a unit train. A train of the whole repository has one target: [Self::unit].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
     pub platform: String,
@@ -118,6 +118,11 @@ impl Gate<'_> {
 }
 
 impl TrainFailure {
+    /// The target that failed.
+    pub(crate) fn unit(&self) -> &str {
+        self.unit.as_deref().unwrap_or(REPOSITORY)
+    }
+
     pub(crate) fn failed_id(&self) -> &str {
         self.run.as_ref().map_or(&self.build, |(id, _)| id)
     }

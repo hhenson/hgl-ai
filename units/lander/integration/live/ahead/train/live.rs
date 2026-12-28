@@ -774,7 +774,7 @@ async fn isolation_runs_the_next_probe_before_waiting_and_honours_a_pause() -> R
         }
         let doc = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
         assert_eq!(doc.value["train_gate"]["search"].is_object(), !pause);
-        assert_eq!(gates(&run.hub).len(), if pause { 2 } else { 4 });
+        assert_eq!(gates(&run.hub).len(), if pause { 2 } else { 3 });
         assert!(stated(&run.hub, REFUSED).is_empty());
         if pause {
             idle(&run).await;
@@ -795,13 +795,13 @@ async fn isolation_runs_the_next_probe_before_waiting_and_honours_a_pause() -> R
             let doc = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
             let member = &doc.value["train_gate"]["members"][0];
             let first: Staged = serde_json::from_value(member["staged"].clone())?;
-            assert_eq!(gates(&run.hub).len(), 6);
-            pass_tip(&run, &first).await?;
+            assert_eq!(gates(&run.hub).len(), 5);
+            answer_probe(&run, &first, PASS).await?;
             idle(&run).await;
             assert_eq!(stated(&run.hub, REFUSED)[0].body["request"], "land-35");
             let jobs = stated(&run.hub, GATE);
-            assert_eq!(jobs.len(), 8);
-            answer_jobs(&run, &jobs[6..], &first.tree, PASS).await?;
+            assert_eq!(jobs.len(), 7);
+            answer_jobs(&run, &jobs[5..], &first.tree, PASS).await?;
             run.until(landed).await?;
             assert_eq!(landings(&run.hub), [34]);
             run.running.stop().await?;

@@ -676,7 +676,7 @@ impl Journal {
         }
         kept.replace_gate((kept.refusal.is_none() || next.members.len() > 1).then_some(next));
         // The gate that was red first is no extra one.
-        if gate.unit_train() && kept.train_red.is_none() {
+        if kept.train_red.is_none() {
             kept.train_red = Some(Red {
                 main: gate.members[0].staged.main.clone(),
                 builds: 0,

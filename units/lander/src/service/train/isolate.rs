@@ -1,9 +1,12 @@
-//! A diagnostic prefix is never landed. Keep the original order, halve
-//! the unresolved interval and regate the survivors as one group.
+//! The search for the change at fault in a red train, with units or without. A diagnostic
+//! prefix is never landed. Keep the original order, halve the unresolved interval and regate
+//! the survivors as one group.
 //!
-//! Of a unit train only the members that touch the failed unit are suspects, and a probe
-//! builds that unit on that platform alone. The search ends at the first member with which
-//! the stack is red, so a fault that needs two of them is of the later one.
+//! Only the members that touch the failed unit are suspects, and a probe builds that unit on
+//! that platform alone. A repository without units is one unit that everybody touches. The
+//! search ends at the first member with which the stack is red, so a fault that needs two of
+//! them is of the later one. No member goes back without a build that shows it: either the
+//! failed gate had no other suspect, or a probe parted it from them.
 use super::*;
 use crate::journal::Search;
 
@@ -12,13 +15,12 @@ pub(super) const FAILED: End = End {
     kind: "BLOCKED",
 };
 
-/// The members of a unit train that a failure leaves no choice about, each with what
+/// The members that a failure leaves no choice about, each with what
 /// failed. `search`: its bounds, and every failure at the upper one.
 fn alone<'a>(gate: &TrainGate, search: &'a Search) -> BTreeMap<usize, Vec<&'a plan::TrainFailure>> {
     let mut found = BTreeMap::<_, Vec<_>>::new();
     for failure in std::iter::once(&search.failure).chain(&search.siblings) {
-        let unit = failure.unit.as_deref().unwrap_or(plan::REPOSITORY);
-        if let [only] = gate.suspects(unit, search.good, search.bad)[..] {
+        if let [only] = gate.suspects(failure.unit(), search.good, search.bad)[..] {
             found.entry(only).or_default().push(failure);
         }
     }
@@ -39,11 +41,7 @@ async fn blame(
         let told = failure.told(&failure.evidence(h).await?);
         why.push(format!("{failure}, {told}"));
     }
-    // Without units each member is a suspect, and none has a target.
-    let suspects = |good, bad| match &search.failure.unit {
-        Some(unit) => gate.suspects(unit, good, bad),
-        None => (good..bad).collect(),
-    };
+    let suspects = |good, bad| gate.suspects(search.failure.unit(), good, bad);
     // Only the last one of a search has a pass right before it.
     let proven = search.good > 0 && suspects(search.good, index).is_empty();
     let before: Vec<_> = suspects(0, if proven { index } else { 0 })
@@ -62,83 +60,7 @@ async fn blame(
     Ok(format!("on train tip {tip}{without}: {}", why.join(". ")))
 }
 
-/// The place of what a member was set aside for. Another visit has another.
-fn aside_key(repo: &str, pr: u64, visit: &str) -> Result<String> {
-    let visit = crate::attempt::digest(visit.as_bytes());
-    let repo = crate::queue::token(repo)?;
-    Ok(format!("doc.lander.aside.{repo}.{pr}.{}", &visit[..24]))
-}
-
-/// Use exact paths or component names only. A test's source field can
-/// point to a report artifact, so never infer ownership from that field.
-fn owner(paths: &[BTreeSet<String>], work: &Value) -> Option<usize> {
-    let failed = work["steps"].as_array()?;
-    let mut owners = BTreeSet::new();
-    for row in failed.iter().filter(|step| step["status"] == "fail") {
-        let name = row["name"].as_str()?;
-        let mut touched = paths.iter().enumerate().filter(|(_, member)| {
-            member.iter().any(|path| {
-                let mut parts = path.split('/');
-                matches!(parts.next(), Some("units" | "crates")) && parts.next() == Some(name)
-            })
-        });
-        if let Some((i, _)) = touched.next()
-            && touched.next().is_none()
-        {
-            owners.insert(i);
-            continue;
-        }
-        // A shared step needs a complete, located list. Summaries can
-        // truncate failures or report cases without a file.
-        let tests = work["tests"]["failures"].as_array()?;
-        if work["tests"]["failed"].as_u64()? != tests.len() as u64
-            || tests.iter().any(|case| {
-                !failed
-                    .iter()
-                    .any(|step| step["status"] == "fail" && step["name"] == case["step"])
-            })
-        {
-            return None;
-        }
-        let mut cases = tests.iter().filter(|t| t["step"] == name).peekable();
-        cases.peek()?;
-        for test in cases {
-            let file = test["name"].as_str()?.split("::").next()?;
-            if !file.contains('/') {
-                return None;
-            }
-            let mut hits = paths.iter().enumerate().filter(|(_, m)| m.contains(file));
-            owners.insert(hits.next()?.0);
-            if hits.next().is_some() {
-                return None;
-            }
-        }
-    }
-    let only = owners.pop_first()?;
-    owners.is_empty().then_some(only)
-}
-
 impl Lander {
-    /// Why a unit train set this visit aside, if one did.
-    pub(super) async fn set_aside_before(
-        &self,
-        ask: &LandAsk,
-        visit: &str,
-    ) -> Result<Option<String>> {
-        let key = aside_key(&ask.repo, ask.pr, visit)?;
-        let Some(doc) = self.hub.doc_get(&key).await? else {
-            return Ok(None);
-        };
-        ensure!(
-            doc.value["head"] == ask.head && doc.value["visit"] == visit,
-            "{key} is of another head"
-        );
-        let why = doc.value["why"].as_str();
-        Ok(Some(
-            why.with_context(|| format!("{key} has no reason"))?.into(),
-        ))
-    }
-
     /// Return true when the queue changed. Do not publish any more status
     /// from that look after recording a refusal or selecting a new probe.
     #[allow(clippy::too_many_arguments)]
@@ -152,11 +74,7 @@ impl Lander {
         candidates: &[Candidate<'_>],
         probe: Probe,
     ) -> Result<bool> {
-        let Probe {
-            failures,
-            unavailable,
-            passes,
-        } = probe;
+        let Probe { failures, passes } = probe;
         let first = candidates.first().context("empty train")?.ask;
         let repo = &first.repo;
         let enabled = || {
@@ -190,10 +108,8 @@ impl Lander {
         }
         let reason = failures
             .first()
-            .map(|f| &f.platform)
-            .or_else(|| unavailable.first().map(|(platform, _)| platform))
             .filter(|_| s.gate.stop_on_failure)
-            .map(|platform| format!("ended: the gate failed on {platform}"));
+            .map(|f| format!("ended: the gate failed on {}", f.platform));
         let stop = reason
             .as_deref()
             .map(|why| (why, seconds(s.figures.ask_seconds)));
@@ -222,6 +138,7 @@ impl Lander {
                 "train visit changed during isolation"
             );
         }
+        let made = self.history.lock().await.made();
         let main = &gate.members[0].staged.main;
         ensure!(
             remote.ws.remote_ref(&remote.forge, MAIN).await?.as_ref() == Some(main),
@@ -248,48 +165,9 @@ impl Lander {
             .map(|c| c.view.through)
             .min()
             .context("missing history")?;
-        if failures.is_empty()
-            && let Some((_, reason)) = unavailable.first()
-        {
-            // The routing ask owns the request. Renew only that entry.
-            let ask = candidates[gate.width() - 1].ask;
-            let end = End {
-                failure: "build_not_run",
-                kind: "BLOCKED",
-            };
-            let mut body = refused(ask, end, &reason.to_string(), Some(main));
-            let ids: Vec<_> = unavailable
-                .iter()
-                .filter_map(|(_, why)| why.missing_id())
-                .collect();
-            if !ids.is_empty() {
-                body["ids"] = json!(ids);
-            }
-            ensure!(
-                schema::accepts("evt.lander.refused.v1", &body),
-                "invalid train refusal"
-            );
-            self.train_tail(candidates, through).await?;
-            enabled()?;
-            journal.narrow_train(gate, Err((ask, body))).await?;
-            return Ok(true);
-        }
-
-        let mut named = None;
         let search = if let Some(failure) = failures.first() {
-            let paths = &train.paths[..gate.width()];
-            let good = gate.search.as_ref().map_or(0, |search| search.good);
-            let mut owners = BTreeSet::new();
-            if !gate.unit_train() {
-                for f in &failures {
-                    owners.insert(owner(paths, &f.evidence(h).await?));
-                }
-            }
-            if owners.len() == 1 {
-                named = owners.pop_first().flatten().filter(|i| *i >= good);
-            }
             Search {
-                good,
+                good: gate.search.as_ref().map_or(0, |search| search.good),
                 bad: gate.width(),
                 failure: failure.clone(),
                 siblings: failures[1..].to_vec(),
@@ -329,48 +207,25 @@ impl Lander {
                 .await?;
             return Ok(true);
         }
-        self.train_tail(candidates, through).await?;
-        let decision = if gate.unit_train() {
-            let mut first = None;
-            for (index, failed) in alone(gate, &search) {
-                let why = blame(h, gate, &search, index, &failed).await?;
-                let Candidate { ask, answered, .. } = &candidates[index];
-                let key = aside_key(repo, ask.pr, &answered.visit)?;
-                let row = json!({
-                    "repo":repo, "pr":ask.pr, "head":ask.head, "visit":answered.visit,
-                    "why":crate::redact::redact(&why)
-                });
-                enabled()?;
-                // Saved first: from here on this visit only ends, whoever holds the lease.
-                // One that is there already says why.
-                match h.doc_create(&key, row).await {
-                    Ok(_) | Err(HubError::Conflict { .. }) => {}
-                    Err(e) => return Err(e.into()),
-                }
-                first.get_or_insert((*ask, refused(ask, FAILED, &why, Some(main))));
-            }
-            // The others that are set aside end at the next look.
-            first.map_or_else(
-                || {
-                    let siblings = Vec::new();
-                    Ok(Search { siblings, ..search })
-                },
-                Err,
-            )
-        } else {
-            let culprit = named.or_else(|| (search.good + 1 == search.bad).then_some(search.good));
-            match culprit {
-                Some(index) => {
-                    let ask = candidates[index].ask;
-                    let failed: Vec<_> = std::iter::once(&search.failure)
-                        .chain(&search.siblings)
-                        .collect();
-                    let why = blame(h, gate, &search, index, &failed).await?;
-                    Err((ask, refused(ask, FAILED, &why, Some(main))))
-                }
-                None => Ok(search),
-            }
-        };
+        let through = self.train_tail(candidates, through).await?;
+        let mut first = None;
+        for (index, failed) in alone(gate, &search) {
+            let why = blame(h, gate, &search, index, &failed).await?;
+            let Candidate { ask, answered, .. } = &candidates[index];
+            enabled()?;
+            // Saved before the refusal, so a crash between them takes nobody again.
+            self.set_aside(ask, &answered.visit, (through, made), &why)
+                .await?;
+            first.get_or_insert((*ask, refused(ask, FAILED, &why, Some(main))));
+        }
+        // The others that are set aside end at the next look.
+        let decision = first.map_or_else(
+            || {
+                let siblings = Vec::new();
+                Ok(Search { siblings, ..search })
+            },
+            Err,
+        );
         enabled()?;
         journal.narrow_train(gate, decision).await?;
         Ok(true)
@@ -380,7 +235,7 @@ impl Lander {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::train::formation::tests::gated;
+    use crate::service::train::formation::tests::{gated, whole};
 
     fn failure(unit: &str) -> plan::TrainFailure {
         serde_json::from_value(json!({
@@ -433,6 +288,38 @@ mod tests {
         Ok(())
     }
 
+    /// Everybody is a suspect there, and nobody goes back before a build parts the last two.
+    #[test]
+    fn without_units_the_halves_are_of_all_members_on_the_failed_platform() -> Result<()> {
+        let mut gate = whole(6)?;
+        let all = gate.targets()?;
+        assert_eq!(all[0].platforms.len(), 2);
+        for (bounds, width, only) in [
+            ((0, 6), 3, None),
+            ((0, 3), 1, None),
+            ((3, 6), 4, None),
+            ((4, 6), 5, None),
+            ((0, 1), 1, Some(0)),
+            ((5, 6), 6, Some(5)),
+        ] {
+            let mut found = search("bravo", bounds);
+            found.failure.unit = None;
+            let named: Vec<_> = alone(&gate, &found).into_keys().collect();
+            assert_eq!(named, Vec::from_iter(only), "{bounds:?}");
+            gate.search = Some(found);
+            assert_eq!(gate.width(), width, "{bounds:?}");
+            let [target] = &gate.targets()?[..] else {
+                panic!("{bounds:?}");
+            };
+            assert_eq!(target.unit, plan::REPOSITORY);
+            assert_eq!(target.platforms, ["linux-x86_64"]);
+            assert_eq!(gate.whole()?, all);
+        }
+        gate.search.as_mut().unwrap().failure.platform = "windows-x86_64".into();
+        assert!(gate.targets().is_err());
+        Ok(())
+    }
+
     #[test]
     fn each_failure_with_one_suspect_names_it() -> Result<()> {
         let (_, _, gate) = gated(&["bravo", "alpha", "alpha", "later"])?;
@@ -467,60 +354,5 @@ mod tests {
         record["steps"][1]["reason"] = json!("exit code 101");
         assert_eq!(failed.told(&record), "step test: exit code 101");
         assert_eq!(failed.told(&json!({})), "no step is named");
-    }
-
-    #[test]
-    fn another_visit_of_a_pull_request_has_another_place() -> Result<()> {
-        let of = |repo: &str, pr, visit: &str| aside_key(repo, pr, visit);
-        let first = of("demo", 7, "visit-1")?;
-        assert!(first.starts_with("doc.lander.aside."), "{first}");
-        assert_eq!(first, of("demo", 7, "visit-1")?);
-        for other in [
-            of("demo", 7, "visit-2")?,
-            of("demo", 8, "visit-1")?,
-            of("next", 7, "visit-1")?,
-        ] {
-            assert_ne!(first, other);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn ambiguous_steps_and_shared_paths_do_not_name_a_member() {
-        let paths = [
-            ["crates/check/src/a.rs", "tests/shared.rs"],
-            ["crates/check/src/b.rs", "tests/shared.rs"],
-            ["units/checks/src/a.rs", "tests/other.rs"],
-        ]
-        .map(|pair| BTreeSet::from(pair.map(String::from)));
-        let failed = |name: &str| json!({"name":name,"status":"fail"});
-        let mut run = json!({"steps":[failed("check")]});
-        assert_eq!(owner(&paths, &run), None);
-        run["steps"] = json!([failed("checks")]);
-        assert_eq!(owner(&paths, &run), Some(2));
-        run["steps"] = json!([failed("checks"), failed("other")]);
-        assert_eq!(owner(&paths, &run), None);
-        run["steps"] = json!([failed("test")]);
-        let case = |name: &str| json!({"step":"test","name":name,"source":"tests/other.rs"});
-        for (names, expected) in [
-            (vec![case("tests/shared.rs::first")], None),
-            (vec![case("tests/other.rs::case")], Some(2)),
-            (vec![case("case")], None),
-            (
-                vec![case("tests/other.rs::one"), json!({"name":"two"})],
-                None,
-            ),
-            (vec![case("tests/other.rs::one"), case("mod::two")], None),
-            (vec![case("tests/other.rs"), case("tests/unknown.rs")], None),
-            (
-                vec![case("tests/other.rs"), case("crates/check/src/b.rs")],
-                None,
-            ),
-        ] {
-            run["tests"] = json!({"failed":names.len(),"failures":names});
-            assert_eq!(owner(&paths, &run), expected);
-            run["tests"]["failed"] = json!(names.len() + 1);
-            assert_eq!(owner(&paths, &run), None);
-        }
     }
 }

@@ -117,6 +117,19 @@ fn stated(turn: &Message) -> bool {
     crate::schema::accepts(&format!("evt.bridge.turn.v{}", turn.env.v), &turn.body)
 }
 
+/// The Ready of this change at this head.
+pub(crate) fn ready(m: &Message, t: Target<'_>) -> bool {
+    bridge(m, "evt.roles.ready", &[1])
+        && crate::schema::accepts("evt.roles.ready.v1", &m.body)
+        && m.env.about.as_ref().is_some_and(|about| {
+            about.repo.as_deref() == Some(t.repo)
+                && about.issue == Some(t.issue)
+                // The first one can come before its pull request.
+                && about.pr.is_none_or(|pr| pr == t.pr)
+                && about.head.as_deref() == Some(t.head)
+        })
+}
+
 fn bridge(m: &Message, kind: &str, versions: &[u32]) -> bool {
     m.place.stream == hub::EVENTS
         && m.place.seq > 0

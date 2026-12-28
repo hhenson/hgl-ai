@@ -104,6 +104,11 @@ fn decided(m: &Message, t: Target<'_>, action: &str) -> bool {
         })
 }
 
+/// The operator's step that asks for the landing of this head again.
+pub(crate) fn by_operator(m: &Message, t: Target<'_>) -> bool {
+    m.body["override"].is_object() && decided(m, t, "land")
+}
+
 /// The coordinator's request for the read of this change at this head. Its id
 /// is the step, and it names the designer and the note.
 struct Request<'a> {

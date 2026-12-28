@@ -1,6 +1,6 @@
-//! The gate of a unit train (#6506): one build and one release verdict for each unit and
-//! platform, in the order of the saved gate. Nothing less may become a v4 decision. A pair
-//! without them says what is to be sent for it, or why nothing is.
+//! The gate of a train: one build and one release verdict for each unit and platform, in the
+//! order of the saved gate (#6506). A repository without units is one unit. Nothing less may
+//! become a decision. A pair without them says what is to be sent for it, or why nothing is.
 use super::*;
 use crate::{builds::DispatchPass, journal::Work};
 
@@ -21,35 +21,51 @@ pub(super) struct Waits {
     pub(super) why: Option<String>,
     /// The pairs that failed. Empty while something else has to be cleared up first.
     pub(super) failures: Vec<plan::TrainFailure>,
+    /// A request is itself at fault, so it is not sent once more. Nobody else gets on.
+    pub(super) over: bool,
+}
+
+/// What the gate of now has to prove, in the order of the whole one. A lander before #6624
+/// asked for a probe of a repository without units on every platform. Such a probe ends as
+/// it began.
+fn pairs(gate: &TrainGate, jobs: &TrainJobs) -> Result<Vec<(String, String)>> {
+    let now = gate.targets()?;
+    let asked = |unit: &str, platform: &String| {
+        now.iter()
+            .any(|t| t.unit == unit && t.platforms.contains(platform))
+            || jobs.values().any(|job| job.target() == (unit, platform))
+    };
+    let mut pairs = Vec::new();
+    for GateUnit { unit, platforms } in gate.whole()? {
+        let of = platforms.into_iter().filter(|p| asked(&unit, p));
+        pairs.extend(of.map(|platform| (unit.clone(), platform)));
+    }
+    Ok(pairs)
 }
 
 impl Tip {
     /// `jobs`: what the saved `gate` sent, and `asked` the replies to that. `planned` is
-    /// [Tip::unit_plan] of the same gate. Work that was not run is asked for once more after
-    /// `again`, each time.
+    /// [Tip::unit_plan] of the same gate, of which a repository without units has none. Work
+    /// that was not run is asked for once more after `again`, each time.
     pub(super) async fn prove(
         self,
         hub: &dyn Hub,
         gate: &TrainGate,
         planned: &[(u64, Draft)],
-        (jobs, asked): (&crate::journal::TrainJobs, &plan::Asked),
+        (jobs, asked): (&TrainJobs, &plan::Asked),
         originals: &[&Message],
         again: chrono::Duration,
     ) -> Result<Proof> {
         gate.check_jobs(jobs)?;
-        let targets = gate.targets()?;
-        let pairs: Vec<_> = targets
-            .iter()
-            .flat_map(|t| t.platforms.iter().map(move |p| (t, p)))
-            .collect();
+        let units = gate.unit_train();
+        let pairs = pairs(gate, jobs)?;
         ensure!(
-            gate.unit_train()
-                && pairs.len() == planned.len()
+            planned.len() == if units { pairs.len() } else { 0 }
                 && pairs
                     .iter()
                     .zip(planned)
-                    .all(|((target, platform), (_, job))| {
-                        job.body["unit"] == target.unit
+                    .all(|((unit, platform), (_, job))| {
+                        job.body["unit"] == **unit
                             && crate::builds::platform(&job.body) == **platform
                     }),
             "unit gate differs from its plan"
@@ -57,29 +73,48 @@ impl Tip {
         let mut ask = self.ask;
         ask.request = gate.request()?;
         let after = gate.after();
-        let root = self
-            .root
-            .map(|(change, _)| change.for_train(plan::ask_tag(&ask, after, None)));
+        let root = self.root.map(|(change, recipe)| {
+            let change = change.for_train(plan::ask_tag(&ask, after, None));
+            (change, recipe)
+        });
+        let recorded = match units {
+            true => None,
+            false => Some(plan::recorded_for(hub, &ask).await?),
+        };
+        // Its only unit needs no name.
+        let named = |unit: &str| {
+            if units {
+                format!("{unit} ")
+            } else {
+                String::new()
+            }
+        };
         let (mut found, mut waits) = (Vec::new(), Waits::default());
         // Each that ended, then the first of what else holds the gate up.
         let (mut ended, mut stuck, mut held, mut refused) = (Vec::new(), None, None, None);
-        for ((target, platform), (test_recipe, _)) in pairs.into_iter().zip(planned) {
+        for (i, (unit, platform)) in pairs.iter().enumerate() {
+            let own = root.as_ref().filter(|_| unit == plan::REPOSITORY);
+            let test_recipe = match planned.get(i) {
+                Some((recipe, _)) => *recipe,
+                None => own.context("missing repository plan")?.1,
+            };
             let pair = plan::Gate {
                 ask: &ask,
                 // The members can be of tasks in several lives.
                 life: None,
                 staged: &self.staged,
-                unit: &target.unit,
-                test_recipe: *test_recipe,
-                change: root.as_ref().filter(|_| target.unit == plan::REPOSITORY),
+                unit,
+                test_recipe,
+                change: own.map(|(change, _)| change),
                 originals,
                 after,
                 asked,
                 past: None,
-                recorded: None,
+                recorded: recorded.as_ref(),
             };
-            let unit = &target.unit;
-            let refusals = match pair.unit_pass(hub, platform, jobs).await? {
+            let name = format!("{}{platform}", named(unit));
+            let sent = units.then_some(jobs);
+            let refusals = match pair.train_pass(hub, platform, sent).await? {
                 Ok(pass) => {
                     found.push((unit, pass));
                     continue;
@@ -88,30 +123,32 @@ impl Tip {
             };
             // The newest build says the most.
             if let Some((id, why)) = refusals.last_key_value() {
-                refused.get_or_insert(format!("{unit} {platform}: {id}: {why}"));
+                refused.get_or_insert(format!("{name}: {id}: {why}"));
             }
-            match pair.pending(hub, platform, &refusals, Some(again)).await {
+            let train = Some(plan::OfTrain { again, units });
+            match pair.pending(hub, platform, &refusals, train).await {
                 Ok(State::Open(draft) | State::Unheard(draft)) => waits.requests.push(*draft),
                 Ok(State::Held(why)) => {
-                    held.get_or_insert(format!("{unit} {platform}: {why}"));
+                    held.get_or_insert(format!("{name}: {why}"));
                 }
                 Ok(State::Building(_) | State::Testing(_)) => {}
                 Ok(State::Pass(_)) => anyhow::bail!("missing train pass revisions"),
                 Err(e) if e.is::<HubError>() => return Err(e),
                 // Its text begins with the platform.
-                Err(e) if plan::is_end(&e) => ended.push(format!("{unit} {e}")),
+                Err(e) if plan::is_end(&e) => ended.push(format!("{}{e}", named(unit))),
                 Err(e) => match e.downcast::<plan::TrainFailure>() {
                     Ok(failure) => {
                         ended.push(failure.to_string());
                         waits.failures.push(failure);
                     }
                     Err(e) => {
-                        stuck.get_or_insert(format!("{unit} {platform}: {e}"));
+                        stuck.get_or_insert(format!("{name}: {e}"));
                     }
                 },
             }
         }
-        if found.len() < planned.len() {
+        if found.len() < pairs.len() {
+            waits.over = waits.failures.is_empty() && !ended.is_empty();
             if !ended.is_empty() || stuck.is_some() {
                 waits.requests.clear();
             }
@@ -125,7 +162,7 @@ impl Tip {
                 .or(refused);
             return Ok(Proof::Waiting(waits));
         }
-        if let Err(why) = distinct(&found) {
+        if units && let Err(why) = distinct(&found) {
             waits.why = Some(format!("{why:#}"));
             return Ok(Proof::Waiting(waits));
         }

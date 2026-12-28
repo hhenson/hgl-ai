@@ -73,7 +73,7 @@ pub(crate) struct Search {
     pub passed: BTreeMap<String, u64>,
 }
 
-/// What a red unit train has cost on this main, beyond the gate that was red first. Kept
+/// What a red train has cost on this main, beyond the gate that was red first. Kept
 /// until main moves, so that neither a member set aside nor a restart begins the count anew.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Red {
@@ -114,17 +114,16 @@ impl Search {
         }
         Ok(true)
     }
-
-    pub(crate) fn probe(&self) -> usize {
-        self.good.midpoint(self.bad)
-    }
 }
 
 impl TrainGate {
     /// The members past `good` and within `bad` that touch this unit, by their places. The
-    /// builder gates a unit only at a tip where a member has it as a target.
+    /// builder gates a unit only at a tip where a member has it as a target. Without units
+    /// every member touches the only target.
     pub(crate) fn suspects(&self, unit: &str, good: usize, bad: usize) -> Vec<usize> {
-        let touches = |i: &usize| self.members[*i].targets.iter().any(|t| t.unit == unit);
+        let touches = |i: &usize| {
+            !self.unit_train() || self.members[*i].targets.iter().any(|t| t.unit == unit)
+        };
         (good..bad.min(self.members.len()))
             .filter(touches)
             .collect()
@@ -139,16 +138,13 @@ impl TrainGate {
         self.restart = Some(hub::new_id());
     }
 
-    /// How many members the gate of now has. A probe of a unit train ends at the last
-    /// suspect of the first half.
+    /// How many members the gate of now has. A probe ends at the last suspect of the first
+    /// half.
     pub(crate) fn width(&self) -> usize {
         let Some(search) = &self.search else {
             return self.members.len();
         };
-        let Some(unit) = &search.failure.unit else {
-            return search.probe();
-        };
-        let suspects = self.suspects(unit, search.good, search.bad);
+        let suspects = self.suspects(search.failure.unit(), search.good, search.bad);
         let half = (suspects.len() / 2).max(1);
         suspects.get(half - 1).map_or(self.members.len(), |i| i + 1)
     }
@@ -179,15 +175,8 @@ impl TrainGate {
             && gate.targets().is_ok()
             && gate.search.as_ref().is_none_or(|s| {
                 s.bad <= gate.members.len()
-                    && match &s.failure.unit {
-                        None => {
-                            s.good.saturating_add(1) < s.bad
-                                && gate.platforms.contains(&s.failure.platform)
-                        }
-                        Some(unit) => {
-                            gate.unit_train() && gate.suspects(unit, s.good, s.bad).len() > 1
-                        }
-                    }
+                    && s.failure.unit.is_some() == gate.unit_train()
+                    && gate.suspects(s.failure.unit(), s.good, s.bad).len() > 1
             })
             && gate.members.iter().all(|m| seen.insert(&m.request))
             && gate
