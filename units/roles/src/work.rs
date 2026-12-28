@@ -4300,7 +4300,11 @@ fn clear_restoring(
 
 fn validate_archived(archived: &BTreeMap<String, Archived>) -> Result<()> {
     for name in archived.keys() {
-        if !aside::is_valid_archive_name(name) {
+        // Older formatters derived the archive name from their fixed holding slot.
+        // Keep those journal keys readable so recovery can check the original inode in place.
+        if aside::archive_base_hash(name).is_none()
+            && aside::archive_base(name) != Some(format::ORIGINAL)
+        {
             return Err(TreeError::Invalid(format!(
                 "invalid archived filename in work record: {}",
                 single_line(name, MAX_LABEL)
