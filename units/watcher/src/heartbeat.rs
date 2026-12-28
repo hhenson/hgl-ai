@@ -137,6 +137,7 @@ async fn check(hub: &dyn Hub) -> Result<Option<Time>, HubError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hgl_ai_kit::Clock;
     use hgl_ai_kit::clock::utc_stamp;
     use hgl_ai_kit::hub::memory::MemoryHub;
     use serde_json::json;
