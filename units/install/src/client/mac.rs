@@ -1138,7 +1138,12 @@ pub(super) mod home {
 
     impl Home {
         pub fn new(dirs: &str) -> Result<Self> {
-            let dir = OwnedDir::new("mac")?;
+            Self::within("mac", dirs)
+        }
+
+        /// One in a directory whose name starts with `prefix`.
+        pub fn within(prefix: &str, dirs: &str) -> Result<Self> {
+            let dir = OwnedDir::new(prefix)?;
             let parent = dir.path().canonicalize()?;
             fs::set_permissions(&parent, fs::Permissions::from_mode(0o700))?;
             let path = parent.join("role");
@@ -1159,15 +1164,14 @@ pub(super) mod home {
         }
 
         /// The bootstrap's `launch-builder` of a build home, and the Git directory that it
-        /// names. The directory is still empty.
-        pub fn git_tools(&self) -> Result<PathBuf> {
+        /// names, there as `named`. The directory is still empty.
+        pub fn git_tools(&self, named: &str) -> Result<PathBuf> {
             let parent = self.path.parent().context("parent")?;
             let git = parent.join("git-tools");
             fs::create_dir_all(&git)?;
             let launcher = format!(
-                "#!/bin/sh -p\nservice_path={}:{}:{SYSTEM_PATH}\n",
-                self.path.join("toolchain/bin").display(),
-                git.display()
+                "#!/bin/sh -p\nservice_path={}:{named}:{SYSTEM_PATH}\n",
+                self.path.join("toolchain/bin").display()
             );
             put(&parent.join("launch-builder"), &launcher, 0o755)?;
             Ok(git)
