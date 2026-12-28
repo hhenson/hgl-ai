@@ -91,16 +91,22 @@ impl Worker {
             routing::NO_PAIR
         );
         ensure!(ids::hold(h, &id, &own).await?, IdTaken);
-        loop {
-            if ids::held_build(h, &id, &own).await?.is_some() {
-                return Ok(accepted(true));
+        // Any builder can place the record as soon as it is there. So a write whose answer was
+        // lost is never told as a refusal: this waits until the hub says what it has.
+        let repeated = self.insist(h, &id, || async {
+            loop {
+                if let Some(saved) = ids::held_build(h, &id, &own).await? {
+                    ensure!(request::same_ask(&saved["asked"], &r["asked"]), IdTaken);
+                    return Ok(true);
+                }
+                match h.doc_create(&key(&id), r.clone()).await {
+                    Ok(_) => return Ok(false),
+                    Err(HubError::Conflict { .. }) => {}
+                    Err(e) => return Err(e.into()),
+                }
             }
-            match h.doc_create(&key(&id), r.clone()).await {
-                Ok(_) => return Ok(accepted(false)),
-                Err(HubError::Conflict { .. }) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
+        });
+        Ok(accepted(repeated.await?))
     }
 
     /// Why nobody waits for the build `r` any more, and the cause that its record gives.
@@ -268,7 +274,8 @@ impl Worker {
     }
 
     /// Whether another build has taken up the ask since, for which the coordinator wants the
-    /// retry `r`. A retry that a seat or an operator asks for is made all the same.
+    /// retry `r`. One that ended without a result has not. A retry that a seat or an operator
+    /// asks for is made all the same.
     async fn retried(&self, h: &dyn Hub, r: &Value) -> Result<Other> {
         let Some(old) = r["again_of"]
             .as_str()
@@ -277,12 +284,7 @@ impl Worker {
             return Ok(Other::None);
         };
         let old = get(h, old).await?.value;
-        let since = self.built_since(h, &old, Some(r)).await?;
-        let again = |d: &Arc<Doc>| d.value["again_of"] == old["id"] && is_other(&d.value, r);
-        if since == Other::None && self.history(h).await?.values().any(again) {
-            return Ok(Other::Given);
-        }
-        Ok(since)
+        self.built_since(h, &old, Some(r)).await
     }
 }
 
@@ -293,7 +295,7 @@ pub(super) fn is_other(other: &Value, r: &Value) -> bool {
 }
 
 /// What else can answer an ask.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Other {
     None,
     /// It has no result yet, and may end without one.

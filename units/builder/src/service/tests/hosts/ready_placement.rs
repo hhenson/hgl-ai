@@ -1,6 +1,6 @@
 //! Ready routing through the kit with a scripted coordinator reply.
 use super::*;
-use crate::service::{accepted::is_unplaced, ready::For};
+use crate::service::{accepted::is_unplaced, ready::For, tests::full_hub::with_time};
 use crate::waits::Waits;
 use hgl_ai_kit::Clock as _;
 
@@ -200,7 +200,8 @@ async fn ready_placement_rejects_an_unlisted_answer_and_preserves_pins() {
     assert_eq!(host.as_deref(), Some(LINUX));
 }
 
-/// The contract gives a Ready no checkout, so the service refuses one before it is routed.
+/// The contract gives a Ready no checkout, so the service refuses one before it is routed. The
+/// key is a good one of the ask's own task: nothing else is wrong with it.
 #[tokio::test(start_paused = true)]
 async fn the_service_refuses_a_ready_that_names_a_checkout() {
     let (memory, clock) = setup();
@@ -978,36 +979,103 @@ async fn a_retry_that_is_delivered_again_later_keeps_its_id() {
 /// any more keeps its record, and nobody is told that the ask was not run.
 #[tokio::test(start_paused = true)]
 async fn of_two_accepted_retries_of_the_coordinator_the_first_is_placed() {
-    let (memory, _) = setup();
-    let a = Site::new(&memory, LINUX).await;
-    enable(&a);
-    a.worker.admit();
-    let _busy = a.worker.slots.acquire().await.unwrap();
-    offer(&memory, LINUX, json!(["demo"]), 0).await;
-    unrun(&a, FIRST, &either()).await;
-    let mut ids = BTreeSet::new();
-    for n in 0..2 {
-        let mut again = retry(FIRST, "coordinator");
-        again.env.id = format!("again-{n}");
-        ids.insert(accept(&a, &again).await.unwrap());
+    // An operator can ask for the first one. Its end without a result answers nobody.
+    for (sender, ends) in [
+        ("coordinator", "pass"),
+        ("coordinator", "not-run"),
+        ("operator", "not-run"),
+    ] {
+        let (memory, _) = setup();
+        let a = Site::new(&memory, LINUX).await;
+        enable(&a);
+        a.worker.admit();
+        let _busy = a.worker.slots.acquire().await.unwrap();
+        offer(&memory, LINUX, json!(["demo"]), 0).await;
+        unrun(&a, FIRST, &either()).await;
+        let mut ids = BTreeSet::new();
+        for n in 0..2 {
+            let mut again = retry(FIRST, "coordinator");
+            again.env.id = format!("again-{n}");
+            ids.insert(accept(&a, &again).await.unwrap());
+        }
+        let (first, second) = (ids.pop_first().unwrap(), ids.pop_first().unwrap());
+        assert!(!look(&a, &second).await.unwrap());
+        if sender == "operator" {
+            let mut made = get(a.h.as_ref(), &first).await.unwrap().value;
+            made.as_object_mut().unwrap().remove("automatic_retry");
+            owner::replace(a.h.as_ref(), &key(&first), made)
+                .await
+                .unwrap();
+        }
+        let (got, _) = tokio::join!(look(&a, &first), answer(&memory, LINUX));
+        assert!(got.unwrap());
+        assert!(!look(&a, &second).await.unwrap());
+        let mut made = get(a.h.as_ref(), &first).await.unwrap().value;
+        made["status"] = ends.into();
+        made["published"] = true.into();
+        owner::replace(a.h.as_ref(), &key(&first), made)
+            .await
+            .unwrap();
+        if ends == "pass" {
+            assert!(look(&a, &second).await.unwrap());
+        } else {
+            let choice = async {
+                answer(&memory, LINUX).await;
+                std::future::pending::<()>().await;
+            };
+            let got = tokio::select! {
+                got = look(&a, &second) => got,
+                () = choice => unreachable!(),
+            };
+            assert!(got.unwrap());
+        }
+        let row = get(a.h.as_ref(), &second).await.unwrap().value;
+        let ended = (&json!("not-run"), &json!(true));
+        let goes_on = (&json!("queued"), &Value::Null);
+        let wanted = if ends == "pass" { ended } else { goes_on };
+        assert_eq!((&row["status"], &row["published"]), wanted, "{sender}");
+        assert_eq!(row["ready_placement"].is_string(), ends != "pass");
+        assert!(absent::events(&memory, "evt.builder.not_run").is_empty());
     }
-    let (first, second) = (ids.pop_first().unwrap(), ids.pop_first().unwrap());
-    assert!(!look(&a, &second).await.unwrap());
-    let (got, _) = tokio::join!(look(&a, &first), answer(&memory, LINUX));
-    assert!(got.unwrap());
-    assert!(!look(&a, &second).await.unwrap());
-    let mut made = get(a.h.as_ref(), &first).await.unwrap().value;
-    made["status"] = "pass".into();
-    owner::replace(a.h.as_ref(), &key(&first), made)
-        .await
-        .unwrap();
-    assert!(look(&a, &second).await.unwrap());
-    let row = get(a.h.as_ref(), &second).await.unwrap().value;
-    assert_eq!(
-        (&row["status"], &row["published"]),
-        (&json!("not-run"), &json!(true))
-    );
-    assert!(absent::events(&memory, "evt.builder.not_run").is_empty());
+}
+
+/// Any builder can place the record once it is there, so an acceptance whose write has no
+/// answer is not told as a refusal.
+#[tokio::test(start_paused = true)]
+async fn an_acceptance_whose_write_has_no_answer_is_no_refusal() {
+    for fault in [Fault::Lost, Fault::Away] {
+        for again in [false, true] {
+            let (memory, clock) = setup();
+            let a = Site::new(&memory, LINUX).await;
+            enable(&a);
+            a.worker.admit();
+            let _busy = a.worker.slots.acquire().await.unwrap();
+            offer(&memory, LINUX, json!(["demo"]), 0).await;
+            let ask = if again {
+                unrun(&a, FIRST, &either()).await;
+                retry(FIRST, "coordinator")
+            } else {
+                either()
+            };
+            let id = if again {
+                next_id(&ask, "again")
+            } else {
+                FIRST.into()
+            };
+            let lossy = Faulty::at(&a.h, "create", &key(&id), fault, 1);
+            let accepts = a.worker.request(lossy, &ask);
+            tokio::pin!(accepts);
+            // It is known only once the hub answers again.
+            assert!(accepts.as_mut().now_or_never().is_none());
+            let reply = with_time(&clock, accepts).await.unwrap();
+            assert_eq!(reply.value.unwrap()["id"], id.as_str());
+            assert_eq!(accept(&a, &ask).await.unwrap(), id);
+            let (got, _) = tokio::join!(look(&a, &id), answer(&memory, LINUX));
+            assert!(got.unwrap());
+            let row = get(a.h.as_ref(), &id).await.unwrap().value;
+            assert!(row["ready_placement"].is_string());
+        }
+    }
 }
 
 /// The record of the end is written, and its event fails. Its own builder lives, so no peer
