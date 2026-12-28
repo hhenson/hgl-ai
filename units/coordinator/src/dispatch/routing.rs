@@ -763,74 +763,83 @@ fn plan_item(
     let mut waits = false;
     let mut stage_waits = BTreeMap::new();
     let mut allowance_wait = false;
-    alternatives_for(
-        doc,
-        &checked.change,
-        &checked.receipts,
-        &judgement,
-        &held,
-        |path, index, refuses| {
-            let row_stage = &path.stage[index];
-            if unread.is_some() && index + 1 == path.stage.len() {
-                waits = true;
-                return Err("waits for the designer's read".into());
-            }
-            let stage = &row_stage.id;
-            // MainNeed::Any is independent of a baseline. For the other two
-            // relations the lander has refused what the checkouts showed.
-            if main.is_none()
-                && !checked.receipts.is_empty()
-                && row_stage.main != crate::review_policy::MainNeed::Any
-            {
-                return Err("current main unknown".into());
-            }
-            let w = row.task.worker(&row_stage.role(index));
-            let seat = w.seat();
-            let key = seat.key()?;
-            let is_last = index + 1 == path.stage.len();
-            // Reuse the outstanding request if its binding still fits this stage.
-            if let Some(order) = kept
-                && let Some((worker, binding)) = &order.intent.reviewer
-                && *worker == w
-                && !(is_last
-                    && read
-                        .and_then(|r| r.through())
-                        .is_some_and(|through| row.asked_by(through)))
-                && row
-                    .review_offer(&key, &w, binding, pool.rules, pool.snapshot, refuses)
-                    .is_ok()
-            {
+    let mut plan = |kept: Option<&Order>| {
+        alternatives_for(
+            doc,
+            &checked.change,
+            &checked.receipts,
+            &judgement,
+            &held,
+            |path, index, refuses| {
+                let row_stage = &path.stage[index];
+                if unread.is_some() && index + 1 == path.stage.len() {
+                    waits |= kept.is_none();
+                    return Err("waits for the designer's read".into());
+                }
+                let stage = &row_stage.id;
+                // MainNeed::Any is independent of a baseline. For the other two
+                // relations the lander has refused what the checkouts showed.
+                if main.is_none()
+                    && !checked.receipts.is_empty()
+                    && row_stage.main != crate::review_policy::MainNeed::Any
+                {
+                    return Err("current main unknown".into());
+                }
+                let w = row.task.worker(&row_stage.role(index));
+                let seat = w.seat();
+                let key = seat.key()?;
+                let is_last = index + 1 == path.stage.len();
+                if let Some(order) = kept {
+                    if let Some((worker, binding)) = &order.intent.reviewer
+                        && *worker == w
+                        && !(is_last
+                            && read
+                                .and_then(|r| r.through())
+                                .is_some_and(|through| row.asked_by(through)))
+                        && row
+                            .review_offer(&key, &w, binding, pool.rules, pool.snapshot, refuses)
+                            .is_ok()
+                    {
+                        *last = is_last;
+                        return Ok(Some(order.intent.planned()));
+                    }
+                    return Err("the outstanding review does not fit this stage".into());
+                }
+                let b = pool.pick_reviewer_waiting(
+                    &w,
+                    c.class.complexity,
+                    &mut stage_waits,
+                    &mut allowance_wait,
+                    |b| row.review_offer(&key, &w, b, pool.rules, pool.snapshot, refuses),
+                )?;
+                let mut reason = format!("rule {rule} path {} stage {stage}", path.id);
+                let family = b.model.as_deref().map(|m| pool.rules.family(m));
+                if let Some(Ok(family)) = family
+                    && c.writers.contains(family)
+                {
+                    reason += &format!("; {family} also wrote the change, which this stage allows");
+                }
+                let mut ask = Intent::new(c, "review", Some(seat.clone()), reason);
+                ask.answered = checked.latest(&seat, &c.head, &b);
+                // An answer to a last review from before the designer's read can
+                // come after the new request. It asks for no third one.
                 *last = is_last;
-                return Ok(Some(order.intent.planned()));
-            }
-            let b = pool.pick_reviewer_waiting(
-                &w,
-                c.class.complexity,
-                &mut stage_waits,
-                &mut allowance_wait,
-                |b| row.review_offer(&key, &w, b, pool.rules, pool.snapshot, refuses),
-            )?;
-            let mut reason = format!("rule {rule} path {} stage {stage}", path.id);
-            let family = b.model.as_deref().map(|m| pool.rules.family(m));
-            if let Some(Ok(family)) = family
-                && c.writers.contains(family)
-            {
-                reason += &format!("; {family} also wrote the change, which this stage allows");
-            }
-            let mut ask = Intent::new(c, "review", Some(seat.clone()), reason);
-            ask.answered = checked.latest(&seat, &c.head, &b);
-            // An answer to a last review from before the designer's read can
-            // come after the new request. It asks for no third one.
-            *last = is_last;
-            if *last && let Some(through) = read.and_then(|r| r.through()) {
-                ask.answered = ask.answered.filter(|request| *request > through);
-            }
-            ask.reviewer = Some((w, b));
-            ask.stamp = Some(checked.stamp(&seat, c, &row.task));
-            Ok(Some(ask))
-        },
-    )
-    .or_else(|why| {
+                if *last && let Some(through) = read.and_then(|r| r.through()) {
+                    ask.answered = ask.answered.filter(|request| *request > through);
+                }
+                ask.reviewer = Some((w, b));
+                ask.stamp = Some(checked.stamp(&seat, c, &row.task));
+                Ok(Some(ask))
+            },
+        )
+    };
+    // Check all paths for the outstanding review before picking a replacement.
+    if let Some(order) = kept
+        && let Ok(want) = plan(Some(order))
+    {
+        return Ok(want);
+    }
+    plan(None).or_else(|why| {
         if waits && let Some(read) = unread {
             return Ok(read.reason(c, pool.rules, &tuning));
         }
