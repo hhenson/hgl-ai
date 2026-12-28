@@ -150,6 +150,7 @@ fn skills(s: &mut String, ready: &Ask, relay: bool, record: &str) {
         concat!(
             "Read the log of a build or a test run\n",
             include_str!("../skills/logs.md"),
+            include_str!("../skills/missing-log.md"),
             "Look up and propose issues\n",
             include_str!("../skills/issues.md"),
             include_str!("../skills/issue-show.md")
@@ -1228,7 +1229,7 @@ fn context(j: &Job, limits: &Limits, s: &mut String) {
     }
 }
 
-fn quote_log(text: &str, s: &mut String) {
+pub(crate) fn quote_log(text: &str, s: &mut String) {
     for line in text.lines() {
         if is_plain(line) {
             let _ = writeln!(s, "    {line}");

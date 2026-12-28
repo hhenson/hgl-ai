@@ -28,16 +28,48 @@ pub struct Passed {
     /// When cap's own time line was read. The command shares cap's stderr, so any other
     /// line warns and tells no time.
     timed: Option<Instant>,
+    /// The hard limit that the line gives. An older cap gives none.
+    hard_at: Option<Instant>,
 }
 impl Passed {
     /// Reads a line of cap's as it arrives. None for any other than a soft line.
     pub fn read(line: &Value) -> Option<Self> {
+        // The runtime's clock first: a pause between the two brings the limit nearer.
+        let now = Instant::now();
+        Self::read_at(line, now, monotonic())
+    }
+
+    /// `clock` is cap's own clock at `now`, where it can be read.
+    fn read_at(line: &Value, now: Instant, clock: Option<Duration>) -> Option<Self> {
         let own = line["limit"] == "time" && line["soft"] == format!("{SOFT_MINS}m");
+        let hard_at = || {
+            let hard = Duration::from_millis(line["hard_at_ms"].as_u64()?);
+            now.checked_add(hard.saturating_sub(clock?))
+        };
         (line["cap"] == "soft").then(|| Self {
             progress: format!("soft {} limit {} passed", line["limit"], line["soft"]),
-            timed: own.then(Instant::now),
+            timed: own.then_some(now),
+            hard_at: own.then(hard_at).flatten(),
         })
     }
+}
+
+/// The clock of cap's `hard_at_ms` (cmd.cap.run.v2), as `units/cap/src/lib.rs` reads it.
+fn monotonic() -> Option<Duration> {
+    #[cfg(target_os = "macos")]
+    let clock = libc::CLOCK_UPTIME_RAW;
+    #[cfg(not(target_os = "macos"))]
+    let clock = libc::CLOCK_MONOTONIC;
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is writable, and the clock is one of the host's.
+    if unsafe { libc::clock_gettime(clock, &mut now) } != 0 {
+        return None;
+    }
+    let (secs, nanos) = (now.tv_sec.try_into().ok()?, now.tv_nsec.try_into().ok()?);
+    Some(Duration::new(secs, nanos))
 }
 
 /// An end that stopped the model's run.
@@ -290,7 +322,10 @@ impl<'a> Control<'a> {
                     // Cap writes it once, and not before `soft_at`.
                     if let Some(at)=passed.timed.filter(|at|!told && *at>=soft_at){
                         told=true;
-                        self.hard_at=at+left;
+                        // Cap writes the line at its soft limit or later. So a limit that is
+                        // further off than this is not cap's.
+                        let latest=at+left;
+                        self.hard_at=passed.hard_at.map_or(latest,|hard|hard.min(latest));
                     }
                     self.event(&passed.progress)
                 }
@@ -335,6 +370,7 @@ mod tests {
         Passed {
             progress,
             timed: None,
+            hard_at: None,
         }
     }
 
@@ -430,6 +466,16 @@ mod tests {
     const SOFT_AT: u64 = 60 + SOFT_MINS * 60;
     const HARD_AT: u64 = 60 + HARD_SECS;
 
+    /// Not zero, so that the two clocks are never taken for one another.
+    const BOOTED: Duration = Duration::from_secs(1_000_000);
+
+    /// Cap's soft line with its hard limit, `secs` after the test began.
+    fn with_deadline(secs: u64) -> Value {
+        let hard = BOOTED + Duration::from_secs(secs);
+        json!({"cap":"soft","limit":"time","soft":format!("{SOFT_MINS}m"),
+            "hard_at_ms":hard.as_millis() as u64})
+    }
+
     /// The bridge and cap of one run, as the test plays them.
     struct Script {
         replies: mpsc::Sender<Value>,
@@ -461,12 +507,23 @@ mod tests {
     }
     impl Script {
         /// Starts the run and brings cap's soft line, read `late` ms after cap wrote it.
-        async fn warned<F: Future>(&mut self, mut run: Pin<&mut F>, late: u64) -> Value {
+        async fn warned<F: Future>(&mut self, run: Pin<&mut F>, late: u64) -> Value {
+            let line = json!({"cap":"soft","limit":"time","soft":format!("{SOFT_MINS}m")});
+            self.warned_by(run, late, line).await
+        }
+        /// The same with cap's `line`. Cap's clock is at [`BOOTED`] when the test begins.
+        async fn warned_by<F: Future>(
+            &mut self,
+            mut run: Pin<&mut F>,
+            late: u64,
+            line: Value,
+        ) -> Value {
             assert!(polled(run.as_mut()).await.is_pending());
             at(self.t0, SOFT_AT).await;
             tokio::time::advance(Duration::from_millis(late)).await;
-            let line = json!({"cap":"soft","limit":"time","soft":format!("{SOFT_MINS}m")});
-            self.lines.try_send(Passed::read(&line).unwrap()).unwrap();
+            let now = Instant::now();
+            let passed = Passed::read_at(&line, now, Some(BOOTED + (now - self.t0)));
+            self.lines.try_send(passed.unwrap()).unwrap();
             assert!(polled(run).await.is_pending());
             self.warnings.try_recv().unwrap()
         }
@@ -527,6 +584,110 @@ mod tests {
         assert!(s.warnings.try_recv().is_err());
         s.exit.send(143).unwrap();
         assert_eq!(polled(run).await, Poll::Ready((Ok(143), None)));
+    }
+
+    /// hgl-ai#6387: the wait for the line is no part of the limit that cap gives in it. A line
+    /// without one still counts from its arrival.
+    #[tokio::test(start_paused = true)]
+    async fn a_go_on_ends_strictly_before_the_hard_limit_that_cap_gives() {
+        let legacy = json!({"cap":"soft","limit":"time","soft":format!("{SOFT_MINS}m")});
+        for (line, late, secs, taken) in [
+            (with_deadline(HARD_AT), 0, 49, true),
+            (with_deadline(HARD_AT), 0, 50, false),
+            (with_deadline(HARD_AT), 40, 49, true),
+            (with_deadline(HARD_AT), 40, 50, false),
+            (with_deadline(HARD_AT), 40, 51, false),
+            (legacy.clone(), 0, 49, true),
+            (legacy.clone(), 0, 50, false),
+            (legacy, 40, 50, true),
+        ] {
+            let j = Job::parse(&example("assign")).unwrap();
+            let (mut s, mut given, mut control) = script(&j);
+            let case = format!("{line} {late} {secs}");
+            {
+                let run = control.beside(given.cap, given.limits, &mut given.out, || {
+                    panic!("stopped")
+                });
+                tokio::pin!(run);
+                let warning = s.warned_by(run.as_mut(), late, line).await;
+                at(s.t0, 7210).await;
+                let go_on = json!({"action":"go-on","after_secs":secs});
+                let go_on = answer(&j.turn_id, &warning, go_on);
+                s.replies.try_send(go_on).unwrap();
+                assert!(polled(run.as_mut()).await.is_pending());
+            }
+            assert_eq!(control.next.is_some(), taken, "{case}");
+        }
+    }
+
+    /// No reply to a warning counts once cap's limit is there, however late the line came.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_line_does_not_move_the_hard_limit_that_cap_gives() {
+        for (secs, ends) in [(HARD_AT - 1, true), (HARD_AT, false)] {
+            let j = Job::parse(&example("assign")).unwrap();
+            let (mut s, mut given, mut control) = script(&j);
+            let ended = {
+                let run = control.beside(given.cap, given.limits, &mut given.out, || ());
+                tokio::pin!(run);
+                let warning = s
+                    .warned_by(run.as_mut(), 1000, with_deadline(HARD_AT))
+                    .await;
+                at(s.t0, secs).await;
+                let end = answer(&j.turn_id, &warning, json!({"action":"end"}));
+                s.replies.try_send(end).unwrap();
+                assert!(polled(run.as_mut()).await.is_pending());
+                s.exit.send(143).unwrap();
+                let Poll::Ready((Ok(143), ended)) = polled(run).await else {
+                    panic!("{secs}: the run goes on");
+                };
+                ended
+            };
+            assert_eq!(ended.is_some(), ends, "{secs}");
+            // hgl-ai#6014: cap can still say that its limit came first.
+            assert_eq!(control.settle(ended, true), None, "{secs}");
+        }
+    }
+
+    /// The command shares cap's stderr, and can write such a line too.
+    #[tokio::test(start_paused = true)]
+    async fn only_the_first_time_line_gives_a_hard_limit_and_none_beyond_its_own() {
+        let mut memory = with_deadline(HARD_AT - 9);
+        memory["limit"] = json!("memory");
+        for (lines, hard) in [
+            (vec![with_deadline(HARD_AT - 9)], HARD_AT - 9),
+            (
+                vec![with_deadline(HARD_AT - 9), with_deadline(HARD_AT - 5)],
+                HARD_AT - 9,
+            ),
+            (vec![memory], HARD_SECS),
+            (vec![with_deadline(HARD_AT + 9)], HARD_AT),
+            // Already over: at once.
+            (vec![with_deadline(0)], SOFT_AT),
+        ] {
+            let j = Job::parse(&example("assign")).unwrap();
+            let (mut s, mut given, mut control) = script(&j);
+            {
+                let run = control.beside(given.cap, given.limits, &mut given.out, || ());
+                tokio::pin!(run);
+                for line in &lines {
+                    s.warned_by(run.as_mut(), 0, line.clone()).await;
+                }
+            }
+            let found = control.hard_at - s.t0;
+            assert_eq!(found, Duration::from_secs(hard), "{lines:?}");
+        }
+    }
+
+    /// The runtime's clock and cap's are read together, so the limit is as far off on both.
+    #[test]
+    fn the_hosts_clock_is_the_one_of_cap() {
+        let now = monotonic().unwrap() + Duration::from_secs(600);
+        let line = json!({"cap":"soft","limit":"time","soft":format!("{SOFT_MINS}m"),
+            "hard_at_ms":now.as_millis() as u64});
+        let passed = Passed::read(&line).unwrap();
+        let left = passed.hard_at.unwrap() - passed.timed.unwrap();
+        assert!(left <= Duration::from_secs(600), "{left:?}");
+        assert!(!left.is_zero());
     }
 
     #[tokio::test(start_paused = true)]
