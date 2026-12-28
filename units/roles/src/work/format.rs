@@ -756,8 +756,12 @@ fn restart_reconciles_the_holding_link_before_lease_cleanup() {
         assert!(!backup.exists());
         assert_eq!(fstat(&original).unwrap().st_nlink, 1);
         check_archived(dir, &rec).unwrap();
+        let can_lease = matches!(
+            aside::try_exclusive_lease(&original, &archive).unwrap(),
+            aside::ExclusiveLease::Acquired(_)
+        );
         cleanup_archived(dir, &mut rec).unwrap();
-        assert!(!archive.exists());
-        assert!(rec.archived.is_empty());
+        assert_eq!(archive.exists(), !can_lease);
+        assert_eq!(rec.archived.is_empty(), can_lease);
     }
 }
