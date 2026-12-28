@@ -289,7 +289,10 @@ async fn a_build_replaced_for_its_own_ask_alone_does_not_end_the_run_of_a_borrow
             peer.jobs.handle(a.as_ref(), m).await.unwrap();
         }
         two.p.clock.advance(chrono::Duration::seconds(300));
-        peer.jobs.rescue_one(a.as_ref(), &key(&first)).await.unwrap();
+        peer.jobs
+            .rescue_one(a.as_ref(), &key(&first))
+            .await
+            .unwrap();
         let fenced = get(a.as_ref(), &first).await.unwrap().value;
         assert_eq!(fenced["ready_rebuild"], true);
         let builder = two.p.connect("builder");
@@ -302,7 +305,10 @@ async fn a_build_replaced_for_its_own_ask_alone_does_not_end_the_run_of_a_borrow
         let row = get(b.as_ref(), &second).await.unwrap().value;
         let build = owner.jobs.build_of(b.as_ref(), &row).await;
         assert_eq!(build.is_ok(), counts, "{ask}: {build:?}");
-        peer.jobs.rescue_one(a.as_ref(), &key(&second)).await.unwrap();
+        peer.jobs
+            .rescue_one(a.as_ref(), &key(&second))
+            .await
+            .unwrap();
         let row = get(a.as_ref(), &second).await.unwrap().value;
         assert_eq!(row["status"], "not-run");
         assert_eq!(row["ready_rebuild"] == true, counts, "{ask}: {row}");
@@ -624,8 +630,7 @@ async fn a_claim_from_before_a_closure_never_starts_once_the_task_is_given_out_a
         let (m, id) = placed(&two).await;
         let t = closing::decided(&m).unwrap();
         let claim = peer.jobs.handle(a.as_ref(), &m);
-        let (claimed, close, looks) =
-            claimed_between_looks(&two, (&closer, &c), &t, claim).await;
+        let (claimed, close, looks) = claimed_between_looks(&two, (&closer, &c), &t, claim).await;
         claimed.unwrap();
         if looks_again {
             looks.open();
@@ -744,7 +749,9 @@ async fn a_fresh_run_of_a_task_that_was_given_out_again_starts() {
     let WayOutcome::Done(change) = owner.way(&ctx(&b), &m, &way).await else {
         panic!("no fresh run")
     };
-    let next = field(change.after.as_ref().unwrap(), "id").unwrap().to_owned();
+    let next = field(change.after.as_ref().unwrap(), "id")
+        .unwrap()
+        .to_owned();
     let start = owner.jobs.begin(b.as_ref(), &next, None).await.unwrap();
     assert_eq!(start.unwrap().value["status"], "running");
     assert_eq!(begun(&two), [next]);
@@ -866,18 +873,33 @@ async fn a_closure_frees_no_place_of_a_fence_or_of_a_live_retry() {
         }
         let [holder, other] = ids.map(|(_, id)| id);
         let row = get(b.as_ref(), &holder).await.unwrap().value;
-        assert_eq!(owner.jobs.claim_ready(b.as_ref(), &row).await.unwrap(), None);
+        assert_eq!(
+            owner.jobs.claim_ready(b.as_ref(), &row).await.unwrap(),
+            None
+        );
         if fenced {
             two.p.clock.advance(chrono::Duration::seconds(300));
             let name = key(&holder);
             peer.jobs.rescue_one(a.as_ref(), &name).await.unwrap();
             closed().await;
             let row = get(a.as_ref(), &holder).await.unwrap().value;
-            assert_eq!((&row["ready_rebuild"], &row["closed"]), (&json!(true), &json!(true)));
+            assert_eq!(
+                (&row["ready_rebuild"], &row["closed"]),
+                (&json!(true), &json!(true))
+            );
         }
         let row = get(b.as_ref(), &other).await.unwrap().value;
-        let why = owner.jobs.claim_ready(b.as_ref(), &row).await.unwrap().unwrap();
-        let expected = if fenced { "fenced for rebuild" } else { "is not over" };
+        let why = owner
+            .jobs
+            .claim_ready(b.as_ref(), &row)
+            .await
+            .unwrap()
+            .unwrap();
+        let expected = if fenced {
+            "fenced for rebuild"
+        } else {
+            "is not over"
+        };
         assert!(why.contains(expected), "{why}");
     }
 }
