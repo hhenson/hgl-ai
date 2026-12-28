@@ -151,7 +151,9 @@ impl Origin {
     /// which EVT it is.
     pub fn mark(&self) -> Option<String> {
         let at = self.created.or(self.taken)?;
-        Some(format!("{:x}", at.timestamp_micros()))
+        // To the nanosecond, as two of them are told apart elsewhere.
+        let (seconds, nanos) = (at.timestamp(), at.timestamp_subsec_nanos());
+        Some(format!("{seconds:x}{nanos:08x}"))
     }
 
     /// Whether both are known to be of one EVT.
@@ -429,6 +431,8 @@ mod tests {
         assert_eq!(fresh, mark(Some(100), None));
         assert_ne!(fresh, mark(Some(0), Some(50)));
         assert_ne!(fresh, mark(None, Some(50)));
+        let next = Origin::of(time(100) + chrono::Duration::nanoseconds(1));
+        assert_ne!(fresh, next.mark());
         assert_eq!(mark(None, None), None);
     }
 

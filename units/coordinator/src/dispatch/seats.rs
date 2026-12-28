@@ -71,7 +71,12 @@ pub(super) enum Now {
 /// `seconds` before it. The two events' own times count and no clock does, so
 /// a backlog of repeats is as cheap as they are when they come in time. The first
 /// one in an EVT is taken up all the same, so that the task's row knows of that.
-pub(super) async fn says_now(hub: &dyn Hub, m: &Message, seconds: usize) -> Result<Now> {
+pub(super) async fn says_now(
+    hub: &dyn Hub,
+    m: &Message,
+    seconds: usize,
+    today: Option<Origin>,
+) -> Result<Now> {
     if !of_now(m) {
         return Ok(Now::New);
     }
@@ -90,11 +95,8 @@ pub(super) async fn says_now(hub: &dyn Hub, m: &Message, seconds: usize) -> Resu
     if !(0..seconds as i64).contains(&age) || seen.says != says(m) {
         return Ok(Now::New);
     }
-    let today = Origin::today(hub).await?;
-    Ok(match seen.origin {
-        Some(origin) if origin.same_evt(&today) => Now::Again,
-        _ => Now::New,
-    })
+    let same = seen.origin.zip(today).is_some_and(|(a, b)| a.same_evt(&b));
+    Ok(if same { Now::Again } else { Now::New })
 }
 
 /// Keep this statement, now that all that it causes is done. The end of its

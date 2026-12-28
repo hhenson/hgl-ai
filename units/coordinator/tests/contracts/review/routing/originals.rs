@@ -301,6 +301,67 @@ async fn a_post_cutoff_answer_needs_the_history_between_its_request_and_the_cuto
     }
 }
 
+/// The text of the task's issue was edited.
+fn edited(seq: u64) -> Message {
+    let mut m = event("forge/evt.forge.issue.v1.examples/ok/edited", seq);
+    m.env.about.as_mut().unwrap().repo = Some("demo".into());
+    m.body["number"] = json!(12);
+    m
+}
+
+/// The reviewer answers in today's EVT, whose places through the cutoff at 30 hold
+/// no copy. How often a review was asked for, and history was missing.
+async fn answered_now(p: &Player, ctx: &Ctx) -> (usize, usize) {
+    upgrade(p, 38);
+    let mut answer = receipt(&asks(p)[0], 41, SOL, "clean");
+    inject(p, &mut answer);
+    let d = revoke("bridge.host-b", 30);
+    assert_eq!(d.handle(ctx, &answer).await, Handled::Done);
+    (asks(p).len(), unproved(p).len())
+}
+
+/// The one event of the task in the EVT between is a question's. While it is handled
+/// the next EVT is made.
+#[tokio::test]
+async fn an_evt_that_goes_while_its_event_is_handled_is_known() {
+    let (p, unit, ctx, mut m) = setup_route(19, false, false).await;
+    let answering = p.answer_requests(&unit).await;
+    upgrade(&p, 60);
+    inject(&p, &mut m);
+    play(&ctx, &m).await;
+    let mut asked = decisions(&p, "review").remove(0);
+    asked.env.id = "question-asked".into();
+    asked.place = hgl_ai_kit::Place::new("EVT", 40);
+    asked.body = json!({"trigger":0,"rule":"owner-question-asked","action":"again",
+        "state":"not-acted","to":null,"candidates":[],"reason":"a question holds the task"});
+    p.hub.remake_stream("EVT");
+    let hub = p.hub.clone();
+    let remade = Box::pin(async move { hub.remake_stream("EVT") });
+    let pool: altered::Call = |name, read| name == "doc.coordinator.pool" && read.is_null();
+    play(&during(&ctx, pool, remade), &asked).await;
+    assert_eq!(answered_now(&p, &ctx).await, (1, 1));
+    assert!(answering.findings().is_empty());
+}
+
+/// Both are made within one tick of the clock, and one process sees the only event
+/// of the task in each.
+#[tokio::test]
+async fn two_evts_of_one_moment_are_told_apart() {
+    let (p, unit, ctx, mut m) = setup_route(19, false, false).await;
+    let answering = p.answer_requests(&unit).await;
+    upgrade(&p, 60);
+    inject(&p, &mut m);
+    play(&ctx, &m).await;
+    let d = service();
+    let idle = event("bridge/evt.bridge.seat.v1.examples/ok/idle", 40);
+    for _ in 0..2 {
+        assert_eq!(d.handle(&ctx, &idle).await, Handled::Done);
+        p.hub.remake_stream("EVT");
+    }
+    assert_eq!(answered_now(&p, &ctx).await, (1, 1));
+    assert!(answering.findings().is_empty());
+}
+
 /// The request went out in an EVT that has gone since, at this place. An answer
 /// of today's needs the history of each that the cutoff at 30 reaches into, also of
 /// one between the two that the task had an event in.
@@ -315,6 +376,7 @@ async fn an_answer_of_a_later_evt_needs_the_history_of_its_own() {
         (60, Some("migrated"), false, false),
         (60, Some("repeated"), false, false),
         (60, Some("aside"), false, false),
+        (60, Some("edited"), false, false),
         (20, None, false, false),
     ] {
         let (p, unit, ctx, mut m) = setup_route(19, false, false).await;
@@ -332,6 +394,7 @@ async fn an_answer_of_a_later_evt_needs_the_history_of_its_own() {
                 "repeated" => super::seats::now(40, "idle"),
                 // What an implementor does now is not taken up.
                 "aside" => event("bridge/evt.bridge.seat.v1.examples/ok/idle", 40),
+                "edited" => edited(40),
                 _ => effort(40, "high"),
             };
             seat.env.id = "between".into();

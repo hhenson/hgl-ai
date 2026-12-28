@@ -51,7 +51,7 @@ async fn a_statement_that_a_bridge_repeats_costs_two_reads() {
     // Its turns' times say nothing of the task.
     again.body["activity"]["last_turn_ended_at"] = json!("20261219T085000Z");
     for m in [&again, &again, &now(42, "idle")] {
-        let reads = [format!("doc_get {SEEN}"), EVT.to_owned()];
+        let reads = [EVT.to_owned(), format!("doc_get {SEEN}")];
         assert_eq!(cost(&ctx, m).await, reads);
     }
     assert_eq!(p.hub.writes().len(), writes);

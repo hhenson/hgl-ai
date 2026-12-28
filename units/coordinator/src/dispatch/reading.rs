@@ -28,9 +28,9 @@ pub struct Kept {
     rows: Arc<Mutex<Rows>>,
     /// The documents of the other units.
     sets: Arc<Sets>,
-    /// The EVT, by its mark, that the row of each task is known to have on record,
+    /// The EVT that the row of each task is known to have on record,
     /// if there is a row.
-    noted: Arc<Mutex<BTreeMap<Task, String>>>,
+    noted: Arc<Mutex<BTreeMap<Task, Origin>>>,
 }
 
 /// The tasks' rows. Only the coordinator writes them, each with a save of the
@@ -66,15 +66,11 @@ impl Kept {
     /// Whether this process has seen to it that the task's row knows of this EVT.
     pub(super) fn noted(&self, task: &Task, evt: &Origin) -> bool {
         let noted = lock(&self.noted);
-        noted
-            .get(task)
-            .is_some_and(|m| Some(m) == evt.mark().as_ref())
+        noted.get(task).is_some_and(|known| known.same_evt(evt))
     }
 
-    pub(super) fn note(&self, task: Task, evt: &Origin) {
-        if let Some(mark) = evt.mark() {
-            lock(&self.noted).insert(task, mark);
-        }
+    pub(super) fn note(&self, task: Task, evt: Origin) {
+        lock(&self.noted).insert(task, evt);
     }
 
     /// The pool was read at this revision, with this row. If the copy is of

@@ -151,6 +151,8 @@ struct Handling<'a> {
     given: Mutex<Option<Message>>,
     // Whether it came as far as a task's row.
     folded: AtomicBool,
+    // The EVT that was there as it came. Another can be made while it is handled.
+    evt: Option<Origin>,
 }
 
 impl<'a> Handling<'a> {
@@ -160,6 +162,7 @@ impl<'a> Handling<'a> {
             reading: Reading::new(&dispatch.kept, dispatch.tuning.get()),
             given: Mutex::new(None),
             folded: AtomicBool::new(false),
+            evt: None,
         }
     }
 
@@ -1206,14 +1209,19 @@ impl std::error::Error for Unreadable {}
 fn named(m: &Message) -> BTreeSet<Task> {
     let about = m.env.about.as_ref();
     let about = about.and_then(|a| Some((a.repo.clone()?, a.issue?)));
+    // The forge names an issue by its number in the body.
+    let number = m.body["number"].as_u64();
+    let number = number.filter(|_| m.env.kind == "evt.forge.issue");
+    let repo = m.env.about.as_ref().and_then(|a| a.repo.clone());
     let sent = m.env.seat_parts.as_ref().map(|p| p.seat.clone());
-    let of = Seat::deserialize(&m.body["seat"]).ok();
-    let seats = [sent, of].into_iter().flatten();
+    let of = |field: &str| Seat::deserialize(&m.body[field]).ok();
+    let seats = [sent, of("seat"), of("notify_parts")];
+    let seats = seats.into_iter().flatten();
     let seats = seats.filter_map(|seat| match seat {
         Seat::Worker { repo, issue, .. } | Seat::Topic { repo, issue, .. } => Some((repo, issue)),
         Seat::Control { .. } => None,
     });
-    let all = about.into_iter().chain(seats);
+    let all = about.into_iter().chain(repo.zip(number)).chain(seats);
     let all = all.filter(|(repo, issue)| is_repo(repo) && *issue > 0);
     all.map(|(repo, issue)| Task { repo, issue }).collect()
 }
@@ -2726,15 +2734,14 @@ impl Handling<'_> {
     }
 
     /// Keep in the row of each task that this event names, if there is one, that it
-    /// had an event in today's EVT. An event that is folded has done so.
+    /// had an event in the EVT that was there as it came. An event that is folded has
+    /// done so.
     async fn note_unfolded(&self, hub: &dyn Hub, m: &Message) -> Result<()> {
-        let tasks = named(m);
-        if tasks.is_empty() || self.folded.load(Ordering::Relaxed) {
+        let Some(evt) = self.evt.filter(|_| !self.folded.load(Ordering::Relaxed)) else {
             return Ok(());
-        }
-        let today = Origin::today(hub).await?;
-        for task in tasks {
-            if self.kept.noted(&task, &today) {
+        };
+        for task in named(m) {
+            if self.kept.noted(&task, &evt) {
                 continue;
             }
             let row = match beside::<Journal>(hub, KEY).await? {
@@ -2744,14 +2751,14 @@ impl Handling<'_> {
                     archive.map(|archive| archive.row)
                 }
             };
-            if row.is_some_and(|row| !row.work.ended && !row.proofs.noted(&today)) {
+            if row.is_some_and(|row| !row.work.ended && !row.proofs.noted(&evt)) {
                 let reads = self.tuning.get().history_reads;
                 let (mut j, rev) = Journal::load(hub, &self.reading, &task, None, reads).await?;
-                if j.row.proofs.note(Some(today)) {
+                if j.row.proofs.note(Some(evt)) {
                     j.save(hub, rev).await?;
                 }
             }
-            self.kept.note(task, &today);
+            self.kept.note(task, evt);
         }
         Ok(())
     }
@@ -3138,7 +3145,9 @@ impl Handling<'_> {
         let trigger = m.place.seq;
         let at = At::read(hub, m).await?;
         // On record at once, also if nothing else of this event is kept.
-        if journal.row.proofs.note(at.origin) && journal.row.saved.is_some() {
+        let mut new = journal.row.proofs.note(self.evt);
+        new |= journal.row.proofs.note(at.origin);
+        if new && journal.row.saved.is_some() {
             revision = Some(journal.save(hub, revision).await?);
         }
         if let Fact::Bound(_, seat) = &fact {
@@ -3559,8 +3568,16 @@ impl Unit for Dispatch {
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
         self.tuning.refresh();
         let hub = ctx.hub.as_ref();
-        let pass = Handling::new(self);
-        let done = match seats::says_now(hub, m, self.tuning.get().seat_repeat_s).await {
+        let mut pass = Handling::new(self);
+        // What a seat of no task says is of no use here.
+        if m.env.kind != "evt.bridge.seat" || !named(m).is_empty() {
+            pass.evt = match Origin::today(hub).await {
+                Ok(evt) => Some(evt),
+                Err(e) => return Handled::Stuck(e.to_string()),
+            };
+        }
+        let seconds = self.tuning.get().seat_repeat_s;
+        let done = match seats::says_now(hub, m, seconds, pass.evt).await {
             Ok(seats::Now::New) => Box::pin(pass.take(hub, m)).await,
             Ok(seats::Now::Again) => return Handled::Done,
             Ok(seats::Now::Aside) => Handled::Done,
