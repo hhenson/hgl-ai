@@ -1250,6 +1250,8 @@ a label (`open_issues`), asked of the forge each time and not of a copy (hgl-ai#
 - **Whole or refused.** Every page is read. The answer is refused with the reason if the
   forge does not answer by the request's `until`, gives a part or an unreadable row, or if
   the answer does not fit in one message. It is not kept: a new request reads again.
+- **One read's fields.** `label` with `commit_statuses`, or `commit` with `open_issues`, is
+  refused before the forge is asked.
 - **Statuses:** the newest of each context. A state that the contract does not name is
   `error`. One without a known setter has the whole answer refused, since a reader checks it.
 - **Issues:** no pull requests, the lowest number first. Every open issue is
