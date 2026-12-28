@@ -216,6 +216,10 @@ impl Git {
     ) -> Result<std::process::Output> {
         #[cfg(test)]
         if let Some(script) = &self.script {
+            if script.silent(args) {
+                let why = crate::child::over(stop, limit).await;
+                return Err(failed(args, None, &why));
+            }
             return Ok(script.next(args));
         }
         // Busy as in `raw_output_env`.

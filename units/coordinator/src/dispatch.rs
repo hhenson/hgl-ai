@@ -1872,8 +1872,15 @@ impl Handling<'_> {
         if step.choice.is_ok() {
             // The note can outlive JetStream's duplicate window.
             let note = step.note();
-            journal.row.last_note = note.id.clone();
-            if let Some(m) = hub.fetch(note.id.as_deref().unwrap()).await? {
+            let sent = hub.fetch(note.id.as_deref().unwrap()).await?;
+            // The bind stands, but a request that was overtaken while it was open
+            // does not follow it (#6593). One that is out does.
+            let resent = step.resent.as_deref().filter(|_| sent.is_none());
+            let overtaken = resent.is_some_and(|r| journal.row.overtaken(r));
+            if !overtaken {
+                journal.row.last_note = note.id.clone();
+            }
+            if let Some(m) = sent {
                 ensure!(
                     m.env.sender == hub.identity()
                         && m.env.kind == note.kind
@@ -1883,7 +1890,7 @@ impl Handling<'_> {
                         && m.body == note.body,
                     "assignment id already used"
                 );
-            } else {
+            } else if !overtaken {
                 self.notes.send(hub, &step.worker.seat(), note).await?;
             }
             journal.row.wants_room = false;

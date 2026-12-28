@@ -2247,10 +2247,11 @@ fn a_step_outside_the_bridges_pid_namespace_defers() {
     assert_eq!((done.head.as_str(), done.pushed), (made.as_str(), true));
 }
 
-/// hgl-ai#2992: a forge that takes the connection and never answers.
+/// hgl-ai#2992: a push that waits on the forge ends with all that it started. Its limit is
+/// `a_push_with_no_answer_ends_at_its_limit_and_stays_owed`'s, on a paused clock.
 #[cfg(feature = "integration")]
 #[tokio::test]
-async fn a_push_with_no_answer_ends_whole_at_its_limit_and_stays_owed() {
+async fn a_push_that_is_ended_takes_its_whole_group_with_it() {
     use std::io::BufRead as _;
     let e = env();
     for name in ["line", "never"] {
@@ -2267,7 +2268,8 @@ async fn a_push_with_no_answer_ends_whole_at_its_limit_and_stays_owed() {
     );
     e.write("a.txt", "one\n");
     let line = e.root.join("line");
-    let clock = async {
+    let stop = e.trees.git.stop.clone();
+    let end = async {
         let up = tokio::task::spawn_blocking(move || {
             let mut line = std::io::BufReader::new(std::fs::File::open(line).unwrap());
             let mut up = String::new();
@@ -2276,16 +2278,14 @@ async fn a_push_with_no_answer_ends_whole_at_its_limit_and_stays_owed() {
             line
         });
         let line = up.await.unwrap();
-        tokio::time::pause();
-        tokio::time::advance(std::time::Duration::from_secs(600)).await;
+        stop.set(true);
         line
     };
     let rules = rules();
-    let (out, mut line) = tokio::join!(e.trees.work_turn_end(&e.dir, &e.file, &rules), clock);
+    let (out, mut line) = tokio::join!(e.trees.work_turn_end(&e.dir, &e.file, &rules), end);
     let why = out.unwrap_err().to_string();
     assert!(
-        why.contains("push")
-            && why.ends_with("no answer within 600s: [roles] forge_answer is 600s"),
+        why.contains("push") && why.ends_with("stopped by a controller's end"),
         "{why}"
     );
     assert_eq!(line.read_line(&mut String::new()).unwrap(), 0);
@@ -2293,7 +2293,7 @@ async fn a_push_with_no_answer_ends_whole_at_its_limit_and_stays_owed() {
     assert_eq!((rec.pending, rec.pushed), (Some(e.head()), None));
     assert_eq!(e.pushes(), 0);
 
-    tokio::time::resume();
+    stop.set(false);
     let done = e.trees.work_turn_end(&e.dir, &e.file, &rules).await;
     assert!(done.unwrap().unwrap().pushed);
     assert_eq!((e.pushes(), e.record().pending), (1, None));

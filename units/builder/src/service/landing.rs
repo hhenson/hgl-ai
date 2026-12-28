@@ -6,6 +6,54 @@ use super::*;
 pub(crate) const CLAIMS: &str = "doc.builder.artifact-owner.";
 pub(super) const WAKE: &str = "doc.builder.artifact-change";
 
+const CLAIMS_CHECK: &str = "artifact claims";
+
+/// Let `host` have `claim`, before the claim is written again. For the host that has it
+/// already, `since` keeps when it got it: the hub's time of the document is that of the
+/// last write.
+pub(super) fn assign(claim: &mut Doc, host: &str) {
+    if claim.value["host"] != host {
+        claim.value["host"] = host.into();
+        claim.value["since"] = Value::Null;
+    } else if claim.value["since"].is_null() {
+        claim.value["since"] = json!(claim.created);
+    }
+}
+
+/// Since when the host of `claim` has it.
+fn assigned(claim: &Doc) -> hgl_ai_kit::Time {
+    serde_json::from_value(claim.value["since"].clone()).unwrap_or(claim.created)
+}
+
+/// Whether `build`, the record under the ID of `claim`, is the build of that claim. Another
+/// build can have the ID.
+pub(super) fn is_build_of(build: &Value, claim: &Value) -> bool {
+    ["asked", "landing"].iter().all(|k| build[*k] == claim[*k])
+}
+
+/// What [`Worker::watch_claims`] keeps from one look to the next. Its copies of the claims
+/// and the builds are its own: a look that hangs with the worker's must not hold this one.
+#[derive(Default)]
+pub(super) struct ClaimAges {
+    claims: Option<hgl_ai_kit::Held>,
+    builds: Option<hgl_ai_kit::Held>,
+    /// The late claims that the log has.
+    told: BTreeSet<String>,
+}
+
+/// The documents under `prefix` now, by the copy in `held`, which the first call makes.
+async fn newest(
+    held: &mut Option<hgl_ai_kit::Held>,
+    h: &dyn Hub,
+    prefix: &str,
+) -> Result<hgl_ai_kit::HeldDocs> {
+    let held = match held {
+        Some(held) => held,
+        none => none.insert(h.doc_hold(prefix).await?),
+    };
+    Ok(held.newest().await?)
+}
+
 /// The election of a builder for the landed artifact `id`.
 pub(crate) fn claim_doc(id: &str) -> String {
     format!("{CLAIMS}{id}")
@@ -92,6 +140,155 @@ pub(super) fn starting_or_running(r: &Value) -> bool {
 }
 
 impl Worker {
+    async fn claims(&self, h: &dyn Hub) -> Result<hgl_ai_kit::HeldDocs> {
+        let held = self
+            .artifact_claims
+            .get_or_try_init(|| h.doc_hold(CLAIMS))
+            .await?;
+        Ok(held.newest().await?)
+    }
+
+    /// The claims for this host whose build has no record yet, by the ID of the build.
+    async fn untaken(&self, h: &dyn Hub) -> Result<Vec<String>> {
+        let claims = self.claims(h).await?;
+        // Second, so that a claim that was just taken has its record here.
+        let history = self.history(h).await?;
+        let ids = claims.iter().filter_map(|(name, claim)| {
+            let id = name.strip_prefix(CLAIMS)?;
+            let own = claim.value["host"] == self.lane.cfg.host;
+            (own && !history.contains_key(&key(id))).then(|| id.to_owned())
+        });
+        Ok(ids.collect())
+    }
+
+    /// Take the claims that another builder made for this one, and try again those that
+    /// this one could not submit. The landing event may come here much later: a builder
+    /// that has just joined first reads all earlier events (hgl-ai#6591).
+    pub(super) async fn take_claims(&self, h: Bus) -> Result<()> {
+        match self.untaken(h.as_ref()).await {
+            Ok(ids) => {
+                let names = ids.iter().map(|id| claim_doc(id));
+                self.unsubmitted.lock().unwrap().extend(names);
+            }
+            Err(error) => tracing::warn!(%error, "listing the artifact claims needs retry"),
+        }
+        self.resume_artifacts(h, false).await
+    }
+
+    /// Look through the claims from time to time: the hub can lose no claim, but a wake can
+    /// be missed.
+    pub(super) async fn look_at_claims(&self, h: &Bus) {
+        if h.host().is_none() {
+            return std::future::pending().await;
+        }
+        loop {
+            let waits = &self.lane.cfg.waits;
+            waits.pause(h.clock().as_ref(), |w| w.claim_look).await;
+            if let Err(error) = self.take_claims(h.clone()).await {
+                tracing::warn!(%error, "taking the artifact claims needs retry");
+            }
+        }
+    }
+
+    /// Log each claim of this host that has no build after `waits.claim_late`, once, and keep
+    /// what `health` says of them. It runs beside the looks that take claims and shares no
+    /// copy or lock with them, so it also tells of one that hangs.
+    pub(super) async fn watch_claims(&self, h: &Bus) {
+        if h.host().is_none() {
+            return std::future::pending().await;
+        }
+        let mut ages = ClaimAges::default();
+        loop {
+            for id in self.see_claims(h.as_ref(), &mut ages).await {
+                tracing::warn!(%id, "a landed artifact for this host has no build after \
+                    builder.waits.claim_late");
+            }
+            let waits = &self.lane.cfg.waits;
+            waits.pause(h.clock().as_ref(), |w| w.claim_look).await;
+        }
+    }
+
+    /// One look of [`Self::watch_claims`]: the claims that are late and not told yet. A
+    /// hub that does not answer is waited for no longer than until the next look is due.
+    pub(super) async fn see_claims(&self, h: &dyn Hub, ages: &mut ClaimAges) -> Vec<String> {
+        use hgl_ai_kit::Check;
+        let waits = &self.lane.cfg.waits;
+        let clock = h.clock();
+        let read = tokio::select! {
+            read = self.waiting_claims(h, ages) => read,
+            () = waits.pause(clock.as_ref(), |w| w.claim_look) => {
+                Err(anyhow::anyhow!("the hub did not answer within builder.waits.claim_look"))
+            }
+        };
+        let (check, new) = match read {
+            Err(error) => {
+                let why = format!("not known: {error}");
+                let check = Check::warn(CLAIMS_CHECK, why, "check that the hub runs");
+                (check, Vec::new())
+            }
+            Ok((waiting, late)) => {
+                let check = match late.first() {
+                    None => Check::ok(CLAIMS_CHECK, format!("{waiting} not started, none late")),
+                    Some(first) => Check::warn(
+                        CLAIMS_CHECK,
+                        format!(
+                            "{} of {waiting} landed artifacts for this host have no build after \
+                             {}s (builder.waits.claim_late), first {first}",
+                            late.len(),
+                            waits.get().claim_late.as_secs()
+                        ),
+                        "see `hgl-ai build status ID`: a release waits for its packages; else \
+                         read the builder's log",
+                    ),
+                };
+                ages.told.retain(|id| late.contains(id));
+                let new = late.into_iter().filter(|id| ages.told.insert(id.clone()));
+                (check, new.collect())
+            }
+        };
+        self.claims_seen.send_replace(Some(check));
+        new
+    }
+
+    /// How many claims of this host have no build, and which of them wait for it longer than
+    /// `waits.claim_late`, by the hub's times: a claim that is made or moved now is not late,
+    /// however old its landing is.
+    async fn waiting_claims(
+        &self,
+        h: &dyn Hub,
+        ages: &mut ClaimAges,
+    ) -> Result<(usize, Vec<String>)> {
+        let here = &self.lane.cfg.host;
+        let claims = newest(&mut ages.claims, h, CLAIMS).await?;
+        // Second, so that a claim that was just taken has its record here. Read at each look:
+        // a record can go again.
+        let builds = newest(&mut ages.builds, h, PREFIX).await?;
+        let mut waiting = Vec::new();
+        for (name, claim) in claims.iter() {
+            if let Some(id) = name.strip_prefix(CLAIMS)
+                && claim.value["host"] == *here
+                && !builds
+                    .get(&key(id))
+                    .is_some_and(|build| is_build_of(&build.value, &claim.value))
+            {
+                waiting.push((id.to_owned(), assigned(claim)));
+            }
+        }
+        let count = waiting.len();
+        if count > 0 {
+            let now = alive::hub_now(h, here).await?;
+            let limit = self.lane.cfg.waits.get().claim_late;
+            waiting.retain(|(_, since)| (now - *since).to_std().is_ok_and(|age| age > limit));
+        }
+        Ok((count, waiting.into_iter().map(|(id, _)| id).collect()))
+    }
+
+    /// What the last look of [`Self::watch_claims`] found. It asks nothing of the hub.
+    pub(super) fn claims_check(&self) -> hgl_ai_kit::Check {
+        let seen = self.claims_seen.borrow().clone();
+        seen.unwrap_or_else(|| hgl_ai_kit::Check::ok(CLAIMS_CHECK, "not looked at yet"))
+    }
+
     /// Each host announces its start before reading the others. Revisions in
     /// the builder bucket increase across keys. Of simultaneous contenders
     /// only the first can see no earlier announcement. A running build keeps
@@ -99,11 +296,7 @@ impl Worker {
     pub(super) async fn unit_turn(&self, h: &dyn Hub, d: &Doc) -> Result<UnitTurn> {
         let r = &d.value;
         let claims = if r["landing"].is_u64() && h.host().is_some() {
-            let held = self
-                .artifact_claims
-                .get_or_try_init(|| h.doc_hold(CLAIMS))
-                .await?;
-            Some(held.newest().await?)
+            Some(self.claims(h).await?)
         } else {
             None
         };
@@ -428,9 +621,17 @@ impl Worker {
                 self.select(h.as_ref(), asked_body(&asked), None, None)
                     .await?
             };
-            let candidate = json!({"host":selected.as_ref().unwrap_or(&self.lane.cfg.host),
+            let here = &self.lane.cfg.host;
+            let owner = selected.as_ref().unwrap_or(here);
+            let candidate = json!({"host":owner,
                 "unsupported":selected.is_none(), "asked":asked, "landing":issue, "landing_seq":seq});
             match h.doc_create(&name, candidate).await {
+                // Its owner may not have come to this landing yet.
+                Ok(_) if owner != here => {
+                    if let Err(error) = owner::replace(h.as_ref(), WAKE, json!({})).await {
+                        tracing::warn!(%name, %error, "claim wake failed, its owner looks again");
+                    }
+                }
                 Ok(_) | Err(HubError::Conflict { .. }) => {}
                 Err(e) => return Err(e.into()),
             }
@@ -563,7 +764,7 @@ impl Worker {
                     let mut r = self.initial(h.as_ref(), id, asked.clone());
                     r["landing"] = issue.into();
                     routing::away(h.as_ref(), &mut r, builder, reason);
-                    claim.value["host"] = here.clone().into();
+                    assign(&mut claim, here);
                     claim.value["unsupported"] = true.into();
                     claim.value["submission"] = r;
                     match h.doc_update(name, claim.value, claim.revision).await {
@@ -574,7 +775,7 @@ impl Worker {
                 let selected = placement.host();
                 let next = selected.as_ref().unwrap_or(here);
                 if next != owner || claim.value["unsupported"] != selected.is_none() {
-                    claim.value["host"] = next.clone().into();
+                    assign(&mut claim, next);
                     claim.value["unsupported"] = selected.is_none().into();
                     match h.doc_update(name, claim.value, claim.revision).await {
                         Ok(_) => owner::replace(h.as_ref(), WAKE, json!({})).await?,
@@ -599,6 +800,7 @@ impl Worker {
             if unavailable {
                 self.end_unsupported(h.as_ref(), &mut r).await?;
             }
+            assign(&mut claim, here);
             claim.value["submission"] = r;
             match h.doc_update(name, claim.value, claim.revision).await {
                 Ok(_) | Err(HubError::Conflict { .. }) => continue,
