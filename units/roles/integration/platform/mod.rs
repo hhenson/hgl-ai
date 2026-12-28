@@ -27,6 +27,20 @@ fn unit(platforms: &str) -> String {
     )
 }
 
+fn expected_target(unit: &str, pair: (&str, &str), offer_other: bool) -> Value {
+    let mut target = json!({"unit":unit,"platform":pair.0,"arch":pair.1});
+    if offer_other {
+        let (platform, arch) = match pair {
+            ("linux", "x86_64") => ("macos", "aarch64"),
+            ("macos", "aarch64") => ("linux", "x86_64"),
+            ("windows", "aarch64") => ("windows", "x86_64"),
+            _ => panic!("unexpected default {pair:?}"),
+        };
+        target["ready_alternatives"] = json!([{"platform":platform,"arch":arch}]);
+    }
+    target
+}
+
 #[test]
 fn a_ready_build_is_for_a_platform_of_the_pushed_unit() {
     let both = r#""linux-x86_64", "macos-arm64""#;
@@ -61,9 +75,9 @@ fn a_ready_build_is_for_a_platform_of_the_pushed_unit() {
         assert_ne!(r["record"]["start_head"], f.head());
         let sent = find(&r, "req.builder.run").unwrap();
         let body = &sent["body"];
-        let target = json!({"unit":UNIT,"platform":expected.0,"arch":expected.1});
-        for key in ["unit", "platform", "arch"] {
-            assert_eq!(body[key], target[key], "{platforms} {flag}");
+        let target = expected_target(UNIT, expected, flag.is_empty() && platforms.contains(','));
+        for key in ["unit", "platform", "arch", "ready_alternatives"] {
+            assert_eq!(body.get(key), target.get(key), "{platforms} {flag}");
         }
         assert_eq!(
             (&body["head"], &body["issue"], &body["purpose"]),
@@ -353,9 +367,9 @@ fn a_change_of_the_kit_or_the_contracts_asks_for_that_target() {
         let builds: Vec<_> = builds.filter(|m| m["kind"] == "req.builder.run").collect();
         assert_eq!(builds.len(), 1);
         let body = &builds[0]["body"];
-        let target = json!({"unit":area,"platform":expected.0,"arch":expected.1});
-        for key in ["unit", "platform", "arch"] {
-            assert_eq!(body[key], target[key], "{files:?} {flag}");
+        let target = expected_target(area, expected, flag.is_empty());
+        for key in ["unit", "platform", "arch", "ready_alternatives"] {
+            assert_eq!(body.get(key), target.get(key), "{files:?} {flag}");
         }
         assert_eq!(
             (&body["head"], &body["purpose"], &body["test"]),
@@ -366,6 +380,9 @@ fn a_change_of_the_kit_or_the_contracts_asks_for_that_target() {
 
         // Only the matched pass of that build makes the one Ready.
         let mut pass = f.ready_pass(&r["handoff"], &body["id"]);
+        if let Some(pairs) = body.get("ready_alternatives") {
+            pass["notes"][0]["matched"]["ready_alternatives"] = pairs.clone();
+        }
         for key in ["platform", "arch"] {
             pass["notes"][0]["matched"][key] = body[key].clone();
             pass["notes"][0]["note"]["body"][key] = body[key].clone();
