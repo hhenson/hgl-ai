@@ -865,10 +865,14 @@ EVT place of the text. An escalation whose reason cuts the designer's text start
 with `Excerpt:`.
 
 On the pull request, look for a comment beginning with `Designer contract read`.
-Its first line gives the outcome (`passed` or `blocked`), the head and the
-designer's reply position as `EVT N`. The masked text follows. Match both
-the head and the reply position to the send-back or escalation decision,
-even if the pull request has since moved to another head.
+Match the head and `EVT N` on its first line to the designer's reply,
+`evt.roles.done` for `passed` or `evt.roles.blocked` for `blocked`. The
+designer's masked text follows. Use the head in the comment even if the
+pull request has since moved.
+
+A later `done` in the same turn can lift a `blocked` reply. A successful
+read opens the gate without a send-back or escalation. When either decision
+cites a reply, use that reply's EVT position to find its comment.
 
 Only a new head gets a new request. A Ready at the same one disputes nothing
 and records one wait. The next refusal on this pull request then goes to a
