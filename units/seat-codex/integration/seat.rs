@@ -1829,16 +1829,28 @@ struct Subreaper {
 impl Subreaper {
     fn set() -> Self {
         let mut before: libc::c_int = 0;
-        // SAFETY: PR_GET_CHILD_SUBREAPER writes one int, and `before` outlives the call.
-        let got = unsafe { libc::prctl(libc::PR_GET_CHILD_SUBREAPER, &raw mut before) };
+        let to = (&raw mut before) as libc::c_ulong;
+        let got = Self::call(libc::PR_GET_CHILD_SUBREAPER, to);
         assert_eq!(got, 0, "{}", std::io::Error::last_os_error());
         assert_eq!(Self::put(1), 0, "{}", std::io::Error::last_os_error());
         Self { before }
     }
 
     fn put(value: libc::c_int) -> libc::c_int {
-        // SAFETY: PR_SET_CHILD_SUBREAPER only sets a flag of this process.
-        unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, libc::c_long::from(value)) }
+        Self::call(
+            libc::PR_SET_CHILD_SUBREAPER,
+            libc::c_ulong::from(value != 0),
+        )
+    }
+
+    /// prctl(2) is variadic, and a C library may read all four arguments, each as wide as a
+    /// register: so all four are given, in that width.
+    fn call(option: libc::c_int, value: libc::c_ulong) -> libc::c_int {
+        const NONE: libc::c_ulong = 0;
+        // SAFETY: called for two options only. PR_SET_CHILD_SUBREAPER sets a flag of this
+        // process, and PR_GET_CHILD_SUBREAPER writes one int to `value`, the address of one
+        // that outlives the call.
+        unsafe { libc::prctl(option, value, NONE, NONE, NONE) }
     }
 }
 
