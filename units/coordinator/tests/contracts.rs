@@ -1044,7 +1044,11 @@ async fn a_fenced_binding_ends_the_retry_without_another_void() {
             .fixtures
             .reply("req.bridge.bind.v1", Reply::refused(reason.clone()));
         let answering = p.answer_requests(&unit).await;
-        assert_eq!(d.handle(&ctx, &m).await, Handled::Refused(reason), "{fence}");
+        assert_eq!(
+            d.handle(&ctx, &m).await,
+            Handled::Refused(reason),
+            "{fence}"
+        );
         assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
         assert_eq!(p.hub.stored().len(), 2 + usize::from(rules_refusal));
         let journal = ctx
