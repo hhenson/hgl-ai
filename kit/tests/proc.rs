@@ -2,6 +2,8 @@
 //! `integration-tests` feature), on the shared half. Each waits on the run's end.
 #![cfg(all(unix, feature = "integration"))]
 
+#[cfg(target_os = "macos")]
+use hgl_ai_kit::adaptor::proc::testing::alive_when_lookup_is_denied as unseen;
 use hgl_ai_kit::adaptor::proc::testing::{limits, marker, pids, sh};
 use hgl_ai_kit::adaptor::proc::{
     CmdSpec, Ended, Masker, NOTE_TOKEN_ENV, alive, launch_masker, run,
@@ -100,7 +102,92 @@ async fn helpers_left_after_a_clean_exit_are_reaped() {
     );
     let r = run_plain(&sh(&script, d.path())).await;
     assert!(r.ended.success() && r.reaped, "{r:?}");
-    assert!(!alive(pids(&f)[0]));
+    let pid = pids(&f)[0];
+    assert!(!alive(pid), "{}", seen(pid));
+}
+
+/// What the system says of `pid`, for the message of a failed check.
+fn seen(pid: i32) -> String {
+    #[cfg(target_os = "macos")]
+    let lookup = hgl_ai_kit::adaptor::proc::testing::lookup(pid);
+    #[cfg(not(target_os = "macos"))]
+    let lookup = "not made";
+    // SAFETY: getpgid(2) only returns a number.
+    let group = match unsafe { libc::getpgid(pid) } {
+        -1 => Err(std::io::Error::last_os_error()),
+        group => Ok(group),
+    };
+    format!("{pid}: lookup {lookup}, group {group:?}")
+}
+
+const PARENT: &str = "KIT_PROC_PARENT";
+
+/// Not a test: with [`PARENT`] set, the parent of a `cat`, which it ends on the first line
+/// of its stdin and collects on the second. It tells each step on stderr, where the test
+/// harness writes nothing.
+#[test]
+fn parent_that_collects_late() {
+    if std::env::var_os(PARENT).is_none() {
+        return;
+    }
+    let mut told = std::io::stdin().lines();
+    let mut child = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    tell_test(&child.id().to_string());
+    told.next();
+    drop(child.stdin.take());
+    // SAFETY: a zeroed siginfo_t is valid and waitid only writes it; WNOWAIT leaves the
+    // child to be collected below.
+    let ended = unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let flags = libc::WEXITED | libc::WNOWAIT;
+        libc::waitid(libc::P_PID, child.id(), &mut info, flags)
+    };
+    assert_eq!(ended, 0);
+    tell_test("ended");
+    told.next();
+    child.wait().unwrap();
+}
+
+/// A line on stderr, past the capture of the test harness.
+fn tell_test(line: &str) {
+    use std::io::Write as _;
+    writeln!(std::io::stderr(), "{line}").unwrap();
+}
+
+/// hgl-ai#6130: a helper that a run ended is no child of this process, and it answers signal
+/// 0 until init collects it. It is not alive, also where the lookup is refused; while it
+/// runs it is.
+#[test]
+fn one_that_another_process_has_not_collected_is_not_alive() {
+    use std::io::{BufRead as _, Write as _};
+    let mut parent = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["parent_that_collects_late", "--exact"])
+        .env(PARENT, "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut tell = parent.stdin.take().unwrap();
+    let mut says = std::io::BufReader::new(parent.stderr.take().unwrap()).lines();
+    let pid: i32 = says.next().unwrap().unwrap().parse().unwrap();
+    assert!(alive(pid), "{}", seen(pid));
+    #[cfg(target_os = "macos")]
+    assert!(unseen(pid), "{}", seen(pid));
+
+    writeln!(tell).unwrap();
+    assert_eq!(says.next().unwrap().unwrap(), "ended");
+    // SAFETY: signal 0 checks existence only.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+    assert!(!alive(pid), "{}", seen(pid));
+    #[cfg(target_os = "macos")]
+    assert!(!unseen(pid), "{}", seen(pid));
+
+    writeln!(tell).unwrap();
+    assert!(parent.wait().unwrap().success());
 }
 
 /// A helper that a run ended is a zombie until init collects it, and it answers signal 0
@@ -130,27 +217,28 @@ fn one_that_ended_and_is_not_collected_is_not_alive() {
 
 /// hgl-ai#3618: where libproc refuses the lookup (the single-user Seatbelt profile), the
 /// answer to signal 0 alone is not an end: a running child is alive, an ended one that is
-/// not collected is not, and what is no child of this process is taken to run. The lookup
-/// itself tells a running one, a zombie and a vanished PID apart where it is allowed. Where it is
-/// refused, the test accepts `denied` from it and goes by the other two alone.
+/// not collected is not, and what is no child of this process runs while it has a group.
+/// The lookup itself tells a running one, a zombie and a vanished PID apart where it is
+/// allowed. Where it is refused, the test accepts `denied` from it and goes by the other
+/// calls alone.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_denied_lookup_is_not_an_ended_process() {
-    use hgl_ai_kit::adaptor::proc::testing::{alive_when_lookup_is_denied as unseen, lookup};
+    use hgl_ai_kit::adaptor::proc::testing::lookup;
     let mut child = std::process::Command::new("cat")
         .stdin(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     let pid = i32::try_from(child.id()).unwrap();
     // Under the single-user Seatbelt profile the lookup says `denied` of every process: what
-    // it says is then no part of the test, which goes by signal 0 and `waitid` alone.
+    // it says is then no part of the test, which goes by the other calls alone.
     let says = |what: &str| {
         let seen = lookup(pid);
         assert!(seen == what || seen == "denied", "{seen} for {what}");
     };
     says("running");
     assert!(unseen(pid));
-    // Not a child of this process, so nothing tells it ended: still there.
+    // Not a child of this process, and it has a group: still there.
     assert!(unseen(
         i32::try_from(std::os::unix::process::parent_id()).unwrap()
     ));
