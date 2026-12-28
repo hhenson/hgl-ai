@@ -1,0 +1,15 @@
+{
+  "args": [
+    "host-a=demo=12",
+    "--opening",
+    "01kd9m2v7q4e8r5t6y1w3z0abc",
+    "--id",
+    "end-6656-0001",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "host-a=demo=12 has the opening 01kdb4n8s6h2j7k9m3p5x1vdef of life 0, and 01kd9m2v7q4e8r5t6y1w3z0abc is to end",
+    "code": "other-opening"
+  }
+}

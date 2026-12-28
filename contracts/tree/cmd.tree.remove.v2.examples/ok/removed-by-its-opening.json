@@ -1,0 +1,26 @@
+{
+  "args": [
+    "host-a=demo=12",
+    "--opening",
+    "01kd9m2v7q4e8r5t6y1w3z0abc",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "key": "host-a=demo=12",
+    "dir": "work/demo-12",
+    "branch": "q12-fix",
+    "local_branch": "q12-fix",
+    "freed_bytes": 912000000,
+    "salvage": null,
+    "deregistered": true,
+    "trees": [
+      "host-a=demo=12=test",
+      "host-a=demo=12=debug",
+      "host-a=demo=12=gate"
+    ],
+    "marked": true,
+    "life": 118204,
+    "opening": "01kd9m2v7q4e8r5t6y1w3z0abc"
+  }
+}
