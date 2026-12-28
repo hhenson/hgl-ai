@@ -1291,6 +1291,8 @@ can show that an assignment ended a wait before state folds its turn start.
 The coordinator follows the test retry chain in producer records, so a delayed
 stop from an earlier attempt cannot replace the current retry. Exhaustion
 waits until the coordinator can establish that the wait still stands.
+For a release run fenced by the tester with `ready_rebuild`, the builder
+rebuilds on a live host. The coordinator leaves that run alone.
 The request's ID comes from the build or run, so a restart or the same event
 again starts nothing twice. Tries count by the worker's first ask,
 also one that starts after the wait for its reply is over.
