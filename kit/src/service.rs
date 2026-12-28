@@ -252,6 +252,7 @@ pub struct Service {
     filters: Vec<String>,
     ways: Vec<String>,
     read_only: Vec<String>,
+    addressed_only: bool,
     overrides: Vec<u32>,
     boot: Option<crate::Time>,
     boot_id: Option<String>,
@@ -272,6 +273,7 @@ impl Service {
             filters: Vec::new(),
             ways: Vec::new(),
             read_only: Vec::new(),
+            addressed_only: false,
             overrides: vec![V],
             boot: None,
             boot_id: None,
@@ -303,6 +305,15 @@ impl Service {
     /// late refusal preserves a reply already stored for the request.
     pub fn read_only(mut self, requests: &[&str]) -> Self {
         self.read_only = requests.iter().map(|r| (*r).to_owned()).collect();
+        self
+    }
+
+    /// Take only the requests that name this host or were passed to it, `health` and
+    /// `override` too. For an instance that cannot do the unit's ordinary work: it neither
+    /// claims nor delays a shared request, which stays at the hub for the others. The hub
+    /// identity must be per host.
+    pub fn addressed_only(mut self) -> Self {
+        self.addressed_only = true;
         self
     }
 
@@ -367,7 +378,10 @@ impl Service {
             unit: self.unit.clone(),
             hub: self.hub.clone(),
         };
-        let requests = self.hub.requests(&self.unit).await?;
+        let requests = match self.addressed_only {
+            true => self.hub.addressed_requests(&self.unit).await?,
+            false => self.hub.requests(&self.unit).await?,
+        };
         let former = Former::default();
         let messages = match self.filters.is_empty() {
             true => futures::stream::pending().boxed(),

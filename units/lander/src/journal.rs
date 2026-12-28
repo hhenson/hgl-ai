@@ -632,6 +632,22 @@ pub enum Ended {
     SetAside,
 }
 
+/// The nonce of an attempt of this override. The mark commit has it, so the forge itself says
+/// whose landing it is once the saved attempt is lost (hgl-ai#5283).
+fn override_nonce(request: &str) -> String {
+    format!("{}-{}", hub::new_id(), request_digest(request))
+}
+
+/// As short as it can be: a request's ID can be longer than a nonce.
+fn request_digest(request: &str) -> String {
+    attempt::digest(request.as_bytes())[..32].into()
+}
+
+/// The [request_digest] in this nonce. One from before it was there has none.
+fn nonce_request(nonce: &str) -> Option<&str> {
+    nonce.split_once('-').map(|(_, request)| request)
+}
+
 /// What an override landed.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Merged {
@@ -2725,12 +2741,13 @@ impl Journal {
         ensure!(receiver == primary, OTHER_PRIMARY);
         self.follows(remote, &primary).await?;
         self.unspent(&staged, &mark, &primary)?;
+        let nonce = override_nonce(&ask.request);
         let record = Record {
             ask,
             staged,
             primary,
             mark,
-            nonce: hub::new_id(),
+            nonce,
             unit: GateUnit {
                 unit: crate::plan::REPOSITORY.into(),
                 platforms: Vec::new(),

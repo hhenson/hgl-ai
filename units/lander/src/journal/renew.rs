@@ -1721,58 +1721,33 @@ impl Sorter<'_> {
         Ok(false)
     }
 
-    /// The request of the override that made this landing, by what is left of its attempt and
-    /// by the claim that the kit saved of the request. Where the attempt names none that has
-    /// such a claim, it is the one that the lander planned on this very base (hgl-ai#5283).
+    /// The request of the override that made this landing. The verified mark names it
+    /// (hgl-ai#5283). That of an older lander does not: then it is what the attempt names, if
+    /// the kit saved a claim of it. Nothing else says whose push it was.
     async fn override_of(
         &self,
         attempt: &Value,
         land: &Land,
+        nonce: &str,
         ends: &BTreeMap<String, Ended>,
     ) -> Result<Option<String>> {
         if land.by != By::Override {
             return Ok(None);
         }
-        let request = attempt["ask"]["request"].as_str();
-        if let Some(id) = request
-            && self.claim_of(id, land).await?.is_some()
-        {
-            return Ok(Some(id.to_owned()));
-        }
-        let mut planned = self.planned(land).await?;
-        // Of two, nothing says which one landed.
-        let Some(id) = planned.pop_first().filter(|_| planned.is_empty()) else {
+        let Some(named) = nonce_request(nonce) else {
+            let Some(id) = attempt["ask"]["request"].as_str() else {
+                return Ok(None);
+            };
+            let claim = self.claim_of(id, land).await?;
+            return Ok(claim.map(|_| id.to_owned()));
+        };
+        let claims = self.hub.doc_keys(CLAIM).await?;
+        let mut ids = claims.iter().filter_map(|key| key.strip_prefix(CLAIM));
+        let Some(id) = ids.find(|id| request_digest(id) == named) else {
             return Ok(None);
         };
-        let owed = self.is_unanswered(&id, land, ends).await?;
-        Ok(owed.then_some(id))
-    }
-
-    /// The overrides that the lander planned to merge this head onto this base. It states the
-    /// status of each before its push, and that alone names no place in the queue. A request
-    /// from after the landing has none here: it finds another `main`. That a claim is there
-    /// says nothing of when it was made.
-    async fn planned(&self, land: &Land) -> Result<BTreeSet<String>> {
-        let kinds = ["evt.lander.status".to_owned()];
-        let mut planned = BTreeSet::new();
-        let tail = self.hub.events_tail().await?;
-        let mut at = Place::new(hub::EVENTS, 0);
-        loop {
-            let step = self.hub.event_next(&kinds, &at, &tail).await?;
-            let Some(place) = step.place().cloned() else {
-                return Ok(planned);
-            };
-            at = place;
-            let EventStep::Event(m) = step else { continue };
-            let b = &m.body;
-            let of_land = m.env.sender == "lander"
-                && b["repo"] == self.repo
-                && b["pr"] == land.pr
-                && b["head"] == land.head
-                && b["main"] == land.base
-                && b.get("queue").is_none();
-            planned.extend(b["request"].as_str().filter(|_| of_land).map(str::to_owned));
-        }
+        let owed = self.is_unanswered(id, land, ends).await?;
+        Ok(owed.then(|| id.to_owned()))
     }
 
     /// The claim of this request, if it is of a `merge` of the head that landed. The kit goes
@@ -2193,7 +2168,8 @@ impl Sorter<'_> {
         let request = match owed {
             Some(id) => Some(id),
             None if by_event.is_none() && (same || !stated && !other) => {
-                self.override_of(attempt, &land, &kept.ends).await?
+                self.override_of(attempt, &land, &made.nonce, &kept.ends)
+                    .await?
             }
             None => None,
         };
@@ -2381,6 +2357,20 @@ mod tests {
                 "1 more parts, which only the old document shows".into()
             ]
         );
+    }
+
+    #[test]
+    fn the_nonce_of_an_override_names_its_request_and_no_other() {
+        let longest = "r".repeat(160);
+        for request in ["merge-1", &longest] {
+            let nonce = override_nonce(request);
+            assert!(hub::is_id(&nonce) && nonce.len() <= 128, "{nonce}");
+            assert_ne!(nonce, override_nonce(request));
+            let named = nonce_request(&nonce).unwrap();
+            assert_eq!(named, request_digest(request));
+            assert_ne!(named, request_digest("merge-2"));
+        }
+        assert!(nonce_request(&hub::new_id()).is_none());
     }
 
     #[test]

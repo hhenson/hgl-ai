@@ -975,52 +975,42 @@ async fn an_override_that_landed_is_not_refused_while_the_queue_cannot_be_read()
 
 /// The override landed, and then its attempt cannot be read (hgl-ai#5283): as a whole, only the
 /// request in it ("part"), or all but a request that nobody made ("missing"). The event names
-/// the override where the landing was stated, else the status that the lander sent of it. A
-/// later request for the head ("later") has no such status, so it never gets the landing, also
-/// where the claim of the right one is lost or does not read. With two that have one it is not
-/// known whose landing it is.
+/// the override where the landing was stated, else the mark on the forge. Another open request
+/// for the head ("other") never gets the landing, also where the claim of the right one is lost
+/// or does not read.
 #[tokio::test]
 async fn an_override_that_landed_is_answered_where_nothing_of_its_attempt_reads() -> Result<()> {
     for case in [
         "alone",
-        "later",
+        "other",
         "stated",
-        "stated two",
+        "stated other",
         "part",
-        "part stated two",
+        "part stated other",
         "missing",
-        "missing stated two",
-        "two",
-        "later, claim lost",
-        "later, claim unread",
+        "missing stated other",
+        "other, claim lost",
+        "other, claim unread",
     ] {
         let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
         let (lander, mut running) = fleet.start(fleet.site()).await?;
         hub.cut(LANDED, 0);
         let own = fleet.hub("lander");
-        let known = !case.contains("claim") && case != "two";
+        let known = !case.contains("claim");
         let act = async {
             let ask = fleet.ask("operator", over(&fleet, "merge-1"));
             tokio::pin!(ask);
             put_off(ask.as_mut(), &mut running, 1).await;
             let first = "doc.lander.override-claim.merge-1";
-            if case.contains("later") || case.contains("two") {
+            if case.contains("other") {
                 let mut claim = own.doc_get(first).await?.unwrap().value;
                 claim["request"] = json!("merge-2");
                 claim["env"]["id"] = json!("merge-2");
                 own.doc_create("doc.lander.override-claim.merge-2", claim)
                     .await?;
             }
-            if case.contains("two") {
-                let status = stated(&hub, STATUS).pop().unwrap();
-                let mut body = status.body;
-                assert_eq!(body["request"], "merge-1");
-                body["request"] = json!("merge-2");
-                let status = Draft::new(STATUS, body).about(status.env.about.unwrap());
-                own.publish(status).await?;
-            }
             let mut attempt = Value::Null;
-            // After the later claim, so the order of the two writes tells nothing.
+            // After the other claim, so the order of the two writes tells nothing.
             let (at, _) = edit(&fleet, |value| {
                 attempt = value["attempt"].clone();
                 assert_eq!(attempt["state"], "Landed");

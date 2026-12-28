@@ -470,9 +470,9 @@ is the document's, and `ID` the identity that the forge's receiver has now.
   nothing else that reads names another. So too where any part that reads of the attempt names
   another one than that mark, or an operator set the marked one aside as missed: no landing is
   stated then. The override gets its answer too: the one that the landed event names, else the
-  one that the attempt names. Where neither names one, it is the only override whose
-  `evt.lander.status` has that head on the `main` from before the merge. Where there are two such,
-  or that status was not sent or has left EVT, none gets the answer (#5283).
+  one that the mark names: the nonce of an override's attempt ends with a digest of its request.
+  A mark from before #5283 has none. Then it is the one that the attempt names, and where that
+  does not read, none gets the answer.
 - **The asks** stay if they read, and are judged as always. The attempt's own waits again, unless
   it landed or its drop waited. If `dropping` cannot be read, it does not wait again: ask again.
   Where no operator's drop of it is saved, it is refused as lost: at once, or where the attempt
