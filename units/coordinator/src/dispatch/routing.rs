@@ -1006,6 +1006,7 @@ pub(super) fn review_claim_offers(
                             host: account.host.clone(),
                             account: Some(login.clone()),
                             model: Some(offer.model.clone()),
+                            effort: offer.effort.clone(),
                         };
                         if row
                             .review_offer(&key, &worker, &binding, rules, snapshot, refuses)

@@ -840,6 +840,14 @@ against the merge base of its head and the fetched main.
 | `contracts` | `contracts` | `contracts` |
 | `other`, also with `contracts` | `repository` | `repository` |
 
+For a gate at a train tip (#6506), apply the table to each member. The builder
+walks the first parents back to the requested base. Each `Batch: merge #PR at HEAD`
+must name its second parent and a distinct PR. The final PR routes the request.
+Replay each merge with its first parent's attributes and check that the branch
+and the merge select the same target. Any target of this union can build at
+the tip, even if a later member undoes the change. The work key includes both
+base and tip because the checks judge the chain. Ready still checks one change.
+
 Everything else ends as not run with the cause `invalid-request`: another
 unit, a change that `checks change` refuses, one without a file, and an answer
 that names no areas. `iterate`, `custom`, `artifact` and `release` builds and
@@ -982,10 +990,9 @@ recipe adds the base to the work and admission identity. Without a
 base, a fallback may read a ref that moves while it runs, so the job
 shares and replays no result. Its Ready result answers a gate only when
 the Ready job had a prepared base, and only for that exact base
-(#5687). Ready keys carry a policy version (`ready.v4`), so passes from
-before that policy answer no gate (#2913); unmarked recipes keep their
-existing keys, while older marked Ready jobs had no prepared base and
-therefore stored no Ready key.
+(#5687). A Ready build of a branch at a Batch tip in this repository
+stores no Ready key. Its gate must prove the chain and routing PR first.
+Keys from before this check (`ready.v5` is current) answer no gate.
 
 ## The steps of a whole repository
 
