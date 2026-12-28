@@ -255,7 +255,7 @@ impl Handling<'_> {
             Ok(due) => rerun.next = Next::Due(due),
             Err(why) => {
                 let wait = if !invalid && in_a_row.is_none() && rerun.ask.is_some() {
-                    rerun.wait(hub, &self.reading).await?
+                    rerun.wait(hub).await?
                 } else {
                     Wait::Stands
                 };
@@ -345,7 +345,7 @@ impl Handling<'_> {
             return Ok(Some(Later::NotRun(at)));
         }
         let due = || clock.now() + chrono::Duration::seconds(tuning.land_retry_seconds as i64);
-        match r.wait(hub, &self.reading).await? {
+        match r.wait(hub).await? {
             Wait::Stands => (),
             Wait::Hidden => return Ok(Some(Later::Record(due()))),
             Wait::Over => {
@@ -482,7 +482,7 @@ impl Rerun {
     /// of a seat, the newest that was not run, and shows it until a result
     /// comes. The bridge records which asks are still open, and the
     /// producer records which work has taken over.
-    async fn wait(&self, hub: &dyn Hub, reading: &Reading) -> Result<Wait> {
+    async fn wait(&self, hub: &dyn Hub) -> Result<Wait> {
         // The bridge can settle the ask before state folds the turn start.
         if let Some(ask) = self.ask.as_deref()
             && let Some(bridge) = closing::worker_doc(hub, &self.worker).await?
@@ -502,16 +502,15 @@ impl Rerun {
         {
             return Ok(Wait::Over);
         }
-        if self.replaced(hub, reading).await? {
+        if self.replaced(hub).await? {
             return Ok(Wait::Over);
         }
         Ok(folded.map_or(Wait::Hidden, |_| Wait::Stands))
     }
 
     /// Whether the same ask has newer work on record: the same again, or for a
-    /// test run a newer build, whose own tests follow it. A listing of the names can lack
-    /// the newest, so it goes by the held sets, which are whole or an error (hgl-ai#6659).
-    async fn replaced(&self, hub: &dyn Hub, reading: &Reading) -> Result<bool> {
+    /// test run a newer build, whose own tests follow it.
+    async fn replaced(&self, hub: &dyn Hub) -> Result<bool> {
         const BUILDS: &str = "doc.builder.build.";
         let prefixes: &[&str] = if self.test {
             &[RUNS, BUILDS]
@@ -525,11 +524,7 @@ impl Rerun {
         };
         for &prefix in prefixes {
             let same_kind = self.test == (prefix == RUNS);
-            let docs = match prefix {
-                RUNS => reading.runs(hub).await?,
-                _ => reading.builds(hub).await?,
-            };
-            for (key, doc) in docs.iter() {
+            for key in hub.doc_keys(prefix).await? {
                 // An ID starts with the second in which it was made. A build of
                 // the run's own second can be the one that it tests.
                 let id = key.strip_prefix(prefix).unwrap_or_default();
@@ -542,6 +537,9 @@ impl Rerun {
                 if !newer {
                     continue;
                 }
+                let Some(doc) = hub.doc_get(&key).await? else {
+                    continue;
+                };
                 let asked = &doc.value["asked"];
                 let ask = [&asked["request"]["env"]["id"], &asked["event"]["ask"]];
                 if ask

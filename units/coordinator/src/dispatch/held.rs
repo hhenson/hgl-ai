@@ -89,7 +89,7 @@ impl<T: Shape> Following<T> {
     }
 }
 
-/// The held sets.
+/// The five sets.
 #[derive(Default)]
 pub(super) struct Sets {
     pub seats: Set<Seats>,
@@ -97,32 +97,6 @@ pub(super) struct Sets {
     pub pulls: Set<Pulls>,
     pub questions: Set<Questions>,
     pub usage: Set<Usage>,
-    pub builds: Set<Builds>,
-    pub runs: Set<Runs>,
-}
-
-/// The builds. Only their documents are used.
-#[derive(Clone, Default)]
-pub(super) struct Builds;
-
-impl Shape for Builds {
-    const PREFIX: &'static str = "doc.builder.build.";
-
-    fn change(&mut self, _: &str, _: Option<&Doc>, _: Option<&Arc<Doc>>) -> Result<()> {
-        Ok(())
-    }
-}
-
-/// The test runs. Only their documents are used.
-#[derive(Clone, Default)]
-pub(super) struct Runs;
-
-impl Shape for Runs {
-    const PREFIX: &'static str = "doc.tester.run.";
-
-    fn change(&mut self, _: &str, _: Option<&Doc>, _: Option<&Arc<Doc>>) -> Result<()> {
-        Ok(())
-    }
 }
 
 /// The bridges' seats.
