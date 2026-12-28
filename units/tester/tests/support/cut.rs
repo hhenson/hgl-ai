@@ -3,8 +3,8 @@
 use async_trait::async_trait;
 use futures::StreamExt;
 use hgl_ai_kit::{
-    Answer, Clock, Deliveries, Doc, Draft, Hub, HubError, Message, Place, Revision, Revisions,
-    Seat, SendReceipt, StreamState, Time, hub::Result,
+    Answer, Clock, Deliveries, Doc, Draft, EventStep, Hub, HubError, Message, Place, Revision,
+    Revisions, Seat, SendReceipt, StreamState, Time, hub::Result,
 };
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -290,6 +290,17 @@ impl Hub for Cut {
     }
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
         self.hub.fetch(id).await
+    }
+    async fn events_tail(&self) -> Result<Place> {
+        self.hub.events_tail().await
+    }
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+    ) -> Result<EventStep> {
+        self.hub.event_next(filters, after, through).await
     }
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
         self.hub.settled(identity, durable, place).await
