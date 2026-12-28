@@ -3,17 +3,18 @@ use super::*;
 
 #[tokio::test]
 async fn retries_of_a_stopped_fresh_run_keep_the_replaced_verdict_out_of_force() {
-    let e = Examples::new();
-    let manifest = UnitToml::load(&e.manifest()).unwrap();
-    let mut p = Player::new(&e.roots()).unwrap();
-    p.limit_reads(&manifest);
-    let dir = tempfile::tempdir().unwrap();
-    let h = p.connect("tester");
-    let (mut built, server) = pack(&p).await;
-    let (w, mut service) = start(&p, &e, dir.path()).await;
-    deliver_build(&mut p, &mut service, &built).await;
-    w.drained().await;
-    let first = events(&p, "evt.tester.verdict")[0].body["id"].clone();
+    let Passed {
+        e,
+        manifest,
+        mut p,
+        dir,
+        h,
+        mut built,
+        server,
+        w,
+        mut service,
+        first,
+    } = passed_build().await;
     let record = async |id: &Value| {
         let name = format!("doc.tester.run.{}", id.as_str().unwrap());
         h.doc_get(&name).await.unwrap().unwrap().value

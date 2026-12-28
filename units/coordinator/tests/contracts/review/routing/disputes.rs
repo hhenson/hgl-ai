@@ -206,20 +206,33 @@ async fn a_dispute_of_the_final_rounds_findings_goes_to_the_final_reviewer() {
 #[tokio::test]
 async fn a_round_at_a_new_head_has_the_authors_words_or_says_that_they_are_gone() {
     for kept in [true, false] {
-        let (mut p, unit, ctx, m) = setup_route(19, true, false).await;
+        let (mut p, unit, ctx, _) = setup_route(19, true, false).await;
         let _a = p.answer_requests(&unit).await;
-        play(&ctx, &m).await;
-        // The first round has no words of the author.
-        assert!(!text(&asks(&p)[0]).contains("author's"));
-        play(&ctx, &receipt(&asks(&p)[0], 10, NEON, "findings")).await;
-        push(&ctx, 12, NEXT).await;
-        let mut w = writer(15);
+        upgrade(&p, 20);
+        let file = HostFile::new(&format!("first-ready-{kept}"));
+        file.set("sendback_evidence_bytes = 64");
+        let reason = "Deleted src/old.rs intentionally because it was unused.";
+        let body = format!("{reason} {}", "x".repeat(500));
+        let first = said(&p, "ready-1", HEAD, &body);
+        let d = file.start(service());
+        assert_eq!(d.handle(&ctx, &first).await, Handled::Done);
+        let notes = asks(&p);
+        let shown = text(&notes[0]);
+        assert!(shown.contains(&format!("the Ready at EVT {}", first.place.seq)));
+        let quote = shown.lines().find(|l| l.starts_with("> Deleted")).unwrap();
+        assert!(quote.contains(reason));
+        assert_eq!(quote.len() + 2, 64); // The encoded newline takes two bytes.
+        assert!(shown.contains("> … (cut here; the EVT place has the rest)"));
+        let at = first.place.seq + 1;
+        play(&ctx, &receipt(&notes[0], at, NEON, "findings")).await;
+        push(&ctx, at + 1, NEXT).await;
+        let mut w = writer(at + 4);
         w.body["id"] = json!("20261220T090000Z-next");
         w.body["start_head"] = json!(HEAD);
         w.body["end_head"] = json!(NEXT);
         w.body["family"] = json!("gpt");
         play(&ctx, &w).await;
-        upgrade(&p, 20);
+        upgrade(&p, at + 5);
         let next = if kept {
             said(&p, "ready-2", NEXT, WORDS)
         } else {
@@ -230,6 +243,7 @@ async fn a_round_at_a_new_head_has_the_authors_words_or_says_that_they_are_gone(
         assert_eq!(notes.len(), 2);
         assert_eq!(notes[1].body["review"]["round"], 2);
         let shown = text(&notes[1]);
+        assert!(!shown.contains(reason));
         assert_eq!(shown.contains("> [claude] Ready again."), kept);
         assert_eq!(
             shown.contains("EVT no longer has the Ready at EVT 1000"),
