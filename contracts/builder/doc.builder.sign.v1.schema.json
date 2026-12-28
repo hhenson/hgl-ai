@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the model's. The value of doc.builder.sign.<host>, the builder's sign of life. The builder on <host> writes it. The hub's write time is the start of the interval stated by the sign. <host> stands in the key in key-token.v1 form. An example is the document's value. No v2 source.",
+  "type": "object",
+  "properties": {
+    "host": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,23}$",
+      "description": "The builder's host, as in the key."
+    },
+    "owner": {
+      "type": "integer",
+      "description": "The epoch of the builder's start. An earlier start cannot replace the sign of a later one."
+    },
+    "holds_secs": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "How many seconds the sign holds. Zero withdraws the sign."
+    },
+    "runs": {
+      "type": "boolean",
+      "description": "Whether the builder can run a build now."
+    },
+    "refuses": {
+      "type": "boolean",
+      "description": "Whether a command keeps the builder from making a new checkout. Absent means false."
+    },
+    "keeps_secs": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "How many seconds the running builds remain the builder's own after it withdraws the sign. Absent means zero."
+    },
+    "buildable_repositories": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
+      },
+      "description": "Added (hgl-ai#6505): repositories with at least one installed build recipe containing a step for this builder's platform. The builder computes the list at startup and after each successful build recipe activate. An empty list means no repository qualifies. An absent field means capability is unknown and the reader uses its existing placement behavior."
+    }
+  },
+  "required": [
+    "host",
+    "owner",
+    "holds_secs",
+    "runs"
+  ]
+}
