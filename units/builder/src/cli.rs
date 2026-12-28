@@ -1871,7 +1871,7 @@ mod tests {
         let place = sent(&hub).unwrap().place;
 
         let read = hub.gate(&format!("get:{name}"));
-        let mut served = std::pin::pin!(serve(builder, cfg, stream::pending()));
+        let mut served = std::pin::pin!(serve(builder, cfg, stream::pending(), Default::default()));
         tokio::select! {
             ended = &mut served => panic!("{:?}", ended.err()),
             () = read.reached() => {}
@@ -1896,7 +1896,7 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let cfg = host_a(root.path());
             let builder = Arc::new(hub.connect("builder.host-a"));
-            let service = serve(builder.clone(), cfg, stream::pending());
+            let service = serve(builder.clone(), cfg, stream::pending(), Default::default());
             let bridge = hub.connect("bridge.host-a");
             let ask = async || {
                 let draft = Draft::new(
