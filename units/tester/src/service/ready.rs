@@ -18,26 +18,36 @@ pub(super) fn slot(r: &Value) -> String {
 
 /// Why the run `id` keeps the others of its Ready out.
 async fn keeps(h: &dyn Hub, id: &str) -> Result<Option<String>> {
-    let Some(d) = h.doc_get(&key(id)).await? else {
-        return Ok(None);
-    };
-    let r = &d.value;
-    if r["ready_rebuild"] == true {
-        return Ok(Some(FENCED.into()));
-    }
-    if pending(r) {
-        if r["closed"] == true || closing::ended(h, r).await? {
+    let mut doc = h.doc_get(&key(id)).await?;
+    while let Some(d) = doc {
+        let r = &d.value;
+        if r["ready_rebuild"] == true {
+            return Ok(Some(FENCED.into()));
+        }
+        if !pending(r) {
+            // `fresh` replaces the run whose result this one states.
+            let stands = judged(r)
+                && r["replaced"].is_null()
+                && get(h, work(r)).await?.value["replaced"].is_null();
+            return Ok(stands.then(|| format!("run {id} of this Ready has a result{}", past(r))));
+        }
+        if r["closed"] == true {
             return Ok(None);
         }
-        return Ok(Some(format!(
-            "run {id} of this Ready is not over{}",
-            past(r)
-        )));
+        if !closing::ended(h, r).await? {
+            return Ok(Some(format!(
+                "run {id} of this Ready is not over{}",
+                past(r)
+            )));
+        }
+        // Its fence or result can have come before the closure and after the read above.
+        // None can come after the closure, so the same revision now is the last word.
+        doc = h.doc_get(&key(id)).await?;
+        if doc.as_ref().is_some_and(|now| now.revision == d.revision) {
+            return Ok(None);
+        }
     }
-    // `fresh` replaces the run whose result this one states.
-    let stands =
-        judged(r) && r["replaced"].is_null() && get(h, work(r)).await?.value["replaced"].is_null();
-    Ok(stands.then(|| format!("run {id} of this Ready has a result{}", past(r))))
+    Ok(None)
 }
 
 impl Worker {
