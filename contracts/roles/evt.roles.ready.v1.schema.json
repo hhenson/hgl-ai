@@ -60,6 +60,36 @@
       "type": "string",
       "pattern": "^[A-Za-z0-9_-]{1,160}$",
       "description": "Added (card, roles Way out): `hgl-ai bridge override ready`, the request. The tester's pass was set aside, and nothing states it."
+    },
+    "rule": {
+      "type": "object",
+      "description": "Added (hgl-ai#6694): the row of doc.rules.v2 `flow` that this Ready went by. Absent: no row matched, and it went by today's needs. It proves nothing: where `needs` has no tested-alone, no test pass is stated, and the text says so with the row's name. An `override` can stand beside it.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+          "description": "The row's `id`."
+        },
+        "rev": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The row's own revision, its `set.rev`."
+        },
+        "needs": {
+          "type": "array",
+          "description": "What the row asked for before a Ready, as it stood when the turn started.",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,63}$",
+            "description": "Open list: `tested-alone`; a reader takes any other as \"other\"."
+          }
+        }
+      },
+      "required": [
+        "id",
+        "rev",
+        "needs"
+      ]
     }
   },
   "required": [
