@@ -270,7 +270,7 @@ fn retry_preserves_only_the_attachment_of_the_request_it_repeats() {
 
 /// Whether this turn is a round end that runs alone (#5096). It takes up no
 /// request. An operator's `ready` has no note either, but sends the work on.
-fn round_end_alone(turn: &Value) -> bool {
+pub(super) fn round_end_alone(turn: &Value) -> bool {
     no_note(turn) && turn["override"].is_null()
 }
 
