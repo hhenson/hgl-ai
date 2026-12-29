@@ -80,7 +80,7 @@ mod train_wait_tests {
             since: clock.now(),
             requests: before[2..].iter().map(|ask| (*ask).to_owned()).collect(),
         };
-        let gate = |ready: &[&str]| {
+        let gate = |ready: &[&'static str]| {
             let unsettled = before[2..]
                 .iter()
                 .copied()
