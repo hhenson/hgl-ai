@@ -3,7 +3,7 @@
 //! a restarted service) finishes the same plan before planning its own.
 //! No host-local lock, clock lease, or assumption of consecutive revisions.
 use crate::{
-    ATTEMPTS, RULES, edit,
+    ATTEMPTS, RULES, edit, flow,
     runbook::{key_revision, revision_key},
     schema, validate,
 };
@@ -454,6 +454,19 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                 };
                 // A failed read says nothing about the edit: record no result.
                 let plan = match plan {
+                    Ok((mut doc, mut event)) => {
+                        if m.body["key"] == "flow" || m.body.get("revert").is_some() {
+                            flow::attribute(&old, &mut doc, &event, base.0, &stamp);
+                            if m.body.get("revert").is_some() && old.get("flow") == doc.get("flow")
+                            {
+                                event["keys"]
+                                    .as_array_mut()
+                                    .unwrap()
+                                    .retain(|key| key != "flow");
+                            }
+                        }
+                        Ok((doc, event))
+                    }
                     Err(e) if passing(&e) => return Err(e),
                     plan => plan,
                 };

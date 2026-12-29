@@ -500,7 +500,7 @@ impl Handling<'_> {
             over: false,
         };
         let (decision, step) = if let Some((pr, head)) = change {
-            let again = self.again(hub, &j.row, &s, (pr, head.as_str()), asked.clone());
+            let again = self.again(hub, &mut j.row, &s, (pr, head.as_str()), asked.clone());
             let order = match Box::pin(again).await? {
                 Ok(order) => order,
                 Err(why) => return refused(why),

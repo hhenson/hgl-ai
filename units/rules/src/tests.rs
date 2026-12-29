@@ -2,6 +2,7 @@
 mod deputy;
 #[path = "../tests/support/fault.rs"]
 mod fault;
+mod flow;
 mod health;
 #[path = "../tests/support/inputs.rs"]
 mod inputs;
