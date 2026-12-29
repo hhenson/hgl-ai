@@ -2,6 +2,7 @@
 //! for resume. A successor takes them through startup reconciliation.
 use super::*;
 use crate::{lane::gates::Gate, turn::gates_first};
+use hgl_ai_kit::admission::GateLoad;
 use hgl_ai_kit::clock::Time;
 use std::pin::pin;
 use std::sync::Weak;
@@ -261,22 +262,23 @@ impl Held {
         let mut order = Vec::new();
         let mut taken = BTreeMap::new();
         // Recount on each grant. Stable sorting keeps arrival order on ties.
-        let mut counts = BTreeMap::new();
-        for (turn, build) in self.running.values() {
-            if self.is_gate(*turn, build) {
-                *counts.entry(&build.repo).or_insert(0usize) += 1;
-            }
-        }
+        let load = GateLoad::new(
+            self.running
+                .values()
+                .filter(|(turn, build)| self.is_gate(*turn, build))
+                .map(|(_, build)| build.repo.as_str()),
+        );
         let mut ready: Vec<_> = self
             .line
             .iter()
             .filter(|(_, (_, ask))| can_start(ask))
             .collect();
-        ready.sort_by_key(|(_, (turn, ask))| match ask {
-            Ask::Build(_, build, _) if self.is_gate(*turn, build) => {
-                (false, counts.get(&build.repo).copied().unwrap_or_default())
-            }
-            _ => (true, 0),
+        ready.sort_by_key(|(_, (turn, ask))| {
+            let gate_repo = match ask {
+                Ask::Build(_, build, _) if self.is_gate(*turn, build) => Some(build.repo.as_str()),
+                _ => None,
+            };
+            load.priority(gate_repo)
         });
         for (n, (_, ask)) in ready {
             if after_activation(*n, ask) {

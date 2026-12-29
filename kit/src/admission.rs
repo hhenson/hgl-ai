@@ -1,9 +1,31 @@
-//! Queue markers shared by tester and builder during handover.
-//! Call under the pool lock. Each unit checks liveness and counts reservations.
+//! Gate priority and queue markers shared by tester and builder.
+//! Use queue markers under the pool lock. Each unit checks liveness and counts reservations.
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+
+/// The running gate count per repository on one host.
+pub struct GateLoad<'a>(BTreeMap<&'a str, usize>);
+
+impl<'a> GateLoad<'a> {
+    pub fn new(running_repos: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut counts = BTreeMap::new();
+        for repo in running_repos {
+            *counts.entry(repo).or_default() += 1;
+        }
+        Self(counts)
+    }
+
+    /// Lower keys go first. Pass the repository for a gate and `None` for an
+    /// ordinary request. Use arrival order to break ties.
+    pub fn priority(&self, gate_repo: Option<&str>) -> (bool, usize) {
+        match gate_repo {
+            Some(repo) => (false, self.0.get(repo).copied().unwrap_or_default()),
+            None => (true, 0),
+        }
+    }
+}
 
 pub const LEDGER_PREFIX: &str = ".pool.";
 

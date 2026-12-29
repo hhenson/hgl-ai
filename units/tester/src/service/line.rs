@@ -4,6 +4,7 @@
 //! line: it needs no place.
 use super::*;
 use crate::{config::Builder, driver::figures};
+use hgl_ai_kit::admission::GateLoad;
 
 /// How the reason starts where the run waits for another one, whose id follows.
 pub(super) const WAITS_FOR_RUN: &str = "waits for test run ";
@@ -63,6 +64,12 @@ struct Entry {
     repo: String,
     at: At,
     usual: Usual,
+}
+
+impl Entry {
+    fn gate_repo(&self) -> Option<&str> {
+        self.gate.then_some(self.repo.as_str())
+    }
 }
 
 /// Entries keep arrival order within each class.
@@ -126,21 +133,13 @@ impl Line {
         }
     }
 
-    fn running_gates(&self) -> HashMap<&str, usize> {
-        let mut running = HashMap::new();
-        for entry in self.entries.iter().filter(|e| e.gate && e.at != At::Place) {
-            *running.entry(entry.repo.as_str()).or_default() += 1;
-        }
-        running
-    }
-
-    fn priority(entry: &Entry, running: &HashMap<&str, usize>) -> (bool, usize) {
-        let load = if entry.gate {
-            running.get(entry.repo.as_str()).copied().unwrap_or(0)
-        } else {
-            0
-        };
-        (!entry.gate, load)
+    fn running_gates(&self) -> GateLoad<'_> {
+        GateLoad::new(
+            self.entries
+                .iter()
+                .filter(|e| e.at != At::Place)
+                .filter_map(Entry::gate_repo),
+        )
     }
 
     /// Pick the highest-priority eligible run, using line order for ties.
@@ -163,7 +162,7 @@ impl Line {
             .iter()
             .enumerate()
             .filter(|(_, e)| may(e))
-            .min_by_key(|(_, e)| Self::priority(e, &running))
+            .min_by_key(|(_, e)| running.priority(e.gate_repo()))
         else {
             return false;
         };
@@ -213,13 +212,13 @@ impl Line {
                 let why =
                     format!("waits for a free place: {host} has {places} test {runs} at a time");
                 let running = self.running_gates();
-                let own_rank = (Self::priority(own, &running), index);
+                let own_rank = (running.priority(own.gate_repo()), index);
                 let ahead = self
                     .entries
                     .iter()
                     .enumerate()
                     .filter(|(i, e)| {
-                        e.at == At::Place && (Self::priority(e, &running), *i) < own_rank
+                        e.at == At::Place && (running.priority(e.gate_repo()), *i) < own_rank
                     })
                     .count();
                 Some((ahead + 1, why))
