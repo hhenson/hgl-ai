@@ -17,6 +17,7 @@ pub mod command_path;
 #[cfg(any(windows, test))]
 mod drain;
 pub mod failure_log;
+mod glob;
 pub mod hub;
 pub mod lease;
 pub mod log;
@@ -32,6 +33,7 @@ pub mod way;
 pub mod windows;
 
 pub use clock::{Clock, ScriptedClock, Time, UtcClock};
+pub use glob::glob;
 pub use hub::{
     About, Answer, Deliveries, Delivery, Doc, Draft, Envelope, EnvelopeSeat, EventStep, Held,
     HeldDocs, Hub, HubError, Malformed, Message, NoteInbox, Place, Revision, Revisions, Seat,
