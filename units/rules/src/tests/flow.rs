@@ -37,9 +37,9 @@ async fn row_metadata_survives_reorder_and_unrelated_edits_and_tracks_reverts() 
     assert_eq!(after["flow"][0], saved[1]);
     assert_eq!(after["flow"][1]["set"]["rev"], batch["revision"]);
 
-    let undo = revert("undo", &first["revision"]);
-    refuse(&ctx, &controller(undo.clone())).await;
-    ok(&ctx, &undo).await;
+    let denied = controller(revert("denied-undo", &first["revision"]));
+    refuse(&ctx, &denied).await;
+    ok(&ctx, &revert("operator-undo", &first["revision"])).await;
     let after = current(&ctx).await;
     assert_eq!(after["flow"][0]["set"]["rev"], edited["revision"]);
     assert_eq!(after["flow"][1], saved[1]);
