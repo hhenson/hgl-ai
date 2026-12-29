@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::build::{BUILD_VERSION, BuildStatus, NotRunCause, Platform, StepSummary, Summary, Tests};
+use crate::build::{
+    BUILD_VERSION, BuildStatus, NotRunCause, Platform, StepSummary, Summary, Tests,
+};
 use crate::utc_now_stamp;
 use sha2::{Digest, Sha256};
 
