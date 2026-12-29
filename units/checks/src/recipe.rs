@@ -1540,7 +1540,10 @@ time = "60m"
 
             let train_only = text.replace("\"train\", \"nightly\"", "\"train\"");
             let train = parse(&train_only).unwrap();
-            assert_eq!(train.steps[1].on.as_deref(), Some(&[StepTrigger::Train][..]));
+            assert_eq!(
+                train.steps[1].on.as_deref(),
+                Some(&[StepTrigger::Train][..])
+            );
             let pr = parse(&train_only.replace("\"train\"", "\"pull-request\"")).unwrap();
             assert_eq!(
                 pr.steps[1].on.as_deref(),
