@@ -32,7 +32,7 @@ mod local;
 #[cfg(any(target_os = "macos", all(unix, test)))]
 mod memory_disk;
 #[cfg(unix)]
-mod resource;
+pub(crate) mod resource;
 pub(crate) mod scratch;
 use followed::{Followed, InForce};
 

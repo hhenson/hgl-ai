@@ -2,16 +2,6 @@ use super::*;
 
 const TAR: &str = "artifacts/@resource/support/plain.tar";
 
-fn archive() -> Vec<u8> {
-    let mut tar = tar::Builder::new(Vec::new());
-    let mut header = tar::Header::new_ustar();
-    header.set_mode(0o644);
-    header.set_size(3);
-    tar.append_data(&mut header, "version", &b"one"[..])
-        .unwrap();
-    tar.into_inner().unwrap()
-}
-
 async fn read(h: &dyn Hub, lane: &Lane, build: &Value) -> driver::Options {
     let recipe = Recipe::parse(
         "repo='demo'
@@ -46,7 +36,7 @@ async fn only_the_verified_build_key_is_shared_until_the_last_reader_leaves() {
         dir: _dir,
         ..
     } = Scripted::new().await;
-    let bytes = archive();
+    let bytes = resource::fixture();
     let key = "1".repeat(64);
     build["resources"] = json!([
         {"name":"support","mode":"plain","key":key,"status":"made",

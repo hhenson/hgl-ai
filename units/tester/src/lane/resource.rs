@@ -4,8 +4,12 @@ use super::*;
 use crate::build::{Platform, ResourceUse};
 use crate::exec::{Resource, ResourceDir};
 use crate::recipe::Need;
+use archive::unpack;
 use std::sync::Weak;
-use tempfile::TempDir;
+
+mod archive;
+#[cfg(test)]
+pub(crate) use archive::fixture;
 
 pub(super) const STORE: &str = "resource-inputs";
 
@@ -217,71 +221,4 @@ impl Pieces<'_> {
         let dir = self.lane.resources.share(key.into(), digest.into(), dir);
         Ok((key.into(), dir))
     }
-}
-
-/// Copy regular files only. Never restore links, devices, special permissions
-/// or ownership from a repository's archive.
-fn unpack(root: &Path, file: &Path, cancel: &Cancel) -> Result<TempDir> {
-    use std::io::{Read, Seek, SeekFrom};
-    use std::path::Component;
-    let dir = tempfile::tempdir_in(root)?;
-    let mut input = fs::File::open(file)?;
-    let mut left = input.metadata()?.len();
-    ensure!(left >= 1024 && left.is_multiple_of(512), "short tar");
-    let mut end = [0; 1024];
-    input.seek(SeekFrom::End(-1024))?;
-    input.read_exact(&mut end)?;
-    ensure!(end == [0; 1024], "missing tar end");
-    input.rewind()?;
-    let mut archive = tar::Archive::new(std::io::BufReader::new(input));
-    for entry in archive.entries()? {
-        ensure!(!cancel.is_cancelled(), "ended");
-        let mut entry = entry?;
-        let path = entry.path()?;
-        ensure!(
-            path.components()
-                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
-            "invalid resource path"
-        );
-        let target = dir.path().join(path);
-        let kind = entry.header().entry_type();
-        if kind.is_dir() {
-            fs::create_dir_all(target)?;
-        } else {
-            ensure!(kind.is_file() && entry.size() <= left, "invalid entry");
-            left -= entry.size();
-            fs::create_dir_all(target.parent().context("invalid resource path")?)?;
-            let mut out = fs::File::create_new(target)?;
-            let mode = 0o400 | (entry.header().mode()? & 0o100);
-            let mut remaining = entry.size();
-            while remaining != 0 {
-                ensure!(!cancel.is_cancelled(), "ended");
-                let mut chunk = (&mut entry).take(remaining.min(1 << 20));
-                let copied = std::io::copy(&mut chunk, &mut out)?;
-                ensure!(copied != 0, "short entry");
-                remaining -= copied;
-            }
-            out.set_permissions(fs::Permissions::from_mode(mode))?;
-        }
-    }
-    Ok(dir)
-}
-
-#[test]
-fn damaged_or_linked_archives_never_supply_a_directory() {
-    let root = tempfile::tempdir().unwrap();
-    let file = root.path().join("input.tar");
-    let cancel = Cancel::default();
-    fs::write(&file, b"broken").unwrap();
-    assert!(unpack(root.path(), &file, &cancel).is_err());
-
-    let mut tar = tar::Builder::new(Vec::new());
-    let mut header = tar::Header::new_ustar();
-    header.set_entry_type(tar::EntryType::Symlink);
-    header.set_size(0);
-    tar.append_link(&mut header, "link", "../input.tar")
-        .unwrap();
-    fs::write(&file, tar.into_inner().unwrap()).unwrap();
-    assert!(unpack(root.path(), &file, &cancel).is_err());
-    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
 }

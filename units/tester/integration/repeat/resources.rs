@@ -54,13 +54,7 @@ async fn a_resource_is_optional_scoped_to_its_step_and_read_only() {
     let e = Examples::new();
     let mut p = Player::new(&e.roots()).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let mut tar = tar::Builder::new(Vec::new());
-    let mut header = tar::Header::new_ustar();
-    header.set_size(3);
-    header.set_mode(0o644);
-    tar.append_data(&mut header, "version", &b"one"[..])
-        .unwrap();
-    let archive = tar.into_inner().unwrap();
+    let archive = crate::lane::resource::fixture();
     let good = "artifacts/@resource/support_lib/plain.tar";
     let bad = "artifacts/@resource/bad/plain.tar";
     let digest = hex::encode(Sha256::digest(&archive));
