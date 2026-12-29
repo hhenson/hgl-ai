@@ -269,6 +269,15 @@
       "type": "string",
       "maxLength": 8192
     },
+    "summary_truncated": {
+      "type": "boolean",
+      "description": "Added (hgl-ai#6827), on a worker's ended or failed event with a summary: true if text was cut from the redacted message to make the preview, false if none was cut. The summary remains a single-line display preview of at most 8192 UTF-8 bytes. Absence means completeness is unknown, including on legacy ends. A non-truncated summary can still differ in formatting from the complete message."
+    },
+    "last_message_parts": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Added (hgl-ai#6827), only on a worker's ended or failed event: number of durably stored doc.bridge.turn-message.<end>.<part> documents. Read the complete message by the end's envelope id and body.id, as that document specifies. Absence means no complete shared message is referenced. A missing or invalid part leaves only the summary for display. Legacy readers can ignore both additions and display the summary as before."
+    },
     "error": {
       "type": "string",
       "maxLength": 512

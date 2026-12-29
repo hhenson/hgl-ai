@@ -1140,6 +1140,11 @@
               "$ref": "../bridge/evt.bridge.turn.v3.schema.json",
               "description": "The turn record, as evt.bridge.turn has it (v2 TurnRecord, which roles writes in crates/roles/src/record.rs)."
             },
+            "last_message": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Added (hgl-ai#6827): the complete redacted final visible assistant message of this worker turn, with line breaks preserved. Redact before deriving the legacy summary or splitting any text. Roles sets result.record.summary_truncated when it knows whether it cut the summary for length. The bridge carries this flag onto the matching end, including when it cannot store the complete message. The bridge alone sets last_message_parts. Omit where no complete message was captured or where the turn ran no model. Older producers omit it. This result-only field is for the bridge to preserve as doc.bridge.turn-message, for display only."
+            },
             "handoff": {
               "$ref": "handoff.v1.schema.json",
               "description": "Added (#2445): the handoff draft at round end. The bridge completes role.asked and writes the record (doc.bridge.handoff) before the turn's end is decided. Its `model` part only where the model gave one; none from a probe turn."
