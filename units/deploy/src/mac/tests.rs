@@ -442,6 +442,21 @@ impl Fixture {
     fn selected(&self, text: &str) {
         assert_eq!(self.ok("selection"), format!("{text}\n"));
     }
+
+    fn client(&self, letter: &str, pid: i32, name: &str) {
+        let bin = self.sys.dir.join("bin");
+        let selected = bin.join("client-slot");
+        let client = bin.join(format!("client-{letter}"));
+        let identity = files::with(&client, ".pid");
+        assert_eq!(text(&selected).unwrap(), format!("{letter}\n"));
+        let boot = self.sys.boots.get();
+        assert_eq!(text(&identity).unwrap(), format!("BOOT-{boot} {pid}\n"));
+        assert_eq!(fs::read(&client).unwrap(), program(name));
+        for (file, expected) in [(selected, 0o644), (identity, 0o644), (client, 0o755)] {
+            self.place.trusted(&file, false).unwrap();
+            assert_eq!(mode(&file).unwrap(), expected);
+        }
+    }
 }
 
 fn sha2_of(bytes: &[u8]) -> Vec<u8> {
@@ -985,6 +1000,68 @@ fn a_drain_waits_for_the_end_of_the_outgoing_process() {
     f.ok("drain");
     f.selected("b");
     f.runs(B, "two");
+}
+
+#[test]
+fn the_client_follows_the_serving_process_through_handover_and_rollback() {
+    let f = Fixture::bridge();
+    let old = f.runs(A, "one");
+    f.install("two", TWO, ONE);
+    f.client("a", old, "one");
+    f.ok("start-b");
+    f.client("a", old, "one");
+    f.ok("rollback");
+    f.ok("abandon");
+    f.client("a", old, "one");
+
+    f.install("two", TWO, ONE);
+    f.ok("start-b");
+    let proved = f.newest().unwrap();
+    f.sys.working.set(true);
+    f.drain(&format!("{proved}\n")).unwrap();
+    f.client("b", proved, "two");
+    assert_eq!(f.sys.jobs.borrow().len(), 2);
+    f.sys.finish();
+    f.ok("rollback");
+    f.ok("abandon");
+    f.client("b", f.runs(B, "one"), "one");
+}
+
+#[test]
+fn the_client_identity_is_refreshed_when_the_old_slot_proves_after_reboot() {
+    let f = Fixture::bridge();
+    f.install("two", TWO, ONE);
+    f.ok("start-b");
+    f.sys.reboot();
+    let pid = f.runs(A, "two");
+    f.ok("drain");
+    f.client("a", pid, "two");
+}
+
+#[test]
+fn a_writable_bin_cannot_receive_a_client_selection() {
+    let f = Fixture::bridge();
+    f.stage("two", TWO);
+    f.ok("check");
+    let bin = f.sys.dir.join("bin");
+    chmod(&bin, 0o775);
+    f.refused(&["--reserved", "install"], "unprotected");
+    assert!(!bin.join("client-slot").exists());
+    assert!(!bin.join("client-a").exists());
+}
+
+#[test]
+fn a_restart_during_the_image_check_does_not_publish_a_stale_proof() {
+    let f = Fixture::bridge();
+    let old = f.runs(A, "one");
+    f.install("two", TWO, ONE);
+    f.ok("start-b");
+    f.sys.crash.set(true);
+    f.refused(&["drain"], "the service restarted");
+    f.selected("start b");
+    f.client("a", old, "one");
+    f.ok("drain");
+    f.client("b", f.runs(B, "two"), "two");
 }
 
 /// The old process works on for longer than the helper can wait. It is not ended with a

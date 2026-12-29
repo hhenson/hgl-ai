@@ -100,6 +100,204 @@ pub(in crate::service::train) fn gated(
     Ok((train, tip, gate))
 }
 
+type Tree = BTreeMap<String, String>;
+
+fn stacked(pr: u64, unit: &str, before: &Tree, after: &Tree) -> Result<(LandAsk, Judged)> {
+    let (mut ask, mut judged) = member(pr, unit);
+    ask.repo = "hgl-ai".into();
+    judged.rows = json!({
+        "builder":{"verdicts":["linux-x86_64"]},
+        "foo":{"verdicts":["linux-x86_64"]}
+    });
+    let paths = judged.member_paths.as_mut().unwrap();
+    paths.merged = after
+        .iter()
+        .filter(|(path, text)| before.get(*path) != Some(*text))
+        .map(|(path, _)| path.clone())
+        .collect();
+    paths.branch.clone_from(&paths.merged);
+    for side in [&paths.branch, &paths.merged] {
+        assert_eq!(plan::unit_of(&ask.repo, &judged.rows, side)?, unit);
+    }
+    judged.change.as_mut().unwrap().paths = paths.combined();
+    // Concrete targets can reach formation with just the merged tests.
+    // Area targets already need their tests on published main at admission.
+    let staged = judged.staged.as_ref().unwrap();
+    assert_eq!(
+        plan::tests_file(&ask.repo, unit, staged),
+        format!("{}:units/{unit}/tests.toml", staged.merge)
+    );
+    assert!(after.contains_key(&format!("units/{unit}/tests.toml")));
+    Ok((ask, judged))
+}
+
+async fn single_gate(tip: &Tip, admission: Admission, tree: &Tree) -> Result<()> {
+    let gate = TrainGate {
+        members: vec![admission],
+        platforms: Vec::new(),
+        search: None,
+        restart: None,
+    };
+    let unit = &gate.members[0].targets[0].unit;
+    let file = format!("units/{unit}/tests.toml");
+    let (targets, jobs) = tip
+        .unit_plan(&gate, async |files| {
+            assert_eq!(files, [format!("{}:{file}", gate.tip().merge)]);
+            Ok(vec![tree.get(&file).cloned()])
+        })
+        .await?;
+    assert_eq!(targets, [target(unit)]);
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].0, plan::recipe_rev(tree[&file].as_bytes()));
+    assert_eq!(jobs[0].1.body["base"], gate.members[0].staged.main);
+    assert_eq!(jobs[0].1.body["head"], gate.tip().merge);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn publish_the_plan_then_the_first_unit_before_gating_its_followups() -> Result<()> {
+    let files = [
+        (
+            "unit.toml",
+            "name='foo'\njob='Builds.'\nplatforms=['linux-x86_64']",
+        ),
+        (
+            "recipe.toml",
+            "repo='hgl-ai'\nunit='foo'\n[[step]]\nname='compile'\nrun='true'",
+        ),
+        (
+            "tests.toml",
+            "repo='hgl-ai'\nunit='foo'\n[[step]]\nname='unit'\nrun='true'",
+        ),
+    ];
+    let base: Tree = files
+        .iter()
+        .map(|(name, text)| {
+            (
+                format!("units/builder/{name}"),
+                text.replace("foo", "builder"),
+            )
+        })
+        .collect();
+    let mut planned = base.clone();
+    for (name, text) in files {
+        planned.insert(
+            format!("units/builder/plans/hgl-ai/foo/{name}"),
+            text.into(),
+        );
+    }
+    let mut created = planned.clone();
+    for (name, text) in files {
+        created.insert(format!("units/foo/{name}"), text.into());
+    }
+    created.insert("units/foo/src/lib.rs".into(), "pub fn foo() {}".into());
+    let mut tests = created.clone();
+    tests
+        .get_mut("units/foo/tests.toml")
+        .unwrap()
+        .push_str("\n[[step]]\nname='follow-up'\nrun='true'\n");
+    let mut script = created.clone();
+    script.insert(
+        "units/foo/scripts/check.sh".into(),
+        "#!/bin/sh\ntrue\n".into(),
+    );
+
+    for (first, main, one, two) in [
+        ("builder", &base, &planned, &created),
+        ("foo", &planned, &created, &tests),
+        ("foo", &planned, &created, &script),
+    ] {
+        let mut train = Train::live();
+        let (a, mut first) = stacked(1, first, main, one)?;
+        let (b, mut second) = stacked(2, "foo", one, two)?;
+        assert_eq!(first.rows, second.rows);
+        let published = first.main.clone().unwrap();
+        let inventory = async |at: &str| {
+            assert_eq!(at, published);
+            Ok(BTreeSet::from(["builder".into()]))
+        };
+        let tip = train
+            .compatible_tip(&first, &a, async |_| unreachable!())
+            .await?;
+        let active = train.admit(&a, "visit-1".into(), &mut first)?;
+        assert!(train.include(true, 1, 1, true)?);
+        let err = train
+            .compatible_tip(&second, &b, inventory)
+            .await
+            .err()
+            .unwrap();
+        let reason = err.downcast_ref::<Unmet>().unwrap();
+        assert!(reason.is_on(5) && !reason.is_end() && !reason.gate_failed());
+        let queued = train.admit(&b, "visit-2".into(), &mut second)?;
+        assert!(!train.include(true, 2, 1, true)?);
+        assert_eq!(queued.staged.main, active.staged.merge);
+        single_gate(&tip, active, one).await?;
+
+        train.start_formation();
+        let (b, mut next) = stacked(2, "foo", one, two)?;
+        next.main = Some(tip.staged.merge.clone());
+        let fresh = train
+            .compatible_tip(&next, &b, async |_| unreachable!())
+            .await?;
+        let admitted = train.admit(&b, queued.visit, &mut next)?;
+        single_gate(&fresh, admitted, two).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_unit_or_its_plan_must_land_first_in_any_repository() -> Result<()> {
+    let (ask, foo) = member(2, "foo");
+    for (unit, path) in [
+        ("foo", "units/foo/unit.toml"),
+        ("builder", "units/builder/plans/demo/foo/recipe.toml"),
+    ] {
+        let (mut train, _, _) = gated(&[unit])?;
+        train.member_paths[0] = paths(path);
+        let before = async |_: &str| Ok(BTreeSet::from(["builder".into()]));
+        let result = train.compatible_tip(&foo, &ask, before).await;
+        let err = result.err().unwrap();
+        assert!(err.downcast_ref::<Unmet>().is_some_and(|e| e.is_on(5)));
+        train
+            .compatible_tip(&foo, &ask, async |_| {
+                Ok(BTreeSet::from(["builder".into(), "foo".into()]))
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_consumers_of_a_changed_reviewed_plan_wait() -> Result<()> {
+    let (mut train, _, _) = gated(&["builder", "bravo"])?;
+    let (mut ask, judged) = member(3, "bravo");
+    ask.repo = "hgl-ai".into();
+    async fn established(_: &str) -> Result<BTreeSet<String>> {
+        Ok(BTreeSet::from(["builder".into(), "bravo".into()]))
+    }
+    train.compatible_tip(&judged, &ask, established).await?;
+    let (_, foo) = member(3, "foo");
+    for other in [
+        "hgl-ai/foobar",
+        "demo/foo",
+        "hgl-ai/kit",
+        "hgl-ai/contracts",
+    ] {
+        train.member_paths[0] = paths(&format!("units/builder/plans/{other}/tests.toml"));
+        train.compatible_tip(&foo, &ask, established).await?;
+        if let Some(area) = other.strip_prefix("hgl-ai/").filter(|u| plan::is_area(u)) {
+            let (_, consumer) = member(3, area);
+            assert!(
+                train
+                    .compatible_tip(&consumer, &ask, established)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn one_gate_uses_the_published_base_and_tip_while_the_next_train_grows() -> Result<()> {
     let (mut train, tip, gate) = gated(&["bravo", "kit", "contracts", "alpha", "bravo"])?;

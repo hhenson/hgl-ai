@@ -661,6 +661,14 @@ SIGKILL goes to a label (`launchctl kill`), and only once launchd was told to un
 it then starts no other process there. So only a process that was seen to run the version
 taken back can get it.
 
+For these pairs, `install` keeps a hard link to the incumbent beside `binary` as
+`client-a` or `client-b` before replacing the launch path. Each slot's `.pid` file
+(for example `client-a.pid`) holds the boot session UUID and launchd PID separated
+by a space. The helper publishes `client-slot` last, one letter (`a` or `b`).
+`drain` publishes the proved process before retiring the other slot. On rollback
+`abandon` publishes the process running the restored version. The CLI must match
+both the current boot and the slot's live PID before using the link.
+
 `abandon` prints `pending` if a process that was told to stop still works after 30 seconds: one
 of the version put back that started just before, or any of a unit that does not hand over. It
 notes the slots that have to end in `private/ending`, and handles each one whatever becomes of

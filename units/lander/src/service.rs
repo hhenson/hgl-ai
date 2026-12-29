@@ -158,6 +158,7 @@ struct Lane {
     stack: Stack,
     /// Per-look train state. Rebuild from the journal on every look.
     train: Option<train::Train>,
+    train_recheck_at: Option<Time>,
     /// Synthetic gate heads must never be treated as old PR heads.
     train_tip: Option<String>,
     /// The staged merges that the forge keeps for gates. `None`: not known.
@@ -198,6 +199,7 @@ impl Lane {
             changes: BTreeMap::new(),
             stack: Stack::default(),
             train: None,
+            train_recheck_at: None,
             train_tip: None,
             kept: None,
             owed: None,
@@ -273,6 +275,8 @@ struct Judged {
     /// All that the change has to prove, the changed target first.
     targets: Vec<GateUnit>,
     staged: Option<Staged>,
+    /// A conflict with the proposed prefix makes this ask ineligible for its gate.
+    prefix_conflict: bool,
     /// The paths that the change can have.
     scope: Vec<String>,
     /// The owner's rows that chose the unit.
@@ -1477,6 +1481,7 @@ impl Lander {
             };
             self.note(&lane.repo, why);
             let next = self.now() + seconds(wait);
+            let next = lane.train_recheck_at.map_or(next, |due| next.min(due));
             let clock = self.hub.clock();
             tokio::select! {
                 changed = news.changed() => if changed.is_err() { return },
@@ -1490,6 +1495,7 @@ impl Lander {
     /// it that are not independent of it ([Stack::held_up]). Those that lack their gate alone get one, in the order of landing
     /// ([Ahead], [stack::order]).
     async fn round(&self, lane: &mut Lane) -> Result<(bool, Option<String>)> {
+        lane.train_recheck_at = None;
         let s = self.settings.current();
         let r = self.repo(&lane.repo);
         // An error leaves the workspace, with the history that it has fetched.
@@ -3034,6 +3040,11 @@ impl Lander {
         };
         let staged = match staged {
             Ok(staged) => staged,
+            Err(e) if e.is::<train::PrefixConflict>() => {
+                j.prefix_conflict = true;
+                j.standing.take::<()>(6, Err(on(6, e.to_string())));
+                return Ok(j);
+            }
             Err(e) if e.is::<Unmet>() => {
                 j.standing.take::<()>(6, Err(e));
                 return Ok(j);
