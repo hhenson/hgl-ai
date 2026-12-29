@@ -3394,7 +3394,8 @@
         },
         "window": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9._:/+-]{1,128}$"
+          "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
+          "description": "The exact window name in doc.usage.account buckets, such as `week`. Compare only the bucket with this window and scope `all` against the target pace. Without a matching reading, a preferred login has unknown usage and does not count as behind."
         },
         "target_pct": {
           "type": "number",

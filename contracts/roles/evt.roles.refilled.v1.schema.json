@@ -61,8 +61,21 @@
           "blockers": {
             "type": "array",
             "items": {
-              "type": "integer",
-              "minimum": 1
+              "type": "object",
+              "properties": {
+                "repo": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"
+                },
+                "issue": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "required": [
+                "repo",
+                "issue"
+              ]
             },
             "oneOf": [
               {
@@ -72,7 +85,7 @@
                 "type": "array"
               }
             ],
-            "description": "Issue numbers of the ended blockers in this repository."
+            "description": "The ended blockers. Each names its own repository, which may differ from that of the unblocked issue."
           }
         },
         "required": [

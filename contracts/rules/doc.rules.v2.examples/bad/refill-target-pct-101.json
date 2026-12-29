@@ -24,7 +24,7 @@
     "accounts": [
       "claude-a"
     ],
-    "window": "weekly",
+    "window": "week",
     "target_pct": 101,
     "least_free": 1,
     "most_tasks": 3,
