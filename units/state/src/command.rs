@@ -1245,8 +1245,15 @@ fn landing_conflict(task: &Value) -> Option<&str> {
         .then_some(detail)
 }
 
-fn wait_text(task: &Value) -> &str {
-    landing_conflict(task).unwrap_or_else(|| wait_name(task))
+fn wait_text(task: &Value) -> String {
+    if let Some(conflict) = landing_conflict(task) {
+        return conflict.to_owned();
+    }
+    let name = wait_name(task);
+    match (name, task["state"]["detail"].as_str()) {
+        ("change", Some(detail)) => format!("{name} ({detail})"),
+        _ => name.to_owned(),
+    }
 }
 
 /// One line on the task from its own document.

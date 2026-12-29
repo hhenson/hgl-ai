@@ -7828,7 +7828,10 @@ async fn a_limited_reviewer_leaves_the_clean_tasks_landing_wait_in_force() {
     park["env"]["about"] = json!({"repo":"demo","issue":17,"pr":18,"head":head});
     park["body"]["rule"] = json!("ready-review");
     park["body"]["reason"] = json!("the review account has spent its allowance");
-    apply(&p, &c, park, 3).await;
+    let mut family = park.clone();
+    family["body"]["for"] = json!("family");
+    apply(&p, &c, family, 3).await;
+    apply(&p, &c, park, 4).await;
     assert_waits(&get(&c, key).await, "allowance", "review account");
 
     let mut receipt = example("evt.roles.receipt.v2", "v3-review-final-of-x");
@@ -7838,8 +7841,8 @@ async fn a_limited_reviewer_leaves_the_clean_tasks_landing_wait_in_force() {
     receipt["body"]["head"] = json!(head);
     receipt["body"]["reviewer"] =
         json!({"kind":"worker","role":"review-final","repo":"demo","issue":17});
-    apply(&p, &c, receipt.clone(), 4).await;
-    assert_ne!(get(&c, key).await["state"]["for"], "allowance");
+    apply(&p, &c, receipt.clone(), 5).await;
+    assert_eq!(get(&c, key).await["state"]["name"], "QUEUED");
 
     let mut limited = example("evt.bridge.seat.v1", "bound");
     limited["body"]["task"]["issue"] = json!(17);
@@ -7849,27 +7852,67 @@ async fn a_limited_reviewer_leaves_the_clean_tasks_landing_wait_in_force() {
     limited["body"]["account"] = json!("claude-a");
     limited["body"]["binding"]["account"] = json!("claude-a");
     let queue = landing_status("not_ready", &[("gate", "missing", "running")]);
-    apply(&p, &c, queue, 5).await;
-    apply(&p, &c, limited.clone(), 6).await;
+    let mut gate = example("evt.builder.not_run.v1", "no-builder");
+    gate["env"]["about"] = queue["env"]["about"].clone();
+    gate["body"]["repo"] = json!("demo");
+    gate["body"]["head"] = json!(head);
+    gate["body"]["base_sha"] = queue["body"]["main"].clone();
+    apply(&p, &c, gate, 6).await;
+    assert_waits(&get(&c, key).await, "build", "");
+    apply(&p, &c, queue, 7).await;
+    apply(&p, &c, limited.clone(), 8).await;
     assert_waits(&get(&c, key).await, "queue", "");
+
+    let [_, mut start, mut end] = worker_turn("assign", "coordinator").map(in_v3);
+    for turn in [&mut start, &mut end] {
+        turn["env"]["about"] = json!({"repo":"demo","issue":17,"pr":18,"head":head});
+        for field in ["seat", "task", "target"] {
+            turn["body"][field]["issue"] = json!(17);
+        }
+        turn["body"]["start_head"] = json!(head);
+    }
+    end["body"]["trigger"][0]["issue"] = json!(17);
+    end["body"]["end_head"] = json!(head);
+    end["body"]["phase"] = json!("failed");
+    end["body"]["outcome"] = json!("failed");
+    end["body"]["ending"] = json!({"kind":"allowance-spent","why":"account spent"});
+    apply(&p, &c, start, 9).await;
+    assert_eq!(get(&c, key).await["state"]["name"], "CODING");
+    apply(&p, &c, ready(18, &head), 10).await;
+    apply(&p, &c, receipt, 11).await;
+    apply(&p, &c, end, 12).await;
+    assert_waits(&get(&c, key).await, "queue", "");
+
+    let reason = "no builder can run the landing gate";
+    let mut outside_queue = landing_status("not_ready", &[("gate", "missing", reason)]);
+    outside_queue["body"]
+        .as_object_mut()
+        .unwrap()
+        .remove("queue");
+    apply(&p, &c, outside_queue, 13).await;
+    assert_waits(&get(&c, key).await, "change", reason);
+    for opts in [&[][..], &["demo#17"]] {
+        let shown = status(&c, opts).await.unwrap();
+        assert!(shown.text.contains(reason), "{}", shown.text);
+    }
 
     let record = "no build yet: it conflicts with #16, which is to land first";
     let clash = landing_status("not_ready", &[("gate", "missing", record)]);
-    apply(&p, &c, clash, 7).await;
+    apply(&p, &c, clash, 14).await;
     assert_waits(&get(&c, key).await, "change", "conflict #16");
     for opts in [&["--for", "conflict"][..], &["demo#17"]] {
         let shown = status(&c, opts).await.unwrap();
         assert!(shown.text.contains(" conflict #16"), "{}", shown.text);
     }
 
-    apply(&p, &c, close_at(&head), 8).await;
+    apply(&p, &c, close_at(&head), 15).await;
     let mut block = park_for("owner");
     block["env"]["about"]["issue"] = json!(17);
-    apply(&p, &c, block, 9).await;
+    apply(&p, &c, block, 16).await;
     let before = get(&c, key).await;
     assert!(before.get("pr").is_none());
     assert_waits(&before, "owner", "dependency");
-    apply(&Projector::default(), &c, limited, 10).await;
+    apply(&Projector::default(), &c, limited, 17).await;
     assert_eq!(get(&c, key).await["state"], before["state"]);
 }
 

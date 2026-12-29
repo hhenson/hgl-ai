@@ -158,6 +158,8 @@ struct ActiveTurn {
     reported: Option<ReportedBlock>,
     // The role said that this turn's commit was refused (hgl-ai#4243).
     refused: bool,
+    // A Ready discharges this author's work even after review takes it up.
+    ready: bool,
     // The waits that the start of a control seat's turn would end, where the
     // seat does not work the task itself. They stand until the turn ends.
     kept: Vec<Wait>,
@@ -596,18 +598,21 @@ impl Work {
                 question_trigger: previous,
                 ..
             } if previous.is_some() != question_trigger.is_some() => true,
-            Wait::Owner { place: at, .. } | Wait::Admission { place: at, .. } => *at >= place,
+            Wait::Owner { place: at, .. }
+            | Wait::Admission { place: at, .. }
+            | Wait::ReviewAllowance(at) => *at >= place,
             _ => true,
         });
-        self.wait(
+        let key = if on == "allowance" && e.b["action"] == "park" && e.pr().is_some() {
+            Wait::ReviewAllowance(place)
+        } else {
             Wait::Owner {
                 place,
                 ask,
                 question_trigger,
-            },
-            on,
-            detail,
-        );
+            }
+        };
+        self.wait(key, on, detail);
     }
     // The same tree is refused again, so only a change of the files helps.
     fn refuse(&mut self, place: u64, turn: &str, detail: &str) {
@@ -677,6 +682,13 @@ impl Work {
     fn ready(&mut self, place: u64) {
         self.unblock(place);
         self.fixing = false;
+        for turn in self
+            .turns
+            .values_mut()
+            .filter(|turn| turn.state == "CODING")
+        {
+            turn.ready = true;
+        }
         self.waiting
             .retain(|key, _| !matches!(key, Wait::Allowance(_)));
         self.wait(Wait::Ready, "review", "");
@@ -765,11 +777,7 @@ impl Work {
             }
             "park" if b["for"] == "allowance" && e.pr().is_some() => {
                 if current {
-                    self.wait(
-                        Wait::ReviewAllowance(place),
-                        "allowance",
-                        text(&b["reason"]),
-                    );
+                    self.block(e, "allowance", text(&b["reason"]), fleet);
                 }
             }
             "block" | "park" | "escalate" => {
@@ -931,6 +939,7 @@ impl Work {
                         state: state.into(),
                         reported: None,
                         refused: false,
+                        ready: false,
                         kept: keys,
                     },
                 );
@@ -938,6 +947,7 @@ impl Work {
             "ended" | "failed" => {
                 let turn = self.end_turn(&id);
                 let told = turn.as_ref().is_some_and(|turn| turn.refused);
+                let ready = turn.as_ref().is_some_and(|turn| turn.ready);
                 let reported = turn.and_then(|turn| turn.reported);
                 // A turn that got no further than an earlier owed round end,
                 // or a round end that ran alone, states no `forge_has`.
@@ -1003,11 +1013,7 @@ impl Work {
                 }
                 let limited = matches!(text(&b["ending"]["kind"]), "limit" | "allowance-spent");
                 if limited {
-                    if !push
-                        && current
-                        && state == "CODING"
-                        && !self.waiting.contains_key(&Wait::Ready)
-                    {
+                    if !push && current && state == "CODING" && !ready {
                         self.wait(Wait::Allowance(seat), "allowance", "");
                     }
                 } else if b["outcome"] == "blocked" && !refused {
@@ -1401,6 +1407,10 @@ impl Work {
                 on == "turn" && matches!(key, Wait::Note(_, to) | Wait::Bound(to) if to == seat)
             })
         });
+        let landing_wait = self
+            .waiting
+            .get(&Wait::Landing)
+            .is_some_and(|(on, _)| matches!(on.as_str(), "queue" | "change"));
         if let Some((key, (on, detail))) =
             waits.min_by_key(|(key, (on, detail))| match on.as_str() {
                 "hold" => 0,
@@ -1408,6 +1418,7 @@ impl Work {
                 "review" | "signoff" => 2,
                 "change" if **key == Wait::Landing && detail.starts_with(LANDING_CONFLICT) => 2,
                 "turn" => 5,
+                _ if **key == Wait::Gate && landing_wait => 4,
                 // Work that was not committed. A block says more.
                 _ if matches!(key, Wait::Push { .. }) => 4,
                 _ => 3,
