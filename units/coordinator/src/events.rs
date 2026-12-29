@@ -298,7 +298,13 @@ fn turn(b: &Value, v: u32) -> Result<()> {
             "invalid idle"
         );
     }
-    // Of v3 only: to a v2 turn it is a field that a reader ignores.
+    // A v2 reader ignores these v3 fields.
+    if let Some(parts) = b.get("last_message_parts").filter(|_| v == 3) {
+        ensure!(
+            crate::schema::accepts_at(&schema, "#/properties/last_message_parts", parts),
+            "invalid shared message part count"
+        );
+    }
     if let Some(refused) = b.get("ready_refused").filter(|_| v == 3) {
         let pushed = match b.get("end_head") {
             None if b["can_write"] == false => b.get("start_head"),
@@ -1322,6 +1328,24 @@ mod tests {
     /// What a restart has of it.
     fn saved(step: &Step) -> Step {
         serde_json::from_value(json!(step)).unwrap()
+    }
+
+    #[test]
+    fn v3_requires_a_positive_count_when_a_shared_message_is_referenced() {
+        let example: Value = serde_json::from_str(include_str!(
+            "../../../contracts/bridge/evt.bridge.turn.v3.examples/ok/ended-with-shared-message.json"
+        ))
+        .unwrap();
+        let mut body = example["body"].clone();
+        body.as_object_mut().unwrap().remove("last_message_parts");
+        turn(&body, 3).unwrap();
+        body["last_message_parts"] = json!(1);
+        turn(&body, 3).unwrap();
+        for invalid in [json!(0), json!(-1), json!(1.5), json!("1"), Value::Null] {
+            body["last_message_parts"] = invalid;
+            assert!(turn(&body, 3).is_err());
+            turn(&body, 2).unwrap();
+        }
     }
 
     #[test]
