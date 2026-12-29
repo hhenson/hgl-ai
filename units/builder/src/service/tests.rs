@@ -278,6 +278,21 @@ async fn repeated_ready_checks_step_outcomes_before_reusing_a_result() {
         );
     }
 }
+#[test]
+fn a_ready_retry_does_not_discard_first_attempt_failures() {
+    let mut prior = record(FIRST, "fail");
+    prior["steps"] = json!([
+        {"name":"clean","status":"pass"},
+        {"name":"flaky","status":"pass","flaky":true},
+        {"name":"retried","status":"pass","first_attempt":{
+            "exit":1,"reason":null,"wall_ms":0,"log_bytes":0,"errors":0,"warnings":0,"artifacts":[]
+        }}
+    ]);
+    let passes = ready_passes(&prior);
+    assert_eq!(passes.len(), 1);
+    assert_eq!(passes[0].name, "clean");
+}
+
 /// hgl-ai#4996: a leader whose inputs changed is queued again, and leads this work no more.
 #[tokio::test(start_paused = true)]
 async fn a_follower_leads_once_its_leader_is_queued_again() {

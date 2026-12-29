@@ -114,7 +114,9 @@ fn ready_passes(r: &Value) -> Vec<StepSummary> {
         .flatten()
         .filter(|step| step["status"] == "pass")
         .filter_map(|step| serde_json::from_value::<StepSummary>(step.clone()).ok())
-        .filter(|step| step.errors == 0 && step.warnings == 0)
+        .filter(|step| {
+            step.errors == 0 && step.warnings == 0 && step.first_attempt.is_none() && !step.flaky
+        })
         .map(|step| {
             let mut pass = StepSummary::new(step.name, StepStatus::Pass);
             pass.index = step.index;

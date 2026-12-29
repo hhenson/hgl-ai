@@ -11,7 +11,8 @@
 //! - `doc.usage.record-mleaf.<account>.<model>.<bbbb>` and
 //!   `doc.usage.record-hleaf.<host>.<bbbb>`: fixed-hash leaves (65,536 per target) holding
 //!   revision-fenced task and control contributions. Oversized leaf snapshots are linked
-//!   through bounded, immutable `doc.usage.record-leaf-page.<id>` documents.
+//!   through bounded, immutable `doc.usage.record-leaf-page.<leaf hash>.<base>.<id>`
+//!   documents, which are deleted once a later snapshot of the leaf supersedes them.
 //! - `doc.usage.record-mbranch.<account>.<model>.<bb>` and
 //!   `doc.usage.record-hbranch.<host>.<bb>`: bounded 256-entry branch summaries (`00`..`ff`).
 //! - `doc.usage.record-model.<account>.<model>` and `doc.usage.record-host.<host>`: bounded
@@ -21,7 +22,7 @@ use std::borrow::Cow;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use hgl_ai_kit::clock::{parse_stamp, utc_stamp};
 use hgl_ai_kit::hub::{is_head, is_host, is_model, is_repo, is_seat};
 use hgl_ai_kit::{Doc, Hub, HubError, Message, Seat, key_token};
@@ -2092,6 +2093,10 @@ struct ShardEntry<T> {
 /// `doc.usage.record-mleaf.<account>.<model>.<bbbb>` or `doc.usage.record-hleaf.<host>.<bbbb>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct TargetLeaf {
+    /// Overflow pages may be on the hub for this leaf, also where it now fits its document.
+    /// Written before the first page is, and kept from then on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    paged: bool,
     #[serde(default)]
     tasks: BTreeMap<String, ShardEntry<TaskContribution>>,
     #[serde(default)]
@@ -2099,9 +2104,17 @@ struct TargetLeaf {
 }
 
 // Overflow pages are immutable. Publishing the leaf pointer by CAS makes the
-// complete snapshot visible at once, while readers of an older pointer can finish.
+// complete snapshot visible at once.
+//
+// A page belongs to one leaf and to the revision (`base`) that its snapshot is written
+// over. A pointer over `base` can be published only while the leaf is still at `base`, so
+// once the leaf is at a later revision, a page of an earlier base is either in the pointer
+// of that revision or never needed again. That lets any writer reclaim what others left,
+// after a lost race or a crash too, without knowing who else is writing. `paged` tells it
+// where to look: without it, a leaf that has fitted its document so far has no page.
 const MAX_INLINE_LEAF_BYTES: usize = 900_000;
 const LEAF_PAGE_BYTES: usize = 128 * 1024;
+const LEAF_PAGE_PREFIX: &str = "doc.usage.record-leaf-page.";
 
 #[derive(Serialize, Deserialize)]
 struct LeafPage {
@@ -2110,16 +2123,29 @@ struct LeafPage {
 }
 
 fn leaf_page_name(id: &str) -> String {
-    format!("doc.usage.record-leaf-page.{id}")
+    format!("{LEAF_PAGE_PREFIX}{id}")
 }
 
-async fn encode_leaf(hub: &dyn Hub, leaf: &TargetLeaf) -> Result<Value> {
-    let serialized = serde_json::to_string(leaf)?;
+/// What the page ids of the leaf document `name` start with, before `<base>.<hash>`.
+fn leaf_page_scope(name: &str) -> String {
+    format!("{:x}.", Sha256::digest(name))
+}
+
+/// The value to publish for the leaf that `serialized` is, over revision `base` of the
+/// document `name` (0 where there is none), and the ids of the pages that it links.
+async fn encode_leaf(
+    hub: &dyn Hub,
+    name: &str,
+    base: u64,
+    serialized: &str,
+) -> Result<(Value, BTreeSet<String>)> {
+    let mut pages = BTreeSet::new();
     if serialized.len() <= MAX_INLINE_LEAF_BYTES {
-        return Ok(serde_json::from_str(&serialized)?);
+        return Ok((serde_json::from_str(serialized)?, pages));
     }
 
     // Each JSON string may expand up to six times when embedded in a page.
+    let scope = leaf_page_scope(name);
     let mut next = None;
     let mut end = serialized.len();
     while end > 0 {
@@ -2132,42 +2158,111 @@ async fn encode_leaf(hub: &dyn Hub, leaf: &TargetLeaf) -> Result<Value> {
             next,
         };
         let bytes = serde_json::to_vec(&page)?;
-        let id = format!("{:x}", Sha256::digest(&bytes));
+        let id = format!("{scope}{base}.{:x}", Sha256::digest(&bytes));
         match hub
             .doc_create(&leaf_page_name(&id), serde_json::from_slice(&bytes)?)
             .await
         {
+            // Held already: of a rival over the same base, or of an interrupted try.
             Ok(_) | Err(HubError::Conflict { .. }) => {}
             Err(err) => return Err(err.into()),
         }
+        pages.insert(id.clone());
         next = Some(id);
         end = start;
     }
-    Ok(json!({ "first_page": next }))
+    Ok((json!({ "first_page": next }), pages))
 }
 
-async fn load_leaf(hub: &dyn Hub, name: &str) -> Result<(Option<Doc>, TargetLeaf)> {
-    let doc = hub.doc_get(name).await?;
-    let Some(held) = &doc else {
-        return Ok((None, TargetLeaf::default()));
-    };
-    let leaf = if let Some(first) = held.value.get("first_page") {
-        let mut next = serde_json::from_value::<Option<String>>(first.clone())?;
-        let mut serialized = String::new();
-        while let Some(id) = next {
-            let page = hub
-                .doc_get(&leaf_page_name(&id))
-                .await?
-                .with_context(|| format!("missing leaf page {id} for {name}"))?;
-            let page: LeafPage = serde_json::from_value(page.value)?;
-            serialized.push_str(&page.text);
-            next = page.next;
+struct LoadedLeaf {
+    doc: Option<Doc>,
+    leaf: TargetLeaf,
+    /// The ids of the overflow pages that `doc` links.
+    pages: BTreeSet<String>,
+}
+
+impl LoadedLeaf {
+    /// The revision of the document, 0 where there is none.
+    fn rev(&self) -> u64 {
+        self.doc.as_ref().map_or(0, |doc| doc.revision.0)
+    }
+}
+
+/// Read the leaf document `name` whole. Where a page is gone because a later snapshot
+/// superseded the one being read, that later one is read instead.
+async fn load_leaf(hub: &dyn Hub, name: &str) -> Result<LoadedLeaf> {
+    let mut missing: Option<(u64, String)> = None;
+    'snapshot: loop {
+        let doc = hub.doc_get(name).await?;
+        let rev = doc.as_ref().map_or(0, |doc| doc.revision.0);
+        if let Some((at, id)) = &missing {
+            anyhow::ensure!(*at != rev, "missing leaf page {id} for {name}");
         }
-        serde_json::from_str(&serialized)?
-    } else {
-        serde_json::from_value(held.value.clone())?
+        let mut pages = BTreeSet::new();
+        let leaf = match &doc {
+            None => TargetLeaf::default(),
+            Some(held) => match held.value.get("first_page") {
+                None => serde_json::from_value(held.value.clone())?,
+                Some(first) => {
+                    let mut next = serde_json::from_value::<Option<String>>(first.clone())?;
+                    let mut serialized = String::new();
+                    while let Some(id) = next {
+                        let Some(page) = hub.doc_get(&leaf_page_name(&id)).await? else {
+                            missing = Some((rev, id));
+                            continue 'snapshot;
+                        };
+                        let page: LeafPage = serde_json::from_value(page.value)?;
+                        serialized.push_str(&page.text);
+                        pages.insert(id);
+                        next = page.next;
+                    }
+                    serde_json::from_str(&serialized)?
+                }
+            },
+        };
+        return Ok(LoadedLeaf { doc, leaf, pages });
+    }
+}
+
+/// Delete the overflow pages of the leaf document `name` that its snapshot at revision
+/// `rev`, which links `linked`, has superseded. Safe where the leaf has moved on since:
+/// what was written over `rev` or later stays.
+///
+/// The snapshot is published already, so a failure here holds up no totals: the next
+/// publication or replay on this leaf deletes what is left. Pages from before they were
+/// named by leaf stay, since another leaf may link the same one.
+async fn reclaim_pages(hub: &dyn Hub, name: &str, rev: u64, linked: &BTreeSet<String>) {
+    let reclaim = async {
+        let scope = leaf_page_name(&leaf_page_scope(name));
+        for page in hub.doc_keys(&scope).await? {
+            let is_superseded = page
+                .strip_prefix(&scope)
+                .and_then(|rest| rest.split_once('.'))
+                .and_then(|(base, _)| base.parse::<u64>().ok())
+                .is_some_and(|base| base < rev);
+            let is_linked = page
+                .strip_prefix(LEAF_PAGE_PREFIX)
+                .is_some_and(|id| linked.contains(id));
+            if !is_superseded || is_linked {
+                continue;
+            }
+            let Some(doc) = hub.doc_get(&page).await? else {
+                continue;
+            };
+            match hub.doc_delete(&page, doc.revision).await {
+                // Another writer reclaimed it first.
+                Ok(()) | Err(HubError::Conflict { .. }) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok::<_, HubError>(())
     };
-    Ok((doc, leaf))
+    if let Err(err) = reclaim.await {
+        tracing::warn!(
+            name,
+            "superseded leaf pages are left for the next update: {err}"
+        );
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2479,20 +2574,31 @@ async fn sync_leaf(
 ) -> Result<Result<LeafSync, String>> {
     let name = key.leaf_doc_name(leaf_id)?;
     loop {
-        let (doc, mut leaf) = load_leaf(hub, &name).await?;
+        let held = load_leaf(hub, &name).await?;
+        let base = held.rev();
+        let LoadedLeaf {
+            doc,
+            mut leaf,
+            pages: held_pages,
+        } = held;
+        // One that overflowed before leaves were marked shows it by its pages.
+        leaf.paged |= !held_pages.is_empty();
         let held_rev = match &payload {
             ShardPayload::Task(_) => leaf.tasks.get(source_key).map(|held| held.rev),
             ShardPayload::Control(_) => leaf.control.get(source_key).map(|held| held.rev),
         };
         if held_rev.is_some_and(|rev| rev >= source_rev) {
-            let rev = doc.as_ref().map_or(0, |d| d.revision.0);
-            let summary = match leaf.summary(rev) {
+            // Also a replay after a stop between the publication and its cleanup.
+            if leaf.paged {
+                reclaim_pages(hub, &name, base, &held_pages).await;
+            }
+            let summary = match leaf.summary(base) {
                 Ok(s) => s,
                 Err(why) => return Ok(Err(why)),
             };
             return Ok(Ok(LeafSync {
                 leaf_id: leaf_id.to_owned(),
-                rev,
+                rev: base,
                 leaf,
                 summary,
             }));
@@ -2519,8 +2625,23 @@ async fn sync_leaf(
                 );
             }
         }
-        let value = encode_leaf(hub, &leaf).await?;
+        let serialized = serde_json::to_string(&leaf)?;
+        if serialized.len() > MAX_INLINE_LEAF_BYTES && !leaf.paged {
+            // Mark the leaf as it is held, and only then write pages: where this stops
+            // before their pointer, the next update of the leaf finds them.
+            let mut marked = match &doc {
+                Some(held) => held.value.clone(),
+                None => json!({}),
+            };
+            marked["paged"] = json!(true);
+            put_rev(hub, &name, doc.as_ref(), marked).await?;
+            continue;
+        }
+        let (value, pages) = encode_leaf(hub, &name, base, &serialized).await?;
         if let Some(rev) = put_rev(hub, &name, doc.as_ref(), value).await? {
+            if leaf.paged {
+                reclaim_pages(hub, &name, rev, &pages).await;
+            }
             let summary = match leaf.summary(rev) {
                 Ok(s) => s,
                 Err(why) => return Ok(Err(why)),
@@ -2728,8 +2849,9 @@ async fn collect_done_rows(
                     own_leaf.leaf.done_rows(&mut rows);
                 } else {
                     let name = key.leaf_doc_name(&leaf_id)?;
-                    let (ldoc, leaf) = load_leaf(hub, &name).await?;
-                    let live_rev = ldoc.as_ref().map_or(0, |d| d.revision.0);
+                    let held = load_leaf(hub, &name).await?;
+                    let live_rev = held.rev();
+                    let leaf = held.leaf;
                     if live_rev > rev {
                         let fresh = match leaf.summary(live_rev) {
                             Ok(s) => s,
@@ -3228,22 +3350,9 @@ mod tests {
     async fn oversized_leaf_round_trips_and_keeps_its_revision_fence() {
         let (bus, _) = MemoryHub::scripted();
         let hub = bus.connect("usage");
-        let key = RecordKey::Host {
-            host: "host-a".into(),
-        };
+        let key = host_a();
         let name = key.leaf_doc_name("abcd").unwrap();
-        let contribution = TaskContribution {
-            cost: FigureSum {
-                input_tokens: 3,
-                output_tokens: 1,
-            },
-            done_rows: (1..=8_000).map(|issue| sample_done_row(issue, 1)).collect(),
-            folded: Folded {
-                place: 10,
-                id: "done".into(),
-            },
-            ..TaskContribution::default()
-        };
+        let contribution = large_contribution("done");
         assert!(serde_json::to_vec(&contribution).unwrap().len() > 1_114_112);
         let written = sync_leaf(
             &hub,
@@ -3267,6 +3376,229 @@ mod tests {
             Some(&contribution)
         );
         assert_eq!(replay.summary.done_count, 8_000);
+    }
+
+    /// A contribution that alone overflows a leaf. `id` is the last text of its entry.
+    fn large_contribution(id: &str) -> TaskContribution {
+        TaskContribution {
+            cost: FigureSum {
+                input_tokens: 3,
+                output_tokens: 1,
+            },
+            done_rows: (1..=8_000).map(|issue| sample_done_row(issue, 1)).collect(),
+            folded: Folded {
+                place: 10,
+                id: id.into(),
+            },
+            ..TaskContribution::default()
+        }
+    }
+
+    fn small_contribution(input_tokens: u64) -> TaskContribution {
+        TaskContribution {
+            cost: FigureSum {
+                input_tokens,
+                output_tokens: 0,
+            },
+            has_runs: true,
+            folded: Folded {
+                place: 5,
+                id: "small".into(),
+            },
+            ..TaskContribution::default()
+        }
+    }
+
+    fn host_a() -> RecordKey {
+        RecordKey::Host {
+            host: "host-a".into(),
+        }
+    }
+
+    async fn put_task(
+        hub: &dyn Hub,
+        source_key: &str,
+        source_rev: u64,
+        contribution: &TaskContribution,
+    ) -> Result<LeafSync> {
+        let payload = ShardPayload::Task(Some(contribution));
+        let synced = sync_leaf(hub, &host_a(), "abcd", source_key, source_rev, payload).await?;
+        Ok(synced.unwrap())
+    }
+
+    /// The ids of every overflow page on the hub.
+    async fn stored_pages(hub: &dyn Hub) -> BTreeSet<String> {
+        let names = hub.doc_keys(LEAF_PAGE_PREFIX).await.unwrap();
+        names
+            .iter()
+            .map(|name| name.strip_prefix(LEAF_PAGE_PREFIX).unwrap().to_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn repeated_tail_updates_keep_one_snapshot_and_a_reader_of_the_old_one_goes_on() {
+        let (bus, _) = MemoryHub::scripted();
+        let hub = bus.connect("usage");
+        let name = host_a().leaf_doc_name("abcd").unwrap();
+        put_task(&hub, "demo#2", 1, &large_contribution("done-1"))
+            .await
+            .unwrap();
+        let first = load_leaf(&hub, &name).await.unwrap();
+        assert!(first.pages.len() >= 3);
+        assert_eq!(stored_pages(&hub).await, first.pages);
+
+        // The reader has the old pointer and its first page when the rest is deleted.
+        let pointer = first.doc.unwrap().value;
+        let head = leaf_page_name(pointer["first_page"].as_str().unwrap());
+        let gate = bus.gate(&format!("get:{head}"));
+        let mut reader = std::pin::pin!(load_leaf(&hub, &name));
+        assert!(futures::poll!(&mut reader).is_pending());
+        gate.reached().await;
+
+        for rev in 2..=5 {
+            let last = large_contribution(&format!("done-{rev}"));
+            put_task(&hub, "demo#2", rev, &last).await.unwrap();
+            let live = load_leaf(&hub, &name).await.unwrap();
+            assert_eq!(live.leaf.tasks["demo#2"].value.as_ref(), Some(&last));
+            assert_eq!(live.pages.len(), first.pages.len());
+            assert_eq!(stored_pages(&hub).await, live.pages);
+        }
+
+        gate.open();
+        let read = reader.await.unwrap();
+        assert_eq!(read.leaf.tasks["demo#2"].rev, 5);
+        assert_eq!(read.pages, stored_pages(&hub).await);
+
+        // The leaf fits its document again: no page is left.
+        put_task(&hub, "demo#2", 6, &small_contribution(7))
+            .await
+            .unwrap();
+        assert!(stored_pages(&hub).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_page_missing_from_the_live_snapshot_is_an_error() {
+        let (bus, _) = MemoryHub::scripted();
+        let hub = bus.connect("usage");
+        let name = host_a().leaf_doc_name("abcd").unwrap();
+        put_task(&hub, "demo#2", 1, &large_contribution("done"))
+            .await
+            .unwrap();
+        let page = leaf_page_name(stored_pages(&hub).await.first().unwrap());
+        let held = hub.doc_get(&page).await.unwrap().unwrap();
+        hub.doc_delete(&page, held.revision).await.unwrap();
+        let Err(err) = load_leaf(&hub, &name).await else {
+            panic!("the snapshot is not whole");
+        };
+        assert!(err.to_string().contains("missing leaf page"), "{err:#}");
+    }
+
+    /// Two writers over one revision have the same tail pages. The loser's own pages go,
+    /// whether its retry publishes or finds a newer figure, and the winner's stay whole.
+    #[tokio::test]
+    async fn a_lost_race_leaves_no_page_and_keeps_the_tail_that_both_snapshots_share() {
+        let (bus, _) = MemoryHub::scripted();
+        let hub = bus.connect("usage");
+        let name = host_a().leaf_doc_name("abcd").unwrap();
+        let large = large_contribution("done");
+        put_task(&hub, "demo#2", 1, &large).await.unwrap();
+
+        // The loser's figure is of another task (it publishes on its retry), then of the
+        // winner's task but older (it does not).
+        for (loser_key, winner_rev, is_published) in [("demo#0", 1, true), ("demo#1", 3, false)] {
+            let before = load_leaf(&hub, &name).await.unwrap().pages;
+            let theirs = small_contribution(100 + winner_rev);
+            let ours = small_contribution(50);
+            let gate = bus.gate(&format!("put:{name}"));
+            let mut loser = std::pin::pin!(put_task(&hub, loser_key, 2, &ours));
+            assert!(futures::poll!(&mut loser).is_pending());
+            gate.reached().await;
+            let made: BTreeSet<String> = &stored_pages(&hub).await - &before;
+
+            put_task(&hub, "demo#1", winner_rev, &theirs).await.unwrap();
+            let won = load_leaf(&hub, &name).await.unwrap();
+            let shared: BTreeSet<String> = &won.pages & &made;
+            assert!(!shared.is_empty() && shared.len() < made.len());
+
+            gate.open();
+            let lost = loser.await.unwrap();
+            let live = load_leaf(&hub, &name).await.unwrap();
+            assert_eq!(live.rev() > won.rev(), is_published);
+            assert_eq!(live.pages == won.pages, !is_published);
+            assert_eq!(lost.rev, live.rev());
+            assert_eq!(stored_pages(&hub).await, live.pages);
+            assert_eq!(live.leaf.tasks["demo#1"].value.as_ref(), Some(&theirs));
+            assert_eq!(live.leaf.tasks["demo#2"].value.as_ref(), Some(&large));
+        }
+        // demo#0 has 50, demo#1 has 103 and demo#2 has 3.
+        let live = load_leaf(&hub, &name).await.unwrap();
+        assert_eq!(live.leaf.summary(1).unwrap().cost.input_tokens, 156);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_publication_or_cleanup_is_made_good_by_the_replay() {
+        let (bus, _) = MemoryHub::scripted();
+        let hub = bus.connect("usage");
+        let name = host_a().leaf_doc_name("abcd").unwrap();
+        put_task(&hub, "demo#2", 1, &large_contribution("done-1"))
+            .await
+            .unwrap();
+        let first = load_leaf(&hub, &name).await.unwrap().pages;
+
+        // Each try stops before the pointer: the old snapshot stays whole, and trying
+        // again makes no further page.
+        let second = large_contribution("done-2");
+        for _ in 0..3 {
+            bus.cut(&name, 0);
+            assert!(put_task(&hub, "demo#2", 2, &second).await.is_err());
+            assert_eq!(load_leaf(&hub, &name).await.unwrap().pages, first);
+            assert_eq!(stored_pages(&hub).await.len(), 2 * first.len());
+        }
+
+        // The pointer is published and the cleanup fails: the update still counts.
+        bus.cut(&leaf_page_name(first.first().unwrap()), 0);
+        let written = put_task(&hub, "demo#2", 2, &second).await.unwrap();
+        let live = load_leaf(&hub, &name).await.unwrap().pages;
+        assert!(stored_pages(&hub).await.len() > live.len());
+
+        let replayed = put_task(&hub, "demo#2", 2, &second).await.unwrap();
+        assert_eq!(replayed.rev, written.rev);
+        assert_eq!(replayed.summary, written.summary);
+        assert_eq!(replayed.leaf.tasks["demo#2"].value.as_ref(), Some(&second));
+        assert_eq!(stored_pages(&hub).await, live);
+    }
+
+    /// Pages are left while the leaf's document holds the leaf itself: by a failed cleanup
+    /// after it shrank, and by a first overflow that stopped before its pointer.
+    #[tokio::test]
+    async fn pages_left_beside_a_leaf_that_fits_its_document_are_reclaimed() {
+        let (bus, _) = MemoryHub::scripted();
+        let hub = bus.connect("usage");
+        let name = host_a().leaf_doc_name("abcd").unwrap();
+        let large = large_contribution("done");
+        put_task(&hub, "demo#2", 1, &large).await.unwrap();
+        let first = stored_pages(&hub).await;
+        bus.cut(&leaf_page_name(first.first().unwrap()), 0);
+        let small = small_contribution(7);
+        put_task(&hub, "demo#2", 2, &small).await.unwrap();
+        assert!(load_leaf(&hub, &name).await.unwrap().pages.is_empty());
+        assert_eq!(stored_pages(&hub).await, first);
+        put_task(&hub, "demo#2", 2, &small).await.unwrap();
+        assert!(stored_pages(&hub).await.is_empty());
+
+        let (bus, _) = MemoryHub::scripted();
+        let hub = bus.connect("usage");
+        put_task(&hub, "demo#1", 1, &small).await.unwrap();
+        // The mark is written, and the pointer is not.
+        bus.cut(&name, 1);
+        assert!(put_task(&hub, "demo#2", 1, &large).await.is_err());
+        assert!(!stored_pages(&hub).await.is_empty());
+        let next = small_contribution(9);
+        put_task(&hub, "demo#1", 2, &next).await.unwrap();
+        assert!(stored_pages(&hub).await.is_empty());
+        let live = load_leaf(&hub, &name).await.unwrap().leaf;
+        assert_eq!(live.tasks.len(), 1);
+        assert_eq!(live.tasks["demo#1"].value.as_ref(), Some(&next));
     }
 
     #[tokio::test]

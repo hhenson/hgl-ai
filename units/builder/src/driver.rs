@@ -1247,6 +1247,11 @@ fn drive_inner<const WIDTH: usize>(
     // Still under the build slot lease. Only a passing build on the active
     // recipe whose selected cache steps all passed can contribute a candidate.
     if has_cxx_steps && let Some(origin) = &opts.cxx_origin {
+        let retained_cxx = driven.summary.steps.iter().any(|step| {
+            step.status == crate::build::StepStatus::Pass
+                && step.log.is_none()
+                && selected.contains(&step.name.as_str())
+        });
         let skip = if !origin.active {
             Some("not on the active recipe")
         } else if meta.worktree {
@@ -1259,13 +1264,15 @@ fn drive_inner<const WIDTH: usize>(
             Some(why)
         } else if selected.is_empty() {
             Some("no C++ cache steps selected")
-        } else if !any_tools_staged {
+        } else if !any_tools_staged && !retained_cxx {
             Some("ccache unavailable")
         } else if driven.summary.status != BuildStatus::Pass
             || !selected.iter().all(|name| {
-                driven.summary.steps.iter().any(|s| {
-                    s.name == *name && s.status == crate::build::StepStatus::Pass && s.log.is_some()
-                })
+                driven
+                    .summary
+                    .steps
+                    .iter()
+                    .any(|s| s.name == *name && s.status == crate::build::StepStatus::Pass)
             })
         {
             Some("build did not pass")
@@ -1275,6 +1282,8 @@ fn drive_inner<const WIDTH: usize>(
         // This build has a cache that was to be saved, so its summary says why it is not.
         let unsaved = if skip.is_some() {
             None
+        } else if retained_cxx {
+            Some("a C++ cache step passed in an earlier build")
         } else if !all_tools_staged {
             Some("ccache tool unavailable for a selected step")
         } else if origin.url.is_none() {
