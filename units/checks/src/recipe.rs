@@ -9,7 +9,8 @@
 //! `unit`, `left_out`, and a step's `arch`, `target` and `package`; `release` (hgl-ai#2441)
 //! is v2's, with its checks, and `Step::applies` is carried (private) for them;
 //! a step takes an exact `jobs` count or the older `min_jobs` spelling with an estimate.
-//! `tests.toml` is read as `file.tester.tests.v1`: the same, with `unit` and none of
+//! Both readers accept the `train` step trigger from `step.v2`.
+//! `tests.toml` is read as `file.tester.tests.v2`: the same, with `unit` and none of
 //! `inert`, `source`, `git`, `generated`, `release` and `left_out`. Not carried: what
 //! plans or runs a build (`plan`, `time_limit`, `budget`, `memcap_bytes`,
 //! `job_bytes`, `named_patterns`, `unnamed_files_args`, `hgraph_repo`'s use by the
@@ -474,6 +475,7 @@ pub enum StepTrigger {
     PullRequest,
     WorkflowDispatch,
     Nightly,
+    Train,
 }
 
 /// Optional ccache archive and namespace. Direct drivers invoke CXX themselves.
@@ -684,7 +686,7 @@ impl Recipe {
         self.env.get("HGL_HGRAPH_REPO").map(String::as_str)
     }
 
-    /// A `tests.toml`, read as `file.tester.tests.v1`: a recipe with a `unit`, and none of
+    /// A `tests.toml`, read as `file.tester.tests.v2`: a recipe with a `unit`, and none of
     /// the fields that name what a checkout and a build read (`inert`, `source`, `git`,
     /// `generated`), what gates a release (`release`) or `left_out`: the tester compiles
     /// nothing and cuts no release.
@@ -1489,6 +1491,67 @@ on = ["main", "release"]
                 .unwrap_err()
                 .to_string();
         assert!(bogus.contains("unknown variant"), "{bogus}");
+    }
+
+    #[test]
+    fn parses_train_trigger_in_build_and_test_recipes() {
+        // TOML versions of the builder and tester contracts' step-for-the-train examples.
+        let build = r#"
+repo = "hgl-compiler"
+unit = "repository"
+[[step]]
+name = "compile"
+run = "sh ci/build.sh"
+[[step]]
+name = "compile-sanitize"
+run = "sh ci/build.sh --sanitize"
+needs = ["step:compile"]
+on = ["train"]
+"#;
+        let tests = r#"
+repo = "hgl-compiler"
+unit = "repository"
+[[step]]
+name = "sdk-plain"
+run = "tests/sdk"
+[[step]]
+name = "sdk-sanitize"
+run = "tests/sdk --sanitize"
+platforms = ["linux"]
+on = ["train", "nightly"]
+paths = ["src/**"]
+memcap_gb = 15
+time = "60m"
+"#;
+        type Reader = fn(&str) -> Result<Recipe, RecipeError>;
+        let readers: [(Reader, &str, &[StepTrigger]); 2] = [
+            (Recipe::parse, build, &[StepTrigger::Train]),
+            (
+                Recipe::parse_tests,
+                tests,
+                &[StepTrigger::Train, StepTrigger::Nightly],
+            ),
+        ];
+        for (parse, text, triggers) in readers {
+            let recipe = parse(text).unwrap();
+            assert_eq!(recipe.steps[0].on, None);
+            assert_eq!(recipe.steps[1].on.as_deref(), Some(triggers));
+            assert_eq!(parse(&toml::to_string(&recipe).unwrap()).unwrap(), recipe);
+
+            let train_only = text.replace("\"train\", \"nightly\"", "\"train\"");
+            let train = parse(&train_only).unwrap();
+            assert_eq!(
+                train.steps[1].on.as_deref(),
+                Some(&[StepTrigger::Train][..])
+            );
+            let pr = parse(&train_only.replace("\"train\"", "\"pull-request\"")).unwrap();
+            assert_eq!(
+                pr.steps[1].on.as_deref(),
+                Some(&[StepTrigger::PullRequest][..])
+            );
+            let error = parse(&train_only.replace("\"train\"", "\"trian\"")).unwrap_err();
+            assert!(error.to_string().contains("unknown variant"), "{error}");
+        }
     }
 
     fn left_out(fields: &str) -> Result<Recipe, RecipeError> {
