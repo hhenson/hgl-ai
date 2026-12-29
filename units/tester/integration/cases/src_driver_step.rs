@@ -1178,3 +1178,99 @@ fn a_relative_compiler_is_looked_for_in_the_steps_own_workspace() {
         assert!(!mark.join(&step.name).exists(), "{} ran", step.name);
     }
 }
+
+#[cfg(all(test, feature = "integration"))]
+#[test]
+fn packed_reuse_is_private_to_the_opted_in_attempt() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let host = dir.path().canonicalize().unwrap();
+    let script = r#"#!/bin/sh
+set -eu
+if cat "$STORE/lib" >/dev/null 2>&1; then exit 1; fi
+if test "$1" = plain; then
+    test -z "${HGL_AI_REUSE_DIR+x}"
+    test ! -e "$TMPDIR/reuse"
+    exit 0
+fi
+test "$CACHE" = "$HGL_AI_REUSE_DIR"
+case "$CACHE" in /*) ;; *) exit 1 ;; esac
+cd "$CACHE"
+test ! -e "$OTHER"
+case "$1" in
+    fill)
+        test ! -e "$KEY"
+        mkdir .making-one
+        printf one >.making-one/lib
+        printf '%s' "$HGL_AI_BUILD_DIR" >.making-one/build
+        mv .making-one "$KEY" ;;
+    foreign) test ! -e "$KEY" ;;
+    read | change | again)
+        test "$(cat "$KEY/lib")" = one
+        test "$(cat "$KEY/build")" != "$HGL_AI_BUILD_DIR"
+        if test "$1" = change; then
+            printf bad >"$KEY/lib"
+            mkdir "$OTHER"
+            printf bad >"$OTHER/lib"
+        fi ;;
+esac
+"#;
+    let key = "a".repeat(64);
+    let other = "b".repeat(64);
+    let serve = |name: &str, repo: &str, purpose: &str| {
+        let root = host.join(name);
+        let marks = root.join("marks");
+        std::fs::create_dir_all(&marks).unwrap();
+        let (ws, exec) = packed_fixture(&root, script, &marks);
+        let mut text = format!("repo='{repo}'\n[[step]]\nname='suite'\nrun='tests/check {name}'\n");
+        if name != "plain" {
+            text.push_str("env={CACHE='${HGL_AI_REUSE_DIR}'}\n");
+        }
+        let run = json!({"kind":"release","purpose":purpose});
+        let build =
+            json!({"repo":repo,"purpose":purpose,"head":"a".repeat(40),"base_sha":"a".repeat(40)});
+        let repo_id = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"demo"));
+        let stored = host
+            .join("test-reuse")
+            .join(format!("{repo_id}-{key}"))
+            .join("data");
+        let opts = Options {
+            reuse: Some(crate::lane::reuse::Store::new(
+                &host, 3600, repo, &run, &build,
+            )),
+            release: true,
+            times: 1,
+            log_dir: root.clone(),
+            env: vec![
+                ("KEY".into(), key.clone()),
+                ("OTHER".into(), other.clone()),
+                ("STORE".into(), stored.display().to_string()),
+                ("HGL_AI_BUILD_DIR".into(), ws.build.clone()),
+            ],
+            ..Default::default()
+        };
+        let done = super::drive_at_width::<1>(
+            &exec,
+            &ws,
+            &Recipe::parse(&text).unwrap(),
+            &Default::default(),
+            &opts,
+            &Cancel::default(),
+            &mut |_| {},
+        );
+        assert_eq!(
+            done.summary.steps[0].status,
+            StepStatus::Pass,
+            "{name}: {:?}",
+            done.summary
+        );
+        drop(exec);
+        crate::lane::cleanup::task(&root).unwrap();
+    };
+    serve("fill", "demo", "artifact");
+    serve("again", "demo", "release");
+    serve("plain", "demo", "artifact");
+    serve("foreign", "another", "artifact");
+    serve("change", "demo", "ready");
+    serve("read", "demo", "gate");
+}
