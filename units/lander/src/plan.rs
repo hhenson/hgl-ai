@@ -770,12 +770,11 @@ impl Gate<'_> {
                     .reasons
                     .get(&id)
                     .map_or("no reason known", String::as_str);
-                let (id, why) = if train {
-                    refusals.newest().unwrap_or((&id, own))
-                } else {
-                    (&*id, own)
-                };
-                anyhow::bail!("{platform}: the pass {id} does not prove this gate: {why}");
+                if train {
+                    let (id, why) = refusals.newest().unwrap_or((&id, own));
+                    anyhow::bail!("the pass {id} does not prove this gate: {why}");
+                }
+                anyhow::bail!("{platform}: the pass {id} does not prove this gate: {own}");
             }
             let mut unrun = None;
             let told = self.events("tester", "evt.tester.not_run");
