@@ -1,0 +1,169 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. evt.builder.built, a whole event. The builder keeps head as the author's head for Ready. For a merged Ready it sets base_sha to the main commit selected at build start and tree to the merged root tree. The tester reads those fields to identify the checkout of the artifacts it tests. State reads the result for the asking seat.",
+  "oneOf": [
+    {
+      "$ref": "evt.builder.built.v3.schema.json",
+      "description": "The previous major for other purposes.",
+      "oneOf": [
+        {},
+        {
+          "properties": {
+            "purpose": {
+              "const": "ready"
+            }
+          },
+          "required": [
+            "purpose"
+          ]
+        }
+      ]
+    },
+    {
+      "description": "Ready on the author's head alone or merged onto the main commit at build start.",
+      "$ref": "ready-summary.v1.schema.json",
+      "properties": {
+        "purpose": {
+          "const": "ready"
+        },
+        "unit": {
+          "$ref": "evt.builder.built.v2.schema.json#/properties/unit"
+        },
+        "notify": {
+          "$ref": "evt.builder.built.v2.schema.json#/properties/notify"
+        },
+        "notify_parts": {
+          "$ref": "evt.builder.built.v2.schema.json#/properties/notify_parts"
+        },
+        "test": {
+          "$ref": "evt.builder.built.v2.schema.json#/properties/test"
+        },
+        "compared": {
+          "$ref": "evt.builder.built.v2.schema.json#/properties/compared"
+        },
+        "test_plan": {
+          "items": {
+            "$ref": "ready-row.v1.schema.json"
+          }
+        },
+        "version": {
+          "$ref": "evt.builder.built.v2.schema.json#/properties/version"
+        },
+        "packed": {
+          "$ref": "evt.builder.built.v2.schema.json#/properties/packed"
+        },
+        "without": {
+          "type": "null"
+        },
+        "for": {
+          "$ref": "evt.builder.built.v2.schema.json#/properties/for"
+        },
+        "status": {
+          "$ref": "evt.builder.built.v2.schema.json#/properties/status"
+        },
+        "reason": {
+          "$ref": "evt.builder.built.v2.schema.json#/properties/reason"
+        },
+        "replaces": {
+          "$ref": "evt.builder.built.v2.schema.json#/properties/replaces"
+        },
+        "worktree": {
+          "const": false
+        },
+        "steps": {
+          "items": {
+            "properties": {
+              "changed_paths": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        "proof": {
+          "type": "null"
+        },
+        "compile_only": {
+          "type": "null"
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "status": {
+              "const": "fail"
+            },
+            "steps": {
+              "items": {
+                "$ref": "ready-row.v1.schema.json"
+              }
+            }
+          },
+          "oneOf": [
+            {
+              "required": [
+                "notify"
+              ]
+            },
+            {
+              "required": [
+                "notify_parts"
+              ]
+            }
+          ],
+          "$ref": "packing.v1.schema.json"
+        },
+        {
+          "properties": {
+            "status": {
+              "const": "pass"
+            },
+            "steps": {
+              "items": {
+                "$ref": "ready-row.v1.schema.json"
+              }
+            },
+            "test": {
+              "properties": {
+                "release": {
+                  "const": true
+                },
+                "steps": {
+                  "type": "null"
+                },
+                "times": {
+                  "type": "null"
+                }
+              },
+              "required": [
+                "release"
+              ]
+            }
+          },
+          "required": [
+            "test"
+          ],
+          "oneOf": [
+            {
+              "required": [
+                "notify"
+              ]
+            },
+            {
+              "required": [
+                "notify_parts"
+              ]
+            }
+          ],
+          "$ref": "packing.v1.schema.json"
+        }
+      ],
+      "required": [
+        "head",
+        "arch",
+        "recipe_rev",
+        "purpose",
+        "unit"
+      ]
+    }
+  ]
+}

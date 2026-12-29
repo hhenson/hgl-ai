@@ -4,6 +4,40 @@
   "$ref": "summary.v1.schema.json",
   "type": "object",
   "properties": {
+    "conflict": {
+      "description": "The builder writes conflict only for a Ready merge stopped by conflicts before any build step starts. The builder and readers that understand conflict check this scope and the count, order and uniqueness of files. State and coordinator can use these fields to report the conflict. A consumer that does not know conflict handles the notice as before using reason.",
+      "type": "object",
+      "properties": {
+        "head": {
+          "$ref": "summary.v1.schema.json#/properties/head",
+          "description": "The author’s head the builder tried to merge."
+        },
+        "base_sha": {
+          "$ref": "summary.v1.schema.json#/properties/base_sha",
+          "description": "The main commit the builder tried to merge the head onto."
+        },
+        "files": {
+          "description": "The first 20 conflicting repository-relative paths at most, as for the path report in evt.forge.refused.v1. Sort by ascending UTF-8 bytes, with each path once. Paths have at most 240 bytes. No segment is a single dot or two dots.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 240,
+            "pattern": "^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$"
+          },
+          "oneOf": [
+            {},
+            {
+              "const": []
+            }
+          ]
+        }
+      },
+      "required": [
+        "head",
+        "base_sha",
+        "files"
+      ]
+    },
     "purpose": {
       "description": "Added (card): what the build is for. It stands in for v2's job flags `verdict` and `at_ready`; `worktree_trigger` still selects the steps.",
       "enum": ["iterate", "ready", "gate", "custom", "release", "artifact"]

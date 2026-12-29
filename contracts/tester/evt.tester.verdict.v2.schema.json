@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.tester.verdict, a whole event. For Ready the tester copies head, base_sha and tree from the build it tested. The Ready reader matches these fields and the build id with that build before using the verdict.",
+  "oneOf": [
+    {
+      "$ref": "evt.tester.verdict.v1.schema.json",
+      "description": "The previous major for other purposes.",
+      "oneOf": [
+        {},
+        {
+          "properties": {
+            "purpose": {
+              "const": "ready"
+            }
+          },
+          "required": [
+            "purpose"
+          ]
+        }
+      ]
+    },
+    {
+      "description": "Ready on the author's head alone or merged onto the main commit at build start.",
+      "properties": {
+        "build": {
+          "$ref": "evt.tester.verdict.v1.schema.json#/properties/build"
+        },
+        "builder": {
+          "$ref": "evt.tester.verdict.v1.schema.json#/properties/builder"
+        },
+        "full": {
+          "$ref": "evt.tester.verdict.v1.schema.json#/properties/full"
+        },
+        "kind": {
+          "const": "release"
+        },
+        "purpose": {
+          "const": "ready"
+        },
+        "unit": {
+          "$ref": "evt.tester.verdict.v1.schema.json#/properties/unit"
+        },
+        "set": {
+          "$ref": "evt.tester.verdict.v1.schema.json#/properties/set"
+        },
+        "notify": {
+          "$ref": "evt.tester.verdict.v1.schema.json#/properties/notify"
+        },
+        "notify_parts": {
+          "$ref": "evt.tester.verdict.v1.schema.json#/properties/notify_parts"
+        },
+        "retry_of": {
+          "$ref": "evt.tester.verdict.v1.schema.json#/properties/retry_of"
+        },
+        "replaces": {
+          "$ref": "evt.tester.verdict.v1.schema.json#/properties/replaces"
+        },
+        "worktree_trigger": {
+          "enum": [
+            "full",
+            null
+          ]
+        },
+        "status": {
+          "$ref": "evt.tester.verdict.v1.schema.json#/properties/status"
+        },
+        "steps": {
+          "items": {
+            "$ref": "../builder/ready-row.v1.schema.json",
+            "properties": {
+              "changed_paths": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        "word": {
+          "$ref": "evt.tester.verdict.v1.schema.json#/properties/word"
+        },
+        "worktree": {
+          "const": false
+        }
+      },
+      "required": [
+        "word",
+        "kind",
+        "recipe_rev",
+        "arch",
+        "build",
+        "purpose",
+        "unit"
+      ],
+      "oneOf": [
+        {
+          "properties": {
+            "status": {
+              "const": "pass"
+            },
+            "word": {
+              "const": "pass"
+            }
+          }
+        },
+        {
+          "properties": {
+            "status": {
+              "const": "fail"
+            },
+            "word": {
+              "const": "fail"
+            }
+          }
+        }
+      ],
+      "$ref": "../builder/ready-summary.v1.schema.json"
+    }
+  ]
+}

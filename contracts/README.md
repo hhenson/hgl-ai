@@ -174,6 +174,32 @@ A `done` reply reports each requested program. If the build has gone, the
 tester replies `refused` with a reason and `value.kind` set to `build_not_kept`.
 Neither compilation nor program results count as a verdict on the tree.
 
+## Ready on current main
+
+The builder publishes a merged Ready as `evt.builder.built.v4`. It keeps the
+author's commit in `head`, records the main commit selected at build start in
+`base_sha`, and puts the merged root tree in `tree`. A Ready built from the
+head alone has a null or absent `base_sha`. Ready work uses `worktree: false`.
+The tester takes those artifacts from the build and copies `head`, `base_sha`
+and `tree` into `evt.tester.verdict.v2`. State uses the result for the
+asking seat and checks the verdict against the build it names. A merged
+Ready still counts for Ready only.
+
+Deploy the readers of the new majors before publishing merged Ready results.
+The tester needs built v4. State, release and deploy need both new majors
+to accept the events. The gate proof readers in lander and the forge receiver
+also have version checks.
+Keep publishing their existing versions for artifact, gate and release work.
+
+If the merge conflicts before the build starts, the builder puts `conflict`
+in `evt.builder.not_run.v1`. It records the attempted `head` and `base_sha`
+and the conflicting paths. State and coordinator can read it when reporting
+the failure. A consumer unfamiliar with `conflict` treats the notice as
+before, using `reason`. Readers that understand it check the Ready purpose,
+that no build started, and the path count, order and uniqueness.
+`reader-bad` examples exercise these reader checks, which the schema
+vocabulary cannot fully express.
+
 ## Rights follow the names
 
 A unit publishes `evt.<unit>.>`, writes `doc.<unit>.>`, and nothing else.

@@ -1,0 +1,174 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "A body part for a Ready build result or verdict. It keeps Summary v1 fields and requires the merged root tree when base_sha names a commit.",
+  "type": "object",
+  "properties": {
+    "v": {
+      "$ref": "summary.v1.schema.json#/properties/v"
+    },
+    "id": {
+      "$ref": "summary.v1.schema.json#/properties/id"
+    },
+    "repo": {
+      "$ref": "summary.v1.schema.json#/properties/repo"
+    },
+    "head": {
+      "$ref": "summary.v1.schema.json#/properties/head"
+    },
+    "source_head": {
+      "$ref": "summary.v1.schema.json#/properties/source_head"
+    },
+    "checkout_sha": {
+      "$ref": "summary.v1.schema.json#/properties/checkout_sha"
+    },
+    "tree": {
+      "$ref": "summary.v1.schema.json#/properties/tree"
+    },
+    "base": {
+      "$ref": "summary.v1.schema.json#/properties/base"
+    },
+    "base_sha": {
+      "description": "For Ready, the main commit selected at build start. Null or absent for the head alone.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "dirty": {
+      "$ref": "summary.v1.schema.json#/properties/dirty"
+    },
+    "host": {
+      "$ref": "summary.v1.schema.json#/properties/host"
+    },
+    "platform": {
+      "$ref": "summary.v1.schema.json#/properties/platform"
+    },
+    "arch": {
+      "$ref": "summary.v1.schema.json#/properties/arch"
+    },
+    "executor": {
+      "$ref": "summary.v1.schema.json#/properties/executor"
+    },
+    "proxy": {
+      "$ref": "summary.v1.schema.json#/properties/proxy"
+    },
+    "requester": {
+      "$ref": "summary.v1.schema.json#/properties/requester"
+    },
+    "issue": {
+      "$ref": "summary.v1.schema.json#/properties/issue"
+    },
+    "builder_job": {
+      "$ref": "summary.v1.schema.json#/properties/builder_job"
+    },
+    "slot": {
+      "$ref": "summary.v1.schema.json#/properties/slot"
+    },
+    "worktree": {
+      "$ref": "summary.v1.schema.json#/properties/worktree"
+    },
+    "reused": {
+      "$ref": "summary.v1.schema.json#/properties/reused"
+    },
+    "reoffered_from": {
+      "$ref": "summary.v1.schema.json#/properties/reoffered_from"
+    },
+    "queued_ms": {
+      "$ref": "summary.v1.schema.json#/properties/queued_ms"
+    },
+    "queue_position": {
+      "$ref": "summary.v1.schema.json#/properties/queue_position"
+    },
+    "status": {
+      "$ref": "summary.v1.schema.json#/properties/status"
+    },
+    "reason": {
+      "$ref": "summary.v1.schema.json#/properties/reason"
+    },
+    "not_run_cause": {
+      "$ref": "summary.v1.schema.json#/properties/not_run_cause"
+    },
+    "recipe_rev": {
+      "$ref": "summary.v1.schema.json#/properties/recipe_rev"
+    },
+    "started_at": {
+      "$ref": "summary.v1.schema.json#/properties/started_at"
+    },
+    "ended_at": {
+      "$ref": "summary.v1.schema.json#/properties/ended_at"
+    },
+    "wall_ms": {
+      "$ref": "summary.v1.schema.json#/properties/wall_ms"
+    },
+    "usual_ms": {
+      "$ref": "summary.v1.schema.json#/properties/usual_ms"
+    },
+    "log_dir": {
+      "$ref": "summary.v1.schema.json#/properties/log_dir"
+    },
+    "steps": {
+      "$ref": "summary.v1.schema.json#/properties/steps"
+    },
+    "waiting_jobs": {
+      "$ref": "summary.v1.schema.json#/properties/waiting_jobs"
+    },
+    "held_jobs": {
+      "$ref": "summary.v1.schema.json#/properties/held_jobs"
+    },
+    "admission": {
+      "$ref": "summary.v1.schema.json#/properties/admission"
+    },
+    "total_steps": {
+      "$ref": "summary.v1.schema.json#/properties/total_steps"
+    },
+    "errors": {
+      "$ref": "summary.v1.schema.json#/properties/errors"
+    },
+    "errors_total": {
+      "$ref": "summary.v1.schema.json#/properties/errors_total"
+    },
+    "tests": {
+      "$ref": "summary.v1.schema.json#/properties/tests"
+    },
+    "warnings_total": {
+      "$ref": "summary.v1.schema.json#/properties/warnings_total"
+    },
+    "warnings": {
+      "$ref": "summary.v1.schema.json#/properties/warnings"
+    }
+  },
+  "required": [
+    "v",
+    "id",
+    "repo",
+    "host",
+    "platform",
+    "executor",
+    "status",
+    "started_at",
+    "log_dir",
+    "steps",
+    "head"
+  ],
+  "oneOf": [
+    {
+      "properties": {
+        "base_sha": {
+          "type": "null"
+        }
+      }
+    },
+    {
+      "properties": {
+        "base_sha": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "base_sha",
+        "tree"
+      ]
+    }
+  ]
+}
