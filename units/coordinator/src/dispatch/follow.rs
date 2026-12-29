@@ -64,6 +64,10 @@ struct Outcome {
 }
 
 impl Plan {
+    async fn store(&self, hub: &dyn Hub, key: &str, old: Option<&Doc>) -> Result<()> {
+        save(hub, key, old, serde_json::to_value(self)?).await
+    }
+
     fn landed(&mut self, at: At, main: &str, pr: Option<u64>, time: i64) {
         if self.serial != 0 && !at.newer(&self.through) {
             return;
@@ -148,24 +152,6 @@ impl Branch {
     }
 }
 
-fn token(repo: &str) -> Result<String> {
-    hgl_ai_kit::key_token(repo).map_err(anyhow::Error::msg)
-}
-
-async fn save(hub: &dyn Hub, key: &str, old: Option<&Doc>, plan: &Plan) -> Result<()> {
-    let value = serde_json::to_value(plan)?;
-    match old {
-        Some(d) if d.value == value => (),
-        Some(d) => {
-            hub.doc_update(key, value, d.revision).await?;
-        }
-        None => {
-            hub.doc_create(key, value).await?;
-        }
-    }
-    Ok(())
-}
-
 pub(super) async fn record(hub: &dyn Hub, repo: &str, m: &Message) -> Result<()> {
     let key = format!("{PREFIX}{}", token(repo)?);
     let old = hub.doc_get(&key).await?;
@@ -194,7 +180,7 @@ pub(super) async fn record(hub: &dyn Hub, repo: &str, m: &Message) -> Result<()>
             .members
             .extend(rest.iter().filter_map(|p| p["pr"].as_u64()));
     }
-    save(hub, &key, old.as_ref(), &plan).await
+    plan.store(hub, &key, old.as_ref()).await
 }
 
 // Index running work only. Queued work follows the current main at start.
@@ -270,13 +256,14 @@ impl WorkSets {
                 "unreadable lander queue"
             );
             for ask in queue.value["asks"].as_array().context("missing asks")? {
-                if ask["under_way"] == true {
-                    train.insert(ask["pr"].as_u64().context("missing PR")?);
-                }
+                // Only the final member is marked under_way at dispatch.
+                // Until membership is explicit, protect the whole queue.
+                train.insert(ask["pr"].as_u64().context("missing PR")?);
             }
         }
         let (pulls, _) = kept.sets.pulls.newest(hub).await?;
-        let (seats, docs) = kept.sets.seats.newest(hub).await?;
+        let (seats, _) = kept.sets.seats.newest(hub).await?;
+        let running: BTreeSet<_> = seats.running().collect();
         let (builds, _) = self.builds.newest(hub).await?;
         let (runs, _) = self.runs.newest(hub).await?;
         let (_, outcomes) = self.outcomes.newest(hub).await?;
@@ -302,21 +289,22 @@ impl WorkSets {
                 .filter(|b| b.issue == task.issue)
                 .unwrap_or_else(|| Branch {
                     issue: task.issue,
-                    behind: plan.serial.saturating_sub(plan.scanned),
+                    behind: plan.serial.saturating_sub(plan.scanned).max(1),
                     ..Branch::default()
                 });
-            if head != branch.head {
-                branch.head = head.into();
-                branch.behind = branch.behind.max(1);
+            branch.head = head.into();
+            // Only a new landing can put a current branch behind again.
+            // An author push still updates the observed head above.
+            if branch.behind == 0 {
+                branch.reason = "current".into();
+                open.insert(pr.number, branch);
+                continue;
             }
             let busy = if superseded {
                 Some("superseded")
             } else if train.contains(&pr.number) {
                 Some("train")
-            } else if seats
-                .keys(task)
-                .any(|key| docs.get(key).is_none_or(|d| d.value.get("turn").is_some()))
-            {
+            } else if running.contains(task) {
                 Some("turn")
             } else if builds.includes(task, head) {
                 Some("build")
@@ -359,14 +347,25 @@ impl WorkSets {
             for b in plan.branches.values_mut() {
                 b.reason = "off".into();
             }
-        } else if plan.enabled
-            && plan.landings.last().is_some_and(|l| {
-                l.elapsed_seconds.is_none() || plan.branches.values().any(|b| b.reason == "train")
-            })
-        {
-            self.reconcile(hub, kept, &mut plan, setting).await?;
+        } else if setting.enabled {
+            // The measurement can finish before queue members leave.
+            // Keep following them through subsequent waits and the reply.
+            let pending = plan
+                .branches
+                .values()
+                .any(|b| !matches!(b.reason.as_str(), "current" | "conflict"));
+            if !plan.enabled
+                || pending
+                || plan
+                    .landings
+                    .last()
+                    .is_some_and(|l| l.elapsed_seconds.is_none())
+            {
+                plan.enabled = true;
+                self.reconcile(hub, kept, &mut plan, setting).await?;
+            }
         }
-        save(hub, key, Some(&doc), &plan).await
+        plan.store(hub, key, Some(&doc)).await
     }
 }
 
@@ -504,7 +503,7 @@ mod tests {
         let hub = bus.connect("coordinator");
         let now = hub.clock().now().timestamp();
         pulls(&bus.connect("state"), 20).await;
-        save(&hub, KEY, None, &plan(now)).await.unwrap();
+        plan(now).store(&hub, KEY, None).await.unwrap();
         let first = scan(&hub).await;
         let offered = |doc: &Doc| {
             doc.value["branches"]
@@ -543,6 +542,11 @@ mod tests {
         let off = hub.doc_get(KEY).await.unwrap().unwrap();
         assert_eq!(offered(&off), 0);
         assert_eq!(off.value["enabled"], false);
+        let on = scan(&hub).await;
+        assert_eq!(on.value["enabled"], true);
+        assert_eq!(offered(&on), 18);
+        assert_eq!(on.value["branches"]["1"]["reason"], "current");
+        assert_eq!(on.value["branches"]["2"]["reason"], "conflict");
     }
 
     #[tokio::test]
@@ -562,7 +566,7 @@ mod tests {
         }
         assert_eq!(p.serial, 3);
         assert_eq!(p.landings[0].members.len(), 2);
-        save(&hub, KEY, None, &p).await.unwrap();
+        p.store(&hub, KEY, None).await.unwrap();
         let before = scan(&hub).await;
         assert_eq!(before.value["branches"]["1"]["reason"], "settling");
         clock.advance(chrono::Duration::seconds(50));
@@ -570,8 +574,98 @@ mod tests {
         assert_eq!(after.value["branches"]["1"]["reason"], "offer");
         assert_eq!(after.value["branches"]["1"]["behind"], 3);
         assert_eq!(after.value["landings"][2]["main"], "c".repeat(40));
-        assert!(save(&hub, KEY, Some(&before), &p).await.is_err());
+        assert!(p.store(&hub, KEY, Some(&before)).await.is_err());
         assert_eq!(scan(&hub).await.revision, after.revision);
+    }
+
+    #[tokio::test]
+    async fn queued_prefix_leaves_then_waits_for_a_turn_and_completes_after_measurement() {
+        let (bus, _) = MemoryHub::scripted();
+        let hub = bus.connect("coordinator");
+        let lander = bus.connect("lander");
+        let bridge = bus.connect("bridge");
+        let now = hub.clock().now().timestamp();
+        pulls(&bus.connect("state"), 1).await;
+        plan(now).store(&hub, KEY, None).await.unwrap();
+        let queue = "doc.lander.queue.demo";
+        let head = format!("{:040x}", 1);
+        let rev = lander
+            .doc_create(
+                queue,
+                json!({"repo":"demo","asks":[
+                    {"repo":"demo","pr":1,"head":head,"asked_at":"20261219T101300Z",
+                     "revision":1,"request":"land-demo-1","under_way":false},
+                    {"repo":"demo","pr":2,"head":"b".repeat(40),"asked_at":"20261219T101301Z",
+                     "revision":2,"request":"land-demo-2","under_way":true}
+                ]}),
+            )
+            .await
+            .unwrap();
+        let held = scan(&hub).await;
+        assert_eq!(held.value["branches"]["1"]["reason"], "train");
+        assert_eq!(held.value["landings"][0]["elapsed_seconds"], 60);
+        lander.doc_delete(queue, rev).await.unwrap();
+        let seat = "doc.bridge.seat.worker.impl.demo.51";
+        let rev = bridge
+            .doc_create(seat, json!({"turn":{"id":"active"}}))
+            .await
+            .unwrap();
+        assert_eq!(scan(&hub).await.value["branches"]["1"]["reason"], "turn");
+        bridge
+            .doc_update(seat, json!({"turn":null}), rev)
+            .await
+            .unwrap();
+        assert_eq!(scan(&hub).await.value["branches"]["1"]["reason"], "offer");
+        bridge
+            .doc_create(
+                "doc.bridge.follow.demo.1",
+                json!({
+                    "issue":51,"head":head,"main":"a".repeat(40),"result":head,"conflict":false
+                }),
+            )
+            .await
+            .unwrap();
+        let done = scan(&hub).await;
+        assert_eq!(done.value["branches"]["1"]["reason"], "current");
+        assert_eq!(done.value["landings"][0]["elapsed_seconds"], 60);
+    }
+
+    #[tokio::test]
+    async fn an_author_push_does_not_reopen_a_completed_follow_while_another_waits() {
+        let (bus, _) = MemoryHub::scripted();
+        let hub = bus.connect("coordinator");
+        let state = bus.connect("state");
+        let bridge = bus.connect("bridge");
+        let now = hub.clock().now().timestamp();
+        pulls(&state, 2).await;
+        plan(now).store(&hub, KEY, None).await.unwrap();
+        for n in 1..=2 {
+            bridge
+                .doc_create(
+                    &format!("doc.bridge.follow.demo.{n}"),
+                    json!({
+                        "issue":n+50, "head":format!("{n:040x}"), "main":"a".repeat(40),
+                        "result":"c".repeat(40), "conflict":false, "last_push":now
+                    }),
+                )
+                .await
+                .unwrap();
+            if n == 1 {
+                let first = scan(&hub).await;
+                assert_eq!(first.value["branches"]["1"]["reason"], "current");
+                assert_eq!(first.value["branches"]["2"]["reason"], "offer");
+                let key = "doc.state.pr.demo.1";
+                let mut pr = state.doc_get(key).await.unwrap().unwrap();
+                pr.value["head"] = json!("d".repeat(40));
+                state.doc_update(key, pr.value, pr.revision).await.unwrap();
+            }
+        }
+        let done = scan(&hub).await;
+        let branch = &done.value["branches"]["1"];
+        assert_eq!(branch["head"], "d".repeat(40));
+        assert_eq!(branch["behind"], 0);
+        assert_eq!(branch["reason"], "current");
+        assert_eq!(done.value["landings"][0]["elapsed_seconds"], 60);
     }
 
     #[tokio::test]

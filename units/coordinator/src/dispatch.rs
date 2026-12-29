@@ -52,6 +52,23 @@ pub use triage::watch_retries;
 pub(crate) const KEY: &str = "doc.coordinator.pool";
 pub(crate) const RULES: &str = "doc.rules.rules";
 
+fn token(part: &str) -> Result<String> {
+    hgl_ai_kit::key_token(part).map_err(anyhow::Error::msg)
+}
+
+async fn save(hub: &dyn Hub, key: &str, old: Option<&Doc>, value: Value) -> Result<()> {
+    match old {
+        Some(d) if d.value == value => (),
+        Some(d) => {
+            hub.doc_update(key, value, d.revision).await?;
+        }
+        None => {
+            hub.doc_create(key, value).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Publish saved transitions under their original IDs, then commit the cleared outbox.
 async fn publish_pending(
     hub: &dyn Hub,

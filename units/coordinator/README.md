@@ -2045,7 +2045,8 @@ Plan and rollout order
    enables hgl-compiler first. In the host file set
    `[coordinator.follow.<repo>]` with `enabled = true` and optionally
    `interval_seconds = 600`. Reload on delivery. Default off. Turning it off
-   withdraws offers on the next scan. No repository is enabled here.
+   withdraws offers on the next scan. Turning it back on resumes the saved
+   target without waiting for a landing. No repository is enabled here.
 
 ### Offers and progress
 
@@ -2060,7 +2061,11 @@ with #6815 before deployment.
   `elapsed_seconds` (null while waiting). Keep the latest 256 measurements.
   Coalesced landings finish together. Time includes waiting for running work
   and the interval. A conflict or train membership does not delay this
-  measurement. Check train members again when they leave.
+  measurement. The queue marks only the final member under way at dispatch,
+  so treat every queued PR as a possible train member. After it leaves,
+  keep checking through other waits and the bridge reply, even after the
+  measurement ends. Once a PR has followed, later author pushes stay current
+  until the next landing.
 - A branch has `issue`, `head`, `behind` (observed landings outstanding),
   `last_push` (nullable) and `reason`. Only `offer` on an enabled document
   permits an attempt for the last main. Recheck the revision before acting.
