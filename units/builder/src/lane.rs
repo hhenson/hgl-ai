@@ -787,7 +787,15 @@ impl Lane {
         )?;
         // On replay another user may have taken the tree already.
         // Our build owes no further release in that case.
-        if exit != Some(1) || result["code"] != "in-use" {
+        if exit == Some(1) && result["code"] == "in-use" {
+            // Without that user named, such as while another command has the place's lock,
+            // our claim can still stand.
+            if !other_user(&result["holder"], &owner) {
+                tracing::warn!(%id, %key, "tree names no other user: the release stays pending");
+                cleanup.map_err(|e| anyhow::anyhow!("cleaning workspace: {e:?}"))?;
+                return Ok(Outcome::Kept);
+            }
+        } else {
             if exit != Some(0) {
                 bail!("{}", field(&result, "error")?);
             }
@@ -1998,9 +2006,79 @@ pub(crate) fn cxx_active(
         && only.is_none()
 }
 
+/// Whether tree's `holder` is a valid user other than the build `owner`
+/// (cmd.tree.free.v1). Tree's `error` is for a person and proves nothing.
+fn other_user(holder: &Value, owner: &str) -> bool {
+    let id = |kind: &str| holder[kind].as_str().unwrap_or_default();
+    let only = |parts: &[&str]| {
+        ["seat", "turn", "build", "run"]
+            .iter()
+            .all(|part| parts.contains(part) || holder[*part].is_null())
+    };
+    let is_build = |id| crate::build::check_build_id(id).is_ok();
+    match holder["kind"].as_str() {
+        Some("build") => only(&["build"]) && is_build(id("build")) && id("build") != owner,
+        // A test run's id has the form of a build's.
+        Some("run") => only(&["run"]) && is_build(id("run")),
+        Some("turn") => {
+            only(&["seat", "turn"])
+                && is_turn_id(id("turn"))
+                && serde_json::from_value::<hgl_ai_kit::hub::Seat>(holder["seat"].clone()).is_ok()
+        }
+        _ => false,
+    }
+}
+
+/// `YYYYMMDDTHHMMSSZ-` and 1 to 143 letters, digits, `_` or `-`.
+fn is_turn_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    (18..=160).contains(&b.len())
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 => *c == b'T',
+            15 => *c == b'Z',
+            16 => *c == b'-',
+            0..=14 => c.is_ascii_digit(),
+            _ => c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'),
+        })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::cxx_active;
+    use super::{cxx_active, other_user};
+    use serde_json::{Value, json};
+
+    #[test]
+    fn only_a_valid_other_holder_proves_that_a_build_has_no_tree() {
+        const OWNER: &str = "20261219-090500-ab12cd";
+        const OTHER: &str = "20261219-085000-4c2a19";
+        const TURN: &str = "20261219T090000Z-host-a-impl-demo-12-1-1";
+        let seat = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+        for holder in [
+            json!({"kind":"build","build":OTHER}),
+            json!({"kind":"build","build":OTHER,"run":null}),
+            json!({"kind":"run","run":OTHER}),
+            json!({"kind":"turn","seat":seat,"turn":TURN}),
+        ] {
+            assert!(other_user(&holder, OWNER), "{holder}");
+        }
+        for holder in [
+            Value::Null,
+            json!("build"),
+            json!({}),
+            json!({"kind":"build"}),
+            json!({"kind":"build","build":OWNER}),
+            json!({"kind":"build","build":"x"}),
+            json!({"kind":"build","build":OTHER,"run":OTHER}),
+            json!({"kind":"run","build":OTHER}),
+            json!({"kind":"turn","turn":TURN}),
+            json!({"kind":"turn","seat":{"kind":"worker"},"turn":TURN}),
+            json!({"kind":"turn","seat":seat,"turn":OTHER}),
+            json!({"kind":"turn","seat":seat,"turn":"20261219T090000Z-"}),
+            json!({"kind":"person","build":OTHER}),
+        ] {
+            assert!(!other_user(&holder, OWNER), "{holder}");
+        }
+    }
 
     #[test]
     fn only_unmodified_active_recipe_builds_can_publish_cxx_candidates() {
