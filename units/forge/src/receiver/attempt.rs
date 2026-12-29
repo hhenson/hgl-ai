@@ -186,9 +186,7 @@ pub struct Source {
     pub facts: String,
 }
 
-fn read_moved<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error> {
+fn read_moved<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
     static UTC_SECOND: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
             r"^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z$",
