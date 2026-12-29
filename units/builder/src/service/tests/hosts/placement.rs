@@ -103,7 +103,10 @@ async fn worker_affinity_requires_a_builder_that_can_serve_the_recipe() {
         ("tree", "host-b=demo=12=debug"),
     ] {
         ask.body[key] = value.into();
-        assert!(linux.worker.route(h, &ask).await.unwrap().is_none(), "{key}");
+        assert!(
+            linux.worker.route(h, &ask).await.unwrap().is_none(),
+            "{key}"
+        );
         ask.body.as_object_mut().unwrap().remove(key);
     }
 }
