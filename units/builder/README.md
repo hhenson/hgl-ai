@@ -352,6 +352,11 @@ builder never received, so it fences all checkouts on that host until
 the command is verified gone and the record settled (see [Past a stall](#past-a-stall))
 or the host restarts.
 
+An interrupted read-only `tree list` record stays until `build override settle` or a host
+restart and blocks no checkout or other cleanup.
+Automatic settlement is left out here because neither the recorded slice nor a walk through
+`/proc` proves that the listing's session is empty.
+
 A restart applies the same rule to the records of the former builder. It
 stops each cap that still runs and, on Linux, all that it finds of the
 command. A checkout is free again once cap has reported its result
