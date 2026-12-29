@@ -1102,6 +1102,35 @@ fn statuses(s: &Summary) -> Vec<StepStatus> {
 }
 
 #[test]
+fn a_retry_restores_workspace_outputs_across_an_unaudited_barrier() {
+    for (producer_safe, consumer_safe, retain) in [
+        (true, false, false),
+        (false, true, false),
+        (true, true, true),
+    ] {
+        let mut build = Build::new(&[("producer", &[]), ("consumer", &[])]);
+        build.recipe.steps[0].parallel_safe = producer_safe;
+        build.recipe.steps[1].parallel_safe = consumer_safe;
+        build.opts.prior_passes =
+            vec![crate::build::StepSummary::new("producer", StepStatus::Pass)];
+        let producer_ran = std::sync::atomic::AtomicBool::new(false);
+        let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            if step.name == "producer" {
+                producer_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            } else {
+                assert_eq!(
+                    producer_ran.load(std::sync::atomic::Ordering::SeqCst),
+                    !retain
+                );
+            }
+            pass()
+        });
+        let summary = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+        assert_eq!(statuses(&summary), [StepStatus::Pass; 2]);
+    }
+}
+
+#[test]
 fn retry_republishes_the_running_step_with_one_attempt_budget() {
     fn check<const WIDTH: usize>() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -2853,6 +2882,41 @@ fn pooled_gate_failure_stops_siblings_and_skips_pending_even_with_keep_going() {
     assert!(summary.steps[1].first_attempt.is_some());
     assert_eq!(summary.steps[2].reason.as_deref(), Some("earlier failure"));
     assert_eq!(summary.status, BuildStatus::Fail);
+}
+
+#[test]
+fn pooled_memory_failure_marks_the_sibling_it_stops() {
+    let host = super::admission::Host::new(2 << 30, 32, true);
+    let mut build = pooled_build(&host, &[("busy", 1, None), ("failure", 1, Some("b"))]);
+    build.opts.keep_going = false;
+    let started = Gate::new();
+    let exec = Script(|step: &StepSpec, _: &Path, cancel: &Cancel| {
+        if step.name == "busy" {
+            let stop = Gate::new();
+            let tx = stop.tx.clone();
+            let _hook = cancel.hook(move || tx.send(()).unwrap());
+            started.open();
+            stop.wait();
+            StepRun {
+                stopped: true,
+                ..Default::default()
+            }
+        } else {
+            started.wait();
+            StepRun {
+                exit: Some(137),
+                limit: Some("memory"),
+                ..Default::default()
+            }
+        }
+    });
+    let summary = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(statuses(&summary), [StepStatus::Stopped, StepStatus::Fail]);
+    assert_eq!(summary.steps[1].limit.as_deref(), Some("memory"));
+    assert_eq!(
+        summary.steps[0].reason.as_deref(),
+        Some(crate::build::FAIL_FAST_STOP)
+    );
 }
 
 #[test]

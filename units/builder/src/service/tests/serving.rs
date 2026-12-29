@@ -330,24 +330,29 @@ sha256='0bc8e7d2f7f23a9c31d824955d51e6b61eb4ffbe32ae2615696769d87c3a07a2'
 name='lint'
 run='cargo clippy --message-format=json'
 parser='cargo'
+parallel_safe=true
 [[step]]
 name='runtime-plain'
 run='cmake --build cpp-plain'
 env={CXX='g++-15'}
 cxx_cache={source='ccache-linux', mode='plain'}
 parser='gcc'
+parallel_safe=true
 [[step]]
 name='runtime-plain-test'
 run='ctest --test-dir cpp-plain'
 needs=['step:runtime-plain']
 parser='ctest'
+parallel_safe=true
 [[step]]
 name='compile'
 run='true'
+parallel_safe=true
 [[step]]
 name='check'
 run='true'
 needs=['step:compile']
+parallel_safe=true
 ",
     )
     .await;

@@ -1458,8 +1458,10 @@ async fn windows_host(h: &dyn Hub, cmd: &str, body: &Value) -> Option<String> {
         _ if in_turn(h) => None,
         "run" => named(body),
         "log" | "artifact" => {
-            let key = format!("doc.builder.build.{}", body["id"].as_str()?);
-            named(&h.doc_get(&key).await.ok()??.value)
+            let owner = crate::service::saved_work(h, body["id"].as_str()?)
+                .await
+                .ok()?;
+            named(&owner.value)
         }
         _ => None,
     }
@@ -1539,6 +1541,36 @@ mod tests {
     }
 
     const BUILT: &str = "20261218-160000-7a6b5c";
+
+    #[tokio::test]
+    async fn windows_reads_address_the_builder_that_did_the_work() {
+        let (hub, _) = hub();
+        let builder = hub.connect("builder.host-a");
+        let op = hub.connect("operator");
+        let alias = "20261218-160001-7a6b5d";
+        for (id, row) in [
+            (
+                BUILT,
+                json!({"id":BUILT,"platform":"windows","host":"win-a"}),
+            ),
+            (
+                alias,
+                json!({
+                    "id":alias,"platform":"windows","host":"win-b",
+                    "reused":{"from":BUILT,"host":"win-a","how":"pass"}
+                }),
+            ),
+        ] {
+            builder
+                .doc_create(&format!("doc.builder.build.{id}"), row)
+                .await
+                .unwrap();
+        }
+        for cmd in ["log", "artifact"] {
+            let host = windows_host(&op, cmd, &json!({"id":alias})).await;
+            assert_eq!(host.as_deref(), Some("win-a"));
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn iterate_cli_requires_steps_selects_manual_and_labels_only_log_text() {
