@@ -147,7 +147,7 @@ impl Trees {
         if with_parents {
             walk.push("--parents".into());
         }
-        walk.extend(args(&[tip, "--"]));
+        walk.extend([tip.to_owned(), "--".into()]);
         let found = self.git.read(&self.checkout, walk, |history| {
             let mut line = String::new();
             let mut found = false;
