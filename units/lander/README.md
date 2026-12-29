@@ -1524,6 +1524,30 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   copy of the fixed envelope (apart from its ID) and body keeps the first
   place too. Revocation excludes that original before Git checks. A missing
   stage or sign-off reports the excluded sender and place.
+  Before dispatching train work, publish `under_way` for every member of the
+  pinned gate in `doc.lander.queue.v1`. Waiting entries outside the gate stay
+  free to follow main. Admission and release advance each affected entry's
+  revision so an earlier drop cannot match. The private queue still records
+  one push owner.
+  An idle merge of main has a projected Ready and no author turn (#6816).
+  For each such gap, check both parents, reachability of the second on
+  published main and equality with Git's clean merge tree. Keep the original
+  writers. A review can follow successive pushes only where the stage accepts
+  `merge`. Check every step for disjoint changes and compare the complete PR
+  diff by path, mode and object ID. Match the receiver's saved visits to
+  the observed heads, including labels and thread counts, and apply both
+  visit cutoffs to clean receipts. Keep at most 32 consecutive visits per
+  pull request, shortening those histories to fit the shared document.
+  A missing source visit rules out carry. A delayed finding on any earlier
+  head still requires a later eligible answer, even when an intermediate
+  head supplies the clean review. A proven carried review or an exact
+  review on the current head can answer that earlier finding. A finding
+  on the current head requires an exact review there.
+  Each stage applies its own `after_findings`
+  rule. Apply the designer's read cutoff before deciding whether exact
+  reviews suffice. Prove each reviewed main against that head.
+  A changed or unproved diff needs a new review. No
+  signoff, delta review or gate pass follows the receipt to the new head.
   For a review of this head against an earlier main, prove disjointness
   separately for every distinct reviewed main. As in v2, the repository's
   `global_paths` extend `.github/`, `Cargo.toml` and `Cargo.lock`.

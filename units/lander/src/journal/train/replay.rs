@@ -725,3 +725,28 @@ async fn an_earlier_decision_does_not_replace_a_later_one() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn admission_and_release_each_invalidate_the_previous_drop() -> Result<()> {
+    let mut waiting = dispatch(false)?;
+    let gate = waiting.train_gate.take();
+    let record = waiting.attempt.take().unwrap();
+    waiting.queue.settle(&record.ask, false)?;
+    let item = |k: &Kept| {
+        let a = &k.queue.asks()[0];
+        json!({"repo":a.repo,"pr":a.pr,"head":a.head,"id":a.request,"at":a.revision})
+    };
+    let mut admitted = waiting.clone();
+    admitted.replace_gate(gate);
+    admitted.revise_members(&waiting)?;
+    assert!(admitted.queue.withdraw(&item(&waiting)).is_err());
+    let mut released = admitted.clone();
+    released.replace_gate(None);
+    released.revise_members(&admitted)?;
+    assert!(released.queue.withdraw(&item(&admitted)).is_err());
+    assert_eq!(
+        released.queue.asks()[0].revision,
+        waiting.queue.asks()[0].revision + 2
+    );
+    Ok(())
+}
