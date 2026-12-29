@@ -28,7 +28,7 @@ pub(crate) struct Cut {
     lose_update: Mutex<Option<String>>,
     pub offline: Mutex<Option<String>>,
     pub empty_read: Notify,
-    pub stop_on_read: Mutex<Option<(String, Arc<Notify>)>>,
+    pub stop_on_hold: Mutex<Option<(String, Arc<Notify>)>>,
     denied_watches: Mutex<Option<String>>,
     pub watch_denied: Notify,
     unreadable: Mutex<Option<(String, usize)>>,
@@ -63,7 +63,7 @@ impl Cut {
             lose_update: Mutex::default(),
             offline: Mutex::default(),
             empty_read: Notify::new(),
-            stop_on_read: Mutex::default(),
+            stop_on_hold: Mutex::default(),
             denied_watches: Mutex::default(),
             watch_denied: Notify::new(),
             unreadable: Mutex::default(),
@@ -230,14 +230,6 @@ impl Hub for Cut {
             return Err(lost());
         }
         let doc = self.hub.doc_get(name).await?;
-        if let Some((_, stop)) = self
-            .stop_on_read
-            .lock()
-            .unwrap()
-            .take_if(|(key, _)| key == name)
-        {
-            stop.notify_one();
-        }
         if doc.is_none()
             && self
                 .readback
@@ -374,7 +366,16 @@ impl Hub for Cut {
     }
     async fn doc_hold(&self, prefix: &str) -> Result<Held> {
         self.holds.fetch_add(1, Ordering::SeqCst);
-        self.hub.doc_hold(prefix).await
+        let held = self.hub.doc_hold(prefix).await?;
+        if let Some((_, stop)) = self
+            .stop_on_hold
+            .lock()
+            .unwrap()
+            .take_if(|(name, _)| name == prefix)
+        {
+            stop.notify_one();
+        }
+        Ok(held)
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         if self
