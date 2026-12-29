@@ -119,6 +119,12 @@ fn complete(kind: &str, d: &Value) -> bool {
         && d.get("for").is_none()
         && d.get("tests").is_none_or(|tests| tests["failed"] == 0)
         && d["recipe_rev"].as_u64().is_some_and(|n| n > 0)
+        // Check each statement and producer, even if reuse dropped the marker.
+        && ["steps", "test_plan"]
+            .iter()
+            .filter_map(|key| d[*key].as_array())
+            .flatten()
+            .all(|row| row.get("left_for").is_none())
         && d["steps"].as_array().is_some_and(|rows| {
             (rows.iter().any(|r| r["status"] == "pass")
                 || (planned && repository::may_be_empty(kind, d)))

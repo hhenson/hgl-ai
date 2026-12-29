@@ -1,6 +1,7 @@
 //! The unit `repository`: what its plan may leave out, and what still holds.
 use super::*;
 use crate::{
+    builds::repository::plan_agrees,
     landing::Staged,
     plan::{self, State},
     queue::LandAsk,
@@ -166,6 +167,45 @@ async fn work_without_a_plan_proves_a_gate_only_with_every_step() {
     let mut g = Gate::whole();
     g.runs("full", json!(false));
     g.refused("`full` of the tests").await;
+}
+
+#[tokio::test]
+async fn same_tree_ready_work_left_for_the_train_cannot_prove_a_gate() {
+    let plan = json!([{"name":"unit"}, by_on("sdk")]);
+    Gate::planned(plan.clone()).pass().await.unwrap();
+    for (kind, key, index) in [
+        (BUILD, "steps", 2),
+        (BUILD, "test_plan", 1),
+        (RUN, "steps", 1),
+        (RUN, "test_plan", 1),
+    ] {
+        let mut g = Gate::planned(plan.clone());
+        let ready = if kind == BUILD {
+            &mut g.maker
+        } else {
+            &mut g.tested
+        };
+        if key == "steps" {
+            ready[key][index]["trigger_skip"] = json!("trigger-mismatch");
+        }
+        ready[key][index]["left_for"] = json!("train");
+        g.refused(&format!("incomplete or replaced {kind}")).await;
+    }
+
+    let mut g = Gate::planned(json!([{"name":"unit"}, {"name":"sdk"}]));
+    g.direct();
+    g.pass().await.unwrap();
+}
+
+#[test]
+fn a_run_and_its_plan_agree_on_work_left_for_the_train() {
+    let mut g = Gate::planned(json!([{"name":"unit"}, by_on("sdk")]));
+    g.tested.as_object_mut().unwrap().remove("test_plan");
+    plan_agrees(&g.tested, &g.maker).unwrap();
+    g.maker["test_plan"][1]["left_for"] = json!("train");
+    assert!(plan_agrees(&g.tested, &g.maker).is_err());
+    g.tested["steps"][1]["left_for"] = json!("train");
+    plan_agrees(&g.tested, &g.maker).unwrap();
 }
 
 #[tokio::test]
