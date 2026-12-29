@@ -64,6 +64,9 @@ const LATE: &str = "late: received after its until";
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Routing {
     review: Option<Order>,
+    // The last sent review displaced from the routing slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_review: Option<Box<Order>>,
     signoff: Option<Order>,
     // What this visit's author has to correct, or why nobody was told yet.
     // While it stands no review or landing goes out for the same head.
@@ -275,7 +278,13 @@ impl Routing {
         // The review of a landed change rests on no Ready.
         let review = self.review.as_mut().filter(|_| self.landed.is_none());
         let read = self.read.as_mut().map(|r| r.order_mut());
-        let orders = [review, self.signoff.as_mut(), self.sendback.as_mut(), read];
+        let orders = [
+            review,
+            self.last_review.as_deref_mut(),
+            self.signoff.as_mut(),
+            self.sendback.as_mut(),
+            read,
+        ];
         for order in orders.into_iter().flatten() {
             order.date(hub, task, history, proofs).await?;
         }
@@ -2119,6 +2128,11 @@ impl Handling<'_> {
                         by,
                     }
                 });
+                if reviewing
+                    && let Some(previous) = old.filter(|o| o.sent && o.intent.action == "review")
+                {
+                    j.row.routing.last_review = Some(Box::new(previous));
+                }
                 *j.row.routing.slot(slot) = next.clone();
                 let Some(order) = next else {
                     rev = j.save(hub, Some(rev)).await?;
