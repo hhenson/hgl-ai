@@ -623,6 +623,11 @@ impl Lander {
             // their jobs. Only an unchanged, saved gate keeps its ID.
             next.restart();
         }
+        // A changed plan or restarted search needs a fresh gate even with
+        // the same members. Keep the saved gate intact under a rules pause.
+        if train.live.is_some() && lane.batch.limit() == 0 && gate.is_some() && gate != active {
+            return self.hold_train(lane, asks, lane.batch.held()).await;
+        }
         // The pinned prefix may exceed today's limit only while its membership
         // survives intact. Drain an oversized replacement and form it afresh
         // from the saved order on the next look.
@@ -755,14 +760,20 @@ impl Lander {
             }
         }
         if let Some(batch) = train.live {
-            self.check_train_enabled(&lane.repo, batch)?;
-            let replacing = new_members && gate.is_some() && train.draining.is_none();
-            if replacing || (active.is_none() && recheck.is_some()) {
+            let replacing = gate.is_some() && gate != active && train.draining.is_none();
+            let mut enabled = self.check_train_enabled(&lane.repo, batch);
+            if enabled.is_ok() && (replacing || (active.is_none() && recheck.is_some())) {
                 let host = self.settings.current().figures.batch;
-                ensure!(
-                    Batch::read(self.hub.as_ref(), &lane.repo, host).await == batch,
-                    "train admission changed"
-                );
+                if Batch::read(self.hub.as_ref(), &lane.repo, host).await != batch {
+                    enabled = Err(anyhow::anyhow!("train admission changed"));
+                }
+            }
+            if let Err(e) = enabled {
+                // No gate was saved. Leave the place free for another repository.
+                if active.is_none() {
+                    capacity::release(self.hub.as_ref(), journal, &lane.repo).await?;
+                }
+                return Err(e);
             }
         }
         train.again = train.draining.is_none()

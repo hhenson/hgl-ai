@@ -240,6 +240,68 @@ async fn a_withdrawal_reforms_an_oversized_train_under_the_new_limit() -> Result
 }
 
 #[tokio::test]
+async fn a_pause_preserves_the_gate_when_its_platforms_change() -> Result<()> {
+    let (run, _) = repository(&["src/a"], 1).await?;
+    enable(&run, 2, 1)?;
+    idle(&run).await;
+    let original = saved_gate(&run).await?;
+    let jobs = stated(&run.hub, GATE);
+    assert_eq!(jobs.len(), 2);
+    batch_rules(&run, json!({"demo":0})).await?;
+    let rows = "tiers.2.review_receipt=false\n[github.gate.demo.units.repository]\nverdicts=['linux-x86_64']\n";
+    Fleet::rows(run.fleet.dir.path(), rows)?;
+    for job in &jobs {
+        ends(&run, job).await?;
+    }
+    idle(&run).await;
+    assert_eq!(saved_gate(&run).await?, original);
+    assert_eq!(gates(&run.hub).len(), 2);
+    let status = told(&run.hub, 34).pop().unwrap();
+    assert!(row(&status, 5).1.contains("lander.batch is 0"));
+
+    batch_rules(&run, json!({"demo":1})).await?;
+    idle(&run).await;
+    assert_eq!(
+        saved_gate(&run).await?["platforms"],
+        json!(["linux-x86_64"])
+    );
+    assert_eq!(gates(&run.hub).len(), 3);
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unreadable_rules_after_reservation_free_the_place_before_retry() -> Result<()> {
+    let (run, _) = repository(&["src/a"], 1).await?;
+    enable(&run, 2, 1)?;
+    let lander = run.fleet.hub("lander");
+    lander.doc_create(ROSTER, json!([])).await?;
+    {
+        let mut round = pin!(idle(&run));
+        let reserved = held_at(&run.hub, round.as_mut(), &format!("wrote:{ROSTER}"), |_| {
+            true
+        })
+        .await;
+        assert_eq!(
+            lander.doc_get(ROSTER).await?.unwrap().value,
+            json!(["demo"])
+        );
+        batch_rules(&run, json!({"demo":65})).await?;
+        reserved.open();
+        round.await;
+    }
+    assert_eq!(lander.doc_get(ROSTER).await?.unwrap().value, json!([]));
+    assert!(saved_gate(&run).await?.is_null());
+    assert!(gates(&run.hub).is_empty());
+
+    idle(&run).await;
+    assert_eq!(lander.doc_get(ROSTER).await?.unwrap().value, json!([]));
+    assert!(gates(&run.hub).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn unreadable_rules_preserve_the_saved_gate_until_the_next_look() -> Result<()> {
     let (run, _) = repository(&["src/a", "src/b"], 2).await?;
     enable(&run, 2, 4)?;
