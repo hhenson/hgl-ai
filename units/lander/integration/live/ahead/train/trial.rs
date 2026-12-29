@@ -556,6 +556,7 @@ async fn the_lists_switch_trains_on_and_off_in_the_middle_of_a_run() -> Result<(
     }
     pass(&run, &fresh).await?;
     run.until(|hub| landings(hub).len() == 6).await?;
+    assert_eq!(landings(&run.hub), [34, 35, 36, 37, 38, 39]);
     in_order(&run, &base, &[37, 38, 39]).await?;
     assert_eq!(requests(&run).len(), 14);
     let mut after = pushes(&run).split_off(2);

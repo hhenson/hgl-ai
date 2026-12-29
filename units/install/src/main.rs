@@ -733,6 +733,7 @@ async fn install(args: &[&str]) -> Result<()> {
             return Ok(());
         }
         ["install", "mac-build-check"] => return client::mac_host::build_check(),
+        ["install", "mac-seat-check"] => return client::mac_host::seat_check(),
         ["install", "mac-pairs", "--build"] => {
             let part = mac_pairs::build_part(&client::Host::open()?)?;
             report!("{}", part.trim_end());

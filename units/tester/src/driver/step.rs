@@ -318,6 +318,19 @@ impl StepContext<'_> {
         let resource = |key: &str| key.starts_with("HGL_AI_RESOURCE_");
         env.retain(|(key, _)| !reserved(key) && !resource(key));
         env.extend_from_slice(&paths);
+        #[cfg(unix)]
+        {
+            use crate::lane::reuse::VAR;
+            env.retain(|(k, _)| k != VAR);
+            if self.opts.reuse.is_some()
+                && step
+                    .env
+                    .values()
+                    .any(|v| matches!(v.as_str(), "$HGL_AI_REUSE_DIR" | "${HGL_AI_REUSE_DIR}"))
+            {
+                env.push((VAR.into(), format!("{scratch}/reuse")));
+            }
+        }
         for n in exec.sdk_names() {
             if let Some(p) = exec.sdk(&n) {
                 env.push((sdk_var(&n), p));
@@ -367,7 +380,7 @@ impl StepContext<'_> {
             if matches!(k.as_str(), "HGL_AI_BUILD_COLD" | "HGL_AI_RECORD") {
                 continue;
             }
-            if reserved(k) || resource(k) {
+            if reserved(k) || resource(k) || k == "HGL_AI_REUSE_DIR" {
                 continue;
             }
             if let Some(v) = step_value(v, &env) {
@@ -383,6 +396,8 @@ impl StepContext<'_> {
             .expect("planned steps run here")
             .to_owned();
         Ok(StepSpec {
+            #[cfg(unix)]
+            reuse: None,
             log_budget: crate::exec::launch::PIPED_LOG_BYTES,
             slice: Default::default(),
             limit_slice: self
@@ -452,12 +467,26 @@ impl StepContext<'_> {
         let mut spec = spec;
         spec.env
             .retain(|(k, _)| !k.eq_ignore_ascii_case(test_retry::IDS));
+        #[cfg(unix)]
+        if let Some(store) = &self.opts.reuse
+            && let Some(scratch) = &spec.scratch
+            && spec.env.iter().any(|(k, _)| k == crate::lane::reuse::VAR)
+        {
+            spec.reuse = Some(std::sync::Arc::new(store.view(
+                PathBuf::from(scratch).join("reuse"),
+                std::time::SystemTime::now(),
+            )));
+        }
         let mut done = self.attempts(step, &spec, st, cancel, retrying);
         if done.summary.status == StepStatus::Fail {
             super::failed::tell(self.opts, &self.log(step), &mut done);
         }
         // Without proof that the attempt ended, its workspace is still in use.
         if !done.unreachable {
+            #[cfg(unix)]
+            if let Some(view) = &spec.reuse {
+                view.finish(done.summary.status == StepStatus::Pass, cancel);
+            }
             let needed = Need::Step(step.name.clone());
             let keep = done.summary.status == StepStatus::Pass
                 && self

@@ -226,6 +226,13 @@ mod tests {
     }
 
     #[test]
+    fn reads_git_output_with_the_largest_byte_limit() {
+        let text = "abc";
+        let output = read_bounded(text.as_bytes(), "gate input", usize::MAX).unwrap();
+        assert_eq!(output, text);
+    }
+
+    #[test]
     fn raw_diff_keeps_the_status_and_both_modes_for_the_kit_exception() {
         let hash = "a".repeat(40);
         let raw = |before: &str, after: &str, status: &str| {
