@@ -544,6 +544,24 @@ impl Row {
             for report in &mut self.reports {
                 report.date(hub, saved).await?;
             }
+            // A legacy sequence can predate this EVT even when its creation
+            // time is lost. GONE adds no mark to a saved request's IDs.
+            let mut retries = Vec::new();
+            for last in self.failures.values_mut() {
+                retries.push((last.at, &mut last.at_in));
+            }
+            if let Some(last) = &mut self.refused_commit {
+                retries.push((last.at, &mut last.at_in));
+            }
+            if let Some(spent) = &mut self.spent {
+                retries.push((spent.request.at, &mut spent.request.at_in));
+                retries.push((spent.tried, &mut spent.tried_in));
+            }
+            for (seq, origin) in retries {
+                if seq != 0 && origin.is_none() {
+                    *origin = Origin::left(hub, seq, saved).await?;
+                }
+            }
             self.one_more.date(hub, saved).await?;
             if let Some(step) = &mut self.pending {
                 step.date(hub, saved).await?;

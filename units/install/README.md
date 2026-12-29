@@ -702,10 +702,11 @@ for it, and let deploy roll on from there.
 To add the pinned formatter to a seat set up with this procedure, unpack the
 distribution into `toolchain/` as the seat login. If the services are paired,
 drain them and use the original script's `back` before changing definitions.
-Stop the bootstrap bridge, then use the updated installer to restage the
-bridge and roles launchers. Use the releases last recorded by deploy. Print
-and check a new `install mac-pairs` script, then apply it as root to install
-the updated launchd definitions.
+Empty `queue-bridge` in the seat home. Stop the bootstrap bridge and verify
+that `launchctl print system/org.hgl-ai.v3.bridge` says `not running`. Use the
+updated installer to restage the bridge and roles launchers with the releases
+last recorded by deploy. Print and check a new `install mac-pairs` script,
+then apply it as root to install the updated launchd definitions.
 
 A later stage may name another `reboot`, but sudo then refuses it and a planned restart fails.
 The proof of an automatic roll is #2636. The script has
