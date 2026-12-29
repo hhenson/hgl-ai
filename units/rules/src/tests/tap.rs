@@ -92,6 +92,7 @@ async fn each_row_of_setters_needs_the_tap() {
             "tester",
             example!("tester-figures.json", "tester"),
         ),
+        ("roles", "roles.cargo_build_jobs.host-a", json!(2)),
         (
             "fleet.bridge_hosts",
             "fleet",
@@ -168,6 +169,32 @@ async fn the_controller_does_not_set_powers() {
         refused(&ctx, &controller(m), why).await;
     }
     assert_eq!(current(&ctx).await["powers"], powers());
+}
+
+#[tokio::test]
+async fn roles_figures_need_the_operator_or_the_owners_tap() {
+    let (_, ctx) = fixture();
+    ctx.hub.doc_create(RULES, json!({})).await.unwrap();
+    let before = ok(&ctx, &set("first", "tasks_in_hand", json!(1))).await;
+    let jobs = "roles.cargo_build_jobs.host-a";
+    let threads = "roles.rust_test_threads.host-a";
+    let thread_edit = set("threads", threads, json!(7));
+    needs_tap(&ctx, &untapped(thread_edit.clone())).await;
+    ok(&ctx, &tapped(set("approved-threads", threads, json!(7)))).await;
+    ok(&ctx, &set("jobs", jobs, json!(2))).await;
+    let why = "only the owner and the operator may set roles";
+    for m in [
+        set("change-jobs", jobs, json!(3)),
+        set("clear-jobs", jobs, Value::Null),
+        set("change-threads", threads, json!(8)),
+        set("clear-threads", threads, Value::Null),
+        set("replace", "roles", json!({"cargo_build_jobs":{"host-a":4}})),
+        set("clear", "roles", Value::Null),
+        revert("back", &before["revision"]),
+    ] {
+        needs_tap(&ctx, &untapped(m.clone())).await;
+        refused(&ctx, &controller(m), why).await;
+    }
 }
 
 #[tokio::test]

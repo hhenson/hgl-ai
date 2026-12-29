@@ -311,6 +311,14 @@ fn builder_hosts(doc: &Value, old: &Value) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn roles_host(host: &str) -> Result<()> {
+    ensure!(
+        hub::is_host(host),
+        "a roles figure needs a host name: 1 to 32 of a-z, 0-9 and -, not - first"
+    );
+    Ok(())
+}
+
 /// A unit's name, as `file.unit.v1` has it: `^[a-z][a-z0-9-]{0,31}$`.
 fn is_unit(s: &str) -> bool {
     hub::is_host(s) && s.starts_with(|c: char| c.is_ascii_lowercase())
@@ -439,6 +447,11 @@ pub fn typed(doc: &Value) -> Result<()> {
         schema::accepts("doc.rules.v2", doc),
         "invalid doc.rules.v2 value"
     );
+    for (figure, _) in map(&schema::sections()["roles"]["properties"]) {
+        for (host, _) in map(&doc["roles"][figure]) {
+            roles_host(host)?;
+        }
+    }
     if let Some(v) = doc.get("fleet") {
         let fleet: Fleet = serde_json::from_value(v.clone()).context("invalid fleet")?;
         fleet.validate().map_err(anyhow::Error::msg)?;
