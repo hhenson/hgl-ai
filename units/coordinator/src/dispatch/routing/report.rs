@@ -1,7 +1,7 @@
 //! A bound worker that stands still (#3643): its turn ended with nothing open
 //! and no Ready in hand, a reviewer's with no receipt for its review (#3713),
 //! its turn failed and is not run again (failed.rs), or it says that it is
-//! blocked. The controller is told, with one follow-up if the stop persists.
+//! blocked. The operator is told, with one follow-up if the stop persists.
 //!
 //! What to say is saved in the task's row with the event, under IDs made from
 //! the event's place. A cut one is finished and never made twice.
@@ -44,6 +44,8 @@ pub(in crate::dispatch) struct Report {
     remind_at: Option<Time>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ask: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review_note: Option<String>,
 }
 
 /// The turn in which a worker said that it is blocked.
@@ -452,7 +454,10 @@ impl Report {
         let said: Vec<_> = said
             .into_iter()
             .map(|(k, v)| {
-                let first = v.lines().next().unwrap_or_default();
+                let first = v
+                    .lines()
+                    .find(|line| !line.trim().is_empty())
+                    .unwrap_or_default();
                 (k, single_line(first, tuning.lander_text_bytes))
             })
             .collect();
@@ -497,6 +502,7 @@ impl Report {
             held: None,
             remind_at: None,
             ask: None,
+            review_note: None,
             // Masked above. Its escapes must not be escaped again.
             reason: crate::redact::bound(reason, tuning.escalation_bytes),
             text: fit(title, &[item], tuning.sendback_note_bytes.min(ESCALATION)),
@@ -558,6 +564,24 @@ impl Report {
         told(hub, &self.worker.task, self.place()).await
     }
 
+    async fn stop_stands(&self, hub: &dyn Hub, row: &Row) -> Result<bool> {
+        if let Some(ask) = &self.ask
+            && hub
+                .doc_get(&format!("doc.owner.thread.{ask}"))
+                .await?
+                .is_some_and(|doc| !crate::question::is_open(&doc.value))
+        {
+            return Ok(false);
+        }
+        if !crate::worker::review(&self.worker.role) {
+            return Ok(true);
+        }
+        let Some(order) = row.requests_of(&self.worker).next() else {
+            return Ok(false);
+        };
+        Ok(self.review_note.as_ref() == Some(&order.note_id()) && !row.answered(hub, order).await?)
+    }
+
     fn about(&self) -> About {
         About {
             repo: Some(self.worker.task.repo.clone()),
@@ -567,7 +591,7 @@ impl Report {
         }
     }
 
-    fn decision(&self) -> Draft {
+    fn decision(&self, reminder: bool) -> Draft {
         if self.rule == COMMIT_REFUSED {
             // The task waits for a change of the files, not for a person's word.
             let body = json!({"trigger":self.trigger,"rule":self.rule,"action":"park",
@@ -579,15 +603,25 @@ impl Report {
                 .about(self.about());
         }
         let to = match &self.to {
-            Some(Seat::Control { name }) => Some(name),
+            Some(Seat::Control { name }) if !reminder => Some(name),
             _ => None,
         };
-        let body = json!({"trigger":self.trigger,"rule":self.rule,"action":"escalate","to":to,
-            "reason":self.reason,"candidates":[],
-            "state":if to.is_some() || self.owner {"applied"} else {"not-acted"}});
+        let id = self.id();
+        let (id, rule, reason) = if reminder {
+            (
+                format!("reminder-{id}"),
+                "worker-stop-reminder",
+                format!("Still waiting after a day. {}", self.reason),
+            )
+        } else {
+            (id, self.rule.as_str(), self.reason.clone())
+        };
+        let body = json!({"trigger":self.trigger,"rule":rule,"action":"escalate","to":to,
+            "reason":reason,"candidates":[],
+            "state":if to.is_some() || self.owner || self.follows_up() {"applied"} else {"not-acted"}});
         Draft::new("evt.coordinator.decision", body)
             .v(2)
-            .id(self.id())
+            .id(id)
             .about(self.about())
     }
 }
@@ -626,9 +660,15 @@ impl Handling<'_> {
         let started = m.body["phase"] == "started";
         if started {
             row.judge_held(m, at, served, &tuning);
-            // It goes on, so a note that is still kept back says nothing new.
+            // A round end alone does not resume the stopped work.
+            let resumes = m.body["notes"]
+                .as_array()
+                .is_some_and(|notes| !notes.is_empty());
             row.reports.retain(|r| {
-                !r.decided || r.place().newer(&at) || json!(r.worker.seat()) != m.body["seat"]
+                !r.decided
+                    || r.place().newer(&at)
+                    || json!(r.worker.seat()) != m.body["seat"]
+                    || (r.awaiting_reminder() && !resumes)
             });
             row.drop_unserved_escalations(hub, at, &m.body["seat"])
                 .await?;
@@ -769,9 +809,20 @@ impl Handling<'_> {
                 }
             }
         };
+        let review_note = if crate::worker::review(&worker.role) {
+            let order = if matches!(halt, Halt::Blocked) {
+                row.requests_of(&worker).next()
+            } else {
+                row.owed_review(hub, &worker, &m.body["notes"]).await?
+            };
+            order.map(Order::note_id)
+        } else {
+            None
+        };
         let halted = Halted::read((m, at), worker, halt, &doc);
         row.reports.push(Report {
             held,
+            review_note,
             ask: m.env.about.as_ref().and_then(|a| a.ask.clone()),
             ..Report::new(halted, decides, &tuning)
         });
@@ -821,46 +872,38 @@ impl Handling<'_> {
                 at += 1;
                 continue;
             }
+            if reminder {
+                if !over && report.stop_stands(hub, &j.row).await? {
+                    let decision = report.decision(true);
+                    if published(hub, &decision, None).await?.is_none() {
+                        hub.publish(decision).await?;
+                    }
+                }
+                j.row.reports.remove(at);
+                *rev = j.save(hub, Some(*rev)).await?;
+                continue;
+            }
             if !report.decided {
-                let decision = report.decision();
+                let decision = report.decision(false);
                 if !over && published(hub, &decision, None).await?.is_none() {
                     hub.publish(decision).await?;
                 }
             }
-            let answered = if reminder && let Some(ask) = &report.ask {
-                hub.doc_get(&format!("doc.owner.thread.{ask}"))
-                    .await?
-                    .is_some_and(|doc| !crate::question::is_open(&doc.value))
-            } else {
-                false
-            };
-            let mut follow_up = false;
-            let to = report.to.as_ref().filter(|_| !over && !answered);
+            let to = report.to.as_ref().filter(|_| !over);
             if let Some(to) = to
                 && control(&rules(hub).await?, "controller").as_ref() == Some(to)
             {
-                let text = if reminder {
-                    format!("[coord] Still waiting after a day.\n\n{}", report.text)
-                } else {
-                    report.text.clone()
-                };
-                let body = json!({"text":crate::redact::bound(text, ESCALATION)});
+                let body = json!({"text":report.text});
                 match self.notes.escalation(body) {
                     Some(note) => {
                         let id = report.id();
-                        let note_id = if reminder {
-                            format!("note-reminder-{id}")
-                        } else {
-                            format!("note-{id}")
-                        };
-                        let note = note.id(note_id).about(About {
+                        let note = note.id(format!("note-{id}")).about(About {
                             step: Some(id),
                             ..report.about()
                         });
                         if published(hub, &note, Some(to)).await?.is_none() {
                             self.notes.send(hub, to, note).await?;
                         }
-                        follow_up = !reminder && report.follows_up();
                     }
                     None if report.decided => {
                         at += 1;
@@ -874,7 +917,7 @@ impl Handling<'_> {
                     }
                 }
             }
-            if follow_up {
+            if !over && report.follows_up() {
                 let report = &mut j.row.reports[at];
                 report.decided = true;
                 report.remind_at = Some(hub.clock().now() + chrono::Duration::days(1));

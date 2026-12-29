@@ -185,6 +185,13 @@ async fn each_escalation_of_a_reviewer_repeats_its_request_once() {
         let why = refused(&service(), &ctx, &again("ask-2", &said.env.id)).await;
         assert!(why.contains("the owner decides"), "{why}");
         assert_eq!(asks(&p).len(), 2);
+        p.clock.advance(chrono::Duration::days(1));
+        let tick = follow_up_tick(&p, "owner-reminder");
+        play(&ctx, &tick).await;
+        let reminders = reminders(&p);
+        assert_eq!(reminders.len(), 1, "{how}");
+        assert!(reason(&reminders[0]).contains("the owner decides"));
+        assert_eq!(all(&p, "note.escalate").len(), 1, "{how}");
         assert!(answering.findings().is_empty());
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }

@@ -407,8 +407,8 @@ async fn a_review_that_is_refused_or_hits_the_same_limit_twice_stops() {
         assert!(answering.findings().is_empty());
     }
 
-    // A different limit retries. The second memory limit stops.
-    {
+    // A different limit retries. The second occurrence of either limit stops.
+    for last in ["time", "memory"] {
         let (p, unit, ctx, first) = under_review().await;
         let answering = p.answer_requests(&unit).await;
         let limit = |id: &str, ask: &Message, kind: &str| {
@@ -422,7 +422,7 @@ async fn a_review_that_is_refused_or_hits_the_same_limit_twice_stops() {
         play(&ctx, &limit("lim-2", &second, "memory")).await;
         assert_eq!((asks(&p).len(), told(&p).len()), (3, 0));
         let third = asks(&p).pop().unwrap();
-        play(&ctx, &limit("lim-3", &third, "memory")).await;
+        play(&ctx, &limit("lim-3", &third, last)).await;
         assert_eq!((asks(&p).len(), told(&p).len()), (3, 1));
         let said = told(&p).remove(0);
         assert!(
@@ -431,7 +431,7 @@ async fn a_review_that_is_refused_or_hits_the_same_limit_twice_stops() {
             reason(&said)
         );
         assert!(answering.findings().is_empty());
-        super::report::check_follow_up(&p, &ctx, "it is not run again").await;
+        check_follow_up(&p, &ctx, "it is not run again").await;
     }
 
     // A structured limit ending and a free-text error `"limit:time"` do not collide.

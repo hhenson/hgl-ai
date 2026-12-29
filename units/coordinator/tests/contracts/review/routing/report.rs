@@ -46,7 +46,8 @@ fn blocked_with(
         m.env.seat = None;
         m.env.seat_parts = Some(serde_json::from_value::<Seat>(seat).unwrap().into());
     }
-    m.body["text"] = json!("[claude] Blocked: demo#12 waits on demo#41.\ntoken=sekrit-0123456789");
+    m.body["text"] =
+        json!("[claude] Blocked: demo#12 waits on demo#41. token=sekrit-0123456789\nextra detail");
     edit(&mut m);
     inject(p, &mut m);
     m
@@ -70,29 +71,47 @@ fn told(p: &Player) -> Vec<Message> {
 }
 
 pub(super) async fn check_follow_up(p: &Player, ctx: &Ctx, first_line: &str) {
-    let notes = all(p, "note.escalate");
-    assert_eq!(notes.len(), 1);
-    let original = &notes[0];
-    assert!(original.body["text"].as_str().unwrap().contains(first_line));
+    let decisions = told(p);
+    assert_eq!(decisions.len(), 1);
+    let original = &decisions[0];
+    assert!(reason(original).contains(first_line));
 
-    for (id, seconds, count) in [("before", 86_399, 1), ("due", 1, 2), ("later", 86_400, 2)] {
+    for (id, seconds, count) in [("before", 86_399, 0), ("due", 1, 1), ("later", 86_400, 1)] {
         p.clock.advance(chrono::Duration::seconds(seconds));
         let tick = follow_up_tick(p, id);
         for _ in 0..2 {
             play(ctx, &tick).await;
-            assert_eq!(all(p, "note.escalate").len(), count, "{id}");
+            assert_eq!(reminders(p).len(), count, "{id}");
         }
     }
-    let notes = all(p, "note.escalate");
-    let reminder = notes[1].body["text"].as_str().unwrap();
-    assert!(reminder.contains("Still waiting after a day"));
-    assert!(reminder.contains(first_line), "{reminder}");
-    assert!(!reminder.contains("extra detail"), "{reminder}");
-    assert_eq!(notes[1].env.to, original.env.to);
-    assert_eq!(notes[1].env.about, original.env.about);
+    let reminders = reminders(p);
+    let reminder = &reminders[0];
+    let why = reason(reminder);
+    assert!(why.starts_with("Still waiting after a day"));
+    assert!(why.contains(first_line), "{why}");
+    assert!(!why.contains("extra detail"), "{why}");
+    assert_ne!(reminder.env.id, original.env.id);
+    assert_eq!(reminder.env.about, original.env.about);
+    assert_eq!(reminder.body["trigger"], original.body["trigger"]);
+    assert_eq!(reminder.body["to"], Value::Null);
+    assert_eq!(
+        all(p, "note.escalate").len(),
+        usize::from(original.body["to"].is_string())
+    );
 }
 
-fn follow_up_tick(p: &Player, id: &str) -> Message {
+pub(super) fn reminders(p: &Player) -> Vec<Message> {
+    all(p, "evt.coordinator.decision")
+        .into_iter()
+        .filter(|m| {
+            m.body["rule"] == "worker-stop-reminder"
+                && m.body["action"] == "escalate"
+                && m.body["state"] == "applied"
+        })
+        .collect()
+}
+
+pub(super) fn follow_up_tick(p: &Player, id: &str) -> Message {
     let mut tick = event("scheduler/evt.scheduler.tick.v1.examples/ok/manual", 0);
     tick.env.id = format!("follow-up-{id}");
     tick.env.time = p.clock.now();
@@ -116,7 +135,7 @@ async fn worker_blocks_and_idle_ends_are_reported_again_after_a_day() {
             idle(&p, "idle-stop", |_| ())
         } else {
             blocked_with(&p, "blocked-stop", worker(), |m| {
-                m.body["text"] = json!(format!("{first_line}\nextra detail"));
+                m.body["text"] = json!(format!("\n{first_line}\nextra detail"));
                 if kind == "question" {
                     m.env.about.as_mut().unwrap().ask = Some("q-0123abcd".into());
                 }
@@ -127,6 +146,24 @@ async fn worker_blocks_and_idle_ends_are_reported_again_after_a_day() {
         }
         check_follow_up(&p, &ctx, first_line).await;
     }
+}
+
+#[tokio::test]
+async fn a_round_end_alone_keeps_the_follow_up() {
+    let (p, _, ctx) = coding().await;
+    play(&ctx, &idle(&p, "idle-stop", |_| ())).await;
+    let started = turn(&p, "started", "round-end-alone", |m| {
+        m.body["notes"] = json!([]);
+        m.body["from_turn"] = json!("idle-stop");
+        m.body["can_write"] = json!(false);
+        m.body["family"] = Value::Null;
+        let body = m.body.as_object_mut().unwrap();
+        for key in ["note", "model", "start_head", "end_head"] {
+            body.remove(key);
+        }
+    });
+    play(&ctx, &started).await;
+    check_follow_up(&p, &ctx, "nothing open and no Ready in hand").await;
 }
 
 #[tokio::test]
@@ -145,6 +182,7 @@ async fn a_new_turn_or_task_closure_cancels_the_follow_up() {
         play(&ctx, &follow_up_tick(&p, "recovered")).await;
         assert_eq!(all(&p, "note.escalate").len(), 1);
         assert_eq!(told(&p).len(), 1);
+        assert!(reminders(&p).is_empty());
     }
 }
 
@@ -170,7 +208,7 @@ async fn each_event_gives_one_decision_and_one_note_from_the_live_service() {
     let failure = failed(&p, "failed-1", |m| {
         // Built here, so that the source holds no local path.
         let home = ["/", "home"].concat();
-        m.body["error"] = json!(format!("no session\nat {home}/someone/x"));
+        m.body["error"] = json!(format!("no session at {home}/someone/x\nextra detail"));
         // Of a binding that is no longer in force, so it is not run again.
         m.body["binding"] = json!(9);
     });
@@ -219,10 +257,11 @@ async fn each_event_gives_one_decision_and_one_note_from_the_live_service() {
     assert!(reason(&said[0]).contains("idle-1"));
     assert!(reason(&said[0]).contains("req.builder.run req-3640-7c1e was refused: "));
     assert!(reason(&said[1]).contains("failed-1"));
-    assert!(reason(&said[1]).contains("error: no session"));
+    assert!(reason(&said[1]).contains("error: no session at [redacted]"));
     assert!(reason(&said[1]).contains("ending crashed"));
     assert!(reason(&said[2]).contains("20261218T160000Z-host-a-now"));
     assert!(reason(&said[2]).contains("waits on demo#41"));
+    assert!(reason(&said[2]).contains("[redacted]"));
     assert!(reason(&said[3]).contains("no Ready in hand"));
     let notes = all(&p, "note.escalate");
     assert_eq!(notes.len(), said.len());
@@ -504,6 +543,33 @@ async fn a_reviewer_whose_request_was_answered_or_replaced_gives_nothing() {
     }
 }
 
+#[tokio::test]
+async fn an_answered_or_replaced_review_has_no_follow_up() {
+    for by in ["clean", "findings", "push"] {
+        let (p, unit, ctx, ask) = under_review().await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &reviewer_idle(&p, "review-stop", &ask)).await;
+        assert_eq!(told(&p).len(), 1);
+
+        let mut event = if by == "push" {
+            let mut push = pr(0, "synchronized-with-files", NEXT, Some(12));
+            push.body["push"] = json!(1);
+            push
+        } else {
+            receipt(&ask, 0, NEON, by)
+        };
+        event.env.id = format!("review-resolved-{by}");
+        inject(&p, &mut event);
+        play(&ctx, &event).await;
+        p.clock.advance(chrono::Duration::days(1));
+        play(&ctx, &follow_up_tick(&p, by)).await;
+
+        assert!(reminders(&p).is_empty(), "{by}");
+        assert_eq!(all(&p, "note.escalate").len(), 1, "{by}");
+        assert!(answering.findings().is_empty());
+    }
+}
+
 /// Its sender is revoked, so the request still stands.
 #[tokio::test]
 async fn a_receipt_that_earns_no_credit_is_still_an_answer() {
@@ -742,6 +808,7 @@ async fn a_kept_note_goes_out_once_or_ends_with_the_next_turn() {
             assert_eq!(note.env.to.as_deref(), Some("controller"));
             let text = note.body["text"].as_str().unwrap();
             assert!(text.contains("demo#12") && text.contains("waits on demo#41"));
+            assert!(text.contains("[redacted]"));
             assert!(!text.contains("sekrit"));
             let calls = p.hub.sent_calls();
             assert_eq!(calls.iter().filter(|(_, id)| id == &note.env.id).count(), 1);
@@ -775,10 +842,8 @@ async fn a_kept_note_goes_out_once_or_ends_with_the_next_turn() {
         let said = told(&p);
         assert_eq!(said.len(), 1, "seats {seats}");
         assert_eq!(said[0].body["to"], Value::Null, "seats {seats}");
-        assert_eq!(said[0].body["state"], "not-acted", "seats {seats}");
-        p.clock.advance(chrono::Duration::days(1));
-        play(&ctx, &follow_up_tick(&p, "no-controller")).await;
-        assert_eq!(told(&p).len(), 1, "seats {seats}");
+        assert_eq!(said[0].body["state"], "applied", "seats {seats}");
+        check_follow_up(&p, &ctx, "nothing open and no Ready in hand").await;
         assert!(all(&p, "note.escalate").is_empty(), "seats {seats}");
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }

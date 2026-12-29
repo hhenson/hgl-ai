@@ -1164,7 +1164,7 @@ A reviewer's request stands until a newer request, a Ready at another head, a
 push, a send-back or the task's end replaces it (#3713). The decision names the
 head to review. A reviewer's turn needs no `end_head`.
 
-The reason gives the turn and the first line of each refusal, error or block,
+The reason gives the turn and the first non-blank line of each refusal, error or block,
 masked and cut. `evt.roles.blocked` names no turn, so the bridge's
 record of the worker gives it by the time. A control seat's `blocked` is
 ignored, by the seat's parts. A turn whose `idle` breaks its contract is
@@ -1180,9 +1180,10 @@ IDs come from the event's place. What to say is saved in the task's row with
 the event, and the task's end takes back what is not out. Where the rules name
 one controller seat, each sends one `note.escalate`. One whose note was held
 back before #3677 goes out at the task's next visit unless the task has ended
-or the worker's next turn has started. A stop that still stands gets one
-follow-up at least a day after the note went out. Scheduler ticks check for
-due follow-ups even when the task has no new events.
+or the worker takes up new work. An applied escalation reaches the operator
+even without a controller seat. A stop that still stands gets a separate
+operator escalation after a day, with no additional controller note. Scheduler
+ticks check for due follow-ups even when the task has no new events.
 A failed turn whose request goes out again after a release pass uses
 `turn-failed-retrying`.
 
@@ -1258,11 +1259,12 @@ newer build or test log either.
 The turn that takes in the release pass of a Ready build runs no model: it sends
 the Ready, or fails (#6593). If it fails and no Ready of that head is in hand, the
 implementor's last request goes out again as above. What it says first then has the
-head that passed, since the request alone is the older review. The first one already
-gives the `turn-failed` escalation at once, with the head and the error, and says that
-the request goes out again. The second in a row gives it too, and no note. A clean turn
-does not set the count of these back, as the worker can end clean each time and still
-give no Ready. Only a Ready does.
+head that passed, since the request alone is the older review. The first failure
+gives a `turn-failed-retrying` escalation with the head and the error and says
+that the request goes out again. The second in a row gives a `turn-failed`
+escalation and the request stays stopped. A clean turn does not set the count
+back, as the worker can end clean each time and still give no Ready. Only a
+Ready does.
 
 That a turn owed a Ready is taken from the bridge's notice of its note
 (`evt.bridge.note`), which names the ask only where the reply was matched. A release
