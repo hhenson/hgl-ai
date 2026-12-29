@@ -254,7 +254,7 @@ pub(super) fn plan_agrees(run: &Value, build: &Value) -> Result<()> {
     let same = |row: &Value| {
         let runs = row["selection"].is_null() && row["trigger_skip"].is_null();
         ran.iter().any(|r| {
-            ["name", "selection", "trigger_skip"]
+            ["name", "selection", "trigger_skip", "left_for"]
                 .iter()
                 .all(|k| r[k] == row[k])
                 && r["status"] == if runs { "pass" } else { "skipped" }
