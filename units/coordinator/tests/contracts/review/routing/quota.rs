@@ -672,23 +672,70 @@ fn turn_started(p: &Player) -> Message {
     turn(p, "started", "started-1", |_| ())
 }
 
+/// A pre-upgrade row waiting for an allowance reset after the turn at A:60.
+async fn legacy_request(p: &Player, ctx: &Ctx) -> Message {
+    upgrade(p, 58);
+    let original = author_ran_out(p);
+    assert_eq!(original.place.seq, 60);
+    play(ctx, &original).await;
+    revise(p, "coordinator", "doc.coordinator.pool", |d| {
+        let spent = &mut d["row"]["spent"];
+        spent.as_object_mut().unwrap().remove("tried_in");
+        spent["request"].as_object_mut().unwrap().remove("at_in");
+    })
+    .await;
+    original
+}
+
+#[tokio::test]
+async fn a_legacy_note_sent_in_the_new_evt_cannot_answer_a_later_turn() {
+    use super::super::landing::restored::remake;
+    let (p, unit, ctx) = writing(&["claude-a"]).await;
+    let answering = p.answer_requests(&unit).await;
+    legacy_request(&p, &ctx).await;
+    remake(&p);
+    read_again(&p, &ctx, "claude-a").await;
+    let reset = resets(&p, &ctx).await.remove(0);
+    stopped(&p, &ctx, &reset, "evt.coordinator.decision", 0).await;
+    let note = all(&p, "note.assign").remove(0);
+    assert!(decisions(&p, "assign").is_empty());
+    crate::step::over(&p, &note).await;
+
+    // The worker takes a different note while the decision is still owed.
+    // Fetch the stored event so the handler gets the hub's acceptance time.
+    p.clock.advance(chrono::Duration::seconds(1));
+    upgrade(&p, 58);
+    let next = failed(&p, "quota-2", |m| {
+        on_quota(m, "claude-a");
+        m.body["notes"] = json!([{"kind":"assign","id":"other-assignment"}]);
+    });
+    let next = ctx.hub.fetch(&next.env.id).await.unwrap().unwrap();
+    assert_eq!(next.place.seq, 60);
+    let created = ctx.hub.stream_state("evt.forge.pr").await.unwrap().created;
+    assert!(created <= note.accepted_at().unwrap());
+    assert!(note.accepted_at().unwrap() < next.accepted_at().unwrap());
+    for _ in 0..2 {
+        play(&ctx, &next).await;
+        let steps = decisions(&p, "assign");
+        assert_eq!(steps.len(), 2);
+        assert!(steps[0].place.seq > next.place.seq);
+        assert_eq!(steps[0].body["trigger"], next.place.seq);
+        assert_eq!(steps[1].body["trigger"], next.place.seq);
+        assert_eq!(steps[0].body["note"]["id"], note.env.id);
+        assert_ne!(steps[0].env.id, steps[1].env.id);
+        assert_ne!(steps[1].body["note"]["id"], note.env.id);
+        assert_eq!(all(&p, "note.assign").len(), 2);
+    }
+    assert!(answering.findings().is_empty());
+}
+
 #[tokio::test]
 async fn a_legacy_note_can_finish_in_another_evt_without_claiming_its_next_turn() {
     use super::super::landing::restored::remake;
     for (remade, started) in [(false, false), (true, true), (true, false)] {
         let (p, unit, ctx) = writing(&["claude-a"]).await;
         let answering = p.answer_requests(&unit).await;
-        upgrade(&p, 58);
-        let original = author_ran_out(&p);
-        assert_eq!(original.place.seq, 60);
-        play(&ctx, &original).await;
-        // The earlier version saved the request without an EVT mark.
-        revise(&p, "coordinator", "doc.coordinator.pool", |d| {
-            let spent = &mut d["row"]["spent"];
-            spent.as_object_mut().unwrap().remove("tried_in");
-            spent["request"].as_object_mut().unwrap().remove("at_in");
-        })
-        .await;
+        let original = legacy_request(&p, &ctx).await;
         read_again(&p, &ctx, "claude-a").await;
         let reset = resets(&p, &ctx).await.remove(0);
         stopped(&p, &ctx, &reset, "evt.coordinator.decision", 0).await;
@@ -725,6 +772,9 @@ async fn a_legacy_note_can_finish_in_another_evt_without_claiming_its_next_turn(
             // A genuine redelivery in A still finds the unmarked decision.
             play(&ctx, &reset).await;
             play(&ctx, &original).await;
+            let stored = ctx.hub.fetch(&original.env.id).await.unwrap().unwrap();
+            assert_eq!(stored.accepted_at(), note.accepted_at());
+            play(&ctx, &stored).await;
         }
         let steps = decisions(&p, "assign");
         let expected = if remade { 2 } else { 1 };

@@ -202,7 +202,11 @@ async fn build_documents() {
 fn recipe() {
     let e = examples::Examples::new();
     let mut c = Contracts::open(&e.roots()).unwrap();
-    for id in ["file.tester.tests.v1", "file.tester.tests.v2"] {
+    for id in [
+        "file.tester.tests.v1",
+        "file.tester.tests.v2",
+        "file.tester.tests.v3",
+    ] {
         let (ok, bad) = c.examples(id).unwrap();
         for (examples, good) in [(ok, true), (bad, false)] {
             for ex in examples {

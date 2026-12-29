@@ -533,6 +533,24 @@ refusal names it too. For a run that waits for another one that is the other's.
   latest of these changes nothing, also when `unskip` gives it late (hgl-ai#4642).
 - `override skip MESSAGE` sets aside a message that the tester cannot get past.
 
+## Reading a build resource
+
+On Linux and macOS a test step can ask for a directory from the build under test.
+
+```toml
+needs = ["resource:support_lib/plain"]
+env = { SUPPORT_DIR = "${HGL_AI_RESOURCE_SUPPORT_LIB}" }
+```
+
+Omit `/plain` when the build lists only one mode for that name. The tester
+checks the tar's SHA-256 and gives the step read access to the extracted
+directory. Archives may contain directories and regular files. Runs can
+share a directory while their input key and archive digest agree.
+
+If the tester cannot supply the directory, the step still runs. Both variables
+above stay unset. The step log gives the reason. The step's `resources` in the
+run record lists each resource with its key when taken or its reason when missing.
+
 ## Retrying failed programs in a packed step
 
 A packed runner can set `env = { HGL_AI_RETRY_PROGRAMS = "1" }` on its

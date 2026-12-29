@@ -1010,7 +1010,9 @@ impl Resent {
             return Ok(note.env.sender == hub.identity()
                 && note.env.recipient() == Some(task.worker("impl").seat())
                 && note.env.about.as_ref().and_then(|a| a.step.as_ref()) == Some(&route.env.id)
-                && note.accepted_at().is_some_and(|at| origin.since(at)));
+                && note
+                    .accepted_at()
+                    .is_some_and(|at| origin.can_answer_at(at)));
         }
         // NOTES may have expired while the decision is still retained.
         Ok(true)
