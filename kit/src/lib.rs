@@ -22,6 +22,7 @@ pub mod hub;
 pub mod lease;
 pub mod log;
 pub mod powershell;
+pub mod ready;
 pub mod redact;
 pub mod service;
 pub mod settings;
