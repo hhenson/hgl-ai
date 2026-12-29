@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 mod aside;
+pub(crate) mod follow;
 mod format;
 
 use crate::pin::Want;
@@ -66,6 +67,9 @@ const SAFE: [&str; 6] = [
 /// `work.json`: what the bridge knows about the tree's commits and pushes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkRecord {
+    /// Only another fenced follow can retry this push. It is never owed by a turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) follow: Option<follow::Attempt>,
     /// Original writer and starting head, durable before launch through push.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<(String, String)>,
@@ -318,6 +322,8 @@ pub(crate) enum Merged {
 /// What a merge of main is for. It decides which one stays in the checkout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MergeFor {
+    /// The caller reads the index and undoes the merge under the same lock.
+    Follow,
     /// A conflict that was sent back: the worker settles what it leaves.
     SentBack,
     /// The start of any other turn. The same, but not where it bares ignored local files.
@@ -2722,6 +2728,18 @@ impl Trees {
             let why = out.stderr.lines().find(|l| !l.trim().is_empty());
             Merged::No(self.diagnostic(why.unwrap_or("git merge failed")))
         } else {
+            if purpose == MergeFor::Follow {
+                // The caller needs exact unmerged names, including submodules,
+                // before cleanup. No model will see the conflict markers.
+                if !out.ok && (out.code != Some(1) || !self.has_unmerged(src)?) {
+                    return Err(TreeError::Git {
+                        args: "merge".into(),
+                        code: out.code,
+                        stderr: self.diagnostic(&out.stderr),
+                    });
+                }
+                return Ok(Merged::Yes);
+            }
             let conflicts = self.conflicts(src)?;
             if purpose == MergeFor::Ready && !conflicts.is_empty() {
                 let mut named = Named::default();

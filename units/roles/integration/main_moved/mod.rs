@@ -1183,3 +1183,41 @@ fn an_oversized_blob_does_not_hide_loss_in_the_next_file() {
     let asked = f.turn(&again);
     assert_ready_remark(&f, &asked, r#"a-large\" skipped: Git output exceeds"#);
 }
+
+#[test]
+fn follow_recovers_on_either_side_of_push_without_a_turn_or_ready() {
+    for crash in [NOT_DONE, DONE] {
+        let f = Fixture::new();
+        f.shared(&[("common", "base\n")]);
+        f.commit_files(&[("ours", "topic\n")]);
+        f.at(&["push", "-q", "origin", "q12-fix"]);
+        let head = f.head();
+        let main = f.land(&[("theirs", "main\n")]);
+        let request = json!({"repo":"demo","issue":12,"pr":15,"head":head,
+            "main":main,"offer_revision":13});
+        let rows = json!([{"host":"host-a","task":{"repo":"demo","issue":12},
+            "key":"host-a=demo=12","kind":"task","branch":"q12-fix"}]);
+        fs::write(f.root.join("list-answer"), rows.to_string()).unwrap();
+        let mut made = contract("tree/cmd.tree.make.v1.examples/ok/implement.json")["result"].clone();
+        made["reused"] = json!(true);
+        made["file"]["start"] = json!(head);
+        fs::write(f.root.join("detached"), made.to_string()).unwrap();
+        f.git_at("push", 1, crash);
+        let run = || f.role_command("follow", &request).output().unwrap();
+        assert!(!run().status.success());
+        let output = run();
+        assert!(output.status.success(), "{output:?}");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let remote = f.git.run(&f.forge, ["rev-parse", "q12-fix"]).unwrap();
+        assert_eq!(result, json!({"outcome":"pushed","head":remote.trim()}));
+        assert_eq!(
+            fs::read_to_string(f.root.join("hits")).unwrap().lines().count(),
+            if crash == DONE { 1 } else { 2 }
+        );
+        assert!(f.run.runs().is_empty() && f.cap.runs().is_empty());
+        assert_eq!(f.free.runs().len(), 1);
+        assert_eq!(f.at(&["status", "--porcelain"]), "");
+        let work = read(f.root.join("work/demo-12/work.json"));
+        assert!(work["active"].is_null() && work["ready"].is_null() && work["pending"].is_null());
+    }
+}

@@ -3043,3 +3043,77 @@ fn a_journaled_commit_retry_stops_if_a_retained_conflict_original_changed() {
         );
     });
 }
+
+#[cfg(feature = "integration")]
+fn follow_offer(e: &Env, main: &str) -> follow::Offer {
+    follow::Offer::parse(&json!({"repo":"demo","issue":7,"pr":8,"offer_revision":31,
+        "head":e.head(),"main":main})).unwrap()
+}
+
+#[cfg(feature = "integration")]
+#[test]
+fn follow_cleans_conflicts_and_names_only_changes_to_the_conflicting_path() {
+    let e = env();
+    e.write("both.txt", "ours\n");
+    e.turn_end().unwrap();
+    let cause = commit(&e.git, &e.seed, "both.txt", "theirs\n", "conflict");
+    commit(&e.git, &e.seed, "other.txt", "other\n", "unrelated");
+    let main = e.land(&[]);
+    let before = e.head();
+    let offer = follow_offer(&e, &main);
+    let result = e.trees.follow(&e.dir, &e.file, &offer).now().unwrap();
+    assert_eq!(result, json!({"outcome":"conflict","paths":["both.txt"],"causes":[cause]}));
+    assert_eq!(e.status(), "");
+    assert_eq!(e.head(), before);
+    assert_eq!(e.origin(), Some(before));
+    assert_eq!(e.pushes(), 1);
+    assert!(e.record().merging.is_none());
+    assert!(!e.git_dir().join("MERGE_HEAD").exists());
+}
+
+#[cfg(feature = "integration")]
+#[test]
+fn follow_retries_an_unpublished_merge_and_recognizes_it_after_push() {
+    let e = env();
+    e.write("ours.txt", "ours\n");
+    e.turn_end().unwrap();
+    let before = e.head();
+    let current = follow_offer(&e, &e.file.start);
+    let run = |offer: &follow::Offer| e.trees.follow(&e.dir, &e.file, offer).now();
+    assert_eq!(run(&current).unwrap(), json!({"outcome":"current","head":before}));
+    commit(&e.git, &e.seed, "other.txt", "other\n", "on main");
+    let main = e.land(&[]);
+    let offer = follow_offer(&e, &main);
+    e.flag("push-off", true);
+    assert!(run(&offer).is_err());
+    assert_eq!(e.head(), before);
+    assert_eq!(e.status(), "");
+    assert!(e.record().pending.is_none());
+    e.flag("push-off", false);
+    let pushed = run(&offer).unwrap();
+    let merge = e.origin().unwrap();
+    assert_eq!(pushed, json!({"outcome":"pushed","head":merge}));
+    assert_eq!(e.rev(&e.src(), &format!("{merge}^1")), before);
+    assert_eq!(e.rev(&e.src(), &format!("{merge}^2")), main);
+    assert_eq!(run(&offer).unwrap(), pushed);
+    assert_eq!(e.pushes(), 2);
+    let rec = e.record();
+    assert!(rec.merging.is_none() && rec.ready.is_none() && rec.active.is_none());
+}
+
+#[cfg(feature = "integration")]
+#[test]
+fn follow_lease_refuses_even_a_concurrent_rewind_to_an_ancestor() {
+    let e = env();
+    e.write("ours.txt", "ours\n");
+    e.turn_end().unwrap();
+    commit(&e.git, &e.seed, "other.txt", "other\n", "on main");
+    let main = e.land(&[]);
+    let offer = follow_offer(&e, &main);
+    e.at("push", &e.user_git(&format!("push origin +{}:refs/heads/topic", e.file.start)));
+    let result = e.trees.follow(&e.dir, &e.file, &offer).now().unwrap();
+    assert_eq!(result, json!({"outcome":"stale_head","head":e.file.start}));
+    assert_eq!(e.origin().as_deref(), Some(e.file.start.as_str()));
+    assert_eq!(e.status(), "");
+    assert!(e.record().pending.is_none());
+}

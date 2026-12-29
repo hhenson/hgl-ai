@@ -1,5 +1,14 @@
 # roles
 
+`roles follow --request FILE --json` takes the existing implementor tree while
+the bridge holds a checked offer. It journals the revision, PR, head and main
+under the work lock. It undoes the checkout merge before pushing the exact
+two-parent commit with a lease on the offered head. Tree refreshes the local
+branch on its next use. A retry checks whether the remote contains that
+journaled commit, even if the offer revision changed. Conflicts name the paths
+and the first-parent changes on main that touched them. The bridge handles
+delivery and any Ready provenance. Follow emits no turn or build request.
+
 `roles turn --request FILE --json` runs one implementor, reviewer or test writer turn, or an
 architect's turn for one sign-off, or a designer's for one read of a contract
 change, or for a worker's lines for a context layer, or the controller's for one

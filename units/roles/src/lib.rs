@@ -266,6 +266,7 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
     }
     fn words(&self, id: &str) -> Vec<String> {
         match id {
+            "cmd.roles.follow.v1" => vec!["roles".into()],
             "cmd.roles.turn.v2" => vec!["roles".into(), "turn".into()],
             "cmd.roles.note-send.v1" => vec!["note".into(), "send".into()],
             "cmd.roles.ask.v1" => vec!["ask".into()],
@@ -302,6 +303,11 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             Some((last, words)) if last == prepared::FLAG => (words, true),
             _ => (args, false),
         };
+        if args == ["roles", "follow"] || args == ["follow"] {
+            let request = ctx.request.as_ref().context("missing request")?;
+            let result = rt.block_on(turn::follow::run(env, request))?;
+            return Ok(hgl_ai_kit::command::Done::new(result, ""));
+        }
         if words == ["roles", "turn"] || words == ["turn"] {
             let request = ctx.request.as_ref().context("missing request")?;
             // A worker's closing note never reaches a model's turn.
@@ -381,7 +387,7 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             rt.block_on(debug::build_in_turn(env, &args[at + 1..]))
         } else {
             anyhow::bail!(
-                "expected roles turn, roles health, roles merge-again, roles run-tests, roles \
+                "expected roles turn, roles follow, roles health, roles merge-again, roles run-tests, roles \
                  run-build, note send, ask, act, issue new or record"
             )
         }

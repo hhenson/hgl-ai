@@ -1,0 +1,446 @@
+//! Follow a bridge reservation without creating a turn or an owed push.
+use super::{LOCK_WAIT, MergeFor, Merged, Stamp, WorkLock, WorkRecord, args, message, read_work, write_work};
+use crate::{TaskFile, Trees, check_head, job::matches, nul_paths};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, path::Path};
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct Offer {
+    pub repo: String,
+    pub issue: u64,
+    pr: u64,
+    head: String,
+    main: String,
+    offer_revision: u64,
+}
+
+fn valid_sha(s: &str) -> Result<()> {
+    check_head(s)?;
+    ensure!(s.bytes().any(|b| b != b'0'), "zero commit");
+    Ok(())
+}
+
+impl Offer {
+    pub(crate) fn parse(request: &Value) -> Result<Self> {
+        let o: Self = serde_json::from_value(request.clone())?;
+        ensure!(
+            matches(&o.repo, r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$")
+                && o.issue > 0 && o.pr > 0 && o.offer_revision > 0,
+            "invalid follow offer"
+        );
+        valid_sha(&o.head)?;
+        valid_sha(&o.main)?;
+        Ok(o)
+    }
+
+    fn same_target(&self, other: &Self) -> bool {
+        self.repo == other.repo && self.issue == other.issue && self.pr == other.pr
+            && self.head == other.head && self.main == other.main
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct Attempt {
+    offer: Offer,
+    branch: String,
+    merge: Option<String>,
+}
+
+struct Remote {
+    head: String,
+    main: String,
+}
+
+impl Remote {
+    fn stale(&self, o: &Offer) -> Option<Value> {
+        if self.head != o.head {
+            Some(json!({"outcome":"stale_head","head":self.head}))
+        } else if self.main != o.main {
+            Some(json!({"outcome":"stale_main","main":self.main}))
+        } else {
+            None
+        }
+    }
+}
+
+enum Prepared {
+    Merge(String),
+    Conflict(Vec<String>),
+}
+
+impl Trees {
+    async fn follow_refs(&self, branch: &str) -> Result<Remote> {
+        let task = format!("refs/heads/{branch}");
+        let main = "refs/heads/main";
+        let text = self.git.remote(&self.checkout, args(&["ls-remote", "origin", &task, main])).await?;
+        let read = |name: &str| -> Result<String> {
+            let mut ids = text.lines().filter_map(|line| line.split_once('\t'))
+                .filter(|(_, r)| *r == name).map(|(id, _)| id);
+            let id = ids.next().context("missing remote branch")?;
+            ensure!(ids.next().is_none(), "ambiguous remote branch");
+            valid_sha(id)?;
+            Ok(id.into())
+        };
+        Ok(Remote { head: read(&task)?, main: read(main)? })
+    }
+
+    async fn fetch_follow(&self, branch: &str) -> Result<()> {
+        self.git.remote(&self.checkout, args(&[
+            "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin",
+            &format!("refs/heads/{branch}"), "refs/heads/main",
+        ])).await?;
+        Ok(())
+    }
+
+    /// A lease by itself would allow a rewrite. Verify the exact two parents
+    /// independently, including when reading a previous attempt from disk.
+    fn check_merge_parents(&self, o: &Offer, merge: &str) -> Result<()> {
+        valid_sha(merge)?;
+        let parents = self.git.run(&self.checkout, args(&["--no-replace-objects", "show", "-s", "--format=%P", merge]))?;
+        ensure!(parents.trim() == format!("{} {}", o.head, o.main), "wrong follow parents");
+        Ok(())
+    }
+
+    async fn observed(
+        &self, branch: &str, o: &Offer, merge: Option<&str>,
+    ) -> Result<Option<Value>> {
+        let remote = self.follow_refs(branch).await?;
+        if remote.head != o.head && let Some(merge) = merge {
+            self.fetch_follow(branch).await?;
+            self.check_merge_parents(o, merge)?;
+            if self.holds(&self.checkout, &remote.head, merge)? {
+                return Ok(Some(json!({"outcome":"pushed","head":merge})));
+            }
+        }
+        Ok(remote.stale(o))
+    }
+
+    pub(crate) async fn follow(&self, dir: &Path, file: &TaskFile, o: &Offer) -> Result<Value> {
+        let _lock = WorkLock::take(dir, LOCK_WAIT)?;
+        let mut rec = read_work(dir)?;
+        let branch = file.branch.as_deref().context("missing branch")?;
+        ensure!(
+            rec.active.is_none() && rec.successor.is_none() && rec.pending.is_none()
+                && rec.committing.is_none() && rec.formatting.is_none()
+                && rec.pr.is_none_or(|pr| pr == o.pr),
+            "task is not idle or belongs to another PR"
+        );
+        if let Some(m) = &rec.merging {
+            ensure!(!m.shown && rec.follow.as_ref().is_some_and(|a| {
+                a.branch == branch && a.offer.main == m.base && m.head.as_ref() == Some(&a.offer.head)
+            }), "another merge is waiting");
+            self.undo_merge(dir, &mut rec, true)?;
+        }
+        let saved = rec.follow.as_ref()
+            .filter(|a| a.branch == branch && a.offer.same_target(o))
+            .and_then(|a| a.merge.clone());
+        rec.follow = Some(Attempt { offer: o.clone(), branch: branch.into(), merge: saved.clone() });
+        write_work(dir, &rec)?;
+        if let Some(result) = self.observed(branch, o, saved.as_deref()).await? {
+            return Ok(result);
+        }
+        self.fetch_follow(branch).await?;
+        if let Some(result) = self.observed(branch, o, saved.as_deref()).await? {
+            return Ok(result);
+        }
+        let src = &self.checkout;
+        let local = file.local().context("missing local branch")?;
+        ensure!(self.off_branch(src, local)?.is_none() && self.head()? == o.head,
+            "checkout is not at the offered head");
+        if self.holds(src, &o.head, &o.main)? {
+            return Ok(json!({"outcome":"current","head":o.head}));
+        }
+        let merge = match saved {
+            Some(merge) => merge,
+            None => {
+                let prepared = self.prepare_follow(dir, file, &mut rec, o);
+                // Restore before publishing anything. A crash here leaves only
+                // the usual unshown merge, never a local commit a turn could push.
+                if rec.merging.is_some() {
+                    self.undo_merge(dir, &mut rec, true)?;
+                }
+                match prepared? {
+                    Prepared::Conflict(paths) => {
+                        let causes = self.follow_causes(o, &paths)?;
+                        if let Some(stale) = self.follow_refs(branch).await?.stale(o) {
+                            return Ok(stale);
+                        }
+                        return Ok(json!({"outcome":"conflict","paths":paths,"causes":causes}));
+                    }
+                    Prepared::Merge(id) => id,
+                }
+            }
+        };
+        self.check_merge_parents(o, &merge)?;
+        rec.follow.as_mut().context("missing follow journal")?.merge = Some(merge.clone());
+        write_work(dir, &rec)?;
+        self.push_follow(branch, o, &merge).await
+    }
+
+    async fn push_follow(&self, branch: &str, o: &Offer, merge: &str) -> Result<Value> {
+        if let Some(result) = self.observed(branch, o, Some(merge)).await? {
+            return Ok(result);
+        }
+        let push = self.git.remote(&self.checkout, args(&[
+            "push", "--porcelain", "--no-verify", "--no-follow-tags",
+            &format!("--force-with-lease=refs/heads/{branch}:{}", o.head),
+            "origin", &format!("{merge}:refs/heads/{branch}"),
+        ])).await;
+        match push {
+            Ok(_) => Ok(json!({"outcome":"pushed","head":merge})),
+            Err(e) => match self.observed(branch, o, Some(merge)).await? {
+                Some(result) => Ok(result),
+                None => Err(e.into()),
+            },
+        }
+    }
+
+    fn prepare_follow(
+        &self, dir: &Path, file: &TaskFile, rec: &mut WorkRecord, o: &Offer,
+    ) -> Result<Prepared> {
+        let stale = |head: &str| (head != o.head).then(|| "local branch moved".into());
+        match self.merge_locked(dir, rec, &o.main, MergeFor::Follow, &stale)? {
+            Merged::No(why) | Merged::Stale(why) => bail!("{why}"),
+            Merged::Yes => ensure!(rec.merging.is_some(), "local branch moved"),
+        }
+        let src = &self.checkout;
+        let paths = self.unmerged(src)?;
+        if !paths.is_empty() {
+            return Ok(Prepared::Conflict(paths.into_iter().map(String::from_utf8)
+                .collect::<Result<_, _>>()?));
+        }
+        let tree = self.git.run(src, args(&["write-tree"]))?;
+        let (clean, expected) = self.merge_tree(src, &["--no-replace-objects"], &o.head, &o.main)?;
+        ensure!(clean && tree.trim() == expected, "index differs from the offered merge");
+        let stamp = Stamp {
+            seat: format!("impl-{}#{}", o.repo, o.issue),
+            family: String::new(),
+            model: String::new(),
+        };
+        let msg = message("Merge main into task branch", &stamp, file)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let id = self.git.run(src, args(&[
+            "commit-tree", tree.trim(), "-p", &o.head, "-p", &o.main, "-m", &msg,
+        ]))?;
+        Ok(Prepared::Merge(id.trim().into()))
+    }
+
+    fn follow_causes(&self, o: &Offer, paths: &[String]) -> Result<Vec<String>> {
+        let src = &self.checkout;
+        let base = self.git.run(src, args(&["merge-base", &o.head, &o.main]))?;
+        let base = base.trim();
+        valid_sha(base)?;
+        // Git may report the branch name, the base name, or the new
+        // name on main. Connect both rename maps through the base.
+        let mut renames = vec![];
+        for tip in [&o.head, &o.main] {
+            let bytes = self.git.run_bytes_env(src, args(&[
+                "diff", "--name-status", "--find-renames", "--diff-filter=R",
+                "-z", base, tip, "--",
+            ]), &[])?;
+            let mut fields = nul_paths(&bytes);
+            while let Some(status) = fields.next() {
+                ensure!(status.starts_with(b"R"), "unexpected rename status");
+                let old = fields.next().context("missing old path")?;
+                let new = fields.next().context("missing new path")?;
+                renames.push((old.to_vec(), new.to_vec()));
+            }
+        }
+        let mut names: BTreeSet<_> = paths.iter().map(|p| p.as_bytes().to_vec()).collect();
+        loop {
+            let before = names.len();
+            for (old, new) in &renames {
+                if names.contains(old) || names.contains(new) {
+                    names.insert(old.clone());
+                    names.insert(new.clone());
+                }
+            }
+            if names.len() == before {
+                break;
+            }
+        }
+        let range = format!("{base}..{}", o.main);
+        let history = self.git.run(src, args(&["rev-list", "--first-parent", &range]))?;
+        let mut all = Vec::new();
+        let mut hits = Vec::new();
+        for commit in history.lines() {
+            valid_sha(commit)?;
+            let changed = self.changed_paths(src, &[&format!("{commit}^1"), commit])?;
+            if !names.is_disjoint(&changed) {
+                hits.push(commit.to_owned());
+            }
+            all.push(commit.to_owned());
+        }
+        ensure!(!all.is_empty(), "no main history for conflict");
+        Ok(if hits.is_empty() { all } else { hits })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scripted::{Fixture, fixture};
+
+    fn offer() -> Offer {
+        Offer::parse(&json!({
+            "repo":"demo","issue":7,"pr":9,"offer_revision":31,
+            "head":"a".repeat(40),"main":"b".repeat(40)
+        })).unwrap()
+    }
+
+    fn refs(head: &str, main: &str) -> String {
+        format!("{head}\trefs/heads/topic\n{main}\trefs/heads/main\n")
+    }
+
+    fn interrupted(f: &Fixture, o: &Offer, merge: &str) {
+        let rec = WorkRecord {
+            follow: Some(Attempt {
+                branch: "topic".into(), offer: o.clone(), merge: Some(merge.into()),
+            }),
+            ..WorkRecord::default()
+        };
+        write_work(&f.dir, &rec).unwrap();
+    }
+
+    #[test]
+    fn rejects_unpinned_requests() {
+        for (field, bad) in [
+            ("offer_revision", json!(0)), ("main", json!("0".repeat(40))),
+            ("head", json!("HEAD")), ("pr", json!(0)), ("repo", json!("../other")),
+        ] {
+            let mut request = json!(offer());
+            request[field] = bad;
+            assert!(Offer::parse(&request).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn current_keeps_the_head_and_records_the_offer_without_a_push() {
+        let f = fixture();
+        let o = offer();
+        let listing = refs(&o.head, &o.main);
+        f.script.expect(&[
+            ("ls-remote", 0, &listing), ("fetch", 0, ""), ("ls-remote", 0, &listing),
+            ("symbolic-ref", 0, "refs/heads/topic"), ("rev-parse", 0, &o.head),
+            ("merge-base --is-ancestor", 0, ""),
+        ]);
+        let result = f.trees.follow(&f.dir, &f.file, &o).await.unwrap();
+        assert_eq!(result, json!({"outcome":"current","head":o.head}));
+        assert_eq!(read_work(&f.dir).unwrap().follow.unwrap().offer, o);
+        f.script.done();
+    }
+
+    #[tokio::test]
+    async fn a_matching_remote_id_with_other_parents_is_no_proof() {
+        let f = fixture();
+        let o = offer();
+        let merge = "c".repeat(40);
+        interrupted(&f, &o, &merge);
+        f.script.expect(&[
+            ("ls-remote", 0, &refs(&merge, &o.main)), ("fetch", 0, ""),
+            ("show -s --format=%P", 0, &format!("{} {}", o.main, o.head)),
+        ]);
+        assert!(f.trees.follow(&f.dir, &f.file, &o).await.is_err());
+        f.script.done();
+    }
+
+    #[tokio::test]
+    async fn before_push_retry_uses_the_same_commit_and_rechecks_both_refs() {
+        let f = fixture();
+        let mut o = offer();
+        let merge = "c".repeat(40);
+        interrupted(&f, &o, &merge);
+        o.offer_revision += 1;
+        let listing = refs(&o.head, &o.main);
+        let parents = format!("{} {}", o.head, o.main);
+        let lease = format!("--force-with-lease=refs/heads/topic:{} origin {merge}:refs/heads/topic", o.head);
+        f.script.expect(&[
+            ("ls-remote", 0, &listing), ("fetch", 0, ""), ("ls-remote", 0, &listing),
+            ("symbolic-ref", 0, "refs/heads/topic"), ("rev-parse", 0, &o.head),
+            ("merge-base --is-ancestor", 1, ""), ("show -s --format=%P", 0, &parents),
+            ("ls-remote", 0, &listing), (&lease, 0, ""),
+        ]);
+        let result = f.trees.follow(&f.dir, &f.file, &o).await.unwrap();
+        assert_eq!(result, json!({"outcome":"pushed","head":merge}));
+        let rec = read_work(&f.dir).unwrap();
+        assert_eq!(rec.follow.as_ref().unwrap().offer, o);
+        assert!(rec.pending.is_none() && rec.active.is_none() && rec.ready.is_none());
+        f.script.done();
+    }
+
+    #[tokio::test]
+    async fn after_push_only_the_actual_merge_in_remote_history_proves_success() {
+        let o = offer();
+        let merge = "c".repeat(40);
+        let other = "d".repeat(40);
+        for status in [0, 1, 128] {
+            let f = fixture();
+            interrupted(&f, &o, &merge);
+            f.script.expect(&[
+                ("ls-remote", 0, &refs(&other, &o.main)), ("fetch", 0, ""),
+                ("show -s --format=%P", 0, &format!("{} {}", o.head, o.main)),
+                (&format!("merge-base --is-ancestor {merge} {other}"), status, ""),
+            ]);
+            let result = f.trees.follow(&f.dir, &f.file, &o).await;
+            match status {
+                0 => assert_eq!(result.unwrap(), json!({"outcome":"pushed","head":merge})),
+                1 => assert_eq!(result.unwrap(), json!({"outcome":"stale_head","head":other})),
+                _ => assert!(result.is_err()),
+            }
+            f.script.done();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_main_stops_the_push_and_a_lost_reply_needs_proof() {
+        let o = offer();
+        let merge = "c".repeat(40);
+        let main = "d".repeat(40);
+        let f = fixture();
+        f.script.expect(&[("ls-remote", 0, &refs(&o.head, &main))]);
+        let push = || f.trees.push_follow("topic", &o, &merge);
+        assert_eq!(push().await.unwrap(), json!({"outcome":"stale_main","main":main}));
+        let listing = refs(&o.head, &o.main);
+        for landed in [false, true] {
+            let after = refs(if landed { &merge } else { &o.head }, &o.main);
+            f.script.expect(&[
+                ("ls-remote", 0, &listing), ("push", 128, ""), ("ls-remote", 0, &after),
+            ]);
+            if landed {
+                f.script.expect(&[
+                    ("fetch", 0, ""), ("show -s --format=%P", 0, &format!("{} {}", o.head, o.main)),
+                ]);
+                assert_eq!(push().await.unwrap(), json!({"outcome":"pushed","head":merge}));
+            } else {
+                assert!(push().await.is_err());
+            }
+        }
+        f.script.done();
+    }
+
+    #[test]
+    fn causes_follow_both_rename_maps_or_fall_back_to_the_full_range() {
+        let o = offer();
+        let base = "c".repeat(40);
+        let older = "d".repeat(40);
+        let history = format!("{}\n{older}\n", o.main);
+        for (name, want) in [
+            ("ours", vec![older.clone()]),
+            ("elsewhere", vec![o.main.clone(), older.clone()]),
+        ] {
+            let f = fixture();
+            f.script.expect(&[
+                ("merge-base", 0, &base),
+                ("--find-renames", 0, "R100\0base\0ours\0"),
+                ("--find-renames", 0, "R100\0base\0theirs\0"),
+                ("rev-list --first-parent", 0, &history),
+                (&format!("{}^1 {}", o.main, o.main), 0, "unrelated\0"),
+                (&format!("{older}^1 {older}"), 0, "theirs\0"),
+            ]);
+            assert_eq!(f.trees.follow_causes(&o, &[name.into()]).unwrap(), want);
+            f.script.done();
+        }
+    }
+}
