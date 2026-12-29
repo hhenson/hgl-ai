@@ -195,15 +195,12 @@ pub fn read(host: &Host, apps: &[&str]) -> Units {
 }
 
 fn read_user(host: &Host, apps: &[&str]) -> Units {
-    let runtime = format!("/run/user/{}", unsafe { libc::geteuid() });
-    let cmd = Cmd::new("/usr/bin/systemctl")
+    let mut cmd = Cmd::new("/usr/bin/systemctl")
         .env("HOME", host.home.display().to_string())
-        .env("XDG_RUNTIME_DIR", &runtime)
-        .env(
-            "DBUS_SESSION_BUS_ADDRESS",
-            format!("unix:path={runtime}/bus"),
-        )
         .arg("--user");
+    for (key, value) in hgl_ai_kit::systemd::user_manager_env() {
+        cmd = cmd.env(key, value);
+    }
     let labels: Vec<_> = apps
         .iter()
         .map(|app| (crate::pair::label(&host.home, app), service(app)))

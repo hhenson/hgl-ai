@@ -84,17 +84,7 @@ fn resolve(home: &Path, unit: &str) -> Selection {
                 home,
                 unit,
                 &pair.join(unit),
-                |name| {
-                    output(
-                        "/usr/bin/systemctl",
-                        [
-                            "--user",
-                            "show",
-                            "--property=LoadState,ActiveState,MainPID",
-                            name,
-                        ],
-                    )
-                },
+                |name| command_output(systemd_show(Command::new("/usr/bin/systemctl"), name)),
                 |path| fs::read_link(path).ok(),
             )
         }
@@ -102,8 +92,26 @@ fn resolve(home: &Path, unit: &str) -> Selection {
     }
 }
 
+fn systemd_show(mut command: Command, name: &str) -> Command {
+    command
+        .args([
+            "--user",
+            "show",
+            "--property=LoadState,ActiveState,MainPID",
+            name,
+        ])
+        .envs(hgl_ai_kit::systemd::user_manager_env());
+    command
+}
+
 fn output(program: &str, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Option<String> {
-    let result = Command::new(program).args(args).output().ok()?;
+    let mut command = Command::new(program);
+    command.args(args);
+    command_output(command)
+}
+
+fn command_output(mut command: Command) -> Option<String> {
+    let result = command.output().ok()?;
     result.status.success().then_some(())?;
     String::from_utf8(result.stdout).ok()
 }
@@ -399,6 +407,65 @@ mod tests {
         assert!(!bootstrap(true, || launchd_pid(job, expected)).warn);
         assert!(bootstrap(true, || launchd_pid(job, Path::new("/elsewhere"))).warn);
         assert!(!bootstrap(false, || panic!()).warn);
+    }
+
+    #[test]
+    fn linux_show_sets_the_effective_users_bus_during_a_roll() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let executable = home.join("builder");
+        fs::write(&executable, "").unwrap();
+        let config = home.join(".config/systemd/user");
+        fs::create_dir_all(&config).unwrap();
+        let a = "hgl-v3-builder-a.service";
+        fs::write(config.join(a), "").unwrap();
+        fs::write(config.join("hgl-v3-builder-b.service"), "").unwrap();
+
+        let [(_, runtime), (_, bus)] = hgl_ai_kit::systemd::user_manager_env();
+        let other_uid = u32::from(runtime == "/run/user/0");
+        let other_runtime = format!("/run/user/{other_uid}");
+        let other_bus = format!("unix:path={other_runtime}/bus");
+        let proc_exe = Path::new("/proc").join("41").join("exe");
+        let mut old_image = executable.as_os_str().to_owned();
+        old_image.push(" (deleted)");
+
+        for with_foreign_env in [false, true] {
+            let show = |name: &str| {
+                let mut command = Command::new("/usr/bin/systemctl");
+                for (key, value) in [
+                    ("XDG_RUNTIME_DIR", &other_runtime),
+                    ("DBUS_SESSION_BUS_ADDRESS", &other_bus),
+                ] {
+                    if with_foreign_env {
+                        command.env(key, value);
+                    } else {
+                        command.env_remove(key);
+                    }
+                }
+                let command = systemd_show(command, name);
+                let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+                assert_eq!(
+                    env[OsStr::new("XDG_RUNTIME_DIR")],
+                    Some(OsStr::new(&runtime))
+                );
+                assert_eq!(
+                    env[OsStr::new("DBUS_SESSION_BUS_ADDRESS")],
+                    Some(OsStr::new(&bus))
+                );
+                assert_eq!(command.get_args().last(), Some(OsStr::new(name)));
+                Some(if name == a {
+                    "LoadState=loaded\nActiveState=active\nMainPID=41\n".into()
+                } else {
+                    "LoadState=loaded\nActiveState=activating\nMainPID=42\n".into()
+                })
+            };
+            let selection = linux(home, "builder", &executable, show, |path| {
+                assert_eq!(path, proc_exe.as_path());
+                Some(PathBuf::from(old_image.clone()))
+            });
+            assert_eq!(selection.serving, [Some(proc_exe.clone()), None]);
+            assert!(!selection.warn);
+        }
     }
 
     #[test]
