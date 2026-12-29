@@ -26,9 +26,6 @@ use windows_sys::Win32::{
     },
 };
 
-/// How long to wait for a packet of the job before its count is read again.
-const LOOK_AGAIN_MS: u32 = 1000;
-
 /// Pass a real process handle as the supervisor's stdin. No PID lookup,
 /// named job or inheritable job handle.
 fn process_input(access: u32) -> Result<Stdio> {
@@ -150,22 +147,18 @@ fn drain(job: HANDLE, port: HANDLE) -> Result<()> {
         }
         Ok(accounting.ActiveProcesses)
     };
-    let wake = || {
+    // Read once for each job, so a change needs no restart.
+    let wait = crate::drain::look_again_ms(crate::settings::process_path().ok());
+    let packet = || {
         let (mut message, mut key, mut value) = (0, 0, ptr::null_mut());
         // SAFETY: the caller keeps the private port open. Job packets carry opaque
         // values, never dereferenced.
-        let came = unsafe {
-            GetQueuedCompletionStatus(port, &mut message, &mut key, &mut value, LOOK_AGAIN_MS)
-        };
-        if came == 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(WAIT_TIMEOUT as i32) {
-                return Err(error).context("wait for step descendants");
-            }
+        match unsafe { GetQueuedCompletionStatus(port, &mut message, &mut key, &mut value, wait) } {
+            0 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
         }
-        Ok(())
     };
-    crate::drain::until_empty(active, wake)
+    crate::drain::until_empty(active, packet)
 }
 
 /// Before releasing a worker, check cancellation and service exit.
