@@ -302,7 +302,10 @@ fn split_picture<'a>(
     let mut out: SectionTexts = vec![
         ("rest".to_owned(), serde_json::to_string(picture)?.into()),
         ("ids".to_owned(), serde_json::to_string(&ids)?.into()),
-        ("days".to_owned(), serde_json::to_string(&picture.days)?.into()),
+        (
+            "days".to_owned(),
+            serde_json::to_string(&picture.days)?.into(),
+        ),
     ];
     groups("work", &picture.work, work, &mut out)?;
     groups("threads", &picture.threads, threads, &mut out)?;
@@ -325,9 +328,10 @@ fn groups<'a, T: Serialize>(
     for ((repo, n), rows) in groups {
         let same = written.get(&(repo, n)).filter(|(previous, _)| {
             previous.len() == rows.len()
-                && previous.iter().zip(&rows).all(|((old, a), (new, b))| {
-                    old == new && Arc::ptr_eq(a, b)
-                })
+                && previous
+                    .iter()
+                    .zip(&rows)
+                    .all(|((old, a), (new, b))| old == new && Arc::ptr_eq(a, b))
         });
         let text = if let Some((_, text)) = same {
             Arc::clone(text)
