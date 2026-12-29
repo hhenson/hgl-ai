@@ -120,7 +120,11 @@ async fn roles_figures_are_edited_per_host() {
         .enumerate()
         {
             let key = format!("roles.{figure}.{host}");
-            refuse(&ctx, &set(&format!("{figure}-{i}-entry"), &key, value.clone())).await;
+            refuse(
+                &ctx,
+                &set(&format!("{figure}-{i}-entry"), &key, value.clone()),
+            )
+            .await;
             let whole = json!({(figure):{(host):value}});
             refuse(&ctx, &set(&format!("{figure}-{i}-section"), "roles", whole)).await;
         }
