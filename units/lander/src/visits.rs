@@ -25,6 +25,10 @@ struct Seen {
     /// record from before this field does not say, and counts as another.
     #[serde(default)]
     first: bool,
+    /// Consecutive receiver visits through this one, oldest first. An
+    /// unobserved source, a stream change or a return cannot prove carry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    trail: Vec<(String, u64)>,
 }
 
 /// The receiver did not answer about a pull request. A local refusal lasts
@@ -206,12 +210,34 @@ impl Visits {
     /// The place after which evidence counts for `visit`, which the receiver
     /// has just named. It is saved before it is used.
     pub async fn note(&mut self, pr: u64, visit: &str, told: u64) -> Result<u64> {
+        self.note_head(pr, visit, told, "").await
+    }
+
+    pub(crate) fn trail(&self, pr: u64) -> &[(String, u64)] {
+        self.seen.get(&pr).map_or(&[], |s| &s.trail)
+    }
+
+    pub(crate) async fn note_head(
+        &mut self,
+        pr: u64,
+        visit: &str,
+        told: u64,
+        head: &str,
+    ) -> Result<u64> {
         let evt = self.evt().await?;
         // It answers now.
         let refused = self.refused.remove(&pr);
         let old = self.seen.get(&pr);
-        let old = old.filter(|s| s.visit == visit && s.made == evt.created);
-        if let Some(old) = old.filter(|s| s.told >= told && refused.is_none()) {
+        let old = old.filter(|s| {
+            s.visit == visit
+                && s.made == evt.created
+                && (head.is_empty() || s.trail.last().is_none_or(|(h, _)| h == head))
+        });
+        if let Some(old) = old.filter(|s| {
+            s.told >= told
+                && refused.is_none()
+                && (head.is_empty() || s.trail.last().is_some_and(|(h, _)| h == head))
+        }) {
             return Ok(old.after);
         }
         let after = old.map_or(evt.last, |old| old.after);
@@ -219,7 +245,22 @@ impl Visits {
         let new = !unsure && !self.seen.contains_key(&pr);
         let first = old.map_or(new, |old| old.first);
         let mut seen = self.seen.clone();
+        let mut trail = self
+            .seen
+            .get(&pr)
+            .filter(|s| s.made == evt.created)
+            .map(|s| s.trail.clone())
+            .unwrap_or_default();
+        if head.is_empty() {
+            trail.clear();
+        } else if old.is_none() || trail.last().is_none_or(|(h, _)| h != head) {
+            if old.is_some() || trail.iter().any(|(h, _)| h == head) {
+                trail.clear();
+            }
+            trail.push((head.to_owned(), after));
+        }
         let new = Seen {
+            trail,
             visit: visit.to_owned(),
             after,
             made: evt.created,

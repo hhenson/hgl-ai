@@ -572,6 +572,18 @@ impl Queue {
         }
     }
 
+    pub(crate) fn revise_member(&mut self, id: &str) -> Result<Option<&LandAsk>> {
+        let Some(ask) = self
+            .asks
+            .iter_mut()
+            .find(|a| a.request == id && !a.under_way)
+        else {
+            return Ok(None);
+        };
+        ask.bump()?;
+        Ok(Some(ask))
+    }
+
     pub fn asks(&self) -> &[LandAsk] {
         &self.asks
     }

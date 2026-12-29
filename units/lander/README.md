@@ -1425,13 +1425,18 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   stage or sign-off reports the excluded sender and place.
   Before dispatching train work, publish `under_way` for every member of the
   pinned gate in `doc.lander.queue.v1`. Waiting entries outside the gate stay
-  free to follow main. The private queue still records one push owner.
+  free to follow main. Admission and release advance each affected entry's
+  revision so an earlier drop cannot match. The private queue still records
+  one push owner.
   An idle merge of main has a projected Ready and no author turn (#6816).
   For each such gap, check both parents, reachability of the second on
   published main and equality with Git's clean merge tree. Keep the original
   writers. A review can follow successive pushes only where the stage accepts
   `merge`. Check every step for disjoint changes and compare the complete PR
-  diff by path, mode and object ID. A changed diff needs a new review. No
+  diff by path, mode and object ID. Match the receiver's saved visits to
+  the observed heads, including labels and thread counts, and apply both
+  visit cutoffs to the original receipt. Prove each reviewed main against
+  that head. A changed or unproved diff needs a new review. No
   signoff, delta review or gate pass follows the receipt to the new head.
   For a review of this head against an earlier main, prove disjointness
   separately for every distinct reviewed main. As in v2, the repository's

@@ -762,6 +762,15 @@ impl Lander {
             gate.clone()
         };
         journal.save_train(ready, saved).await?;
+        // Admission and release changed the revisions of the affected
+        // entries. Keep this fenced snapshot for dispatch and isolation.
+        let revised = journal.queue().asks().to_vec();
+        for c in &mut candidates {
+            c.ask = revised
+                .iter()
+                .find(|a| a.request == c.ask.request)
+                .context("train member left")?;
+        }
         let answers = journal.train_answers().clone();
         let jobs = journal.train_jobs().clone();
         let spent = journal.train_spent();

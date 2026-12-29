@@ -1,7 +1,13 @@
 //! An idle follow has a projected Ready and no writer turn. A reproducible
 //! merge explains that gap. Only an unchanged PR diff can also carry review.
-use super::{Reviews, Target, Writers, carry, ready, reviews, turn};
+use super::{Checked, Target, Writers, carry, ready, reviews, turn};
 use crate::git::{GitWorkspace, MOST_LIST, full_head};
+use crate::{
+    journal::Asked,
+    review_facts::{Carry, MainFact},
+    review_judge::Judgement,
+    review_policy::PolicyDoc,
+};
 use anyhow::Result;
 use hgl_ai_kit::Message;
 use std::collections::{BTreeMap, BTreeSet};
@@ -87,139 +93,154 @@ async fn diff(ws: &GitWorkspace, base: &str, head: &str) -> Result<String> {
     .await
 }
 
-// Only the last uninterrupted run of pushes can connect two visits. A
-// return, a close, or an unknown head cannot refresh an old receipt.
-fn visit(t: Target<'_>, events: &[&Message], path: &[&str]) -> Option<(u64, u64)> {
-    let mut pushes = Vec::new();
-    let mut newest = 0;
-    for (i, m) in events.iter().enumerate() {
-        let Some(a) = &m.env.about else { continue };
-        if m.env.sender != "forge"
-            || a.repo.as_deref() != Some(t.repo)
-            || a.pr != Some(t.pr)
-            || m.env.kind != "evt.forge.pr"
-            || m.env.v != 1
-        {
-            continue;
-        }
-        match m.body["kind"].as_str() {
-            Some("pull-request-closed" | "pull-request-merged") => pushes.clear(),
-            Some("pull-request-synchronized") => {
-                let n = m.body["push"].as_u64()?;
-                if n > newest {
-                    newest = n;
-                    pushes.push((i, a.head.as_deref()));
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut pushes = pushes.into_iter().rev();
-    let mut end = None;
-    for head in &path[..path.len() - 1] {
-        let (i, observed) = pushes.next()?;
-        if observed? != *head {
-            return None;
-        }
-        end = Some(i);
-    }
-    let end = end?;
-    // A branch that left one of the later heads and came back needs
-    // evidence from the new visit, even if the Git commits are identical.
-    if events[..end].iter().any(|m| {
-        m.env.sender == "forge"
-            && m.env.kind == "evt.forge.pr"
-            && m.env.about.as_ref().is_some_and(|a| {
-                a.repo.as_deref() == Some(t.repo)
-                    && a.pr == Some(t.pr)
-                    && a.head
-                        .as_deref()
-                        .is_some_and(|head| path[..path.len() - 1].contains(&head))
-            })
-    }) {
+// The source must have been observed by the receiver. It may have missed
+// intermediate pushes, but every visit it did observe must be on this path.
+fn bounds(asked: &Asked, path: &[&str]) -> Option<(u64, u64)> {
+    let (head, after) = asked.trail.last()?;
+    if head != path[0] || *after != asked.after {
         return None;
     }
-    let old = Target {
-        head: path.last()?,
-        ..t
-    };
-    let seen = crate::tier::from_originals(old, &events[..end]).ok()?;
-    Some((seen.after, events[end].place.seq))
+    let source = *path.last()?;
+    let mut steps = path.iter();
+    let mut through = *after;
+    for (head, bound) in asked.trail.iter().rev() {
+        steps.find(|&&step| step == head.as_str())?;
+        if *bound > through {
+            return None;
+        }
+        if head == source {
+            return Some((*bound, through));
+        }
+        through = *bound;
+    }
+    None
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn extend<'a>(
+async fn unchanged(
     ws: &GitWorkspace,
-    t: Target<'_>,
-    events: &[&'a Message],
-    writers: &Writers,
-    links: &BTreeMap<&str, &str>,
+    path: &[&str],
+    target: &str,
     global: &[String],
-    revoked: impl Fn(&str, u64) -> bool,
-    current: &mut Reviews<'a>,
-) -> Result<()> {
-    if !links.contains_key(t.head)
-        || !events.iter().any(|m| {
-            m.env.kind == "evt.roles.receipt"
-                && m.body["head"]
-                    .as_str()
-                    .is_some_and(|h| links.values().any(|&old| old == h))
-        })
-    {
-        return Ok(());
-    }
-    let mut path = vec![t.head];
-    let mut at = t.head;
-    while let Some(&parent) = links.get(at) {
-        path.push(parent);
-        let old = Target { head: parent, ..t };
-        // Contradictory old answers give no credit. An exact new review
-        // can still settle this head.
-        let Ok(prior) = reviews(old, events, writers, 0, &revoked) else {
-            break;
-        };
-        if prior
-            .eligible
-            .iter()
-            .any(|r| !r.signoff && r.event.body["verdict"] == "findings")
-        {
-            break;
-        }
+) -> Result<bool> {
+    for pair in path.windows(2) {
+        let (at, parent) = (pair[0], pair[1]);
         let parents = ws.parents_of(at).await?;
-        let [_, main] = parents.as_slice() else { break };
+        let [_, main] = parents.as_slice() else {
+            return Ok(false);
+        };
         let (base, _) = carry::comparison(ws, main, parent).await?;
-        if !carry::main_carries(ws, parent, &base, t.main, global)
+        if !carry::main_carries(ws, parent, &base, target, global)
             .await?
             .carries()
-            || (main.as_str() != t.main
+            || (main.as_str() != target
                 && !carry::main_carries(ws, parent, &base, main, global)
                     .await?
                     .carries())
             || diff(ws, &base, parent).await? != diff(ws, main, at).await?
         {
-            break;
+            return Ok(false);
         }
-        if prior.eligible.iter().any(|r| !r.signoff) {
-            // As in the coordinator, use one earlier head. Never assemble
-            // a multi-stage review from different earlier visits.
-            if let Some((after, until)) = visit(t, events, &path) {
-                for mut review in prior.eligible {
-                    if review.seq() > after
-                        && review.seq() < until
-                        && review.event.body.get("review_base").is_none()
-                        // A reviewer may already have checked out the incoming
-                        // main. Both endpoints were proved disjoint above.
-                        && review.reviewed_main(|_| false).is_some_and(|s| s == base.as_str() || s == main.as_str())
-                    {
-                        review.merged = true;
-                        current.eligible.push(review);
-                    }
-                }
-            }
-            break;
-        }
-        at = parent;
     }
-    current.eligible.sort_by_key(super::Review::seq);
-    Ok(())
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn extend(
+    ws: &GitWorkspace,
+    events: &[&Message],
+    writers: &Writers,
+    links: &BTreeMap<&str, &str>,
+    global: &[String],
+    revoked: impl Fn(&str, u64) -> bool,
+    asked: &Asked,
+    policy: Result<&PolicyDoc, &str>,
+    rule: &Judgement,
+    current: &mut Checked<'_>,
+) {
+    let t = current.target;
+    let mut path = vec![t.head];
+    let mut at = t.head;
+    while let Some(&parent) = links.get(at) {
+        path.push(parent);
+        at = parent;
+        if !events
+            .iter()
+            .any(|m| m.env.kind == "evt.roles.receipt" && m.body["head"] == parent)
+        {
+            continue;
+        }
+        let old = Target { head: parent, ..t };
+        let Some((after, until)) = crate::tier::carry_visit(t, events, &path) else {
+            return;
+        };
+        let Some((observed, through)) = bounds(asked, &path) else {
+            return;
+        };
+        let Ok(mut prior) = reviews(old, events, writers, after.max(observed), &revoked) else {
+            return;
+        };
+        prior
+            .eligible
+            .retain(|r| !r.signoff && r.seq() < until && r.seq() <= through);
+        if prior.eligible.is_empty() {
+            continue;
+        }
+
+        // Only the latest reviewed visit can contribute. First judge the
+        // strongest possible proof, without reading any receipt-named SHA.
+        let mains: BTreeMap<_, _> = prior
+            .eligible
+            .iter()
+            .filter_map(|r| r.reviewed_main(|_| false).map(|main| (r.seq(), main)))
+            .collect();
+        let mut candidate = Checked::from_originals(
+            old,
+            &[],
+            writers.clone(),
+            prior,
+            |_| false,
+            |_| MainFact::Disjoint,
+        );
+        candidate.change.signers.clone_from(&current.change.signers);
+        let finding = candidate
+            .change
+            .last_finding
+            .known()
+            .ok()
+            .copied()
+            .flatten()
+            .unwrap_or_default();
+        candidate.receipts.retain_mut(|r| {
+            if r.seq <= finding || !mains.contains_key(&r.seq) || r.carry != Carry::Exact {
+                return false;
+            }
+            r.carry = Carry::Merge;
+            rule.can_fill(policy, &current.change, r)
+        });
+        if candidate.receipts.is_empty()
+            || !unchanged(ws, &path, t.main, global).await.unwrap_or(false)
+        {
+            return;
+        }
+        // Inconclusive comparisons only withhold reuse. In particular a
+        // bounded Git read cannot keep an exact new review from counting.
+        let distinct: BTreeSet<_> = candidate.receipts.iter().map(|r| mains[&r.seq]).collect();
+        let mut proven = BTreeSet::new();
+        for main in distinct {
+            if carry::main_carries(ws, parent, main, t.main, global)
+                .await
+                .is_ok_and(|fact| fact.carries())
+            {
+                proven.insert(main);
+            }
+        }
+        candidate
+            .receipts
+            .retain(|r| proven.contains(mains[&r.seq]));
+        if candidate.unanswered_finding(policy, Some(rule)).is_none() {
+            current.receipts.extend(candidate.receipts);
+            current.receipts.sort_by_key(|r| r.seq);
+        }
+        return;
+    }
 }
