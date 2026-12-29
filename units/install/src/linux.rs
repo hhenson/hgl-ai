@@ -10,6 +10,7 @@ use std::{
 
 use crate::{
     Profile,
+    managed::Managed,
     plan::{HUB, Manager, Paths, owned_dir},
 };
 
@@ -215,7 +216,8 @@ impl crate::plan::Manager for Host<'_> {
                 "LoadState,FragmentPath,DropInPaths,NeedDaemonReload,ActiveState,MainPID,\
                  UnitFileState,Id",
             ])?;
-            let (running, busy) = manager(&state, &path, role == HUB, installed)?;
+            let (running, busy) =
+                manager(&state, &path, &paths.managed, role == HUB, installed)?;
             if role == HUB {
                 pid = running;
             } else if busy
@@ -340,6 +342,7 @@ pub fn health(p: &Profile, paths: &Paths) -> Result<()> {
 pub(crate) fn manager(
     text: &str,
     expected: &Path,
+    managed: &Managed,
     hub: bool,
     installed: bool,
 ) -> Result<(Option<u32>, bool)> {
@@ -360,18 +363,12 @@ pub(crate) fn manager(
     let loaded = get("DropInPaths")?;
     if !loaded.is_empty() {
         // Their names have no space.
-        let own = crate::weight::drop_ins(expected)?;
+        let own = crate::weight::drop_ins(managed, expected)?;
         ensure!(
             loaded
                 .split(' ')
                 .all(|path| own.iter().any(|p| p.as_os_str() == path)),
             "unexpected unit overrides"
-        );
-        // Else the service may have more than its files say now.
-        ensure!(
-            get("NeedDaemonReload")? == "no",
-            "{} changed since the user manager read it: run systemctl --user daemon-reload",
-            get("Id")?
         );
     }
     if get("LoadState")? == "not-found" {
@@ -389,6 +386,12 @@ pub(crate) fn manager(
             && Path::new(get("FragmentPath")?) == expected
             && expected.is_file(),
         "foreign service definition"
+    );
+    // Else the service may have more than its files say now.
+    ensure!(
+        get("NeedDaemonReload")? == "no",
+        "{} changed since the user manager read it: run systemctl --user daemon-reload",
+        get("Id")?
     );
     let state = get("ActiveState")?;
     if !hub {
@@ -467,26 +470,21 @@ mod tests {
     fn absent_user_manager_and_conflicting_units_fail_closed() {
         let path = Path::new("hgl-v3-nats.service");
         let state = "Id=hgl-v3-nats.service\nDropInPaths=\nLoadState=not-found\nActiveState=inactive\nMainPID=0";
-        assert!(manager("", path, true, false).is_err());
-        assert_eq!(manager(state, path, true, false).unwrap(), (None, false));
-        assert!(manager(state, path, true, true).is_err());
-        assert!(manager(&state.replace("not-found", "masked"), path, true, false).is_err());
-        assert!(
-            manager(
-                &state.replace("DropInPaths=", "DropInPaths=unknown"),
-                path,
-                true,
-                false
-            )
-            .is_err()
-        );
-        assert!(manager(&state.replace("MainPID=0", "MainPID=42"), path, true, false).is_err());
+        let managed = Managed::new(Path::new("."), 0);
+        let inspect = |text: &str, installed| manager(text, path, &managed, true, installed);
+        assert!(inspect("", false).is_err());
+        assert_eq!(inspect(state, false).unwrap(), (None, false));
+        assert!(inspect(state, true).is_err());
+        assert!(inspect(&state.replace("not-found", "masked"), false).is_err());
+        assert!(inspect(&state.replace("DropInPaths=", "DropInPaths=unknown"), false).is_err());
+        assert!(inspect(&state.replace("MainPID=0", "MainPID=42"), false).is_err());
     }
 
     #[test]
     fn a_service_may_have_a_cpu_weight_and_no_other_override() {
         use crate::weight::tests::{WEIGHT, put, weighted};
-        let (_dir, unit, file) = weighted(WEIGHT);
+        let (dir, unit, file) = weighted(WEIGHT);
+        let managed = Managed::new(dir.path(), dir.path().metadata().unwrap().uid());
         let show = |paths: &str| {
             format!(
                 "Id=hgl-v3-nats.service\nLoadState=loaded\nFragmentPath={}\nDropInPaths={paths}\n\
@@ -495,15 +493,19 @@ mod tests {
             )
         };
         let own = file.to_str().unwrap();
-        let state = |text: &str| manager(text, &unit, true, true);
-        assert_eq!(state(&show("")).unwrap(), (None, false));
-        assert_eq!(state(&show(own)).unwrap(), (None, false));
+        let state = |text: &str| manager(text, &unit, &managed, true, true);
+        for paths in ["", own] {
+            let current = show(paths);
+            assert_eq!(state(&current).unwrap(), (None, false));
+            let stale = current.replace("NeedDaemonReload=no", "NeedDaemonReload=yes");
+            let why = state(&stale).unwrap_err().to_string();
+            assert!(why.contains("systemctl --user daemon-reload"), "{why}");
+        }
         // The other checks still hold.
         for (from, to) in [
             ("Id=hgl-v3-nats", "Id=other"),
             ("FragmentPath=", "FragmentPath=/other"),
             ("ActiveState=inactive", "ActiveState=activating"),
-            ("NeedDaemonReload=no", "NeedDaemonReload=yes"),
         ] {
             assert!(state(&show(own).replace(from, to)).is_err(), "{to}");
         }
