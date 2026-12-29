@@ -8,22 +8,13 @@
       "description": "This member's saved land decision under the rules. Without a matched row, waivers can still apply. Absence gives no information about the checks.",
       "properties": {
         "rule": {
-          "type": "object",
+          "$ref": "../roles/evt.roles.ready.v1.schema.json#/properties/rule",
           "description": "The lander records the matched flow row at the push. Omit rule and use today's needs if no row matches, the row is unreadable or a condition is unknown.",
           "properties": {
-            "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"},
-            "rev": {"type": "integer", "minimum": 0, "description": "The row's set.rev, or zero without set."},
             "needs": {
-              "type": "array",
-              "description": "Copy steps.land.needs before waivers. If the row omits land, use pull-request, reviewed, signed, no-finding, merges, no-hold, tested. An unknown proof remains unmet.",
-              "items": {
-                "type": "string",
-                "pattern": "^[a-z][a-z0-9-]{0,63}$",
-                "description": "Open list: `pull-request`, `reviewed`, `signed`, `no-finding`, `merges`, `no-hold`, `tested`, `tested-alone`; a reader takes any other as \"other\"."
-              }
+              "description": "Copy steps.land.needs before waivers. If the row omits land, use pull-request, reviewed, signed, no-finding, merges, no-hold, tested. An unknown proof remains unmet."
             }
-          },
-          "required": ["id", "rev", "needs"]
+          }
         },
         "exceptions": {
           "type": "array",
@@ -49,7 +40,39 @@
           }
         }
       },
-      "required": ["exceptions"]
+      "required": ["exceptions"],
+      "oneOf": [
+        {
+          "description": "Without a row only waivers can change the default proofs.",
+          "properties": {
+            "rule": {"enum": []},
+            "exceptions": {"items": {"properties": {"kind": {"const": "waived"}}}}
+          }
+        },
+        {
+          "description": "A positive revision always has a setter and a reason.",
+          "required": ["rule"],
+          "properties": {
+            "rule": {"properties": {"rev": {"minimum": 1}}},
+            "exceptions": {"items": {"required": ["by", "reason"]}}
+          }
+        },
+        {
+          "description": "At revision zero an omission can lack both fields when the row has no set. Waivers still require both.",
+          "required": ["rule"],
+          "properties": {
+            "rule": {"properties": {"rev": {"const": 0}}},
+            "exceptions": {
+              "items": {
+                "oneOf": [
+                  {"required": ["by", "reason"]},
+                  {"properties": {"by": {"enum": []}, "reason": {"enum": []}}}
+                ]
+              }
+            }
+          }
+        }
+      ]
     },
     "train_remaining": {
       "type": "object",
