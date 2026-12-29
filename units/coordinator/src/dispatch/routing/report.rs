@@ -711,24 +711,6 @@ fn bound_quote(message: &str, limit: usize) -> String {
     }
 }
 
-#[cfg(test)]
-mod quote_tests {
-    use super::*;
-
-    #[test]
-    fn cuts_never_leave_a_bare_quote_prefix() {
-        let quote = format!("> First\n> \n> {}\n", "word ".repeat(32));
-        let cut = super::super::sendback::CUT;
-        for end in [1, 2, 8, 9, 10, 11, 12, 13] {
-            let limit = cut.len() + 1 + end;
-            let shown = bound_quote(&quote, limit);
-            assert!(shown.len() <= limit);
-            assert!(shown.ends_with(cut));
-            assert!(shown.lines().all(|line| line.starts_with("> ")), "{shown}");
-        }
-    }
-}
-
 fn id_of(task: &Task, trigger: u64, mark: Option<&str>) -> String {
     let scope = crate::review::scope(task);
     match mark {
@@ -1031,5 +1013,23 @@ impl Handling<'_> {
             *rev = j.save(hub, Some(*rev)).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod quote_tests {
+    use super::*;
+
+    #[test]
+    fn cuts_never_leave_a_bare_quote_prefix() {
+        let quote = format!("> First\n> \n> {}\n", "word ".repeat(32));
+        let cut = super::super::sendback::CUT;
+        for end in [1, 2, 8, 9, 10, 11, 12, 13] {
+            let limit = cut.len() + 1 + end;
+            let shown = bound_quote(&quote, limit);
+            assert!(shown.len() <= limit);
+            assert!(shown.ends_with(cut));
+            assert!(shown.lines().all(|line| line.starts_with("> ")), "{shown}");
+        }
     }
 }
