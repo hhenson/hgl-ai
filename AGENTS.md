@@ -14,8 +14,8 @@
 - The tooling stays generic. Repositories, hosts, forges, publish targets and labels come from configuration, never from code. [WRK-30, docs/design.md]
 - Code that runs on the farm is Rust, unless there is a good reason. [WRK-42, hgl-ai#1444]
 - A prototype in Python, Ruby or Perl goes into `scratch-prototypes/`, and nothing of the farm uses that directory. [hgl-ai#1444]
-- Outside `scratch-prototypes/`, `structure` rejects new Python, Ruby and Perl files and symlinks to that directory throughout the repository. The path filter applies only to searches for references in file contents. [units/README.md, crates/ci/src/scripts.rs]
-- For those references it scans `crates/` except `tests`, `fixtures`, `examples`, `tests.rs` and the scanner, plus `recipes/`, `.github/`, `.forgejo/`, `.cargo/`, `ci/`, `containers/`, `packaging/`, `skill/`, root `Cargo.toml` and `build.rs`. Elsewhere only `.sh` files are scanned. Review covers root `recipe.toml` and extensionless helpers. [units/README.md, crates/ci/src/scripts.rs]
+- Outside `scratch-prototypes/`, `structure` rejects new Python, Ruby and Perl files and symlinks to that directory throughout the repository. On farm input paths it also rejects directory symlinks and searches file contents for references to `scratch-prototypes/`. [units/README.md, crates/ci/src/scripts.rs]
+- Farm inputs include `crates/` except `tests`, `fixtures`, `examples`, `tests.rs` and the scanner, plus `recipes/`, `.github/`, `.forgejo/`, `.cargo/`, `ci/`, `containers/`, `packaging/`, `skill/`, root `Cargo.toml` and `build.rs`. Elsewhere only paths ending in `.sh` qualify. Review covers root `recipe.toml` and extensionless helpers. [units/README.md, crates/ci/src/scripts.rs]
 - A Python script that needs tests before it can be trusted is a code smell. If it cannot be validated at once, it is probably too large. [WRK-42]
 - An example of a published contract is never changed. A version that proves wrong gets the next number. [contracts/README.md, design/v3/3-contracts.md]
 
