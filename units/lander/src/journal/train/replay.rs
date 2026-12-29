@@ -304,6 +304,7 @@ async fn a_job_belongs_to_its_pair_even_when_two_units_have_the_same_platform() 
         change: None,
         originals: &[],
         after: gate.after(),
+        visit: None,
         moved: None,
         asked,
         past: None,

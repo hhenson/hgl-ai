@@ -309,6 +309,13 @@ impl Visits {
             .and_then(|s| Some((s.moved?, s.floor)))
     }
 
+    pub(crate) fn timed_visit(&self, pr: u64, made: Time) -> Option<&str> {
+        self.seen
+            .get(&pr)
+            .filter(|s| s.made == made && s.timed)
+            .map(|s| s.visit.as_str())
+    }
+
     /// The EVT place after which evidence counts for `pr`'s noted visit, if `made` matches.
     pub fn after(&self, pr: u64, made: Time) -> Option<u64> {
         self.seen

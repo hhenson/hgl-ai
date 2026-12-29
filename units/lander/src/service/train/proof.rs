@@ -139,6 +139,7 @@ impl Tip {
                 change: own.map(|(change, _)| change),
                 originals,
                 after,
+                visit: None,
                 moved: gate.moved(),
                 asked,
                 past: None,

@@ -88,6 +88,7 @@ impl Lander {
             change: None,
             originals: &originals,
             after: gate.after(),
+            visit: None,
             moved: gate.moved(),
             asked: &lane.asked,
             past: None,

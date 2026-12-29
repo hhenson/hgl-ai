@@ -2277,6 +2277,7 @@ impl Lander {
             };
             let seen = self.visits(&mut lane.visits, &lane.repo).await?;
             let moved = seen.move_bound(ask.pr, made);
+            let visit = seen.timed_visit(ask.pr, made).map(str::to_owned);
             let observed = seen.after(ask.pr, made).unwrap_or(0);
             if moved.is_some() {
                 view.restore_visit_times(self.hub.as_ref(), made).await?;
@@ -2295,7 +2296,7 @@ impl Lander {
             let recorded_ids = self.recorded_for_ask(lane, ask).await?;
             let known = (originals.as_slice(), &recorded_ids);
             let life = lane.lives.get(&ask.request).copied();
-            let visit = (visit_after, life);
+            let key = plan::request_visit(visit_after, visit.as_deref());
             for (unit, platform) in &targets {
                 let pair = (unit.as_str(), platform.as_str());
                 if plan::started_on(
@@ -2304,12 +2305,19 @@ impl Lander {
                     ask,
                     main,
                     pair,
-                    (visit_after, cutoff.timed_bound()),
+                    (visit_after, cutoff.timed_bound(), visit.as_deref()),
                     life,
                 )
                 .await?
-                    || plan::begun_in_another_life(hub, &recorded_ids, ask, main, pair, visit)
-                        .await?
+                    || plan::begun_in_another_life(
+                        hub,
+                        &recorded_ids,
+                        ask,
+                        main,
+                        pair,
+                        (&key, life),
+                    )
+                    .await?
                 {
                     started = true;
                     break;
@@ -3622,6 +3630,10 @@ impl Lander {
                 change: change.as_ref(),
                 originals: &originals,
                 after,
+                visit: asked
+                    .ok()
+                    .filter(|a| a.moved.is_some())
+                    .map(|a| a.visit.as_str()),
                 moved: cutoff.timed_bound(),
                 asked: &lane.asked,
                 past: Some(past),
