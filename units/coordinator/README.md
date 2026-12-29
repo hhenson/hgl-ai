@@ -1164,9 +1164,10 @@ A reviewer's request stands until a newer request, a Ready at another head, a
 push, a send-back or the task's end replaces it (#3713). The decision names the
 head to review. A reviewer's turn needs no `end_head`.
 
-The reason gives the turn and the first non-blank line of each refusal, error or block,
-masked and cut. `evt.roles.blocked` names no turn, so the bridge's
-record of the worker gives it by the time. A control seat's `blocked` is
+The reason gives the turn and the first non-blank line of each refusal or error.
+It quotes blocked reports and recorded closing messages across paragraphs, with
+redaction and a marker where the quotation is cut. `evt.roles.blocked` names
+no turn, so the bridge's record of the worker gives it by the time. A control seat's `blocked` is
 ignored, by the seat's parts. A turn whose `idle` breaks its contract is
 refused, and so is one whose `role` the contract does not have (#4161).
 `evt.bridge.turn` is read as v2 and as v3, and `doc.bridge.seat` too.

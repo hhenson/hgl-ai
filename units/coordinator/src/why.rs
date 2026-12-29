@@ -60,7 +60,14 @@ pub async fn turn_message(hub: &dyn Hub, place: u64) -> Result<Done> {
         .await?
         .with_context(|| format!("EVT {place} is no longer available"))?;
     let message = match event.env.kind.as_str() {
-        "evt.roles.blocked" => event.body["text"].as_str().map(str::to_owned),
+        "evt.roles.blocked"
+            if matches!(
+                event.env.seat_parts.as_ref().map(|parts| &parts.seat),
+                Some(Seat::Worker { .. })
+            ) =>
+        {
+            event.body["text"].as_str().map(str::to_owned)
+        }
         "evt.bridge.turn"
             if event.body["seat"]["kind"] == "worker"
                 && matches!(event.body["phase"].as_str(), Some("ended" | "failed")) =>
@@ -69,6 +76,7 @@ pub async fn turn_message(hub: &dyn Hub, place: u64) -> Result<Done> {
         }
         _ => None,
     }
+    .filter(|text| !text.trim().is_empty())
     .with_context(|| format!("EVT {place} has no worker message"))?;
     let message = crate::redact::multiline(&message);
     Ok(Done::new(json!({"place":place,"message":message}), message))
@@ -251,7 +259,7 @@ fn describe(out: &mut String, m: &Message) -> std::fmt::Result {
     } else {
         field("reason")
     };
-    let mut lines = reason.split('\n');
+    let mut lines = reason.lines();
     writeln!(out, "  reason: {}", lines.next().unwrap_or_default())?;
     for line in lines {
         writeln!(out, "    {line}")?;

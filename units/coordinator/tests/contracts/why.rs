@@ -145,12 +145,13 @@ fn reasons(result: &Value) -> Vec<&str> {
 #[test]
 fn why_shows_paragraphs_and_turn_message_reads_a_remote_turn_record() {
     let rig = Rig::new();
-    let reason = "Turn ended.\n\n> First paragraph.\n> \n> Second paragraph.";
+    let reason = "Turn ended.\n\n> First paragraph.\n> \n> Second paragraph.\n";
     let decision = rig.event(&decision("paragraphs", 12, reason));
     rig.timeline(12, &[&decision]);
     let (code, shown, err) = rig.ask(&["why", "hgl-ai#12"]);
     assert_eq!(code, 0, "{err}");
     assert!(shown.contains("    > First paragraph.\n    > \n    > Second paragraph."));
+    assert!(!shown.contains("    > Second paragraph.\n    \n"));
     assert_eq!(reasons(&rig.json("hgl-ai#12")), [reason]);
 
     let mut ended =
@@ -168,6 +169,34 @@ fn why_shows_paragraphs_and_turn_message_reads_a_remote_turn_record() {
     assert_eq!(code, 0, "{err}");
     let value: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(value["message"], words);
+}
+
+#[test]
+fn turn_message_rejects_control_reports_and_blank_worker_messages() {
+    let rig = Rig::new();
+    let mut control = example("roles/evt.roles.blocked.v1.examples/ok/blocked.json");
+    control["env"].as_object_mut().unwrap().remove("seat");
+    control["env"]["role"] = json!("controller");
+    control["env"]["seat_parts"] =
+        json!({"kind":"topic","name":"controller","repo":"demo","issue":12});
+    let mut blocked = control.clone();
+    blocked["env"]["id"] = json!("blank-block");
+    blocked["env"]["role"] = json!("implementor");
+    blocked["env"]["seat_parts"] = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+    blocked["body"]["text"] = json!(" \n\t");
+    let mut ended =
+        example("bridge/evt.bridge.turn.v2.examples/ok/ended-idle-ready-build-refused.json");
+    ended["body"]["summary"] = json!(r"\n\t");
+    for event in [control, blocked, ended] {
+        let kind = event["env"]["kind"].as_str().unwrap();
+        let place = rig
+            .player
+            .hub
+            .inject(kind, serde_json::to_vec(&event).unwrap());
+        let (code, _, err) = rig.ask(&["turn-message", &place.seq.to_string()]);
+        assert_ne!(code, 0);
+        assert!(err.contains("has no worker message"), "{err}");
+    }
 }
 
 #[test]

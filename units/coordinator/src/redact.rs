@@ -35,7 +35,7 @@ pub fn turn_summary(body: &serde_json::Value) -> Option<String> {
     if summary.len() >= 8189 && summary.ends_with('…') {
         text.push_str("\n… (cut in the turn record)");
     }
-    Some(text)
+    (!text.trim().is_empty()).then_some(text)
 }
 
 /// The line that ends a quote which does not have the whole text.
@@ -79,6 +79,10 @@ mod tests {
         let words = "First paragraph.\n\nKeep the literal \\n and \"quotes\".";
         let turn = serde_json::json!({"summary": escape(words)});
         assert_eq!(turn_summary(&turn).as_deref(), Some(words));
+        for blank in ["", " ", "\t\n\r\n"] {
+            let turn = serde_json::json!({"summary": escape(blank)});
+            assert_eq!(turn_summary(&turn), None);
+        }
 
         let words = format!("{}\n\nNext paragraph.", "é".repeat(4094));
         let turn = serde_json::json!({"summary": single_line(&words, 8192)});

@@ -496,11 +496,11 @@ impl Report {
                 .collect(),
         };
         let owner = matches!(decides, Decides::Owner);
-        if let Some(message) = &message {
-            item.parts.insert(
-                0,
-                format!("\n{}", excerpt(message, tuning.escalation_bytes)),
-            );
+        let message_reason = message
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| excerpt(&text, tuning.escalation_bytes));
+        if let Some(message) = &message_reason {
+            item.parts.insert(0, format!("\n{message}"));
         }
         let mut reason = what;
         for (k, v) in &said {
@@ -525,7 +525,7 @@ impl Report {
             reason_bytes: Some(tuning.escalation_bytes),
             // Masked above. Its escapes must not be escaped again.
             reason: crate::redact::bound(reason, tuning.escalation_bytes),
-            message_reason: message.map(|message| excerpt(&message, tuning.escalation_bytes)),
+            message_reason,
             text: fit(title, &[item], tuning.sendback_note_bytes.min(ESCALATION)),
             worker,
             decided: false,
@@ -656,7 +656,11 @@ impl Report {
         };
         let reason = if reminder {
             reason
-        } else if let Some(message) = &self.message_reason {
+        } else if let Some(message) = self
+            .message_reason
+            .as_deref()
+            .filter(|text| !text.is_empty())
+        {
             // Keep the reason's existing bound, including its heading.
             let limit = self
                 .reason_bytes
@@ -699,10 +703,29 @@ fn bound_quote(message: &str, limit: usize) -> String {
         end -= 1;
     }
     let kept = message[..end].trim_end();
-    if kept.is_empty() {
+    let kept = kept.strip_suffix("\n>").unwrap_or(kept);
+    if kept.is_empty() || kept == ">" {
         cut.to_owned()
     } else {
         format!("{kept}\n{cut}")
+    }
+}
+
+#[cfg(test)]
+mod quote_tests {
+    use super::*;
+
+    #[test]
+    fn cuts_never_leave_a_bare_quote_prefix() {
+        let quote = format!("> First\n> \n> {}\n", "word ".repeat(32));
+        let cut = super::super::sendback::CUT;
+        for end in [1, 2, 8, 9, 10, 11, 12, 13] {
+            let limit = cut.len() + 1 + end;
+            let shown = bound_quote(&quote, limit);
+            assert!(shown.len() <= limit);
+            assert!(shown.ends_with(cut));
+            assert!(shown.lines().all(|line| line.starts_with("> ")), "{shown}");
+        }
     }
 }
 
