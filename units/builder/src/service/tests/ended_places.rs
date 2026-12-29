@@ -331,6 +331,87 @@ async fn discovery_scans_once_for_all_tasks_and_skips_gaps() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_late_opening_rewinds_the_shared_scan_on_the_same_worker() {
+    let site = Ended::new().await;
+    site.build(SECOND, "running", None, Some("other")).await;
+    site.change(SECOND, |r| r["issue"] = 13.into()).await;
+    site.event(40, "evt.demo.other", Value::Null, json!({}))
+        .await;
+    site.build(FIRST, "pass", None, None).await;
+    let evt = site.made().await;
+    let mut end = site.end("closed", 50).await;
+    end.body["trigger_evt_created"] = json!(evt.created);
+    assert_eq!(site.tell(&end).await.place.seq, 51);
+    site.look().await;
+    assert!(site.h.doc_get(ROW).await.unwrap().is_none());
+
+    // The opening was sampled at 40 but first written after the look through 51.
+    site.change(FIRST, |r| {
+        r["openings"]["host-a"] = json!({"id":"first","evt":evt.created,"seen":evt.last});
+    })
+    .await;
+    site.look().await;
+    assert_eq!(site.place(), (None, 1));
+    site.only_first_is_gone().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quiet_owner_finds_an_end_missed_after_startup() {
+    let site = Ended::new().await;
+    site.script.tree.lock().unwrap().list = Some(json!([]));
+    site.build(FIRST, "pass", None, Some("first")).await;
+    site.change(FIRST, |r| r["published"] = true.into()).await;
+    let owner = site.worker.start(site.h.clone()).await.unwrap();
+    site.worker.slots.first_look().await;
+    let mut rows = site.h.doc_watch(ROW).await.unwrap();
+    let mut end = site.end("closed", 50).await;
+    end.body["trigger_evt_created"] = json!(site.made().await.created);
+    site.tell(&end).await;
+    let interval = site.worker.lane.cfg.waits.get().kept_retry;
+    site.clock
+        .advance(chrono::Duration::from_std(interval).unwrap());
+    while rows.next().await.unwrap().unwrap().value["done"] != true {}
+    owner.abort();
+    assert_eq!(site.place(), (None, 1));
+    assert_eq!(site.saved(FIRST).await["gone"], true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missed_landing_needs_no_local_half_only_when_it_proves_no_artifacts() {
+    for (body, empty) in [
+        (json!({"units":[]}), true),
+        (json!({"units":[{"unit":"demo","platforms":[]}]}), true),
+        (
+            json!({"units":[{"unit":"demo","platforms":["linux-arm64"]}]}),
+            false,
+        ),
+        (json!({"units":[{"unit":"demo"}]}), false),
+        (json!({}), false),
+    ] {
+        let site = Ended::new().await;
+        site.build(FIRST, "pass", None, Some("first")).await;
+        let about = json!({"repo":"demo","issue":12,"pr":40,"head":"a".repeat(40)});
+        site.event(20, "evt.lander.landed", about, body).await;
+        let mut end = site.end("landed", 20).await;
+        end.body["trigger_evt_created"] = json!(site.made().await.created);
+        site.tell(&end).await;
+        for _ in 0..2 {
+            site.restart().await;
+            let row = site.row().await;
+            assert_eq!(row["ended_seq"], 20);
+            if empty {
+                assert_eq!(row["builds"], json!([]));
+                assert_eq!(row["done"], true);
+                assert_eq!(site.place(), (None, 1));
+            } else {
+                assert!(row["builds"].is_null() && row["done"].is_null());
+                assert_eq!(site.place(), stands("first", 0));
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn discovery_continues_past_a_batch_and_waits_for_the_landing() {
     let site = Ended::new().await;
     site.build(FIRST, "pass", None, Some("first")).await;

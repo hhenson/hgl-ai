@@ -180,7 +180,7 @@ it, and why its table was refused, or the full JSON document with
 | --- | --- | --- | --- |
 | `reread` | `30s` | 1 s to 1 h | between two reads of this table |
 | `ready_ask` | `30s` | 1 s to 5 min | for the coordinator's choice of a Ready's host ([Placement](#placement)); the asker's own deadline ends it earlier |
-| `kept_retry` | `30s` | 1 s to 1 h | between two tries to free a checkout that a remote command may still write |
+| `kept_retry` | `30s` | 1 s to 1 h | between checks for missed task ends and retries to free checkouts that remote commands may still write |
 | `owner_retry` | `30s` | 1 s to 1 h | between two tries to take a queued build, or to state what it waits for, after the hub did not answer |
 | `build_limit` | `0s` | 0 s to 7 days | from taking a slot to the result, including preparation, steps, packing and cleanup. Zero uses ten times the usual duration, with a 15 minute minimum. A change counts from the original start. |
 | `fetch_main` | `10m` | 10 s to 1 h | for one fetch of main, which other builds of the repository wait for, and of main of a pinned repository; a running fetch keeps the one it started with |
@@ -1499,9 +1499,13 @@ leaves the checkout to the operator and the builds running.
 
 When resuming cleanup, each builder also looks for missed decisions from the oldest outstanding
 opening on its host. One scan covers all tasks, up to the tail seen at the start of the look.
-After 512 steps the owner yields and schedules another look. A restart can repeat the scan.
-Only an applied decision with a verified trigger goes through the usual cleanup and artifact
-waits. Neither a closed task in State nor a checkout in tree's list proves an end.
+After 512 steps the owner yields and schedules another look. At the tail it continues to
+check every `kept_retry`, even on a quiet host. If a build saves an opening after the scan
+passed it, the next look goes back to the place that opening recorded. A restart can repeat
+the scan. Only an applied decision with a verified trigger goes through the usual cleanup
+and artifact waits. If both deliveries were missed, an explicit unit list in the verified
+landing can prove that no artifacts were due. Missing unit information leaves the wait in
+place. Neither a closed task in State nor a checkout in tree's list proves an end.
 
 The task's record keeps the event's place, its time and the time at which EVT was made
 (`ended_seq`, `ended_at`, `ended_evt`). They bound each retry, that after an override too:

@@ -603,8 +603,7 @@ pub struct Worker {
     /// What the last look at the ages of the claims found.
     claims_seen: Arc<tokio::sync::watch::Sender<Option<hgl_ai_kit::Check>>>,
     retry_landing: Arc<tokio::sync::Notify>,
-    /// EVT and the last place searched for missed task ends.
-    end_scan: Arc<tokio::sync::Mutex<Option<(hgl_ai_kit::Time, u64)>>>,
+    end_scan: Arc<tokio::sync::Mutex<Option<landing::EndScan>>>,
     /// A build has met a fault of main to tell.
     faults: Arc<tokio::sync::Notify>,
     cleanup: Arc<tokio::sync::Mutex<()>>,
@@ -3177,7 +3176,7 @@ impl Worker {
             let task = m.env.about.as_ref().context("no task")?;
             let repo = task.repo.as_deref().context("missing repo")?;
             let issue = task.issue.context("no issue")?;
-            let end = self.end_part(h.as_ref(), m, repo, issue).await?;
+            let (end, _) = self.end_part(h.as_ref(), m, repo, issue).await?;
             self.record_landing(h.as_ref(), repo, issue, end).await?;
         }
         Ok(())

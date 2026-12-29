@@ -74,6 +74,14 @@ pub(super) fn landing(h: &dyn Hub, repo: &str, issue: u64) -> String {
 /// Any event names EVT to the hub.
 pub(super) const EVT: &str = "evt.coordinator.decision";
 
+/// The cursor covers only openings visible when the scan began. A build may
+/// save its opening long after sampling EVT in `note_opening`.
+pub(super) struct EndScan {
+    evt: hgl_ai_kit::Time,
+    through: u64,
+    openings: BTreeSet<(String, u64, String, u64)>,
+}
+
 pub(super) const REMADE: &str = "EVT was made again after the end";
 const LOST: &str = "a landing is no longer in EVT, and its artifacts are not on record";
 const UNDATED: &str = "an earlier builder recorded the end, without the event of it";
@@ -216,13 +224,17 @@ fn keep_date(row: &mut Doc) {
     }
 }
 
-/// Whether the landing with this `body` has an artifact to build.
-fn has_artifacts(body: &Value) -> bool {
-    let mut units = body["units"].as_array().into_iter().flatten();
-    units.any(|unit| {
-        let platforms = unit["platforms"].as_array();
-        platforms.is_some_and(|all| !all.is_empty())
-            && !unit["unit"].as_str().is_some_and(crate::unit::is_area)
+/// Only an explicit list can prove that no artifact build is due.
+fn no_artifacts(body: &Value) -> bool {
+    body["units"].as_array().is_some_and(|units| {
+        units.iter().all(|unit| {
+            let (Some(name), Some(platforms)) =
+                (unit["unit"].as_str(), unit["platforms"].as_array())
+            else {
+                return false;
+            };
+            platforms.is_empty() || crate::unit::is_area(name)
+        })
     })
 }
 
@@ -234,15 +246,19 @@ pub(super) fn is_end_decision(m: &Message) -> bool {
         && matches!(m.body["action"].as_str(), Some("landed" | "closed"))
 }
 
-/// What the decision `m` says of the end of its task: the event that it names, read at its
-/// place, with the number under which this builder keeps the artifacts of a landing, or why
-/// nothing proves when the task ended.
+/// The verified trigger and, for a landing, the number under which its artifacts are kept.
+struct Verified {
+    end: Ending,
+    number: Option<u64>,
+    empty: bool,
+}
+
 async fn ending(
     h: &dyn Hub,
     m: &Message,
     task: (&str, u64),
     pulls: &BTreeSet<u64>,
-) -> Result<std::result::Result<(Ending, Option<u64>), &'static str>> {
+) -> Result<std::result::Result<Verified, &'static str>> {
     let Some(seq) = m.body["trigger"].as_u64().filter(|seq| *seq > 0) else {
         return Ok(Err("the decision names no event that ended the task"));
     };
@@ -272,7 +288,11 @@ async fn ending(
     }
     let about = event.env.about.as_ref();
     let number = about.and_then(|about| about.issue.or(about.pr));
-    Ok(Ok((Ending { seq, evt, at }, number)))
+    Ok(Ok(Verified {
+        end: Ending { seq, evt, at },
+        number,
+        empty: no_artifacts(&event.body),
+    }))
 }
 
 fn warn_left(place: &str, why: &str) {
@@ -1276,7 +1296,7 @@ impl Worker {
             return Ok(false);
         };
         if event.env.kind != "evt.lander.landed" || builds.is_empty() {
-            return Ok(event.env.kind == "evt.lander.landed" && !has_artifacts(&event.body));
+            return Ok(event.env.kind == "evt.lander.landed" && no_artifacts(&event.body));
         }
         for id in builds {
             let id = id.as_str().context("bad artifact id")?;
@@ -1382,14 +1402,15 @@ impl Worker {
         Ok(today.then_some(part))
     }
 
-    /// The half that the decision `m` on the end of the task gives.
+    /// The decision's half and, for recovery only, the landing half we can
+    /// reconstruct when the verified trigger explicitly requires no builds.
     pub(super) async fn end_part(
         &self,
         h: &dyn Hub,
         m: &Message,
         repo: &str,
         issue: u64,
-    ) -> Result<Value> {
+    ) -> Result<(Value, Option<(u64, Value)>)> {
         let row = h.doc_get(&landing(h, repo, issue)).await?;
         let history = self.history(h).await?;
         let docs = docs_of(&history, repo, issue);
@@ -1401,13 +1422,13 @@ impl Worker {
         let mut end = ending(h, m, (repo, issue), &pulls).await?;
         if closed
             && m.body.get("trigger_evt_created").is_none()
-            && let Ok((told, _)) = end
-            && !is_of_today(row.as_ref(), &told, m.place.seq)
+            && let Ok(told) = &end
+            && !is_of_today(row.as_ref(), &told.end, m.place.seq)
         {
             end = Err("nothing proves of which EVT the closure is that the decision names");
         }
         Ok(match end {
-            Ok((end, number)) => {
+            Ok(Verified { end, number, empty }) => {
                 let mut part = end.part(&m.env.id);
                 part["ended_told"] = m.place.seq.into();
                 if closed {
@@ -1415,12 +1436,18 @@ impl Worker {
                 } else if number != Some(issue) {
                     part["landed_as"] = json!(number);
                 }
-                part
+                let landing = number.filter(|_| !closed && empty).map(|number| {
+                    (
+                        number,
+                        json!({"builds":[],"landed_seq":end.seq,"landed_evt":end.evt}),
+                    )
+                });
+                (part, landing)
             }
             Err(why) => {
                 let place = format!("{}={repo}={issue}", self.lane.cfg.host);
                 warn_left(&place, why);
-                json!({"left":why,"left_by":m.env.id})
+                (json!({"left":why,"left_by":m.env.id}), None)
             }
         })
     }
@@ -1468,7 +1495,7 @@ impl Worker {
     /// A build home can have an opening but no delivery of its end. Search from the
     /// oldest such opening to a fixed tail, once for all tasks. Limit each look so
     /// long histories yield to the owner's other work. Restarts can repeat the scan.
-    async fn discover_ends(&self, h: &dyn Hub) -> Result<()> {
+    pub(super) async fn discover_ends(&self, h: &dyn Hub) -> Result<()> {
         use hgl_ai_kit::{EventStep, Place};
 
         let mut cursor = self.end_scan.lock().await;
@@ -1476,30 +1503,37 @@ impl Worker {
         let history = self.history(h).await?;
         let host = self.lane.cfg.host.as_str();
         let mut tasks = BTreeMap::new();
+        let mut openings = BTreeSet::new();
+        let previous = cursor.as_ref().filter(|scan| scan.evt == evt.created);
+        let mut after = previous.map_or(evt.last, |scan| scan.through);
         for doc in history.values() {
             let r = &doc.value;
             let opening = &r["openings"][host];
-            if !opening["id"].is_string() || (r["gone"] == true && r["host"] == host) {
+            if r["gone"] == true && r["host"] == host {
                 continue;
             }
+            let Some(id) = opening["id"].as_str() else {
+                continue;
+            };
             let (Some(repo), Some(issue)) = (r["repo"].as_str(), task_issue(r)) else {
                 continue;
             };
             let Some(seen) = opening_seen(opening, evt.created) else {
                 continue;
             };
+            let key = (repo.to_owned(), issue, id.to_owned(), seen);
+            if previous.is_none_or(|scan| !scan.openings.contains(&key)) {
+                after = after.min(seen);
+            }
+            openings.insert(key);
             let first = tasks.entry((repo, issue)).or_insert(seen);
             *first = (*first).min(seen);
         }
-        let Some(mut after) = tasks.values().copied().min() else {
+        let Some(first) = tasks.values().copied().min() else {
             *cursor = None;
             return Ok(());
         };
-        if let Some((made, seq)) = *cursor
-            && made == evt.created
-        {
-            after = after.max(seq);
-        }
+        after = after.max(first);
         let tail = Place::new(&evt.stream, evt.last);
         let filters = [EVT.to_owned()];
         for _ in 0..512 {
@@ -1530,10 +1564,17 @@ impl Worker {
             if m.body["trigger"].as_u64().is_none_or(|seq| seq <= seen) {
                 continue;
             }
-            let part = self.end_part(h, &m, repo, issue).await?;
+            let (part, landing) = self.end_part(h, &m, repo, issue).await?;
+            if let Some((number, half)) = landing {
+                self.record_landing(h, repo, number, half).await?;
+            }
             self.record_landing(h, repo, issue, part).await?;
         }
-        *cursor = Some((evt.created, after));
+        *cursor = Some(EndScan {
+            evt: evt.created,
+            through: after,
+            openings,
+        });
         if after < tail.seq {
             self.retry_landing.notify_one();
         }

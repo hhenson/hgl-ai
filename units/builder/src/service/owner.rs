@@ -750,6 +750,9 @@ impl Worker {
                 loop {
                     worker.kept_pause(h.as_ref()).await;
                     worker.free_kept(h.as_ref(), None).await;
+                    // A missed decision need not cause any queue or artifact write here.
+                    // Search even if the opening itself appeared after the first look.
+                    worker.looked("task ends", worker.discover_ends(h.as_ref()).await);
                 }
             };
             let waits = async {
