@@ -1018,6 +1018,10 @@ async fn way_out(
         "queued" | "running" => {
             let end = format!("{over} end {id} --reason TEXT");
             let host = row["host"].as_str().unwrap_or_default();
+            // The Windows service does not handle overrides.
+            if row["platform"] == "windows" && !is_unplaced(row) {
+                return Ok(Some((format!("check the Windows builder on {host}"), None)));
+            }
             // A builder that gives no sign of life would not get the request.
             let other = match in_turn(h) {
                 true => None,
@@ -2865,6 +2869,27 @@ mod tests {
             shown["way_out"],
             format!("hgl-ai build again {}", id(7)).as_str()
         );
+    }
+
+    #[tokio::test]
+    async fn windows_way_out_names_the_build_host() {
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        hub.rights(&crate::rights(true));
+        hub.connect("builder.host-a")
+            .doc_create(
+                "doc.builder.sign.host-a",
+                json!({"host":"host-a","owner":0,"holds_secs":60,"runs":true}),
+            )
+            .await
+            .unwrap();
+        let op = hub.connect("operator");
+        for status in ["queued", "running"] {
+            let row = json!({
+                "id":WINDOWS_BUILD,"host":"host-b","platform":"windows","status":status
+            });
+            let way = way_out(&op, &row, None).await.unwrap().unwrap();
+            assert_eq!(way, ("check the Windows builder on host-b".into(), None));
+        }
     }
 
     /// hgl-ai#4518

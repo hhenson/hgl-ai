@@ -579,6 +579,9 @@ impl<'a> Unit<'a> {
     /// Put the program of a set in place, as a new file: a running one keeps its own.
     fn replace(&self, set: &Path) -> Result<()> {
         let binary = &self.profile.binary;
+        if self.worker_client() {
+            self.keep_client_images()?;
+        }
         let new = files::with(binary, ".new");
         files::remove(&new)?;
         let from = File::open(set.join(&self.profile.name))?;
@@ -591,6 +594,37 @@ impl<'a> Unit<'a> {
         fs::rename(&new, binary)?;
         sync_dir(binary.parent().context("invalid binary")?)?;
         self.matches(None, set)
+    }
+
+    fn worker_client(&self) -> bool {
+        self.profile.paired && matches!(self.profile.name.as_str(), "builder" | "tester")
+    }
+
+    /// Keep the executable of a job that maps the file about to be replaced.
+    fn keep_client_images(&self) -> Result<()> {
+        let pair = self.pair()?;
+        let binary = &self.profile.binary;
+        let image = files::identity(binary)?;
+        let boot = self.boot()?;
+        for slot in [Slot::A, Slot::B] {
+            let Some(pid) = pair.pid(slot)? else {
+                continue;
+            };
+            if !pair.files_of(pid)?.contains(&image) {
+                continue;
+            }
+            let path = binary.with_file_name(format!("client-{}", slot.letter()));
+            let next = files::with(&path, ".new");
+            files::remove(&next)?;
+            fs::hard_link(binary, &next)?;
+            fs::rename(&next, &path)?;
+            files::publish(
+                &files::with(&path, ".pid"),
+                format!("{boot} {pid}\n").as_bytes(),
+                0o644,
+            )?;
+        }
+        Ok(())
     }
 
     fn finish(&self, slot: &Path, set: &Path) -> Result<()> {
@@ -673,7 +707,13 @@ impl<'a> Unit<'a> {
 
     fn select(&self, step: &str, slot: Slot) -> Result<()> {
         let text = format!("{step}{}\n", slot.letter());
-        self.publish(&self.state.join("slot"), text.as_bytes(), 0o600)
+        self.publish(&self.state.join("slot"), text.as_bytes(), 0o600)?;
+        if self.worker_client() {
+            let selected = if step == "start " { slot.other() } else { slot };
+            let path = self.profile.binary.with_file_name("client-slot");
+            files::publish(&path, selected.letter().as_bytes(), 0o644)?;
+        }
+        Ok(())
     }
 
     fn start(&self, slot: Slot) -> Result<()> {
