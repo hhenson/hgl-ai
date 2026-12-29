@@ -298,13 +298,17 @@ fn turn(b: &Value, v: u32) -> Result<()> {
             "invalid idle"
         );
     }
-    // A v2 reader ignores these v3 fields.
-    if let Some(parts) = b.get("last_message_parts").filter(|_| v == 3) {
+    // Of v3 only, as the refused Ready below. Nothing here reads them.
+    for field in ["summary_truncated", "last_message_parts"] {
+        let place = format!("#/properties/{field}");
         ensure!(
-            crate::schema::accepts_at(&schema, "#/properties/last_message_parts", parts),
-            "invalid shared message part count"
+            v != 3
+                || b.get(field)
+                    .is_none_or(|x| crate::schema::accepts_at(&schema, &place, x)),
+            "invalid {field}"
         );
     }
+    // Of v3 only: to a v2 turn it is a field that a reader ignores.
     if let Some(refused) = b.get("ready_refused").filter(|_| v == 3) {
         let pushed = match b.get("end_head") {
             None if b["can_write"] == false => b.get("start_head"),
@@ -509,7 +513,7 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             };
             Ok(Fact::Reading(crate::allowance::Reading { login, account }))
         }
-        // Only the triage passes read these two (dispatch/triage.rs).
+        // Only the notes to triage need these two (dispatch/triage.rs, refill.rs).
         ("evt.bridge.note", 1) => {
             ensure!(
                 bridge && crate::schema::accepts("evt.bridge.note.v1", b),
@@ -521,6 +525,14 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             ensure!(
                 m.env.sender == "scheduler" && crate::schema::accepts("evt.scheduler.tick.v1", b),
                 "invalid tick"
+            );
+            Ok(Fact::Other)
+        }
+        // Only the search for more work reads it (dispatch/refill.rs).
+        ("evt.roles.refilled", 1) => {
+            ensure!(
+                bridge && crate::schema::accepts("evt.roles.refilled.v1", b),
+                "invalid answer to a refill"
             );
             Ok(Fact::Other)
         }
@@ -1328,6 +1340,19 @@ mod tests {
     /// What a restart has of it.
     fn saved(step: &Step) -> Step {
         serde_json::from_value(json!(step)).unwrap()
+    }
+
+    #[test]
+    fn only_v3_checks_the_summary_truncated_flag() {
+        let mut example: Value = serde_json::from_str(include_str!(
+            "../../../contracts/bridge/evt.bridge.turn.v3.examples/ok/ended-with-cut-summary.json"
+        ))
+        .unwrap();
+        let body = &mut example["body"];
+        turn(body, 3).unwrap();
+        body["summary_truncated"] = json!("true");
+        assert!(turn(body, 3).is_err());
+        turn(body, 2).unwrap();
     }
 
     #[test]

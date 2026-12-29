@@ -1407,6 +1407,9 @@ use altered::{Altered, counted, during, expire, keeping};
 #[path = "routing/recovery.rs"]
 mod recovery;
 
+#[path = "routing/refill.rs"]
+mod refill;
+
 #[path = "routing/seats.rs"]
 mod seats;
 

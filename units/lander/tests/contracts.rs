@@ -96,6 +96,19 @@ fn withdrawal_matches_the_original_request_even_after_a_retry() {
 }
 
 #[test]
+fn several_train_members_are_public_but_only_one_push_can_be_recovered() {
+    let q = queue();
+    let mut public = q.document();
+    public["asks"][1]["under_way"] = json!(true);
+    let members = read_document("hgl-ai", &public).unwrap();
+    assert_eq!(members.iter().filter(|a| a.under_way).count(), 2);
+
+    let mut private = json!(q);
+    private["asks"][1]["under_way"] = json!(true);
+    assert!(Queue::restore("hgl-ai", &private).is_err());
+}
+
+#[test]
 fn one_attempt_at_a_time_and_a_lost_response_freezes_the_queue() {
     let mut q = queue();
     let mut m = request();

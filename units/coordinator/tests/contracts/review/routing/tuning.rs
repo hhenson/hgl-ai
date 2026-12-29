@@ -41,7 +41,8 @@ async fn health_shows_the_values_in_force_and_what_was_refused() {
                     override_request_seconds 300 (default 300), \
                     again_request_seconds 70 (default 70), \
                     ready_linux_weight 1 (default 1), ready_macos_weight 1 (default 1), \
-                    seat_failure_threshold 3 (default 3), triage_retry_seconds 600 (default 600)";
+                    seat_failure_threshold 3 (default 3), triage_retry_seconds 600 (default 600), \
+                    refill_files 200 (default 200)";
     let now = shown().await;
     assert_eq!((now.level, now.detail.as_str()), (Level::Ok, defaults));
 

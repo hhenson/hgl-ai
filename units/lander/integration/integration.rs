@@ -139,6 +139,7 @@ impl Rig {
             facts: "f".repeat(64),
             issues: vec![12],
             after: 0,
+            trail: Vec::new(),
             began: 0,
         }
     }
