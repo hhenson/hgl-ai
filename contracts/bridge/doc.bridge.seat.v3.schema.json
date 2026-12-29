@@ -101,7 +101,7 @@
             "properties": {
               "result": {
                 "type": "object",
-                "description": "Optional display snapshot on an admitted build or test match. The bridge copies only the named fields present in the verified build record and, for note.test, the verified test run record. Writers omit logs, paths and private request data, including in step reasons. The snapshot leaves the scope and authority of the match unchanged.",
+                "description": "Optional display snapshot on an admitted build or test match. The bridge copies only the named fields present in the verified build record and, for note.test, the verified test run record. Writers omit logs, paths and private request data, including in step reasons. The snapshot leaves the scope and authority of the match unchanged. Writers and readers refuse a result on any match kind other than build or direct test.",
                 "properties": {
                   "build": {
                     "type": "object",
@@ -154,37 +154,36 @@
                           ],
                           "oneOf": [
                             {},
-                            {
-                              "required": [
-                                "log"
-                              ]
-                            },
-                            {
-                              "required": [
-                                "artifacts"
-                              ]
-                            },
-                            {
-                              "required": [
-                                "first_attempt"
-                              ]
-                            }
+                            {"required": ["log"]},
+                            {"required": ["log_dir"]},
+                            {"required": ["path"]},
+                            {"required": ["log_path"]},
+                            {"required": ["artifacts"]},
+                            {"required": ["first_attempt"]}
                           ]
                         }
                       }
                     },
                     "oneOf": [
                       {},
-                      {
-                        "required": [
-                          "log_dir"
-                        ]
-                      },
-                      {
-                        "required": [
-                          "asked"
-                        ]
-                      }
+                      {"required": ["log"]},
+                      {"required": ["log_dir"]},
+                      {"required": ["path"]},
+                      {"required": ["log_path"]},
+                      {"required": ["asked"]},
+                      {"required": ["request"]},
+                      {"required": ["requester"]},
+                      {"required": ["test_plan"]},
+                      {"required": ["test"]},
+                      {"required": ["handoff"]},
+                      {"required": ["completion"]},
+                      {"required": ["files"]},
+                      {"required": ["packed"]},
+                      {"required": ["errors"]},
+                      {"required": ["tests"]},
+                      {"required": ["resources"]},
+                      {"required": ["notify"]},
+                      {"required": ["notify_parts"]}
                     ]
                   },
                   "test": {
@@ -193,6 +192,26 @@
                 },
                 "required": [
                   "build"
+                ],
+                "oneOf": [
+                  {},
+                  {"required": ["log"]},
+                  {"required": ["log_dir"]},
+                  {"required": ["path"]},
+                  {"required": ["log_path"]},
+                  {"required": ["asked"]},
+                  {"required": ["request"]},
+                  {"required": ["requester"]},
+                  {"required": ["test_plan"]},
+                  {"required": ["handoff"]},
+                  {"required": ["completion"]},
+                  {"required": ["files"]},
+                  {"required": ["packed"]},
+                  {"required": ["errors"]},
+                  {"required": ["tests"]},
+                  {"required": ["resources"]},
+                  {"required": ["notify"]},
+                  {"required": ["notify_parts"]}
                 ]
               }
             }
@@ -688,6 +707,22 @@
   "oneOf": [
     {
       "properties": {
+        "turn": {
+          "properties": {
+            "matched": {
+              "additionalProperties": {
+                "description": "A result can accompany only an admitted build or direct test match.",
+                "oneOf": [
+                  {},
+                  {
+                    "properties": {"kind": {"enum": ["debug", "tests", "question"]}},
+                    "required": ["result"]
+                  }
+                ]
+              }
+            }
+          }
+        },
         "seat": {
           "properties": {
             "kind": {
@@ -706,6 +741,9 @@
     },
     {
       "properties": {
+        "turn": {
+          "$ref": "#/oneOf/0/properties/turn"
+        },
         "seat": {
           "properties": {
             "kind": {

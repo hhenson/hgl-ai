@@ -1,142 +1,46 @@
 {
-  "args": ["--request", "turn.json", "--json"],
+  "args": ["--request", "release-turn.json", "--json"],
   "exit": 0,
   "request": {
-    "turn_id": "20261220T020400Z-host-a-impl-demo-7-1-3",
-    "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 7},
+    "turn_id": "20261221T090000Z-host-b-impl-demo-41-1-2",
+    "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 41},
     "role": "implementor",
-    "binding": {
-      "runtime": "claude",
-      "family": "claude",
-      "model": "vendor/model-1",
-      "number": 1,
-      "host": "host-a",
-      "account": "worker-a",
-      "session": "vendor/model-1-[impl-demo#7]"
-    },
-    "target": {"kind": "tree", "repo": "demo", "issue": 7},
-    "notes": [
-      {
-        "seq": 120010,
-        "delivery": 1,
-        "note": {
-          "env": {
-            "id": "test-20261220-020200-cd0000",
-            "kind": "note.test",
-            "v": 1,
-            "time": "20261220T020350Z",
-            "sender": "tester",
-            "about": {
-              "repo": "demo",
-              "issue": 7,
-              "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
-              "ask": "ask-ready-worker"
-            },
-            "to_parts": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 7}
-          },
-          "body": {
-            "v": 1,
-            "id": "20261220-020200-cd0000",
-            "repo": "demo",
-            "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
-            "host": "test-a",
-            "platform": "linux",
-            "arch": "x86_64",
-            "executor": "local",
-            "started_at": "20261220T020200Z",
-            "log_dir": "",
-            "status": "pass",
-            "steps": [{"name": "unit", "status": "pass"}],
-            "tests": {"passed": 1, "failed": 0, "skipped": 0},
-            "build": "20261220-020100-ab0000",
-            "kind": "release",
-            "purpose": "ready"
-          }
+    "binding": {"host": "host-b", "number": 1, "runtime": "claude", "family": "claude", "model": "vendor/model-2", "account": "worker-b"},
+    "target": {"kind": "tree", "repo": "demo", "issue": 41},
+    "notes": [{
+      "seq": 120041,
+      "delivery": 1,
+      "note": {
+        "env": {
+          "id": "test-release-41", "kind": "note.test", "v": 1,
+          "time": "20261221T085900Z", "sender": "tester",
+          "about": {"repo": "demo", "issue": 41, "ask": "ask-release-41", "head": "4141414141414141414141414141414141414141"},
+          "to_parts": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 41}
         },
-        "matched": {
-          "id": "ask-ready-worker",
-          "kind": "build",
-          "ref": "20261220-020100-ab0000",
-          "turn": "20261220T015000Z-host-a-impl-demo-7-1-2",
-          "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
-          "purpose": "ready",
-          "platform": "linux",
-          "arch": "x86_64",
-          "result": {
-            "build": {
-              "id": "20261220-020100-ab0000",
-              "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
-              "platform": "linux",
-              "arch": "x86_64",
-              "host": "build-a",
-              "status": "pass",
-              "steps": [
-                {
-                  "name": "compile",
-                  "status": "pass"
-                }
-              ]
-            },
-            "test": {
-              "id": "20261220-020200-cd0000",
-              "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
-              "platform": "linux",
-              "arch": "x86_64",
-              "host": "test-a",
-              "status": "pass",
-              "steps": [
-                {
-                  "name": "unit",
-                  "status": "pass"
-                }
-              ]
-            }
-          }
-        }
-      }
-    ],
-    "handoff": {
-      "revision": 2,
-      "record": {
-        "model": {
-          "turn": "20261220T015000Z-host-a-impl-demo-7-1-2",
-          "done": "Fixed drain.",
-          "next": "Check the debug report."
-        },
-        "role": {
-          "turn": "20261220T015000Z-host-a-impl-demo-7-1-2",
-          "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
-          "commits": ["4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"],
-          "asked": ["20261220-020100-ab0000", "ask-ready-worker"]
-        }
-      }
-    }
-  },
-  "result": {
-    "outcome": "clean",
-    "messages": [
-      {
-        "kind": "evt.roles.ready",
         "body": {
-          "text": "[claude] Ready for demo#7 at 4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695.",
-          "branch": "q7-drain"
-        },
-        "about": {"repo": "demo", "issue": 7, "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"}
+          "v": 1, "id": "20261221-085000-cd0041", "repo": "demo",
+          "head": "4141414141414141414141414141414141414141",
+          "host": "test-b", "platform": "linux", "arch": "x86_64", "executor": "local",
+          "started_at": "20261221T085000Z", "log_dir": "",
+          "build": "20261221-084000-ab0041", "kind": "release", "purpose": "ready", "status": "pass",
+          "steps": [],
+          "tests": {"passed": 1, "failed": 0, "skipped": 0}
+        }
+      },
+      "matched": {
+        "id": "ask-release-41", "kind": "build", "ref": "20261221-084000-ab0041",
+        "head": "4141414141414141414141414141414141414141", "purpose": "ready",
+        "platform": "linux", "arch": "x86_64",
+        "result": {
+          "build": {"id": "20261221-084000-ab0041", "status": "pass"},
+          "test": {"id": "20261221-085000-cd0041", "status": "pass", "steps": [{"name": "unit", "status": "pass"}]}
+        }
       }
-    ],
-    "handoff": {
-      "role": {
-        "turn": "20261220T020400Z-host-a-impl-demo-7-1-3",
-        "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
-        "commits": [],
-        "asked": ["20261220-020100-ab0000"]
-      }
-    },
-    "round_end": {
-      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
-      "branch": "task",
-      "pushed": true,
-      "commits": []
-    }
-  }
+    }],
+    "handoff": {"revision": 1, "record": {"role": {
+      "turn": "20261221T083000Z-host-b-impl-demo-41-1-1",
+      "head": "4141414141414141414141414141414141414141", "asked": ["ask-release-41"]
+    }}}
+  },
+  "result": {"outcome": "clean", "messages": []}
 }
