@@ -57,10 +57,9 @@ impl Faulty {
         hub: &Bus,
         pick: impl Fn(&str, &str, &Value) -> Fault + Send + Sync + 'static,
     ) -> Bus {
-        Arc::new(Self {
-            hub: hub.clone(),
-            pick: Box::new(pick),
-            turn: true,
+        Self::picked(hub, move |call, name, value| match call {
+            "hold" => Fault::Invalid,
+            _ => pick(call, name, value),
         })
     }
 
@@ -226,7 +225,8 @@ impl Hub for Faulty {
         if self.turn {
             return Err(HubError::Invalid(format!("hold {prefix}")));
         }
-        self.hub.doc_hold(prefix).await
+        self.call("hold", prefix, &Value::Null, self.hub.doc_hold(prefix))
+            .await
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         let fault = (self.pick)("keys", prefix, &Value::Null);

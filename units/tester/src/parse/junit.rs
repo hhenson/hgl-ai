@@ -437,6 +437,11 @@ impl<'a> Reader<'a> {
                 }
                 b'<' if suite_root(rest) => return true,
                 b'<' if element_start(rest) => {
+                    if let Some(length) = printed_object(rest) {
+                        self.pos += length;
+                        self.log_prefix = Some(self.pos);
+                        continue;
+                    }
                     // Check the candidate's ancestors from the outermost
                     // element, including across line and attribute boundaries.
                     let Some(token) = self.next(None) else {
@@ -991,6 +996,97 @@ fn element_start(rest: &[u8]) -> bool {
         rest.get(1),
         Some(b'a'..=b'z' | b'A'..=b'Z' | b'_' | b':' | b'/' | 128..=255)
     )
+}
+
+/// The length of an object as Python prints it: `<function f at 0x7f00>`, `<class 'int'>`,
+/// `<module 'm' from 'm.py'>` or `<Color.RED: 1>`. None of these is a tag. It is on one line
+/// and holds no `=` and no other `<`, except the names of local functions, so it cannot hide
+/// a part of a report.
+fn printed_object(rest: &[u8]) -> Option<usize> {
+    let mut end = 1;
+    loop {
+        match *rest.get(end)? {
+            b'>' => break,
+            b'<' => {
+                let local: [&[u8]; 2] = [b"<locals>", b"<lambda>"];
+                end += local
+                    .iter()
+                    .find(|name| rest[end..].starts_with(name))?
+                    .len();
+            }
+            b'\r' | b'\n' | b'=' => return None,
+            _ => end += 1,
+        }
+    }
+    // The name ends where a tag's name ends: at any white space (see parse_tag).
+    let object = std::str::from_utf8(&rest[1..end]).ok()?;
+    let (name, value) = object.split_once(char::is_whitespace)?;
+    let is_name = name
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':'));
+    if name.is_empty() || !is_name || report_element(name.trim_end_matches(':').as_bytes()) {
+        return None;
+    }
+    let quote = |c| matches!(c, '"' | '\'');
+    let is_quoted = |text: &str| {
+        ['"', '\''].iter().any(|&q| {
+            text.strip_prefix(q)
+                .and_then(|text| text.strip_suffix(q))
+                .is_some_and(|text| !text.contains(quote))
+        })
+    };
+    let printed = match name {
+        "class" | "enum" => is_quoted(value),
+        "module" => value
+            .split_once(" from ")
+            .is_some_and(|(module, file)| is_quoted(module) && is_quoted(file)),
+        _ if name.ends_with(':') => {
+            let digits = value.strip_prefix('-').unwrap_or(value);
+            is_quoted(value) || !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+        }
+        _ => object
+            .rsplit_once(" at 0x")
+            .is_some_and(|(before, address)| {
+                !before.contains(quote)
+                    && !address.is_empty()
+                    && address.bytes().all(|b| b.is_ascii_hexdigit())
+            }),
+    };
+    printed.then_some(end + 1)
+}
+
+/// The retry's log can print an example suite with the name of a test that failed.
+#[test]
+fn text_that_is_no_printed_object_keeps_an_earlier_failure() {
+    let suite = |case: &str| format!("<testsuite>{case}</testsuite>");
+    let failed = suite(r#"<testcase name="x"><failure/></testcase>"#);
+    let failed = parse(failed.as_bytes(), None);
+    let passed = suite(r#"<testcase name="x"/>"#);
+    for (prefix, complete) in [
+        ("<function f at 0x7f00>", true),
+        ("<testcase<lambda> at 0x7f00>", false),
+        ("<testcase\u{a0}at 0x7f00>", false),
+        ("<testcase\u{a0}object at 0x7f00>", false),
+        ("<wrapper 1oops>", false),
+        ("<wrapper 1 \"unfinished>", false),
+        ("<wrapper 1>", false),
+        ("<wrapper 'text'>", false),
+        ("<wrapper \"unfinished at 0x7f00>", false),
+        ("<wrapper at 0x7f00oops>", false),
+        ("<wrapper: 1oops>", false),
+        ("<class 'int' \"unfinished>", false),
+        ("<testcase: 1>", false),
+        ("<\u{a0}testcase at 0x7f00>", false),
+        ("<class<lambda>\"unfinished 'int'>", false),
+        ("<function t.<locals>.<lambda> at 0x7f00>", true),
+    ] {
+        for space in ["", "\n"] {
+            let log = format!("{prefix}{space}{passed}");
+            let retry = parse(log.as_bytes(), None);
+            assert_eq!(!retry.incomplete_xml, complete, "{log}");
+            assert_eq!(failed.xml_failures_covered_by(&retry), complete, "{log}");
+        }
+    }
 }
 
 fn suite_root(rest: &[u8]) -> bool {
