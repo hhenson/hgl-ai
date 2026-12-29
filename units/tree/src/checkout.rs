@@ -809,6 +809,7 @@ impl Trees {
                 && real_dir(&primary.join("build"))?
             {
                 seed_output(&primary.join("build"), &build)?;
+                drop_cmake_trees(&build)?;
                 seed_roots(primary, dir)?;
             } else {
                 mkdir(&build)?
@@ -958,6 +959,33 @@ fn seed_roots(primary: &Path, dir: &Path) -> Result<()> {
     std::fs::write(&target, record).map_err(|e| TreeError::io(&target, e))
 }
 
+/// Remove the copied build trees of CMake and Ninja that stand directly in `build`. Their
+/// files name the sources of the place that they were made in, which the sandbox on macOS
+/// refuses to a build of another place.
+fn drop_cmake_trees(build: &Path) -> Result<()> {
+    let entries = std::fs::read_dir(build).map_err(|e| TreeError::io(build, e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| TreeError::io(build, e))?;
+        let dir = entry.path();
+        let kind = entry.file_type().map_err(|e| TreeError::io(&dir, e))?;
+        if !kind.is_dir() {
+            continue;
+        }
+        for name in [".ninja_deps", "CMakeCache.txt"] {
+            let marker = dir.join(name);
+            match marker.symlink_metadata() {
+                Ok(_) => {
+                    std::fs::remove_dir_all(&dir).map_err(|e| TreeError::io(&dir, e))?;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(TreeError::io(&marker, e)),
+            }
+        }
+    }
+    Ok(())
+}
+
 fn seed_output(source: &Path, target: &Path) -> Result<()> {
     if clone_tree(source, target).is_ok() {
         return Ok(());
@@ -976,4 +1004,32 @@ fn seed_output(source: &Path, target: &Path) -> Result<()> {
         return Err(invalid("copying build output failed"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_seeded_build_keeps_all_but_the_trees_of_cmake_and_ninja() {
+        let root = tempfile::tempdir().unwrap();
+        for file in [
+            "out",
+            "groups/a/lib",
+            "groups/a/CMakeCache.txt",
+            "cpp-plain/CMakeCache.txt",
+            "cpp-fast/.ninja_deps",
+        ] {
+            let file = root.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "made").unwrap();
+        }
+        drop_cmake_trees(root.path()).unwrap();
+        for kept in ["out", "groups/a/lib", "groups/a/CMakeCache.txt"] {
+            assert!(root.path().join(kept).is_file(), "{kept}");
+        }
+        for gone in ["cpp-plain", "cpp-fast"] {
+            assert!(!root.path().join(gone).exists(), "{gone}");
+        }
+    }
 }
