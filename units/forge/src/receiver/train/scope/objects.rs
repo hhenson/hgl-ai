@@ -215,7 +215,10 @@ mod tests {
 
     #[test]
     fn reads_stop_at_one_byte_over_the_configured_ceiling() {
-        assert_eq!(read_bounded("éa".as_bytes(), "gate input", 3).unwrap(), "éa");
+        assert_eq!(
+            read_bounded("éa".as_bytes(), "gate input", 3).unwrap(),
+            "éa"
+        );
         assert!(read_bounded(&b"\xff"[..], "gate input", 1).is_err());
         let mut bytes = &b"abcde"[..];
         assert!(read_bounded(&mut bytes, "gate input", 3).is_err());
