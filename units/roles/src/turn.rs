@@ -505,9 +505,13 @@ impl Checkout {
             (warnings, text, rec.pr)
         })?;
         match ready {
-            ReadyAtHead::Build(build) => {
-                Ok(note_send::ready_build(j, head, build, warnings.as_deref()))
-            }
+            ReadyAtHead::Build(build) => Ok(note_send::ready_build(
+                j,
+                head,
+                &note_send::new_build_id(),
+                build,
+                warnings.as_deref(),
+            )),
             ReadyAtHead::Pushed(remarks) => {
                 let branch = self
                     .file
@@ -632,8 +636,10 @@ async fn a_ready_rule_selects_what_goes_out_after_push() {
             panic!("Ready must wait for the release tests");
         };
         let head = "a".repeat(40);
-        let ask = note_send::ready_build(&job, &head, body, None);
+        let id = "20261229-194527-000001";
+        let ask = note_send::ready_build(&job, &head, id, body, None);
         assert_eq!(ask["kind"], "req.builder.run");
+        assert_eq!(ask["body"]["id"], id);
         assert_eq!(ask["body"]["test"], json!({"release":true}));
 
         let pass = json!({"body":{"build":"build-1"}});
@@ -673,6 +679,15 @@ async fn a_ready_rule_selects_what_goes_out_after_push() {
     ] {
         assert!(text.contains(part), "{text}");
     }
+
+    // A standalone wait opened before the stack rule applied still completes by its pass.
+    let pass = json!({"body":{"build":"build-1"}});
+    let ready = note_send::stamp_ready(&job, &Cause::Pass(&pass), "topic", &head, None, None);
+    assert_eq!(ready["body"]["rule"], request["flow"]);
+    let text = ready["body"]["text"].as_str().unwrap();
+    assert!(text.contains("Release tests passed on build build-1."));
+    assert!(text.contains("completed the original standalone test wait"));
+    assert!(text.contains("current turn carries rule stack (revision 8)"));
 }
 
 fn stamp(j: &Job) -> Stamp {

@@ -587,8 +587,13 @@ pub(crate) fn new_build_id() -> String {
 }
 
 /// `build` names the unit and its platform at `head`.
-pub fn ready_build(job: &Job, head: &str, build: Value, format_warnings: Option<&str>) -> Value {
-    let id = new_build_id();
+pub fn ready_build(
+    job: &Job,
+    head: &str,
+    id: &str,
+    build: Value,
+    format_warnings: Option<&str>,
+) -> Value {
     let mut about = job.task();
     about["head"] = json!(head);
     let mut body = about.clone();
@@ -641,15 +646,19 @@ pub fn stamp_ready(
     };
     let tests = if job.ready_on_push() {
         let rule = job.flow.as_ref().unwrap();
-        let by_rule = format!(
-            "By rule {} (revision {}), Ready does not wait for standalone release tests. No test pass is stated.",
+        let rule = format!(
+            "rule {} (revision {})",
             rule["id"].as_str().unwrap(),
             rule["rev"]
         );
-        if matches!(cause, Cause::Override(..)) {
-            format!("{tests} {by_rule}")
-        } else {
-            by_rule
+        match cause {
+            Cause::Pass(_) => format!(
+                "{tests} This completed the original standalone test wait. The current turn carries {rule}, which supplies no test pass."
+            ),
+            Cause::Override(..) => format!("{tests} The current turn carries {rule}."),
+            Cause::Pushed(_) => format!(
+                "By {rule}, Ready does not wait for standalone release tests. No test pass is stated."
+            ),
         }
     } else {
         tests
