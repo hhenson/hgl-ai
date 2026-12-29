@@ -889,6 +889,16 @@ impl Lander {
             .iter()
             .filter_map(|m| m.recipe_wait.map(|waited| (m.staged.pr, waited)))
             .collect();
+        // A due edit has the standalone gate's status. Until that gate
+        // pins, keep the count for the same visit in the admission order.
+        if saved.is_none()
+            && let Some(first) = ready.first_mut()
+            && let Some(old) = waiting.get(&first.request)
+            && first.visit == old.visit
+            && first.staged.head == old.staged.head
+        {
+            first.recipe_wait = old.recipe_wait;
+        }
         journal.save_train(ready, saved).await?;
         train.refusals = journal.train_refusals();
         let mut failed = None;

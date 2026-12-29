@@ -78,25 +78,29 @@ async fn a_recipe_first_in_line_with_three_behind_it_keeps_its_gate() -> Result<
     Ok(())
 }
 
-#[tokio::test]
-async fn a_recipe_gets_its_gate_after_two_landings_even_across_a_restart() -> Result<()> {
-    let run = ordinary(8, 2).await?;
-    let tip = gate(&run, &[35, 36]).await?;
+async fn denied(run: Run, tip: &Staged, waited: u32) -> Result<Run> {
     enable(&run, 2, 0)?;
-    pass_tip(&run, &tip).await?;
+    pass_tip(&run, tip).await?;
     idle(&run).await;
     let doc = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
     assert!(doc.value["train_gate"].is_null());
     assert_eq!(doc.value["train"][0]["staged"]["pr"], 34);
-    assert_eq!(doc.value["train"][0]["recipe_wait"], 1);
+    assert_eq!(doc.value["train"][0]["recipe_wait"], waited);
     enable(&run, 2, 4)?;
-    let run = run.restarted().await?;
+    run.restarted().await
+}
+
+#[tokio::test]
+async fn a_recipe_gets_its_gate_after_two_landings_even_across_a_restart() -> Result<()> {
+    let run = ordinary(8, 2).await?;
+    let tip = gate(&run, &[35, 36]).await?;
+    let run = denied(run, &tip, 1).await?;
     let next = gate(&run, &[37, 38]).await?;
     let run = run.restarted().await?;
     assert_eq!(gate(&run, &[37, 38]).await?, next);
     let status = told(&run.hub, 34).pop().unwrap();
     assert!(row(&status, 5).1.contains("1 so far"));
-    pass_tip(&run, &next).await?;
+    let run = denied(run, &next, 2).await?;
     gate(&run, &[34]).await?;
     assert_eq!(landings(&run.hub), [35, 36, 37, 38]);
     run.running.stop().await?;
