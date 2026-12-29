@@ -26,7 +26,11 @@ mod execution {
             let root = self.root.path().canonicalize().unwrap();
             git(&root, &["clone", "-q", origin.to_str().unwrap(), "src"]);
             let main = format!("{}={repo}", self.h.host().unwrap());
-            let issue = if task { 12 } else { crate::lane::FIRST_POOL_TREE };
+            let issue = if task {
+                12
+            } else {
+                crate::lane::FIRST_POOL_TREE
+            };
             let key = format!("{main}={issue}");
             fs::write(
                 root.join("main.json"),
@@ -196,8 +200,10 @@ mod execution {
             .await
             .unwrap();
         let rev = worker.h.doc_create(&key(FIRST), r.clone()).await.unwrap();
+        had_place(h, MAC, "demo", 12).await;
+        let end = ended_with(h, 9, json!([FIRST])).await;
         peer.worker
-            .record_landing(h, "demo", 12, json!({"ended":true,"builds":[FIRST]}))
+            .record_landing(h, "demo", 12, end)
             .await
             .unwrap();
         peer.worker.lane.cfg.waits.set(crate::waits::Waits {
@@ -243,13 +249,21 @@ mod execution {
         fs::write(root.join("remove.json"), refusal["result"].to_string()).unwrap();
         fs::write(root.join("remove.exit"), refusal["exit"].to_string()).unwrap();
         let h = site.h.as_ref();
+        for (id, issue) in [(FIRST, 12), (SECOND, 13)] {
+            let mut r = record(id, "pass");
+            r["issue"] = issue.into();
+            r["published"] = true.into();
+            let r = placed(h, r).await;
+            h.doc_create(&key(id), r).await.unwrap();
+        }
+        let end = ended_with(h, 9, json!([])).await;
         site.worker
-            .record_landing(h, "demo", 12, json!({"ended":true,"builds":[]}))
+            .record_landing(h, "demo", 12, end.clone())
             .await
             .unwrap();
         let owner = site.worker.start(site.h.clone()).await.unwrap();
         site.worker
-            .record_landing(h, "demo", 13, json!({"ended":true,"builds":[]}))
+            .record_landing(h, "demo", 13, end)
             .await
             .unwrap();
         for issue in [12, 13] {
@@ -464,8 +478,9 @@ mod execution {
             }
             for site in [&mac, &linux] {
                 let h = site.h.as_ref();
+                let end = ended(h, event.place.seq).await;
                 site.worker
-                    .record_landing(h, "hgl-ai", 1007, json!({"ended":true}))
+                    .record_landing(h, "hgl-ai", 1007, end)
                     .await
                     .unwrap();
                 let key = format!("doc.builder.retire.{}.hgl-ai.1007", h.host().unwrap());
@@ -574,25 +589,42 @@ mod execution {
             let owner_a = a.worker.start(a.h.clone()).await.unwrap();
             let owner_b = b.worker.start(b.h.clone()).await.unwrap();
             let mut first = a.serve().await;
-            let event = landed(&head);
+            for (site, id) in [(&linux, FIRST), (&mac, SECOND)] {
+                let h = site.h.as_ref();
+                let mut r = record(id, "pass");
+                r["host"] = h.host().unwrap().into();
+                r["issue"] = 1007.into();
+                r["started_at"] = "20261201T120000Z".into();
+                r["published"] = true.into();
+                let r = placed(h, r).await;
+                h.doc_create(&key(id), r).await.unwrap();
+            }
+            let artifacts = async |h: &dyn Hub| {
+                let mut rows = records(h).await.unwrap();
+                rows.retain(|r| r["purpose"] == "artifact");
+                rows
+            };
+            let mut event = landed(&head);
+            event.place = memory.inject("evt.lander.landed", event.encode());
+            let of = event.env.about.as_ref().unwrap();
+            let about = json!({"repo":"demo","issue":1007,"pr":of.pr,"head":of.head});
             let decision = json!({"env":{"id":"decision","kind":"evt.coordinator.decision","v":2,
-                "time":"20261218T172001Z","sender":"coordinator","about":{"repo":"demo","issue":1007}},
-                "body":{"action":"landed","state":"applied","trigger":0,"rule":"end","to":null,"reason":"task ended","candidates":[]}});
+                "time":"20261218T172001Z","sender":"coordinator","about":about},
+                "body":{"action":"landed","state":"applied","trigger":event.place.seq,"rule":"end","to":null,"reason":"task ended","candidates":[]}});
             memory.inject(
                 "evt.coordinator.decision",
                 serde_json::to_vec(&decision).unwrap(),
             );
-            memory.inject("evt.lander.landed", event.encode());
             handled(&mut first).await;
             a.worker.drained().await;
-            let rows = records(a.h.as_ref()).await.unwrap();
+            let rows = artifacts(a.h.as_ref()).await;
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0]["status"], "pass", "{}", rows[0]);
             assert!(!a.root.path().join("removed").exists());
             let mut second = b.serve().await;
             handled(&mut second).await;
             b.worker.drained().await;
-            let rows = records(a.h.as_ref()).await.unwrap();
+            let rows = artifacts(a.h.as_ref()).await;
             assert_eq!(rows.len(), 2);
             for row in &rows {
                 assert_eq!(row["status"], "pass", "{row}");

@@ -2805,11 +2805,71 @@ async fn a_newer_landing_during_a_slot_wait_ends_the_old_build_before_checkout()
     assert!(saved["reason"].as_str().unwrap().contains(FIRST));
     assert!(site.script.tree.lock().unwrap().makes.is_empty());
     assert_eq!(worker.slots.available_permits(), 1);
-    worker
-        .record_landing(h, "demo", 12, json!({"ended":true,"builds":[SECOND]}))
-        .await
-        .unwrap();
+    had_place(h, "host-a", "demo", 12).await;
+    let end = ended_with(h, 9, json!([SECOND])).await;
+    worker.record_landing(h, "demo", 12, end).await.unwrap();
     assert_eq!(site.script.tree.lock().unwrap().removed, ["host-a=demo=12"]);
+}
+
+/// hgl-ai#6654: tree tells the opening once, as it gives the checkout.
+#[tokio::test(start_paused = true)]
+async fn a_build_keeps_the_opening_of_its_place_and_the_end_removes_that_one() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let sound = "[[step]]\nname='lint'\nrun='true'\n";
+    // Also where the checkout is good for nothing.
+    let broken = "[[step]]\nname='lint'\n";
+    for (recipe, lost) in [
+        (sound, false),
+        (sound, true),
+        (broken, false),
+        (broken, true),
+    ] {
+        let mut site = Site::new(recipe).await;
+        site.script.tree.lock().unwrap().checkout["opening"] = "first".into();
+        let fenced = Arc::new(AtomicBool::new(false));
+        let (lane, seen) = (site.worker.lane.clone(), fenced.clone());
+        *site.script.make.lock().unwrap() = Some(Box::new(move || {
+            seen.store(lane.is_fenced(PLACE), SeqCst);
+        }));
+        // The hub takes the first write that has the opening, and its answer is lost.
+        let left = AtomicBool::new(lost);
+        let h = faulty::Faulty::picked(&site.h, move |call, name, value| {
+            let opening = call == "put" && name == key(FIRST) && !value["openings"].is_null();
+            match opening && left.swap(false, SeqCst) {
+                true => faulty::Fault::Lost,
+                false => faulty::Fault::No,
+            }
+        });
+        let ask = site.ask(FIRST);
+        site.worker.submit(h, ask).await.unwrap();
+        let row = site.ended_after_tries(FIRST).await;
+        assert_eq!(row["status"] == "pass", recipe == sound, "{lost}: {row}");
+        assert_ne!(row["reason"], "builder restarted", "{lost}: {row}");
+        assert!(fenced.load(SeqCst));
+        assert!(!site.worker.lane.is_fenced(PLACE));
+        site.worker.drained().await;
+        let h = site.h.as_ref();
+        let evt = h.stream_state("evt.coordinator.decision").await.unwrap();
+        let had = site.saved(FIRST).await["openings"]["host-a"].clone();
+        assert_eq!(had["id"], "first", "{lost}");
+        assert_eq!(had["evt"], json!(evt.created));
+        assert!(had["seen"].as_u64().unwrap() <= evt.last);
+
+        site.clock.advance(chrono::Duration::seconds(2));
+        let at = (&site.memory, h);
+        let end = decided(at, "landed", ("hgl-ai", 12), evt.last + 1).await;
+        let place = crate::lane::scripted::Place {
+            opening: Some("first".into()),
+            ..Default::default()
+        };
+        site.script.tree.lock().unwrap().place = Some(place);
+        site.worker.handle(site.h.clone(), &end).await.unwrap();
+        let part = json!({"builds":[],"landed_seq":evt.last + 1,"landed_evt":evt.created});
+        let landed = site.worker.record_landing(h, "hgl-ai", 12, part);
+        landed.await.unwrap();
+        assert_eq!(site.script.tree.lock().unwrap().removed, [PLACE]);
+        assert_eq!(site.saved(FIRST).await["gone"], true);
+    }
 }
 
 /// hgl-ai#3465: the kit fences the hub of an unskipped landing once its handler returns,

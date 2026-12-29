@@ -33,30 +33,35 @@ async fn a_piece_and_a_log_behind_a_landing_wait_for_no_read_of_each_build() {
     // The artifact stays in the queue, and its job waits before it looks at other builds.
     site.control("draining").await;
     log_fixture(&site.worker.lane.cfg.root, site.h.as_ref(), b"abcdef").await;
+    ended_once((&memory, site.h.as_ref()), ("demo", 72)).await;
+    had_place(site.h.as_ref(), LINUX, "demo", 72).await;
     far(&mut site, &clock).await;
     let mut service = site.serve().await;
     let inject = |event: Value| {
         let kind = event["env"]["kind"].as_str().unwrap().to_owned();
-        memory.inject(&kind, serde_json::to_vec(&event).unwrap());
+        memory
+            .inject(&kind, serde_json::to_vec(&event).unwrap())
+            .seq
     };
-    let decision = |action: &str, issue: u64| {
+    let decision = |action: &str, about: Value, trigger: u64| {
         json!({"env":{"id":action,"kind":"evt.coordinator.decision","v":2,
-            "time":"20261228T052000Z","sender":"coordinator","about":{"repo":"demo","issue":issue}},
-        "body":{"trigger":0,"candidates":[],"state":"applied","to":null,"rule":"end",
+            "time":"20261228T052000Z","sender":"coordinator","about":about},
+        "body":{"trigger":trigger,"candidates":[],"state":"applied","to":null,"rule":"end",
             "action":action,"reason":"the task ended"}})
     };
 
     let began = clock.now();
     let (landing, id, _) = away::landing();
-    let issue = landing.env.about.as_ref().unwrap().issue.unwrap();
-    inject(landing.to_json());
+    let about = landing.env.about.as_ref().unwrap();
+    let about = json!({"repo":"demo","issue":about.issue,"pr":about.pr,"head":about.head});
+    let landed = inject(landing.to_json());
     let status = service
         .wait(|s| s.stuck.is_some() || s.handled.len() == 1)
         .await;
     assert_eq!(status.stuck, None);
 
     let look = memory.gate(&format!("newest:{PREFIX}"));
-    inject(decision("landed", issue));
+    inject(decision("landed", about, landed));
     tokio::select! {
         () = look.reached() => {}
         s = service.wait(|s| s.stuck.is_some() || s.handled.len() == 2) => {
@@ -64,7 +69,13 @@ async fn a_piece_and_a_log_behind_a_landing_wait_for_no_read_of_each_build() {
         }
     }
     // The end of another task looks for its builds, and removes its place.
-    inject(decision("closed", 72));
+    let closed = inject(
+        json!({"env":{"id":"issue-72","kind":"evt.forge.issue","v":1,
+        "time":"20261228T051959Z","sender":"forge","about":{"repo":"demo"}},
+        "body":{"kind":"issue-closed","number":72,"closed_at":"2026-12-28T05:19:58Z"}}),
+    );
+    let about = json!({"repo":"demo","issue":72});
+    inject(decision("closed", about, closed));
     let op = memory.connect("operator");
     let release = async {
         let asked = |kind: &str| memory.stored().iter().any(|m| m.subject == kind);
@@ -75,7 +86,7 @@ async fn a_piece_and_a_log_behind_a_landing_wait_for_no_read_of_each_build() {
     };
     tokio::join!(reads_log_and_piece(&op, None), release);
     let status = service
-        .wait(|s| s.stuck.is_some() || s.handled.len() == 3)
+        .wait(|s| s.stuck.is_some() || s.handled.len() == 4)
         .await;
     assert_eq!(status.stuck, None);
     let done = |(_, _, handled): &(_, _, Handled)| matches!(handled, Handled::Done);

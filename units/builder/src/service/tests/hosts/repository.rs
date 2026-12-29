@@ -35,11 +35,10 @@ async fn a_landing_without_artifacts_frees_the_task_in_either_order() {
             landing.body["units"] = units.clone();
             let about = landing.env.about.clone().unwrap();
             let issue = about.issue.unwrap();
-            let end = json!({"env":{"id":"decision","kind":"evt.coordinator.decision","v":2,
-                    "time":"20261218T172001Z","sender":"coordinator","about":{"repo":repo,"issue":issue}},
-                    "body":{"action":"landed","state":"applied","trigger":0}});
-            let place = hgl_ai_kit::Place::new("EVT", 2);
-            let end = Message::decode(end.to_string().as_bytes(), place).unwrap();
+            landing.place = memory.inject("evt.lander.landed", landing.encode());
+            let at = (&memory, site.h.as_ref());
+            let end = decided(at, "landed", (repo, issue), landing.place.seq).await;
+            had_place(site.h.as_ref(), LINUX, repo, issue).await;
             let (first, second) = if landed_first {
                 (&landing, &end)
             } else {
@@ -63,7 +62,8 @@ async fn a_landing_without_artifacts_frees_the_task_in_either_order() {
                 [format!("{LINUX}={repo}={issue}")],
                 "{units} {landed_first} {restart}"
             );
-            assert!(records(site.h.as_ref()).await.unwrap().is_empty());
+            // That of the task alone.
+            assert_eq!(records(site.h.as_ref()).await.unwrap().len(), 1);
             let claims = site.h.doc_keys(landing::CLAIMS).await.unwrap();
             assert!(claims.is_empty(), "{claims:?}");
         }
