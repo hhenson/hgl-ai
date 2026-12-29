@@ -50,6 +50,14 @@ pub trait Source {
     /// Whether `path` exists in the tree (as a file or a directory), without reading any
     /// file's content, following a link, or exposing Git metadata.
     fn exists(&self, path: &str) -> Result<bool>;
+    /// Read a symlink target without following it. For request trees, callers interpret
+    /// a file at a path reserved for a symlink as the target text.
+    fn link_target(&self, path: &str) -> Result<Option<String>> {
+        if self.exists(path)? {
+            return Ok(None);
+        }
+        self.read(path)
+    }
     /// The names of the directories under `units/` that hold a path of the tree.
     fn units(&self) -> Result<BTreeSet<String>> {
         Ok(self.paths()?.iter().filter_map(|p| unit_of(p)).collect())
@@ -463,6 +471,10 @@ impl Source for Mem {
             return Ok(None);
         }
         Ok(self.0.get(path).cloned())
+    }
+
+    fn link_target(&self, path: &str) -> Result<Option<String>> {
+        self.read(path)
     }
 
     fn exists(&self, path: &str) -> Result<bool> {
