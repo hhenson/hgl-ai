@@ -32,8 +32,16 @@ impl Feed {
 
 pub(super) async fn read(hub: &dyn Hub, filters: &[String]) -> kit::hub::Result<Feed> {
     let tail = hub.events_tail().await?.seq;
+    range(hub, filters, 0, tail).await
+}
+
+pub(super) async fn range(
+    hub: &dyn Hub,
+    filters: &[String],
+    mut from: u64,
+    tail: u64,
+) -> kit::hub::Result<Feed> {
     let mut starts = Vec::new();
-    let mut from = 0;
     while from < tail {
         starts.push(from);
         from += STRETCH;
@@ -52,7 +60,7 @@ pub(super) async fn read(hub: &dyn Hub, filters: &[String]) -> kit::hub::Result<
 }
 
 /// The events after `from`, up to and including `through`.
-pub(super) async fn stretch(
+async fn stretch(
     hub: &dyn Hub,
     filters: &[String],
     from: u64,

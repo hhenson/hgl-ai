@@ -84,6 +84,7 @@ pub(super) struct Watch {
     due: std::collections::BTreeSet<String>,
     jobs: tokio::task::JoinSet<()>,
     activity: Arc<ActivityDocs>,
+    cursors: BTreeMap<String, Arc<tokio::sync::Mutex<Cursor>>>,
 }
 
 impl Watch {
@@ -187,21 +188,33 @@ impl Watch {
             if trees.others(&tree, &[]) != bound::Tree::Free {
                 continue;
             }
-            // Admission::hold takes this same file shared for the whole turn.
-            let lock = match lock::alone(&opts.data_dir, &tree) {
-                Ok(Some(lock)) => lock,
-                Ok(None) => continue,
-                Err(error) => {
-                    tracing::warn!("cannot reserve {tree}: {error}");
-                    continue;
-                }
-            };
+            let cursor = self.cursors.entry(tree.clone()).or_default().clone();
             let bus = bus.clone();
             let roles = opts.roles.clone();
+            let data = opts.data_dir.clone();
             let activity = self.activity.clone();
             self.jobs.spawn(async move {
-                let _lock = lock;
-                if let Err(error) = input.apply(&bus, author, roles, &activity, replay).await {
+                let run = async {
+                    let snapshot = if replay {
+                        None
+                    } else {
+                        let Ok(mut cursor) = cursor.try_lock() else {
+                            return Ok(());
+                        };
+                        let seat = author.as_ref().context("missing author")?;
+                        let page = input.ready(&bus, seat, &mut cursor).await?;
+                        let Some(snapshot) = page else {
+                            return Ok(());
+                        };
+                        Some(snapshot)
+                    };
+                    // Admission::hold shares this file for the whole turn.
+                    let Some(_lock) = lock::alone(&data, &tree)? else {
+                        return Ok(());
+                    };
+                    input.apply(&bus, author, roles, &activity, snapshot).await
+                };
+                if let Err(error) = run.await {
                     tracing::warn!("follow of {tree} remains unsettled: {error:#}");
                 }
             });
@@ -252,6 +265,20 @@ fn offers(bus: &Bus, doc: &Doc) -> Vec<Input> {
         }
     }
     inputs
+}
+
+// One cursor per task tree. An interrupted read resumes after the last
+// complete page. The original message is checked against each new input.
+#[derive(Default)]
+struct Cursor {
+    through: u64,
+    latest: Option<Message>,
+    folded: u64,
+}
+
+struct Snapshot {
+    through: u64,
+    ready: Option<Value>,
 }
 
 #[derive(Default)]
@@ -405,35 +432,81 @@ impl Input {
         Ok(offered.then_some((live.revision, last)))
     }
 
-    // State may have folded the PR before our last Ready. Read the bounded
-    // suffix as well, so consecutive pushes cannot shed that projection.
-    async fn ready(&self, bus: &Bus, author: &Seat) -> Result<Option<Value>> {
+    // Read outside the reservation. A task can be idle through many EVT
+    // pages. Expired places are covered by the checked task timeline and
+    // our own projection receipt, even if state has yet to fold that Ready.
+    async fn ready(
+        &self,
+        bus: &Bus,
+        author: &Seat,
+        cursor: &mut Cursor,
+    ) -> Result<Option<Snapshot>> {
         let task = seat::task(author);
         let line = timeline::Line::read(bus, &task)
             .await?
             .context("waiting for a whole task timeline")?;
         let tail = bus.hub.events_tail().await?.seq;
         ensure!(line.through <= tail, "task timeline ahead of EVT");
+        let folded = line.rows.iter().rev().find(|row| row.kind == ways::MADE);
+        let known = cursor.latest.as_ref().map_or(0, |msg| msg.place.seq);
+        let known = known.max(cursor.folded);
+        if cursor.through > tail || folded.is_some_and(|row| row.place > known) {
+            let msg = match folded {
+                Some(row) => {
+                    let msg = bus.hub.fetch(&row.id).await?;
+                    if let Some(found) = &msg {
+                        ensure!(found.place.seq == row.place, "Ready place changed");
+                    }
+                    msg
+                }
+                None => None,
+            };
+            cursor.folded = folded.map_or(0, |row| row.place);
+            cursor.latest = msg;
+            cursor.through = line.through;
+        }
+        cursor.through = cursor.through.max(line.through);
         let kinds = [ways::MADE.to_owned()];
-        let more = feed::stretch(bus.hub.as_ref(), &kinds, line.through, tail).await?;
-        ensure!(more.gaps.is_empty(), "unread Ready history");
-        for msg in more.events.iter().rev() {
-            if let Some(about) = &msg.env.about
-                && about.repo.as_ref() == Some(&self.repo)
-                && about.issue == Some(self.issue)
-            {
-                return Ok(self.provenance(bus, author, msg));
+        if cursor.through < tail {
+            let end = tail.min(cursor.through.saturating_add(4096));
+            let page = feed::range(bus.hub.as_ref(), &kinds, cursor.through, end).await?;
+            ensure!(page.unread.is_empty(), "unreadable Ready event");
+            for msg in page.events {
+                if let Some(about) = &msg.env.about
+                    && about.repo.as_ref() == Some(&self.repo)
+                    && about.issue == Some(self.issue)
+                {
+                    cursor.latest = Some(msg);
+                }
+            }
+            cursor.through = end;
+            if end < tail {
+                return Ok(None);
             }
         }
-        let latest = line.rows.iter().rev().find(|row| row.kind == ways::MADE);
-        let Some(row) = latest else {
-            return Ok(None);
-        };
-        let Some(msg) = bus.hub.fetch(&row.id).await? else {
-            return Ok(None);
-        };
-        ensure!(msg.place.seq == row.place, "Ready place changed");
-        Ok(self.provenance(bus, author, &msg))
+        let latest = cursor.latest.as_ref();
+        let mut ready = latest.and_then(|msg| self.provenance(bus, author, msg));
+        let token = key_token(&self.repo).map_err(anyhow::Error::msg)?;
+        let key = format!("{JOURNAL}{token}.{}", self.pr);
+        if let Some(doc) = bus.hub.doc_get(&key).await? {
+            let row = &doc.value;
+            let place = row["projected_at"].as_u64().unwrap_or_default();
+            let prior = &row["projected"];
+            if row["result"] == self.head
+                && row["issue"] == self.issue
+                && prior["seat"] == json!(author)
+                && place > 0
+                && place <= tail
+                && folded.is_none_or(|row| row.place <= place)
+                && latest.is_none_or(|msg| msg.place.seq < place)
+            {
+                ready = Some(prior.clone());
+            }
+        }
+        Ok(Some(Snapshot {
+            through: tail,
+            ready,
+        }))
     }
 
     fn provenance(&self, bus: &Bus, author: &Seat, msg: &Message) -> Option<Value> {
@@ -508,7 +581,12 @@ impl Input {
                     row["pending"] = ready;
                 }
             }
-            Some("current") if result["head"] == self.head => {}
+            Some("current") if result["head"] == self.head => {
+                if old["result"] == self.head && old["projected"].is_object() {
+                    row["projected"] = old["projected"].clone();
+                    row["projected_at"] = old["projected_at"].clone();
+                }
+            }
             Some("conflict") => {
                 row["result"] = Value::Null;
                 row["conflict"] = json!(true);
@@ -530,28 +608,24 @@ impl Input {
         author: Option<Seat>,
         roles: PathBuf,
         activity: &ActivityDocs,
-        replay: bool,
+        snapshot: Option<Snapshot>,
     ) -> Result<()> {
         let token = key_token(&self.repo).map_err(anyhow::Error::msg)?;
         let key = format!("{JOURNAL}{token}.{}", self.pr);
         let flight = format!("{FLIGHT}{token}.{}", self.pr);
-        let started = bus.hub.doc_get(&flight).await?;
-        if let Some(doc) = &started {
-            let input = Self::saved(doc).context("invalid follow attempt")?;
-            if input != *self || doc.value["host"] != bus.host()? {
-                return Ok(());
-            }
-        }
+        let mut started = bus.hub.doc_get(&flight).await?;
         let old = bus.hub.doc_get(&key).await?;
         let previous = old.as_ref().map_or(&Value::Null, |d| &d.value);
         if let Some(doc) = &old {
             bus.check("doc.bridge.follow.v1", previous)?;
-            let same = previous["main"] == self.main && previous["head"] == self.head;
-            if let Some(saved) = started.as_ref().filter(|_| same) {
+            let input = Self::saved(doc).context("invalid saved follow")?;
+            if let Some(saved) = &started
+                && Self::saved(saved).as_ref() == Some(&input)
+            {
                 bus.hub.doc_delete(&flight, saved.revision).await?;
+                started = None;
             }
             if pending(previous) {
-                let input = Self::saved(doc).context("invalid saved follow")?;
                 if input.issue == self.issue
                     && let Some(author) = &author
                 {
@@ -560,7 +634,19 @@ impl Input {
                 }
                 return Ok(());
             }
-            if same {
+            if input == *self {
+                return Ok(());
+            }
+        }
+        if let Some(doc) = &started {
+            // Before the compare-and-set to armed, no command may start.
+            // Deleting this exact revision also prevents a late arm.
+            if doc.value["prepared"] == true {
+                bus.hub.doc_delete(&flight, doc.revision).await?;
+                return Ok(());
+            }
+            let input = Self::saved(doc).context("invalid follow attempt")?;
+            if input != *self || doc.value["host"] != bus.host()? {
                 return Ok(());
             }
         }
@@ -571,6 +657,7 @@ impl Input {
             }
             return Ok(());
         }
+        let uncertain = started.is_some();
         let (saved, at, ready, last, recover) = if let Some(doc) = started {
             // A remote push can precede both the PR update and our journal
             // write. Neither today's head nor today's offer proves its fate.
@@ -578,12 +665,27 @@ impl Input {
             let at = row["offer_revision"].as_u64().context("no revision")?;
             let ready = row.get("ready").filter(|r| !r.is_null()).cloned();
             let last = row["last_push"].as_u64();
-            (doc.revision, Revision(at), ready, last, true)
+            // Only the identical live offer, reauthorized under the lock,
+            // allows a normal retry. Roles must check ancestry before retry.
+            let at = Revision(at);
+            let mut recover = true;
+            if let (Some(author), Some(snapshot)) = (&author, snapshot)
+                && snapshot.through == bus.hub.events_tail().await?.seq
+                && snapshot.ready == ready
+                && !blocked(bus, author, None).await?
+            {
+                let live = self.authorized(bus, author, &token, activity).await?;
+                recover = live != Some((at, last));
+            }
+            (doc.revision, at, ready, last, recover)
         } else {
             let Some(author) = &author else {
                 return Ok(());
             };
-            if replay || blocked(bus, author, None).await? {
+            let Some(snapshot) = snapshot else {
+                return Ok(());
+            };
+            if blocked(bus, author, None).await? {
                 return Ok(());
             }
             // Preserve the previous tuple before replacing the public journal.
@@ -593,7 +695,10 @@ impl Input {
                     bus.hub.doc_create(&prior, json!(input)).await?;
                 }
             }
-            let ready = self.ready(bus, author).await?;
+            if snapshot.through != bus.hub.events_tail().await?.seq {
+                return Ok(());
+            }
+            let ready = snapshot.ready;
             let live = self.authorized(bus, author, &token, activity).await?;
             let Some((at, last)) = live else {
                 return Ok(());
@@ -603,16 +708,25 @@ impl Input {
             row["ready"] = json!(ready);
             row["last_push"] = json!(last);
             row["host"] = json!(bus.host()?);
-            let saved = bus.hub.doc_create(&flight, row).await?;
+            row["prepared"] = json!(true);
+            let saved = bus.hub.doc_create(&flight, row.clone()).await?;
             // Fence the write itself. No command has started on this path.
             let live = self.authorized(bus, author, &token, activity).await?;
             if live != Some((at, last)) {
                 bus.hub.doc_delete(&flight, saved).await?;
                 return Ok(());
             }
-            (saved, at, ready, last, false)
+            row["prepared"] = json!(false);
+            let armed = bus.hub.doc_update(&flight, row, saved).await?;
+            (armed, at, ready, last, false)
         };
-        let result = self.invoke(bus, roles, at, recover).await?;
+        let result = match self.invoke(bus, roles, at, recover).await {
+            Err(error) if !uncertain && error.is::<chores::NotStarted>() => {
+                bus.hub.doc_delete(&flight, saved).await?;
+                return Err(error);
+            }
+            result => result?,
+        };
         let now = bus.hub.clock().now();
         let Some(mut row) = self.settled(previous, &result, ready, now)? else {
             // A classified stale input is spent, but is no settled merge.
@@ -651,13 +765,14 @@ impl Input {
     ) -> Result<()> {
         let conflict = row["conflict"] == true;
         let id = self.id(conflict);
-        if let Some(sent) = bus.hub.fetch(&id).await? {
+        let place = if let Some(sent) = bus.hub.fetch(&id).await? {
             let kind = if conflict {
                 "note.sendback"
             } else {
                 ways::MADE
             };
             ensure!(sent.env.kind == kind, "follow id in use");
+            sent.place.seq
         } else if conflict {
             // A pin updater accepts only note.pin. Leave this delivery pending
             // until the coordinator has bound an implementor for takeover.
@@ -673,7 +788,7 @@ impl Input {
             let note = Draft::new("note.sendback", body)
                 .id(id)
                 .about(self.about(&self.head));
-            bus.hub.send_note_to(author, note).await?;
+            bus.hub.send_note_to(author, note).await?.place.seq
         } else {
             let ready = &row["pending"];
             let head = row["result"].as_str().context("missing push")?;
@@ -693,9 +808,14 @@ impl Input {
                 .id(id)
                 .about(self.about(head));
             let draft = seat::stamp(draft, &name, role, login.as_ref())?;
-            bus.hub.publish(draft).await?;
-        }
+            bus.hub.publish(draft).await?.place.seq
+        };
         let mut done = row.clone();
+        if !conflict {
+            done["projected"] = row["pending"].clone();
+            done["projected"]["source"] = json!(self.id(false));
+            done["projected_at"] = json!(place);
+        }
         done.as_object_mut().unwrap().remove("pending");
         done["sent"] = json!(self.id(conflict));
         bus.hub.doc_update(key, done, at).await?;
@@ -773,6 +893,30 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn only_an_unarmed_attempt_can_be_retired_without_roles() -> Result<()> {
+        let bus = Bus::test_bus();
+        let input = offers(&bus, &offer(&bus)).pop().unwrap();
+        let flight = "doc.bridge.following.demo.40";
+        let activity = ActivityDocs::default();
+        let mut row = json!(input);
+        row["host"] = json!(bus.host()?);
+        row["offer_revision"] = json!(31);
+        row["prepared"] = json!(true);
+        let saved = bus.hub.doc_create(flight, row.clone()).await?;
+        let roles = PathBuf::new();
+        input.apply(&bus, None, roles, &activity, None).await?;
+        assert!(bus.hub.doc_get(flight).await?.is_none());
+        row["prepared"] = json!(false);
+        let late = bus.hub.doc_update(flight, row.clone(), saved).await;
+        assert!(late.is_err());
+        bus.hub.doc_create(flight, row).await?;
+        let failed = input.apply(&bus, None, PathBuf::new(), &activity, None);
+        assert!(failed.await.unwrap_err().is::<chores::NotStarted>());
+        assert!(bus.hub.doc_get(flight).await?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn saved_conflict_replays_without_a_live_offer_or_roles() -> Result<()> {
         let bus = Bus::test_bus();
         let input = offers(&bus, &offer(&bus)).pop().unwrap();
@@ -785,6 +929,10 @@ mod tests {
         let author = input.worker("impl");
         assert!(!blocked(&bus, &author, None).await?);
         let at = bus.hub.doc_create(key, row.clone()).await?;
+        let flight = "doc.bridge.following.demo.40";
+        let mut attempt = json!(input);
+        attempt["host"] = json!("old-host");
+        bus.hub.doc_create(flight, attempt).await?;
         let pin = input.worker("pin");
         input.deliver(&bus, &pin, key, &row, at).await?;
         assert!(bus.hub.fetch(&input.id(true)).await?.is_none());
@@ -792,9 +940,10 @@ mod tests {
         let activity = ActivityDocs::default();
         for _ in 0..2 {
             input
-                .apply(&bus, Some(author.clone()), PathBuf::new(), &activity, true)
+                .apply(&bus, Some(author.clone()), PathBuf::new(), &activity, None)
                 .await?;
         }
+        assert!(bus.hub.doc_get(flight).await?.is_none());
         let saved = bus.hub.doc_get(key).await?.unwrap().value;
         assert!(!pending(&saved));
         assert_eq!(saved["paths"], result["paths"]);
@@ -825,7 +974,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn pin_ready_survives_takeover_and_timeline_lag() -> Result<()> {
-        let (bus, state) = Bus::test_with_state();
+        let (bus, state, hub) = Bus::test_hub();
         let mut input = offers(&bus, &offer(&bus)).pop().unwrap();
         let pin = input.worker("pin");
         let body = json!({"branch":"pins","text":"Pinned"});
@@ -840,7 +989,9 @@ mod tests {
                 "state":"WAITING","at":stamp}]});
         let key = "doc.state.timeline.demo.39";
         state.doc_create(key, timeline).await?;
-        let ready = input.ready(&bus, &pin).await?.unwrap();
+        let mut cursor = Cursor::default();
+        let page = input.ready(&bus, &pin, &mut cursor).await?.unwrap();
+        let ready = page.ready.unwrap();
         let head = "c".repeat(40);
         let result = json!({"outcome":"pushed","head":head});
         let now = bus.hub.clock().now();
@@ -856,9 +1007,14 @@ mod tests {
         assert_eq!(event.env.role.as_deref(), Some("pin-updater"));
         assert!(event.env.account.is_none());
         input.head = head;
-        let next = input.ready(&bus, &pin).await?.unwrap();
+        let page = input.ready(&bus, &pin, &mut cursor).await?.unwrap();
+        let next = page.ready.unwrap();
         assert_eq!(next["source"], event.env.id);
         assert_eq!(next["body"], body);
+        hub.remove(&event.place);
+        let mut restarted = Cursor::default();
+        let snapshot = input.ready(&bus, &pin, &mut restarted).await?.unwrap();
+        assert_eq!(snapshot.ready, Some(next));
         Ok(())
     }
 

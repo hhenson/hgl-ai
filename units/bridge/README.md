@@ -523,8 +523,13 @@ Only `offer` for the same input and latest main passes, so a transition to
 `train` withdraws permission. The bridge gives that live revision to
 `roles follow`, which checks both remote refs under the checkout lock and
 proves ancestry on recovery. Before invocation the bridge saves the input,
-revision, host and Ready in `doc.bridge.following.<repo>.<pr>`. After a
-restart this record survives withdrawal of the offer. Recovery requires
+revision, host and Ready in `doc.bridge.following.<repo>.<pr>`. Only a
+successful revision check after reauthorization arms this record for launch.
+A prepared record can be retired by revision, as can a first call that
+failed to spawn. A matching settled journal lets the new host finish
+delivery even if the old host stopped before removing its attempt.
+A normal retry requires fresh authorization for the same offer revision
+and provenance. After withdrawal or a change of offer, recovery requires
 roles support for `follow --recover-only` to check the attempted merge
 without permission to merge again. If unavailable, the attempt stays open.
 
@@ -544,9 +549,12 @@ and tests, still apply.
 
 For a push, `pending` keeps the original Ready body and attribution until
 publication at the new head, even across a change of seat. The bridge
-reads the checked task timeline and any later Ready events up to the
-current stream tail. Only the latest Ready for the input head and
-author qualifies. The bridge starts no turn, build or test to make it.
+reads the checked task timeline and later Ready events before reserving
+the tree. Each pass advances by up to 4096 places. The bridge checks the
+stream tail again under the reservation and keeps the projected Ready
+and its place in the journal to cover expiry before state catches up.
+Only the latest Ready for the input head and author qualifies. The
+bridge starts no turn, build or test to make it.
 The coordinator applies review policy and the lander proves carry. The
 bridge states no review equivalence and transfers no gate.
 

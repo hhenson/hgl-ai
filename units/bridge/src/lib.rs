@@ -179,6 +179,12 @@ impl Bus {
 
     #[cfg(test)]
     fn test_with_state() -> (Bus, Arc<dyn Hub>) {
+        let (bus, state, _) = Self::test_hub();
+        (bus, state)
+    }
+
+    #[cfg(test)]
+    fn test_hub() -> (Bus, Arc<dyn Hub>, kit::hub::memory::MemoryHub) {
         let paths = [PathBuf::from("../../contracts")];
         let p = kit::testing::player::Player::new(&paths).unwrap();
         let state = p.connect(&p.identity("state"));
@@ -190,7 +196,7 @@ impl Bus {
             senders: Default::default(),
             link: None,
         };
-        (bus, state)
+        (bus, state, p.hub)
     }
 
     fn host(&self) -> Result<&str> {

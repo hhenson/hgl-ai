@@ -120,6 +120,15 @@ impl Bridge {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct NotStarted;
+
+impl std::fmt::Display for NotStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("request command did not start")
+    }
+}
+
 /// Run a single JSON request. The file remains alive until the child exits.
 pub(super) async fn request_json(
     program: PathBuf,
@@ -127,8 +136,8 @@ pub(super) async fn request_json(
     request: &Value,
     failure: &str,
 ) -> Result<Value> {
-    let file = tempfile::NamedTempFile::new()?;
-    serde_json::to_writer(file.as_file(), request)?;
+    let file = tempfile::NamedTempFile::new().context(NotStarted)?;
+    serde_json::to_writer(file.as_file(), request).context(NotStarted)?;
     let out = Command::new(program)
         .args(args)
         .arg("--request")
@@ -136,8 +145,11 @@ pub(super) async fn request_json(
         .arg("--json")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
+        .stdout(Stdio::piped())
         .kill_on_drop(true)
-        .output()
+        .spawn()
+        .context(NotStarted)?
+        .wait_with_output()
         .await?;
     ensure!(out.status.success(), "{failure}");
     Ok(serde_json::from_slice(&out.stdout)?)
