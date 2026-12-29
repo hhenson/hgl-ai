@@ -668,10 +668,14 @@ async fn a_land_ask_goes_out_again_with_the_life_that_its_step_saved() {
 async fn a_saved_end_names_its_trigger_even_when_published_in_another_evt() {
     use super::super::landing::restored::remake;
     for legacy in [false, true] {
-        let (p, _, ctx, _) = setup_route(19, true, false).await;
+        // Only the second lifetime has a PR. Otherwise the old review
+        // decision is republished before the saved end and takes place 51.
+        let (p, _, ctx) = coding().await;
         let original = ctx.hub.stream_state("evt.forge.pr").await.unwrap().created;
-        play(&ctx, &pull(30, 40, "pull-request-closed")).await;
-        let close = issue(50, "issue-closed");
+        upgrade(&p, 48);
+        let mut close = issue(50, "issue-closed");
+        inject(&p, &mut close);
+        assert_eq!(close.place.seq, 50);
         p.hub.cut("evt.coordinator.decision", 0);
         assert!(matches!(
             service().handle(&ctx, &close).await,
