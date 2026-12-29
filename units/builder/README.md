@@ -769,16 +769,22 @@ matched by the checkout-relative globs are copied to its read-only source
 tree. Include the producer scripts and any generated sources there. The
 producer has private scratch and a fresh `HGL_AI_BUILD_DIR`. Write the
 directory named by `output` beneath it. Links and special files are refused.
-No other build output, configured SDK or shared cache is granted.
+The producer reads the same SDK directories as a build step, including
+verified HGraph tags and their dependencies. The builder sets
+`HGL_SDK_<NAME>` before expanding recipe variables. The producer has no
+access to earlier build outputs or the resource store.
 
 The input key covers the resource declaration, repository and recipe
 directory, selected file names, contents and executable bits, recipe
-environment, host, platform, architecture and toolchain. Builds with the
+environment, host, platform, architecture, toolchain, SDK prefixes,
+read grants and verified HGraph tag commits. Builds with the
 same key wait for one producer. The builder checks the SHA-256 of every
 copy. The private store under `resource-store` keeps up to
 `step_artifacts_mib` of tar data in all, dropping the least recently used
 idle entries first. Zero removes the limit. Each build publishes its own
 copy under `artifacts/@resource/NAME/MODE.tar` with its other artifacts.
+If busy entries prevent eviction, the build still uses its verified copy
+and the store skips saving a new entry.
 
 The build reports the key and `made`, `taken` or `missing` in `resources`.
 A failed producer or an executor without a local sandbox leaves the

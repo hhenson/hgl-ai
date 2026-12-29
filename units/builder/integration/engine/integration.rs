@@ -802,6 +802,14 @@ impl LinkedFixture {
 
     /// `store` names tree's root.
     async fn rooted(store: &str, recipe: &str) -> Self {
+        Self::configured(store, recipe, Default::default()).await
+    }
+
+    async fn configured(
+        store: &str,
+        recipe: &str,
+        sdk: std::collections::BTreeMap<String, String>,
+    ) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let origin = root.join("origin");
@@ -838,7 +846,7 @@ impl LinkedFixture {
         fs::write(root.join("list.json"), "[]").unwrap();
         let checks = Path::new("tests/support/checks").canonicalize().unwrap();
         let mut cfg: crate::lane::Settings = serde_json::from_value(
-            json!({"host":"host-a","root":root.join("service"),"tree":tree,"checks":checks,"toolchain":"fixture"}),
+            json!({"host":"host-a","root":root.join("service"),"tree":tree,"checks":checks,"toolchain":"fixture","sdk":sdk}),
         )
         .unwrap();
         let file = root.join("host.toml");
@@ -1560,10 +1568,13 @@ denied 'cat "$common/../../../secret"'
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn real_cap_keeps_the_resource_outside_author_writes() {
-    let fixture = LinkedFixture::with_recipe(
+    let sdk = tempfile::tempdir().unwrap();
+    fs::write(sdk.path().join("version"), "installed").unwrap();
+    let fixture = LinkedFixture::configured(
+        "tree root: shared",
         r#"repo='hgl-ai'
 unit='demo'
-env={LABEL='demo'}
+env={LABEL='demo', VERSION_FILE='$HGL_SDK_EXAMPLE/version'}
 [[step]]
 name='compile'
 run='true'
@@ -1576,12 +1587,19 @@ paths=['units/demo/unit.toml']
 run="""
 set -eu
 grep -q "$LABEL" unit.toml
+grep -q installed "$VERSION_FILE"
+if (echo no > "$HGL_SDK_EXAMPLE/version") 2>/dev/null; then exit 12; fi
 test ! -f recipe.toml
 if (echo no > new) 2>/dev/null; then exit 11; fi
 mkdir "$HGL_AI_BUILD_DIR/out"
 cp unit.toml "$HGL_AI_BUILD_DIR/out/data"
 """
 "#,
+        [(
+            "example".into(),
+            sdk.path().canonicalize().unwrap().display().to_string(),
+        )]
+        .into(),
     )
     .await;
     fixture.use_real_cap();

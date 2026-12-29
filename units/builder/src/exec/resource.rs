@@ -1,6 +1,6 @@
 //! Build optional recipe resources during packing. Give the producer only
 //! the files hashed below, never the job checkout, its outputs or the store.
-use super::{Cancel, ResourceWait};
+use super::{Cancel, ResourceSdks, ResourceWait};
 use crate::{
     build::{ResourceResult, ResourceRow},
     lane::{Lane, Prepared},
@@ -118,8 +118,11 @@ impl Producer<'_> {
         } else {
             None
         };
-        // Only the system toolchain is granted. No configured SDKs, mirrors,
-        // Cargo downloads or other caches are inputs to this command.
+        let sdks = lane.exec.resource_sdks()?;
+        let check_sdks = || -> Result<()> {
+            ensure!(lane.exec.resource_sdks()? == sdks, "resource SDKs changed");
+            Ok(())
+        };
         let identity = serde_json::to_vec(&(
             "resource.v1",
             &job.recipe.repo,
@@ -128,12 +131,14 @@ impl Producer<'_> {
             lane.exec.platform(),
             &lane.arch,
             &lane.cfg.toolchain,
+            &sdks,
             apple.as_ref().map(|t| (&t.root, &t.sdk)),
             &lane.cfg.host,
             &job.recipe.env,
             ["PATH", "LANG", "LC_ALL", "DEVELOPER_DIR"].map(std::env::var_os),
             environment(
                 &job.recipe,
+                &sdks,
                 Path::new("$HGL_AI_SRC"),
                 Path::new("$HGL_AI_BUILD_DIR"),
                 Path::new("$TMPDIR"),
@@ -165,14 +170,17 @@ impl Producer<'_> {
                     .map(|a| a.provision(memory, &wait, &mut |_| {}))
                     .transpose()
                     .map_err(anyhow::Error::msg)?;
+                // A lock or admission wait may have spanned an installation.
+                check_sdks()?;
                 let mut reads = vec![src.as_path()];
+                reads.extend(sdks.readable.iter().map(|path| path.as_path()));
                 if let Some(tools) = &apple {
                     reads.push(&tools.root);
                 }
                 let mut launch = launcher.start("step", &[&build, &tmp], &reads)?;
                 launch.step_temp(&base)?;
                 launch.admitted(reservation.as_ref().map(|v| v.0.registration()));
-                let env = environment(&job.recipe, &src, &build, &tmp);
+                let env = environment(&job.recipe, &sdks, &src, &build, &tmp);
                 let mut command = Command::new("/usr/bin/env");
                 super::local::shell_environment(
                     &mut command,
@@ -202,9 +210,13 @@ impl Producer<'_> {
                         && !self.cancel.is_cancelled(),
                     "producer did not complete successfully"
                 );
-                archive::pack(&build, &r.output, tar, limit)
+                archive::pack(&build, &r.output, tar, limit)?;
+                check_sdks()
             },
         )?;
+        if !made {
+            check_sdks()?;
+        }
         fs::create_dir_all(dest.parent().unwrap())?;
         fs::set_permissions(&copy, fs::Permissions::from_mode(0o400))?;
         fs::rename(copy, dest)?;
@@ -221,6 +233,7 @@ impl Producer<'_> {
 // The three private roots have stable logical names in the key.
 fn environment(
     recipe: &crate::Recipe,
+    sdks: &ResourceSdks,
     src: &Path,
     build: &Path,
     tmp: &Path,
@@ -231,8 +244,14 @@ fn environment(
         ("TMPDIR".into(), tmp.display().to_string()),
         ("HOME".into(), tmp.display().to_string()),
     ];
+    let reserved = env.len();
+    env.extend(
+        sdks.prefixes
+            .iter()
+            .map(|(name, path)| (recipe::sdk_var(name), path.clone())),
+    );
     for (name, value) in &recipe.env {
-        if !env.iter().any(|(k, _)| k == name) {
+        if name != "HGL_AI_RECORD" && !env[..reserved].iter().any(|(k, _)| k == name) {
             let value = recipe::expand_vars(value, &env);
             env.push((name.clone(), value));
         }

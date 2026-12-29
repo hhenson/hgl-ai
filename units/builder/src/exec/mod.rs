@@ -452,6 +452,14 @@ pub struct HgraphInventory {
     pub can_provision: bool,
 }
 
+/// One observation for the producer's environment, cache key and read grants.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ResourceSdks {
+    pub prefixes: std::collections::BTreeMap<String, String>,
+    pub commits: Option<std::collections::BTreeMap<String, String>>,
+    pub readable: Vec<PathBuf>,
+}
+
 /// Health of an executor's host, for its builder record.
 #[derive(Debug, Clone, Default)]
 pub struct Probe {
@@ -776,6 +784,9 @@ pub trait Executor: Send + Sync {
     /// Every SDK configured on the executor's host, by name: steps see them all
     /// (`HGL_SDK_<NAME>`); `needs` only requires one.
     fn sdk_names(&self) -> Vec<String>;
+    fn resource_sdks(&self) -> std::io::Result<ResourceSdks> {
+        Err(std::io::Error::other("no local SDK grants"))
+    }
     fn hgraph_sdks(&self) -> Option<HgraphInventory> {
         None
     }

@@ -103,7 +103,9 @@ pub(super) fn obtain(
         match take(&entry, key, dest, budget) {
             Ok(sum) => {
                 let _index = index()?;
-                trim(root, key, budget)?;
+                if let Err(error) = trim(root, key, budget) {
+                    tracing::warn!(%key, %error, "could not trim resource cache after reuse");
+                }
                 return Ok((false, sum));
             }
             Err(error) => {
@@ -122,8 +124,10 @@ pub(super) fn obtain(
     let size = dest.metadata()?.len();
     ensure!(size > 0 && size <= budget, "resource exceeds cache budget");
     let sum = digest(dest)?;
-    fs::create_dir(&pending)?;
+    // The build owns a complete artifact now. Retention is optional, and
+    // busy entries may leave too little room for another copy.
     let save = || -> Result<()> {
+        fs::create_dir(&pending)?;
         let payload = pending.join("payload");
         fs::copy(dest, &payload)?;
         fs::set_permissions(&payload, fs::Permissions::from_mode(0o400))?;
@@ -134,8 +138,13 @@ pub(super) fn obtain(
         Ok(())
     };
     if let Err(error) = save() {
-        let _ = fs::remove_dir_all(&pending);
-        return Err(error);
+        if let Err(cleanup) = fs::remove_dir_all(&pending)
+            && cleanup.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(%key, %cleanup, "could not clear pending resource");
+        }
+        wait.check().map_err(anyhow::Error::msg)?;
+        tracing::warn!(%key, %error, "resource made for this build but not cached");
     }
     Ok((true, sum))
 }

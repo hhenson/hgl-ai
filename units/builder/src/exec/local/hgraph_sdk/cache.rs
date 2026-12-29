@@ -663,6 +663,45 @@ mod tests {
     }
 
     #[test]
+    fn resource_grants_and_commits_follow_the_same_verified_tags() {
+        let (tmp, c) = fixture();
+        tools(&c);
+        write(&c, &c.sdk(TAG));
+        let local = Local::new(
+            tmp.path().into(),
+            [
+                ("hgraph-sdks".into(), c.root.display().to_string()),
+                ("hgraph-deps".into(), c.deps.display().to_string()),
+            ]
+            .into(),
+            Default::default(),
+        );
+        Cache::configured(&local).unwrap().startup().unwrap();
+        fs::create_dir(c.sdk("9.9.9")).unwrap();
+        let inputs = local.resource_sdks().unwrap();
+        assert_eq!(inputs.commits, local.hgraph_inventory());
+        assert_eq!(inputs.commits.as_ref().unwrap()[TAG], SHA);
+        assert_eq!(inputs.readable, [c.deps.clone(), c.sdk(TAG)]);
+        assert_eq!(inputs.prefixes["hgraph-sdks"], c.root.display().to_string());
+        assert_eq!(inputs.prefixes["hgraph-deps"], c.deps.display().to_string());
+
+        // A replacement at the same prefix and tag must change the key.
+        let file = c.sdk(TAG).join("hgl-sdk.txt");
+        let changed = "f".repeat(40);
+        let stamp = fs::read_to_string(&file).unwrap().replace(SHA, &changed);
+        fs::write(file, stamp).unwrap();
+        let unverified = local.resource_sdks().unwrap();
+        assert_eq!(unverified.readable, std::slice::from_ref(&c.deps));
+        mark(&c.sdk(TAG), &changed).unwrap();
+        let next = local.resource_sdks().unwrap();
+        assert_eq!(inputs.readable, next.readable);
+        assert_ne!(
+            serde_json::to_vec(&inputs).unwrap(),
+            serde_json::to_vec(&next).unwrap()
+        );
+    }
+
+    #[test]
     fn probes_allow_aliased_parents_but_never_linked_prefixes() {
         let (tmp, c) = fixture();
         let alias = tmp.path().join("alias");

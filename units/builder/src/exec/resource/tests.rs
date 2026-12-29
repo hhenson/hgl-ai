@@ -46,6 +46,32 @@ fn producer_and_consumer_are_different_declarations() {
 }
 
 #[test]
+fn sdk_prefixes_are_available_when_recipe_variables_expand() {
+    let mut recipe = crate::Recipe::parse(RECIPE).unwrap();
+    recipe
+        .env
+        .insert("LIB".into(), "${HGL_SDK_HGRAPH_SDKS}/lib".into());
+    recipe
+        .env
+        .insert("TOOLS".into(), "$HGL_SDK_HGRAPH_DEPS/bin".into());
+    let sdks = ResourceSdks {
+        prefixes: [
+            ("hgraph-sdks".into(), "sdks".into()),
+            ("hgraph-deps".into(), "deps".into()),
+        ]
+        .into(),
+        commits: None,
+        readable: Vec::new(),
+    };
+    let path = Path::new(".");
+    let env: std::collections::BTreeMap<_, _> = environment(&recipe, &sdks, path, path, path)
+        .into_iter()
+        .collect();
+    assert_eq!(env["LIB"], "sdks/lib");
+    assert_eq!(env["TOOLS"], "deps/bin");
+}
+
+#[test]
 fn only_the_selected_bytes_and_modes_are_visible_and_hashed() {
     let root = tempfile::tempdir().unwrap();
     let input = root.path().join("lib");
@@ -142,6 +168,45 @@ fn failed_producer_leaves_no_entry_and_budget_discards_the_oldest_idle_copy() {
     assert!(store.join(&keys[0]).exists());
     assert!(!store.join(&keys[1]).exists());
     assert!(store.join(&keys[2]).exists());
+}
+
+#[test]
+fn busy_cache_entries_do_not_cost_this_build_its_copy() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("store");
+    let dest = root.path().join("out");
+    let cancel = Cancel::default();
+    let obtain = |key: &str, budget| {
+        store::obtain(&store, key, &dest, budget, &cancel, |out| {
+            fs::write(out, &key[..4])?;
+            Ok(())
+        })
+        .unwrap()
+    };
+    let [a, b, c] = ["a", "b", "c"].map(|s| s.repeat(64));
+    obtain(&a, 8);
+    let (_, original) = obtain(&b, 8);
+    let hold = |key: &str| {
+        crate::lock::FileLock::try_lock(&store.join(&key[..2]))
+            .unwrap()
+            .unwrap()
+    };
+    let busy_a = hold(&a);
+    // The new limit can fit b, but a cannot be evicted yet.
+    fs::remove_file(&dest).unwrap();
+    assert_eq!(obtain(&b, 4), (false, original));
+    assert_eq!(fs::read(&dest).unwrap(), b"bbbb");
+    let busy_b = hold(&b);
+    let (made, sum) = obtain(&c, 8);
+    assert!(made);
+    assert_eq!(sum, hex::encode(Sha256::digest(b"cccc")));
+    assert_eq!(fs::read(&dest).unwrap(), b"cccc");
+    assert!(!store.join(&c).exists());
+    assert!(!store.join("pending-cc").exists());
+    assert!(store.join(&a).exists() && store.join(&b).exists());
+    drop((busy_a, busy_b));
+    assert!(obtain(&c, 8).0);
+    assert!(!obtain(&c, 8).0);
 }
 
 #[test]

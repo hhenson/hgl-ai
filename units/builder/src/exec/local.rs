@@ -802,15 +802,27 @@ impl Local {
             Some(CargoPaths::Task { home }) => grant(home, true)?,
             None => {}
         }
+        self.grant_sdks(|path| grant(path, false))?;
+        Ok(())
+    }
+
+    // Return the same inventory that selected the grants. The parent
+    // directory can contain incomplete installations and private locks.
+    fn grant_sdks(
+        &self,
+        mut grant: impl FnMut(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<Option<BTreeMap<String, String>>> {
+        let mut commits = None;
         if let Some(cache) = hgraph_sdk::Cache::configured(self)
             && let Some(inventory) = cache.inventory()
         {
             if !inventory.is_empty() || cache.deps_ready() {
-                grant(&cache.deps, false)?;
+                grant(&cache.deps)?;
             }
             for tag in inventory.keys() {
-                grant(&cache.sdk(tag), false)?;
+                grant(&cache.sdk(tag))?;
             }
+            commits = Some(inventory);
         }
         for sdk in self
             .sdk
@@ -822,10 +834,10 @@ impl Local {
             .filter_map(|k| self.sdk(k))
         {
             if Path::new(&sdk).try_exists()? {
-                grant(Path::new(&sdk), false)?;
+                grant(Path::new(&sdk))?;
             }
         }
-        Ok(())
+        Ok(commits)
     }
 
     fn cargo_cache_dir(&self) -> PathBuf {
@@ -1710,6 +1722,26 @@ impl Executor for Local {
 
     fn sdk_names(&self) -> Vec<String> {
         self.sdk.keys().cloned().collect()
+    }
+
+    fn resource_sdks(&self) -> std::io::Result<super::ResourceSdks> {
+        let prefixes = self
+            .sdk_names()
+            .into_iter()
+            .filter_map(|name| self.sdk(&name).map(|path| (name, path)))
+            .collect();
+        let mut readable = Vec::new();
+        let commits = self.grant_sdks(|path| {
+            readable.push(path.canonicalize()?);
+            Ok(())
+        })?;
+        readable.sort();
+        readable.dedup();
+        Ok(super::ResourceSdks {
+            prefixes,
+            commits,
+            readable,
+        })
     }
 
     fn hgraph_sdks(&self) -> Option<super::HgraphInventory> {
