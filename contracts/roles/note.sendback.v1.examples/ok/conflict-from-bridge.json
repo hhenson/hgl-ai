@@ -1,0 +1,23 @@
+{
+  "env": {
+    "id": "note-follow-demo-40-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "kind": "note.sendback",
+    "v": 1,
+    "time": "20261229T154400Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 39,
+      "pr": 40,
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "to": "seat-a"
+  },
+  "body": {
+    "text": "[bridge] Sendback demo#40: src/lib.rs conflicts with changes from main commit dddddddddddddddddddddddddddddddddddddddd.\n",
+    "branch": "q39-assign",
+    "conflict": {
+      "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  }
+}
