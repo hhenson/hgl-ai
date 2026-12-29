@@ -19,8 +19,8 @@ mod usual;
 
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
-    Changed, Check, Ctx, Delivery, Handled, Hub, HubError, Message, Override, Place, Service, Unit,
-    WayOutcome, clock::utc_stamp, hub::EVENTS,
+    Changed, Check, Ctx, Delivery, Doc, Handled, Hub, HubError, Message, Override, Place, Service,
+    Unit, WayOutcome, clock::utc_stamp, hub::EVENTS,
 };
 use reading::Reading;
 use serde::{Deserialize, Serialize};
@@ -1222,6 +1222,17 @@ impl Entry {
 }
 const INDEX_READS: usize = 64;
 
+fn read_named_doc<'a, T: Send + 'a>(
+    hub: &'a dyn Hub,
+    key: String,
+    tag: T,
+) -> futures::future::BoxFuture<'a, hgl_ai_kit::hub::Result<(T, String, Option<Doc>)>> {
+    Box::pin(async move {
+        let doc = hub.doc_get(&key).await?;
+        Ok((tag, key, doc))
+    })
+}
+
 // Pipeline a bounded number of reads while yielding entries in index order.
 fn index_reads<'a>(
     hub: &'a dyn Hub,
@@ -1466,11 +1477,8 @@ async fn repair_partial(
         } else {
             1
         };
-        let reads = stream::iter(keys.into_iter().map(|(n, key)| async move {
-            let old = hub.doc_get(&key).await?;
-            Ok::<_, HubError>((n, key, old))
-        }))
-        .buffered(parallel);
+        let reads = stream::iter(keys.into_iter().map(|(n, key)| read_named_doc(hub, key, n)))
+            .buffered(parallel);
         futures::pin_mut!(reads);
         while let Some(row) = reads.next().await {
             let (n, key, old) = row?;

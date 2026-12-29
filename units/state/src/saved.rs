@@ -137,10 +137,11 @@ async fn load(hub: &dyn Hub, head: &Head, reading: &Reading) -> Result<Option<Pi
         .flat_map(|section| section.parts.iter().map(String::as_str))
         .collect();
     let total = parts.len();
-    let reads = stream::iter(parts.into_iter().map(|part| async move {
-        let doc = hub.doc_get(&format!("{PARTS}{part}")).await?;
-        Ok::<_, HubError>((part, doc))
-    }))
+    let reads = stream::iter(
+        parts
+            .into_iter()
+            .map(|part| read_named_doc(hub, format!("{PARTS}{part}"), part)),
+    )
     .buffer_unordered(INDEX_READS);
     futures::pin_mut!(reads);
     let mut texts = BTreeMap::new();
@@ -148,7 +149,7 @@ async fn load(hub: &dyn Hub, head: &Head, reading: &Reading) -> Result<Option<Pi
         reading
             .step("parts of the saved picture read", texts.len(), total)
             .await;
-        let (part, Some(doc)) = read? else {
+        let (part, _, Some(doc)) = read? else {
             return Ok(None);
         };
         let piece = super::text(&doc.value["text"]);
