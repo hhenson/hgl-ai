@@ -257,6 +257,8 @@ profiles!(Build = "build", Fetch = "fetch", Source = "source");
 
 /// One command about to start, recorded or not.
 pub struct Launch {
+    #[cfg(target_os = "linux")]
+    pub(super) mounts: Option<super::mounts::Mounts>,
     recorded: Option<(Held, Arc<Recorder>)>,
     /// The gate was opened, so cap may have started the command.
     released: bool,
@@ -410,6 +412,8 @@ impl Launcher {
             None
         };
         Ok(Launch {
+            #[cfg(target_os = "linux")]
+            mounts: None,
             recorded,
             released: false,
             roots: roots.iter().map(|p| p.to_path_buf()).collect(),
@@ -1058,7 +1062,18 @@ impl Launch {
         let finish = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let copier = {
             let finish = finish.clone();
-            std::thread::spawn(move || copy_output(&mut reader, &mut file, most, &finish))
+            #[cfg(target_os = "linux")]
+            let mounts = self.mounts.clone();
+            std::thread::spawn(move || {
+                #[cfg(target_os = "linux")]
+                if let Some(mounts) = mounts {
+                    use std::io::Write;
+                    let mut log = super::mounts::Log::new(file, mounts);
+                    copy_output(&mut reader, &mut log, most, &finish)?;
+                    return log.flush();
+                }
+                copy_output(&mut reader, &mut file, most, &finish)
+            })
         };
         // The command, and with it this process's copies of the write end, is consumed
         // by the spawn.
@@ -1170,6 +1185,13 @@ impl Launch {
         let mut gated = gate(&self.tag(&command));
         gated.stdin(Stdio::piped()).stdout(stdout);
         own_session(&mut gated);
+        #[cfg(target_os = "linux")]
+        if let Some(mounts) = &self.mounts
+            && let Err(e) = mounts.install(&mut gated)
+        {
+            r.error = Some(format!("preparing private job mounts: {e}"));
+            return r;
+        }
         let mut cpu = None;
         let started = Instant::now();
         let result = (|| -> io::Result<()> {
