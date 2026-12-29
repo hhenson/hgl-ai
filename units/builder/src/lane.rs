@@ -7,6 +7,7 @@ mod files;
 pub(crate) mod gates;
 pub(crate) mod pins;
 mod placement;
+pub(crate) mod ready;
 mod releases;
 mod reviewed;
 #[cfg(test)]
@@ -607,6 +608,9 @@ impl Lane {
     }
     pub fn tree(&self, cmd: &str, args: &[&str], input: Option<Value>) -> Result<Value> {
         let (exit, result) = self.tree_command(cmd, args, input)?;
+        if exit == Some(1) && result["code"] == "merge-conflict" {
+            return Err(ready::Refused(format!("tree {cmd}: {}", field(&result, "error")?)).into());
+        }
         if exit != Some(0) && cmd == "remove" {
             bail!("{}", field(&result, "error")?);
         }
@@ -1107,8 +1111,12 @@ impl Lane {
                     &expected,
                     of_life(json!({"task":task,"user":user,"purpose":"test","at":head})),
                 )?
-            } else if purpose != "ready"
-                && let Some(base) = record["base"].as_str()
+            } else if let Some(base) = record[if purpose == "ready" {
+                "ready_main"
+            } else {
+                "base"
+            }]
+            .as_str()
             {
                 crate::check_head(base)?;
                 base_sha = Some(base.to_owned());
@@ -1322,7 +1330,14 @@ impl Lane {
         let (mut ws, tree_key, slot, slot_reason) = if reader {
             self.read_gate(record)?
         } else {
-            self.take_slot(record, cancel)?
+            match self.take_slot(record, cancel) {
+                Err(e) if e.is::<ready::Refused>() && purpose == "ready" => {
+                    return Err(self
+                        .conflict(record, field(record, "ready_main")?, cancel)?
+                        .into());
+                }
+                taken => taken?,
+            }
         };
         let mut meta = Meta {
             slot: Some(slot),
@@ -1331,10 +1346,11 @@ impl Lane {
             id: id.into(),
             repo: repo.into(),
             head: Some(head.into()),
-            base: record["base"]
-                .as_str()
-                .filter(|_| purpose != "ready")
-                .map(String::from),
+            base: if purpose == "ready" {
+                ws.base_sha.clone()
+            } else {
+                record["base"].as_str().map(String::from)
+            },
             base_sha: ws.base_sha.clone(),
             host: self.cfg.host.clone(),
             issue: b["issue"].as_u64().filter(|&i| i > 0),
@@ -1413,11 +1429,11 @@ impl Lane {
             self.keeps_stamp(&ws.src, unit, [&candidate, &landed])?;
         }
         let omissions = candidate.left_out.clone();
-        // Ready prepares the merge base of its head and `main` as its comparison base,
+        // A head-only Ready prepares the merge base as its comparison base,
         // independent of whether whole-repository path selection later succeeds (a failed
         // diff drops `compared` and runs all steps, which must still receive the resolved
         // base so strict guards run). Record it in `base`, leaving `base_sha` absent
-        // because Ready does not merge onto `main` (hgl-ai#5687).
+        // because this checkout is the original head (hgl-ai#5687).
         if purpose == "ready"
             && ws.base_sha.is_none()
             && let Some(base) = self.merge_base(&ws, main)?
@@ -1440,7 +1456,8 @@ impl Lane {
         let mut recipe = if matches!(purpose, "iterate" | "custom") {
             candidate
         } else {
-            // Before its revision is taken, which then names the recipe that runs.
+            // Both gate and Ready take only matching dependency revisions
+            // from the checkout before computing the recipe revision.
             let mut recipe = landed.clone();
             pins::take(&mut recipe, &pins);
             recipe

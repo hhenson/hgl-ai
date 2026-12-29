@@ -1285,7 +1285,14 @@ impl Worker {
         let history = self.history(h.as_ref()).await?;
         let rows = || history.values().map(|doc| &doc.value);
         deadline::usual(progress::median(rows(), r, false));
-        if r["purpose"] == "gate" {
+        let choose_main = r["purpose"] == "ready"
+            && r["ready_main"].is_null()
+            && r["resolved"]["main"].is_null()
+            && self.lane.cfg.waits.get().ready_mode.get(field(r, "repo")?)
+                == Some(&crate::waits::ReadyMode::Merged);
+        // Both kinds of merge can establish a detached primary checkout
+        // on a host where no author works on this task.
+        if r["purpose"] == "gate" || choose_main || r["ready_main"].is_string() {
             r["gate_place"] = rows()
                 .any(|old| {
                     old["host"] == r["host"]
@@ -1295,6 +1302,9 @@ impl Worker {
                         && old["gone"] != true
                 })
                 .into();
+        }
+        if !choose_main && r["purpose"] == "ready" && r["ready_main"].is_null() {
+            r["ready_main"] = false.into();
         }
         // What a successor takes, if this build has to wait past a handover.
         let mut waiting = r.clone();
@@ -1311,6 +1321,23 @@ impl Worker {
         };
         drop(history);
         self.reserve_checkout(id, main_guard);
+        // Pin both the live policy and its input once, after winning a slot.
+        // A follower, a requeued build and a replacement host inherit the choice.
+        if choose_main {
+            let (lane, input, stop) = (self.lane.clone(), r.clone(), cancel.clone());
+            let pin = self
+                .blocking(self.writing(r)?, move || lane.ready_main(&input, &stop))
+                .await??;
+            if !pin.is_string() {
+                // A Batch tip stays on the head-only path.
+                waiting.as_object_mut().unwrap().remove("gate_place");
+                r.as_object_mut().unwrap().remove("gate_place");
+            }
+            waiting["ready_main"] = pin.clone();
+            r["ready_main"] = pin;
+            self.save_sure(h.as_ref(), &mut d).await?;
+        }
+        let r = &d.value;
         let prepared = self.prepare(h.as_ref(), r, &landed, cancel).await;
         self.note_opening(h.as_ref(), &mut d).await;
         let mut job = match prepared {
@@ -1344,7 +1371,7 @@ impl Worker {
         }
         r["work_key"] = job.work_key.clone().into();
         r["checked_base"] = job.checked_base.clone().into();
-        if r["purpose"] == "gate" {
+        if r["purpose"] == "gate" || r["ready_main"].is_string() {
             r["gate_place"] = (!tree_key.ends_with("=gate")).into();
         }
         if let Some(k) = job.ready_key.as_ref() {
@@ -1932,6 +1959,9 @@ impl Worker {
             cut_short(&mut d.value);
             // Checkout can be the first time we see the requested steps.
             if let Some(error) = error {
+                if let Some(conflict) = error.downcast_ref::<crate::lane::ready::Conflict>() {
+                    d.value["conflict"] = conflict.0.clone();
+                }
                 if error.is::<crate::lane::InvalidSteps>() || error.is::<crate::lane::WrongTarget>()
                 {
                     d.value["not_run_cause"] = "invalid-request".into();
@@ -1954,6 +1984,7 @@ impl Worker {
             r["reason"] = crate::build::not_run_reason(reason).into();
             r["ended_at"] = utc_stamp(h.clock().now()).into();
             if stop.is_some() || matches!(reason, "ended" | "builder restarted") {
+                r.as_object_mut().unwrap().remove("conflict");
                 r["not_run_cause"] = "ended".into();
             }
         }
@@ -2265,6 +2296,7 @@ async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<()> {
         "openings",
         "admitted",
         "ready_key",
+        "ready_main",
         "ready_placement",
         "work_key",
         "checked_base",
@@ -2310,7 +2342,9 @@ async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<()> {
     };
     // v1 of a result has no parts and no plan. A reader of v1 would take the result for
     // unasked, or a step that the plan left out for one that ran.
-    let v = if judged(r) && (!parts.is_null() || PLAN.iter().any(|k| !r[*k].is_null())) {
+    let v = if judged(r) && r["purpose"] == "ready" && r["base_sha"].is_string() {
+        4
+    } else if judged(r) && (!parts.is_null() || PLAN.iter().any(|k| !r[*k].is_null())) {
         2
     } else {
         1
