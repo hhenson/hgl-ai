@@ -48,6 +48,8 @@ pub fn command(program: &Path, t: &TurnInput, inherited: &[(OsString, OsString)]
     s(&mut a, &["-m", t.model]);
     s(&mut a, &["-c", super::FILE_STORE]);
     s(&mut a, &["-c", NO_PROJECT_DOC]);
+    // Keep login profiles such as macOS's path_helper from reordering the seat's PATH.
+    s(&mut a, &["-c", "allow_login_shell=false"]);
     if let Some(e) = t.effort {
         s(&mut a, &["-c", &format!("model_reasoning_effort={e}")]);
     }
@@ -155,6 +157,8 @@ mod tests {
             "-c",
             "project_doc_max_bytes=0",
             "-c",
+            "allow_login_shell=false",
+            "-c",
             "model_reasoning_effort=high",
             "-c",
             "model_reasoning_summary=concise",
@@ -186,6 +190,8 @@ mod tests {
             r#"cli_auth_credentials_store="file""#,
             "-c",
             "project_doc_max_bytes=0",
+            "-c",
+            "allow_login_shell=false",
             "-c",
             "model_reasoning_summary=concise",
             "--dangerously-bypass-approvals-and-sandbox",
