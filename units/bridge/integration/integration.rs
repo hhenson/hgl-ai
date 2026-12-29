@@ -619,6 +619,12 @@ async fn the_program_answers_health_and_serves_a_bound_worker_across_a_restart()
         let check = checks.iter().find(|c| c["name"] == name);
         assert_eq!(check.unwrap()["level"], "ok", "{health}");
     }
+    let formatter = checks.iter().find(|c| c["name"] == "formatter").unwrap();
+    match formatter["level"].as_str() {
+        Some("ok") => {}
+        Some("warn") => assert!(formatter["fix"].as_str().unwrap().contains("rustfmt")),
+        _ => panic!("{formatter}"),
+    }
 
     // The load of this very machine.
     let reader = rig.connect(&format!("bridge.{HOST}")).await;

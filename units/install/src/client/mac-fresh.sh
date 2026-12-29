@@ -43,7 +43,7 @@ explain() {
     echo "Create or verify hidden @BUILD@ (@BUILD_UID@), extract build.tar as that user and stage build.toml."
     echo "Create or verify hidden @DEPLOY@ (@DEPLOY_UID@), extract deploy.tar as that user and stage deploy.toml."
     echo "Verify private toolchain, commands, SDK and prompt-free forge read."
-    case " $services " in *' bridge '*) echo "Check all three Codex programs as @DEPLOY@." ;; esac
+    case " $services " in *' bridge '*) echo "Check pinned Rust and all three Codex programs as @DEPLOY@." ;; esac
     echo "Lock both stages, compare both worker settings and check for pending rolls."
     if [ -n "$lane" ]; then
         echo "Recheck the pinned v2 job and idle report, record it, disable system/$v2, bootout and verify absent. Leave v2 files in place."
@@ -540,9 +540,22 @@ as_role @BUILD_UID@ build /bin/sh -efu -c '
 ' >/dev/null
 case " $services " in
     *' bridge '*)
+        step='seat toolchain (include Rust @RUST_SERIES@ and rustfmt in deploy.tar under toolchain)'
+        as_role @DEPLOY_UID@ deploy /bin/sh -efu -c '
+            for path in toolchain toolchain/bin; do
+                [ -d "$path" ] && [ ! -L "$path" ] || exit 1
+            done
+            for path in toolchain/bin/rustc toolchain/bin/rustfmt; do
+                [ -f "$path" ] && [ ! -L "$path" ] && [ -x "$path" ] || exit 1
+            done
+            release=$(toolchain/bin/rustc --version)
+            set -- $release
+            case "${2-}" in @RUST_SERIES@|@RUST_SERIES@.*) ;; *) exit 1 ;; esac
+            toolchain/bin/rustfmt --version
+        ' >/dev/null
         step='seat programs'
         as_role @DEPLOY_UID@ deploy /bin/sh -efu -c '
-            export PATH="$HOME/.local/bin/v3/bin:$PATH:$HOME/.local/bin:$HOME/.cargo/bin"
+            export PATH="$HOME/.local/bin/v3/bin:$PATH:$HOME/.local/bin:$HOME/toolchain/bin:$HOME/.cargo/bin"
             for tool in codex codex-code-mode-host codex-exec-server; do command -v "$tool" >/dev/null; done
         ' ;;
 esac

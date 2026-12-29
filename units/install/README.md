@@ -177,6 +177,10 @@ the command line.
    adaptors even when they have no command groups. On Mac the launchers
    retain the bootstrap Git directory before system tools. Private vendor
    programs in the login's `.local/bin` and `.cargo/bin` follow system tools.
+   A Mac bridge and its roles also use the seat login's `toolchain/bin`.
+   For an existing seat, unpack the pinned distribution there as that login,
+   restage the bridge and roles launchers, and update the launchd definitions
+   with the reviewed `install mac-pairs` procedure.
 
    On a Mac seat, the build and test wrappers offer status and log, and the
    seat has no builder or tester service credentials, so direct starts are
@@ -367,7 +371,7 @@ bootstrap or the bridge migration below.
 |---|---|
 | `build.toml`, `deploy.toml` | Private 0600 `install stage` files for the same host, endpoint and `uname -n`, under different role names |
 | `build.tar` | Native toolchain, private Cargo and Git settings, read-only forge include, worker keys, contracts, tools (including nats, nats-server and node), programs and stage sources |
-| `deploy.tar` | Host deploy-agent key, contracts, archived manifests and stage sources. Only a seat host also takes the bridge key, roles, adaptors and all three Codex executables |
+| `deploy.tar` | Host deploy-agent key, contracts, archived manifests and stage sources. Only a seat host also takes the bridge key, roles, adaptors, all three Codex executables and the native Rust distribution of the series in `rust-toolchain.toml` under `toolchain/` (including `rustfmt`) |
 | `install`, `helper`, `reboot` | Reviewed native hgl-ai-install, hgl-ai-deploy-mac and hgl-ai-reboot-mac |
 
 Use reviewed archives relative to each new home. Include only inputs,

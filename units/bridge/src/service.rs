@@ -64,6 +64,7 @@ impl Unit for Inbox {
             self.waiting
                 .check_seats(self.bus.host().unwrap_or_default()),
         ];
+        checks.push(formatter::check().await);
         match follow::health(&self.bus.direct()).await {
             Ok(check) => checks.extend(check),
             Err(_) => checks.push(Check::warn(

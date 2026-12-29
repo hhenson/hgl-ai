@@ -308,6 +308,7 @@ impl Plan {
                 &format!("{} {} {}", self.headroom_gib, self.v2_gib, self.v3_jobs),
             )
             .replace("@SERVICES@", &services.join(" "))
+            .replace("@RUST_SERIES@", env!("HGL_AI_RUST_SERIES"))
             .replace("@CHECKS@", &checks)
             .replace("@RETIRE@", &retirement)
             .replace("@PLAN@", plan)
