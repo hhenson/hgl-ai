@@ -32,6 +32,7 @@ A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply
 contracts/<unit>/<id>.schema.json
 contracts/<unit>/<id>.examples/ok/*.json     every reader accepts each
 contracts/<unit>/<id>.examples/bad/*.json    every reader refuses each
+contracts/<unit>/<id>.examples/reader-bad/*.json   the schema accepts each, and a reader that uses the field refuses it
 contracts/<unit>/hub.toml                    the unit's rights on the hub
 ```
 
@@ -39,6 +40,8 @@ Every contract has at least one `ok` and one `bad` example. A `bad` example brea
 thing, which its file name says. Each example stands alone, but the kit sends a
 unit's `ok` request examples on one hub, so an id names one thing across them
 and the same build id always means the same build.
+No contract tool runs the optional `reader-bad` examples. The tests of the
+unit that reads the field exercise them.
 
 ## The schema
 
@@ -179,7 +182,7 @@ Neither compilation nor program results count as a verdict on the tree.
 The builder publishes a merged Ready as `evt.builder.built.v4`. It keeps the
 author's commit in `head`, records the main commit selected at build start in
 `base_sha`, and puts the merged root tree in `tree`. A Ready built from the
-head alone has a null or absent `base_sha`. Ready work uses `worktree: false`.
+head alone omits `base_sha`. Ready work uses `worktree: false`.
 The tester takes those artifacts from the build and copies `head`, `base_sha`
 and `tree` into `evt.tester.verdict.v2`. State uses the result for the
 asking seat and checks the verdict against the build it names. A merged

@@ -17,12 +17,12 @@
           "description": "The main commit the builder tried to merge the head onto."
         },
         "files": {
-          "description": "The first 20 conflicting repository-relative paths at most, as for the path report in evt.forge.refused.v1. Sort by ascending UTF-8 bytes, with each path once. Paths have at most 240 bytes. No segment is a single dot or two dots.",
+          "description": "At least one conflicting path, with at most the first 20. Sort by ascending UTF-8 bytes, with each path once.",
           "type": "array",
           "items": {
             "type": "string",
-            "maxLength": 240,
-            "pattern": "^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$"
+            "minLength": 1,
+            "description": "A path in the repository, as evt.forge.pr files has it."
           },
           "oneOf": [
             {},

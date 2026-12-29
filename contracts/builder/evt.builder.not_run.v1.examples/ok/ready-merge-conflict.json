@@ -39,7 +39,7 @@
       "base_sha": "1111111111111111111111111111111111111111",
       "files": [
         "src/alpha.rs",
-        "src/beta.rs"
+        "src/c++/gamma.rs"
       ]
     }
   }

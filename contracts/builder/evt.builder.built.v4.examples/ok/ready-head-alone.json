@@ -42,7 +42,6 @@
     "test": {
       "release": true
     },
-    "base_sha": null,
     "worktree": false
   }
 }
