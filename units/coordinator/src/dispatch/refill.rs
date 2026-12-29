@@ -264,11 +264,10 @@ impl Saved {
         let round = self.own.round.get_or_insert_default();
         if how == "dropped" {
             self.end_request(Some("its note was dropped"));
-        } else if round.again.contains_key(&repo) {
-            self.end_request(Some("no answer in two turns"));
-        } else {
-            round.again.insert(repo, utc_stamp(again));
+        } else if round.again.insert(repo, utc_stamp(again)).is_none() {
             self.end_request(None);
+        } else {
+            self.end_request(Some("no answer in two turns"));
         }
     }
 
