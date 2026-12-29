@@ -809,7 +809,7 @@ impl Trees {
                 && real_dir(&primary.join("build"))?
             {
                 seed_output(&primary.join("build"), &build)?;
-                drop_cmake_trees(&build)?;
+                drop_cmake_trees(&self.layout, &build)?;
                 seed_roots(primary, dir)?;
             } else {
                 mkdir(&build)?
@@ -962,7 +962,7 @@ fn seed_roots(primary: &Path, dir: &Path) -> Result<()> {
 /// Remove the copied build trees of CMake and Ninja that stand directly in `build`. Their
 /// files name the sources of the place that they were made in, which the sandbox on macOS
 /// refuses to a build of another place.
-fn drop_cmake_trees(build: &Path) -> Result<()> {
+fn drop_cmake_trees(layout: &Layout, build: &Path) -> Result<()> {
     let entries = std::fs::read_dir(build).map_err(|e| TreeError::io(build, e))?;
     for entry in entries {
         let entry = entry.map_err(|e| TreeError::io(build, e))?;
@@ -975,7 +975,7 @@ fn drop_cmake_trees(build: &Path) -> Result<()> {
             let marker = dir.join(name);
             match marker.symlink_metadata() {
                 Ok(_) => {
-                    std::fs::remove_dir_all(&dir).map_err(|e| TreeError::io(&dir, e))?;
+                    remove::remove_dir(layout, &dir)?;
                     break;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1009,27 +1009,61 @@ fn seed_output(source: &Path, target: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
     fn a_seeded_build_keeps_all_but_the_trees_of_cmake_and_ninja() {
         let root = tempfile::tempdir().unwrap();
+        let layout = Layout::new(root.path().join("work")).unwrap();
+        let build = layout.root().join("build");
         for file in [
             "out",
             "groups/a/lib",
             "groups/a/CMakeCache.txt",
             "cpp-plain/CMakeCache.txt",
+            "cpp-plain/_deps/readonly/header.h",
             "cpp-fast/.ninja_deps",
         ] {
-            let file = root.path().join(file);
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(file, "made").unwrap();
+            let file = build.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "made").unwrap();
         }
-        drop_cmake_trees(root.path()).unwrap();
+        let readonly = build.join("cpp-plain/_deps/readonly");
+        fs::set_permissions(readonly, fs::Permissions::from_mode(0o555)).unwrap();
+        let target = root.path().join("outside");
+        fs::create_dir(&target).unwrap();
+        let outside = target.join("CMakeCache.txt");
+        fs::write(&outside, "original").unwrap();
+        symlink(&target, build.join("linked")).unwrap();
+        symlink(&target, build.join("cpp-fast/linked")).unwrap();
+
+        drop_cmake_trees(&layout, &build).unwrap();
+        assert!(build.join("linked").is_symlink());
+        assert_eq!(fs::read_to_string(outside).unwrap(), "original");
         for kept in ["out", "groups/a/lib", "groups/a/CMakeCache.txt"] {
-            assert!(root.path().join(kept).is_file(), "{kept}");
+            assert!(build.join(kept).is_file(), "{kept}");
         }
         for gone in ["cpp-plain", "cpp-fast"] {
-            assert!(!root.path().join(gone).exists(), "{gone}");
+            assert!(!build.join(gone).try_exists().unwrap(), "{gone}");
+        }
+    }
+
+    #[test]
+    fn a_marker_lookup_denial_stops_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = Layout::new(root.path()).unwrap();
+        let dir = layout.root().join("cpp");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o444)).unwrap();
+        let marker = dir.join(".ninja_deps");
+        // A privileged test runner can still search the directory.
+        if marker.symlink_metadata().unwrap_err().kind() == std::io::ErrorKind::PermissionDenied {
+            assert!(matches!(
+                drop_cmake_trees(&layout, layout.root()),
+                Err(TreeError::Io { path, source })
+                    if path == marker && source.kind() == std::io::ErrorKind::PermissionDenied
+            ));
         }
     }
 }
