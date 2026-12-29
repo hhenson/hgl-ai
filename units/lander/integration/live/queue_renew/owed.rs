@@ -8,12 +8,21 @@ use hgl_ai_kit::{
 
 pub(super) const SPARE: &str = "doc.lander.owed.demo.land-34.1";
 
-/// The memory hub holds JSON only, so this one gives the error of the real one for the document
-/// of this name.
-struct Garbled(Arc<dyn Hub>, &'static str);
+use tokio::sync::{Notify, oneshot};
+
+type TailSignal = oneshot::Sender<Arc<Notify>>;
+
+/// A single interruption on top of the memory hub.
+#[derive(Clone)]
+enum Interruption {
+    Garbled(&'static str),
+    Tail(Arc<Mutex<Option<TailSignal>>>),
+}
+
+struct Interrupted(Arc<dyn Hub>, Interruption);
 
 #[async_trait]
-impl Hub for Garbled {
+impl Hub for Interrupted {
     fn identity(&self) -> &str {
         self.0.identity()
     }
@@ -57,6 +66,15 @@ impl Hub for Garbled {
         self.0.read_at(place).await
     }
     async fn events_tail(&self) -> hub::Result<Place> {
+        if let Interruption::Tail(armed) = &self.1 {
+            let signal = armed.lock().unwrap().take();
+            if let Some(signal) = signal {
+                let resume = Arc::new(Notify::new());
+                if signal.send(resume.clone()).is_ok() {
+                    resume.notified().await;
+                }
+            }
+        }
         self.0.events_tail().await
     }
     async fn stream_state(&self, of: &str) -> hub::Result<StreamState> {
@@ -74,7 +92,7 @@ impl Hub for Garbled {
         self.0.settled(identity, durable, place).await
     }
     async fn doc_get(&self, name: &str) -> hub::Result<Option<Doc>> {
-        if name == self.1 {
+        if matches!(self.1, Interruption::Garbled(key) if name == key) {
             return Err(HubError::Invalid(format!("{name} is not JSON")));
         }
         self.0.doc_get(name).await
@@ -108,10 +126,27 @@ impl Hub for Garbled {
 /// From now on the document is there and cannot be read.
 pub(super) async fn garble(fleet: &mut Fleet, name: &'static str) -> Result<()> {
     fleet.hub("lander").doc_create(name, json!("text")).await?;
+    interrupt(fleet, Interruption::Garbled(name));
+    Ok(())
+}
+
+fn interrupt(fleet: &mut Fleet, interruption: Interruption) {
     let none: Connect = Box::new(|who: &str| -> Arc<dyn Hub> { unreachable!("{who}") });
     let plain = std::mem::replace(&mut fleet.connect, none);
-    fleet.connect = Box::new(move |who| Arc::new(Garbled(plain(who), name)));
-    Ok(())
+    fleet.connect = Box::new(move |who| Arc::new(Interrupted(plain(who), interruption.clone())));
+}
+
+/// Arm the next event tail read only after the test reaches the decision it needs.
+pub(in crate::service) fn tail_barrier(
+    fleet: &mut Fleet,
+) -> impl FnOnce() -> oneshot::Receiver<Arc<Notify>> + use<> {
+    let armed = Arc::new(Mutex::new(None));
+    interrupt(fleet, Interruption::Tail(armed.clone()));
+    move || {
+        let (send, receive) = oneshot::channel();
+        *armed.lock().unwrap() = Some(send);
+        receive
+    }
 }
 
 async fn assert_owed(fleet: &Fleet) -> Result<()> {

@@ -207,7 +207,7 @@ async fn publish_the_plan_then_the_first_unit_before_gating_its_followups() -> R
         ("foo", &planned, &created, &tests),
         ("foo", &planned, &created, &script),
     ] {
-        let mut train = Train::live();
+        let mut train = Train::live(Batch::Host(16));
         let (a, mut first) = stacked(1, first, main, one)?;
         let (b, mut second) = stacked(2, "foo", one, two)?;
         assert_eq!(first.rows, second.rows);
@@ -458,7 +458,7 @@ async fn even_a_root_only_member_in_a_unit_repository_requires_full_coverage() -
     );
     assert!(train.include(true, 1, 1, true)?);
     assert!(!train.include(true, 2, 1, true)?);
-    assert!(Train::live().include(true, 0, 0, true)?);
-    assert!(Train::live().include(false, 0, 0, true)?);
+    assert!(Train::live(Batch::Host(16)).include(true, 0, 0, true)?);
+    assert!(Train::live(Batch::Host(16)).include(false, 0, 0, true)?);
     Ok(())
 }
