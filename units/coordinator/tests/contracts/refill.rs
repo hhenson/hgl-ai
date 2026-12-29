@@ -282,7 +282,7 @@ async fn a_failed_turn_is_tried_once_more() {
 #[tokio::test]
 async fn nothing_is_asked_where_the_rules_or_the_figures_do_not_call_for_it() {
     type Edit = fn(&mut Value);
-    let cases: [(&str, Edit, f64, bool); 7] = [
+    let cases: [(&str, Edit, f64, bool); 8] = [
         (
             "off",
             |r| r["refill"]["enabled"] = json!(false),
@@ -290,6 +290,7 @@ async fn nothing_is_asked_where_the_rules_or_the_figures_do_not_call_for_it() {
             false,
         ),
         ("no section", |r| r["refill"] = Value::Null, 10.0, false),
+        ("a word", |r| r["refill"] = json!("on"), 10.0, false),
         ("not behind", |_| (), 45.0, true),
         (
             "no such window",
@@ -316,7 +317,7 @@ async fn nothing_is_asked_where_the_rules_or_the_figures_do_not_call_for_it() {
         assert_eq!(doc.is_object(), written, "{case} {doc}");
         assert_eq!(doc.get("since"), None, "{case}");
         let level = r.health().await.0;
-        let bad = case == "not named";
+        let bad = ["not named", "a word"].contains(&case);
         assert_eq!(level, if bad { Level::Warn } else { Level::Ok }, "{case}");
     }
 }
@@ -421,6 +422,51 @@ async fn a_task_at_work_takes_its_place_and_is_named() {
         json!([{"issue":77,"pr":null,"files":[],"files_complete":false}])
     );
     assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn each_time_it_is_switched_on_a_new_round_begins() {
+    let mut r = Rig::new(&["demo"]).await;
+    r.look().await;
+    let section = json!({"enabled":false});
+    let on = r.ctx.hub.doc_get("doc.rules.rules").await.unwrap();
+    let on = on.unwrap().value["refill"].clone();
+    // All within one second. The answer to the first note comes while it is off.
+    for n in 1..=3 {
+        r.rules(|rules| rules["refill"] = section.clone()).await;
+        r.look().await;
+        assert_eq!(r.doc().await["answers"], json!({}), "{n}");
+        let last = r.notes().pop().unwrap();
+        if n == 1 {
+            r.play(&mut r.answer(&last, &[], json!([]))).await;
+        }
+        r.rules(|rules| rules["refill"] = on.clone()).await;
+        r.look().await;
+        assert_eq!((r.notes().len(), r.told().len()), (n + 1, n - 1), "{n}");
+        let last = r.notes().pop().unwrap();
+        r.play(&mut r.answer(&last, &[], json!([]))).await;
+        r.look().await;
+        assert_eq!((r.notes().len(), r.told().len()), (n + 1, n), "{n}");
+    }
+    r.published();
+}
+
+#[tokio::test]
+async fn an_answer_after_it_is_switched_on_again_counts_for_the_round() {
+    let r = Rig::new(&["demo"]).await;
+    r.look().await;
+    let on = r.ctx.hub.doc_get("doc.rules.rules").await.unwrap();
+    let on = on.unwrap().value["refill"].clone();
+    r.rules(|rules| rules["refill"]["enabled"] = json!(false))
+        .await;
+    r.look().await;
+    r.rules(|rules| rules["refill"] = on).await;
+    r.look().await;
+    let note = r.notes().remove(0);
+    r.play(&mut r.answer(&note, &[5, 6], json!([]))).await;
+    r.look().await;
+    // Both places are spoken for.
+    assert_eq!((r.notes().len(), r.told().len()), (1, 0));
 }
 
 /// Only the pool has its row then, and the bridge has not cleared its worker.

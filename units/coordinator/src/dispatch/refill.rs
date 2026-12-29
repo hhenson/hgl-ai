@@ -9,8 +9,10 @@
 //! Nothing starts by the answer: a released task comes by its label event and the
 //! usual admission.
 use super::*;
-use crate::{LandingSettings, Live, Refill, Tuning, UsageRecord, accounts, redact};
-use futures::{FutureExt, stream::SelectAll};
+use crate::{
+    LandingSettings, Live, Refill, Tuning, UsageRecord, accounts, redact,
+    watcher::{Look, Watcher},
+};
 use hgl_ai_kit::{
     About, Draft,
     clock::{parse_stamp, utc_stamp},
@@ -86,7 +88,8 @@ struct Saved {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Own {
-    /// The last request's number.
+    /// The last number that a request or a word to the operator was given. It only
+    /// rises, so none has the ID of an earlier one.
     number: i64,
     /// The free places of the accounts that are behind. `free` is of the fleet.
     room: usize,
@@ -128,6 +131,15 @@ struct Round {
     done: BTreeMap<String, String>,
     /// When a failed request is tried once more.
     again: BTreeMap<String, String>,
+}
+
+impl Round {
+    fn new(now: Time) -> Self {
+        Self {
+            at: utc_stamp(now),
+            ..Self::default()
+        }
+    }
 }
 
 fn seconds(n: u64) -> chrono::Duration {
@@ -239,6 +251,7 @@ impl Saved {
         self.by_class = ByClass::default();
         self.since = None;
         self.accounts.clear();
+        self.answers.clear();
         self.own.room = 0;
         self.own.round = None;
         self.own.told = false;
@@ -250,8 +263,8 @@ impl Saved {
         let Some(request) = self.request.take() else {
             return;
         };
-        if let Some(how) = how {
-            let round = self.own.round.get_or_insert_default();
+        // With none, it was switched off meanwhile, and the next round starts anew.
+        if let (Some(how), Some(round)) = (how, &mut self.own.round) {
             round.done.insert(request.repo, how.to_owned());
         }
     }
@@ -261,7 +274,9 @@ impl Saved {
         let Some(repo) = self.request.as_ref().map(|r| r.repo.clone()) else {
             return;
         };
-        let round = self.own.round.get_or_insert_default();
+        let Some(round) = &mut self.own.round else {
+            return self.end_request(None);
+        };
         if how == "dropped" {
             self.end_request(Some("its note was dropped"));
         } else if round.again.insert(repo, utc_stamp(again)).is_none() {
@@ -296,7 +311,9 @@ impl Saved {
             });
         let repo = request.repo.clone();
         if within {
-            self.answers.insert(repo, b.clone());
+            if self.own.round.is_some() {
+                self.answers.insert(repo, b.clone());
+            }
             self.end_request(Some("answered"));
         } else {
             // Its labels are set. Asking again would release still more.
@@ -497,8 +514,8 @@ impl Seen {
     }
 }
 
-/// One look, with all that it read.
-struct Look<'a> {
+/// One search for work, with all that the look read.
+struct Search<'a> {
     hub: &'a dyn Hub,
     reading: &'a Reading,
     rules: &'a Rules,
@@ -511,7 +528,7 @@ struct Look<'a> {
     logins: BTreeSet<String>,
 }
 
-impl Look<'_> {
+impl Search<'_> {
     /// The released issues whose labels the coordinator has not seen yet. Each
     /// will take a place that still looks free.
     async fn unseen(&self, answers: &BTreeMap<String, Value>) -> Result<usize> {
@@ -571,15 +588,12 @@ impl Look<'_> {
         // One with repositories to ask goes on past its time.
         let old = doc.own.round.take().filter(|r| {
             let waits = r.over || r.filled || left < set.least_free;
-            now < ends(r) || !waits
+            parse_stamp(&r.at).is_some_and(|at| now < at + every || !waits)
         });
         let mut round = old.unwrap_or_else(|| {
             doc.answers.clear();
             left = doc.own.room;
-            Round {
-                at: utc_stamp(now),
-                ..Round::default()
-            }
+            Round::new(now)
         });
         if round.over || left < set.least_free {
             let at = ends(&round);
@@ -635,8 +649,9 @@ impl Look<'_> {
             if !round.filled && !doc.own.told {
                 doc.own.told = true;
                 let reason = doc.shortage(set, &round);
+                doc.own.number = (doc.own.number + 1).max(now.timestamp());
                 doc.own.notice = Some(Notice {
-                    id: format!("{SHORT}-{}", round.at),
+                    id: format!("{SHORT}-{}", doc.own.number),
                     reason: redact::single_line(&reason, self.tuning.escalation_bytes),
                 });
             }
@@ -731,6 +746,10 @@ impl Refiller {
         (doc.free, doc.by_class) = seen.room(&rules, &repos, None);
         (doc.own.room, _) = seen.room(&rules, &repos, Some(&logins));
         doc.accounts = accounts;
+        if doc.request.is_some() {
+            // It was switched off and on while the request was out.
+            doc.own.round.get_or_insert_with(|| Round::new(now));
+        }
         let enough = doc.own.room >= set.least_free;
         if !enough {
             doc.own.told = false;
@@ -747,7 +766,7 @@ impl Refiller {
         let turn = seen.pool(&rules, &seen.places).next_turn();
         let mut asks = None;
         if wanted && doc.request.is_none() {
-            let look = Look {
+            let search = Search {
                 hub,
                 reading: &reading,
                 rules: &rules,
@@ -757,7 +776,7 @@ impl Refiller {
                 repos,
                 logins,
             };
-            asks = Box::pin(look.ask(&mut doc)).await?;
+            asks = Box::pin(search.ask(&mut doc)).await?;
         }
         if doc != before {
             doc.save(hub, &mut revision).await?;
@@ -768,74 +787,27 @@ impl Refiller {
         Ok(next.filter(|at| *at > now).min())
     }
 
-    /// Look after each change and when time alone can change the answer. No fault
-    /// of the hub or of a record ends this: it is logged, and tried again.
+    /// Look for as long as the unit runs (watcher.rs).
     pub async fn watch(self, hub: Arc<dyn Hub>, tuning: Live, kept: Kept) -> Infallible {
-        let clock = hub.clock();
-        let mut last = None;
-        loop {
-            let Err(e) = self.follow(hub.as_ref(), &tuning, &kept, &mut last).await;
-            log(&mut last, &e, tuning.get());
-            clock.until(clock.now() + accounts::every(&tuning)).await;
-        }
+        let (hub, tuning, kept) = (hub.as_ref(), &tuning, &kept);
+        let watcher = Watcher {
+            hub,
+            tuning,
+            names: &[RULES, KEY, DOC, allowance::WAITS, BIND.doc],
+            prefixes: &[allowance::ACCOUNTS, accounts::SEATS, triage::DOCS],
+            failed: "the look for free places failed",
+        };
+        let look = || -> Look<'_> { Box::pin(self.look(hub, kept, tuning.get())) };
+        watcher.run(look).await
     }
 
-    async fn follow(
-        &self,
-        hub: &dyn Hub,
-        tuning: &Live,
-        kept: &Kept,
-        last: &mut Option<String>,
-    ) -> Result<Infallible> {
-        let clock = hub.clock();
-        let mut changed = SelectAll::new();
-        for name in [RULES, KEY, DOC, allowance::WAITS, BIND.doc] {
-            changed.push(accounts::changes(hub.doc_watch(name).await?));
+    async fn look(&self, hub: &dyn Hub, kept: &Kept, tuning: Tuning) -> Result<Option<Time>> {
+        let found = self.check(hub, kept, tuning).await;
+        match found.as_ref().map_err(|e| e.downcast_ref::<HubError>()) {
+            // The event consumer wrote meanwhile: look at what it wrote.
+            Err(Some(HubError::Conflict { .. })) => Ok(Some(hub.clock().now())),
+            _ => found,
         }
-        for prefix in [allowance::ACCOUNTS, accounts::SEATS, triage::DOCS] {
-            changed.push(accounts::changes(hub.doc_watch_all(prefix).await?));
-        }
-        loop {
-            // One look serves every change that is here already.
-            while let Some(Some(change)) = changed.next().now_or_never() {
-                change?;
-            }
-            let ready = clock.now() + accounts::every(tuning);
-            let next = match Box::pin(self.check(hub, kept, tuning.get())).await {
-                Ok(next) => {
-                    *last = None;
-                    next
-                }
-                Err(e) => {
-                    // The event consumer wrote meanwhile: look at what it wrote.
-                    let moved = e.downcast_ref::<HubError>();
-                    if !matches!(moved, Some(HubError::Conflict { .. })) {
-                        log(last, &e, tuning.get());
-                    }
-                    Some(ready)
-                }
-            };
-            let due = async {
-                match next {
-                    Some(at) => clock.until(at).await,
-                    None => futures::future::pending().await,
-                }
-            };
-            tokio::select! {
-                Some(change) = changed.next() => change?,
-                () = due => (),
-            }
-            clock.until(ready).await;
-        }
-    }
-}
-
-/// Say a failure once for as long as it stays the same.
-fn log(last: &mut Option<String>, e: &anyhow::Error, tuning: Tuning) {
-    let why = redact::single_line(&format!("{e:#}"), tuning.escalation_bytes);
-    if last.as_ref() != Some(&why) {
-        eprintln!("coordinator: the look for free places failed: {why}");
-        *last = Some(why);
     }
 }
 
@@ -943,6 +915,7 @@ mod tests {
         };
         let again = parse_stamp("20261229T121000Z").unwrap();
         let mut doc = Saved::default();
+        doc.own.round = Some(Round::new(again));
         out(&mut doc);
         doc.unanswered("failed", again);
         assert_eq!(doc.request, None);
@@ -954,6 +927,7 @@ mod tests {
         assert!(doc.own.round.unwrap().done.contains_key("demo"));
 
         let mut doc = Saved::default();
+        doc.own.round = Some(Round::new(again));
         out(&mut doc);
         doc.unanswered("dropped", again);
         assert!(doc.own.round.unwrap().done.contains_key("demo"));

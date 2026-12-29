@@ -129,6 +129,9 @@ type Section = Option<Result<Refill, String>>;
 
 fn refill_section<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Section, D::Error> {
     let section = Value::deserialize(d)?;
+    if !section.is_null() && !section.is_object() {
+        return Ok(Some(Err("it is not a table".into())));
+    }
     if section.get("enabled").is_none_or(|on| *on == false) {
         return Ok(None);
     }

@@ -530,7 +530,7 @@ The number of tasks in work follows the places and the allowance, with no person
 
 **When.** A watcher looks when the rules, a reading, a binding, the pool or a triage pass
 changes, when time alone changes the answer, and at least each `every_seconds`. Looks are
-`accounts_look_seconds` apart. Work is wanted if
+`accounts_look_seconds` apart (`src/watcher.rs`). Work is wanted if
 
 - a preferred account is behind: the used percentage of its window is below the target
   times the part of the window that has passed. With a target of 60 % that is 30 % in
@@ -570,8 +570,9 @@ after the places were filled in between. A new round begins `every_seconds` afte
 of the last one, so this is also how often triage is asked while there is too little work.
 
 **Settings.** The section is read at each look. Without it, or with `enabled` false, no
-request starts and `since` is absent. A request that is out is finished. A section with a
-fault asks for nothing, and the health check `refill` says why. It also shows the free
+request starts and `since` is absent. A request that is out is finished, but its answer is
+not kept: a new round begins when the section is on again. A section with a fault, or one
+that is no table, asks for nothing, and the health check `refill` says why. It also shows the free
 places and the note that is out. The operator ends a note that triage does not take as
 that of any other pass (see "Triage passes").
 
@@ -606,7 +607,7 @@ scope `all` holds the whole account. A model with a guard of its own keeps to
 that one's `max_age_s`, and one without takes that of the guards whose `all`
 limit it is under.
 
-A watcher (`src/accounts.rs`) writes the document beside the decisions, and only
+A watcher (`src/accounts.rs`, by the loop in `src/watcher.rs`) writes the document beside the decisions, and only
 when it says something else. It looks when the rules, a reading, a seat's
 bindings, the pool, the list of sign-outs and spent turns or that of open binds
 (`doc.coordinator.binds`) change, and takes the seats and the readings from the sets that
