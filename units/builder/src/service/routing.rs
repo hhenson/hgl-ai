@@ -13,6 +13,8 @@ pub(super) const NO_PAIR: &str = "no eligible Ready builder and tester";
 
 enum Target<'a> {
     Request(Option<&'a str>),
+    // Local admission or retry, with the original request.
+    Delivery(&'a str, &'a Value),
     // A build that moves, as a request, with what its former attempt chose from main.
     Moved(Option<&'a str>, &'a Value),
     // A Ready on this host alone, by the recipe that is installed there.
@@ -350,17 +352,14 @@ impl Worker {
                     .is_none_or(|a| Some(a) == r.arch.as_deref())
         });
         let addressed = |row: &BuilderRecord| match target {
-            Target::Request(Some(host)) | Target::Moved(Some(host), _) | Target::Pair(host, ..) => {
-                row.label == host
-            }
+            Target::Request(Some(host))
+            | Target::Delivery(host, _)
+            | Target::Moved(Some(host), _)
+            | Target::Pair(host, ..) => row.label == host,
             _ => true,
         };
         let live = |row: &BuilderRecord| row.reachable;
-        if rows.is_empty()
-            || own.is_none()
-                && !rows.iter().any(|r| live(r) && addressed(r))
-                && rows.iter().any(live)
-        {
+        if rows.is_empty() {
             return Ok(Placement::Unsupported);
         }
         let (resolved, installed) = match target {
@@ -404,7 +403,17 @@ impl Worker {
             arch: b["arch"].as_str().map(String::from),
             without: without.map(String::from),
         };
-        // Decide affinity before looking at the delivery address or reachability.
+        // The passer may have ruled out the sibling using its own snapshot.
+        // Defer to checkout only for a recorded pass to this host.
+        let defer_affinity = if let Target::Delivery(here, request) = target
+            && recipe.is_none()
+            && own.is_some_and(|host| host != here)
+            && request["env"]["host"] == here
+        {
+            !ready::pinned(h, request).await?
+        } else {
+            false
+        };
         // An away sibling can still serve the recipe when it comes back.
         let can_serve = |row: &BuilderRecord| {
             recipe
@@ -412,15 +421,11 @@ impl Worker {
                 .is_none_or(|recipe| sdk::can_serve(recipe, &plan, row))
         };
         if let Some(own) = own
+            && !defer_affinity
             && rows.iter().any(|r| r.label == own && can_serve(r))
         {
             rows.retain(|r| r.label == own);
             pin = Some(own.to_owned());
-        }
-        let destination = rows.iter().position(|r| live(r) && addressed(r));
-        // An away builder still counts if it could serve the recipe.
-        if rows.is_empty() || destination.is_none() && rows.iter().any(live) {
-            return Ok(Placement::Unsupported);
         }
         if let Some(recipe) = &recipe {
             if plan.steps.is_some() {
@@ -439,12 +444,17 @@ impl Worker {
                     })
                     .collect::<Option<Vec<_>>>();
                 if let Some(errors) = errors {
+                    let destination = rows.iter().position(|r| live(r) && addressed(r));
+                    if destination.is_none() && rows.iter().any(live) {
+                        return Ok(Placement::Unsupported);
+                    }
                     return Ok(Placement::InvalidSteps(
                         destination.map(|d| rows[d].label.clone()),
                         errors[destination.unwrap_or(0)].clone(),
                     ));
                 }
             }
+            // A live peer that cannot run the recipe must not hide an away reason.
             rows.retain(can_serve);
         }
         if let (Target::Later | Target::Resumed(_), Some(row)) = (&target, rows.first()) {
@@ -810,7 +820,7 @@ impl Worker {
                 h,
                 &m.body,
                 Some(&m.env.sender),
-                Target::Request(Some(here)),
+                Target::Delivery(here, &r["asked"]["request"]),
                 None,
                 None,
             )
@@ -914,7 +924,7 @@ impl Worker {
                     h,
                     asked_body(asked),
                     asked["request"]["env"]["sender"].as_str(),
-                    Target::Request(Some(here)),
+                    Target::Delivery(here, &asked["request"]),
                     without,
                     None,
                 )
