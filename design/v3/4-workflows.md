@@ -363,8 +363,12 @@ sequenceDiagram
   `H` waits for a new head (a merge of `main` makes a new head, so it does not limit an
   author who disputes again after `main` moved; each such round costs a build and a review
   of an empty delta). A final round takes the same route: `review-final-<repo>#N` answers
-  a dispute of its own findings. A signer's findings (`evt.roles.signoff`) are not
-  covered; they wait until the sign-off step is sliced.
+  a dispute of its own findings. Under the architect bar, an architect's objection
+  (`evt.roles.blocked` at that head) goes back to the author as findings do. If the
+  send-back quotes some of the objection's own text, the first Ready at the same head
+  disputes it and prompts one new sign-off request. An empty objection or a send-back
+  with only a heading or truncation notice waits for a new head or the architect's
+  sign-off. A second objection goes back once more. Only a new head then enters review.
 - A reviewer takes its turn in the task's one tree and has no checkout of its own (the
   owner, 2026-12-19). The implementor's round end left the tree clean at the pushed
   head, and a review starts only from the head that its note names. So the reviewer
@@ -384,9 +388,10 @@ sequenceDiagram
   rules document. Changing them is workflow 8. What a landing needs for each risk tier is
   a landing setting, which the owner sets and the coordinator and the lander both read.
 - Where the owner's bar for a repository is the architect's (landing 7), the coordinator
-  also sends the architect seat a `signoff` note. The sign-off is `evt.roles.signoff` at
-  that head. The bridge publishes it only for a seat whose role is architect. The
-  designer is a role of its own and states none. The lander needs it and a clean
+  also sends the architect seat a `signoff` note. On a dispute the note names the
+  objection by its EVT place, quotes it and carries the author's Ready text. The sign-off
+  is `evt.roles.signoff` at that head. The bridge publishes it only for a seat whose role
+  is architect. The designer is a role of its own and states none. The lander needs it and a clean
   receipt, both at the head it lands.
 
 ## 4. Build, test and gate
