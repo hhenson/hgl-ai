@@ -166,7 +166,8 @@ async fn a_repository_outside_the_configured_flow_keeps_the_default_proofs() {
                 .iter()
                 .map(|v| v.as_str().unwrap())
                 .collect();
-            crate::glob::covers(&patterns, repo)
+            crate::glob::covers(&patterns, repo, &mut crate::glob::Budget::new(1_000_000))
+                == Some(true)
         });
         chosen
             .and_then(|row| row["steps"][step].get("needs"))

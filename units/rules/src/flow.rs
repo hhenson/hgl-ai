@@ -110,19 +110,27 @@ pub fn attribute(old: &Value, doc: &mut Value, event: &Value, base: u64, stamp: 
     }
 }
 
-fn shadows(earlier: &Value, later: &Value) -> bool {
+fn shadows(earlier: &Value, later: &Value, budget: &mut glob::Budget) -> Option<bool> {
     if map(earlier).next().is_none() {
-        return true;
+        return Some(true);
     }
     if map(earlier).any(|(key, _)| key != "repo") {
-        return false;
+        return Some(false);
     }
-    let patterns: Vec<_> = rows(&earlier["repo"]).map(text).collect();
-    !patterns.is_empty()
-        && later.get("repo").is_some()
-        && rows(&later["repo"])
-            .map(text)
-            .all(|pattern| glob::covers(&patterns, pattern))
+    let Some(patterns) = earlier["repo"].as_array().filter(|p| !p.is_empty()) else {
+        return Some(false);
+    };
+    let Some(narrower) = later["repo"].as_array() else {
+        return Some(false);
+    };
+    budget.spend(patterns.len() + narrower.len())?;
+    let patterns: Vec<_> = patterns.iter().map(text).collect();
+    for pattern in narrower {
+        if !glob::covers(&patterns, text(pattern), budget)? {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 fn consequence(step: &str, need: &str) -> &'static str {
@@ -148,7 +156,12 @@ fn consequence(step: &str, need: &str) -> &'static str {
 }
 
 pub fn warnings(flow: &Value) -> Vec<String> {
+    warnings_with_budget(flow, glob::Budget::new(1_000_000))
+}
+
+fn warnings_with_budget(flow: &Value, mut budget: glob::Budget) -> Vec<String> {
     let mut warnings = Vec::new();
+    let mut exhausted = false;
     for (index, row) in rows(flow).enumerate() {
         let id = text(&row["id"]);
         for (step, spec) in map(&row["steps"]) {
@@ -164,15 +177,46 @@ pub fn warnings(flow: &Value) -> Vec<String> {
                 }
             }
         }
-        if let Some(earlier) = rows(flow)
-            .take(index)
-            .find(|e| shadows(&e["when"], &row["when"]))
-        {
-            warnings.push(format!(
-                "flow row {id} is never reached: row {} stands before it",
-                text(&earlier["id"])
-            ));
+        if exhausted {
+            continue;
+        }
+        for earlier in rows(flow).take(index) {
+            match shadows(&earlier["when"], &row["when"], &mut budget) {
+                Some(true) => {
+                    warnings.push(format!(
+                        "flow row {id} is never reached: row {} stands before it",
+                        text(&earlier["id"])
+                    ));
+                    break;
+                }
+                Some(false) => {}
+                None => {
+                    warnings.push(format!(
+                        "flow shadow checks stopped at row {id}: the diagnostic work limit was reached"
+                    ));
+                    exhausted = true;
+                    break;
+                }
+            }
         }
     }
     warnings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exhausted_shadow_budget_still_reports_omitted_proofs() {
+        let stored = json!([
+            {"id":"early","when":{"repo":["hgl-*"]},"steps":{}},
+            {"id":"later","when":{"repo":["hgl-compiler*"]},"steps":{}},
+            {"id":"last","steps":{"ready":{"needs":[]}}}
+        ]);
+        let warnings = warnings_with_budget(&stored, glob::Budget::new(0));
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("stopped at row later"));
+        assert!(warnings[1].contains("last ready omits tested-alone"));
+    }
 }
