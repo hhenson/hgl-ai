@@ -335,7 +335,7 @@ fn join(sections: &[(&str, String)]) -> Result<Picture> {
 
 fn join_picture(sections: &[(&str, &String)]) -> Result<Picture> {
     let rest = sections.iter().find(|(name, _)| *name == "rest");
-    let mut picture: Picture = serde_json::from_str(&rest.context("no picture")?.1)?;
+    let mut picture: Picture = serde_json::from_str(rest.context("no picture")?.1)?;
     for (name, text) in sections {
         match name.split('/').next().unwrap_or_default() {
             "rest" | "link" => {}
