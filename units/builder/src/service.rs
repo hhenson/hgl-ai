@@ -518,6 +518,8 @@ impl Unit for Builder {
 #[derive(Clone)]
 pub struct Worker {
     lane: Arc<Lane>,
+    #[cfg(all(test, feature = "integration"))]
+    missing_input: Option<Arc<tokio::sync::Barrier>>,
     admin: Arc<dyn Admin>,
     history: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     artifact_claims: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
@@ -597,6 +599,8 @@ impl Worker {
             history: Default::default(),
             artifact_claims: Default::default(),
             lane,
+            #[cfg(all(test, feature = "integration"))]
+            missing_input: None,
             active: Default::default(),
             slots: queue::Places::new(slots),
             reserved: Default::default(),
@@ -1014,6 +1018,11 @@ impl Worker {
             self.save_openings(h, d).await;
             return Ok(error);
         };
+        #[cfg(all(test, feature = "integration"))]
+        if let Some(barrier) = &self.missing_input {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
         // The new build can end at any time. One list of the records shows it either as
         // still to come or as a package.
         let history = self.history(h).await?;
