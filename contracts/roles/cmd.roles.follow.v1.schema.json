@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "One run of roles follow --request FILE --json by the bridge (#6812). New in v3. Level: the task's. Bridge passes the checked live offer revision while holding its reservation. Roles uses the existing task checkout, identity and work lock. Under the lock, require the expected remote PR head and main before merging and recheck remote refs before a fast-forward-only push fenced to the input head. A moved main or head is a stale outcome and grants no authority to switch targets. Clean up conflicts before returning. After an uncertain push, check ancestry before retrying. A changed remote head alone proves nothing. To recognize a completed push, prove that the remote branch contains the attempted merge of the pinned head and main. Report the recovered merge as pushed. An uncertain reply or operational failure grants no permission to publish a settled outcome without evidence. This command launches no model, emits no turn, creates no Ready or new work, and leaves turn-start merging to the existing turn path.",
+  "description": "One run of roles follow --request FILE --json by the bridge (#6812). New in v3. Level: the task's. Bridge checks the live offer revision immediately before calling roles while holding its reservation. Roles records that revision with the attempt and fences on the expected remote head and main. Roles uses the existing task checkout, identity and work lock. Under the lock, require the expected remote PR head and main before merging and recheck remote refs before a fast-forward-only push fenced to the input head. A moved main or head is a stale outcome and grants no authority to switch targets. Clean up conflicts before returning. After an uncertain push, check ancestry before retrying. A changed remote head alone proves nothing. To recognize a completed push, prove that the remote branch contains the attempted merge of the pinned head and main. Report the recovered merge as pushed. An uncertain reply or operational failure grants no permission to publish a settled outcome without evidence. This command launches no model, emits no turn, creates no Ready or new work, and leaves turn-start merging to the existing turn path.",
   "type": "object",
   "required": [
     "args",
@@ -55,17 +55,16 @@
         "offer_revision": {
           "type": "integer",
           "minimum": 1,
-          "description": "Hub revision of the checked coordinator offer."
+          "description": "Hub revision checked by the bridge immediately before the call. Roles records it with the attempt without reading the hub."
         }
       }
     },
     "exit": {
       "enum": [
         0,
-        1,
-        10
+        1
       ],
-      "description": "0 returns a classified outcome. 1 is invocation or operational failure. 10 is hub unavailable."
+      "description": "0 returns a classified outcome. 1 is invocation or operational failure."
     },
     "result": {
       "type": "object",
@@ -122,7 +121,8 @@
               "type": "object",
               "required": [
                 "outcome",
-                "paths"
+                "paths",
+                "causes"
               ],
               "properties": {
                 "outcome": {
@@ -134,7 +134,17 @@
                     "type": "string",
                     "pattern": "^[^/]"
                   },
-                  "description": "Conflicting paths relative to the repository root."
+                  "description": "Nonempty list of conflicting paths relative to the repository root."
+                },
+                "causes": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 40,
+                    "maxLength": 40,
+                    "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$"
+                  },
+                  "description": "Nonempty list of full commits on the offered main's first-parent history since the merge base whose changes against their first parent touch the conflicting paths. Use the pinned head and main to compute it."
                 }
               }
             },
@@ -186,10 +196,7 @@
     {
       "properties": {
         "exit": {
-          "enum": [
-            1,
-            10
-          ]
+          "const": 1
         },
         "result": {
           "type": "object",

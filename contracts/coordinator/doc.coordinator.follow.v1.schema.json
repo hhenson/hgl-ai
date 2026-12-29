@@ -151,7 +151,8 @@
               "superseded",
               "current",
               "conflict"
-            ]
+            ],
+            "description": "offer permits an attempt. off is disabled. settling waits for the landing burst to settle. turn, build and test identify active work. train identifies current train membership. interval waits for the minimum time between pushes. superseded means a newer input replaced the candidate. current means the branch contains the target. conflict means a conflict was recorded for the target."
           }
         }
       },
