@@ -1,7 +1,0 @@
-{
-  "args": [
-    "--waiting=true",
-    "--json"
-  ],
-  "exit": 2
-}

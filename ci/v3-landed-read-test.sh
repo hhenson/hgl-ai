@@ -1,0 +1,72 @@
+#!/bin/sh
+# From the repository root run sh ci/v3-landed-read-test.sh
+set -eu
+export script="$PWD/ci/v3-landed-read.sh"
+work=$(mktemp -d "${TMPDIR:-/tmp}/landed-read.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+export work
+mkdir "$work/repo"
+cd "$work/repo"
+git init -q -b main
+git config user.name fixture
+git config user.email fixture@example.invalid
+land() {
+  echo "$1" >>file
+  git add file
+  git commit -qm "Merge pull request #$1"
+}
+run() { sh "$script" "$work" "$@"; }
+cat >"$work/settings.env" <<'ENV'
+REPOS="one $work/repo
+two $work/repo"
+BATCH=6
+MEMORY_KB=16777216
+TIME_SECONDS=120
+READER='exec sh "$work/stub" "$1" "$2"'
+TELL='cat >>"$work/told"'
+ENV
+cat >"$work/stub" <<'STUB'
+set -eu
+grep -q AGENTS.md "$1"
+grep '^+' "$2/changes.diff" >"$work/additions"
+tail -n 1 "$2/main/file" >>"$work/calls"
+if sh "$script" "$work" status 2>"$work/error"; then exit 1; fi
+grep -q 'another run' "$work/error"
+case $(cat "$work/mode") in
+  fail) echo partial; exit 3 ;;
+  empty) echo ' '; exit 0 ;;
+esac
+echo "read through $(tail -n 1 "$2/main/file")"
+STUB
+
+for n in 1 2 3 4 5; do land "$n"; done
+git checkout -qb side
+land 60
+git checkout -q main
+git merge -q --no-ff side -m 'Merge pull request #6'
+first=$(git rev-parse HEAD)
+land 7
+echo ok >"$work/mode"
+run next one
+grep -Fxq '+60' "$work/additions"
+echo 'read through 60' | cmp - "$work/one/answers/$first"
+run next one
+echo 60 | cmp - "$work/calls"
+run status >"$work/status"
+printf '%s\n' "one mark $first unread 1 #7" 'two mark - unread 7 #1 #2 #3 #4 #5 #6 #7' | cmp - "$work/status"
+
+for n in 8 9 10 11; do land "$n"; done
+last=$(git rev-parse HEAD)
+for mode in fail empty; do
+  echo "$mode" >"$work/mode"
+  if run next one; then exit 1; fi
+  echo "$first" | cmp - "$work/one/mark"
+done
+land 12
+echo ok >"$work/mode"
+run next one
+echo "$last" | cmp - "$work/one/mark"
+printf '%s\n' 60 11 11 11 | cmp - "$work/calls"
+printf '%s\n' 'read through 60' 'read through 11' | cmp - "$work/told"
+grep -Fxq '+7' "$work/additions"
+if grep -Fxq '+60' "$work/additions"; then exit 1; fi
