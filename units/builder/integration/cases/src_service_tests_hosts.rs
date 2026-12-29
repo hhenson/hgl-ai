@@ -1212,30 +1212,26 @@ mod execution {
         let version = origin(repo.path());
         add_release(repo.path());
         let (memory, _) = fleet();
-        let (site, old, release) = packing(&memory, repo.path(), &version).await;
-        let h = site.h.as_ref();
+        let (mut site, old, release) = packing(&memory, repo.path(), &version).await;
+        let missing = Arc::new(tokio::sync::Barrier::new(2));
+        site.worker.missing_input = Some(missing.clone());
+        let (h, worker) = (site.h.as_ref(), &site.worker);
         let scenario = async {
-            // At this write the release has already read its initial history (hgl-ai#6098).
             let takes_tree = |r: &Value| r["taking_tree"] == true;
             let held = submit_and_hold(&memory, &site, release, takes_tree).await;
             let second = replace_first(h, &old).await;
-            let read = format!("newest:{PREFIX}");
-            let refreshes = memory.gate(&read);
-            let chooses = memory.gate(&read);
-            let checks_missing = memory.gate(&read);
             held.open();
-            refreshes.reached().await;
-            refreshes.open();
-            chooses.reached().await;
-            chooses.open();
-            // These gates stop before reading. Let package choice see the queued build,
-            // then pass it before the missing-input handler reads history again.
-            checks_missing.reached().await;
+            // Meet the worker after package choice, before it reads history again.
+            // Counting history reads can let the replacement pass too soon (hgl-ai#6098).
+            tokio::select! {
+                _ = missing.wait() => {}
+                () = worker.drained() => panic!("release ended before reporting a missing input"),
+            }
             pass_second(&site, second).await;
-            checks_missing.open();
-            site.worker.drained().await;
+            missing.wait().await;
+            worker.drained().await;
         };
-        // test-sleeps: exception: hang guard around the release's history gates and completion
+        // test-sleeps: exception: hang guard around the release's missing input and completion
         tokio::time::timeout(std::time::Duration::from_secs(60), scenario)
             .await
             .expect("release stalled while choosing or packing its replacement");

@@ -270,6 +270,11 @@ impl StepContext<'_> {
                 &scratch,
                 &mut env,
             );
+            if exec.platform() == crate::build::Platform::Linux
+                && let Some((tag, commit)) = &self.selected_sdk
+            {
+                ccache::key_sdk(&mut env, tag, commit);
+            }
         }
         Ok(StepSpec {
             cxx_seed,
@@ -648,6 +653,33 @@ impl StepContext<'_> {
                     .collect(),
             },
         );
+        #[cfg(target_os = "linux")]
+        let parsed = {
+            let mut parsed = parsed;
+            if ws.job.is_some()
+                && exec.kind() == "local"
+                && exec.platform() == crate::build::Platform::Linux
+                && let Ok(mounts) = crate::exec::mounts::Mounts::for_job(ws, exec)
+            {
+                if let Some(reason) = &mut st.reason {
+                    mounts.restore(reason);
+                }
+                for item in parsed.errors.iter_mut().chain(&mut parsed.warnings) {
+                    if item.source.is_some() {
+                        mounts.restore(&mut item.message);
+                        if let Some(file) = &mut item.file {
+                            mounts.restore(file);
+                        }
+                    }
+                }
+                for test in &mut parsed.tests {
+                    if test.source.is_some() {
+                        mounts.restore(&mut test.message);
+                    }
+                }
+            }
+            parsed
+        };
         st.cache = parsed.cache.map(String::from);
         if let Some(config) = &step.cxx_cache
             && self.cxx_tools.contains_key(&config.source)

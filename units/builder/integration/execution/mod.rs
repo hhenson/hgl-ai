@@ -76,15 +76,21 @@ fn gate(repo: &str, id: &str, head: &str, base: &str) -> Message {
 }
 
 impl Site {
-    /// Have tree give `at` of this repository at the place `key`.
-    fn give(&self, origin: &Path, repo: &str, key: &str, at: &str) -> std::path::PathBuf {
+    /// Have a tree that lists no checkout.
+    fn install_tree(&self) {
         let root = self.root.path().canonicalize().unwrap();
         let tree = root.join("tree");
         if !tree.exists() {
             let played = Path::new("tests/support/tree").canonicalize().unwrap();
-            std::os::unix::fs::symlink(played, tree).unwrap();
             fs::write(root.join("list.json"), "[]").unwrap();
+            std::os::unix::fs::symlink(played, tree).unwrap();
         }
+    }
+
+    /// Have tree give `at` of this repository at the place `key`.
+    fn give(&self, origin: &Path, repo: &str, key: &str, at: &str) -> std::path::PathBuf {
+        let root = self.root.path().canonicalize().unwrap();
+        self.install_tree();
         let dir = root.join(format!("{repo}-place"));
         let src = dir.join("src");
         if !src.exists() {

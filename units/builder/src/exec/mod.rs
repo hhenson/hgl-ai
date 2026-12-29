@@ -9,6 +9,8 @@ pub(crate) mod fetch;
 pub mod launch;
 pub mod local;
 mod memory;
+#[cfg(target_os = "linux")]
+pub(crate) mod mounts;
 pub use local::ccache::CxxStore;
 pub mod record;
 pub use crate::cap::remote_helper;

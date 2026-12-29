@@ -292,6 +292,8 @@ struct Judged {
     /// Its gate stands on asks ahead, or waits for one of them. A gate that cannot be
     /// planned does neither.
     on_top: bool,
+    /// All platforms passed on this exact staged base.
+    passed_stack: Option<Staged>,
     change: Option<Changes>,
     member_paths: Option<crate::tier::MemberPaths>,
     /// The staged merge that its gate is to stand on, with the requests under it.
@@ -422,6 +424,7 @@ impl Judged {
 
 /// The gates of one round, in the order of landing.
 struct Ahead {
+    eligible: BTreeMap<String, LandAsk>,
     /// How many more asks can have one.
     left: u32,
     /// All open asks of this round (`request -> pr`), to see saved wide gates ahead of their turn.
@@ -442,6 +445,15 @@ struct Ahead {
 }
 
 impl Ahead {
+    fn members(&self, under: &[String], tip: &str) -> Option<Vec<&LandAsk>> {
+        let mut members = Vec::new();
+        for request in under {
+            members.push(self.eligible.get(request)?);
+        }
+        members.push(self.eligible.get(tip)?);
+        Some(members)
+    }
+
     /// Other wide asks currently active: already judged active in this round, confirmed begun
     /// on `main` at the last look, or saved on `main` for a later ask in this round that is not
     /// known idle. Does not skip `lane.untaken`, since one late platform marks the whole ask
@@ -704,23 +716,36 @@ fn wrong_task(task: u64) -> String {
     format!("Forge binds this pull request to task {task}")
 }
 
-/// Settle an earlier push against git, and state it if it landed. `show` is
-/// called before the second host can keep it waiting.
-async fn settle(
-    journal: &mut Journal,
-    remotes: &Remotes,
-    show: impl FnOnce(&Journal),
-) -> Result<()> {
-    if journal.recover(remotes).await?.is_some() {
-        let finished = journal.finish(remotes).await;
-        show(journal);
-        journal.unstage(remotes).await;
-        finished?;
-    }
-    Ok(())
-}
-
 impl Lander {
+    /// Settle an earlier push against Git. Retire shorter gates only on
+    /// confirmation, also on takeover before the first event is published.
+    async fn settle(
+        &self,
+        journal: &mut Journal,
+        remotes: &Remotes,
+        show: impl FnOnce(&Journal),
+    ) -> Result<()> {
+        if journal.recover(remotes).await?.is_some() {
+            let record = journal.record().expect("landed");
+            let prefix = record.stack_prefix();
+            if !prefix.is_empty() {
+                let wait = seconds(self.settings.current().figures.ask_seconds);
+                let h = self.hub.as_ref();
+                let tip = &record.staged.merge;
+                let sent = journal.sent();
+                let stop = self.cancellations.covered(h, &prefix, tip, sent, wait);
+                if let Err(e) = stop.await {
+                    tracing::warn!(why = %e, "could not stop a shorter gate");
+                }
+            }
+            let finished = journal.finish(remotes).await;
+            show(journal);
+            journal.unstage(remotes).await;
+            finished?;
+        }
+        Ok(())
+    }
+
     pub async fn open(hub: Arc<dyn Hub>, site: Box<dyn Site>, settings: Live) -> Result<Arc<Self>> {
         ensure!(hub.identity() == "lander", "requires lander identity");
         let figures = settings.current().figures;
@@ -1533,7 +1558,7 @@ impl Lander {
             };
             let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
             let show = |j: &Journal| self.show_count(&lane.repo, j);
-            let settled = settle(journal, remotes, show).await;
+            let settled = self.settle(journal, remotes, show).await;
             self.show_count(&lane.repo, journal);
             let unsettled = settled.is_err();
             let stated = match settled {
@@ -1849,6 +1874,7 @@ impl Lander {
             .map(|(ask, _)| (ask.request.clone(), ask.pr))
             .collect();
         let mut ahead = Ahead {
+            eligible: BTreeMap::new(),
             left: s.figures.gates_ahead,
             prs,
             wide_active: BTreeMap::new(),
@@ -2724,6 +2750,9 @@ impl Lander {
         if let Some(change) = &change {
             let ready = judged.standing.holds() || judged.standing.only_gate_open();
             if end.is_none() && ready && judged.stands && !untaken {
+                if lane.stack.most > 0 {
+                    ahead.eligible.insert(ask.request.clone(), ask.clone());
+                }
                 lane.stack.add(&ask.request, ask.pr, &ask.head, change);
             }
             lane.changes.insert(ask.request.clone(), change.clone());
@@ -2748,6 +2777,18 @@ impl Lander {
             if news {
                 self.tell(ask, &body).await?;
                 lane.told.insert(ask.request.clone(), body);
+            }
+            if only_gate
+                && lane.mark.is_some()
+                && !lane.unread
+                && let Some(tip) = judged.passed_stack.take()
+                && let Some((_, under)) = &judged.base
+                && let Some(main) = &judged.main
+                && let Some(members) = ahead.members(under, &ask.request)
+                && lane.stack.can_land(&members, &lane.changes)
+                && Box::pin(self.land_stack(lane, r, s, &members, main, &tip)).await?
+            {
+                return Ok(Next::Again);
             }
             if gates && !judged.open.is_empty() {
                 ahead.open.push(Asking {
@@ -3082,7 +3123,12 @@ impl Lander {
                 let own = lane.gates.iter().filter(|row| row.request == ask.request);
                 let own: Vec<_> = own.cloned().collect();
                 let past = Past::new(ws, &staged, &unit, &own);
-                match Box::pin(self.above(lane, &source, ask, &unit, &own, &mut j)).await {
+                let above = if lane.train.is_some() {
+                    Ok(None)
+                } else {
+                    Box::pin(self.above(lane, &source, ask, &unit, &own, &mut j)).await
+                };
+                match above {
                     Ok(above) => {
                         let on = (&staged, &past, above.as_ref());
                         Box::pin(self.gate(lane, ask, asked, view, on, &mut j)).await
@@ -3215,8 +3261,7 @@ impl Lander {
     }
 
     /// The gate of a change that depends on asks ahead, which `gate` is on the staged main.
-    /// Its result decides nothing before those have landed: a failure can be the fault of
-    /// one of them.
+    /// An exact pass can cover the stack. A failure can be the fault of one below.
     async fn gate_above(
         &self,
         ws: &GitWorkspace,
@@ -3247,9 +3292,19 @@ impl Lander {
         let (mut waits, mut failed, mut stop) = (Vec::new(), false, false);
         let settings = self.settings.current();
         let more = format!(" on top of {names}");
+        let mut exact = 0;
         for platform in &planned.platforms {
             waits.push(match gate.state(self.hub.as_ref(), platform).await {
-                Ok(State::Pass(_)) => {
+                Ok(State::Pass(work)) => {
+                    if work.base.is_none()
+                        && own.iter().any(|row| {
+                            row.is_of(&gate.ask.request, gate.unit, platform)
+                                && row.main == staged.main
+                                && j.base.as_ref().is_some_and(|(_, on)| *on == row.on)
+                        })
+                    {
+                        exact += 1;
+                    }
                     format!("{platform}: passed on top of {names}, and waits for that to land")
                 }
                 Ok(State::Open(_) | State::Held(_)) if planned.over.is_some() => {
@@ -3285,6 +3340,9 @@ impl Lander {
             j.gating = j.running;
             j.open.clear();
             j.held = None;
+        }
+        if exact > 0 && exact == planned.platforms.len() {
+            j.passed_stack = Some(staged.clone());
         }
         j.stands = !failed;
         anyhow::bail!(waits.join("; "))
@@ -4021,7 +4079,7 @@ impl Lander {
         }
         // A lost answer is settled now, and never sent again.
         let show = |j: &Journal| self.show_count(&ask.repo, j);
-        if let Err(e) = settle(journal, remotes, show).await {
+        if let Err(e) = self.settle(journal, remotes, show).await {
             self.let_go(&ask.repo, &mut slot).await;
             return Err(match sent {
                 Err(sent) => sent.context(format!("{e:#}")),

@@ -7,6 +7,7 @@ mod aside;
 pub(super) mod capacity;
 mod formation;
 mod isolate;
+mod passed;
 mod proof;
 use formation::Tip;
 use proof::Proof;
@@ -868,6 +869,7 @@ impl Lander {
             Proof::Passed(passes) => {
                 return Ok(Progress::Passed(Box::new(TrainWork {
                     gate: active.clone(),
+                    stack: false,
                     passes,
                 })));
             }
@@ -1143,7 +1145,15 @@ impl Lander {
             Ok(place)
         };
         *r.heard.lock().expect("heard") = Some(Vec::new());
+        let stack = work.stack;
         let allowed = || {
+            if stack {
+                let now = self.settings.current();
+                ensure!(
+                    now.figures.stack_ahead > 0 && !now.train_repositories.contains(repo),
+                    "stack landing disabled"
+                );
+            }
             if live {
                 self.check_train_enabled(repo)
             } else {
@@ -1154,7 +1164,8 @@ impl Lander {
             .dispatch_train(remote, mark, work, &checks, tail, allowed)
             .await;
         *r.heard.lock().expect("heard") = None;
-        settle(journal, remote, |j| self.show_count(repo, j)).await?;
+        self.settle(journal, remote, |j| self.show_count(repo, j))
+            .await?;
         self.show_count(repo, journal);
         if candidates.iter().any(|c| {
             journal

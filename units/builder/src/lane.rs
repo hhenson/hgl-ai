@@ -201,6 +201,9 @@ pub struct Lane {
     refuses: tokio::sync::watch::Sender<bool>,
     /// Held during a look, so that an older one does not have the last word.
     looking: std::sync::Mutex<()>,
+    /// Set until the first look of a start is over: whether tree has given no list yet for a
+    /// look at this. See [`Lane::await_first_look`].
+    unproven: std::sync::Mutex<Option<bool>>,
     pub(crate) artifact_limit: crate::exec::ArtifactLimit,
 }
 
@@ -509,6 +512,7 @@ impl Lane {
             admission,
             refuses: Default::default(),
             looking: Default::default(),
+            unproven: Default::default(),
             artifact_limit: crate::exec::ArtifactLimit::of(artifacts),
         };
         lane.check_site().await?;
@@ -937,16 +941,46 @@ impl Lane {
     }
 
     /// Look whether a former command keeps this host from making a new checkout. A remote
-    /// executor ends its commands itself.
+    /// executor ends its commands itself. Where tree gives no list, nothing shows that none does.
     pub(crate) fn look_new(&self) {
         let _one = self.looking.lock().unwrap_or_else(|e| e.into_inner());
-        let free = || {
-            let listed = self.checkouts()?.into_iter();
-            self.settle_new(listed.filter_map(|row| row.dir.ok()).collect())
+        let mut listed = true;
+        let mut keeps = || match self.checkouts() {
+            Ok(rows) => {
+                let dirs = rows.into_iter().filter_map(|row| row.dir.ok());
+                self.settle_new(dirs.collect()).is_err()
+            }
+            Err(_) => {
+                listed = false;
+                true
+            }
         };
-        let refuses = self.ssh.is_none() && self.exec.unsettled() && free().is_err();
+        let mut refuses = self.ssh.is_none() && self.exec.unsettled() && keeps();
+        let mut unproven = self.unproven.lock().unwrap();
+        if let Some(unproven) = &mut *unproven {
+            *unproven = !listed;
+            refuses &= listed;
+        }
+        self.set_refuses(refuses);
+    }
+
+    fn set_refuses(&self, refuses: bool) {
         self.refuses
             .send_if_modified(|was| std::mem::replace(was, refuses) != refuses);
+    }
+
+    /// Until [`Self::first_look_over`] a list that is not there yet refuses no checkout: the
+    /// builds of this host wait for it anyway.
+    pub(crate) fn await_first_look(&self) {
+        *self.unproven.lock().unwrap() = Some(true);
+    }
+
+    /// Builds start from now on. A former command that no look has cleared refuses them.
+    pub(crate) fn first_look_over(&self) {
+        let mut unproven = self.unproven.lock().unwrap();
+        if unproven.take() == Some(true) && self.ssh.is_none() && self.exec.unsettled() {
+            self.set_refuses(true);
+        }
     }
 
     /// Whether it did at the last look, and may still.

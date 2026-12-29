@@ -179,7 +179,7 @@ impl Tip {
 
 /// No event and no record can prove two pairs, and a unit has one build recipe on all of its
 /// platforms: the builder takes the revision before it leaves out the steps of others.
-fn distinct(found: &[(&String, (Work, DispatchPass))]) -> Result<()> {
+pub(super) fn distinct(found: &[(&String, (Work, DispatchPass))]) -> Result<()> {
     let (mut places, mut records) = (BTreeSet::new(), BTreeSet::new());
     let mut triggers = BTreeMap::new();
     let mut recipes = BTreeMap::new();
