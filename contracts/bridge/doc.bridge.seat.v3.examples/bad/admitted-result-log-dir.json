@@ -1,0 +1,19 @@
+{
+  "seat": {"kind": "control", "name": "designer"},
+  "turn": {
+    "id": "20261221T090000Z-host-b-designer-1-2",
+    "started_at": "20261221T090000Z",
+    "notes": ["build-42"],
+    "end_id": "end-build-42",
+    "matched": {
+      "build-42": {
+        "id": "ask-build-42",
+        "kind": "build",
+        "result": {
+          "build": {"id": "20261221-084000-ab0042", "status": "pass"},
+          "log_dir": "/var/log/example/build"
+        }
+      }
+    }
+  }
+}

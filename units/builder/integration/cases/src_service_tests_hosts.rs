@@ -157,7 +157,7 @@ mod execution {
         );
         let h = linux.h.as_ref();
         assert!(
-            pair.validate_local(other.h.as_ref(), &json!({"request":{"body":b}}), None)
+            pair.validate_local(other.h.as_ref(), &json!({"request":{"body":b}}), None, None)
                 .await
                 .is_err()
         );
@@ -167,7 +167,7 @@ mod execution {
             .initial(h, SECOND, json!({"request":{"body":b}}));
         linux
             .worker
-            .validate_local(h, &r["asked"], None)
+            .validate_local(h, &r["asked"], None, None)
             .await
             .unwrap();
         let job = linux
@@ -424,7 +424,7 @@ mod execution {
                     "{step}"
                 );
                 assert_eq!(
-                    worker.validate_local(h, &asked, None).await.is_ok(),
+                    worker.validate_local(h, &asked, None, None).await.is_ok(),
                     h.host() == Some(LINUX)
                 );
             }

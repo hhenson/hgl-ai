@@ -186,6 +186,16 @@ impl Hub for Faulty {
         self.call("at", &place.stream, &Value::Null, self.hub.read_at(place))
             .await
     }
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &hgl_ai_kit::Place,
+        through: &hgl_ai_kit::Place,
+    ) -> Result<hgl_ai_kit::EventStep> {
+        let step = self.hub.event_next(filters, after, through);
+        self.call("next", &after.stream, &json!(after.seq), step)
+            .await
+    }
     async fn stream_state(&self, of: &str) -> Result<hgl_ai_kit::StreamState> {
         self.call("stream", of, &Value::Null, self.hub.stream_state(of))
             .await

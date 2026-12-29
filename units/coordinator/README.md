@@ -798,6 +798,11 @@ the task timeline when the event and turn IDs differ. A pin contributes
 its seat alone. Check each writer's seat and role. Paired starts and ends
 must agree on account, runtime and start time as well as model and family.
 Contradictory pin stamps and invalid heads block the chain.
+A turn that ends at its starting head adds no link or starting head to the
+chain. Its end evidence is still required.
+After upgrading, use `hgl-ai forge override read REPO PR --reason TEXT` to
+retry a review parked for a gap caused by an unchanged turn. The coordinator
+rechecks the existing Ready when it receives the PR read.
 A slice 2 row publishes one task-scoped `park` decision after the upgrade.
 Its place follows all history slice 2 saw, so the row parks until the task
 timeline is folded through it. `doc.coordinator.waits` lists these rows too.

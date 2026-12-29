@@ -2782,6 +2782,10 @@
                 "type": "object",
                 "description": "All present conditions must hold. Globs match as in reviewers. Class and risk come from the task and may explicitly list `unknown`. An omitted when matches any change.",
                 "properties": {
+                  "labels": {
+                    "$ref": "#/properties/flow/items/properties/when/properties/labels",
+                    "description": "As in flow, at least one issue label must match a whole-name glob. Deploy readers of labels in rules, coordinator and lander before any write or revert containing this condition."
+                  },
                   "repo": {
                     "type": "array",
                     "items": {
@@ -3614,10 +3618,50 @@
         ]
       }
     },
+    "waivers": {
+      "type": "object",
+      "description": "By waiver id. The owner after a tap or the operator may waive one proof for one issue at one exact head. It counts in every step only until the head changes or the expiry is reached. The rules unit then removes it. For a train, waiving tested requires a waiver for every member.",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "repo": {"type": "string", "pattern": "^[a-z0-9_-][a-z0-9._-]{0,99}$"},
+          "issue": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The task number. When the pull request itself is the task, use its number and omit about.issue in messages."
+          },
+          "head": {
+            "type": "string",
+            "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+            "minLength": 40,
+            "maxLength": 40
+          },
+          "proof": {
+            "type": "string",
+            "enum": ["tested-alone", "pull-request", "reviewed", "signed", "no-finding", "tested", "merges", "no-hold"]
+          },
+          "until": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "UTC. When the setter gives no expiry, rules writes one day after set.at."
+          },
+          "set": {
+            "$ref": "#/properties/flow/items/properties/set",
+            "description": "Written by rules as for a flow row, with the waiver's own revision and the change to waivers."
+          }
+        },
+        "required": ["repo", "issue", "head", "proof", "until", "set"]
+      }
+    },
     "lander": {
       "type": "object",
       "description": "Added (hgl-ai#6694): figures of the lander by repository, that replace those of its host's file. One is set by `lander.<figure>.<repo>`. Only the owner's channel, after a tap, and the operator set it.",
       "properties": {
+        "review_wait": {
+          "type": "object",
+          "description": "Minutes by repository to wait for missing review once the stack is green. Default 20. On expiry the change and its dependants leave the stack.",
+          "additionalProperties": {"type": "integer", "minimum": 0}
+        },
         "batch": {
           "type": "object",
           "description": "The most members in a new train of the repository, `figures.batch` of the lander's file. It is read when a train is formed; one under way keeps its members. 0 holds the repository's new trains and gates, as in the file. Absent: the file's figure, and 16 without it.",
