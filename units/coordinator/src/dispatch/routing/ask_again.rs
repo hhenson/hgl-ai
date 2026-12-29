@@ -401,9 +401,31 @@ impl Handling<'_> {
         let trigger = row.proofs.request_place(seq).unwrap_or(visit);
         let mut previous = decision;
         let mut notes = Vec::new();
-        while let Some(id) = previous.body["supersedes"].as_str().filter(|_| {
-            previous.body["trigger"] == 0 && previous.body["override"]["request"].is_string()
-        }) {
+        while previous.body["trigger"] == 0 {
+            let current = notes.last().copied().unwrap_or(seq);
+            if previous.body["asked"]["request"].is_string() {
+                let Some(older) = row.proofs.before_repeat(current) else {
+                    break;
+                };
+                notes.push(older);
+                let Some(note) = hub.read_at(&Place::new(NOTES, older)).await? else {
+                    break;
+                };
+                let Some(id) = note.env.about.as_ref().and_then(|a| a.step.as_deref()) else {
+                    break;
+                };
+                let Some(ancestor) = hub.fetch(id).await? else {
+                    break;
+                };
+                previous = ancestor;
+                continue;
+            }
+            let Some(id) = previous.body["supersedes"]
+                .as_str()
+                .filter(|_| previous.body["override"]["request"].is_string())
+            else {
+                break;
+            };
             let Some(ancestor) = hub.fetch(id).await? else {
                 break;
             };
@@ -414,7 +436,7 @@ impl Handling<'_> {
             let Some(older) = older else {
                 break;
             };
-            if older >= notes.last().copied().unwrap_or(seq) || older == 0 {
+            if older >= current || older == 0 {
                 break;
             }
             notes.push(older);

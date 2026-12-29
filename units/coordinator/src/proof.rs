@@ -996,6 +996,18 @@ impl Proofs {
             .map(|(&seq, r)| (seq, r.visit(), &r.worker, &r.binding))
     }
 
+    /// A controller repeat keeps its predecessor's worker, binding, head
+    /// and visit. Its decision supersedes the stall, so use the sent proofs
+    /// to find the preceding request even after the stall is retired.
+    pub(crate) fn before_repeat(&self, note: u64) -> Option<u64> {
+        let repeat = self.requests.get(&note)?;
+        self.requests
+            .range(..note)
+            .rev()
+            .find(|(_, request)| *request == repeat)
+            .map(|(&seq, _)| seq)
+    }
+
     /// How many receipts of this reviewer answer the request NOTEs at these
     /// places, with those that earn no credit. With `target`, only those for
     /// that PR and head.

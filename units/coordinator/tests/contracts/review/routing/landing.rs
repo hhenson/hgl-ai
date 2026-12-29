@@ -1174,6 +1174,62 @@ async fn a_legacy_row_with_a_cleared_review_backfills_the_order() {
 }
 
 #[tokio::test]
+async fn a_late_receipt_stops_recovery_of_a_legacy_controller_repeat() {
+    use super::{ask_again, one_more, quota, report::reviewer_idle};
+    use crate::step::{CutNote, over, refusal};
+
+    let (p, unit, ctx, first) = quota::reviewing(false).await;
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &reviewer_idle(&p, "stop-1", &first)).await;
+    over(&p, &first).await;
+    let stall = decisions(&p, "escalate").pop().unwrap();
+    let repeat = one_more::again("controller-repeat", &stall.env.id);
+    assert_eq!(
+        lands().request(&ctx, &repeat).await.state,
+        hgl_ai_kit::State::Accepted
+    );
+    let second = asks(&p).pop().unwrap();
+    assert_ne!(second.env.id, first.env.id);
+    over(&p, &second).await;
+    give(&ctx, &receipt(&second, 41, NEON, "clean")).await;
+    queue(&p, asked(&p).first()).await;
+
+    revise(&p, "coordinator", "doc.coordinator.pool", |d| {
+        let row = &mut d["row"];
+        assert!(row["routing"]["review"].is_null());
+        row["routing"]
+            .as_object_mut()
+            .unwrap()
+            .remove("last_review");
+        // The controller's stall can be retired before an operator needs it.
+        row["one_more"]["stalls"] = json!([]);
+    })
+    .await;
+    give(&ctx, &re(&p, stands(43, MAIN, "missing"))).await;
+
+    let once = HostFile::new("legacy-controller-repeat");
+    once.set("step_tries = 1");
+    let d = Dispatch {
+        notes: Arc::new(CutNote(false)),
+        ..once.start(lands())
+    };
+    let ask = ask_again::step("fresh-review", |_| ());
+    let why = refusal(ask_again::take(&d, &ctx, &ask).await);
+    assert!(why.contains("no outcome after 1 tries"), "{why}");
+    let mut late = receipt(&first, 45, NEON, "clean");
+    late.env.id = "late-original-review".into();
+    give(&ctx, &late).await;
+
+    assert_eq!(asks(&p).len(), 2);
+    assert!(decisions(&p, "park").iter().any(|m| {
+        m.body["reason"]
+            .as_str()
+            .is_some_and(|why| why.contains("has answered the request that it repeats"))
+    }));
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
 async fn a_cut_recovery_refuses_a_reviewer_rebound_before_publication() {
     use super::{ask_again, report::seated};
     use crate::step::{CutNote, over, refusal};
