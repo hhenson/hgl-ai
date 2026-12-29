@@ -63,6 +63,17 @@ pub fn check_plan(r: &Value, b: &Value) -> Result<()> {
         !by_path(plan) || b["compared"].is_string(),
         "the build's test plan leaves out a step by path, but the build names no compared commit"
     );
+    ensure!(
+        plan.as_array().into_iter().flatten().all(|row| {
+            row["left_for"].is_null()
+                || (b["purpose"] == "ready"
+                    && r["purpose"] == "ready"
+                    && row["left_for"] == "train"
+                    && row["trigger_skip"] == "trigger-mismatch"
+                    && row["selection"].is_null())
+        }),
+        "invalid left_for in the build's test plan"
+    );
     Ok(())
 }
 

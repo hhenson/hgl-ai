@@ -393,7 +393,9 @@ fn body(o: &mut String, s: &Summary, row: Option<&Value>, width: usize, shown: u
         } else if st.flaky {
             line.push_str(" flaky");
         }
-        if let Some(skip) = st.trigger_skip {
+        if st.left_for == Some(crate::build::LeftFor::Train) {
+            line.push_str(" (left for the train)");
+        } else if let Some(skip) = st.trigger_skip {
             let _ = write!(line, " ({})", skip.reason());
         } else if let Some(selection) = st.selection {
             let _ = write!(line, " ({})", selection.reason());

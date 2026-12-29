@@ -5,7 +5,7 @@ use crate::{
     build::StepSelection,
     exec::{Executor, Workspace},
     recipe::{Recipe, RecipeError, Step},
-    selection::{self, StepPlan},
+    selection::{self, Purpose, StepPlan},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -18,6 +18,7 @@ pub struct Whole {
     pub test_plan: Value,
     /// Each step of `recipe.toml` for this platform and processor, by name.
     pub steps: BTreeMap<String, StepPlan>,
+    pub left_for_train: bool,
     /// What the plan follows from besides the tree and the landed recipe.
     pub input: Option<Value>,
 }
@@ -54,6 +55,9 @@ fn row(step: &Step, plan: StepPlan) -> Value {
     let mut row = json!({"name":step.name});
     if let Some(why) = plan.trigger_skip {
         row["trigger_skip"] = json!(why);
+        if let Some(left_for) = plan.left_for {
+            row["left_for"] = json!(left_for);
+        }
     } else if plan.is_skipped() {
         row["selection"] = json!(StepSelection::Unrelated);
     }
@@ -66,7 +70,7 @@ fn plan(
     arch: &str,
     (recipe, tests): (&Recipe, &Recipe),
     base: Option<String>,
-    full: bool,
+    (full, purpose): (bool, Purpose),
 ) -> Whole {
     let platform = exec.platform();
     let here = |s: &&Step| s.applies(platform) && s.on_arch(Some(arch));
@@ -84,7 +88,7 @@ fn plan(
         ws,
         steps,
         base.as_deref(),
-        full,
+        (full, purpose),
         named.as_deref(),
         release.as_deref(),
     );
@@ -101,6 +105,7 @@ fn plan(
     let (builds, tests) = rows.split_at(builds);
     Whole {
         compared,
+        left_for_train: rows.iter().any(|(_, p)| p.left_for.is_some()),
         test_plan: tests.iter().map(|(s, p)| row(s, *p)).collect(),
         steps: builds.iter().map(|(s, p)| (s.name.clone(), *p)).collect(),
         input,
@@ -123,7 +128,7 @@ impl Lane {
         landed: &Recipe,
         candidate: &Recipe,
         main: &str,
-        full: bool,
+        run: (bool, Purpose),
     ) -> Result<Whole> {
         let text = self.git(&ws.src, &["show", "HEAD:tests.toml"]);
         let text = text.ok().context("no tests.toml at the root")?;
@@ -143,7 +148,7 @@ impl Lane {
         }
         let base = self.merge_base(ws, main)?;
         let exec = self.exec.as_ref();
-        Ok(plan(exec, ws, &self.arch, (landed, &tests), base, full))
+        Ok(plan(exec, ws, &self.arch, (landed, &tests), base, run))
     }
 }
 
@@ -201,7 +206,14 @@ arch = ["aarch64"]
 
     fn whole(tests: &str, exec: &FakeExec, base: Option<String>, full: bool) -> Whole {
         let files = [BUILD, tests].map(|text| Recipe::parse(text).unwrap());
-        plan(exec, &ws(), "x86_64", (&files[0], &files[1]), base, full)
+        plan(
+            exec,
+            &ws(),
+            "x86_64",
+            (&files[0], &files[1]),
+            base,
+            (full, Purpose::Ready),
+        )
     }
 
     fn change(paths: &[&'static str]) -> FakeExec {
@@ -236,6 +248,86 @@ arch = ["aarch64"]
             json!([{"name":"unit"}, {"name":"links","selection":"unrelated"},
                 {"name":"full","trigger_skip":"trigger-mismatch"}])
         );
+    }
+
+    #[test]
+    fn train_uses_pull_request_paths_only_at_gate() {
+        let file = |name: &str| {
+            Recipe::parse(&format!(
+                r#"
+repo = "demo"
+[[step]]
+name = "{name}"
+on = ["pull-request"]
+run = "true"
+[[step]]
+name = "{name}-slow"
+on = ["train"]
+paths = ["src/**"]
+run = "true"
+"#
+            ))
+            .unwrap()
+        };
+        let build = file("build");
+        let tests = file("test");
+        let run = |tests: &Recipe, purpose, path, base| {
+            plan(
+                &change(&[path]),
+                &ws(),
+                "x86_64",
+                (&build, tests),
+                base,
+                (false, purpose),
+            )
+        };
+        let ready = run(&tests, Purpose::Ready, "src/a", base());
+        assert_eq!(runs(&ready), ["build", "test"]);
+        assert!(ready.left_for_train);
+        let slow = ready.steps["build-slow"];
+        assert_eq!(
+            slow.trigger_skip,
+            Some(crate::build::TriggerSkip::TriggerMismatch)
+        );
+        assert_eq!(slow.left_for, Some(crate::build::LeftFor::Train));
+        assert_eq!(
+            ready.test_plan[1],
+            json!({
+                "name":"test-slow","trigger_skip":"trigger-mismatch","left_for":"train"
+            })
+        );
+
+        let gate = run(&tests, Purpose::Gate, "src/a", base());
+        assert!(!gate.left_for_train);
+        assert_eq!(runs(&gate), ["build", "build-slow", "test", "test-slow"]);
+        assert_eq!(
+            gate.steps["build-slow"].selection,
+            Some(StepSelection::Matched)
+        );
+        let unrelated = run(&tests, Purpose::Gate, "docs/a", base());
+        assert_eq!(runs(&unrelated), ["build", "test"]);
+        assert_eq!(
+            unrelated.test_plan[1],
+            json!({"name":"test-slow","selection":"unrelated"})
+        );
+
+        let tests = Recipe::parse(&format!(
+            "{TESTS}{RELEASE}[[step]]\nname='test-slow'\nrun='true'\non=['train']\n"
+        ))
+        .unwrap();
+        for purpose in [Purpose::Ready, Purpose::Gate] {
+            let cut = run(&tests, purpose, "releases", base());
+            assert!(!cut.left_for_train);
+            assert_eq!(runs(&cut), ["unit", "links", "full"]);
+            let unknown = run(&tests, purpose, "src/a", None);
+            assert_eq!(unknown.left_for_train, purpose == Purpose::Ready);
+            for name in ["build-slow", "test-slow"] {
+                assert_eq!(
+                    runs(&unknown).iter().any(|s| s == name),
+                    purpose == Purpose::Gate
+                );
+            }
+        }
     }
 
     #[test]
@@ -339,7 +431,7 @@ run = 'true'
             "x86_64",
             (&files[0], &files[1]),
             base(),
-            false,
+            (false, Purpose::Ready),
         );
         assert_eq!(w.compared, None);
         assert_eq!(runs(&w), ["compile", "full", "quick"]);
@@ -363,7 +455,7 @@ run = 'true'
                 "x86_64",
                 (&files[0], &files[1]),
                 base(),
-                false,
+                (false, Purpose::Ready),
             );
             assert_eq!(w.compared, base());
             w.input

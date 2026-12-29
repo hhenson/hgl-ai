@@ -39,11 +39,13 @@ impl Identity {
         packed: &Value,
     ) -> Self {
         let trigger = crate::request::trigger(body);
+        let purpose = body["purpose"].as_str().unwrap_or_default().into();
         let skipped: Vec<_> = recipe
             .steps
             .iter()
             .filter(|s| {
-                trigger != crate::build::Trigger::Manual && s.trigger_skip(&trigger).is_some()
+                trigger != crate::build::Trigger::Manual
+                    && s.trigger_skip_for(&trigger, purpose).is_some()
             })
             .map(|s| &s.name)
             .collect();

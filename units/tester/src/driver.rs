@@ -127,6 +127,9 @@ pub struct Options {
     pub keep_going: bool,
     pub trigger: Trigger,
     pub gate: bool,
+    pub ready: bool,
+    /// The tests of a gate can select the train trigger.
+    pub train: bool,
     /// What to do after a step fails for good (hgl-ai#5711). `None` leaves legacy
     /// `keep_going` / `gate` rules in charge.
     pub after_failure: Option<FailureSource>,
@@ -222,11 +225,14 @@ fn scope_exclusion(step: &Step, platform: Platform, opts: &Options) -> Option<&'
         (true, Trigger::Nightly) => {
             step.on.is_some() && step.trigger_skip(&Trigger::Nightly).is_none()
         }
-        // A release runs the recipe whole, but for what runs only at night.
-        (true, _) => step
-            .on
-            .as_deref()
-            .is_none_or(|on| on.iter().any(|t| *t != StepTrigger::Nightly)),
+        // Whole release tests include train-only steps at gate.
+        (true, _) => step.on.as_deref().is_none_or(|on| {
+            on.iter().any(|t| match t {
+                StepTrigger::Nightly => false,
+                StepTrigger::Train => opts.train,
+                _ => true,
+            })
+        }),
         (false, Trigger::Manual) => true,
         (false, trigger) => step.trigger_skip(trigger).is_none(),
     };
@@ -319,17 +325,33 @@ fn drive_at_width<const WIDTH: usize>(
         Some(rows) => {
             let mut here = steps.clone();
             here.retain(|step| elsewhere(step, platform).is_none());
-            match selection::by_step(rows, &here) {
+            match selection::by_step(
+                rows,
+                &here,
+                opts.ready,
+                opts.train,
+                recipe.release.is_some(),
+            ) {
                 Ok(plan) => Some(plan),
                 Err(why) => return failed(s, why),
             }
         }
     };
     let row = |step: &Step| by_plan.as_ref().and_then(|p| p.get(&step.name)).copied();
+    let ready_omission = |step: &Step| {
+        by_plan.is_none()
+            && opts.release
+            && opts.ready
+            && opts.only.is_none()
+            && opts.trigger != Trigger::Nightly
+            && elsewhere(step, platform).is_none()
+            && step.waits_for_train()
+    };
     let left_out = |step: &Step| match row(step) {
         Some(plan) => plan
             .is_skipped()
             .then_some("the build's test plan leaves out"),
+        None if ready_omission(step) => Some("this run leaves for the train"),
         None => scope_exclusion(step, platform, opts),
     };
     let named = opts.only.is_some();
@@ -348,11 +370,19 @@ fn drive_at_width<const WIDTH: usize>(
     }
     let planned: Vec<_> = steps
         .into_iter()
-        .filter(|step| named || row(step).is_some() || left_out(step).is_none())
+        .filter(|step| {
+            named || row(step).is_some() || ready_omission(step) || left_out(step).is_none()
+        })
         .map(|step| {
+            let left_for = ready_omission(step).then_some(crate::build::LeftFor::Train);
             let plan = row(step).unwrap_or_else(|| selection::StepPlan {
+                left_for,
                 omitted: opts.without.as_ref() == Some(&step.name),
-                trigger_skip: left_out(step).and_then(|_| step.trigger_skip(&opts.trigger)),
+                trigger_skip: if left_for.is_some() {
+                    Some(crate::build::TriggerSkip::TriggerMismatch)
+                } else {
+                    left_out(step).and_then(|_| step.trigger_skip(&opts.trigger))
+                },
                 ..Default::default()
             });
             (step, plan)
@@ -378,7 +408,9 @@ fn drive_at_width<const WIDTH: usize>(
     // A build's plan can leave out every step, and its run passes.
     let none = match by_plan {
         Some(_) => planned.is_empty(),
-        None => planned.iter().all(|(_, plan)| plan.trigger_skip.is_some()),
+        None => planned
+            .iter()
+            .all(|(_, plan)| plan.trigger_skip.is_some() && plan.left_for.is_none()),
     };
     if none || opts.only.as_ref().is_some_and(|o| o.len() != planned.len()) {
         return failed(s, "no matching test plan for this platform".into());

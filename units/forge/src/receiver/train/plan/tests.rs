@@ -60,6 +60,48 @@ fn change(root: &mut Root, path: &str) -> Result<()> {
 }
 
 #[test]
+fn a_gate_requires_train_build_and_test_steps_to_run() {
+    let build = format!("{BUILD_TEXT}\non=['train']");
+    let tests = RELEASE.replace("pull-request", "train");
+    let unit = Unit {
+        build: Recipe::parse(&build, BUILD).unwrap(),
+        tests: Recipe::parse(&tests, TESTS).unwrap(),
+        test_rev: revision(&tests),
+        nightly: false,
+        judged: false,
+    };
+    let plan = json!([{"name":"night","trigger_skip":"trigger-mismatch"},{"name":"day"}]);
+    let build = json!({
+        "asked":{"request":{"body":{"full":true}}},
+        "compared":"M",
+        "test_plan":plan,
+        "steps":[{"name":"compile","status":"pass"},{"name":"pack","status":"pass"}]
+    });
+    let run = json!({
+        "full":true,
+        "recipe_rev":unit.test_rev,
+        "test_plan":plan,
+        "steps":[{"name":"night","status":"skipped","trigger_skip":"trigger-mismatch"},
+                 {"name":"day","status":"pass"}]
+    });
+    for (kind, doc, index) in [(Kind::Build, build, 0), (Kind::Run, run, 1)] {
+        let verify = |doc: &Value| unit.check(&whole(), kind, doc, "M");
+        verify(&doc).unwrap();
+
+        let mut skipped = doc.clone();
+        skipped["steps"][index]["status"] = json!("skipped");
+        skipped["steps"][index]["trigger_skip"] = json!("trigger-mismatch");
+        assert!(verify(&skipped).is_err());
+        skipped["steps"][index]["left_for"] = json!("train");
+        assert!(verify(&skipped).is_err());
+
+        let mut deferred = doc;
+        deferred["test_plan"][0]["left_for"] = json!("train");
+        assert!(verify(&deferred).is_err());
+    }
+}
+
+#[test]
 fn release_paths_are_components_and_mixed_triggers_need_separate_gates() {
     let fresh = || Root {
         tests: Some((Recipe::parse(RELEASE, TESTS).unwrap(), revision(RELEASE))),

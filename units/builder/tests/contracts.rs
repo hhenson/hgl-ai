@@ -34,15 +34,17 @@ async fn service() {
 fn recipe() {
     let e = examples::Examples::new();
     let mut c = Contracts::open(&e.roots()).unwrap();
-    let (ok, bad) = c.examples("file.builder.recipe.v1").unwrap();
-    for (examples, good) in [(ok, true), (bad, false)] {
-        for ex in examples {
-            if good {
-                let more = c.with_unknown("file.builder.recipe.v1", &ex.value);
-                hgl_ai_builder::Recipe::parse(&toml::to_string(&more).unwrap()).unwrap();
+    for contract in ["file.builder.recipe.v1", "file.builder.recipe.v2"] {
+        let (ok, bad) = c.examples(contract).unwrap();
+        for (examples, good) in [(ok, true), (bad, false)] {
+            for ex in examples {
+                if good {
+                    let more = c.with_unknown(contract, &ex.value);
+                    hgl_ai_builder::Recipe::parse(&toml::to_string(&more).unwrap()).unwrap();
+                }
+                let r = hgl_ai_builder::Recipe::parse(&toml::to_string(&ex.value).unwrap());
+                assert_eq!(r.is_ok(), good, "{}: {r:?}", ex.file.display());
             }
-            let r = hgl_ai_builder::Recipe::parse(&toml::to_string(&ex.value).unwrap());
-            assert_eq!(r.is_ok(), good, "{}: {r:?}", ex.file.display());
         }
     }
 }

@@ -209,6 +209,12 @@ impl TriggerSkip {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LeftFor {
+    Train,
+}
+
 /// Per-step ccache outcomes, independent of Cargo freshness.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CxxStats {
@@ -314,6 +320,8 @@ pub struct StepSummary {
     /// Why the trigger selector (`on`) omitted this step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_skip: Option<TriggerSkip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_for: Option<LeftFor>,
     /// How many changed paths an iteration build gave the step to choose its own tests
     /// from (hgl-ai#1698). Never on a gate build; a summary with one is no verdict.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -368,6 +376,7 @@ impl StepSummary {
             reason: None,
             selection: None,
             trigger_skip: None,
+            left_for: None,
             changed_paths: None,
             log: None,
             log_bytes: 0,

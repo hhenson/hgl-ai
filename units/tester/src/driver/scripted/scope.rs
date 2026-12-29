@@ -387,3 +387,66 @@ fn a_step_builds_on_the_steps_that_the_run_makes_it_wait_for() {
     let both = &["step:a", "step:b"][..];
     assert_eq!(after(both, Some(&["a", "c"]), None), ["a"]);
 }
+
+#[test]
+fn ready_records_train_work_and_gate_reports_its_failure() {
+    let mut build = Build::from_recipe(
+        Recipe::parse(
+            "repo = 'fixture'\nunit = 'repository'\n\
+             [[step]]\nname = 'check'\nrun = 'check'\non = ['pull-request']\npaths = ['src/**']\n\
+             [[step]]\nname = 'slow'\nrun = 'slow'\non = ['train']\npaths = ['src/**']\n",
+        )
+        .unwrap(),
+    );
+    build.opts.release = true;
+    build.opts.ready = true;
+    build.opts.trigger = Trigger::Full;
+    build.opts.keep_going = true;
+    let ready = json!([
+        {"name":"check"},
+        {"name":"slow","trigger_skip":"trigger-mismatch","left_for":"train"},
+    ]);
+    let gate = json!([{"name":"check"},{"name":"slow"}]);
+    let exec = Script(
+        |step: &StepSpec, _: &Path, _: &Cancel| match step.name.as_str() {
+            "check" => pass(),
+            "slow" => StepRun {
+                exit: Some(1),
+                ..Default::default()
+            },
+            name => panic!("unexpected step {name}"),
+        },
+    );
+    for plan in [None, Some(ready.clone())] {
+        build.opts.plan = plan.map(|rows| serde_json::from_value(rows).unwrap());
+        let s = build.run::<2>(&exec, &Cancel::default(), |_| {}).summary;
+        assert_eq!(s.status, BuildStatus::Pass);
+        assert_eq!(statuses(&s), [StepStatus::Pass, StepStatus::Skipped]);
+        let row = serde_json::to_value(&s.steps[1]).unwrap();
+        assert_eq!(row["name"], "slow");
+        assert_eq!(row["trigger_skip"], "trigger-mismatch");
+        assert_eq!(row["left_for"], "train");
+    }
+
+    build.opts.ready = false;
+    build.opts.train = true;
+    for plan in [None, Some(gate)] {
+        build.opts.plan = plan.map(|rows| serde_json::from_value(rows).unwrap());
+        let s = build.run::<2>(&exec, &Cancel::default(), |_| {}).summary;
+        assert_eq!(s.status, BuildStatus::Fail);
+        assert_eq!(statuses(&s), [StepStatus::Pass, StepStatus::Fail]);
+        assert!(s.steps.iter().all(|step| step.left_for.is_none()));
+    }
+
+    let mut unmarked = ready.clone();
+    unmarked[1].as_object_mut().unwrap().remove("left_for");
+    for (rows, reason) in [
+        (ready, "invalid left_for"),
+        (unmarked, "leaves out required train step slow"),
+    ] {
+        build.opts.plan = Some(serde_json::from_value(rows).unwrap());
+        let s = run(&build);
+        assert_eq!(s.status, BuildStatus::NotRun);
+        assert!(s.reason.unwrap().contains(reason));
+    }
+}

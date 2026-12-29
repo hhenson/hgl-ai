@@ -394,6 +394,7 @@ impl Worker {
             }
         }
         let mut plan = sdk::Plan {
+            purpose: field(b, "purpose")?.into(),
             generated_checks,
             pending_omissions,
             trigger,
