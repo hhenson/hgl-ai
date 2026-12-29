@@ -792,7 +792,7 @@ paths = ["docs/**"]
     }
 
     #[test]
-    fn compiler_nightlies_replace_the_gate_sample_and_native_prs_run_sanitizers() {
+    fn compiler_nightlies_run_every_sanitizer_and_native_prs_only_the_runtimes() {
         let recipe = Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap();
         for (platform, prefix) in [(Platform::Linux, ""), (Platform::Macos, "macos-")] {
             let steps = recipe.plan(platform, None).unwrap();
@@ -816,75 +816,58 @@ paths = ["docs/**"]
             };
             let plain = format!("{prefix}sdk-plain");
             let full = format!("{prefix}sdk-full");
-            let sample = format!("{prefix}sdk-sanitize");
-            let sanitized_full = format!("{sample}-full");
+            let sanitized_full = format!("{prefix}sdk-sanitize-full");
             let core = "macos-core-cases-sanitize";
             let runtime =
                 ["runtime-sanitize", "runtime-sanitize-test"].map(|name| format!("{prefix}{name}"));
-            for (path, native, core_input) in [
-                ("crates/hgl_source/src/lib.rs", false, true),
-                ("crates/hgl_diagnostics/src/lib.rs", false, true),
-                ("crates/hgl_lexer/src/lib.rs", false, true),
-                ("crates/hgl_parser/src/lib.rs", false, true),
-                ("crates/hgl_runner/src/lib.rs", false, true),
-                ("crates/hgl_build_tool/src/main.rs", false, true),
-                ("crates/hgl_build_tool/src/core_gate.rs", false, true),
-                ("crates/hgl_parser/tests/parse.rs", false, false),
-                ("README.md", false, false),
-                ("runtime/hgraph/src/a.cpp", true, true),
-                ("crates/hgl_hgraph_driver/src/hgraph.rs", true, true),
-                ("HGRAPH_TAG", true, true),
-                ("crates/hgl_hgraph/src/emit.rs", true, true),
-                ("crates/hgl_cpp/src/emit.rs", true, true),
-                ("crates/hgl_cli/tests/hgraph/gate.txt", true, false),
-                ("crates/hgl_hgraph/tests/emit.rs", true, false),
-                ("crates/hgl_lower/src/lib.rs", false, true),
-                ("crates/hgl_analyser/src/lib.rs", false, true),
-                ("crates/hgl_analyser/tests/calls.rs", false, false),
-                ("spec/hgl_core", false, true),
-                ("Cargo.lock", true, true),
+            for (path, native) in [
+                ("crates/hgl_source/src/lib.rs", false),
+                ("crates/hgl_diagnostics/src/lib.rs", false),
+                ("crates/hgl_lexer/src/lib.rs", false),
+                ("crates/hgl_parser/src/lib.rs", false),
+                ("crates/hgl_runner/src/lib.rs", false),
+                ("crates/hgl_build_tool/src/main.rs", false),
+                ("crates/hgl_build_tool/src/core_gate.rs", false),
+                ("crates/hgl_parser/tests/parse.rs", false),
+                ("README.md", false),
+                ("runtime/hgraph/src/a.cpp", true),
+                ("crates/hgl_hgraph_driver/src/hgraph.rs", true),
+                ("HGRAPH_TAG", true),
+                ("crates/hgl_hgraph/src/emit.rs", true),
+                ("crates/hgl_cpp/src/emit.rs", true),
+                ("crates/hgl_cli/tests/hgraph/gate.txt", true),
+                ("crates/hgl_hgraph/tests/emit.rs", true),
+                ("crates/hgl_lower/src/lib.rs", false),
+                ("crates/hgl_analyser/src/lib.rs", false),
+                ("crates/hgl_analyser/tests/calls.rs", false),
+                ("spec/hgl_core", false),
+                ("Cargo.lock", true),
             ] {
                 let gate = selected(&pr(), path);
                 assert!(gate["test"].contains("cargo test --workspace"));
                 assert!(!gate["test"].contains("--features nightly"));
                 assert!(!gate[plain.as_str()].contains("--full"));
                 assert!(!gate.contains_key("test-full") && !gate.contains_key(full.as_str()));
-                assert!(!gate.contains_key(sanitized_full.as_str()));
-                assert_eq!(
-                    gate.contains_key(sample.as_str()),
-                    native,
-                    "{sample} {path}"
-                );
-                assert_eq!(
-                    gate.contains_key(core),
-                    platform == Platform::Macos && core_input,
-                    "{core} {path}"
-                );
-                for name in &runtime {
-                    assert_eq!(gate.contains_key(name.as_str()), native, "{name} {path}");
-                }
+                // Whatever changed, the only sanitizer steps are the runtime's own.
+                let sanitizers: Vec<_> = gate
+                    .keys()
+                    .copied()
+                    .filter(|n| n.contains("sanitize"))
+                    .collect();
+                let expected: &[String] = if native { &runtime } else { &[] };
+                assert_eq!(sanitizers, expected, "{path}");
             }
-            let native = selected(&pr(), "runtime/hgraph/src/a.cpp");
-            let run = native[sample.as_str()];
-            assert!(run.contains("gate=crates/hgl_cli/tests/$target/gate.txt"));
-            assert!(run.contains(r#"if [ -f "$gate" ]; then"#));
-            assert!(run.contains("set -- --exact"));
-            assert!(run.contains(r#"set -- "$@" "$name""#));
-            assert!(run.contains(
-                r#"-- --ignored --test-threads="$cases" --format=pretty --color=never "$@""#
-            ));
-            assert!(run.contains(r#"[ -s "$results/passed" ]"#));
-            assert!(run.contains(r#"diff -u "$results/expected" "$results/actual""#));
-            assert!(run.contains("CMAKE_BUILD_PARALLEL_LEVEL=$((jobs / cases))"));
             let step = |name: &str| steps.iter().find(|s| s.name == name).unwrap();
-            let gate_step = step(&sample);
             let full_step = step(&sanitized_full);
-            assert_eq!(gate_step.env, full_step.env);
-            assert!(gate_step.env["HGL_CPP_FLAGS"].contains("-fsanitize=address,undefined"));
+            assert!(full_step.env["HGL_CPP_FLAGS"].contains("-fsanitize=address,undefined"));
             assert_eq!(full_step.address_limit, Some(false));
-            for trigger in [Trigger::Full, Trigger::WorkflowDispatch] {
+            let whole_pr = Trigger::PullRequest {
+                base: None,
+                full: true,
+            };
+            for trigger in [Trigger::Full, Trigger::WorkflowDispatch, whole_pr] {
                 let all = selected(&trigger, "README.md");
-                assert_eq!(all.contains_key(core), platform == Platform::Macos);
+                assert!(!all.contains_key(core) && !all.contains_key(sanitized_full.as_str()));
             }
             for trigger in [Trigger::Nightly, Trigger::ReleaseTag] {
                 let all = selected(&trigger, "README.md");
@@ -893,7 +876,6 @@ paths = ["docs/**"]
                 assert!(sdk.contains("set -- --full"));
                 assert!(sdk.contains(r#""$script" "$jobs" "$cases" "$@""#));
                 assert!(!all.contains_key("test") && !all.contains_key(plain.as_str()));
-                assert!(!all.contains_key(sample.as_str()));
                 assert_eq!(all[sanitized_full.as_str()], sdk);
                 assert_eq!(all.contains_key(core), platform == Platform::Macos);
                 assert!(runtime.iter().all(|name| all.contains_key(name.as_str())));
