@@ -273,14 +273,7 @@ pub fn warnings(doc: &Value, keys: &Value) -> Vec<String> {
         .iter()
         .filter_map(|key| key.strip_prefix("accounts."))
         .collect();
-    let flow_warnings = if keys
-        .iter()
-        .any(|key| matches!(key.split('.').next(), Some("flow" | "lander")))
-    {
-        crate::flow::warnings(&doc["flow"])
-    } else {
-        vec![]
-    };
+    let flow_warnings = crate::flow::warnings(&doc["flow"]);
     if !whole && accounts.is_empty() {
         return flow_warnings;
     }

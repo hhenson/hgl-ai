@@ -55,6 +55,10 @@ async fn rejects_malformed_rows_and_proofs_that_the_step_cannot_read() {
             "unread condition branch",
         ),
         (
+            json!({"id":"f","steps":{"ready":{"needs":[]}},"when":{"labels":["urgent"]}}),
+            "unread condition labels",
+        ),
+        (
             json!({"id":"f","steps":{"publish":{"needs":[]}}}),
             "unread step publish",
         ),
@@ -112,9 +116,9 @@ async fn default_document_has_no_flow_and_show_reports_active_omissions() {
             "policy",
             "flow",
             json!([
-                {"id":"broad","when":{"repo":["hgl-*"]},"steps":{"land":{"needs":["tested"]}}},
-                {"id":"narrow","when":{"repo":["hgl-compiler"]},"steps":{}}
-            ]),
+                    {"id":"broad","when":{"repo":["hgl-*"]},"steps":{"land":{"needs":["tested"]}}},
+            {"id":"narrow","when":{"repo":["hgl-compiler*"]},"steps":{}}
+                ]),
         ),
     )
     .await;
@@ -125,9 +129,59 @@ async fn default_document_has_no_flow_and_show_reports_active_omissions() {
     assert!(shown.text.contains("narrow is never reached"));
     assert!(shown.text.contains("no-hold"));
     assert!(!shown.text.contains("omits tested"));
+    let unrelated = ok(&ctx, &set("unrelated", "tasks_in_hand", json!(3))).await;
+    assert_eq!(unrelated["warnings"], active["warnings"]);
 
     ok(&ctx, &set("clear", "flow", Value::Null)).await;
     let cleared = command::run(ctx.hub.as_ref(), &show, None).await.unwrap();
     assert_eq!(cleared.value["flow"], empty.value["flow"]);
     assert!(cleared.value.get("warnings").is_none());
+}
+
+#[tokio::test]
+async fn a_repository_outside_the_configured_flow_keeps_the_default_proofs() {
+    let (_, ctx) = fixture();
+    ok(
+        &ctx,
+        &set(
+            "policy",
+            "flow",
+            json!([{
+                "id":"compiler",
+                "when":{"repo":["hgl-compiler*"]},
+                "steps":{"ready":{"needs":[]},"join":{"needs":[]},"land":{"needs":[]}}
+            }]),
+        ),
+    )
+    .await;
+
+    // This unit writes the policy. Exercise the contract's selection and
+    // fallback against what a consumer reads from the stored document.
+    let doc = current(&ctx).await;
+    let needs = |repo: &str, step: &str| {
+        let chosen = doc["flow"].as_array().unwrap().iter().find(|row| {
+            let patterns: Vec<_> = row["when"]["repo"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            crate::glob::covers(&patterns, repo)
+        });
+        chosen
+            .and_then(|row| row["steps"][step].get("needs"))
+            .cloned()
+            .unwrap_or_else(|| json!(crate::flow::proofs(step).unwrap().collect::<Vec<_>>()))
+    };
+    let baseline: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/rules/doc.rules.v2.examples/ok/flow-as-today.json"
+    ))
+    .unwrap();
+    for step in ["ready", "join", "land"] {
+        assert_eq!(needs("hgl-compiler-next", step), json!([]));
+        assert_eq!(
+            needs("hgl-ai", step),
+            baseline["flow"][0]["steps"][step]["needs"]
+        );
+    }
 }

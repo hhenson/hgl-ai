@@ -1,5 +1,6 @@
 //! Write-side checks and warnings for flow rules.
 use crate::{
+    glob,
     redact::single_line,
     schema,
     validate::{map, rows, text},
@@ -18,7 +19,7 @@ const JOIN: &[&str] = &[
     "no-hold",
 ];
 
-fn proofs(step: &str) -> Option<impl Iterator<Item = &'static str>> {
+pub(crate) fn proofs(step: &str) -> Option<impl Iterator<Item = &'static str>> {
     let (base, extra): (&[&str], Option<&str>) = match step {
         "ready" => (&["tested-alone"], None),
         "join" => (JOIN, None),
@@ -41,10 +42,7 @@ pub fn check(doc: &Value) -> Result<()> {
             ensure!(ids.insert(id), "flow row {id} appears twice");
             for (key, values) in map(&row["when"]) {
                 ensure!(
-                    matches!(
-                        key.as_str(),
-                        "repo" | "class" | "risk" | "authors_within" | "authors_include" | "labels"
-                    ),
+                    key == "repo",
                     "flow row {id} has unread condition {}",
                     single_line(key, 64)
                 );
@@ -112,29 +110,19 @@ pub fn attribute(old: &Value, doc: &mut Value, event: &Value, base: u64, stamp: 
     }
 }
 
-fn pattern_covers(earlier: &str, later: &str) -> bool {
-    if earlier == "*" || earlier == later {
+fn shadows(earlier: &Value, later: &Value) -> bool {
+    if map(earlier).next().is_none() {
         return true;
     }
-    if later.contains(['*', '?']) {
+    if map(earlier).any(|(key, _)| key != "repo") {
         return false;
     }
-    let pattern = regex::escape(earlier)
-        .replace(r"\*", ".*")
-        .replace(r"\?", ".");
-    regex::Regex::new(&format!(r"\A{pattern}\z")).is_ok_and(|re| re.is_match(later))
-}
-
-fn shadows(earlier: &Value, later: &Value) -> bool {
-    map(earlier).all(|(key, patterns)| {
-        later.get(key).is_some_and(|narrower| {
-            rows(narrower).map(text).all(|pattern| {
-                rows(patterns)
-                    .map(text)
-                    .any(|broad| pattern_covers(broad, pattern))
-            })
-        })
-    })
+    let patterns: Vec<_> = rows(&earlier["repo"]).map(text).collect();
+    !patterns.is_empty()
+        && later.get("repo").is_some()
+        && rows(&later["repo"])
+            .map(text)
+            .all(|pattern| glob::covers(&patterns, pattern))
 }
 
 fn consequence(step: &str, need: &str) -> &'static str {
