@@ -809,8 +809,9 @@ impl Trees {
                 && real_dir(&primary.join("build"))?
             {
                 seed_output(&primary.join("build"), &build)?;
-                drop_cmake_trees(&self.layout, &build)?;
-                seed_roots(primary, dir)?;
+                if drop_cmake_trees(&self.layout, &build)? {
+                    seed_roots(primary, dir)?;
+                }
             } else {
                 mkdir(&build)?
             }
@@ -959,31 +960,44 @@ fn seed_roots(primary: &Path, dir: &Path) -> Result<()> {
     std::fs::write(&target, record).map_err(|e| TreeError::io(&target, e))
 }
 
-/// Remove the copied build trees of CMake and Ninja that stand directly in `build`. Their
-/// files name the sources of the place that they were made in, which the sandbox on macOS
-/// refuses to a build of another place.
-fn drop_cmake_trees(layout: &Layout, build: &Path) -> Result<()> {
-    let entries = std::fs::read_dir(build).map_err(|e| TreeError::io(build, e))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| TreeError::io(build, e))?;
-        let dir = entry.path();
-        let kind = entry.file_type().map_err(|e| TreeError::io(&dir, e))?;
-        if !kind.is_dir() {
+/// CMake and Ninja can name sources the macOS sandbox denies to another checkout.
+/// Return whether the copy retained the build root and can use its roots record.
+fn drop_cmake_trees(layout: &Layout, build: &Path) -> Result<bool> {
+    let mut pending = vec![build.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        if has_cmake_marker(&dir)? {
+            if dir == build {
+                remove::remove_dir(layout, &dir)?;
+                mkdir(build)?;
+                return Ok(false);
+            }
+            remove::remove_seeded_child(layout, &dir)?;
             continue;
         }
-        for name in [".ninja_deps", "CMakeCache.txt"] {
-            let marker = dir.join(name);
-            match marker.symlink_metadata() {
-                Ok(_) => {
-                    remove::remove_dir(layout, &dir)?;
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(TreeError::io(&marker, e)),
+        let entries = std::fs::read_dir(&dir).map_err(|e| TreeError::io(&dir, e))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| TreeError::io(&dir, e))?;
+            let kind = entry
+                .file_type()
+                .map_err(|e| TreeError::io(&entry.path(), e))?;
+            if kind.is_dir() {
+                pending.push(entry.path());
             }
         }
     }
-    Ok(())
+    Ok(true)
+}
+
+fn has_cmake_marker(dir: &Path) -> Result<bool> {
+    for name in [".ninja_deps", "CMakeCache.txt"] {
+        let marker = dir.join(name);
+        match marker.symlink_metadata() {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(TreeError::io(&marker, e)),
+        }
+    }
+    Ok(false)
 }
 
 fn seed_output(source: &Path, target: &Path) -> Result<()> {
@@ -1013,6 +1027,70 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
+    fn a_seeded_build_drops_nested_cmake_and_ninja_trees() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = Layout::new(root.path()).unwrap();
+        let build = layout.root().join("build");
+        for marker in [
+            "native-sdk/case/.ninja_deps",
+            "target/debug/build/pkg/out/build/CMakeCache.txt",
+        ] {
+            let file = build.join(marker);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "paths").unwrap();
+        }
+        fs::write(build.join("target/debug/keep"), "made").unwrap();
+        symlink(root.path(), build.join("native-sdk/linked")).unwrap();
+
+        assert!(drop_cmake_trees(&layout, &build).unwrap());
+        assert!(!build.join("native-sdk/case").try_exists().unwrap());
+        assert!(
+            !build
+                .join("target/debug/build/pkg/out/build")
+                .try_exists()
+                .unwrap()
+        );
+        assert!(build.join("target/debug/keep").is_file());
+        assert!(build.join("native-sdk/linked").is_symlink());
+    }
+
+    #[test]
+    fn a_seeded_build_drops_a_marked_child_under_a_read_only_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = Layout::new(root.path()).unwrap();
+        let build = layout.root().join("build");
+        let parent = build.join("native-sdk");
+        let case = parent.join("case");
+        fs::create_dir_all(&case).unwrap();
+        fs::write(case.join("CMakeCache.txt"), "paths").unwrap();
+        fs::write(parent.join("keep"), "made").unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = drop_cmake_trees(&layout, &build);
+        let mode = fs::metadata(&parent).unwrap().permissions().mode();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.unwrap());
+        assert_eq!(mode & 0o777, 0o555);
+        assert!(!case.try_exists().unwrap());
+        assert!(parent.join("keep").is_file());
+    }
+
+    #[test]
+    fn a_seeded_build_with_a_root_marker_starts_empty() {
+        for marker in ["CMakeCache.txt", ".ninja_deps"] {
+            let root = tempfile::tempdir().unwrap();
+            let layout = Layout::new(root.path()).unwrap();
+            let build = layout.root().join("build");
+            fs::create_dir_all(build.join("objects")).unwrap();
+            fs::write(build.join(marker), "paths").unwrap();
+            fs::write(build.join("objects/one.o"), "made").unwrap();
+
+            assert!(!drop_cmake_trees(&layout, &build).unwrap());
+            assert!(fs::read_dir(&build).unwrap().next().is_none(), "{marker}");
+        }
+    }
+
+    #[test]
     fn a_seeded_build_keeps_all_but_the_trees_of_cmake_and_ninja() {
         let root = tempfile::tempdir().unwrap();
         let layout = Layout::new(root.path().join("work")).unwrap();
@@ -1020,7 +1098,7 @@ mod tests {
         for file in [
             "out",
             "groups/a/lib",
-            "groups/a/CMakeCache.txt",
+            "groups/b/CMakeCache.txt",
             "cpp-plain/CMakeCache.txt",
             "cpp-plain/_deps/readonly/header.h",
             "cpp-fast/.ninja_deps",
@@ -1041,10 +1119,10 @@ mod tests {
         drop_cmake_trees(&layout, &build).unwrap();
         assert!(build.join("linked").is_symlink());
         assert_eq!(fs::read_to_string(outside).unwrap(), "original");
-        for kept in ["out", "groups/a/lib", "groups/a/CMakeCache.txt"] {
+        for kept in ["out", "groups/a/lib"] {
             assert!(build.join(kept).is_file(), "{kept}");
         }
-        for gone in ["cpp-plain", "cpp-fast"] {
+        for gone in ["cpp-plain", "cpp-fast", "groups/b"] {
             assert!(!build.join(gone).try_exists().unwrap(), "{gone}");
         }
     }

@@ -2,7 +2,8 @@
 //! and a target without a recipe on main has the reviewed plan that main holds.
 use super::*;
 use crate::lane::Prepared;
-use std::collections::BTreeMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
 
 pub(super) const HOME: &str = "hgl-ai";
 const PLANS: &str = "units/builder/plans/hgl-ai";
@@ -21,6 +22,10 @@ pub(super) struct Home {
     pub(super) clock: ScriptedClock,
     pub(super) site: Site,
     pub(super) origin: std::path::PathBuf,
+    /// The gate's commit for each base and head.
+    merged: RefCell<HashMap<(String, String), String>>,
+    /// How often git merged.
+    merges: Cell<usize>,
 }
 
 impl Home {
@@ -81,6 +86,8 @@ impl Home {
             clock,
             site,
             origin,
+            merged: RefCell::default(),
+            merges: Cell::default(),
         }
     }
 
@@ -116,17 +123,28 @@ impl Home {
         self.change_at("main", files)
     }
 
+    /// The merge of `head` into main, which is at `base`. It is made once.
+    fn merged(&self, base: &str, head: &str) -> String {
+        let key = (base.to_owned(), head.to_owned());
+        if let Some(merged) = self.merged.borrow().get(&key) {
+            return merged.clone();
+        }
+        git(&self.origin, &["switch", "-qC", "merged", base]);
+        git(
+            &self.origin,
+            &["merge", "-q", "--no-ff", "-m", "gate", head],
+        );
+        let merged = git(&self.origin, &["rev-parse", "HEAD"]);
+        git(&self.origin, &["switch", "-q", "main"]);
+        self.merges.set(self.merges.get() + 1);
+        self.merged.borrow_mut().insert(key, merged.clone());
+        merged
+    }
+
     pub(super) fn asked(&self, purpose: &str, unit: &str, id: &str, head: &str) -> Value {
         let base = self.main();
         let at = if purpose == "gate" {
-            git(&self.origin, &["switch", "-qC", "merged", "main"]);
-            git(
-                &self.origin,
-                &["merge", "-q", "--no-ff", "-m", "gate", head],
-            );
-            let merged = git(&self.origin, &["rev-parse", "HEAD"]);
-            git(&self.origin, &["switch", "-q", "main"]);
-            merged
+            self.merged(&base, head)
         } else {
             head.to_owned()
         };
@@ -278,6 +296,7 @@ const CASES: [Case; 11] = [
 fn only_the_targets_of_a_change_are_taken(home: &Home, foreign: usize) {
     for (files, ready, gate) in CASES {
         let head = home.change(files);
+        let merges = home.merges.get();
         let other = TARGETS.iter().filter(|unit| !gate.contains(unit));
         for &unit in gate.iter().chain(other.take(foreign)) {
             for (purpose, taken) in [("ready", ready), ("gate", gate)] {
@@ -296,6 +315,7 @@ fn only_the_targets_of_a_change_are_taken(home: &Home, foreign: usize) {
                 );
             }
         }
+        assert_eq!(home.merges.get() - merges, 1, "{files:?} is merged once");
     }
 }
 

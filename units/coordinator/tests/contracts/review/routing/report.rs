@@ -863,13 +863,13 @@ async fn a_kept_note_goes_out_once_or_ends_with_the_next_turn() {
 }
 
 #[path = "one_more.rs"]
-mod one_more;
+pub(super) mod one_more;
 
 #[path = "rerun.rs"]
 mod rerun;
 
 #[path = "quota.rs"]
-mod quota;
+pub(super) mod quota;
 
 #[path = "failed.rs"]
 mod failed;

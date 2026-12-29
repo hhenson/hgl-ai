@@ -1757,6 +1757,18 @@ impl Executor for Local {
         .map_err(|e| HostError::Failed(e.to_string()))
     }
 
+    fn conflict_paths(
+        &self,
+        src: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Out, HostError> {
+        self.proof_tree(Path::new(src), repo, &super::conflict_args(base, head))
+            .map(Out::from)
+            .map_err(|e| HostError::Failed(e.to_string()))
+    }
+
     fn fetch_main(&self, src: &str, repo: &str, cancel: &Cancel) -> Result<(), HostError> {
         self.fetch_tree_main(Path::new(src), repo, cancel)
             .map_err(|e| HostError::Failed(e.to_string()))

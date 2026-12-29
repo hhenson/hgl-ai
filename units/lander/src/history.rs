@@ -147,6 +147,10 @@ fn names(m: &Message) -> (Option<&str>, Vec<(Option<String>, u64)>) {
     for key in ["task", "seat"] {
         name(b[key]["repo"].as_str().or(home), b[key]["issue"].as_u64());
     }
+    if m.env.kind == "evt.bridge.turn" {
+        let target = &b["target"];
+        name(target["repo"].as_str().or(home), target["issue"].as_u64());
+    }
     if let Some(hub::Seat::Worker { repo, issue, .. } | hub::Seat::Topic { repo, issue, .. }) =
         m.env.from_seat()
     {

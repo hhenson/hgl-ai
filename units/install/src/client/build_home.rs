@@ -94,6 +94,9 @@ impl BuildHome {
 /// Whether a directory has a tool: [`has`], or what a test plays.
 type Has<'a> = &'a dyn Fn(&Path, &str) -> bool;
 
+#[cfg(all(test, feature = "integration"))]
+pub(crate) const FIXTURE_GIT: &str = "/played/bootstrap/git-tools";
+
 /// The bootstrap's audited Git directory, as the workers' launchers take it from the
 /// `PATH` of its own launcher (`mac::environment`).
 fn git_dir(host: &Host, has: Has<'_>) -> Option<String> {
@@ -112,11 +115,16 @@ fn git_dir(host: &Host, has: Has<'_>) -> Option<String> {
     };
     let dir = path.strip_suffix(SYSTEM_PATH)?.strip_suffix(':')?;
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"_./@+-".contains(&b);
-    (dir.starts_with('/')
-        && dir != "/usr/bin"
-        && dir.bytes().all(plain)
-        && has(Path::new(dir), "git"))
-    .then(|| dir.to_owned())
+    if !dir.starts_with('/') || dir == "/usr/bin" || !dir.bytes().all(plain) {
+        return None;
+    }
+    // Only the integration fixture maps an audited launcher name to task-local scratch.
+    #[cfg(all(test, feature = "integration"))]
+    if dir == FIXTURE_GIT {
+        let actual = host.home.parent()?.join("git-tools");
+        return has(&actual, "git").then(|| actual.display().to_string());
+    }
+    has(Path::new(dir), "git").then(|| dir.to_owned())
 }
 
 /// The `PATH` that the workers' launchers make.

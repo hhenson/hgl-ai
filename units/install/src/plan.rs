@@ -161,7 +161,7 @@ pub fn check_app(home: &Path, managed: &Managed, role: &str, staged: bool) -> Re
         managed.read(&path)?.as_ref() == Some(&application(role)),
         "application definition drift"
     );
-    crate::weight::drop_ins(&path)?;
+    crate::weight::drop_ins(managed, &path)?;
     let wants = units.join("default.target.wants");
     if present(&wants)? {
         managed.dir(&wants)?;
@@ -1010,7 +1010,7 @@ impl Plan {
             if regular(&log, p.uid)? {
                 ensure!(existing.is_some(), "log collision");
             }
-            crate::weight::drop_ins(&unit)?;
+            crate::weight::drop_ins(managed, &unit)?;
             if let Some(text) = managed.read(&unit)? {
                 ensure!(existing.is_some() && text == wanted, "unit collision");
             } else {

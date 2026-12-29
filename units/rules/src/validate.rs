@@ -273,8 +273,9 @@ pub fn warnings(doc: &Value, keys: &Value) -> Vec<String> {
         .iter()
         .filter_map(|key| key.strip_prefix("accounts."))
         .collect();
+    let flow_warnings = crate::flow::warnings(&doc["flow"]);
     if !whole && accounts.is_empty() {
-        return vec![];
+        return flow_warnings;
     }
     let found = unguarded(doc, |account| whole || accounts.contains(account));
     let mut lines: Vec<_> = found
@@ -288,6 +289,7 @@ pub fn warnings(doc: &Value, keys: &Value) -> Vec<String> {
         let more = found.len() - MAX_WARNINGS;
         lines.push(format!("{more} more offers of the mix have no usage guard"));
     }
+    lines.extend(flow_warnings);
     lines
 }
 
@@ -434,6 +436,7 @@ fn repositories(doc: &Value, old: &Value) -> Result<()> {
 
 /// What every document must hold, a stored or restored one too.
 pub fn typed(doc: &Value) -> Result<()> {
+    crate::flow::check(doc)?;
     ensure!(
         schema::accepts("doc.rules.v2", doc),
         "invalid doc.rules.v2 value"
