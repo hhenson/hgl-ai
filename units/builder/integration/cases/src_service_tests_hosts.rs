@@ -1213,32 +1213,38 @@ mod execution {
         add_release(repo.path());
         let (memory, _) = fleet();
         let (site, old, release) = packing(&memory, repo.path(), &version).await;
-        let h = site.h.as_ref();
-        let scenario = async {
-            // At this write the release has already read its initial history (hgl-ai#6098).
-            let takes_tree = |r: &Value| r["taking_tree"] == true;
-            let held = submit_and_hold(&memory, &site, release, takes_tree).await;
-            let second = replace_first(h, &old).await;
-            let read = format!("newest:{PREFIX}");
-            let refreshes = memory.gate(&read);
-            let chooses = memory.gate(&read);
-            let checks_missing = memory.gate(&read);
-            held.open();
-            refreshes.reached().await;
-            refreshes.open();
-            chooses.reached().await;
-            chooses.open();
-            // These gates stop before reading. Let package choice see the queued build,
-            // then pass it before the missing-input handler reads history again.
-            checks_missing.reached().await;
-            pass_second(&site, second).await;
-            checks_missing.open();
-            site.worker.drained().await;
+        let (h, worker) = (site.h.as_ref(), &site.worker);
+        h.doc_create(&key(THIRD), release).await.unwrap();
+        let mut d = get(h, THIRD).await.unwrap();
+        let cancel = Cancel::default();
+        let (tree, slot) = worker.claim(h, &mut d, &cancel).await.unwrap().unwrap();
+        let waiting = d.value.clone();
+        d.value["taking_tree"] = true.into();
+        worker.save(h, &mut d).await.unwrap();
+        worker.reserve_checkout(THIRD, tree);
+
+        // Drive the first attempt up to the missing input itself. Counting history reads
+        // can let the replacement pass before package choice (hgl-ai#6098).
+        let second = replace_first(h, &old).await;
+        let Err(error) = worker.prepare(h, &d.value, &[], &cancel).await else {
+            panic!("the queued replacement supplied a package");
         };
-        // test-sleeps: exception: hang guard around the release's history gates and completion
-        tokio::time::timeout(std::time::Duration::from_secs(60), scenario)
+        let missing = error.downcast_ref::<MissingInput>().unwrap();
+        assert_eq!(missing.unit, "demo");
+        assert_eq!(missing.version, version);
+
+        pass_second(&site, second).await;
+        let retry = worker
+            .not_prepared(h, &mut d, waiting, None, error)
             .await
-            .expect("release stalled while choosing or packing its replacement");
+            .unwrap();
+        assert!(retry.is::<QueuedAgain>(), "{retry}");
+        drop(slot);
+        worker.start_queued(site.h.clone(), THIRD).await.unwrap();
+        // test-sleeps: exception: hang guard around the retried release's completion
+        tokio::time::timeout(std::time::Duration::from_secs(60), worker.drained())
+            .await
+            .expect("the requeued release stalled");
         packed_after_all(&memory, h, SECOND).await;
     }
 
