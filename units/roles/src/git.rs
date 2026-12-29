@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 
 use crate::{
     Env, Result, TreeError,
-    child::Stop,
+    child::{Prefix, Stop},
     limits::{FORGE_ANSWER, GIT_BUSY_TRIES, Limits, Wait},
 };
 
@@ -203,8 +203,7 @@ impl Git {
 
     /// [`Git::output_env`] for a command that `stop` or its `limit` ends, as one that reaches
     /// the forge, which can accept a connection and never answer. An error where it was
-    /// ended: its outcome is unknown. With `most` only that many bytes are read of what it
-    /// prints, and its status says nothing where there are more.
+    /// ended: its outcome is unknown. Reading only a prefix can close the pipe early.
     async fn stoppable_env(
         &self,
         cwd: &Path,
@@ -212,7 +211,7 @@ impl Git {
         env: &[(&str, &OsStr)],
         stop: &Stop,
         limit: Option<&Wait>,
-        most: Option<u64>,
+        prefix: Option<Prefix>,
     ) -> Result<std::process::Output> {
         #[cfg(test)]
         if let Some(script) = &self.script {
@@ -220,14 +219,21 @@ impl Git {
                 let why = crate::child::over(stop, limit).await;
                 return Err(failed(args, None, &why));
             }
-            return Ok(script.next(args));
+            let mut out = script.next(args);
+            if let Some(prefix) = prefix {
+                out.stdout = prefix
+                    .read(out.stdout.as_slice())
+                    .await
+                    .map_err(|e| TreeError::io(&self.program, e))?;
+            }
+            return Ok(out);
         }
         // Busy as in `raw_output_env`.
         let mut tries = 0;
         loop {
             let mut cmd = self.command(cwd, args, env).into();
-            let ran = match most {
-                Some(most) => crate::child::first(&mut cmd, stop, limit, most).await,
+            let ran = match prefix {
+                Some(prefix) => crate::child::first(&mut cmd, stop, limit, prefix).await,
                 None => crate::child::output(&mut cmd, stop, limit).await,
             };
             match ran {
@@ -406,7 +412,7 @@ impl TreeGit {
         cwd: &Path,
         args: I,
         wait: Option<&Wait>,
-        most: Option<u64>,
+        prefix: Option<Prefix>,
     ) -> Result<std::process::Output>
     where
         I: IntoIterator<Item = S>,
@@ -418,7 +424,7 @@ impl TreeGit {
             .map(|(k, v)| (k.as_str(), v.as_os_str()))
             .collect();
         self.git
-            .stoppable_env(cwd, &args, &vars, &self.stop, wait, most)
+            .stoppable_env(cwd, &args, &vars, &self.stop, wait, prefix)
             .await
     }
 
@@ -443,7 +449,9 @@ impl TreeGit {
         S: AsRef<OsStr>,
     {
         let args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
-        let out = self.stoppable_output(cwd, &args, None, most).await?;
+        let out = self
+            .stoppable_output(cwd, &args, None, most.map(Prefix::Bytes))
+            .await?;
         // Git fails where nobody reads on.
         let full = most.is_some_and(|most| out.stdout.len() as u64 >= most);
         if full || out.status.success() {

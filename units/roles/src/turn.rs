@@ -550,7 +550,7 @@ impl Checkout {
             draft.round_end(end, true);
             result["handoff"] = self.handoff(j, end, json!(j.asked()));
         }
-        result["record"] = draft.finish(j, &result, start, &self.dir, None);
+        draft.finish(j, &mut result, start, &self.dir, None);
         result
     }
     fn handoff(&self, j: &Job, end: &Value, asked: Value) -> Value {
@@ -947,7 +947,7 @@ async fn run_held(
             }
             result["handoff"] = ck.handoff(j, &end, json!(j.asked()));
             draft.round_end(&end, committed);
-            result["record"] = draft.finish(j, &result, &start, &ck.dir, None);
+            draft.finish(j, &mut result, &start, &ck.dir, None);
             return Ok(result);
         }
         if let Some(reason) = refusal {
@@ -1005,7 +1005,7 @@ async fn run_held(
             } else if let Some(h) = &j.handoff {
                 result["handoff"] = json!({"role":h["record"]["role"]});
             }
-            result["record"] = draft.finish(j, &result, &start, &ck.dir, None);
+            draft.finish(j, &mut result, &start, &ck.dir, None);
             return Ok(result);
         }
         let mut prepared =
@@ -1069,7 +1069,7 @@ async fn run_held(
         // Pass or fail, the reply ended its wait.
         result["handoff"] = ck.handoff(j, &end, json!(j.waits()));
         result["round_end"] = end;
-        result["record"] = draft.finish(j, &result, &start, &ck.dir, None);
+        draft.finish(j, &mut result, &start, &ck.dir, None);
         return Ok(result);
     }
     // Only a read, so it waits for no leave, and an end meanwhile leaves no debt.
@@ -1265,7 +1265,7 @@ async fn run_held(
     result["round_end"] = end;
     result["handoff"] = handoff;
     result["messages"] = json!(events.messages);
-    result["record"] = draft.finish(j, &result, &start, &ck.dir, can_write.then_some(&run));
+    draft.finish(j, &mut result, &start, &ck.dir, can_write.then_some(&run));
     Ok(result)
 }
 
@@ -1298,7 +1298,7 @@ async fn unsent_turn(
     }
     result["handoff"] = ck.handoff(j, &end, json!(j.waits()));
     result["round_end"] = end;
-    result["record"] = draft.finish(j, &result, &start, &ck.dir, None);
+    draft.finish(j, &mut result, &start, &ck.dir, None);
     Ok(result)
 }
 
@@ -1323,7 +1323,7 @@ async fn pin_turn(
             } else if let Some(h) = &j.handoff {
                 result["handoff"] = json!({"role":h["record"]["role"]});
             }
-            result["record"] = draft.finish(j, &result, &start, &ck.dir, None);
+            draft.finish(j, &mut result, &start, &ck.dir, None);
             return Ok(result);
         }
     };
@@ -1400,7 +1400,7 @@ async fn pin_turn(
     }
     result["handoff"] = ck.handoff(j, &end, json!(j.waits()));
     result["round_end"] = end;
-    result["record"] = draft.finish(j, &result, &start, &ck.dir, None);
+    draft.finish(j, &mut result, &start, &ck.dir, None);
     Ok(result)
 }
 
@@ -1504,9 +1504,9 @@ async fn review_turn(
         messages.push(record::usage(j, &run));
     }
     result["messages"] = json!(messages);
-    result["record"] = draft.finish(
+    draft.finish(
         j,
-        &result,
+        &mut result,
         &review.head,
         &ck.dir,
         run.launched.then_some(&run),

@@ -688,7 +688,7 @@ async fn without_and_again_check_only_the_remaining_sdk_needs() {
     h.doc_create(&key(FIRST), old.clone()).await.unwrap();
     assert!(
         site.worker
-            .validate_local(h, &old["asked"], None)
+            .validate_local(h, &old["asked"], None, None)
             .await
             .is_err()
     );

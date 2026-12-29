@@ -1,9 +1,66 @@
 # Lander
 
 The landing service of #2410. `hgl-ai-lander` runs it, `pending` lists
-the open asks and `override` sends an operator's request. A forge without the
-receiver of #2962 gets no gate and no push. What can stall, and the way past it, is
+the open asks and `override` sends an operator's request.
+`hgl-ai land status [REPO]` lists the running trains with their PRs and
+refused attempts. With `--json` (`cmd.lander.status.v1`) each row has
+`repo`, `members` in landing order and `refused_attempts`. Rows are sorted
+by repository. Individual gates have no row.
+
+A forge without the receiver of #2962 gets no gate and no push. What can stall, and the way past it, is
 [below](#ways-out). See the limits too before live use.
+
+## Plan for changes during a push (#6843)
+
+Use the union of member dependencies from the earliest place per subject
+(see `history::kinds`, `View::concerns` and `Decision::before`).
+
+* Ready, receipt and signoff events and bridge turns can change authorship,
+  independence or approval. Include blocked for an architect's bar, and
+  done, blocked and coordinator decisions for a designer's read.
+  A worker or topic turn belongs to its repository and task. Another task's
+  turn cannot write this task's history or retract its review. Compare all
+  names in envelope and body, including the seat, with every member's
+  repository, task and PR. Role or head alone cannot prove independence.
+* Forge PR events track visits and merges. Issues, comments and reviews
+  can invalidate risk, including linked issues outside the repository.
+  Builder built and not_run and tester verdict and not_run events can
+  change the proof by work ID, including reused originals. A different task
+  alone proves nothing for these dependencies.
+* Keep exact revisions for rules (including freezes), member risk and all
+  supporting build and test records. Bind the whole owner thread set as a
+  new thread can block a member. Bridge seat documents help prove past
+  gaps only. Keep the settings digest, Forge facts and source visits.
+
+The lander reads each EVT place again from the saved train decision through
+a fixed tail after rechecking every member. If there were turns, all must
+be understood and unrelated to every member. Only then does the final
+decision bind the turn subject through that common read. All other bounds
+stay at their original places. Save the exact train mark under the lease
+before pushing so recovery can compare it in full. A one-member v1 mark
+uses the same final read. A failed read or save stops the push.
+
+The receiver still refuses any later matching message under its locks,
+including a turn between that final read and the atomic push. To cover
+that interval, first version the mark contract (#6844), then deploy Forge
+readers and recovery (#6845) before enabling a new writer (#6850). Keep
+old marks strict.
+
+For the new mark, under the same source and database locks, make the last
+hub check before the atomic main and mark update against a fixed EVT tail.
+Read every sequence after the earliest EVT bound through that tail inclusive.
+Apply each subject's own lower bound. Validate stream identity and coverage
+after reading. Refuse gaps, unreadable messages, unknown versions of bound
+events, conflicting names or uncertain scope. Only pass a later bound event
+when its validated dependencies are disjoint from every member. Start with
+turns. Keep the strict check wherever the mark lacks enough information to
+prove disjointness. The tail is the EVT decision point. Later arrivals have
+the same race as today's final read.
+
+Script the receiver with 200 unrelated turns (both refs advance), a member
+reviewer's withdrawal among them, and an unreadable place (neither ref
+moves in either failure). Until rollout, shorten the retry after a refused
+push and report refusals on line 9 of each active train member.
 
 ## Service
 
@@ -815,6 +872,10 @@ whose record names another asker is not its work and holds up nothing,
 also where the builder's refusal was lost (#6588). A record that does
 not say whose it is does hold it up. A withdrawal can stop the train's own
 work. A fenced miss keeps the same group for revalidation.
+Line 9 counts failed pushes of the current gate, including those without a
+reason. Settlement saves the count in `train_refusals` across restarts.
+Replacing the gate resets it. An attempt stopped before pushing or lost
+on takeover adds nothing.
 
 A failed gate waits for the end of its other jobs, then looks for [the change at
 fault](#a-red-train). A conflict on main ends the ask. A conflict only with a predecessor
@@ -1314,7 +1375,8 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `figures.lease_refreshes` | 3 | looks within one lease, at least 2 |
 | `figures.lease_retries` | 1 | new leases tried for one ask after a lost one |
 | `figures.recheck_seconds` | 60 | longest wait before another look, within the share above |
-| `figures.retry_seconds` | 30 | wait after an error |
+| `figures.refusal_retry_seconds` | 3 | wait after a refused push, once fenced and settled |
+| `figures.retry_seconds` | 30 | wait after other errors |
 | `figures.ask_seconds` | 30 | wait for a gate request or cancellation reply |
 | `figures.gates_ahead` | 6 | how many asks have a gate under way [at once](#gates-ahead), at least 1. With 1 only the first in line, and those that no builder took before. The builder's own limits say what runs |
 | `train_repositories` | [] | explicit repository names for [shared trains](#shared-trains-6010) |

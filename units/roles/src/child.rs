@@ -11,7 +11,7 @@ use std::{
     process::{Output, Stdio},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
     process::{Child, Command},
     sync::watch,
 };
@@ -68,29 +68,66 @@ pub async fn output_with_input(
     run(cmd, stop, limit, input, Child::wait_with_output).await
 }
 
-/// [`output`] with at most the first `most` bytes that the child prints. Then its output is
+#[derive(Clone, Copy)]
+pub(crate) enum Prefix {
+    Bytes(u64),
+    FrontMatter(u64),
+}
+
+impl Prefix {
+    pub(crate) async fn read(self, input: impl AsyncBufRead + Unpin) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        match self {
+            Self::Bytes(most) => {
+                input.take(most).read_to_end(&mut bytes).await?;
+            }
+            Self::FrontMatter(most) => {
+                // Read through the closing delimiter only. An incomplete header
+                // gives no metadata, even if the byte limit cuts a line at "---".
+                let mut input = input.take(most + 1);
+                let mut opening = true;
+                loop {
+                    let start = bytes.len();
+                    if input.read_until(b'\n', &mut bytes).await? == 0 || input.limit() == 0 {
+                        return Ok(Vec::new());
+                    }
+                    let marker = matches!(&bytes[start..], b"---\n" | b"---\r\n" | b"---");
+                    if opening {
+                        if !marker {
+                            return Ok(Vec::new());
+                        }
+                        bytes.clear();
+                        opening = false;
+                    } else if marker {
+                        bytes.truncate(start);
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(bytes)
+    }
+}
+
+/// [`output`] with only the requested prefix of stdout. Then its output is
 /// closed, which ends a child that still prints: its status says nothing. Stderr is
 /// drained independently and only a bounded diagnostic is retained.
-pub async fn first(
+pub(crate) async fn first(
     cmd: &mut Command,
     stop: &Stop,
     limit: Option<&Wait>,
-    most: u64,
+    prefix: Prefix,
 ) -> io::Result<Result<Output, String>> {
     run(cmd, stop, limit, Stdio::null(), |child| {
-        start_of(child, most)
+        start_of(child, prefix)
     })
     .await
 }
 
-async fn start_of(mut child: Child, most: u64) -> io::Result<Output> {
+async fn start_of(mut child: Child, prefix: Prefix) -> io::Result<Output> {
     let stdout = child.stdout.take().expect("piped by `run`");
     let stderr = child.stderr.take().expect("piped by `run`");
-    let start = async move {
-        let mut start = vec![];
-        stdout.take(most).read_to_end(&mut start).await?;
-        Ok::<_, io::Error>(start)
-    };
+    let start = prefix.read(BufReader::new(stdout));
     // Both at once: a child that fills the one waits, and does not end the other.
     let (start, told) = tokio::try_join!(start, stderr_prefix(stderr))?;
     Ok(Output {

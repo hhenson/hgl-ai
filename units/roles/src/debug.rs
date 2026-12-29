@@ -644,7 +644,7 @@ pub async fn turn(
         })?;
         draft.round_end(&end, end.get("committed").is_some());
         result["handoff"] = handoff(j, &tree, &end, j.asked());
-        result["record"] = draft.finish(j, &result, "", &tree.file, None);
+        draft.finish(j, &mut result, "", &tree.file, None);
         return Ok(result);
     }
 
@@ -784,7 +784,7 @@ pub async fn turn(
         base.state(env, j, &mut result, &run);
     }
     let ran = run.launched.then_some(&run);
-    result["record"] = draft.finish(j, &result, &start, &tree.file, ran);
+    draft.finish(j, &mut result, &start, &tree.file, ran);
     Ok(result)
 }
 
