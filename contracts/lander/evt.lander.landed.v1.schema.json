@@ -230,8 +230,7 @@
           "description": "Judgement.revision, the doc.rules bucket revision used at dispatch."
         },
         "rule": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+          "$ref": "../rules/doc.rules.v2.schema.json#/properties/review/properties/rule/items/properties/id"
         },
         "path": {
           "type": "string",
