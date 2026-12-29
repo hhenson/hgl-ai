@@ -19,6 +19,12 @@ pub enum ReadyMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Waits {
+    /// Recent artifact inventories to retain.
+    pub artifact_cache: usize,
+    /// Non-transient refusals allowed while replacing a piece.
+    pub reply_refusals: usize,
+    /// Minimum number of taken entries before sweeping expired entries.
+    pub reply_sweep_floor: usize,
     /// Ask the coordinator to place new Ready builds with their tests.
     pub ready_placement: bool,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -123,6 +129,9 @@ impl Default for Waits {
             // As v2's `sleep_grace`: a laptop that is closed for a while keeps its builds.
             absent_for: Duration::from_secs(45 * 60),
             rules_retry: Duration::from_secs(30),
+            artifact_cache: 16,
+            reply_refusals: 5,
+            reply_sweep_floor: 1000,
             result_retry: Duration::from_secs(15),
             reply_kept: Duration::from_secs(30),
             look_retry: Duration::from_secs(30),
@@ -154,6 +163,19 @@ impl Waits {
                 waits.ready_placement = value
                     .as_bool()
                     .ok_or("waits.ready_placement must be a boolean")?;
+                continue;
+            }
+            let count = match key.as_str() {
+                "artifact_cache" => Some(&mut waits.artifact_cache),
+                "reply_refusals" => Some(&mut waits.reply_refusals),
+                "reply_sweep_floor" => Some(&mut waits.reply_sweep_floor),
+                _ => None,
+            };
+            if let Some(count) = count {
+                *count = value
+                    .as_integer()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| format!("waits.{key} must be a positive integer"))?;
                 continue;
             }
             let field = match key.as_str() {
@@ -196,6 +218,15 @@ impl Waits {
             .any(|repo| !hgl_ai_kit::hub::is_repo(repo))
         {
             return Err("invalid repository in waits.ready_mode".into());
+        }
+        for (name, count) in [
+            ("artifact_cache", self.artifact_cache),
+            ("reply_refusals", self.reply_refusals),
+            ("reply_sweep_floor", self.reply_sweep_floor),
+        ] {
+            if count == 0 {
+                return Err(format!("waits.{name} must be a positive integer"));
+            }
         }
         let within = |name: &str, value: Duration, least: u64, most: u64| {
             if (least..=most).contains(&value.as_secs()) {

@@ -192,6 +192,9 @@ it, and why its table was refused, or the full JSON document with
 | `absent_for` | `45m` | 0 s to 7 days | how long another builder may be away, counted from the end of its last sign of life, before this one takes over its builds ([Placement](#placement)); 0: never |
 | `rules_retry` | `30s` | 1 s to 1 h | before the rules document is watched again after its watch ended, and between two tries to show the step figures in force |
 | `result_retry` | `15s` | 1 s to 1 h | between two tries to save the result of an ended build, to free a taken reply, to tell a fault of main and to serve requests again, after the hub did not take a write, as with its storage full |
+| `artifact_cache` | 16 | positive integer | recent build inventories kept for artifact requests |
+| `reply_refusals` | 5 | positive integer | refusals before giving up on freeing a reply, excluding outages |
+| `reply_sweep_floor` | 1000 | positive integer | minimum sweep threshold for taken pieces |
 | `reply_kept` | `30s` | 1 s to 1 h | how long a piece of an artifact that nobody said was taken stays on the hub after its asker's wait ended |
 | `look_retry` | `30s` | 1 s to 1 h | before the landings, the queue and the left checkouts are looked at again after a look that failed |
 | `claim_look` | `2m` | 1 s to 1 h | between two looks through the landed artifacts that another builder claimed for this one, so that a lost wake costs no more than this |
@@ -212,16 +215,16 @@ in memory what it still has to free, so a piece costs no document (hgl-ai#6604).
 recovers nothing: what a builder had not freed when it ended stays for the age of the
 stream. In normal work that is, for all askers together,
 
-- **with `taken`** (the tester): the pieces that each asks for at once, and those taken
+- **with `taken`** (Tester and Deploy): the pieces that each asks for at once, and those taken
   whose short answer is still on its way, so one or two for each fetch that asks for one
   piece after the other. The last pieces of a fetch are named by no request, so they count
   until their wait and `reply_kept` have ended;
-- **without** (deploy): what they asked for within their wait and `reply_kept`, up to the
+- **without `taken`**: what they asked for within their wait and `reply_kept`, up to the
   whole file.
 
 A piece of 512 KiB takes about 700 KiB there, as base64. This is an estimate, no limit:
 pieces whose reply was lost, and short answers that a hub that is away or full does not
-take, add up until they are through. A short answer that the hub refuses 5 times for
+take, add up until they are through. A short answer that the hub refuses `reply_refusals` times for
 another reason is given up, and its piece stays for the age of the stream too.
 
 The asker makes a transfer right, not the builder's memory of its answers. A piece can be
