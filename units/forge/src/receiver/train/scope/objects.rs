@@ -9,6 +9,12 @@ use std::process::{Command, Stdio};
 
 pub(in crate::receiver::train) struct Objects<'a>(pub(in crate::receiver::train) &'a Config);
 
+fn read_git_output(stdout: impl std::io::Read, limit: usize) -> Result<String> {
+    // Leave room for the shared reader's extra byte when detecting overflow.
+    let max_limit = usize::try_from(u64::MAX - 1).unwrap_or(usize::MAX);
+    read_bounded(stdout, "gate input", limit.min(max_limit))
+}
+
 fn git(args: &[&str], limit: usize) -> Result<String> {
     let mut child = Command::new("git")
         .args(["--no-replace-objects", "--literal-pathspecs"])
@@ -18,7 +24,7 @@ fn git(args: &[&str], limit: usize) -> Result<String> {
         .stderr(Stdio::null())
         .spawn()?;
     let stdout = child.stdout.take().expect("piped output");
-    let result = read_bounded(stdout, "gate input", limit);
+    let result = read_git_output(stdout, limit);
     if result.is_err() {
         let _ = child.kill();
     }
@@ -215,20 +221,17 @@ mod tests {
 
     #[test]
     fn reads_stop_at_one_byte_over_the_configured_ceiling() {
-        assert_eq!(
-            read_bounded("éa".as_bytes(), "gate input", 3).unwrap(),
-            "éa"
-        );
-        assert!(read_bounded(&b"\xff"[..], "gate input", 1).is_err());
+        assert_eq!(read_git_output("éa".as_bytes(), 3).unwrap(), "éa");
+        assert!(read_git_output(&b"\xff"[..], 1).is_err());
         let mut bytes = &b"abcde"[..];
-        assert!(read_bounded(&mut bytes, "gate input", 3).is_err());
+        assert!(read_git_output(&mut bytes, 3).is_err());
         assert_eq!(bytes, b"e");
     }
 
     #[test]
     fn reads_git_output_with_the_largest_byte_limit() {
         let text = "abc";
-        let output = read_bounded(text.as_bytes(), "gate input", usize::MAX).unwrap();
+        let output = read_git_output(text.as_bytes(), usize::MAX).unwrap();
         assert_eq!(output, text);
     }
 

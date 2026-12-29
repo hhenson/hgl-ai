@@ -191,7 +191,7 @@ pub fn write_line(out: &mut dyn Write, line: &Value) -> anyhow::Result<()> {
 /// Read up to `limit` bytes of UTF-8: v2's `read_bounded`.
 pub fn read_bounded(r: impl Read, what: &str, limit: usize) -> anyhow::Result<String> {
     let mut buf = Vec::new();
-    r.take((limit as u64).saturating_add(1))
+    r.take(limit as u64 + 1)
         .read_to_end(&mut buf)
         .with_context(|| format!("reading {what}"))?;
     if buf.len() > limit {
