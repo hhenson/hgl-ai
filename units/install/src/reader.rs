@@ -20,7 +20,10 @@ pub fn accepts(id: &str, value: &Value) -> bool {
         "receiver-answer.v1" => {
             include_str!("../../../contracts/forge/receiver-answer.v1.schema.json")
         }
-        "evt.lander.landed.v1" | "landing-attempt.v1" | "landing-attempt.v2" | "landing-attempt.v4" => {
+        "evt.lander.landed.v1"
+        | "landing-attempt.v1"
+        | "landing-attempt.v2"
+        | "landing-attempt.v4" => {
             // The kit compares numbers by value and resolves references, including fragments.
             return hgl_ai_kit::testing::player::Contracts::built()
                 .is_ok_and(|mut schemas| schemas.check_value(id, value).is_empty());
