@@ -133,6 +133,7 @@ impl Live {
 fn asked_beside(
     url: String,
     file: PathBuf,
+    clock: Arc<ScriptedClock>,
 ) -> (oneshot::Sender<()>, JoinHandle<Result<hgl_ai_kit::Answer>>) {
     let (cancel, cancelled) = oneshot::channel();
     let ask = move || {
@@ -140,7 +141,6 @@ fn asked_beside(
             .enable_all()
             .build()?;
         let request = async {
-            let clock = Arc::new(ScriptedClock::new(hgl_ai_kit::UtcClock.now()));
             let hub = NatsHub::connect_with(&url, &key_in(&file)?, clock.clone()).await?;
             let until = clock.now() + std::time::Duration::from_secs(60);
             let ask = Draft::new("req.state.health", serde_json::json!({}));
@@ -202,7 +202,8 @@ async fn what_is_added_reaches_a_running_hub_and_every_connection_stays() -> Res
         live.run(Mode::Apply, &layout).await
     };
     let deploy = live.paths.root.join("credentials/deploy.cred");
-    let (cancel, mut reader) = asked_beside(live.manager.url(), deploy);
+    let clock = Arc::new(ScriptedClock::new(hgl_ai_kit::UtcClock.now()));
+    let (cancel, mut reader) = asked_beside(live.manager.url(), deploy, clock);
     let answer = serve_beside(cancel, &mut reader, served(&state, &mut asks, change)).await?;
     assert!(matches!(answer, hgl_ai_kit::Answer::Reply(_)));
     live.untouched(1).await?;
@@ -256,33 +257,52 @@ async fn what_is_added_reaches_a_running_hub_and_every_connection_stays() -> Res
     Ok(())
 }
 
-#[tokio::test]
-async fn a_reload_assertion_cancels_the_waiting_health_request() -> Result<()> {
+async fn check_reload_cancellation(
+    change: impl AsyncFnOnce(&Live) -> Result<()>,
+) -> Result<std::thread::Result<Result<hgl_ai_kit::Answer>>> {
     let live = Live::start(less()?).await?;
     let state = live.connect("state").await?;
     let mut asks = state.requests("state").await?;
     let deploy = live.paths.root.join("credentials/deploy.cred");
-
-    let (cancel, mut reader) = asked_beside(live.manager.url(), deploy);
-    let check = async {
-        assert!(live.manager.interrupt.get(), "reload assertion failed");
-        Ok(())
-    };
+    let clock = Arc::new(ScriptedClock::new(hgl_ai_kit::UtcClock.now()));
+    let (cancel, mut reader) = asked_beside(live.manager.url(), deploy, clock.clone());
     let failure = std::panic::AssertUnwindSafe(serve_beside(
         cancel,
         &mut reader,
-        served(&state, &mut asks, check),
+        served(&state, &mut asks, change(&live)),
     ))
     .catch_unwind()
-    .await
-    .expect_err("the reload assertion should panic");
+    .await;
+
+    // test-sleeps: exception: guard a hang if cancellation fails to wake the reader.
+    let joined = tokio::time::timeout(std::time::Duration::from_secs(60), &mut reader).await;
+    let result = match joined {
+        Ok(result) => result?,
+        Err(_) => {
+            // Expire the unanswered request independently before Tokio shuts down.
+            clock.set(clock.now() + std::time::Duration::from_secs(120));
+            reader.await??;
+            anyhow::bail!("dropping the serving future did not cancel the health request");
+        }
+    };
     assert_eq!(
-        failure.downcast_ref::<&str>(),
-        Some(&"reload assertion failed")
-    );
-    assert_eq!(
-        reader.await?.unwrap_err().to_string(),
+        result.unwrap_err().to_string(),
         "health request cancelled"
+    );
+    Ok(failure)
+}
+
+#[tokio::test]
+async fn a_reload_assertion_cancels_the_waiting_health_request() -> Result<()> {
+    let failure = check_reload_cancellation(async |live| {
+        assert!(live.manager.interrupt.get(), "reload assertion failed");
+        Ok(())
+    })
+    .await?;
+    let panic = failure.expect_err("the reload assertion should panic");
+    assert_eq!(
+        panic.downcast_ref::<&str>(),
+        Some(&"reload assertion failed")
     );
     Ok(())
 }
@@ -290,21 +310,13 @@ async fn a_reload_assertion_cancels_the_waiting_health_request() -> Result<()> {
 #[tokio::test]
 async fn a_reload_error_cancels_the_waiting_health_request() -> Result<()> {
     let full = hub::contracts()?;
-    let live = Live::start(less()?).await?;
-    let state = live.connect("state").await?;
-    let mut asks = state.requests("state").await?;
-    let deploy = live.paths.root.join("credentials/deploy.cred");
-    let (cancel, mut reader) = asked_beside(live.manager.url(), deploy);
-    let apply = async {
+    let failure = check_reload_cancellation(async |live| {
         live.manager.interrupt.set(true);
         live.run(Mode::Apply, &full).await
-    };
-    let failure = serve_beside(cancel, &mut reader, served(&state, &mut asks, apply)).await;
-    assert_eq!(failure.unwrap_err().to_string(), "interrupted");
-    assert_eq!(
-        reader.await?.unwrap_err().to_string(),
-        "health request cancelled"
-    );
+    })
+    .await?;
+    let error = failure.expect("apply should return an error").unwrap_err();
+    assert_eq!(error.to_string(), "interrupted");
     Ok(())
 }
 
