@@ -56,6 +56,7 @@ pub(super) struct Train {
     gate: bool,
     dispatch: bool,
     active: usize,
+    refusals: u64,
     pub(super) passed: bool,
     pub(super) again: bool,
     draining: Option<String>,
@@ -279,6 +280,8 @@ impl Train {
         } else if self.active > 0 {
             let why = if index >= self.active {
                 "waiting for the preceding train to land"
+            } else if self.passed && self.dispatch {
+                "train gate passed, retrying the landing"
             } else if self.passed {
                 "train gate passed, landing disabled in preview"
             } else {
@@ -288,12 +291,15 @@ impl Train {
             let why = refused.fold(why.to_owned(), |why, refused| format!("{why}: {refused}"));
             standing.replace(5, on(5, why));
         }
-        let line = format!(
+        let mut line = format!(
             "{name} member {} of {} on {}, tip {tip}",
             index + 1 - start,
             end - start,
             member.main
         );
+        if index < self.active {
+            line += &format!(", refused attempts: {}", self.refusals);
+        }
         standing.take(9, Ok(()));
         standing.says(9, &line);
     }
@@ -798,6 +804,8 @@ impl Lander {
             gate.clone()
         };
         journal.save_train(ready, saved).await?;
+        train.refusals = journal.train_refusals();
+        let mut failed = None;
         let answers = journal.train_answers().clone();
         let jobs = journal.train_jobs().clone();
         let spent = journal.train_spent();
@@ -838,7 +846,7 @@ impl Lander {
                             self.check_train_enabled(&lane.repo)?;
                         }
                         let mark = lane.mark.take().context("no train mark")?;
-                        return Box::pin(self.land_train(
+                        let result = Box::pin(self.land_train(
                             s,
                             r,
                             remote,
@@ -848,6 +856,15 @@ impl Lander {
                             train.live,
                         ))
                         .await;
+                        // Publish the settled refusal before the retry wait.
+                        match result {
+                            Err(e) if e.is::<crate::journal::PushRefused>() => {
+                                lane.refused_push = true;
+                                train.refusals = train.refusals.saturating_add(1);
+                                failed = Some(e);
+                            }
+                            other => return other,
+                        }
                     }
                 }
                 Progress::Narrow(failed) => {
@@ -869,7 +886,7 @@ impl Lander {
                 lane.told.insert(ask.request.clone(), body);
             }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 }
 
@@ -1116,17 +1133,16 @@ fn concerns(candidates: &[Candidate<'_>], m: &Message) -> bool {
 }
 
 impl Lander {
-    async fn train_tail(&self, candidates: &[Candidate<'_>], through: u64) -> Result<u64> {
+    async fn train_tail(&self, candidates: &[Candidate<'_>], through: u64) -> Result<(u64, bool)> {
         let place = self.newest().await?;
         ensure!(place >= through, "train event history moved back");
+        let mut turns = false;
         for seq in through + 1..=place {
-            let event = self.hub.read_at(&Place::new(hub::EVENTS, seq)).await?;
-            ensure!(
-                event.as_ref().is_some_and(|m| !concerns(candidates, m)),
-                "news during train decision"
-            );
+            let event = self.attempt_event(seq).await?;
+            ensure!(!concerns(candidates, &event), "news during train decision");
+            turns |= event.env.kind == "evt.bridge.turn";
         }
-        Ok(place)
+        Ok((place, turns))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1196,9 +1212,9 @@ impl Lander {
         let journal = self.journal(&mut slot, repo, &s.figures).await?;
         let through = Cell::new(last);
         let tail = async || {
-            let place = self.train_tail(candidates, through.get()).await?;
+            let (place, turns) = self.train_tail(candidates, through.get()).await?;
             through.set(place);
-            Ok(place)
+            Ok((place, turns))
         };
         *r.heard.lock().expect("heard") = Some(Vec::new());
         let stack = work.stack;

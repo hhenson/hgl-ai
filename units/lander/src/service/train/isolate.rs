@@ -208,7 +208,7 @@ impl Lander {
             journal.restart_train(gate).await?;
             return Ok(true);
         }
-        let through = self.train_tail(candidates, through).await?;
+        let (through, _) = self.train_tail(candidates, through).await?;
         let decision = if search.good + 1 == search.bad {
             let Candidate { ask, answered, .. } = &candidates[search.good];
             let why = blame(h, gate, &search).await?;

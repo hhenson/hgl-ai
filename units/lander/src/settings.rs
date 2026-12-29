@@ -75,7 +75,9 @@ pub struct Figures {
     pub lease_refreshes: u32,
     /// How often an ask is tried again under a new lease.
     pub lease_retries: u32,
-    /// The wait after a failed read or push.
+    /// The wait after a push refused by the forge.
+    pub refusal_retry_seconds: u32,
+    /// The wait after other errors.
     pub retry_seconds: u32,
     /// The longest wait between two looks at an open ask.
     pub recheck_seconds: u32,
@@ -163,6 +165,7 @@ impl Default for Figures {
             lease_refreshes: 3,
             lease_retries: 1,
             retry_seconds: 30,
+            refusal_retry_seconds: 3,
             recheck_seconds: 60,
             ask_seconds: 30,
             gates_ahead: 6,
@@ -238,6 +241,7 @@ impl Figures {
         for (name, value) in [
             ("lease_seconds", self.lease_seconds),
             ("retry_seconds", self.retry_seconds),
+            ("refusal_retry_seconds", self.refusal_retry_seconds),
             ("recheck_seconds", self.recheck_seconds),
             ("ask_seconds", self.ask_seconds),
             ("gates_ahead", self.gates_ahead),
@@ -340,6 +344,7 @@ impl Figures {
     fn line(&self) -> String {
         format!(
             "lease_seconds {}, lease_refreshes {}, lease_retries {}, retry_seconds {}, \
+             refusal_retry_seconds {}, \
              recheck_seconds {}, ask_seconds {}, gates_ahead {}, batch {}, trains {}, red_builds {}, \
              train_recheck_seconds {}, stack_ahead {}, \
              risk_seconds {}, \
@@ -356,6 +361,7 @@ impl Figures {
             self.lease_refreshes,
             self.lease_retries,
             self.retry_seconds,
+            self.refusal_retry_seconds,
             self.recheck_seconds,
             self.ask_seconds,
             self.gates_ahead,
@@ -647,6 +653,7 @@ mod tests {
         assert!(live.current().gate.stop_on_failure);
         write("[lander.figures]\nretry_seconds=7\n")?;
         assert_eq!(live.current().figures.retry_seconds, 7);
+        assert_eq!(live.current().figures.refusal_retry_seconds, 3);
         assert_eq!(live.current().figures.batch, 16);
         assert_eq!(live.current().figures.trains, 4);
         assert_eq!(live.current().figures.red_builds, 24);
@@ -661,6 +668,7 @@ mod tests {
         assert!(line.contains("batch 0") && error.is_none());
         for bad in [
             "retry_seconds=0",
+            "refusal_retry_seconds=0",
             "retry_seconds='x'",
             "retry=5",
             "page_bytes=0",
@@ -687,7 +695,8 @@ mod tests {
             assert!(line.contains("retry_seconds 7"), "{line}");
             assert!(why.is_some(), "{bad}");
         }
-        write("[lander.figures]\nretry_seconds=9\n")?;
+        write("[lander.figures]\nretry_seconds=9\nrefusal_retry_seconds=5\n")?;
+        assert_eq!(live.current().figures.refusal_retry_seconds, 5);
         assert_eq!(live.current().figures.retry_seconds, 9);
         assert!(live.shown().1.is_none());
         Ok(())
