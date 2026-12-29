@@ -1335,9 +1335,18 @@ pub fn waits(host: &str, doc: &Value) -> String {
     if let Some(enabled) = in_force.get("ready_placement").and_then(Value::as_bool) {
         let _ = writeln!(out, "ready_placement = {enabled}");
     }
+    if let Some(modes) = in_force.get("ready_mode").and_then(Value::as_object) {
+        let mut repos: Vec<_> = modes.keys().collect();
+        repos.sort_unstable();
+        for repo in repos {
+            if let Some(mode) = modes[repo].as_str() {
+                let _ = writeln!(out, "ready_mode.{} = {}", clean(repo, 100), clean(mode, 16));
+            }
+        }
+    }
     let mut entries: Vec<_> = in_force
         .iter()
-        .filter(|(k, _)| k.as_str() != "ready_placement")
+        .filter(|(k, _)| !matches!(k.as_str(), "ready_placement" | "ready_mode"))
         .collect();
     entries.sort_by_key(|(k, _)| k.as_str());
     let cells: Vec<[String; 2]> = entries
@@ -1351,7 +1360,9 @@ pub fn waits(host: &str, doc: &Value) -> String {
             [key, wait_duration_cell(v)]
         })
         .collect();
-    out.push_str(&format_table(&WAITS_COLUMNS, &cells));
+    if !cells.is_empty() {
+        out.push_str(&format_table(&WAITS_COLUMNS, &cells));
+    }
     out
 }
 
@@ -1919,6 +1930,21 @@ fetch_main     1h
 kept_retry     90s
 ";
         assert_eq!(super::waits("host-b", &refused), want);
+    }
+
+    #[test]
+    fn ready_modes_render_by_repository_outside_wait_durations() {
+        let repo = "long-repository-name-".repeat(4);
+        let mut doc = serde_json::json!({"in_force":{"ready_mode":{"demo":"head"}}});
+        doc["in_force"]["ready_mode"][&repo] = "merged".into();
+        let modes =
+            format!("waits on host-a\nready_mode.demo = head\nready_mode.{repo} = merged\n");
+        assert_eq!(super::waits("host-a", &doc), modes);
+        doc["in_force"]["reread"] = "30s".into();
+        let out = super::waits("host-a", &doc);
+        let table = out.strip_prefix(&modes).unwrap();
+        assert!(table.starts_with("WAIT") && table.contains("reread"));
+        assert!(!table.contains("ready_mode"));
     }
 
     #[test]

@@ -158,6 +158,16 @@ common shapes:
 - `doc.<unit>.<key>` is key `<key>` of the bucket `doc_<unit>`, and its revision is the
   bucket's.
 
+## Receiver answers
+
+Install and lander validate `receiver-answer.v1` against its schema before using
+the answer. Both refuse an invalid `source.moved`.
+
+Forge produces the answer. Its answer deserialization is used to replay examples
+in tests, so the running receiver does not need to reject incoming answers. The
+typed replay drops `moved` and fails the new examples until the receiver change
+in hgl-ai#6881 adds and validates the field.
+
 ## Compiling a gate and running named programs
 
 Use `req.builder.run.v3` only once the builder and readers understand the new

@@ -53,7 +53,6 @@ async fn projections(c: &Ctx) -> BTreeMap<String, Value> {
         let mut units = doc["units"].as_array().into_iter().flatten();
         !(key.starts_with("doc.state.host.") && units.any(|u| u["unit"] == "state"))
     });
-    assert!(all.contains_key("doc.state.host.host-a"));
     all
 }
 
@@ -70,6 +69,7 @@ async fn a_start_reads_only_the_events_after_the_saved_picture() {
     let through = get(&c, HEAD).await["through"].as_u64().unwrap();
     assert!(through > 1 && through < last, "{through} of {last}");
     let before = projections(&c).await;
+    assert!(before.contains_key("doc.state.host.host-a"));
 
     let counted = rejection::RejectOnce::new(c.hub.clone());
     let service = start_with(counted.clone(), Projector::default())
@@ -209,6 +209,135 @@ async fn startup_repairs_partial_pending_tail_writes_before_delivery() {
         let committed = c.hub.doc_get(&index).await.unwrap().unwrap();
         assert!(committed.value["pending"].is_null());
         service.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn startup_repairs_a_pending_withdrawal_with_the_prefix_stamp() {
+    let mut landed = example("evt.lander.landed.v1", "by-rules");
+    landed["env"]["about"]
+        .as_object_mut()
+        .unwrap()
+        .remove("issue");
+    let mut status = example("evt.lander.status.v1", "ready");
+    status["body"]["repo"] = json!("demo");
+    status["body"]["pr"] = json!(18);
+    for event in [landed, status] {
+        check_pending_withdrawal(event).await;
+    }
+}
+
+async fn check_pending_withdrawal(mut unlinked: Value) {
+    let issue = example("evt.forge.issue.v1", "opened-with-text");
+    let mut link = example("evt.forge.pr.v1", "opened");
+    for event in [&mut unlinked, &mut link] {
+        event["env"]["about"]["repo"] = json!("demo");
+        event["env"]["about"]["pr"] = json!(18);
+    }
+    link["env"]["about"]["issue"] = json!(17);
+    link["env"]["about"]["head"] = unlinked["env"]["about"]["head"].clone();
+    let mut assign = example("evt.coordinator.decision.v2", "assign");
+    assign["env"]["about"] = json!({"repo":"demo","issue":17});
+
+    for warm in [false, true] {
+        let (bus, c) = context();
+        let (_, full) = context();
+        let projector = if warm {
+            Projector::saving_every(3)
+        } else {
+            Projector::default()
+        };
+        let reference = Projector::default();
+        let first = c.hub.clock().now();
+        for (v, seconds) in [
+            (issue.clone(), 0),
+            (unlinked.clone(), -5),
+            (assign.clone(), 10),
+        ] {
+            let bytes = serde_json::to_vec(&v).unwrap();
+            let place = bus.inject(v["env"]["kind"].as_str().unwrap(), bytes.clone());
+            bus.remove(&place);
+            let m = Message::decode(
+                &bytes,
+                place.with_accepted_at(first + chrono::Duration::seconds(seconds)),
+            )
+            .unwrap();
+            assert_eq!(projector.handle(&c, &m).await, Handled::Done);
+            assert_eq!(reference.handle(&full, &m).await, Handled::Done);
+        }
+        let prefix = get(&c, "usual.demo").await;
+        assert_eq!(prefix["folded"]["place"], 3);
+        assert!(!prefix["rows"].as_array().unwrap().is_empty());
+        if warm {
+            assert_eq!(get(&c, HEAD).await["through"], 3);
+        }
+        let bytes = serde_json::to_vec(&link).unwrap();
+        let place = bus.inject("evt.forge.pr", bytes.clone());
+        assert_eq!(place.seq, 4);
+        let m = Message::decode(&bytes, place.clone()).unwrap();
+        // A fresh projector without a saved picture folds all four entries.
+        assert_eq!(Projector::default().handle(&full, &m).await, Handled::Done);
+        let expected = get(&full, "usual.demo").await;
+        let index = format!("doc.state.event.{:020}", place.seq);
+        bus.cut(&index, 1);
+        assert!(matches!(projector.handle(&c, &m).await, Handled::Stuck(_)));
+        if unlinked["env"]["kind"] == "evt.lander.landed" {
+            // Only a named task finishes on landed. Simulate the interrupted
+            // withdrawal here. A ready status below produces it directly.
+            let key = "doc.state.usual.demo";
+            let old = c.hub.doc_get(key).await.unwrap().unwrap();
+            let mut partial = prefix.clone();
+            partial["withdrawn"] = json!(true);
+            partial["rows"] = json!([]);
+            c.hub.doc_update(key, partial, old.revision).await.unwrap();
+        } else {
+            assert_eq!(expected["withdrawn"], true);
+            assert_eq!(expected["folded"], prefix["folded"]);
+            assert_eq!(get(&c, "usual.demo").await, expected);
+        }
+        assert_eq!(
+            c.hub.doc_get(&index).await.unwrap().unwrap().value["pending"],
+            true
+        );
+        let delivery = bus.gate(&format!("create:{index}"));
+        let mut service = start_with(c.hub.clone(), Projector::default())
+            .await
+            .unwrap();
+        delivery.reached().await;
+        assert_eq!(get(&c, "usual.demo").await, prefix, "warm={warm}");
+        assert_eq!(get(&c, HEAD).await["through"], 3);
+        delivery.open();
+        let done = service
+            .wait(|s| s.handled.iter().any(|(p, _, _)| p == &place))
+            .await;
+        assert_eq!(
+            done.handled.iter().find(|(p, _, _)| p == &place).unwrap().2,
+            Handled::Done
+        );
+        service.stop().await.unwrap();
+        assert_eq!(projections(&c).await, projections(&full).await);
+
+        if expected["withdrawn"] == true {
+            // Now the withdrawal belongs to the committed prefix.
+            let mut issue = issue.clone();
+            issue["env"]["id"] = json!("later-issue");
+            let bytes = serde_json::to_vec(&issue).unwrap();
+            let next = bus.inject("evt.forge.issue", bytes.clone());
+            let index = format!("doc.state.event.{:020}", next.seq);
+            let msg = Message::decode(&bytes, next).unwrap();
+            c.hub
+                .doc_create(&index, json!({"message":msg.to_json(),"pending":true}))
+                .await
+                .unwrap();
+            let delivery = bus.gate(&format!("create:{index}"));
+            let service = start_with(c.hub.clone(), Projector::default())
+                .await
+                .unwrap();
+            delivery.reached().await;
+            assert_eq!(get(&c, "usual.demo").await, expected);
+            delivery.open();
+            service.stop().await.unwrap();
+        }
     }
 }
 

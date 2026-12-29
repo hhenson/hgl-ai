@@ -8,7 +8,7 @@ const SECOND: &str = "20261219T110000Z-host-a-pin-demo-12-1-2";
 
 /// The contract's request, for the task that the played tree has.
 pub fn pin() -> Value {
-    let mut v = contract("roles/cmd.roles.turn.v2.examples/ok/pin-worker.json")["request"].take();
+    let mut v = contract("roles/cmd.roles.turn.v3.examples/ok/pin-worker.json")["request"].take();
     v["turn_id"] = json!("20261219T091000Z-host-a-pin-demo-12-1-1");
     for path in ["/seat", "/target", "/notes/0/note/env/about"] {
         let task = v.pointer_mut(path).unwrap();
@@ -53,7 +53,7 @@ impl Fixture {
 
     /// The turn sends the contract's Ready at HEAD, and nothing else.
     fn readied(&self, r: &Value) {
-        let example = contract("roles/cmd.roles.turn.v2.examples/ok/pin-worker-ready.json");
+        let example = contract("roles/cmd.roles.turn.v3.examples/ok/pin-worker-ready.json");
         let mut sent = example["result"]["messages"].clone();
         let (about, head) = (sent[0]["about"].take(), self.head());
         let text = sent[0]["body"]["text"].as_str().unwrap();

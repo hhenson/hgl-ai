@@ -40,7 +40,7 @@ fn a_debt_is_paid_from_a_place_made_anew_once_the_forge_has_its_commit() {
         let owed = f.head();
         fs::remove_file(hook).unwrap();
         let mut alone =
-            contract("roles/cmd.roles.turn.v2.examples/ok/round-end-alone.json")["request"].take();
+            contract("roles/cmd.roles.turn.v3.examples/ok/round-end-alone.json")["request"].take();
         alone["owed"] = json!({"turn":"evt-first","committed":owed});
 
         // Until then the debt stays, and the text says how to go on.

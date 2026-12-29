@@ -959,6 +959,7 @@ mod tests {
             "cargo_build_jobs=4",
             "rust_test_threads=4",
             "record_bytes=24576",
+            "skill_bytes=4096",
             "ask_words=150",
             "merge_main=true",
             "clone_url=unset",
