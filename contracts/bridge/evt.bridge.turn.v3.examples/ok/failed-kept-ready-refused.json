@@ -1,0 +1,59 @@
+{
+  "env": {
+    "id": "evt-6598-7c1e",
+    "kind": "evt.bridge.turn",
+    "v": 3,
+    "time": "20261219T132010Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 16
+    }
+  },
+  "body": {
+    "id": "20261219T132000Z-host-a-impl-demo-16-1-3",
+    "host": "host-a",
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 16
+    },
+    "role": "implementor",
+    "family": null,
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 16,
+      "review": false
+    },
+    "started_at": "20261219T132000Z",
+    "phase": "failed",
+    "ended_at": "20261219T132010Z",
+    "outcome": "failed",
+    "ending": {
+      "kind": "crashed",
+      "why": "no build for the Ready: units/ack is not at the pushed head."
+    },
+    "notes": [
+      {
+        "id": "note-6598-7c1e",
+        "seq": 115940,
+        "kind": "assign",
+        "from": "coordinator"
+      }
+    ],
+    "task": {
+      "repo": "demo",
+      "issue": 16
+    },
+    "binding": 1,
+    "start_head": "7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b",
+    "can_write": false,
+    "error": "no build for the Ready: units/ack is not at the pushed head.",
+    "ready_refused": {
+      "head": "7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b",
+      "reason": "no build for the Ready: units/ack is not at the pushed head."
+    }
+  }
+}

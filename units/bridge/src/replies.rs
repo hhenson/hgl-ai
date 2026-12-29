@@ -1652,6 +1652,23 @@ async fn origin(
     Ok(Some(origin))
 }
 
+/// A lost acceptance needs only the builder's first record. The result and
+/// any successors still have to pass the usual note checks in `worked`.
+pub(super) async fn ready_recorded(bus: &Bus, seat: &Value, ask: &Value) -> Result<bool> {
+    let Some(id) = ask["ref"].as_str() else {
+        return Ok(false);
+    };
+    let Some(build) = record(bus, BUILDS, id).await? else {
+        return Ok(false);
+    };
+    let request = &build["asked"]["request"];
+    Ok(asked_by(&build, BUILDS, seat, ask, None)
+        && request["env"]["sender"] == ask["request"]["sender"]
+        && as_asked(ask, &request["body"])
+        && on_target(&build, &request["body"])
+        && targets(&build, seat))
+}
+
 /// The builder's or the tester's reply against the records of the work: the
 /// row as verified, with the work that is in force. None: not proven.
 async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<Option<Value>> {
