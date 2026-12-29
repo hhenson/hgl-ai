@@ -442,6 +442,7 @@ impl Ready<'_> {
         intent: &mut Intent,
         base: &str,
         files: &[String],
+        closing: Option<&str>,
     ) -> std::result::Result<(), OpenFailure> {
         use OpenFailure::{Exists, NotCreated, Uncertain};
 
@@ -452,7 +453,7 @@ impl Ready<'_> {
         }
         let body = json!({
             "title": format!("Task #{}",intent.issue),
-            "body":intent.body(),
+            "body":intent.body(closing),
             "head":intent.branch,
             "base":intent.base
         });

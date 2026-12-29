@@ -501,6 +501,32 @@ async fn a_fetch_whose_body_expires_after_its_header_keeps_the_index() {
     assert_eq!(starts(&stream).await, [DeliverPolicy::All]);
 }
 
+/// A listing whose last key did not come fails, and does not leave it out (hgl-ai#6675).
+#[tokio::test]
+async fn a_listing_that_lost_its_last_key_is_no_shorter_one() {
+    let f = Nats::start().await;
+    let direct = f.connect("shelf").await;
+    let keys = ["doc.shelf.list.a", "doc.shelf.list.b", "doc.shelf.list.c"];
+    for key in &keys[..2] {
+        direct.doc_create(key, json!(1)).await.unwrap();
+    }
+    // A listing has headers only: the size tells the last one.
+    let last = json!("c".repeat(1000));
+    direct.doc_create(keys[2], last).await.unwrap();
+    let (url, lost) = lossy(f.hub.url(), "Nats-Msg-Size: 1002", None).await;
+    let key = f.hub.credential("shelf");
+    let hub = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()))
+        .await
+        .unwrap();
+    let short = hub.doc_keys("doc.shelf.list.").await;
+    assert!(lost.load(Ordering::SeqCst));
+    assert!(
+        matches!(short, Err(HubError::Unreachable { .. })),
+        "{short:?}"
+    );
+    assert_eq!(hub.doc_keys("doc.shelf.list.").await.unwrap(), keys);
+}
+
 /// A held set whose read lost the last delivery, a deletion's marker, does not end there.
 #[tokio::test]
 async fn a_held_set_misses_no_lost_deletion() {
@@ -1198,6 +1224,33 @@ fn refused<T>(r: Result<T, HubError>) {
         Err(e) => panic!("not a refusal: {e:?}"),
         Ok(_) => panic!("read"),
     }
+}
+
+/// A read of a revision that was lost on its way does not say that it is gone, also where a
+/// later one came (hgl-ai#6675). A unit that reads some keys only has a reader of it.
+#[tokio::test]
+async fn a_lost_revision_is_not_read_as_gone() {
+    let f = Read::start().await;
+    let keeper = f.connect("keeper").await;
+    let name = "doc.keeper.shelf.a";
+    let first = keeper.doc_get(name).await.unwrap().unwrap();
+    let value = json!("the second");
+    let second = keeper.doc_update(name, value.clone(), first.revision);
+    let second = second.await.unwrap();
+    keeper.doc_update(name, json!(3), second).await.unwrap();
+    let (url, lost) = lossy(f.hub.url(), &value.to_string(), None).await;
+    let key = f.hub.credential("reader");
+    let reader = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()))
+        .await
+        .unwrap();
+    let read = reader.doc_get_at(name, second).await;
+    assert!(lost.load(Ordering::SeqCst));
+    assert!(
+        matches!(read, Err(HubError::Unreachable { .. })),
+        "{read:?}"
+    );
+    let read = reader.doc_get_at(name, second).await.unwrap().unwrap();
+    assert_eq!((read.revision, read.value), (second, value));
 }
 
 /// What a unit's `consumes` lists it reads, in each way that the hub reads (hgl-ai#2479).
