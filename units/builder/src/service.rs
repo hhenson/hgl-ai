@@ -74,9 +74,11 @@ fn reusable_result(r: &Value) -> bool {
     // A failed step can mask a stopped sibling in the overall status.
     judged(r)
         && !r["steps"].as_array().is_some_and(|steps| {
-            steps
-                .iter()
-                .any(|step| step["limit"] == "time" || step["status"] == "stopped")
+            steps.iter().any(|step| {
+                let interrupted =
+                    step["status"] == "stopped" && step["reason"] != crate::build::FAIL_FAST_STOP;
+                step["limit"] == "time" || interrupted
+            })
         })
 }
 fn unstamped(r: &Value) -> Result<bool> {

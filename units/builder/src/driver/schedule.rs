@@ -39,6 +39,7 @@ struct Schedule<'a> {
     summary: Summary,
     started: Instant,
     stop_rest: Option<String>,
+    stopped_after_exit_failure: bool,
     unreachable: bool,
     /// What the last look found its first step waiting for at the step pool.
     waiting: Option<AdmissionWait>,
@@ -91,6 +92,7 @@ impl<'a> Schedule<'a> {
             summary,
             started,
             stop_rest: None,
+            stopped_after_exit_failure: false,
             unreachable: false,
             waiting: None,
         }
@@ -424,6 +426,17 @@ impl<'a> Schedule<'a> {
         } else if let Some(reason) = stop {
             if reason == HOST_OOM {
                 self.summary.reason = Some(reason.clone());
+            }
+            if self.stop_rest.is_none() {
+                self.stopped_after_exit_failure = st.status == StepStatus::Fail
+                    && st.exit.is_some_and(|exit| exit != 0)
+                    && st.limit.is_none();
+            }
+            if st.status == StepStatus::Stopped
+                && self.stopped_after_exit_failure
+                && !ctx.build_stop.is_cancelled()
+            {
+                st.reason = Some(crate::build::FAIL_FAST_STOP.into());
             }
             self.stop_after(reason, cancel);
         }

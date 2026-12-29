@@ -333,6 +333,7 @@ pub struct StepSummary {
 }
 
 pub const HOST_OOM: &str = "host out of memory";
+pub(crate) const FAIL_FAST_STOP: &str = "stopped after another step failed";
 
 impl StepSummary {
     pub fn new(name: impl Into<String>, status: StepStatus) -> Self {

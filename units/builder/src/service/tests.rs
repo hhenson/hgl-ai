@@ -198,6 +198,11 @@ async fn repeated_ready_checks_step_outcomes_before_reusing_a_result() {
         ),
         ("fail", json!({"name":"check","status":"stopped"}), false),
         (
+            "fail",
+            json!({"name":"check","status":"stopped","reason":crate::build::FAIL_FAST_STOP}),
+            true,
+        ),
+        (
             "not-run",
             json!({"name":"check","status":"stopped","reason":"the remote dropped"}),
             false,

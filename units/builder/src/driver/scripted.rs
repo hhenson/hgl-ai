@@ -2832,6 +2832,10 @@ fn pooled_gate_failure_stops_siblings_and_skips_pending_even_with_keep_going() {
     );
     let summary = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
     assert_eq!(statuses(&summary), [Stopped, Fail, Skipped]);
+    assert_eq!(
+        summary.steps[0].reason.as_deref(),
+        Some(crate::build::FAIL_FAST_STOP)
+    );
     assert_eq!(attempts.into_inner(), 2);
     assert!(summary.steps[1].first_attempt.is_some());
     assert_eq!(summary.steps[2].reason.as_deref(), Some("earlier failure"));
