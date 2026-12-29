@@ -260,8 +260,10 @@ pub struct Gate<'a> {
     /// Read for the unit `repository` alone.
     pub change: Option<&'a Change>,
     pub originals: &'a [&'a Message],
-    /// The EVT place that began the head's current visit.
+    /// The EVT boundary used to identify the gate request.
     pub after: u64,
+    /// Receiver move time and shared sequence floor for evidence eligibility.
+    pub moved: Option<(Time, u64)>,
     pub asked: &'a Asked,
     /// The gates on earlier `main`s. `None`: only one on the staged main counts.
     pub past: Option<&'a Past<'a>>,
@@ -355,11 +357,14 @@ impl Gate<'_> {
         unit: &'a str,
         kind: &'a str,
     ) -> impl DoubleEndedIterator<Item = &'a Message> {
+        let (after, moved) = self
+            .moved
+            .map_or((self.after, None), |(at, floor)| (floor, Some(at)));
         self.originals
             .iter()
             .copied()
             .filter(move |m| is_service(&m.env.sender, unit) && m.env.kind == kind)
-            .filter(|m| current_visit(m, self.originals, self.after))
+            .filter(move |m| current_visit(m, self.originals, after, moved))
     }
 
     /// A pass of this head on this main, or on an earlier one that still counts
@@ -1111,9 +1116,10 @@ pub(crate) async fn started_on(
     ask: &LandAsk,
     main: &str,
     (unit, platform): (&str, &str),
-    visit_after: u64,
+    (visit_after, timed): (u64, Option<(Time, u64)>),
     life: Option<u64>,
 ) -> Result<bool> {
+    let (floor, moved) = timed.map_or((visit_after, None), |(at, floor)| (floor, Some(at)));
     let event_for = |id: &str| {
         originals.iter().copied().find(|m| {
             is_service(&m.env.sender, "builder")
@@ -1125,7 +1131,7 @@ pub(crate) async fn started_on(
                 && m.body["repo"] == ask.repo
                 && m.body["head"] == ask.head
                 && m.body["unit"] == unit
-                && current_visit(m, originals, visit_after)
+                && current_visit(m, originals, floor, moved)
         })
     };
     let mut after = String::new();
@@ -1563,6 +1569,7 @@ pub(crate) mod tests {
                 change: None,
                 originals: &[],
                 after: visit,
+                moved: None,
                 asked: &Asked::new(),
                 past: None,
                 recorded: None,
@@ -1625,6 +1632,7 @@ pub(crate) mod tests {
                 change: None,
                 originals: &originals,
                 after,
+                moved: None,
                 asked: &Asked::new(),
                 past: None,
                 recorded: None,
@@ -1675,6 +1683,7 @@ pub(crate) mod tests {
                 change: None,
                 originals: &[],
                 after: 0,
+                moved: None,
                 asked,
                 past: None,
                 recorded: None,
@@ -1791,6 +1800,7 @@ pub(crate) mod tests {
             change: None,
             originals: &[&built],
             after: 0,
+            moved: None,
             asked: &accepted,
             past: None,
             recorded: None,
@@ -1802,14 +1812,25 @@ pub(crate) mod tests {
         let ids = recorded_for(&hub, &ask).await?;
         let known = (&[][..], &ids);
         let pair = ("tree", "linux-x86_64");
-        assert!(started_on(&hub, known, &ask, &staged.main, pair, 0, None).await?);
+        assert!(started_on(&hub, known, &ask, &staged.main, pair, (0, None), None).await?);
         let moved_main = "e".repeat(40);
-        assert!(!started_on(&hub, known, &ask, &moved_main, pair, 0, None).await?);
+        assert!(!started_on(&hub, known, &ask, &moved_main, pair, (0, None), None).await?);
         let newer_head = LandAsk {
             head: "f".repeat(40),
             ..ask.clone()
         };
-        assert!(!started_on(&hub, known, &newer_head, &staged.main, pair, 0, None).await?);
+        assert!(
+            !started_on(
+                &hub,
+                known,
+                &newer_head,
+                &staged.main,
+                pair,
+                (0, None),
+                None
+            )
+            .await?
+        );
         Ok(())
     }
 
@@ -1841,6 +1862,7 @@ pub(crate) mod tests {
             change: None,
             originals: &[],
             after: 0,
+            moved: None,
             asked,
             past: None,
             recorded: None,
@@ -1892,7 +1914,7 @@ pub(crate) mod tests {
         let pair = ("tree", platform);
         for (life, runs) in [(None, false), (Some(42), true), (Some(57), false)] {
             assert_eq!(
-                started_on(&hub, known, &ask, &staged.main, pair, 0, life).await?,
+                started_on(&hub, known, &ask, &staged.main, pair, (0, None), life).await?,
                 runs,
                 "{life:?}"
             );
@@ -2201,7 +2223,7 @@ pub(crate) mod tests {
         assert!(recorded.contains("20261218-000000-000001"));
         assert!(recorded.contains("20261218-000000-000002"));
         let known = (&[][..], &recorded);
-        assert!(!started_on(&lander, known, &ask, &main, pair, 0, None).await?);
+        assert!(!started_on(&lander, known, &ask, &main, pair, (0, None), None).await?);
         let gate = Gate {
             ask: &ask,
             life: None,
@@ -2211,6 +2233,7 @@ pub(crate) mod tests {
             change: None,
             originals: &[],
             after: 0,
+            moved: None,
             asked: &asked,
             past: None,
             recorded: Some(&recorded),
@@ -2253,6 +2276,7 @@ pub(crate) mod tests {
             change: None,
             originals: &[],
             after: 0,
+            moved: None,
             asked: &asked,
             past: None,
             recorded: Some(&recorded),
@@ -2260,14 +2284,14 @@ pub(crate) mod tests {
         let e = gate.state(&lander, "linux-x86_64").await.err().unwrap();
         assert!(e.to_string().contains("cannot verify legacy"), "{e}");
         let known = (&[][..], &recorded);
-        let e = started_on(&lander, known, &ask, &main, pair, 0, None)
+        let e = started_on(&lander, known, &ask, &main, pair, (0, None), None)
             .await
             .unwrap_err();
         assert!(e.to_string().contains("cannot verify legacy"), "{e}");
 
         // A failed legacy build beyond the chain cutoff does not block a fresh gate.
         builder.doc_update(&key, doc("fail"), rev).await?;
-        assert!(!started_on(&lander, known, &ask, &main, pair, 0, None).await?);
+        assert!(!started_on(&lander, known, &ask, &main, pair, (0, None), None).await?);
         let state = gate.state(&lander, "linux-x86_64").await?;
         assert!(matches!(state, State::Open(_)));
         Ok(())

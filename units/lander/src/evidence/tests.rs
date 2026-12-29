@@ -131,12 +131,35 @@ fn a_receiver_move_excludes_its_whole_second_and_keeps_other_bounds() {
     later.place = later
         .place
         .with_accepted_at(Time::from_timestamp(6, 0).unwrap());
-    let events = [&same, &later];
-    let cutoff = |push, bound| VisitCutoff::for_visit(push, 5, false, bound, &events).after();
-    assert_eq!(cutoff(0, Some((moved, 0))), 3);
-    assert_eq!(cutoff(4, Some((moved, 0))), 4);
-    assert_eq!(cutoff(0, Some((moved, 4))), 4);
-    assert_eq!(cutoff(0, None), 5);
+    let mut build = later.clone();
+    build.env.kind = "evt.builder.built".into();
+    build.env.id = "legacy-build".into();
+    build.place = Place::new("EVT", 5);
+    let accepts = |m, push, bound| {
+        let cutoff = VisitCutoff::for_visit(push, 5, false, bound);
+        in_visit(m, cutoff.after(), cutoff.moved())
+    };
+    assert!(!accepts(&same, 0, Some((moved, 0))));
+    assert!(!accepts(&build, 0, Some((moved, 0))));
+    assert!(!accepts(&later, 4, Some((moved, 0))));
+    assert!(!accepts(&later, 0, Some((moved, 4))));
+    assert!(!accepts(&later, 0, None));
+
+    let events = [writer(), same, later, build];
+    let originals = originals(&events).unwrap();
+    let cutoff = VisitCutoff::for_visit(0, 5, false, Some((moved, 0)));
+    assert!(!crate::journal::current_visit(
+        &events[3],
+        &originals,
+        cutoff.after(),
+        cutoff.moved(),
+    ));
+    let found = reviews(target(), &originals, &Writers::default(), cutoff, |_, _| {
+        false
+    })
+    .unwrap();
+    let accepted: Vec<_> = found.eligible.iter().map(Review::seq).collect();
+    assert_eq!(accepted, [4]);
 }
 
 #[test]

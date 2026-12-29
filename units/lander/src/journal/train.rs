@@ -833,7 +833,7 @@ impl Journal {
             let staged = &member.staged;
             let asked = check.gate.asked.map_err(|why| anyhow::anyhow!("{why}"))?;
             ensure!(asked.receiver == primary, OTHER_PRIMARY);
-            let after = if asked.moved.is_some() {
+            let (after, timed) = if asked.moved.is_some() {
                 let target = crate::evidence::Target {
                     repo: &check.ask.repo,
                     issue: check.ask.task(),
@@ -845,13 +845,15 @@ impl Journal {
                     crate::evidence::complete_originals(check.gate.events, check.gate.passed)
                         .map_err(anyhow::Error::msg)?;
                 let push = crate::tier::from_originals(target, &originals)?.after;
-                Asked::cutoff(Some(asked), push, &originals).after()
+                let cutoff = Asked::cutoff(Some(asked), push);
+                (cutoff.request_after(&originals), cutoff.timed_bound())
             } else {
-                asked.after
+                (asked.after, None)
             };
             ensure!(
                 asked.visit == member.visit
                     && after <= member.after
+                    && timed == member.moved
                     && self.to_dispatch(staged)? == *check.ask
                     && check.ask.request == member.request,
                 "train member changed"

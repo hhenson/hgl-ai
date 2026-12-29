@@ -253,6 +253,7 @@ async fn the_gate_passes_with_the_replacement_build_and_test() -> Result<()> {
         change: None,
         originals: &[],
         after: 0,
+        moved: None,
         asked: &plan::Asked::new(),
         past: None,
         recorded: None,

@@ -284,6 +284,7 @@ struct Judged {
     standing: Standing,
     /// EVT boundary of this member's gate, including the current visit.
     after: u64,
+    moved: Option<(Time, u64)>,
     main: Option<String>,
     /// The change was judged against `main`, and both are in the workspace.
     fetched: bool,
@@ -2286,10 +2287,9 @@ impl Lander {
             let Ok(tier) = crate::tier::from_originals(target, &originals) else {
                 continue;
             };
-            let visit_after = crate::evidence::VisitCutoff::for_visit(
-                tier.after, observed, false, moved, &originals,
-            )
-            .after();
+            let cutoff =
+                crate::evidence::VisitCutoff::for_visit(tier.after, observed, false, moved);
+            let visit_after = cutoff.request_after(&originals);
             let mut started = false;
             let hub = self.hub.as_ref();
             let recorded_ids = self.recorded_for_ask(lane, ask).await?;
@@ -2298,7 +2298,16 @@ impl Lander {
             let visit = (visit_after, life);
             for (unit, platform) in &targets {
                 let pair = (unit.as_str(), platform.as_str());
-                if plan::started_on(hub, known, ask, main, pair, visit_after, life).await?
+                if plan::started_on(
+                    hub,
+                    known,
+                    ask,
+                    main,
+                    pair,
+                    (visit_after, cutoff.timed_bound()),
+                    life,
+                )
+                .await?
                     || plan::begun_in_another_life(hub, &recorded_ids, ask, main, pair, visit)
                         .await?
                 {
@@ -3562,7 +3571,8 @@ impl Lander {
         let originals =
             complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
         let after = crate::tier::from_originals(target, &originals)?.after;
-        let after = Asked::cutoff(asked.ok(), after, &originals).after();
+        let cutoff = Asked::cutoff(asked.ok(), after);
+        let after = cutoff.request_after(&originals);
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
         // Area plans are trusted only on published main, never on a
         // preceding member's unlanded change of the builder.
@@ -3588,6 +3598,7 @@ impl Lander {
                 required(&target.unit, recipe)?;
             }
             j.after = after;
+            j.moved = cutoff.timed_bound();
             j.stands = true;
             return Ok(());
         }
@@ -3611,6 +3622,7 @@ impl Lander {
                 change: change.as_ref(),
                 originals: &originals,
                 after,
+                moved: cutoff.timed_bound(),
                 asked: &lane.asked,
                 past: Some(past),
                 recorded: Some(&recorded_ids),

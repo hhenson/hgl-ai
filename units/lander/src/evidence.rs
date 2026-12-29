@@ -319,7 +319,16 @@ pub(crate) fn earlier(after: u64) -> String {
 pub(crate) enum VisitCutoff {
     ForgePush(u64),
     Receiver { after: u64, first: bool },
-    Move(u64),
+    Move { after: u64, moved: hgl_ai_kit::Time },
+}
+
+pub(crate) fn in_visit(event: &Message, after: u64, moved: Option<hgl_ai_kit::Time>) -> bool {
+    event.place.seq > after
+        && moved.is_none_or(|moved| {
+            event
+                .accepted_at()
+                .is_some_and(|at| at.timestamp() > moved.timestamp())
+        })
 }
 
 pub(crate) fn visit_evidence(m: &Message) -> bool {
@@ -340,24 +349,12 @@ impl VisitCutoff {
         observed: u64,
         first: bool,
         moved: Option<(hgl_ai_kit::Time, u64)>,
-        originals: &[&Message],
     ) -> Self {
         if let Some((moved, floor)) = moved {
-            let after = originals
-                .iter()
-                .filter(|m| match m.accepted_at() {
-                    Some(at) => at.timestamp() <= moved.timestamp(),
-                    // An old evidence page can omit the timestamp. Missing
-                    // proof must not give that event credit on a timed visit.
-                    None => visit_evidence(m),
-                })
-                .map(|m| m.place.seq)
-                .max()
-                .unwrap_or(0)
-                .max(floor);
-            if after >= push {
-                return Self::Move(after);
-            }
+            return Self::Move {
+                after: floor.max(push),
+                moved,
+            };
         } else if observed > push {
             return Self::Receiver {
                 after: observed,
@@ -369,14 +366,54 @@ impl VisitCutoff {
 
     pub(crate) fn after(self) -> u64 {
         match self {
-            Self::ForgePush(after) | Self::Receiver { after, .. } | Self::Move(after) => after,
+            Self::ForgePush(after) | Self::Receiver { after, .. } | Self::Move { after, .. } => {
+                after
+            }
         }
     }
 
-    fn reason(self) -> String {
+    pub(crate) fn moved(self) -> Option<hgl_ai_kit::Time> {
+        match self {
+            Self::Move { moved, .. } => Some(moved),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn timed_bound(self) -> Option<(hgl_ai_kit::Time, u64)> {
+        self.moved().map(|moved| (moved, self.after()))
+    }
+
+    /// Keep the request identity of a gate bounded by known earlier events.
+    /// Evidence eligibility uses the sequence floor and each event's time.
+    pub(crate) fn request_after(self, originals: &[&Message]) -> u64 {
+        let Some(moved) = self.moved() else {
+            return self.after();
+        };
+        originals
+            .iter()
+            .filter(|m| {
+                m.accepted_at()
+                    .is_some_and(|at| at.timestamp() <= moved.timestamp())
+            })
+            .map(|m| m.place.seq)
+            .max()
+            .unwrap_or(0)
+            .max(self.after())
+    }
+
+    fn reason(self, event: &Message) -> String {
+        if let Some(moved) = self.moved()
+            && event.place.seq > self.after()
+        {
+            return if event.accepted_at().is_none() {
+                "hub storage time unavailable for the current branch visit".into()
+            } else {
+                format!("from before the branch's present visit (receiver branch move at {moved})")
+            };
+        }
         let source = match self {
             Self::ForgePush(_) => "forge push",
-            Self::Move(_) => "receiver branch move",
+            Self::Move { .. } => "saved visit or forge push",
             Self::Receiver { first: true, .. } => {
                 "first receiver observation, no push bound to this visit"
             }
@@ -529,13 +566,13 @@ pub(crate) fn reviews<'a>(
     if !full_head(t.head) || !full_head(t.main) {
         return Err("invalid review target".into());
     }
-    let after = cutoff.after();
+    let current = |m: &Message| in_visit(m, cutoff.after(), cutoff.moved());
     let mut reviews = Reviews::default();
     let mut answers = BTreeMap::<u64, &Message>::new();
     let mut revoked_answers = BTreeSet::new();
     let mut without_checkout = HashSet::new();
     for &m in originals {
-        if m.place.seq > after
+        if current(m)
             && let Some(objection) = Objection::read(m, t)
         {
             reviews.objection = Some(objection);
@@ -594,7 +631,7 @@ pub(crate) fn reviews<'a>(
             }
         }
         // Deduplicate against earlier visits before discarding their credit.
-        let past = m.place.seq <= after;
+        let past = !current(m);
         if signoff && seat.as_ref().is_ok_and(|key| writers.seats.contains(key)) {
             continue;
         }
@@ -605,7 +642,7 @@ pub(crate) fn reviews<'a>(
                 let why = if revoked {
                     format!("revoked bridge identity {}", m.env.sender)
                 } else {
-                    cutoff.reason()
+                    cutoff.reason(m)
                 };
                 reviews.excluded.note(signoff, m.place.seq, seat, why);
             }

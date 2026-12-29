@@ -68,13 +68,12 @@ pub struct Asked {
 }
 
 impl Asked {
-    pub(crate) fn cutoff(asked: Option<&Self>, push: u64, originals: &[&Message]) -> VisitCutoff {
+    pub(crate) fn cutoff(asked: Option<&Self>, push: u64) -> VisitCutoff {
         VisitCutoff::for_visit(
             push,
             asked.map_or(0, |a| a.after),
             asked.is_some_and(|a| a.began == 0),
             asked.and_then(|a| a.moved),
-            originals,
         )
     }
 }
@@ -514,8 +513,7 @@ impl Gate<'_> {
         {
             st.take::<()>(1, Err(anyhow::anyhow!("landing settings changed")));
         }
-        let cutoff = Asked::cutoff(self.asked.ok(), seen.after, &originals);
-        let after = cutoff.after();
+        let cutoff = Asked::cutoff(self.asked.ok(), seen.after);
         let present = contract_read::Present::of(&seen, self.asked.ok());
         let read = risk::Read {
             events: self.events,
@@ -646,7 +644,7 @@ impl Gate<'_> {
         st.take(7, unfrozen);
         let gate = match stage {
             Stage::Single => {
-                self.passes(hub, remote, target, staged, &originals, after, &file)
+                self.passes(hub, remote, target, staged, &originals, cutoff, &file)
                     .await
             }
             Stage::Member { .. } => match train {
@@ -944,7 +942,7 @@ impl Gate<'_> {
         target: Target<'_>,
         staged: &Staged,
         originals: &[&Message],
-        after: u64,
+        cutoff: VisitCutoff,
         file: &Value,
     ) -> Result<(Vec<GateUnit>, Vec<DispatchPass>, Vec<Option<Base>>)> {
         let source = Source {
@@ -964,7 +962,7 @@ impl Gate<'_> {
                 .find(|e| e.place.seq == seq)
                 .context("missing gate event")?;
             ensure!(
-                current_visit(event, originals, after),
+                current_visit(event, originals, cutoff.after(), cutoff.moved()),
                 "gate work predates current PR visit"
             );
             Ok::<_, anyhow::Error>(event)
@@ -1049,13 +1047,20 @@ async fn read_needed(
 
 /// Restatements have their own build/run IDs. Re-enveloping a previous
 /// statement cannot renew it for the returning head.
-pub(crate) fn current_visit(event: &Message, originals: &[&Message], after: u64) -> bool {
-    event.place.seq > after
+pub(crate) fn current_visit(
+    event: &Message,
+    originals: &[&Message],
+    after: u64,
+    moved: Option<hgl_ai_kit::Time>,
+) -> bool {
+    let current = |m| crate::evidence::in_visit(m, after, moved);
+    current(event)
         && !originals
             .iter()
-            .take_while(|m| m.place.seq <= after)
+            .take_while(|m| m.place.seq < event.place.seq)
             .any(|m| {
-                m.env.sender == event.env.sender
+                !current(m)
+                    && m.env.sender == event.env.sender
                     && m.env.kind == event.env.kind
                     && m.body["id"] == event.body["id"]
             })

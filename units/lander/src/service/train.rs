@@ -132,6 +132,7 @@ impl Train {
             request: ask.request.clone(),
             visit,
             after: judged.after,
+            moved: judged.moved,
             staged,
             overlaps,
             targets,
