@@ -1651,9 +1651,16 @@ async fn only_the_local_tester_can_opt_in_to_a_file() {
         assert!(v.get("path").is_none());
         assert_eq!(v["data"], STANDARD.encode("report"));
     }
-    std::fs::write(&file, vec![1; 600_000]).unwrap();
-    for (large, size) in [(false, 64 << 10), (true, 512 << 10)] {
+    std::fs::write(&file, vec![1; 800_000]).unwrap();
+    for (large, bytes, size) in [
+        (false, json!("0-999999"), 64 << 10),
+        (true, json!(null), 64 << 10),
+        (true, json!("0-524288"), 512 << 10),
+        (true, json!("0-999999"), 756 << 10),
+        (true, json!("774144-999999"), 800_000 - (756 << 10)),
+    ] {
         ask.body["large"] = large.into();
+        ask.body["bytes"] = bytes;
         let data = read(&ask).await;
         assert_eq!(
             STANDARD

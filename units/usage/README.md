@@ -224,6 +224,12 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   256-entry root summaries `doc.usage.record-model.<account>.<model>` /
   `doc.usage.record-host.<host>`) so duplicates, out-of-order deliveries, concurrent
   writers and restarts converge to the exact same totals and outlive evicted timelines.
+  An overflow page belongs to one leaf and the revision that it was written over. Each
+  publication of the leaf, and each replay on it, deletes the pages that the live
+  snapshot has superseded; a reader that misses one reads the newer snapshot. A leaf is
+  marked `paged` before its first page is written and stays so, so that this holds also
+  once it fits its document again. Pages named before this rule (`record-leaf-page.<id>`)
+  can be shared between leaves and stay.
   When `by` grows past the KV value budget, the public document keeps the newest
   completed task rows while preserving exact all-time `cost`, `findings` and `failures`.
 - Worker runs use the binding's host, login account and model from `evt.bridge.seat`

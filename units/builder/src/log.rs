@@ -399,7 +399,8 @@ pub fn artifact(
     let meta = file.metadata()?;
     anyhow::ensure!(meta.is_file(), "not a file");
     let mode = meta.mode() & 0o777;
-    let limit = if large { 512 << 10 } else { MAX };
+    // At 756 KiB, base64 leaves 16 KiB in a 1 MiB message for the envelope and reply fields.
+    let limit = if large { 756 << 10 } else { MAX };
     // Clamping to an empty file would turn every offset into zero.
     if local
         && let Some(bytes) = bytes

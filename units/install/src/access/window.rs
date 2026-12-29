@@ -64,7 +64,7 @@ pub struct Mark {
     pub at: String,
     /// The repository's receiver that it was made for.
     pub receiver: String,
-    /// It came with a landing (v1, or v2 or v4 for a train). Else it moved alone, as a fence.
+    /// It came with a landing. Else it moved alone, as a fence.
     pub lands: bool,
 }
 
@@ -480,6 +480,9 @@ mod tests {
         let fence = seen.mark.unwrap();
         assert_eq!((fence.at, fence.lands), (sha('e'), false));
         assert_eq!(fence.receiver, "d".repeat(32));
+        // JSON constants compare numbers by value, as in the kit.
+        forge.mark.borrow_mut()["v"] = json!(1.0);
+        assert!(!step(&forge, &r).unwrap().mark.unwrap().lands);
         forge.mark.borrow_mut()["land"] = json!({
             "pr": 1, "base": sha('a'), "head": sha('b'), "visit": "f".repeat(64),
             "by": "override",
@@ -493,12 +496,18 @@ mod tests {
         let mark = step(&forge, &r).unwrap().mark.unwrap();
         assert!(mark.lands);
         assert_eq!(mark.receiver, train["receiver"].as_str().unwrap());
+        forge.mark.borrow_mut()["v"] = json!(2.0);
+        let mark = step(&forge, &r).unwrap().mark.unwrap();
+        assert!(mark.lands);
+        assert_eq!(mark.receiver, "454349e422f05297191ead13e21d3db5");
         // One that says nothing is not taken for a fence.
         let mut later = train.clone();
         later["v"] = 3.into();
+        let mut float = train.clone();
+        float["v"] = json!(3.0);
         let mut empty = train;
         empty.as_object_mut().unwrap().remove("land");
-        for unknown in [later, empty, json!({"v": 2, "nonce": "n"})] {
+        for unknown in [later, float, empty, json!({"v": 2, "nonce": "n"})] {
             forge.mark.replace(unknown);
             assert!(step(&forge, &r).unwrap_err().contains("states no attempt"));
         }

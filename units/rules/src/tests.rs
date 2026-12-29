@@ -84,6 +84,70 @@ fn fleet() -> Value {
 }
 
 #[tokio::test]
+async fn roles_figures_are_edited_per_host() {
+    let (_, ctx) = fixture();
+    ctx.hub.doc_create(RULES, json!({})).await.unwrap();
+    let jobs = "roles.cargo_build_jobs.linux192";
+    for (id, key, count) in [
+        ("jobs", jobs, 2),
+        ("threads", "roles.rust_test_threads.linux192", 7),
+        ("other-jobs", "roles.cargo_build_jobs.mac192", 1),
+    ] {
+        ok(&ctx, &set(id, key, json!(count))).await;
+    }
+    let mut expected = json!({"roles":{
+        "cargo_build_jobs":{"linux192":2,"mac192":1},
+        "rust_test_threads":{"linux192":7},
+    }});
+    assert_eq!(current(&ctx).await, expected);
+
+    ok(&ctx, &set("max-jobs", jobs, json!(256))).await;
+    expected["roles"]["cargo_build_jobs"]["linux192"] = json!(256);
+    assert_eq!(current(&ctx).await, expected);
+
+    ok(&ctx, &set("clear-jobs", jobs, Value::Null)).await;
+    expected["roles"]["cargo_build_jobs"] = json!({"mac192":1});
+    assert_eq!(current(&ctx).await, expected);
+
+    for figure in ["cargo_build_jobs", "rust_test_threads"] {
+        for (i, (host, value)) in [
+            ("linux192", json!(0)),
+            ("linux192", json!(257)),
+            ("linux192", json!(1.5)),
+            ("bad_host", json!(2)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = format!("roles.{figure}.{host}");
+            refuse(
+                &ctx,
+                &set(&format!("{figure}-{i}-entry"), &key, value.clone()),
+            )
+            .await;
+            let whole = json!({(figure):{(host):value}});
+            refuse(&ctx, &set(&format!("{figure}-{i}-section"), "roles", whole)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stored_bad_roles_host_can_be_removed_and_blocks_no_other_edit() {
+    let (_, ctx) = fixture();
+    let stored = json!({"roles":{"cargo_build_jobs":{"bad_host":2,"host-a":3}}});
+    ctx.hub.doc_create(RULES, stored.clone()).await.unwrap();
+
+    let kept = ok(&ctx, &set("other", "tasks_in_hand", json!(2))).await;
+    assert_eq!(current(&ctx).await["roles"], stored["roles"]);
+    let key = "roles.cargo_build_jobs.bad_host";
+    refuse(&ctx, &set("change", key, json!(4))).await;
+    ok(&ctx, &set("clear", key, Value::Null)).await;
+    let expected = json!({"cargo_build_jobs":{"host-a":3}});
+    assert_eq!(current(&ctx).await["roles"], expected);
+    refuse(&ctx, &revert("restore", &kept["revision"])).await;
+}
+
+#[tokio::test]
 async fn restart_between_each_durable_write() {
     for (point, after) in [
         (RULES.to_string(), 0),
