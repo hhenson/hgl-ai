@@ -1214,21 +1214,31 @@ mod execution {
         let (memory, _) = fleet();
         let (site, old, release) = packing(&memory, repo.path(), &version).await;
         let h = site.h.as_ref();
-        // From this write on it has read the history of the builds (hgl-ai#6098).
-        let takes_tree = |r: &Value| r["taking_tree"] == true;
-        let held = submit_and_hold(&memory, &site, release, takes_tree).await;
-        let second = replace_first(h, &old).await;
-        // It then reads the records once to refresh them, and once to choose its packages.
-        // The hub holds that answer, which says that the new build is queued.
-        let read = format!("get:{}", key(SECOND));
-        let (refreshes, chooses) = (memory.gate(&read), memory.gate(&read));
-        held.open();
-        refreshes.reached().await;
-        refreshes.open();
-        chooses.reached().await;
-        pass_second(&site, second).await;
-        chooses.open();
-        site.worker.drained().await;
+        let scenario = async {
+            // At this write the release has already read its initial history (hgl-ai#6098).
+            let takes_tree = |r: &Value| r["taking_tree"] == true;
+            let held = submit_and_hold(&memory, &site, release, takes_tree).await;
+            let second = replace_first(h, &old).await;
+            let read = format!("newest:{PREFIX}");
+            let refreshes = memory.gate(&read);
+            let chooses = memory.gate(&read);
+            let checks_missing = memory.gate(&read);
+            held.open();
+            refreshes.reached().await;
+            refreshes.open();
+            chooses.reached().await;
+            chooses.open();
+            // These gates stop before reading. Let package choice see the queued build,
+            // then pass it before the missing-input handler reads history again.
+            checks_missing.reached().await;
+            pass_second(&site, second).await;
+            checks_missing.open();
+            site.worker.drained().await;
+        };
+        // test-sleeps: exception: hang guard around the release's history gates and completion
+        tokio::time::timeout(std::time::Duration::from_secs(60), scenario)
+            .await
+            .expect("release stalled while choosing or packing its replacement");
         packed_after_all(&memory, h, SECOND).await;
     }
 
