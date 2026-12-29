@@ -48,9 +48,11 @@ fn dispatch(single: bool) -> Result<Kept> {
             request: ask.request.clone(),
             visit: m.visit.clone(),
             after: 10,
+            moved: None,
             staged: staged.clone(),
             overlaps: vec![],
             targets: vec![target.clone()],
+            recipe_wait: None,
         });
         prefix.push(Reviewed {
             ask,
@@ -302,6 +304,8 @@ async fn a_job_belongs_to_its_pair_even_when_two_units_have_the_same_platform() 
         change: None,
         originals: &[],
         after: gate.after(),
+        visit: None,
+        moved: None,
         asked,
         past: None,
         recorded: None,
@@ -458,6 +462,110 @@ fn each_member_takes_its_own_share_of_one_proof_and_the_mark_takes_it_all() -> R
     work.passes.pop();
     assert!(work.of(&second).is_err());
     assert!(work.proofs().is_err());
+    Ok(())
+}
+
+#[test]
+fn singleton_refusals_charge_the_waiting_queue_across_replay() -> Result<()> {
+    let enqueue = |kept: &mut Kept, pr: u64| -> Result<()> {
+        let mut req: Value = serde_json::from_str(include_str!(
+            "../../../../../contracts/lander/req.lander.land.v1.examples/ok/coordinator-task.json"
+        ))?;
+        req["env"]["id"] = json!(format!("ask-{pr}"));
+        req["env"]["about"]["pr"] = json!(pr);
+        req["env"]["about"]["head"] = json!(format!("{pr:040x}"));
+        let msg = Message::decode(&serde_json::to_vec(&req)?, Place::new("REQ", pr))
+            .map_err(anyhow::Error::msg)?;
+        kept.queue.apply(&msg, Time::UNIX_EPOCH)?;
+        Ok(())
+    };
+    for replay in [false, true] {
+        let mut kept = dispatch(true)?;
+        kept.queue
+            .settle(&kept.attempt.take().unwrap().ask, false)?;
+        let mut gate = kept.train_gate.take().unwrap();
+        gate.members[0].targets[0].platforms = vec!["linux-x86_64".into()];
+        enqueue(&mut kept, 13)?;
+        enqueue(&mut kept, 14)?;
+        for (index, expected) in [(0, (0, false)), (1, (0, true)), (2, (1, true))] {
+            let ask = kept.queue.asks()[0].clone();
+            let member = &mut gate.members[0];
+            member.request = ask.request.clone();
+            member.staged.pr = ask.pr;
+            member.staged.head = ask.head.clone();
+            member.staged.merge = format!("{:040x}", ask.pr + 100);
+            kept.train = gate.members.clone();
+            if index == 1 {
+                // A real arrival, unlike the queued third member, gets a free gate.
+                let mut joined = kept.clone();
+                enqueue(&mut joined, 15)?;
+                let mut fresh = gate.clone();
+                fresh.members[0].request = "ask-15".into();
+                joined.replace_gate(Some(fresh));
+                assert_eq!(joined.spent(), (0, false));
+                // Dropping the waiting member also frees the next gate.
+                let mut dropped = kept.clone();
+                dropped.queue.refuse(&kept.queue.asks()[1])?;
+                dropped.replace_gate(Some(gate.clone()));
+                assert_eq!(dropped.spent(), (0, false));
+            }
+            kept.replace_gate(Some(gate.clone()));
+            assert_eq!(kept.spent(), expected);
+            let mut owner = ask.clone();
+            owner.request = gate.request()?;
+            owner.head = gate.tip().merge.clone();
+            let draft = crate::plan::builder_request(
+                &owner,
+                (gate.after(), None),
+                &gate.tip().main,
+                "alpha",
+                "linux-x86_64",
+                "",
+                true,
+            )?;
+            let cost = Cost::of(&kept.train_jobs, &kept.train_answers, expected.1);
+            let more = cost.more(std::slice::from_ref(&draft));
+            if expected.0 + more > 1 {
+                assert_eq!(ask.pr, 14);
+                assert!(kept.train_jobs.is_empty());
+                let mut moved = gate.clone();
+                moved.members[0].staged.main = "7".repeat(40);
+                kept.replace_gate(Some(moved));
+                assert_eq!(kept.spent(), (0, false));
+                continue;
+            }
+            assert!(index < 2);
+            let id = draft.id.unwrap();
+            kept.train_jobs.insert(
+                id.clone(),
+                TrainJob {
+                    unit: Some("alpha".into()),
+                    platform: "linux-x86_64".into(),
+                    build: draft.body["id"].as_str().unwrap().into(),
+                    until: Time::UNIX_EPOCH,
+                },
+            );
+            kept.train_answers
+                .insert(id, (owner.request, Told::Accepted));
+            if replay {
+                kept = Journal::restore("demo", &kept.value()?)?;
+            }
+            kept.refusal = Some(Refusal {
+                ask: ask.clone(),
+                body: json!({"failure":"build_failed"}),
+                aside: None,
+            });
+            kept.narrow(&gate, gate.clone());
+            if replay {
+                kept = Journal::restore("demo", &kept.value()?)?;
+            }
+            kept.queue.refuse(&ask)?;
+            kept.refusal = None;
+            if replay {
+                kept = Journal::restore("demo", &kept.value()?)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -618,5 +726,30 @@ async fn an_earlier_decision_does_not_replace_a_later_one() -> Result<()> {
         let doc = hub.doc_get(&write.key).await?.context("no row")?;
         assert_eq!(doc.value, kept.row);
     }
+    Ok(())
+}
+
+#[test]
+fn admission_and_release_each_invalidate_the_previous_drop() -> Result<()> {
+    let mut waiting = dispatch(false)?;
+    let gate = waiting.train_gate.take();
+    let record = waiting.attempt.take().unwrap();
+    waiting.queue.settle(&record.ask, false)?;
+    let item = |k: &Kept| {
+        let a = &k.queue.asks()[0];
+        json!({"repo":a.repo,"pr":a.pr,"head":a.head,"id":a.request,"at":a.revision})
+    };
+    let mut admitted = waiting.clone();
+    admitted.replace_gate(gate);
+    admitted.revise_members(&waiting)?;
+    assert!(admitted.queue.withdraw(&item(&waiting)).is_err());
+    let mut released = admitted.clone();
+    released.replace_gate(None);
+    released.revise_members(&admitted)?;
+    assert!(released.queue.withdraw(&item(&admitted)).is_err());
+    assert_eq!(
+        released.queue.asks()[0].revision,
+        waiting.queue.asks()[0].revision + 2
+    );
     Ok(())
 }

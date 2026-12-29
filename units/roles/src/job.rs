@@ -99,6 +99,8 @@ pub struct Job {
     /// The turn makes the Ready at its head, and nothing else (hgl-ai#4378).
     #[serde(rename = "override")]
     pub ready: Option<Override>,
+    /// The bridge-selected Ready rule at the start of this turn.
+    pub flow: Option<Value>,
     pub thread: Option<Value>,
     pub history: Option<Vec<Value>>,
     pub handoff: Option<Value>,
@@ -165,6 +167,16 @@ pub fn check_handoff(h: &Value) -> Result<()> {
         "bad handoff record"
     );
     Ok(())
+}
+
+/// Whether `row` is a row of the rules' `flow`, as `evt.roles.ready.v1` has it in `rule`.
+fn flow(row: &Value) -> bool {
+    let text = |v: &Value, pattern: &str| v.as_str().is_some_and(|s| matches(s, pattern));
+    text(&row["id"], r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+        && row["rev"].is_u64()
+        && row["needs"]
+            .as_array()
+            .is_some_and(|all| all.iter().all(|n| text(n, r"^[a-z][a-z0-9-]{0,63}$")))
 }
 
 impl Job {
@@ -250,6 +262,8 @@ impl Job {
                 .is_none_or(|l| l.as_u64().is_some_and(|n| n > 0)),
             "invalid life"
         );
+        // Only checked: a Ready still waits for its own tests, whatever the row leaves out.
+        ensure!(v.get("flow").is_none_or(flow), "invalid flow");
         if let Some(o) = &j.ready {
             ensure!(
                 j.role == "implementor" && j.notes.is_none() && j.owed.is_none(),
@@ -661,6 +675,15 @@ impl Job {
                 && i.note["body"].get("sendback_class").is_none()
         })
     }
+    pub fn ready_on_push(&self) -> bool {
+        self.role == "implementor"
+            && self.flow.as_ref().is_some_and(|rule| {
+                rule["needs"]
+                    .as_array()
+                    .is_some_and(|needs| !needs.iter().any(|need| need == "tested-alone"))
+            })
+    }
+
     /// The matched release pass of a Ready build.
     pub fn pass(&self) -> Option<&Value> {
         self.items()
@@ -695,8 +718,11 @@ impl Job {
     pub fn stale_conflict(&self, head: &str) -> Option<String> {
         let env = &self.sent_back()?.note["env"];
         let about = &env["about"];
-        if env["sender"] != "coordinator" {
-            return Some("the conflict that was sent back is not from the coordinator".into());
+        let sender = env["sender"].as_str().unwrap_or_default();
+        if sender != "coordinator" && !matches(sender, r"^bridge\.[a-z0-9][a-z0-9-]{0,31}$") {
+            return Some(
+                "the conflict that was sent back is not from the coordinator or a bridge".into(),
+            );
         }
         if about["repo"] != self.repo() || about["issue"] != self.issue() {
             return Some("the conflict that was sent back does not name this task".into());
@@ -779,7 +805,7 @@ pub fn contract(path: &str) -> Value {
 
 #[cfg(test)]
 pub fn example(name: &str) -> Value {
-    contract(&format!("roles/cmd.roles.turn.v2.examples/ok/{name}.json"))["request"].take()
+    contract(&format!("roles/cmd.roles.turn.v3.examples/ok/{name}.json"))["request"].take()
 }
 
 #[cfg(test)]
@@ -899,7 +925,7 @@ mod tests {
     }
 
     #[test]
-    fn a_conflict_is_the_coordinators_and_of_this_task_at_the_head() {
+    fn only_the_coordinator_or_a_bridge_can_send_a_conflict_at_this_head() {
         let mut v = example("assign");
         v["notes"][0]["note"] = contract("roles/note.sendback.v1.examples/ok/conflict.json");
         let about = v["notes"][0]["note"]["env"]["about"].clone();
@@ -909,10 +935,13 @@ mod tests {
         v["target"]["issue"] = about["issue"].clone();
         let head = about["head"].as_str().unwrap();
         let stale = |v: &Value, head: &str| Job::parse(v).unwrap().stale_conflict(head);
-        assert_eq!(stale(&v, head), None);
-        let moved = "b".repeat(40);
-        let why = stale(&v, &moved).unwrap();
-        assert!(why.contains(head) && why.contains(&moved), "{why}");
+        for sender in ["coordinator", "bridge.host-a"] {
+            v["notes"][0]["note"]["env"]["sender"] = json!(sender);
+            assert_eq!(stale(&v, head), None);
+            let moved = "b".repeat(40);
+            let why = stale(&v, &moved).unwrap();
+            assert!(why.contains(head) && why.contains(&moved), "{why}");
+        }
         for (path, part) in [
             ("/sender", "not from the coordinator"),
             ("/about/repo", "does not name this task"),
@@ -924,7 +953,7 @@ mod tests {
             let (parent, key) = path.rsplit_once('/').unwrap();
             let of = env.pointer_mut(parent).unwrap().as_object_mut().unwrap();
             if key == "sender" {
-                of.insert(key.into(), json!("bridge.host-a"));
+                of.insert(key.into(), json!("bridge.host-a.extra"));
             } else {
                 of.remove(key);
             }

@@ -802,15 +802,27 @@ impl Local {
             Some(CargoPaths::Task { home }) => grant(home, true)?,
             None => {}
         }
+        self.grant_sdks(|path| grant(path, false))?;
+        Ok(())
+    }
+
+    // Return the same inventory that selected the grants. The parent
+    // directory can contain incomplete installations and private locks.
+    fn grant_sdks(
+        &self,
+        mut grant: impl FnMut(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<Option<BTreeMap<String, String>>> {
+        let mut commits = None;
         if let Some(cache) = hgraph_sdk::Cache::configured(self)
             && let Some(inventory) = cache.inventory()
         {
             if !inventory.is_empty() || cache.deps_ready() {
-                grant(&cache.deps, false)?;
+                grant(&cache.deps)?;
             }
             for tag in inventory.keys() {
-                grant(&cache.sdk(tag), false)?;
+                grant(&cache.sdk(tag))?;
             }
+            commits = Some(inventory);
         }
         for sdk in self
             .sdk
@@ -822,10 +834,10 @@ impl Local {
             .filter_map(|k| self.sdk(k))
         {
             if Path::new(&sdk).try_exists()? {
-                grant(Path::new(&sdk), false)?;
+                grant(Path::new(&sdk))?;
             }
         }
-        Ok(())
+        Ok(commits)
     }
 
     fn cargo_cache_dir(&self) -> PathBuf {
@@ -1167,6 +1179,26 @@ fn step_environment(
     nonce: Option<&str>,
     apple: Option<&crate::cache::apple::Tools>,
 ) -> std::io::Result<()> {
+    shell_environment(
+        cmd,
+        &step.script,
+        &step.env,
+        paths,
+        nonce,
+        apple,
+        task_environment(step),
+    )
+}
+
+pub(super) fn shell_environment(
+    cmd: &mut Command,
+    script: &str,
+    env: &[(String, String)],
+    paths: &[(std::ffi::OsString, std::ffi::OsString)],
+    nonce: Option<&str>,
+    apple: Option<&crate::cache::apple::Tools>,
+    task: Vec<(String, String)>,
+) -> std::io::Result<()> {
     cmd.arg("-i");
     // The recorded command's nonce reaches the step's processes (BUILD-19).
     if let Some(nonce) = nonce {
@@ -1192,7 +1224,7 @@ fn step_environment(
     // The account's file is in its home, which a step cannot read, and Git stops at
     // one it cannot read. It can also hold credentials. A recipe can name its own.
     cmd.arg(NO_GIT_CONFIG);
-    for (key, value) in &step.env {
+    for (key, value) in env {
         if key.is_empty() || key.starts_with('-') || key.contains('=') {
             return Err(std::io::Error::other("invalid recipe environment name"));
         }
@@ -1205,10 +1237,10 @@ fn step_environment(
         cmd.arg(pair);
     }
     // Task paths were selected by the supervisor and are shared across step modes.
-    for (key, value) in task_environment(step) {
+    for (key, value) in task {
         cmd.arg(format!("{key}={value}"));
     }
-    cmd.args(["/bin/sh", "-c", &step.script]);
+    cmd.args(["/bin/sh", "-c", script]);
     Ok(())
 }
 
@@ -1692,6 +1724,26 @@ impl Executor for Local {
         self.sdk.keys().cloned().collect()
     }
 
+    fn resource_sdks(&self) -> std::io::Result<super::ResourceSdks> {
+        let prefixes = self
+            .sdk_names()
+            .into_iter()
+            .filter_map(|name| self.sdk(&name).map(|path| (name, path)))
+            .collect();
+        let mut readable = Vec::new();
+        let commits = self.grant_sdks(|path| {
+            readable.push(path.canonicalize()?);
+            Ok(())
+        })?;
+        readable.sort();
+        readable.dedup();
+        Ok(super::ResourceSdks {
+            prefixes,
+            commits,
+            readable,
+        })
+    }
+
     fn hgraph_sdks(&self) -> Option<super::HgraphInventory> {
         hgraph_sdk::Cache::configured(self)?.inspect()
     }
@@ -1755,6 +1807,18 @@ impl Executor for Local {
         })
         .map(Out::from)
         .map_err(|e| HostError::Failed(e.to_string()))
+    }
+
+    fn conflict_paths(
+        &self,
+        src: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Out, HostError> {
+        self.proof_tree(Path::new(src), repo, &super::conflict_args(base, head))
+            .map(Out::from)
+            .map_err(|e| HostError::Failed(e.to_string()))
     }
 
     fn fetch_main(&self, src: &str, repo: &str, cancel: &Cancel) -> Result<(), HostError> {

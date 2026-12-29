@@ -1045,6 +1045,7 @@ async fn way_out(
                 }
             }));
         }
+        "pass" | "fail" | "not-run" if windows_owner => "ask for a new build".into(),
         // The same ask is at fault again.
         "not-run" if row["not_run_cause"] == "invalid-request" => return Ok(None),
         "not-run" => {
@@ -2921,7 +2922,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn status_directs_active_windows_builds_to_their_owner() {
+    async fn status_offers_guidance_for_windows_builds() {
         let (hub, _) = windows_fleet().await;
         sign(&hub, "host-b").await;
         let unix = hub.connect("builder.host-a");
@@ -2935,18 +2936,22 @@ mod tests {
         let windows = hub.connect("builder.host-b");
         let op = hub.connect("operator");
         let name = format!("doc.builder.build.{WINDOWS_BUILD}");
-        for status in ["queued", "running"] {
+        for (status, guidance) in [
+            ("queued", "contact the Windows builder on host-b"),
+            ("running", "contact the Windows builder on host-b"),
+            ("pass", "ask for a new build"),
+            ("fail", "ask for a new build"),
+            ("not-run", "ask for a new build"),
+        ] {
             let row =
                 json!({"id":WINDOWS_BUILD,"host":"host-b","platform":"windows","status":status});
             crate::service::replace(&windows, &name, row).await.unwrap();
             let shown = client(&op, "status", &[WINDOWS_BUILD.into()], None)
                 .await
                 .unwrap();
-            let guidance = "contact the Windows builder on host-b";
-            assert_eq!(shown.value["way_out"], guidance);
+            assert_eq!(shown.value["way_out"], guidance, "{status}");
             assert!(shown.value.get("way_out_if_builder_gone").is_none());
-            assert!(shown.text.contains(guidance));
-            assert!(!shown.text.contains("override"));
+            assert!(shown.text.contains(&format!("way_out:  {guidance}\n")));
         }
     }
 

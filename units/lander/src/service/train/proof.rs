@@ -57,7 +57,7 @@ impl Tip {
     /// that was not run is asked for once more after `again`, each time.
     pub(super) async fn prove(
         self,
-        hub: &dyn Hub,
+        (hub, work): (&dyn Hub, &cancel::Work),
         gate: &TrainGate,
         planned: &[(u64, Draft)],
         (jobs, asked): (&TrainJobs, &plan::Asked),
@@ -89,6 +89,29 @@ impl Tip {
             true => None,
             false => Some(plan::recorded_for(hub, &ask).await?),
         };
+        // Only a not-run can have a coordinator repeat. Its ID need not share
+        // the gate timestamp. Read the cancellation view once across all pairs.
+        let mut retries = BTreeMap::<String, Vec<String>>::new();
+        let missed = originals.iter().any(|m| {
+            m.env.kind == "evt.builder.not_run"
+                && jobs.values().any(|job| m.body["id"] == job.build)
+        });
+        if missed {
+            for (key, doc) in work.builds(hub).await?.iter() {
+                let b = &doc.value;
+                if let Some(request) = cancel::train_retry(b, &ask.repo, gate, jobs) {
+                    let id = b["id"].as_str().context("missing train retry ID")?;
+                    ensure!(
+                        key.strip_prefix("doc.builder.build.") == Some(id),
+                        "wrong train retry ID"
+                    );
+                    retries
+                        .entry(request.to_owned())
+                        .or_default()
+                        .push(id.to_owned());
+                }
+            }
+        }
         // Its only unit needs no name.
         let named = |unit: &str| {
             if units {
@@ -116,6 +139,8 @@ impl Tip {
                 change: own.map(|(change, _)| change),
                 originals,
                 after,
+                visit: None,
+                moved: gate.moved(),
                 asked,
                 past: None,
                 recorded: recorded.as_ref(),
@@ -133,7 +158,11 @@ impl Tip {
             if let Some((id, why)) = refusals.last_key_value() {
                 refused.get_or_insert(format!("{name}: {id}: {why}"));
             }
-            let train = Some(plan::OfTrain { again, units });
+            let train = Some(plan::OfTrain {
+                again,
+                units,
+                retries: &retries,
+            });
             match pair.pending(hub, platform, &refusals, train).await {
                 Ok(State::Open(draft) | State::Unheard(draft)) => waits.requests.push(*draft),
                 Ok(State::Held(why)) => {

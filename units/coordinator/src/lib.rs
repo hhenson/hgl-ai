@@ -35,6 +35,7 @@ pub mod triage;
 mod tuning;
 mod unrun;
 mod wake;
+mod watcher;
 pub mod why;
 mod worker;
 mod writers;

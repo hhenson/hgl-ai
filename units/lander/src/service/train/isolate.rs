@@ -72,8 +72,8 @@ impl Lander {
         let first = candidates.first().context("empty train")?.ask;
         let repo = &first.repo;
         let enabled = || {
-            if train.live {
-                self.check_train_figures(s, repo)
+            if let Some(batch) = train.live {
+                self.check_train_figures(s, repo, batch)
             } else {
                 Ok(())
             }
@@ -92,13 +92,22 @@ impl Lander {
                 journal.train_answers().clone(),
             )
         };
+        let h = self.hub.as_ref();
         for failure in &failures {
-            ensure!(
-                jobs.get(&failure.request).is_some_and(
-                    |job| job.build == failure.build && job.platform == failure.platform
-                ),
-                "failure does not belong to a saved train request"
-            );
+            let job = jobs
+                .get(&failure.request)
+                .filter(|job| job.target() == (failure.unit(), &failure.platform))
+                .context("failure does not belong to a saved train request")?;
+            if job.build != failure.build {
+                let key = format!("doc.builder.build.{}", failure.build);
+                let doc = h.doc_get(&key).await?.context("missing train retry")?;
+                ensure!(
+                    doc.value["id"] == failure.build
+                        && cancel::train_retry(&doc.value, repo, gate, &jobs)
+                            == Some(&failure.request),
+                    "failure does not belong to an automatic train retry"
+                );
+            }
         }
         let reason = failures
             .first()
@@ -107,7 +116,6 @@ impl Lander {
         let stop = reason
             .as_deref()
             .map(|why| (why, seconds(s.figures.ask_seconds)));
-        let h = self.hub.as_ref();
         enabled()?;
         let settled = self
             .cancellations
@@ -195,12 +203,27 @@ impl Lander {
             Some(previous) => previous.current(h).await?,
             None => true,
         };
-        if !previous_current || !search.current(h).await? {
+        let restart = !previous_current || !search.current(h).await?;
+        let through = if restart {
+            through
+        } else {
+            self.train_tail(candidates, through).await?.0
+        };
+        // Read the limit after the event tail, just before the journal write.
+        // A restart or a new probe gets a fresh gate ID. A final refusal
+        // can still retire the failed member while new gates are held.
+        if train.live.is_some() && (restart || search.good + 1 != search.bad) {
+            let batch = Batch::read(h, repo, self.settings.current().figures.batch).await;
+            if batch.limit() == 0 {
+                train.isolating = Some(batch.held().into());
+                return Ok(false);
+            }
+        }
+        if restart {
             enabled()?;
             journal.restart_train(gate).await?;
             return Ok(true);
         }
-        let through = self.train_tail(candidates, through).await?;
         let decision = if search.good + 1 == search.bad {
             let Candidate { ask, answered, .. } = &candidates[search.good];
             let why = blame(h, gate, &search).await?;

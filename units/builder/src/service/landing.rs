@@ -261,6 +261,11 @@ fn warn_left(place: &str, why: &str) {
         `hgl-ai build override tree-remove {place} --reason TEXT`");
 }
 
+enum Cleanup {
+    Waiting,
+    Settled,
+}
+
 /// Whether the cleanup by `row` is over, or waits for the operator.
 fn settled(row: &Value) -> bool {
     row["done"] == true || row["waiting_for_salvage"] == true || row["left"].is_string()
@@ -1423,8 +1428,11 @@ impl Worker {
             }
             return Ok(of_end(row.value["ended_seq"].as_u64().unwrap_or(0)));
         };
-        if end.ends_stamped(r) == Some(true) {
-            return Ok(true);
+        match end.ends_stamped(r) {
+            Some(true) => return Ok(true),
+            // Without an explicit life the admission stamp alone dates the request.
+            Some(false) if life(r).is_none() => return Ok(false),
+            _ => {}
         }
         Ok(of_end(end.seq) && evt_made(h).await? == end.evt)
     }
@@ -1469,7 +1477,19 @@ impl Worker {
         if self.slots.awaits_list() {
             return;
         }
-        if let Err(error) = self.try_remove(h, name).await {
+        // Callers hold cleanup. Even the first read can fail, so use the key to identify
+        // the checkout. Keep it out of the queue until no automatic removal is owed.
+        let result = self.try_remove(h, name).await;
+        let task = name
+            .strip_prefix(&prefix(h))
+            .and_then(|s| s.rsplit_once('.'));
+        if let Some((repo, number)) = task
+            && let Ok(issue) = number.parse()
+        {
+            let pending = !matches!(result, Ok(Cleanup::Settled));
+            self.slots.retiring(repo, issue, pending);
+        }
+        if let Err(error) = result {
             tracing::warn!(%name,%error,"task cleanup needs retry");
             self.retry_landing.notify_one();
         }
@@ -1499,6 +1519,8 @@ impl Worker {
             fields.insert("done".into(), true.into());
         }
         h.doc_update(&name, row.value, row.revision).await?;
+        // Tree has already removed the checkout, even if clearing outputs needs a retry.
+        self.slots.retiring(repo, issue, false);
         if known {
             self.try_remove(h, &name).await?;
         }
@@ -1506,25 +1528,25 @@ impl Worker {
     }
 
     /// Leave the place of the row to the operator.
-    async fn leave_place(&self, h: &dyn Hub, mut row: Doc, why: &str) -> Result<()> {
+    async fn leave_place(&self, h: &dyn Hub, mut row: Doc, why: &str) -> Result<Cleanup> {
         let (repo, issue) = (field(&row.value, "repo")?, &row.value["issue"]);
         warn_left(&format!("{}={repo}={issue}", self.lane.cfg.host), why);
         row.value["left"] = why.into();
         h.doc_update(&row.name, row.value, row.revision).await?;
-        Ok(())
+        Ok(Cleanup::Settled)
     }
 
     // Every caller holds cleanup, including delivery of either event.
-    async fn try_remove(&self, h: &dyn Hub, name: &str) -> Result<()> {
+    async fn try_remove(&self, h: &dyn Hub, name: &str) -> Result<Cleanup> {
         let Some(mut row) = h.doc_get(name).await? else {
-            return Ok(());
+            return Ok(Cleanup::Settled);
         };
         if settled(&row.value) {
-            return Ok(());
+            return Ok(Cleanup::Settled);
         }
         keep_date(&mut row);
         if row.value["ended"] != true {
-            return Ok(());
+            return Ok(Cleanup::Settled);
         }
         let issue = row.value["issue"].as_u64().context("missing issue")?;
         let end = Ending::of(&row.value);
@@ -1554,7 +1576,7 @@ impl Worker {
                 if h.read_at(&place).await?.is_none() {
                     return self.leave_place(h, row, LOST).await;
                 }
-                return Ok(());
+                return Ok(Cleanup::Waiting);
             };
             builds.extend(ids.into_iter().map(|id| (number, id)));
         }
@@ -1564,7 +1586,7 @@ impl Worker {
                 .await?
             else {
                 self.retry_landing.notify_one();
-                return Ok(());
+                return Ok(Cleanup::Waiting);
             };
             if h.host().is_some() {
                 let claim = h
@@ -1597,7 +1619,7 @@ impl Worker {
             {
                 // The result may be saved even if its wake never arrives.
                 self.retry_landing.notify_one();
-                return Ok(());
+                return Ok(Cleanup::Waiting);
             }
         }
         if salvaged {
@@ -1625,13 +1647,13 @@ impl Worker {
                         `hgl-ai build override tree-remove {place} --reason TEXT`, which saves the work");
                     row.value["waiting_for_salvage"] = true.into();
                     h.doc_update(name, row.value, row.revision).await?;
-                    return Ok(());
+                    return Ok(Cleanup::Settled);
                 }
                 Err(e) => return Err(e),
             }
         }
         row.value["done"] = true.into();
         h.doc_update(name, row.value, row.revision).await?;
-        Ok(())
+        Ok(Cleanup::Settled)
     }
 }

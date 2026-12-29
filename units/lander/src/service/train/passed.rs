@@ -88,6 +88,8 @@ impl Lander {
             change: None,
             originals: &originals,
             after: gate.after(),
+            visit: None,
+            moved: gate.moved(),
             asked: &lane.asked,
             past: None,
             recorded: None,
@@ -111,7 +113,7 @@ impl Lander {
             stack: true,
         };
         let mark = lane.mark.take().context("no stack mark")?;
-        let land = self.land_train(s, r, remote, mark, work, &candidates, false);
+        let land = self.land_train(s, r, remote, mark, work, &candidates, None);
         Box::pin(land).await?;
         Ok(true)
     }

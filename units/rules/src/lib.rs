@@ -2,6 +2,8 @@ pub mod command;
 pub mod dispatch_hold;
 mod edit;
 mod fleet;
+mod flow;
+mod glob;
 pub mod health;
 mod hold;
 mod redact;
@@ -124,6 +126,11 @@ pub async fn start(h: Arc<dyn Hub>) -> hub::Result<Running> {
     store::apply(h.as_ref(), store::Input::Initialize)
         .await
         .map_err(|e| hub::HubError::Invalid(e.to_string()))?;
+    if let Some(doc) = h.doc_get(RULES).await? {
+        for warning in flow::warnings(&doc.value["flow"]) {
+            tracing::warn!(version = env!("CARGO_PKG_VERSION"), %warning, "live flow rules");
+        }
+    }
     Service::new("rules", env!("CARGO_PKG_VERSION"), h)
         .consume(&["evt.scheduler.tick", "evt.bridge.account"])
         .start(Rules)

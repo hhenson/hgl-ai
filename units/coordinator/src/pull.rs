@@ -1066,6 +1066,11 @@ impl Pull {
         Ok(())
     }
 
+    /// The paths that it changes, if a whole comparison of its last push is known.
+    pub fn compared(&self) -> Option<&[String]> {
+        self.files.values().next_back().map(Vec::as_slice)
+    }
+
     pub fn paths(&self, current: &Current<'_>) -> Option<&[String]> {
         let (at, _) = current.comparison?;
         let files = self.files.get(&at.seq);

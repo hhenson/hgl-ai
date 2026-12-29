@@ -1,9 +1,66 @@
 # Lander
 
 The landing service of #2410. `hgl-ai-lander` runs it, `pending` lists
-the open asks and `override` sends an operator's request. A forge without the
-receiver of #2962 gets no gate and no push. What can stall, and the way past it, is
+the open asks and `override` sends an operator's request.
+`hgl-ai land status [REPO]` lists the running trains with their PRs and
+refused attempts. With `--json` (`cmd.lander.status.v1`) each row has
+`repo`, `members` in landing order and `refused_attempts`. Rows are sorted
+by repository. Individual gates have no row.
+
+A forge without the receiver of #2962 gets no gate and no push. What can stall, and the way past it, is
 [below](#ways-out). See the limits too before live use.
+
+## Plan for changes during a push (#6843)
+
+Use the union of member dependencies from the earliest place per subject
+(see `history::kinds`, `View::concerns` and `Decision::before`).
+
+* Ready, receipt and signoff events and bridge turns can change authorship,
+  independence or approval. Include blocked for an architect's bar, and
+  done, blocked and coordinator decisions for a designer's read.
+  A worker or topic turn belongs to its repository and task. Another task's
+  turn cannot write this task's history or retract its review. Compare all
+  names in envelope and body, including the seat, with every member's
+  repository, task and PR. Role or head alone cannot prove independence.
+* Forge PR events track visits and merges. Issues, comments and reviews
+  can invalidate risk, including linked issues outside the repository.
+  Builder built and not_run and tester verdict and not_run events can
+  change the proof by work ID, including reused originals. A different task
+  alone proves nothing for these dependencies.
+* Keep exact revisions for rules (including freezes), member risk and all
+  supporting build and test records. Bind the whole owner thread set as a
+  new thread can block a member. Bridge seat documents help prove past
+  gaps only. Keep the settings digest, Forge facts and source visits.
+
+The lander reads each EVT place again from the saved train decision through
+a fixed tail after rechecking every member. If there were turns, all must
+be understood and unrelated to every member. Only then does the final
+decision bind the turn subject through that common read. All other bounds
+stay at their original places. Save the exact train mark under the lease
+before pushing so recovery can compare it in full. A one-member v1 mark
+uses the same final read. A failed read or save stops the push.
+
+The receiver still refuses any later matching message under its locks,
+including a turn between that final read and the atomic push. To cover
+that interval, first version the mark contract (#6844), then deploy Forge
+readers and recovery (#6845) before enabling a new writer (#6850). Keep
+old marks strict.
+
+For the new mark, under the same source and database locks, make the last
+hub check before the atomic main and mark update against a fixed EVT tail.
+Read every sequence after the earliest EVT bound through that tail inclusive.
+Apply each subject's own lower bound. Validate stream identity and coverage
+after reading. Refuse gaps, unreadable messages, unknown versions of bound
+events, conflicting names or uncertain scope. Only pass a later bound event
+when its validated dependencies are disjoint from every member. Start with
+turns. Keep the strict check wherever the mark lacks enough information to
+prove disjointness. The tail is the EVT decision point. Later arrivals have
+the same race as today's final read.
+
+Script the receiver with 200 unrelated turns (both refs advance), a member
+reviewer's withdrawal among them, and an unreadable place (neither ref
+moves in either failure). Until rollout, shorten the retry after a refused
+push and report refusals on line 9 of each active train member.
 
 ## Service
 
@@ -775,6 +832,30 @@ Local quick checks and a train override accepting an external pass or
 waiver remain separate work. Never substitute
 individual `override merge` pushes for one verified train.
 
+Before asking the receiver about queued heads, the lander checks each against
+published `main`. If it cannot establish the base for one head, that ask
+waits on line 1 while independent asks can proceed. Incomplete merge
+history still holds the whole train. The lander states a separate refusal
+for each confirmed conflict and forms the train from the remaining asks
+in the same look. A pinned gate still gets
+its decision before the waiting group. A skipped visit stays unknown until
+a later look can ask about the open pull request.
+
+Within one workspace the lander keeps the fetched history and merge tree
+for an unchanged head and published base, and the staged commit for the
+same first parent. It checks the live refs again. It asks the receiver again
+before reading evidence for admission because the branch can leave and
+return to the same head, or the task or closing issues can change without
+a new commit. It reads current evidence and settings again for each decision.
+
+The health check `landing_to_gate` shows each repository's last interval
+in milliseconds from first observing a successful landing to sending the next
+gate request. Settlement retries count toward the wait. The sample uses
+the send time once the hub confirms dispatch, even if no builder replies.
+A hub error leaves the wait open. The check also shows the current wait,
+including time with an empty queue. A later landing starts a new interval. Samples start
+over when the service restarts.
+
 The dispatch journal records
 the first parent, visit and overlapping PRs for each member in `train`.
 Each look judges them again, then tries new asks in queue order.
@@ -793,8 +874,21 @@ For a single repository target the gate keeps the tip under
 `refs/landing/ahead/`. It checks that the comparison from published main
 covers every member path, then asks once per platform. Members that need
 different triggers (pull request or nightly) use separate gates. A change
-to `recipe.toml` or `tests.toml` lands alone. Later arrivals wait in the
-next train. The journal saves each request before sending and the reply
+to the root `recipe.toml` or `tests.toml` lands alone. The builder selects
+steps and triggers from the tip. An edit can change which checks cover
+the other members, and Forge requires a separate gate for each such edit,
+even for two edits in a row.
+
+When the first ready change needs that gate, the lander first tries to
+form a train of other ready changes on published main. Saved predecessors,
+stacked heads and shared paths keep dependent changes behind the edit.
+The edit goes first when fewer than `figures.recipe_min_others` can pass
+it or `figures.recipe_max_trains` trains have landed ahead of it. Line 5
+shows both limits and the count. The dispatch journal counts each landing
+once, including after a restart. The choice applies at formation, before
+the gate is pinned.
+
+Later arrivals wait in the next train. The journal saves each request before sending and the reply
 separately. A second copy of the gate and job IDs (`train_sent`) protects
 the tip ref during queue repair. A main move waits for the old builds and
 release tests, including automatic retries. A build under one of its IDs
@@ -802,6 +896,10 @@ whose record names another asker is not its work and holds up nothing,
 also where the builder's refusal was lost (#6588). A record that does
 not say whose it is does hold it up. A withdrawal can stop the train's own
 work. A fenced miss keeps the same group for revalidation.
+Line 9 counts failed pushes of the current gate, including those without a
+reason. Settlement saves the count in `train_refusals` across restarts.
+Replacing the gate resets it. An attempt stopped before pushing or lost
+on takeover adds nothing.
 
 A failed gate waits for the end of its other jobs, then looks for [the change at
 fault](#a-red-train). A conflict on main ends the ask. A conflict only with a predecessor
@@ -1256,12 +1354,14 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
   each work document, the risk document and the set of owner threads. The hub is asked when each
   stream was made before the reads that count. `after` is a document's revision,
   the set's last sequence from that answer, or how far EVT was read.
-- **Visit.** `doc.lander.visits.<repo>` keeps the visit of each open PR and the EVT
-  tail read after the receiver first named it, with the time that EVT was made: in
-  an EVT made again the place is taken anew. Evidence counts only after that place. The record
-  also says whether it is the first visit that the lander saw. So a branch that left a head and came back needs its evidence again, also
-  if no event told of it. Lines 2, 3 and 5 of the status then name the review, sign-off
-  or build that is from before the branch's present visit, and the visit's place.
+- **Visit.** `doc.lander.visits.<repo>` keeps the visit, the receiver's last
+  source move when supplied, and the EVT observation watermark. A review, sign-off
+  or build of this head counts only if the hub stored it after the second of that
+  move was over. An earlier saved visit boundary or a newer recognized Forge push
+  can make the cutoff stricter. With an older receiver that omits the move time,
+  the observation watermark still applies. EVT places are taken anew when EVT is
+  remade. Lines 2, 3 and 5 name evidence that predates its cutoff. The operator's
+  same-head review retry is tracked in hgl-ai#6856 (PR #6871).
 - **No answer.** The receiver refuses a question about a PR that is not open onto `main`,
   that was pushed to `refs/for/`, or whose source branch or its history is gone. The record
   keeps that with the place that told of the head, and the log has what the push said. The
@@ -1301,12 +1401,15 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `figures.lease_refreshes` | 3 | looks within one lease, at least 2 |
 | `figures.lease_retries` | 1 | new leases tried for one ask after a lost one |
 | `figures.recheck_seconds` | 60 | longest wait before another look, within the share above |
-| `figures.retry_seconds` | 30 | wait after an error |
+| `figures.refusal_retry_seconds` | 3 | wait after a refused push, once fenced and settled |
+| `figures.retry_seconds` | 30 | wait after other errors |
 | `figures.ask_seconds` | 30 | wait for a gate request or cancellation reply |
 | `figures.gates_ahead` | 6 | how many asks have a gate under way [at once](#gates-ahead), at least 1. With 1 only the first in line, and those that no builder took before. The builder's own limits say what runs |
 | `train_repositories` | [] | explicit repository names for [shared trains](#shared-trains-6010) |
 | `figures.batch` | 16 | maximum members in a new train. 0 holds new repository-only gates and drains shared trains. Individual gates under way can finish |
 | `figures.trains` | 4 | concurrent shared gates across selected repositories. 0 holds fresh trains |
+| `figures.recipe_min_others` | 4 | minimum other ready changes that can pass a root recipe edit. Set `recipe_wait.<repo>.min_others` for one repository |
+| `figures.recipe_max_trains` | 2 | maximum trains that can land ahead of a root recipe edit. Set `recipe_wait.<repo>.max_trains` for one repository. 0 gives the edit its turn immediately |
 | `figures.red_builds` | 24 | extra builds that [a red train](#a-red-train) may cost on one `main`. What does not fit is not sent, and the train waits for a person. 0 sends no change back |
 | `figures.train_recheck_seconds` | 180 | wait after a train lands for its remaining members to qualify on the new main. 0 forms the next gate immediately |
 | `figures.stack_ahead` | 0 | on how many changes ahead of it a gate [may stand](#a-gate-on-top-of-those-ahead). With 0 on none |
@@ -1423,6 +1526,30 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   copy of the fixed envelope (apart from its ID) and body keeps the first
   place too. Revocation excludes that original before Git checks. A missing
   stage or sign-off reports the excluded sender and place.
+  Before dispatching train work, publish `under_way` for every member of the
+  pinned gate in `doc.lander.queue.v1`. Waiting entries outside the gate stay
+  free to follow main. Admission and release advance each affected entry's
+  revision so an earlier drop cannot match. The private queue still records
+  one push owner.
+  An idle merge of main has a projected Ready and no author turn (#6816).
+  For each such gap, check both parents, reachability of the second on
+  published main and equality with Git's clean merge tree. Keep the original
+  writers. A review can follow successive pushes only where the stage accepts
+  `merge`. Check every step for disjoint changes and compare the complete PR
+  diff by path, mode and object ID. Match the receiver's saved visits to
+  the observed heads, including labels and thread counts, and apply both
+  visit cutoffs to clean receipts. Keep at most 32 consecutive visits per
+  pull request, shortening those histories to fit the shared document.
+  A missing source visit rules out carry. A delayed finding on any earlier
+  head still requires a later eligible answer, even when an intermediate
+  head supplies the clean review. A proven carried review or an exact
+  review on the current head can answer that earlier finding. A finding
+  on the current head requires an exact review there.
+  Each stage applies its own `after_findings`
+  rule. Apply the designer's read cutoff before deciding whether exact
+  reviews suffice. Prove each reviewed main against that head.
+  A changed or unproved diff needs a new review. No
+  signoff, delta review or gate pass follows the receipt to the new head.
   For a review of this head against an earlier main, prove disjointness
   separately for every distinct reviewed main. As in v2, the repository's
   `global_paths` extend `.github/`, `Cargo.toml` and `Cargo.lock`.
@@ -1584,11 +1711,10 @@ both refs before the next holder reconciles the missed push.
   the risk again: after an event, at a reconciliation or for another asker.
 - A change on the forge that is neither published to the hub nor among the
   receiver's facts, and that came before the question, is not seen.
-- Evidence for a head counts only if it was stored after the receiver first answered the
-  lander about it. What is older has to be made again, the review too: nothing shows how long
-  the branch has been at this visit. That is so for a PR that was open before the lander
-  first ran, and for each head whose evidence came while the lander was stopped or behind,
-  or while the receiver gave no answer.
+- The visit cutoff compares the forge's reflog clock with the hub's storage clock.
+  Clock skew shifts the boundary by that difference. If an old evidence page omitted the
+  storage time and the event has expired from EVT, that event earns no credit on a
+  timed visit. An older receiver still requires fresh evidence after observation.
 - A push that failed before a restart is counted as not known whether pushed, though its
   reason may have been shown. A lander from before #4511 does not read a journal with such
   an attempt in its count.

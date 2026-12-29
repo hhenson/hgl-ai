@@ -12,6 +12,7 @@ mod work;
 pub(super) struct Mark {
     pub receiver: String,
     pub land: Option<Landing>,
+    pub tasks: Option<super::hub::Tasks>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -41,6 +42,7 @@ pub(super) struct Train {
 #[derive(Serialize, Deserialize)]
 struct Member {
     pr: u64,
+    issue: Option<u64>,
     head: String,
     visit: String,
     merge: String,
@@ -64,15 +66,24 @@ pub(super) struct Input<'a> {
 }
 
 impl Mark {
-    pub fn read(message: &str, named: impl FnOnce(&str)) -> Result<Self> {
+    pub fn read(message: &str, named: impl FnOnce(&str, bool)) -> Result<Self> {
         let mut body = attempt::stated(message, named)?;
-        let (schema, minimum) = match body["v"].as_u64() {
+        let version = body["v"].as_u64();
+        // A v7 waiver needs the v3 verifier and a receiver grant for the
+        // decision document. Neither is available, even for a valid mark.
+        if version == Some(7) && body["land"]["mode"] == "waiver" {
+            anyhow::bail!("waiver verification is unavailable");
+        }
+        let (schema, mut minimum) = match version {
+            Some(6) => ("landing-attempt.v6", 1),
+            Some(7) => ("landing-attempt.v7", 1),
             Some(2) => ("landing-attempt.v2", 2),
             Some(4) => ("landing-attempt.v4", 1),
             _ => {
                 let single = Attempt::from_body(body)?;
                 return Ok(Self {
                     receiver: single.receiver,
+                    tasks: None,
                     land: single.land.map(Landing::Single),
                 });
             }
@@ -81,8 +92,57 @@ impl Mark {
             crate::schema::accepts(schema, &body),
             "the mark states no valid attempt"
         );
+        let mut tasks = None;
+        let mut units = version == Some(4);
+        if matches!(version, Some(6 | 7)) {
+            let land = &body["land"];
+            let scope = super::hub::Tasks::read(land, version == Some(6))?;
+            if version == Some(6) {
+                ensure!(
+                    ["mode", "gate", "waiver", "members"]
+                        .iter()
+                        .all(|k| land.get(*k).is_none()),
+                    "mixed single and train"
+                );
+                let land: Land = serde_json::from_value(land.clone())?;
+                scope.check(&land.evidence.as_ref().context("missing evidence")?.hub)?;
+                return Ok(Self {
+                    receiver: serde_json::from_value(body["receiver"].clone())?,
+                    land: Some(Landing::Single(land)),
+                    tasks: Some(scope),
+                });
+            }
+            ensure!(
+                land.get("pr").is_none() && land.get("issue").is_none(),
+                "ambiguous train scope"
+            );
+            match land["mode"].as_str() {
+                Some("units") => units = true,
+                Some("repository") => {
+                    ensure!(
+                        land.get("gate").is_none() && land.get("waiver").is_none(),
+                        "mixed repository gate"
+                    );
+                    minimum = 2;
+                }
+                _ => anyhow::bail!("unknown train mode"),
+            }
+            tasks = Some(scope);
+        }
+        // Older marks may carry an extension of any type named issue.
+        if tasks.is_none() {
+            for member in body["land"]["members"]
+                .as_array_mut()
+                .context("missing members")?
+            {
+                member
+                    .as_object_mut()
+                    .context("invalid member")?
+                    .remove("issue");
+            }
+        }
         // An extension named gate in v2 cannot change the version.
-        let gate = (body["v"] == 4)
+        let gate = units
             .then(|| serde_json::from_value::<Vec<Pass>>(body["land"]["gate"].take()))
             .transpose()?;
         #[derive(Deserialize)]
@@ -100,7 +160,11 @@ impl Mark {
             land.members.last().is_some_and(|m| m.merge == land.tip),
             "the last merge is not the train tip"
         );
-        super::hub::train_bounds(&land.evidence.hub)?;
+        if let Some(scope) = &tasks {
+            scope.check(&land.evidence.hub)?;
+        } else {
+            super::hub::train_bounds(&land.evidence.hub)?;
+        }
         let landing = if let Some(gate) = gate {
             check_gate(&gate, &land.evidence.hub)?;
             Landing::Units(land, gate)
@@ -110,6 +174,7 @@ impl Mark {
         Ok(Self {
             receiver,
             land: Some(landing),
+            tasks,
         })
     }
 }
@@ -152,6 +217,41 @@ fn check_gate(gate: &[Pass], bounds: &[Bound]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+impl super::hub::Tasks {
+    pub(super) fn destination(
+        &self,
+        dir: &Path,
+        cfg: &super::Config,
+        main: &Update,
+        land: &Landing,
+    ) -> Result<()> {
+        ensure!(
+            scope::destination(dir)?.eq_ignore_ascii_case(&self.repo),
+            "wrong landing repository"
+        );
+        let repository = scope::Gate::scoped(dir, cfg, main, land)?;
+        let owner = dir
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            .context("missing repository owner")?;
+        let tree = match land {
+            Landing::Single(_) => git(&[
+                "--no-replace-objects",
+                "show",
+                "--no-patch",
+                "--format=%T",
+                &main.new,
+                "--",
+            ])?
+            .trim()
+            .to_owned(),
+            Landing::Train(t) | Landing::Units(t, _) => t.tree.clone(),
+        };
+        work::scoped::verify(cfg, self, owner, land, &tree, repository.as_ref())
+    }
 }
 
 impl Landing {

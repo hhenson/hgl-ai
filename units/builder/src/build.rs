@@ -474,6 +474,23 @@ impl SlotUse {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceRow {
+    pub name: String,
+    pub mode: String,
+    pub key: String,
+    #[serde(flatten)]
+    pub result: ResourceResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum ResourceResult {
+    Made { artifact: String, digest: String },
+    Taken { artifact: String, digest: String },
+    Missing,
+}
+
 /// What a build reports (BUILD-4): in `summary.json`, a `receipt` body and `run.<id>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
@@ -557,6 +574,8 @@ pub struct Summary {
     /// Directory of the step logs and `summary.json`, on `host` (or `proxy`).
     pub log_dir: String,
     pub steps: Vec<StepSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<ResourceRow>,
     /// Planned steps for this build's platform (`planned.len()` in the driver).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_steps: Option<u32>,

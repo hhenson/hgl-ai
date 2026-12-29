@@ -337,3 +337,29 @@ async fn a_refusal_states_the_attempt_and_the_place_that_the_hub_passed() {
     let said = refused(r.landing(&r.commit("lander", &[&r.mark])));
     assert_eq!((said.nonce, said.hub), (None, None));
 }
+
+#[tokio::test]
+async fn a_matching_key_in_a_recreated_bucket_has_no_reportable_place() {
+    let hub = start_hub().await;
+    let reader = Reader::connect(hub.url(), hub.credential("receiver"))
+        .await
+        .unwrap();
+    let stream = "KV_doc_rules";
+    let bound = now(&hub, stream, "$KV.doc_rules.rules").await;
+    let old = hub.admin().get_stream(stream).await.unwrap();
+    let config = old.cached_info().config.clone();
+    hub.admin().delete_stream(stream).await.unwrap();
+    hub.admin().create_stream(config).await.unwrap();
+    let rules = hub.connect("rules", Arc::new(UtcClock)).await.unwrap();
+    let mut revision = rules.doc_create(RULES, json!({"n":0})).await.unwrap();
+    for n in 1..=bound.after {
+        revision = rules
+            .doc_update(RULES, json!({"n":n}), revision)
+            .await
+            .unwrap();
+    }
+    assert!(revision.0 > bound.after);
+    let error = reader.unchanged(&[bound]).await.unwrap_err();
+    assert!(error.downcast_ref::<Passed>().is_none());
+    assert!(error.to_string().contains("is not the one"), "{error}");
+}

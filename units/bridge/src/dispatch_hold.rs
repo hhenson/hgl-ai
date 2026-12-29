@@ -229,6 +229,7 @@ impl Bridge {
         self.state.invalid = false;
         self.state.rules = doc.value;
         self.state.repositories.set(&self.state.rules);
+        self.state.flow.set(&self.state.rules["flow"]);
         self.refresh_logins();
         self.state.holds = holds;
         // A restart can be cleared while even the first seat read is pending.

@@ -513,6 +513,68 @@ without its group is one of these.
   - It is refused where a turn of the seat runs here, and for a control seat that another host
     may have written within the lease's two minutes.
 
+## Following main on an idle branch
+
+The author host watches `doc.coordinator.follow.<repo>`. A watch change or
+the next beat gives an idle worker another look. Its bridge reserves the
+task tree exclusively against turn admission and checks the binding, task,
+PR head, outstanding work and public landing queue. It reads the offer last.
+Only `offer` for the same input and latest main passes, so a transition to
+`train` withdraws permission. The bridge gives that live revision to
+`roles follow`, which checks both remote refs under the checkout lock and
+proves ancestry on recovery. Before invocation the bridge saves the input,
+revision, host and Ready in `doc.bridge.following.<repo>.<pr>`. Only a
+successful revision check arms this record for launch. After arming, the
+bridge rechecks the offer immediately before launch. A pre-launch refusal
+retires the exact armed revision. A prepared record can also be retired
+by revision, as can a first call that failed to spawn. A matching settled
+journal lets the new host finish delivery even if the old host stopped
+before removing its attempt.
+An armed attempt always goes to `roles follow-check` first, even if the
+offer still stands. A failed or inconclusive check keeps the attempt and
+shows the PR in live health. A closed or landed PR retires its attempt.
+A negative check releases the PR. A new attempt requires a live offer
+and fresh checks. A separate record under the attempt key keeps both
+pinned commits, the observed remote head, the original Ready, and the PR
+head and revision from before the check. This preserves a push that
+arrives while the checker replies. If PR state was missing, the first
+head that differs from the observed remote head triggers a recheck.
+An unchanged lagging head or a metadata update alone does not. Under the work lock the
+original host selects a pair whose branch moved without another author
+turn and checks once more for a delayed push. Only the merge commit
+proved by the check can receive the Ready, even when the branch has
+advanced beyond that merge.
+
+`doc.bridge.follow.<repo>.<pr>` records the outcome before delivery.
+Both fresh and recovered results save the previous input under
+`doc.bridge.followed` before replacing it. The new journal keeps the IDs
+of outstanding conflict notes so they retain priority across restarts.
+A stale reply spends its input there without reporting a merge. A new
+revision alone never spends another attempt. Only a push advances `last_push`.
+
+The bridge watches the outcome documents too. A conflict without `sent`
+still owes the author its saved paths and causing commits. Its note ID
+depends on repository, PR and main, even if the input head changes.
+The worker takes these conflicts before fresh work, in stream order among
+themselves. Under the turn reservation, admission checks the journal even
+after publication until the note ends or moves. Pin conflicts wait for
+an implementor binding. Holds and outstanding work, including paused builds
+and tests, still apply.
+
+For a push, `pending` keeps the original Ready body and attribution until
+publication at the new head, even across a change of seat. The bridge
+reads the checked task timeline and later Ready events before reserving
+the tree. It reads pages of up to 4096 places, then returns to the seat
+loop to recheck local tree users, holds and idle eligibility. Under the
+reservation it checks up to 64 later places for relevant Ready events.
+Unrelated traffic leaves the snapshot valid. Missing places block use of
+older Ready records until the task timeline covers them or a later verified
+Ready supersedes them. A saved projection covers its own expired event.
+Only the latest Ready for the input head and author qualifies. The
+bridge starts no turn, build or test to make it.
+The coordinator applies review policy and the lander proves carry. The
+bridge states no review equivalence and transfers no gate.
+
 ## Notes that wait
 
 A worker's inbox, and a control seat's with its topics', gives later notes
@@ -547,6 +609,17 @@ so a reply or a closure passes the notes that wait (#2538).
 `doc.bridge.seat.<key>` of a worker or a topic has its bindings. The last one
 that is not void is in force. Every rule on them is a function of the document
 read, and every write is guarded by its revision.
+
+At the start of an implementor's turn the bridge takes the first `flow` row
+that matches the repository. A missing `when` matches all repositories.
+The bridge skips rows that require class, risk, labels or authors. Matching
+those conditions is for a later piece.
+
+The request and the seat's `turn.flow` carry the row's id, its own revision
+and the Ready needs. An omitted `ready` step means `tested-alone`. A Ready
+must copy that whole value into `rule`, even after a rules change. With no
+matching row the turn uses today's needs and omits both fields. Pin updaters
+always omit them.
 
 Before publishing Ready, a worker saves the current EVT tail in
 `turn.ready_tail` under that revision. Ready can take only the next place.

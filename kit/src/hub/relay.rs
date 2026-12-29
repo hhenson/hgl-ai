@@ -11,8 +11,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 use super::nats::{REPLIES, check_doc, check_prefix};
@@ -50,9 +51,28 @@ pub(crate) async fn read_line(read: impl AsyncRead + Unpin) -> std::io::Result<V
     Ok(line)
 }
 
+/// One connection to a relay.
+pub(crate) trait Connection: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Connection for T {}
+
+/// Opens a connection to the relay: over TCP, and in the kit's unit tests in memory.
+pub(crate) type Dial =
+    Arc<dyn Fn() -> BoxFuture<'static, std::io::Result<Box<dyn Connection>>> + Send + Sync>;
+
+fn over_tcp(address: SocketAddr) -> Dial {
+    Arc::new(move || {
+        Box::pin(async move {
+            let stream = TcpStream::connect(address).await?;
+            Ok(Box::new(stream) as Box<dyn Connection>)
+        })
+    })
+}
+
 /// The relay of one turn. No `Debug`, since it holds the turn's token.
 pub struct RelayHub {
     address: SocketAddr,
+    dial: Dial,
     token: String,
     clock: Arc<dyn Clock>,
 }
@@ -89,6 +109,7 @@ impl RelayHub {
             })?;
         Ok(Some(Self {
             address,
+            dial: over_tcp(address),
             token: token.to_owned(),
             clock,
         }))
@@ -102,8 +123,8 @@ impl RelayHub {
     }
 
     /// Until it returns, the relay has read nothing.
-    async fn connect(&self) -> Result<TcpStream> {
-        TcpStream::connect(self.address)
+    async fn connect(&self) -> Result<Box<dyn Connection>> {
+        (self.dial)()
             .await
             .map_err(|e| self.unreachable(e.to_string()))
     }
@@ -115,8 +136,8 @@ impl RelayHub {
 
     /// Give one operation and read its line. An `Err` says why there is none; the relay
     /// may have acted all the same.
-    async fn exchange(&self, stream: TcpStream, request: &str) -> Result<Line, String> {
-        let (read, mut write) = stream.into_split();
+    async fn exchange(&self, stream: impl Connection, request: &str) -> Result<Line, String> {
+        let (read, mut write) = tokio::io::split(stream);
         // A relay that refuses early may close before it has read all: what it wrote counts.
         let written = write.write_all(request.as_bytes()).await;
         let line = read_line(read)
@@ -372,7 +393,7 @@ mod tests {
     use std::time::Duration;
 
     use futures::StreamExt;
-    use tokio::net::{TcpListener, TcpSocket};
+    use tokio::net::TcpSocket;
     use tokio::task::JoinHandle;
 
     use super::*;
@@ -382,18 +403,68 @@ mod tests {
     use crate::hub::memory::MemoryHub;
     use crate::testing::data;
     use crate::testing::player::Contracts;
-    use crate::testing::relay::{PlayedRelay, TOKEN};
+    use crate::testing::relay::{PlayedRelay, TOKEN, in_memory};
 
     fn env(pairs: &[(&str, &str)]) -> BTreeMap<OsString, OsString> {
         let pairs = pairs.iter();
         pairs.map(|(k, v)| (k.into(), v.into())).collect()
     }
 
-    fn relay_at(address: &str, clock: &ScriptedClock) -> RelayHub {
+    /// What a case connects over. The default tests open no socket.
+    #[derive(Clone, Copy)]
+    enum Over {
+        Memory,
+        #[cfg(feature = "integration")]
+        Tcp,
+    }
+
+    /// Runs each case in memory, and in the integration tier also over TCP, with the same
+    /// assertions.
+    macro_rules! over_each {
+        ($($case:ident),* $(,)?) => {
+            mod memory {
+                $(#[tokio::test]
+                async fn $case() {
+                    super::$case(super::Over::Memory).await;
+                })*
+            }
+
+            #[cfg(feature = "integration")]
+            mod tcp {
+                $(#[tokio::test]
+                async fn $case() {
+                    super::$case(super::Over::Tcp).await;
+                })*
+            }
+        };
+    }
+
+    over_each!(
+        it_reads_and_lists_documents,
+        a_request_is_the_bridges_and_its_reply_comes_back,
+        a_refusal_of_the_relay_sends_nothing,
+        a_request_with_no_answer_gives_the_bridges_id,
+        a_request_with_no_line_may_have_been_sent,
+        an_endpoint_that_is_not_there_is_unreachable,
+        an_answer_that_is_not_the_contracts_is_no_answer,
+        the_played_relay_refuses_what_the_bridge_refuses,
+    );
+
+    /// The address that a relay in memory goes by. Nothing connects to it.
+    const NOWHERE: &str = "127.0.0.1:9";
+
+    /// An address, and how to reach it if not over TCP.
+    type Endpoint = (String, Option<Dial>);
+
+    fn relay_at((address, dial): &Endpoint, clock: &ScriptedClock) -> RelayHub {
         let env = env(&[(RELAY_ENV, address), (NOTE_TOKEN_ENV, TOKEN)]);
-        RelayHub::of(&env, Arc::new(clock.clone()))
+        let mut relay = RelayHub::of(&env, Arc::new(clock.clone()))
             .unwrap()
-            .unwrap()
+            .unwrap();
+        if let Some(dial) = dial {
+            relay.dial = dial.clone();
+        }
+        relay
     }
 
     fn minutes(clock: &ScriptedClock, n: i64) -> Time {
@@ -402,7 +473,7 @@ mod tests {
 
     /// A hub with rules that takes `req.rules.set` from a controller's bridge, a played
     /// turn of the controller, and its relay.
-    async fn turn() -> (MemoryHub, ScriptedClock, PlayedRelay, RelayHub) {
+    async fn turn(over: Over) -> (MemoryHub, ScriptedClock, PlayedRelay, RelayHub) {
         let (hub, clock) = MemoryHub::scripted();
         hub.unit("bridge", "bridge", true);
         hub.rights(&json!({ "unit": "rules", "identity": "rules",
@@ -410,12 +481,23 @@ mod tests {
                           "roles": ["controller"] }] }));
         let bridge = Arc::new(hub.connect("bridge.host-a"));
         let sends = [("req.rules.set", 3)];
-        let played = PlayedRelay::serve(bridge, "desk", "controller", &sends)
-            .await
-            .unwrap();
-        let env = played.env();
-        let relay = RelayHub::of(&env, Arc::new(clock.clone()));
-        (hub, clock, played, relay.unwrap().unwrap())
+        let (played, dial) = match over {
+            Over::Memory => {
+                let (dial, taken) = in_memory();
+                let address = NOWHERE.parse().unwrap();
+                let played =
+                    PlayedRelay::play(address, taken, bridge, "desk", "controller", &sends);
+                (played, Some(dial))
+            }
+            #[cfg(feature = "integration")]
+            Over::Tcp => {
+                let played = PlayedRelay::serve(bridge, "desk", "controller", &sends).await;
+                (played.unwrap(), None)
+            }
+        };
+        let address = played.env()[&OsString::from(RELAY_ENV)].clone();
+        let relay = relay_at(&(address.into_string().unwrap(), dial), &clock);
+        (hub, clock, played, relay)
     }
 
     /// Each line of the played relay is one of the contract.
@@ -435,20 +517,45 @@ mod tests {
     }
 
     /// An endpoint that takes one line, answers `reply` as it is and closes.
-    async fn answers(reply: &str) -> (String, JoinHandle<Value>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap().to_string();
-        let reply = reply.to_owned();
-        let taken = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (read, mut write) = stream.into_split();
-            let mut line = Vec::new();
-            let mut read = BufReader::new(read);
-            read.read_until(b'\n', &mut line).await.unwrap();
-            write.write_all(reply.as_bytes()).await.unwrap();
-            serde_json::from_slice(&line).unwrap()
-        });
-        (address, taken)
+    async fn answers(over: Over, reply: &str) -> (Endpoint, JoinHandle<Value>) {
+        match over {
+            Over::Memory => {
+                let (dial, mut taken) = in_memory();
+                let stream = async move { taken.next().await.unwrap() };
+                let endpoint = (NOWHERE.to_owned(), Some(dial));
+                (endpoint, tokio::spawn(answer(stream, reply.to_owned())))
+            }
+            #[cfg(feature = "integration")]
+            Over::Tcp => {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let endpoint = (listener.local_addr().unwrap().to_string(), None);
+                let stream = async move { listener.accept().await.unwrap().0 };
+                (endpoint, tokio::spawn(answer(stream, reply.to_owned())))
+            }
+        }
+    }
+
+    async fn answer<C: Connection>(stream: impl Future<Output = C>, reply: String) -> Value {
+        let mut stream = BufReader::new(stream.await);
+        let mut line = Vec::new();
+        stream.read_until(b'\n', &mut line).await.unwrap();
+        stream.write_all(reply.as_bytes()).await.unwrap();
+        serde_json::from_slice(&line).unwrap()
+    }
+
+    /// An endpoint where nobody listens, for as long as the socket is held.
+    fn absent(over: Over) -> (Endpoint, Option<TcpSocket>) {
+        match over {
+            Over::Memory => ((NOWHERE.to_owned(), Some(in_memory().0)), None),
+            #[cfg(feature = "integration")]
+            Over::Tcp => {
+                // Bound, so that nobody else gets the port, and not listening.
+                let socket = TcpSocket::new_v4().unwrap();
+                socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+                let address = socket.local_addr().unwrap().to_string();
+                ((address, None), Some(socket))
+            }
+        }
     }
 
     #[test]
@@ -483,9 +590,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn it_reads_and_lists_documents() {
-        let (hub, _clock, played, relay) = turn().await;
+    async fn it_reads_and_lists_documents(over: Over) {
+        let (hub, _clock, played, relay) = turn(over).await;
         let rules = hub.connect("rules");
         let first = rules.doc_create("doc.rules.a.x", json!(1)).await.unwrap();
         let second = rules
@@ -521,9 +627,8 @@ mod tests {
         assert_eq!(played.exchanges().len(), 8);
     }
 
-    #[tokio::test]
-    async fn a_request_is_the_bridges_and_its_reply_comes_back() {
-        let (hub, clock, played, relay) = turn().await;
+    async fn a_request_is_the_bridges_and_its_reply_comes_back(over: Over) {
+        let (hub, clock, played, relay) = turn(over).await;
         let rules = hub.connect("rules");
         let mut requests = rules.requests("rules").await.unwrap();
         let about = About {
@@ -563,9 +668,8 @@ mod tests {
         assert_by_contract(&played, 2);
     }
 
-    #[tokio::test]
-    async fn a_refusal_of_the_relay_sends_nothing() {
-        let (hub, clock, played, relay) = turn().await;
+    async fn a_refusal_of_the_relay_sends_nothing(over: Over) {
+        let (hub, clock, played, relay) = turn(over).await;
         let draft = Draft::new("req.rules.override", json!({}));
         let refused = relay.request(draft, minutes(&clock, 5)).await.unwrap_err();
         assert!(
@@ -580,9 +684,8 @@ mod tests {
         assert_by_contract(&played, 1);
     }
 
-    #[tokio::test]
-    async fn a_request_with_no_answer_gives_the_bridges_id() {
-        let (hub, clock, played, relay) = turn().await;
+    async fn a_request_with_no_answer_gives_the_bridges_id(over: Over) {
+        let (hub, clock, played, relay) = turn(over).await;
         let draft = Draft::new("req.rules.set", json!({})).id("own");
         let later = async {
             hub.until(|h| !h.stored().is_empty()).await;
@@ -596,10 +699,9 @@ mod tests {
 
     /// The bridge has the request and stops, or outlasts the wait of the command: neither
     /// an id to ask again under nor a promise that nothing was sent.
-    #[tokio::test]
-    async fn a_request_with_no_line_may_have_been_sent() {
+    async fn a_request_with_no_line_may_have_been_sent(over: Over) {
         for closes in [true, false] {
-            let (hub, clock, played, relay) = turn().await;
+            let (hub, clock, played, relay) = turn(over).await;
             let mut played = Some(played);
             let draft = Draft::new("req.rules.set", json!({}));
             let end = async {
@@ -638,20 +740,16 @@ mod tests {
 
         // No Tokio reactor: even starting a connection would fail this test.
         let clock = ScriptedClock::at_epoch();
-        let relay = relay_at("127.0.0.1:1", &clock);
+        let relay = relay_at(&("127.0.0.1:1".to_owned(), None), &clock);
         let draft = Draft::new("req.rules.set", json!({}));
         let result = relay.request(draft, clock.now()).now_or_never();
         assert!(matches!(result, Some(Err(HubError::Unreachable { .. }))));
     }
 
-    #[tokio::test]
-    async fn an_endpoint_that_is_not_there_is_unreachable() {
-        // Bound, so that nobody else gets the port, and not listening.
-        let socket = TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let address = socket.local_addr().unwrap().to_string();
+    async fn an_endpoint_that_is_not_there_is_unreachable(over: Over) {
+        let (endpoint, _held) = absent(over);
         let clock = ScriptedClock::at_epoch();
-        let relay = relay_at(&address, &clock);
+        let relay = relay_at(&endpoint, &clock);
         let draft = Draft::new("req.rules.set", json!({}));
         for e in [
             relay.doc_get("doc.rules.a").await.unwrap_err(),
@@ -659,20 +757,19 @@ mod tests {
             relay.request(draft, minutes(&clock, 5)).await.unwrap_err(),
         ] {
             assert!(
-                matches!(&e, HubError::Unreachable { url, .. } if *url == address),
+                matches!(&e, HubError::Unreachable { url, .. } if *url == endpoint.0),
                 "{e:?}"
             );
             assert_eq!(exit_code_for(&e.into()), EXIT_UNREACHABLE);
         }
         // A read that is cut short did nothing.
-        let (address, taken) = answers("").await;
-        let e = relay_at(&address, &clock).doc_get("doc.rules.a").await;
+        let (endpoint, taken) = answers(over, "").await;
+        let e = relay_at(&endpoint, &clock).doc_get("doc.rules.a").await;
         assert!(matches!(e, Err(HubError::Unreachable { .. })), "{e:?}");
         taken.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn an_answer_that_is_not_the_contracts_is_no_answer() {
+    async fn an_answer_that_is_not_the_contracts_is_no_answer(over: Over) {
         let clock = ScriptedClock::at_epoch();
         for reply in [
             r#"{"ok":{"value":1}}"#,
@@ -683,8 +780,8 @@ mod tests {
             r#"{"ok":{"missing":true},"error":"both"}"#,
             r#"{"ok":{"val"#,
         ] {
-            let (address, taken) = answers(reply).await;
-            let relay = relay_at(&address, &clock);
+            let (endpoint, taken) = answers(over, reply).await;
+            let relay = relay_at(&endpoint, &clock);
             let read = relay.doc_get_at("doc.rules.a", Revision(4)).await;
             assert!(read.is_err(), "{reply}: {read:?}");
             let asked = taken.await.unwrap();
@@ -695,8 +792,8 @@ mod tests {
             r#"{"ok":{}}"#,
             r#"{"ok":{"names":["doc.rules.a.b","doc.rules.ab"]}}"#,
         ] {
-            let (address, _taken) = answers(reply).await;
-            let list = relay_at(&address, &clock).doc_keys("doc.rules.a.").await;
+            let (endpoint, _taken) = answers(over, reply).await;
+            let list = relay_at(&endpoint, &clock).doc_keys("doc.rules.a.").await;
             assert!(matches!(list, Err(HubError::Invalid(_))), "{list:?}");
         }
         for reply in [
@@ -707,8 +804,8 @@ mod tests {
             r#"{"ok":{"id":"r","state":"done"},"unknown":"r"}"#,
             r#"{"error":"no answer","unknown":"r r"}"#,
         ] {
-            let (address, _taken) = answers(reply).await;
-            let relay = relay_at(&address, &clock);
+            let (endpoint, _taken) = answers(over, reply).await;
+            let relay = relay_at(&endpoint, &clock);
             let draft = Draft::new("req.rules.set", json!({}));
             let e = relay.request(draft, minutes(&clock, 5)).await.unwrap_err();
             assert!(e.to_string().contains("may have been sent"), "{reply}: {e}");
@@ -717,7 +814,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_other_call_is_refused_here() {
-        let (hub, clock, played, relay) = turn().await;
+        let (hub, clock, played, relay) = turn(Over::Memory).await;
         let until = minutes(&clock, 5);
         let draft = || Draft::new("req.rules.set", json!({}));
         let (env, body) = draft().stamp("rules", &clock);
@@ -774,10 +871,8 @@ mod tests {
     }
 
     /// The played relay takes the turn's own token and one operation in a line.
-    #[tokio::test]
-    async fn the_played_relay_refuses_what_the_bridge_refuses() {
-        let (_hub, _clock, played, _relay) = turn().await;
-        let address = &played.env()[&OsString::from(RELAY_ENV)];
+    async fn the_played_relay_refuses_what_the_bridge_refuses(over: Over) {
+        let (_hub, _clock, _played, relay) = turn(over).await;
         let read = json!({ "doc": "doc.rules.a" });
         for line in [
             json!({ "token": "foreign", "read": read }),
@@ -785,7 +880,7 @@ mod tests {
             json!({ "token": TOKEN, "read": read, "list": { "prefix": "doc.rules." } }),
             json!({ "token": TOKEN, "list": { "prefix": "doc.rules.a" } }),
         ] {
-            let mut stream = TcpStream::connect(address.to_str().unwrap()).await.unwrap();
+            let mut stream = relay.connect().await.unwrap();
             let sent = format!("{line}\n");
             stream.write_all(sent.as_bytes()).await.unwrap();
             let mut reply = String::new();

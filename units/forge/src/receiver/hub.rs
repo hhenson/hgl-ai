@@ -7,6 +7,10 @@
 //!
 //! "No" counts only if the stream could still answer. It must be the one that
 //! the lander read, and must have lost nothing that it stored after the place.
+mod scoped;
+pub(super) use scoped::Tasks;
+pub use scoped::scoped_events;
+
 use super::Config;
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::hub::{cred::Credential, nats::API_PREFIX};
@@ -182,17 +186,14 @@ impl Reader {
                     json!({"seq": next, "next_by_subj": b.subject}),
                 )
                 .await?;
-            if let Some(seq) = found.pointer("/message/seq") {
-                bail!(Passed {
-                    stream: name.clone(),
-                    subject: b.subject.clone(),
-                    after: b.after,
-                    found: seq.as_u64().context("the hub gave no sequence")?,
-                });
-            }
-            // "No message found" is the only answer that lets a landing pass.
+            let matched = found
+                .pointer("/message/seq")
+                .map(|seq| seq.as_u64().context("the hub gave no sequence"))
+                .transpose()?;
             ensure!(
-                found.pointer("/error/err_code") == Some(&json!(10037)),
+                matched.is_some_and(|seq| seq >= next && found.get("error").is_none())
+                    || (found.get("message").is_none()
+                        && found.pointer("/error/err_code") == Some(&json!(10037))),
                 "the hub refused to read {name}"
             );
             // Asked after the search: a stream that is the same one and whole
@@ -206,8 +207,10 @@ impl Reader {
                     .and_then(Value::as_u64)
             };
             ensure!(
-                created.and_then(|t| t.parse().ok()) == Some(b.created)
-                    && state("last_seq").is_some_and(|last| last >= b.after),
+                info.get("error").is_none()
+                    && info["config"]["name"].as_str() == Some(name.as_str())
+                    && created.and_then(|t| t.parse().ok()) == Some(b.created)
+                    && state("last_seq").is_some_and(|last| last >= matched.unwrap_or(b.after)),
                 "stream {name} is not the one that the attempt read"
             );
             // Age removes the oldest messages first. With the next one gone, a
@@ -217,6 +220,14 @@ impl Reader {
                 "stream {name} no longer holds what came after {}",
                 b.after
             );
+            if let Some(found) = matched {
+                bail!(Passed {
+                    stream: name.clone(),
+                    subject: b.subject.clone(),
+                    after: b.after,
+                    found,
+                });
+            }
         }
         Ok(())
     }
