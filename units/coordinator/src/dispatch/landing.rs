@@ -11,7 +11,7 @@ use crate::{
     evt::{At, Origin},
     lander::{ANSWERS, Answer as Said, Review, Signoff, What},
     proof::{Checked, Proofs},
-    refusal::{Refusal, Refusals},
+    refusal::{self, Refusal, Refusals},
     review::{History, Visit},
     review_judge::{Held, judge_held},
     review_policy::PolicyDoc,
@@ -565,6 +565,12 @@ impl Land {
             && match &self.state {
                 Standing::Asking | Standing::Queued => true,
                 Standing::Refused(newer) => newer.at().newer(&r.at()),
+                // The lander did not take the newer one, which says nothing more
+                // of the older.
+                Standing::Denied { seq, origin, .. } => {
+                    let (seq, origin) = (*seq, *origin);
+                    !r.at().newer(&At { seq, origin })
+                }
                 _ => false,
             }
     }
@@ -596,9 +602,13 @@ impl Land {
                     && self.unrun.due.is_some_and(|at| at <= ask.now);
                 due || ask.ready.newer(&r.at()) || (r.main.is_some() && r.outdated(ask.known))
             }
-            // Only a new head mends an author's fault. One found on an older
-            // `main` went back to nobody, so it needs a fresh gate.
-            Standing::Refused(r) if r.fault().is_some() => r.outdated(ask.known),
+            // One found on an older `main` went back to nobody, so it needs a
+            // fresh gate. Else a new head mends an author's fault. A Ready after
+            // a failed gate says that its fault was elsewhere (#6624).
+            Standing::Refused(r) if r.fault().is_some() => {
+                let gate = r.fault() == Some(refusal::Fault::Gate);
+                r.outdated(ask.known) || (gate && ask.ready.newer(&r.at()))
+            }
             Standing::Refused(r) if waits(r) => {
                 (r.main.is_some() && moved(&r.main))
                     || (r.failure == "review" && newest.newer(&r.at()))
@@ -879,6 +889,11 @@ impl routing::Routing {
         })
     }
 
+    /// The Ready that the step of this visit rests on.
+    pub(super) fn rests_on(&self, now: &Visit) -> Option<At> {
+        self.step(Some(now)).map(Land::visit_at)
+    }
+
     /// Whether a landing of this visit that the operator asked for has yet to
     /// reach the lander.
     pub(super) fn lands_by_step(&self, now: Option<&Visit>) -> bool {
@@ -931,9 +946,10 @@ impl routing::Routing {
                 Err("its landing is asked for and waits in the queue of the lander")
             }
             Standing::Landed(_) | Standing::Closed(_) => Err("the change is over"),
-            Standing::Refused(r) if r.fault().is_some() => {
-                Err("its gate failed or it conflicts with main: it waits for a new head")
-            }
+            Standing::Refused(r) if r.fault().is_some() => Err(
+                "its gate failed or it conflicts with main: it waits for a new head, or \
+                     after a failed gate for one more Ready",
+            ),
             Standing::Refused(_) | Standing::Denied { .. } => {
                 land.wanted = Some(asked);
                 Ok(())
