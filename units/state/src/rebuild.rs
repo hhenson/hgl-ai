@@ -564,7 +564,7 @@ async fn attempt_parts(
     };
     let quiet = Reading::default();
     quiet.whole(&format!("a rebuild of {key} was asked for"), Some(req));
-    replay(hub, &mut picture, None, None, &quiet).await?;
+    replay(hub, &mut picture, None, None, false, &quiet).await?;
     let stored = stored_parts(hub, key).await?;
     let (mut repair, at) = match journal {
         Some(known) => known,
@@ -753,7 +753,7 @@ async fn attempt(
     // tells of this one.
     let quiet = Reading::default();
     quiet.whole(&format!("a rebuild of {key} was asked for"), Some(req));
-    replay(hub, &mut picture, None, None, &quiet).await?;
+    replay(hub, &mut picture, None, None, false, &quiet).await?;
     // A competing delivery could have finished after our first read.
     // Even preflight refusals must win the same create as repairs.
     let (repair, at) = match read_journal(hub, name, key).await? {

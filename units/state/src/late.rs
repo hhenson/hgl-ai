@@ -9,8 +9,8 @@ const POINTS: usize = 8;
 /// How near its end a full read keeps copies.
 pub(super) const NEAR: usize = 1_000;
 
-#[derive(Clone, PartialEq)]
-enum Link {
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub(super) enum Link {
     Pr(String, u64),
     Build(String),
 }
@@ -20,9 +20,31 @@ enum Link {
 /// are shared until they change.
 #[derive(Clone)]
 pub(super) struct Point {
-    link: Link,
-    place: u64,
-    picture: Picture,
+    pub(super) link: Link,
+    pub(super) place: u64,
+    pub(super) picture: Picture,
+}
+
+fn point_for(old: &Picture, msg: &Message) -> Option<usize> {
+    let event = Event::new(msg, String::new());
+    let link = if let Some(id) = old.fleet.requests.late_source(&event) {
+        Link::Build(id.into())
+    } else if old.table.needs_discovery(&event) {
+        let (repo, number) = event.pr()?;
+        Link::Pr(repo, number)
+    } else {
+        return None;
+    };
+    old.points.iter().position(|p| p.link == link)
+}
+
+pub(super) fn rewind(old: &Picture, entries: &[Entry], delivering: Option<u64>) -> Option<usize> {
+    entries
+        .iter()
+        .filter(|e| !e.pending || delivering == Some(e.msg.place.seq))
+        .filter(|e| !old.ids.contains_key(&e.msg.env.id))
+        .filter_map(|e| point_for(old, &e.msg))
+        .min()
 }
 
 impl Picture {
@@ -126,33 +148,37 @@ pub(super) fn named(msg: &Message) -> String {
 /// or it cannot tell every document.
 pub(super) async fn relink(
     hub: &dyn Hub,
-    mut old: Picture,
+    old: Picture,
     msg: &Message,
     reading: &Reading,
 ) -> Result<Option<Picture>> {
-    let event = Event::new(msg, String::new());
-    let link = if let Some(id) = old.fleet.requests.late_source(&event) {
-        Link::Build(id.into())
-    } else if let Some((repo, number)) = event.pr() {
-        Link::Pr(repo, number)
-    } else {
+    let Some(at) = point_for(&old, msg) else {
         return Ok(None);
     };
-    let at = old.points.iter().position(|p| p.link == link);
-    let Some(at) = at else { return Ok(None) };
+    let from = old.points[at].place;
+    let mut places: Vec<_> = old.ids.values().copied().filter(|&s| s >= from).collect();
+    places.push(msg.place.seq);
+    places.sort_unstable();
+    let later = read_entries(hub, &places, "later events read", reading).await?;
+    let count = old.entries + 1;
+    refold(hub, old, at, &later, Some(msg.place.seq), count, reading).await
+}
+
+pub(super) async fn refold(
+    hub: &dyn Hub,
+    mut old: Picture,
+    at: usize,
+    later: &[Entry],
+    delivering: Option<u64>,
+    count: u64,
+    reading: &Reading,
+) -> Result<Option<Picture>> {
     // The later copies lack this link. The fold makes them again.
     old.points.truncate(at + 1);
     let Some(point) = old.points.pop() else {
         return Ok(None);
     };
     let from = point.place;
-    let mut places: Vec<_> = old.ids.values().copied().filter(|&s| s >= from).collect();
-    places.push(msg.place.seq);
-    places.sort_unstable();
-    let mut later = Vec::with_capacity(places.len());
-    for seq in places {
-        later.push(Entry::read(hub, seq).await?);
-    }
     let mut new = point.picture;
     new.ids = old.ids;
     new.ids.retain(|_, seq| *seq < from);
@@ -161,16 +187,14 @@ pub(super) async fn relink(
     new.last_excluded = old.last_excluded;
     // A copy made while a retry was folded has the mark of that delivery.
     new.retry_after = None;
-    let why = new
-        .fold_later(hub, &later, Some(msg.place.seq), reading)
-        .await?;
+    let why = new.fold_later(hub, later, delivering, reading).await?;
     if why.is_some() {
         return Ok(None);
     }
     // What a full read learned of a retry at its end is in no copy.
     new.unsettled = old.unsettled.or(new.unsettled);
     // An event whose ID came before is an entry too, but has no place in `ids`.
-    new.entries = old.entries + 1;
+    new.entries = count;
     new.saved = old.saved;
     new.saved_through = old.saved_through;
     new.resave = old.resave || old.saved_through >= from;
