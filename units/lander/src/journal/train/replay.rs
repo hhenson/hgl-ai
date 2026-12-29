@@ -201,7 +201,10 @@ fn a_confirmed_stack_replays_without_a_shared_gate_or_new_jobs() -> Result<()> {
     assert_eq!(events.len(), 2);
     for event in events {
         assert_eq!(event.body["units"][0]["unit"], "bravo");
-        assert_eq!(event.body["merge"]["resulting_main"], recovered.staged.merge);
+        assert_eq!(
+            event.body["merge"]["resulting_main"],
+            recovered.staged.merge
+        );
     }
     raw["attempt"]["train"]["prefix"][0]["unit"]["unit"] = json!("alpha");
     assert!(Journal::restore("demo", &raw).is_err());
