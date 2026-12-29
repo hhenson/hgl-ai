@@ -986,7 +986,10 @@ impl Proofs {
     }
 
     /// The last review note recorded for the open change.
-    pub fn request_for(&self, visit: &crate::review::Visit) -> Option<(u64, At, &Worker, &Binding)> {
+    pub fn request_for(
+        &self,
+        visit: &crate::review::Visit,
+    ) -> Option<(u64, At, &Worker, &Binding)> {
         self.requests
             .iter()
             .rev()

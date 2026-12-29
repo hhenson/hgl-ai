@@ -373,9 +373,11 @@ impl Handling<'_> {
             row.task.repo, now.pr, now.head
         );
         let text = text.strip_prefix(&prefix).unwrap_or(text);
-        let (reason, words) = text.split_once('\n').map_or((text, None), |(reason, words)| {
-            (reason, Some(words.to_owned()))
-        });
+        let (reason, words) = text
+            .split_once('\n')
+            .map_or((text, None), |(reason, words)| {
+                (reason, Some(words.to_owned()))
+            });
         let mut intent = Intent::new(&candidate, "review", Some(recipient), reason.to_owned());
         intent.reviewer = Some((worker.clone(), binding.clone()));
         intent.stamp = note.body.get("review").cloned();
@@ -423,7 +425,10 @@ impl Handling<'_> {
             let recovers = recovered.is_some_and(|(at, seq)| {
                 !has_review
                     && row.review_rejected().is_some_and(|current| current.is(&at))
-                    && row.review.visit().and_then(|v| row.proofs.request_for(&v))
+                    && row
+                        .review
+                        .visit()
+                        .and_then(|v| row.proofs.request_for(&v))
                         .is_some_and(|(note, ..)| note == seq)
             });
             if !(stands || recovers) || !row.reviews_now(order) {
@@ -432,7 +437,10 @@ impl Handling<'_> {
             }
             if recovers {
                 let (worker, _) = i.reviewer.as_ref().context("missing reviewer")?;
-                let previous = order.supersedes.as_ref().context("missing original request")?;
+                let previous = order
+                    .supersedes
+                    .as_ref()
+                    .context("missing original request")?;
                 if let Some(why) = reviewer_busy(hub, worker, &format!("note-{previous}")).await? {
                     return Ok(Handled::Refused(why));
                 }
