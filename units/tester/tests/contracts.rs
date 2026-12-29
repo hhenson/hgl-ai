@@ -202,17 +202,18 @@ async fn build_documents() {
 fn recipe() {
     let e = examples::Examples::new();
     let mut c = Contracts::open(&e.roots()).unwrap();
-    let id = "file.tester.tests.v1";
-    let (ok, bad) = c.examples(id).unwrap();
-    for (examples, good) in [(ok, true), (bad, false)] {
-        for ex in examples {
-            let v = if good {
-                c.with_unknown(id, &ex.value)
-            } else {
-                ex.value
-            };
-            let r = hgl_ai_tester::Recipe::parse(&toml::to_string(&v).unwrap());
-            assert_eq!(r.is_ok(), good, "{}: {r:?}", ex.file.display());
+    for id in ["file.tester.tests.v1", "file.tester.tests.v2"] {
+        let (ok, bad) = c.examples(id).unwrap();
+        for (examples, good) in [(ok, true), (bad, false)] {
+            for ex in examples {
+                let v = if good {
+                    c.with_unknown(id, &ex.value)
+                } else {
+                    ex.value
+                };
+                let r = hgl_ai_tester::Recipe::parse(&toml::to_string(&v).unwrap());
+                assert_eq!(r.is_ok(), good, "{}: {r:?}", ex.file.display());
+            }
         }
     }
 }

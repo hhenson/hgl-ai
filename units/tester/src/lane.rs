@@ -1406,6 +1406,8 @@ impl Lane {
             serial_processors: self.admission.is_none().then_some(self.followed.processors),
             measured_as: peaks::scope(r),
             release: r["kind"] == "release",
+            ready: r["purpose"] == "ready",
+            train: r["purpose"] == "gate",
             times,
             only,
             plan: crate::plan::test_plan(r, &b)
