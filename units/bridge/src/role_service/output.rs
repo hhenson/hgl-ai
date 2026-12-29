@@ -118,7 +118,10 @@ impl Output {
             self.after_key &= byte == b':' && self.previous == b'"';
             self.previous = byte;
         }
-        self.remaining = self.remaining.checked_sub(1).context("roles output limit")?;
+        self.remaining = self
+            .remaining
+            .checked_sub(1)
+            .context("roles output limit")?;
         self.line.push(byte);
         Ok(())
     }
