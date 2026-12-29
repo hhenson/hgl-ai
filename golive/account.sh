@@ -375,9 +375,7 @@ if [ "$platform" != Darwin ]; then
                     index("week") != null and ($short == null or index("5h") != null))' >/dev/null ||
                 no "expected print $print and guard windows for $scope. Verify the sign-in before retrying"
             printf %s "$current" >"$at/now.json"
-            # An all-scope stop covers every model on the login, for new bindings
-            # and existing turns. A model-scoped stop covers only its model.
-            # Separate keys keep each model's waivers and its own age limit when set.
+            # A guard matches one model. Use a separate key for each additional model.
             jq -e --arg l "$login" --arg k "$kind" --arg h "$target_host" --arg p "$peer" \
                 --arg f "$family" --arg m "$model" --argjson r "$now" --arg s "$scope" \
                 --arg role "$only_role" --argjson n "${workers:-null}" --argjson age "${MAX_AGE_SECONDS:-1800}" \
