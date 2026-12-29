@@ -1048,19 +1048,26 @@ fn a_layer_record_uses_the_tree_address() {
     );
     let url = format!("{}/layers/{{repo}}", f.root.display());
     f.host_file(&format!("[tree]\nclone_url = '{url}'\n"));
-    f.opens(&[("rule", "wrapper roles/reviewer.md")]);
     let context = json!({"layers":{"reviewer":{"repo":"wrapper","path":"roles/reviewer.md"}}});
+    let mut opened = None;
     let r = f.distilled(
         &distil("role"),
         |bridge| {
             rules(bridge, &context);
             find_none(bridge, "wrapper", "Layer: role reviewer");
         },
-        |_| (),
+        |held| {
+            opened = Some(
+                held.command(&["record"], &["wrapper", "roles/reviewer.md"])
+                    .wait_with_output()
+                    .unwrap(),
+            );
+        },
     );
     assert_eq!(r["outcome"], "clean", "{r}");
-    let (exit, record) = f.opened("rule");
-    assert_eq!(exit, "0", "{record}");
+    let output = opened.expect("the architect ran");
+    assert!(output.status.success(), "{output:?}");
+    let record = String::from_utf8(output.stdout).unwrap();
     assert!(
         record.contains(&rev[1]) && record.contains("Current rules."),
         "{record}"
