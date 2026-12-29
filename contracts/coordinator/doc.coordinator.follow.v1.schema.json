@@ -38,15 +38,15 @@
           "required": [],
           "properties": {
             "created": {
-              "type": "integer",
-              "minimum": 0
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
             },
             "taken": {
-              "type": "integer",
-              "minimum": 0
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
             }
           },
-          "description": "EVT creation and hub acceptance times in Unix seconds when known. An empty object records an unknown origin."
+          "description": "EVT stream creation and hub acceptance times when known, in RFC 3339 UTC with up to nanosecond precision. Keep the exact instants for stream-origin checks. An empty object records an unknown origin."
         }
       },
       "description": "Last folded landing EVT place and origin. Null until a landing has been folded."
@@ -84,7 +84,16 @@
               "type": "integer",
               "minimum": 1
             },
-            "description": "PR numbers of the landing, including all members of a train."
+            "description": "PR numbers of the landing, including all members of a train.",
+            "oneOf": [
+              {
+                "const": [],
+                "description": "An empty list matches both branches and is refused."
+              },
+              {
+                "type": "array"
+              }
+            ]
           },
           "landed": {
             "type": "integer",

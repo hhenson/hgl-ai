@@ -610,7 +610,9 @@ log comes back in the turn through its relay, as untrusted text of at most 64 Ki
 note is sent (#6412). The builder and the tester refuse one of another task. The text is
 in `skills/`, compiled into the program: no home is read or written, and
 v2's skill is not needed. Where the branch has changed one unit since
-`main`, the prompt has the whole command with that unit and its platform.
+`main`, or changes only the kit or contracts, the prompt gives a command
+with the target and without `--platform`. It states the default platform
+separately and explains how to pin an OS.
 Where it has changed only what `repository` covers, the prompt names that.
 The prompts of a review and a sign-off have none of this.
 

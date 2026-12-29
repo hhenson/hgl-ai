@@ -1,0 +1,32 @@
+{
+  "env": {
+    "id": "refilled-demo-6835",
+    "kind": "evt.roles.refilled",
+    "v": 1,
+    "time": "20261229T120200Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo"
+    },
+    "seat": "triage",
+    "role": "triage"
+  },
+  "body": {
+    "note": "refill-demo-6835",
+    "repo": "demo",
+    "looked_at": 6,
+    "released": [],
+    "unblocked": [
+      {
+        "issue": 12,
+        "blockers": [
+          {
+            "repo": "other",
+            "issue": 12
+          }
+        ]
+      }
+    ],
+    "held": []
+  }
+}
