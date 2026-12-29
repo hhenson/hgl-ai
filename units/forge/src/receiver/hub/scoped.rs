@@ -11,28 +11,30 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 const TURN: &str = "evt.bridge.turn";
-const REQUIRED: &[&str] = &[
-    "evt.roles.ready",
-    "evt.roles.receipt",
-    "evt.roles.signoff",
-    TURN,
-    "evt.forge.comment",
-    "evt.forge.issue",
-    "evt.forge.pr",
-    "evt.forge.review",
-    "evt.builder.built",
-    "evt.builder.not_run",
-    "evt.tester.verdict",
-    "evt.tester.not_run",
-    "$KV.doc_rules.rules",
-    "$KV.doc_owner.thread.>",
-];
+/// The published single-rules example binds the common event set.
+/// Use the same contract data in the receiver and the live push script.
+pub fn scoped_events() -> &'static [String] {
+    static EVENTS_REQUIRED: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        let mark: Value = serde_json::from_str(include_str!(
+            "../../../../../contracts/lander/landing-attempt.v6.examples/ok/rules.json"
+        ))
+        .expect("published rules mark");
+        mark["land"]["evidence"]["hub"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["stream"] == EVENTS)
+            .map(|b| b["subject"].as_str().unwrap().to_owned())
+            .collect()
+    });
+    &EVENTS_REQUIRED
+}
 
 #[derive(Serialize, Deserialize)]
 pub(in crate::receiver) struct Tasks {
     pub repo: String,
     numbers: BTreeSet<u64>,
-    prs: BTreeSet<u64>,
+    pub members: BTreeMap<u64, u64>,
 }
 
 impl Tasks {
@@ -47,7 +49,7 @@ impl Tasks {
                 .as_slice()
         };
         let mut numbers = BTreeSet::new();
-        let mut prs = BTreeSet::new();
+        let mut tasks = BTreeMap::new();
         for m in members {
             ensure!(
                 m.get("repo")
@@ -56,14 +58,17 @@ impl Tasks {
             );
             let pr = m["pr"].as_u64().context("missing PR")?;
             let issue = m["issue"].as_u64().context("missing task")?;
-            ensure!(pr > 0 && issue > 0 && prs.insert(pr), "invalid member");
+            ensure!(
+                pr > 0 && issue > 0 && tasks.insert(pr, issue).is_none(),
+                "invalid member"
+            );
             numbers.extend([issue, pr]);
         }
-        ensure!(!prs.is_empty(), "missing tasks");
+        ensure!(!tasks.is_empty(), "missing tasks");
         Ok(Self {
             repo: repo.into(),
             numbers,
-            prs,
+            members: tasks,
         })
     }
 
@@ -78,8 +83,12 @@ impl Tasks {
             );
             subjects.insert(b.subject.as_str());
         }
-        for subject in REQUIRED {
-            ensure!(subjects.contains(*subject), "missing bound on {subject}");
+        for subject in scoped_events()
+            .iter()
+            .map(String::as_str)
+            .chain(["$KV.doc_rules.rules", "$KV.doc_owner.thread.>"])
+        {
+            ensure!(subjects.contains(subject), "missing bound on {subject}");
         }
         if subjects.contains("evt.roles.done") || subjects.contains("evt.coordinator.decision") {
             for subject in [
@@ -91,7 +100,7 @@ impl Tasks {
             }
         }
         let token = key_token(&self.repo).map_err(anyhow::Error::msg)?;
-        for pr in &self.prs {
+        for pr in self.members.keys() {
             ensure!(
                 subjects.contains(format!("$KV.doc_forge.risk.{token}.{pr}").as_str()),
                 "missing member risk"
@@ -117,7 +126,7 @@ impl Tasks {
             _ => return false,
         };
         let sender = env["sender"].as_str().unwrap_or_default();
-        if !(sender == "bridge" || sender.strip_prefix("bridge.").is_some_and(is_host))
+        if !sender.strip_prefix("bridge.").is_some_and(is_host)
             || env.get("seat").is_some()
             || !crate::schema::accepts(schema, body)
         {
@@ -158,18 +167,22 @@ impl Tasks {
                 return false;
             }
         }
-        self.consistent(wire, repo, issue)
+        let home = env["about"].get("repo").or_else(|| body.get("repo"));
+        self.consistent(wire, repo, issue, home.is_some())
     }
 
     // Walk the original names, including nested seats and explicit PRs
     // that a typed reader of an earlier contract might have discarded.
-    fn consistent(&self, value: &Value, repo: &str, issue: u64) -> bool {
-        let check = |child| self.consistent(child, repo, issue);
+    fn consistent(&self, value: &Value, repo: &str, issue: u64, home: bool) -> bool {
+        let check = |child| self.consistent(child, repo, issue, home);
+        let resolved = home || value.get("repo").is_some();
         match value {
             Value::Object(fields) => fields.iter().all(|(key, child)| match key.as_str() {
                 "repo" => child.as_str().is_some_and(|s| s.eq_ignore_ascii_case(repo)),
-                "issue" => child.as_u64() == Some(issue) && self.disjoint(repo, issue),
-                "number" | "pr" => child.as_u64().is_some_and(|n| self.disjoint(repo, n)),
+                "issue" => resolved && child.as_u64() == Some(issue) && self.disjoint(repo, issue),
+                "number" | "pr" => {
+                    resolved && child.as_u64().is_some_and(|n| self.disjoint(repo, n))
+                }
                 _ => check(child),
             }),
             Value::Array(items) => items.iter().all(check),
@@ -342,6 +355,10 @@ mod tests {
             }
             named["env"]["about"]["repo"] = json!("Other");
             read(&named).unwrap();
+            named["env"]["about"] = json!({"pr":number});
+            assert!(read(&named).is_err());
+            named["body"]["repo"] = json!("Other");
+            read(&named).unwrap();
         }
         for (pointer, bad) in [
             ("/body/task/issue", json!(99)),
@@ -349,6 +366,7 @@ mod tests {
             ("/env/about/issue", json!(13)),
             ("/body/seat/issue", json!(0)),
             ("/env/sender", json!("forge")),
+            ("/env/sender", json!("bridge")),
             ("/env/v", json!(4)),
             ("/body/phase", json!("unknown")),
         ] {

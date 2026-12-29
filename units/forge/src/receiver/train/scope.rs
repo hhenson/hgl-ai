@@ -134,7 +134,7 @@ impl Gate {
         cfg: &crate::receiver::Config,
         main: &crate::receiver::Update,
         land: &super::Landing,
-    ) -> Result<()> {
+    ) -> Result<Option<Names>> {
         let (digest, bounds) = land.evidence().context("missing scoped evidence")?;
         let file = cfg
             .landing_settings
@@ -146,10 +146,20 @@ impl Gate {
             units == matches!(land, super::Landing::Units(..)),
             "wrong gate for protected settings"
         );
+        let required = if units {
+            None
+        } else {
+            Some(gate.repository_platforms()?)
+        };
         let architect = gate.owner_bar && gate.bar.as_deref() != Some("owner");
         let bound = |kind: &str| bounds.iter().any(|b| b.subject == kind);
-        let check = |parent: &str, merge: &str| -> Result<()> {
+        let check = |parent: &str, head: &str, merge: &str| -> Result<()> {
             let change = Objects(cfg).paths(parent, merge)?;
+            if !units {
+                let fork = Objects(cfg).fork(parent, head)?;
+                gate.repository_paths(&Objects(cfg).paths(&fork, head)?.paths)?;
+                gate.repository_paths(&change.paths)?;
+            }
             let touches = |prefixes: &[String]| {
                 change
                     .paths
@@ -172,15 +182,37 @@ impl Gate {
             Ok(())
         };
         match land {
-            super::Landing::Single(_) => check(&main.old, &main.new)?,
+            super::Landing::Single(single) => check(&main.old, &single.head, &main.new)?,
             super::Landing::Train(t) | super::Landing::Units(t, _) => {
                 let mut parent = main.old.as_str();
                 for m in &t.members {
-                    check(parent, &m.merge)?;
+                    check(parent, &m.head, &m.merge)?;
                     parent = &m.merge;
                 }
             }
         }
+        Ok(required)
+    }
+
+    fn repository_platforms(&self) -> Result<Names> {
+        ensure!(self.units.len() == 1, "expected one repository gate");
+        self.row("repository")
+    }
+
+    fn repository_paths(&self, paths: &Names) -> Result<()> {
+        let row = self
+            .units
+            .get("repository")
+            .context("missing repository gate")?;
+        ensure!(
+            !paths.is_empty()
+                && paths
+                    .iter()
+                    .all(|path| row.paths.as_ref().is_none_or(|prefixes| prefixes
+                        .iter()
+                        .any(|p| !p.is_empty() && path.starts_with(p)))),
+            "empty or uncovered repository change"
+        );
         Ok(())
     }
 

@@ -30,10 +30,10 @@ async fn add_last(r: &mut Repo<'_>) -> Value {
     let evidence = first.evidence.unwrap();
     let second = r.probe_for(2, Some("")).source.unwrap();
     assert_eq!(second.head, head);
-    let empty = r.ok(r
+    let first_tree = r.ok(r
         .git("lander")
-        .args(["rev-parse", &format!("{}^{{tree}}", r.base)]));
-    let prefix = merge(r, &empty, &r.base, &r.head, 1);
+        .args(["rev-parse", &format!("{}^{{tree}}", r.head)]));
+    let prefix = merge(r, &first_tree, &r.base, &r.head, 1);
     r.merge = merge(r, &tree, &prefix, &head, 2);
     let mut hub = evidence.hub;
     hub.retain(|b| b.stream != "EVT");
@@ -154,10 +154,6 @@ async fn a_later_receipt_bound_cannot_hide_a_change_since_the_first_read() {
 async fn a_last_member_change_after_pre_receive_refuses_the_whole_train() {
     let forge = Forge::start().await;
     for case in ["moved", "returned", "review", "receipt"] {
-        let settings = format!(
-            "[landing]\noverriders=['operator']\n[github.gate.{case}.units.repository]\nverdicts=['linux']\n"
-        );
-        write(&forge.path("landing.toml"), &settings, 0o600);
         let (r, mut body) = train(&forge, case, false).await;
         let head = r.at(LAST);
         let reviews = format!("repos/owner/{case}/pulls/2/reviews");
@@ -358,52 +354,47 @@ async fn only_unrelated_turns_let_both_refs_advance() {
         .connect("bridge.host-a", Arc::new(UtcClock))
         .await
         .unwrap();
-    for case in ["unrelated", "withdraw", "unreadable", "legacy"] {
+    for (index, case) in ["unrelated", "withdraw", "unreadable", "legacy"]
+        .into_iter()
+        .enumerate()
+    {
         let settings = format!(
-            "[landing]\noverriders=['operator']\n[github.gate.{case}.units.repository]\nverdicts=['linux']\n"
+            "[landing]\noverriders=['operator']\n[github.gate.{case}.units.repository]\nverdicts=['linux-x86_64']\n"
         );
         write(&forge.path("landing.toml"), &settings, 0o600);
-        let (r, mut body) = train(&forge, case, false).await;
+        let mut r = Repo::new(&forge, case, false).await;
+        // Each member must independently change a covered path.
+        write(&r.work().join("first"), "one\n", 0o600);
+        r.ok(r.git("writer").args(["add", "first"]));
+        let tree = r.ok(r.git("writer").arg("write-tree"));
+        r.head = r.ok(r
+            .git("writer")
+            .args(["commit-tree", &tree, "-p", &r.head, "-m", "first"]));
+        r.ok(r.push("writer", "owner", &format!("{}:{TASK}", r.head)));
+        r.ok(&mut Forge::command(
+            r.forge.dir.path(),
+            &["manager", "flush-queues"],
+        ));
+        let mut body = add_last(&mut r).await;
         let land = &mut body["land"];
         land["repo"] = json!(case);
         land["members"][0]["issue"] = json!(7);
         land["members"][1]["issue"] = json!(13);
+        let docs = scoped_documents(hub, land, index).await;
         let bounds = land["evidence"]["hub"].as_array_mut().unwrap();
-        for subject in [
-            "evt.bridge.turn",
-            "evt.roles.ready",
-            "evt.roles.signoff",
-            "evt.forge.pr",
-            "evt.forge.issue",
-            "evt.forge.review",
-            "evt.forge.comment",
-            "evt.builder.not_run",
-            "evt.tester.verdict",
-            "evt.tester.not_run",
-        ] {
+        bounds.retain(|b| b["stream"] != "EVT" && b["stream"] != "KV_doc_builder");
+        bounds.extend(docs);
+        for subject in hgl_ai_forge::receiver::hub::scoped_events() {
             bounds.push(json!(now(hub, "EVT", subject).await));
         }
-        for pr in [1, 2] {
-            bounds.push(json!(
-                now(
-                    hub,
-                    "KV_doc_forge",
-                    &format!("$KV.doc_forge.risk.{case}.{pr}")
-                )
-                .await
-            ));
-        }
-        bounds.push(json!(
-            now(
-                hub,
-                "KV_doc_tester",
-                "$KV.doc_tester.run.20261222-120000-ab0001"
-            )
-            .await
-        ));
         if case != "legacy" {
             land["mode"] = json!("repository");
             body["v"] = json!(7);
+        }
+        if case == "unrelated" {
+            let mut wrong = body.clone();
+            wrong["land"]["members"][0]["issue"] = json!(99);
+            refused(&r, &wrong, "risk task disagrees");
         }
         let next = mark(&r, &body);
         r.arm("before");
@@ -471,4 +462,98 @@ async fn only_unrelated_turns_let_both_refs_advance() {
             }
         }
     }
+}
+
+async fn scoped_documents(hub: &LaidOut, land: &Value, index: usize) -> Vec<Value> {
+    let mut bounds = Vec::new();
+    let repo = land["repo"].as_str().unwrap();
+    let full = format!("owner/{repo}");
+    let forge = hub.connect("forge", Arc::new(UtcClock)).await.unwrap();
+    for m in land["members"].as_array().unwrap() {
+        let mut risk: Value = serde_json::from_str(include_str!(
+            "../../../../../contracts/forge/doc.forge.risk.v1.examples/ok/closes-nothing.json"
+        ))
+        .unwrap();
+        risk["repo"] = json!(repo);
+        risk["pr"] = m["pr"].clone();
+        let read = &mut risk["read"];
+        read["head"] = m["head"].clone();
+        read["full_repo"] = json!(full);
+        for key in ["named", "to"] {
+            read["task"][key] = json!({"number":m["issue"],"full_repo":full});
+        }
+        for (i, key) in ["pr", "issue"].into_iter().enumerate() {
+            read["subjects"][i]["number"] = m[key].clone();
+            read["subjects"][i]["full_repo"] = json!(full);
+        }
+        let key = format!("risk.{repo}.{}", m["pr"]);
+        let rev = forge
+            .doc_create(&format!("doc.forge.{key}"), risk)
+            .await
+            .unwrap();
+        let mut b = now(hub, "KV_doc_forge", &format!("$KV.doc_forge.{key}")).await;
+        b.after = rev.0;
+        bounds.push(json!(b));
+    }
+    let mut build: Value = serde_json::from_str::<Value>(include_str!(
+        "../../../../../contracts/builder/evt.builder.built.v2.examples/ok/gate.json"
+    ))
+    .unwrap()["body"]
+        .take();
+    let mut request: Value = serde_json::from_str(include_str!(
+        "../../../../../contracts/builder/req.builder.run.v2.examples/ok/gate.json"
+    ))
+    .unwrap();
+    let mut run: Value = serde_json::from_str(include_str!(
+        "../../../../../contracts/tester/doc.tester.run.v2.examples/ok/gate.json"
+    ))
+    .unwrap();
+    let id = format!("20261220-070100-ab000{index}");
+    let run_id = format!("20261220-070200-cd000{index}");
+    for doc in [&mut build, &mut run] {
+        doc["repo"] = json!(repo);
+        doc["unit"] = json!("repository");
+        doc["head"] = land["tip"].clone();
+        doc["base_sha"] = land["base"].clone();
+        doc["tree"] = land["tree"].clone();
+        doc["host"] = json!("host-a");
+    }
+    request["env"]["about"] = json!({"repo":repo,"head":land["tip"],"pr":2,"issue":13});
+    request["body"]["issue"] = json!(2);
+    request["body"]["base"] = land["base"].clone();
+    build["id"] = json!(id);
+    build["compared"] = land["base"].clone();
+    for key in ["repo", "head", "unit", "id"] {
+        request["body"][key] = build[key].clone();
+    }
+    build["asked"] = json!({"request":request});
+    run["id"] = json!(run_id);
+    run["builder"] = json!("host-a");
+    run["build"] = json!(id);
+    run["asked"]["event"]["build"] = json!(id);
+    run["asked"]["event"]["unit"] = json!("repository");
+    for (who, unit, key, doc) in [
+        (builder(), "builder", format!("build.{id}"), build),
+        (
+            "tester.host-a".to_owned(),
+            "tester",
+            format!("run.{run_id}"),
+            run,
+        ),
+    ] {
+        let writer = hub.connect(&who, Arc::new(UtcClock)).await.unwrap();
+        let rev = writer
+            .doc_create(&format!("doc.{unit}.{key}"), doc)
+            .await
+            .unwrap();
+        let mut b = now(
+            hub,
+            &format!("KV_doc_{unit}"),
+            &format!("$KV.doc_{unit}.{key}"),
+        )
+        .await;
+        b.after = rev.0;
+        bounds.push(json!(b));
+    }
+    bounds
 }

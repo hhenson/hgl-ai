@@ -231,7 +231,26 @@ impl super::hub::Tasks {
             scope::destination(dir)?.eq_ignore_ascii_case(&self.repo),
             "wrong landing repository"
         );
-        scope::Gate::scoped(dir, cfg, main, land)
+        let platforms = scope::Gate::scoped(dir, cfg, main, land)?;
+        let owner = dir
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            .context("missing repository owner")?;
+        let tree = match land {
+            Landing::Single(_) => git(&[
+                "--no-replace-objects",
+                "show",
+                "--no-patch",
+                "--format=%T",
+                &main.new,
+                "--",
+            ])?
+            .trim()
+            .to_owned(),
+            Landing::Train(t) | Landing::Units(t, _) => t.tree.clone(),
+        };
+        work::scoped::verify(cfg, self, owner, land, &tree, platforms.as_ref())
     }
 }
 

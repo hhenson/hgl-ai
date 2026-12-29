@@ -483,3 +483,55 @@ async fn consistent_work_still_has_to_name_the_scoped_routing_task() {
     e.train.members[0].issue = Some(8);
     assert!(e.verify().await.is_err());
 }
+
+impl Example {
+    async fn repository(&self, platforms: &[&str]) -> Result<()> {
+        let proof = Proof {
+            source: self,
+            plans: None,
+            repo: "demo",
+            head: &self.train.tip,
+            base: &self.train.base,
+            tree: &self.train.tree,
+            bounds: &self.train.evidence.hub,
+            pr: 11,
+            schemas: RefCell::new(Contracts::built().unwrap()),
+            task: Cell::new(Some(7)),
+            triggers: RefCell::default(),
+            revisions: RefCell::default(),
+        };
+        proof
+            .repository(&platforms.iter().map(|p| p.to_string()).collect())
+            .await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn repository_proof_requires_every_platform_and_the_exact_producers() {
+    let mut e = Example::reused();
+    for seq in [11, 12, 21, 22] {
+        let row = e.at(seq);
+        row["unit"] = json!("repository");
+        if row["asked"].get("request").is_some() {
+            row["asked"]["request"]["body"]["unit"] = json!("repository");
+        } else {
+            row["asked"]["event"]["unit"] = json!("repository");
+        }
+    }
+    let linux = &["linux-x86_64"];
+    e.repository(linux).await.unwrap();
+    assert!(
+        e.repository(&["linux-x86_64", "macos-arm64"])
+            .await
+            .is_err()
+    );
+    for index in 0..e.train.evidence.hub.len() {
+        let bound = e.train.evidence.hub.remove(index);
+        // A producer alone can be valid proof. The statement's own build
+        // must still be accounted for whenever the statement is present.
+        assert!(e.repository(linux).await.is_err());
+        e.train.evidence.hub.insert(index, bound);
+    }
+    e.train.evidence.hub[0].after = 99;
+    assert!(e.repository(linux).await.is_err());
+}

@@ -115,6 +115,7 @@ async fn start_hub() -> LaidOut {
             builder,
             "owner",
             "bridge.host-a",
+            "tester.host-a",
             "forge",
             "lander",
         ],

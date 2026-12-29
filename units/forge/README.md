@@ -963,7 +963,15 @@ subject check even with extra fields. The protected landing settings
 must be available locally. The destination, gate mode, settings digest,
 review dependencies and each member's source and merge must still agree.
 
-Under the database and source locks, check documents first. Take one
+Under the database and source locks, read each PR's exact risk revision.
+Match its head, full repository and named task. Only an explicitly unbound
+task permits the PR number as fallback. A repository gate needs a single
+repository row covering every branch and merge. For every required platform
+check the exact test run and build, including reused producers and the build
+tested by the original run. Missing or conflicting revisions refuse the push.
+
+Check for later document changes and confirm stream identity before
+reporting a blocking place. Take one
 EVT tail and read each sequence after the earliest event bound through
 that tail. Apply each subject's own bound. Only a valid v2 or v3 bridge
 turn whose names agree and miss every member's task and PR can pass a

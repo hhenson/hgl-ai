@@ -99,6 +99,8 @@ pub struct Job {
     /// The turn makes the Ready at its head, and nothing else (hgl-ai#4378).
     #[serde(rename = "override")]
     pub ready: Option<Override>,
+    /// The bridge-selected Ready rule at the start of this turn.
+    pub flow: Option<Value>,
     pub thread: Option<Value>,
     pub history: Option<Vec<Value>>,
     pub handoff: Option<Value>,
@@ -673,6 +675,15 @@ impl Job {
                 && i.note["body"].get("sendback_class").is_none()
         })
     }
+    pub fn ready_on_push(&self) -> bool {
+        self.role == "implementor"
+            && self.flow.as_ref().is_some_and(|rule| {
+                rule["needs"]
+                    .as_array()
+                    .is_some_and(|needs| !needs.iter().any(|need| need == "tested-alone"))
+            })
+    }
+
     /// The matched release pass of a Ready build.
     pub fn pass(&self) -> Option<&Value> {
         self.items()
