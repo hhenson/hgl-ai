@@ -523,6 +523,75 @@ tracked separately in #5587). `--request`, duplicate global flags (`--json`,
 `--host-file`), duplicate or invalid `--repo`, and unknown arguments fail with a
 usage error before reading files, standard input, or the hub.
 
+### Asking triage for more work
+
+The number of tasks in work follows the places and the allowance, with no person (#6826;
+`src/dispatch/refill.rs`). It is off until the rules have a section `refill`.
+
+**When.** A watcher looks when the rules, a reading, a binding, the pool or a triage pass
+changes, when time alone changes the answer, and at least each `every_seconds`. Looks are
+`accounts_look_seconds` apart (`src/watcher.rs`). Work is wanted if
+
+- a preferred account is behind: the used percentage of its window is below the target
+  times the part of the window that has passed. With a target of 60 % that is 30 % in
+  the middle of the week. Only the bucket with that window and the scope `all` counts. An
+  account with no such reading, or whose window was reset since, is not taken for behind;
+  and
+- the picker could place at least `least_free` further tasks now, with the implementor on
+  such an account. It is tried with imagined tasks of each class, so there is no second
+  count of places. Tasks that wait in the queue are placed first.
+
+`doc.coordinator.refill` has the figures. `free` and `by_class` are of the whole fleet,
+also of accounts that are not preferred, and stop at 256 for each class. `since` says from
+when on work is wanted without a break. The watcher unit measures `places_empty` by it,
+whatever became of the request.
+
+**One request.** At most one is out in the whole fleet. It is a `note.triage` v2 with the
+cause `refill`, for one repository, since a pass writes to one alone. The order is
+`queue_priority`, without a repository that is frozen, only followed or has no room. The
+note has the number of tasks, the most for each class, the labels that may be set, and the
+tasks in hand of the repository with the files of their pull requests, up to `refill_files`
+each. The request is saved before the note goes out, so a restart sends the same note. It
+waits while another pass of its repository runs or is to be tried again. It is no daily
+pass for `expected_work`, and `doc.coordinator.triage.<repo>` does not have it.
+
+**The answer.** `evt.roles.refilled` ends the request if its note, repository, seat and
+role are those of the request. The coordinator starts nothing by it: a released task comes
+by its label event and the usual admission, and until then takes one of the free places. If
+at least `least_free` are left, the next repository is asked at once. An answer with more
+releases than the note allows ends the request too, and is not taken. A turn that ends with
+no answer is tried once more after `triage_retry_seconds`, with a new note. A dropped note
+is not. The bridge must publish the answer before the end of the turn.
+
+**Too little.** Each repository is asked once in a round. If all were and places are still
+free, the operator gets one `escalate` decision `refill-short` with the figures, what each
+repository gave, and the issues that need the owner or the operator. The next one comes only
+after the places were filled in between. A new round begins `every_seconds` after the start
+of the last one, so this is also how often triage is asked while there is too little work.
+
+**Settings.** The section is read at each look. Without it, or with `enabled` false, no
+request starts and `since` is absent. A request that is out is finished, but its answer is
+not kept: a new round begins when the section is on again. A section with a fault, or one
+that is no table, asks for nothing, and the health check `refill` says why. It also shows the free
+places and the note that is out. The operator ends a note that triage does not take as
+that of any other pass (see "Triage passes").
+
+| Key | What it sets |
+| --- | --- |
+| `enabled` | The switch |
+| `repos` | The repositories that may be asked |
+| `accounts` | The preferred accounts |
+| `window`, `target_pct` | The usage window, such as `week`, and the target at its end |
+| `least_free` | The least number of free places that starts a request |
+| `most_tasks` | The largest number of tasks that one request may release |
+| `every_seconds` | The time from one round to the next, at least |
+| `labels` | The labels that triage may set |
+| `unblock` | Whether triage may take `blocked` off |
+| `stall_limits.places_empty` | How long places may stay empty (the watcher unit) |
+
+Write the section only once `roles` and `bridge` know the cause `refill`: an older role takes
+the request for an ordinary pass and gives no answer.
+
 ## The state of each account
 
 `doc.coordinator.accounts` says for each account of the rules, and each model
@@ -538,7 +607,7 @@ scope `all` holds the whole account. A model with a guard of its own keeps to
 that one's `max_age_s`, and one without takes that of the guards whose `all`
 limit it is under.
 
-A watcher (`src/accounts.rs`) writes the document beside the decisions, and only
+A watcher (`src/accounts.rs`, by the loop in `src/watcher.rs`) writes the document beside the decisions, and only
 when it says something else. It looks when the rules, a reading, a seat's
 bindings, the pool, the list of sign-outs and spent turns or that of open binds
 (`doc.coordinator.binds`) change, and takes the seats and the readings from the sets that
@@ -594,7 +663,8 @@ redacted and escaped with `redact::line`.
 | `land_retry_seconds` | 300 | 1 to 86400 | Seconds until a land request that waits for the lander is tried again. No other land request goes out while one has had no answer for less than this. A new value counts from the next wait |
 | `not_run_tries` | 3 | 0 to 20 | How often work that was not run is asked for again before the controller is told, where the rules have no `stall_limits.not_run_tries`. The wait is the rules' or `not_run_wait_seconds` (see "Work that was not run") |
 | `failed_turn_tries` | 3 | 0 to 20 | How often in a row a worker's failed turn is run again before the controller is told (see "A turn that failed") |
-| `accounts_look_seconds` | 5 | 1 to 3600 | Seconds from one look at the accounts' state to the next, at least (see "The state of each account") |
+| `accounts_look_seconds` | 5 | 1 to 3600 | Seconds from one look at the accounts' state to the next, at least (see "The state of each account"), and the same for the free places |
+| `refill_files` | 200 | 0 to 10000 | Paths of one task in hand that a request for more work names, at most (see "Asking triage for more work") |
 | `forge_conflicts` | 0 | 0 to 1 | 1: the forge's word that a head does not merge sends it back by itself. Only with an adaptor that says so after the forge's check alone (see "Send-backs") |
 | `seat_repeat_s` | 300 | 0 to 86400 | Seconds for which a reviewer's stated state stands for each repeat of it, by the events' own times. The next repeat routes the task again; 0 lets each one (see "A seat's state that comes again") |
 | `document_reads` | 64 | 1 to 1024 | Documents asked for at once |

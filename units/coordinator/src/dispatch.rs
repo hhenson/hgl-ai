@@ -38,6 +38,7 @@ mod held;
 mod helper;
 mod landing;
 mod reading;
+mod refill;
 mod routing;
 mod seat_failures;
 mod seats;
@@ -47,6 +48,7 @@ use closing::Lands;
 pub(crate) use held::Questions;
 pub use reading::Kept;
 pub(crate) use reading::{Reading, Text};
+pub use refill::Refiller;
 pub use triage::watch_retries;
 
 pub(crate) const KEY: &str = "doc.coordinator.pool";
@@ -1323,6 +1325,7 @@ impl Dispatch {
                         "evt.bridge.note",
                         "evt.scheduler.tick",
                         "evt.roles.asked",
+                        "evt.roles.refilled",
                     ],
                 ]
                 .concat(),
@@ -2811,6 +2814,7 @@ impl Handling<'_> {
             Box::pin(self.remind_controller(hub)).await?;
         }
         Box::pin(self.triage(hub, m)).await?;
+        Box::pin(self.refill(hub, m)).await?;
         if let Fact::StepAgain(task) = &fact {
             Box::pin(self.step_again(hub, task, m.place.seq)).await?;
             return Ok(Handled::Done);
@@ -3553,7 +3557,7 @@ impl Unit for Dispatch {
                     "check the rules and hub",
                 ))
             });
-        let check = match rules {
+        let check = match &rules {
             Ok(r)
                 if r.tasks_in_hand.is_some()
                     && r.mix
@@ -3587,6 +3591,7 @@ impl Unit for Dispatch {
             crate::again::check(&crate::again::RUN, ctx.hub.as_ref()).await,
             not_run,
             triage,
+            refill::check(hub, rules.as_ref().ok()).await,
             Check::ok("nightly", "switched off"),
         ];
         checks.extend(expected);

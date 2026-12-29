@@ -64,6 +64,8 @@ pub struct Tuning {
     pub seat_failure_threshold: usize,
     /// Seconds before a failed triage pass is tried once more.
     pub triage_retry_seconds: usize,
+    /// Paths of one task in hand that a request for more work names, at most.
+    pub refill_files: usize,
     /// Seconds from one look at the accounts' state to the next, at least.
     pub accounts_look_seconds: usize,
     /// 1 if the forge adaptor states that a head does not merge only once the
@@ -119,6 +121,7 @@ impl Default for Tuning {
             failed_turn_tries: 3,
             seat_failure_threshold: 3,
             triage_retry_seconds: 600,
+            refill_files: 200,
             accounts_look_seconds: 5,
             forge_conflicts: 0,
             seat_repeat_s: 300,
@@ -138,7 +141,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut usize,
 }
 
-const KEYS: [Key; 30] = [
+const KEYS: [Key; 31] = [
     Key {
         name: "history_reads",
         range: 1..=1024,
@@ -294,6 +297,11 @@ const KEYS: [Key; 30] = [
         name: "triage_retry_seconds",
         range: 1..=86_400,
         slot: |t| &mut t.triage_retry_seconds,
+    },
+    Key {
+        name: "refill_files",
+        range: 0..=10_000,
+        slot: |t| &mut t.refill_files,
     },
 ];
 
@@ -510,6 +518,7 @@ mod tests {
             failed_turn_tries: 2,
             seat_failure_threshold: 3,
             triage_retry_seconds: 600,
+            refill_files: 200,
             accounts_look_seconds: 9,
             forge_conflicts: 1,
             seat_repeat_s: 60,
