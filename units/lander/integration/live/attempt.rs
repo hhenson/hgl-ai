@@ -297,8 +297,9 @@ async fn without_a_known_push_a_review_counts_only_after_the_first_observation()
     let receipt = super::stated(&hub, "evt.roles.receipt").pop().unwrap();
     assert!(receipt.place.seq <= after);
     let status = super::stated(&hub, STATUS).pop().unwrap();
-    let reason =
-        format!("which counts after EVT {after} (first receiver observation, no recognized push)");
+    let reason = format!(
+        "which counts after EVT {after} (first receiver observation, no push bound to this visit)"
+    );
     assert!(row(&status, 2).1.contains(&reason), "{status:?}");
     fleet.publish(&[reviewed_again(&facts)]).await?;
     past_errors(&fleet, &hub, &idle, &lander, landed).await;
@@ -317,23 +318,34 @@ fn tell_push(facts: &mut [Message]) {
 }
 
 #[tokio::test]
-async fn a_review_after_the_push_counts_before_the_first_observation() -> Result<()> {
+async fn a_first_observation_of_an_unannounced_return_needs_a_new_review() -> Result<()> {
     let (fleet, hub, idle) = unseen().await?;
     let mut facts = fleet.facts().await?;
     tell_push(&mut facts);
     fleet.publish(&facts).await?;
     let receipt = super::stated(&hub, "evt.roles.receipt").pop().unwrap();
+    // The receiver is now at a different visit of the head than the published push.
+    let next = commit(&fleet.rig.primary, &[&fleet.rig.visit], "visit-3").await?;
+    fleet
+        .rig
+        .primary
+        .run_checked(&["update-ref", VISIT, &next], None, None)
+        .await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
     fleet.ask("coordinator", fleet.landing()).await?;
-    past_errors(&fleet, &hub, &idle, &lander, landed).await;
+    past_errors(&fleet, &hub, &idle, &lander, lacks_review).await;
     let saved = hub
         .writes()
         .into_iter()
         .find(|w| w.name == VISITS && w.value["seen"]["34"]["first"] == true)
         .unwrap();
     let visit = &saved.value["seen"]["34"];
-    assert_eq!(visit["first"], true);
+    assert_eq!(visit["visit"], visit_of(&next, 34));
     assert!(receipt.place.seq <= visit["after"].as_u64().unwrap());
+    let status = super::stated(&hub, STATUS).pop().unwrap();
+    assert!(row(&status, 2).1.contains("no push bound to this visit"));
+    fleet.publish(&[reviewed_again(&facts)]).await?;
+    past_errors(&fleet, &hub, &idle, &lander, landed).await;
     running.stop().await?;
     Ok(())
 }

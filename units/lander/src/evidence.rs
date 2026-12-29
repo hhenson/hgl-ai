@@ -290,7 +290,9 @@ impl VisitCutoff {
     fn reason(self) -> String {
         let source = match self {
             Self::ForgePush(_) => "forge push",
-            Self::Receiver { first: true, .. } => "first receiver observation, no recognized push",
+            Self::Receiver { first: true, .. } => {
+                "first receiver observation, no push bound to this visit"
+            }
             Self::Receiver { first: false, .. } => "receiver observation",
         };
         format!("{} ({source})", earlier(self.after()))

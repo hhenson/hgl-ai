@@ -1258,12 +1258,12 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
   the set's last sequence from that answer, or how far EVT was read.
 - **Visit.** `doc.lander.visits.<repo>` keeps the visit of each open PR and the EVT
   tail read after the receiver first named it, with the time that EVT was made: in
-  an EVT made again the place is taken anew. On the first observation, a recognized
-  forge push to the present head sets the cutoff for reviews and sign-offs. With no
-  recognized push, they count only after the receiver observation. Later observations
-  keep the later of the forge push and the receiver observation, so a branch that
-  left a head and came back needs new evidence even if no event told of it. Builds
-  also use the later cutoff. Lines 2, 3 and 5 name the evidence that predates its cutoff.
+  an EVT made again the place is taken anew. Reviews, sign-offs and builds count
+  only after the later of the receiver observation and the recognized forge push.
+  A forge push names a head but does not identify the receiver's visit. The first
+  receiver observation can already be a return to that head. Lines 2, 3 and 5 name
+  the evidence that predates its cutoff. The operator's same-head review retry is
+  tracked in hgl-ai#6856.
 - **No answer.** The receiver refuses a question about a PR that is not open onto `main`,
   that was pushed to `refs/for/`, or whose source branch or its history is gone. The record
   keeps that with the place that told of the head, and the log has what the push said. The
@@ -1586,11 +1586,9 @@ both refs before the next holder reconciles the missed push.
   the risk again: after an event, at a reconciliation or for another asker.
 - A change on the forge that is neither published to the hub nor among the
   receiver's facts, and that came before the question, is not seen.
-- Evidence for a head counts only if it was stored after the receiver first answered the
-  lander about it. What is older has to be made again, the review too: nothing shows how long
-  the branch has been at this visit. That is so for a PR that was open before the lander
-  first ran, and for each head whose evidence came while the lander was stopped or behind,
-  or while the receiver gave no answer.
+- A receiver observation can come after a clean review of an unchanged head. With no push
+  bound to the receiver's visit, the review has to be made again. This can happen when
+  the lander starts, catches up, or first gets an answer from the receiver.
 - A push that failed before a restart is counted as not known whether pushed, though its
   reason may have been shown. A lander from before #4511 does not read a journal with such
   an attempt in its count.
