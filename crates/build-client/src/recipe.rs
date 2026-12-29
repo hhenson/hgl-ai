@@ -1022,7 +1022,12 @@ time = "40m"
         );
         assert_eq!(
             release.steps_on(&r, Platform::Macos),
-            ["test-full", "macos-sdk-full", "macos-sdk-sanitize-full"]
+            [
+                "test-full",
+                "macos-sdk-full",
+                "macos-sdk-sanitize-full",
+                "macos-core-cases-sanitize"
+            ]
         );
     }
 
