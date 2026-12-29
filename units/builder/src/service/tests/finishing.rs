@@ -133,10 +133,16 @@ async fn an_end_waits_until_another_process_has_let_the_build_go() {
     }
 }
 
-/// Only what follows the others sees that build go, and the start comes before it.
+/// Neither the start nor a build of another task waits until that build goes.
 #[tokio::test(start_paused = true)]
 async fn a_landing_whose_task_another_process_still_builds_does_not_hold_up_the_start() {
     let mut site = Looks::new().await;
+    site.worker.slots.resize(2, BTreeMap::new());
+    let script = site.worker.lane.cfg.script.clone().unwrap();
+    let (makes, made) = tokio::sync::oneshot::channel();
+    *script.make.lock().unwrap() = Some(Box::new(move || {
+        let _ = makes.send(());
+    }));
     let old = Live::new(&site.worker.lane.cfg.root);
     assert!(old.take(FIRST).unwrap());
     let mut r = record(FIRST, "running");
@@ -147,7 +153,12 @@ async fn a_landing_whose_task_another_process_still_builds_does_not_hold_up_the_
     landed["repo"] = "demo".into();
     landed["issue"] = 12.into();
     site.h.doc_create(Looks::LANDING, landed).await.unwrap();
+    let mut other = record(SECOND, "queued");
+    other["head"] = "1".repeat(40).into();
+    other["issue"] = 13.into();
+    site.h.doc_create(&key(SECOND), other).await.unwrap();
     let ownership = site.worker.start(site.h.clone()).await.unwrap();
+    made.await.unwrap();
     assert!(site.worker.held_beside(FIRST));
 
     let wish = handover::end_doc(FIRST);

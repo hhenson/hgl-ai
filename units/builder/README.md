@@ -231,24 +231,31 @@ bucket, reads them all in one stream. The kit gives the builder no new request w
 handles an event, a run or an override, so none of these may read the builds one by one.
 
 `serve` holds `builder.lock` in its `root` for as long as it takes work. It sends
-its `up` and answers `health` at once (#5257): while it holds `builder.lock` and reads
-the working copies and state, its `starting` check says `reads the working copies`, it
-gives any other request back and takes no event, and its `executor` check replaces that
-once startup finishes and it takes work. Another
+its `up` and answers `health` at once (#5257): while it holds `builder.lock` and ends
+the commands that were left and reads the state, its `starting` check says `reads the
+working copies`, it gives any other request back and takes no event, and its `executor`
+check replaces that once startup finishes and it takes work. It does not wait for tree's
+list of the checkouts, which can take minutes: it gives its sign of life and accepts
+requests meanwhile. The accepted builds stay queued until that list has come, the checkouts
+of ended builds are freed, and the saved ends of tasks have been carried out, so that a task
+that was opened again gets no place that its former end still removes (#6569). A place that
+another process of the host still builds in holds up no build: its removal is tried again
+after `look_retry`. No landing removes a place before that list. A list that fails is asked
+for again after `look_retry`. Another
 `serve` with that `root` is a standby (#4090): it sends its `up` and answers `health`,
 whose `standby` check says so, and touches nothing of the lane. It gives any other
 request back, for the other builder or for itself later, and takes no event. Once the
 other takes no more work, or has ended in any way, the standby takes the lock and starts as
-any `serve` does: it reports `starting` while it ends the commands that were left and reads the
-working copies, and then runs the builds that are still
-queued (#3229). A signal ends a standby at once. A standby reads its waits again as any
-builder does, with the last good ones for a bad table, but shows none on the hub.
+any `serve` does: it reports `starting` while it ends the commands that were left, and then
+runs the builds that are still queued (#3229). A signal ends a standby at once. A standby
+reads its waits again as any builder does, with the last good ones for a bad table, but
+shows none on the hub.
 
 The first SIGTERM or SIGINT does what `handover` does, but writes no control record: no
 queued build starts, those that run finish, and then `serve` ends with exit 0. A
 second signal ends the builds that run as not run (`ended`), also after a handover.
 Queued builds stay queued through both. A signal during a start waits for that start. A
-start that fails keeps the lock until the builds that it began have ended.
+start that fails has begun no build.
 The service manager must signal the builder alone and give it that time: with systemd
 `KillMode=mixed` and a long `TimeoutStopSec`. Else systemd also signals each cap, which
 ends its step, and kills what is left after 90 seconds.

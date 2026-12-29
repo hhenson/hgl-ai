@@ -87,6 +87,11 @@ pub(super) struct Recovery {
 }
 
 impl Worker {
+    /// A landing may wait for a build of the others from now on: no build here waits for it.
+    pub(super) fn follows_from_now(&self) {
+        self.beside.followed.store(true, SeqCst);
+    }
+
     /// Whether another process of this host runs the build `id`. Then nothing here may
     /// start, end or free it.
     pub(super) fn held_beside(&self, id: &str) -> bool {
@@ -103,8 +108,8 @@ impl Worker {
         !self.beside.left.load(SeqCst)
     }
 
-    /// Whether a wait for the build `id` would hold up the start, which follows the others
-    /// only once it is done.
+    /// Whether a wait for the build `id` would hold up the first look, for which all builds
+    /// here wait.
     pub(super) fn not_followed_yet(&self, id: &str) -> bool {
         self.held_beside(id) && !self.beside.followed.load(SeqCst)
     }
@@ -166,7 +171,6 @@ impl Worker {
 
     /// Take up what the others leave. Returns only with an error.
     pub(super) async fn follow_beside(&self, h: &Bus, beside: Beside) -> Result<()> {
-        self.beside.followed.store(true, SeqCst);
         let mut all = FuturesUnordered::<BoxFuture<'_, Result<()>>>::new();
         let Beside {
             end,

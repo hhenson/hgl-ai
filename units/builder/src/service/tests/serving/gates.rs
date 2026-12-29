@@ -682,11 +682,11 @@ async fn restart_owner_first(owner_status: &str, reader_status: &str) {
     let script = Arc::downgrade(&site.script);
     *site.script.free.lock().unwrap() = Some(Box::new(move || {
         sent.send((scratch.exists(), marker.exists())).unwrap();
-        // Startup rechecks its original list after reconciling running jobs.
         script.upgrade().unwrap().tree.lock().unwrap().list = Some(json!([]));
     }));
     site.worker = Worker::new(Lane::new(site.worker.lane.cfg.clone()).await.unwrap());
     let owner = site.worker.start(site.h.clone()).await.unwrap();
+    site.worker.slots.first_look().await;
     owner.abort();
     assert_eq!(seen.now_or_never(), Some(Ok((false, false))));
     assert_eq!(site.script.tree.lock().unwrap().events.len(), 1);

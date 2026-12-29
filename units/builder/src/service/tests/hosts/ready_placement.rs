@@ -111,7 +111,7 @@ pub(super) fn either() -> Message {
 }
 
 /// The hosts of the pairs that `site` sees for `ask`.
-async fn pairs(site: &Site, ask: &Message, wanted: For) -> Vec<String> {
+pub(super) async fn pairs(site: &Site, ask: &Message, wanted: For) -> Vec<String> {
     let (h, b) = (site.h.as_ref(), &ask.body);
     let found = site.worker.candidates(h, b, &Value::Null, wanted).await;
     let mut hosts: Vec<_> = (found.unwrap().iter())
