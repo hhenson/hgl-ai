@@ -4,8 +4,9 @@
 //! receiver must enforce comes with a new version.
 use super::hub::{Bound, Passed};
 use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::Value;
+use std::sync::LazyLock;
 
 /// The first line of every mark, before the attempt.
 const TITLE: &str = "lander mark";
@@ -176,9 +177,31 @@ pub struct Source {
     pub pr: u64,
     pub head: String,
     pub visit: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "read_moved",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub moved: Option<String>,
     pub facts: String,
+}
+
+fn read_moved<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    static UTC_SECOND: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z$",
+        )
+        .expect("valid receiver-answer.v1 timestamp pattern")
+    });
+    let moved = String::deserialize(deserializer)?;
+    if !UTC_SECOND.is_match(&moved) {
+        return Err(de::Error::custom(
+            "expected UTC to the second for source.moved",
+        ));
+    }
+    Ok(Some(moved))
 }
 
 /// Why a push that states an attempt was refused.
