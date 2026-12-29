@@ -573,6 +573,7 @@ impl Lander {
         }
 
         let train = lane.train.as_mut().expect("preview");
+        let later = matches!(formation, Formation::Later);
         let mut gate = plans.last().map(|plan| TrainGate {
             members: ready.iter().take(candidates.len()).cloned().collect(),
             platforms: plan.platforms.clone(),
@@ -589,12 +590,14 @@ impl Lander {
             if let Some(search) = &old.search {
                 if search.current(self.hub.as_ref()).await? {
                     next.search = Some(search.clone());
-                    train.isolating = Some(format!(
-                        "isolating {}: testing the first {} of {} members",
-                        search.failure,
-                        old.width(),
-                        old.members.len()
-                    ));
+                    if !later {
+                        train.isolating = Some(format!(
+                            "isolating {}: testing the first {} of {} members",
+                            search.failure,
+                            old.width(),
+                            old.members.len()
+                        ));
+                    }
                 } else {
                     next.restart();
                 }
@@ -605,6 +608,9 @@ impl Lander {
             next.restart();
         }
         if let Some(old) = active.as_ref().filter(|old| gate.as_ref() != Some(*old)) {
+            train.isolating = None;
+            train.refused = None;
+            train.alarm = None;
             if train.live {
                 self.check_train_enabled(&lane.repo)?;
             }
@@ -631,9 +637,12 @@ impl Lander {
             {
                 train.draining = Some(old.tip().merge.clone());
                 plans.clear();
-            } else if !train.plan_only {
-                // From here on nothing says what the old gate cost.
-                answers = self.mended(s, r, &lane.repo, old).await?;
+            } else {
+                train.draining = None;
+                if !train.plan_only {
+                    // From here on nothing says what the old gate cost.
+                    answers = self.mended(s, r, &lane.repo, old).await?;
+                }
             }
         }
         if let Some(gate) = &gate {
@@ -692,7 +701,6 @@ impl Lander {
         if train.live {
             self.check_train_enabled(&lane.repo)?;
         }
-        let later = matches!(formation, Formation::Later);
         train.again = train.draining.is_none()
             && ((active.is_some() && gate.is_none()) || (later && gate != active));
         if pinned_first {
