@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One run of roles follow-check --request FILE --json by the bridge (#6889). New in v3. Level: the task's. Run on the host of the attempt under the task's work lock so no earlier attempt is still running. The check may fetch objects. It merges nothing, pushes nothing, moves no branch, changes no checkout and starts no turn. A changed remote head alone proves neither outcome. Prove pushed by finding the attempt's merge in the remote branch history. Roles writes its record before pushing. An intact store without a record for this head and main proves not_pushed. If the task's place was removed or made again since the attempt, only an unchanged remote head or a full history without a merge of exactly this head and main proves not_pushed. Otherwise exit 1. A result of not_pushed grants no permission to merge.",
+  "type": "object",
+  "required": [
+    "args",
+    "request",
+    "exit",
+    "result"
+  ],
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Arguments after the roles executable. The example runner supplies --request FILE and --json."
+    },
+    "request": {
+      "type": "object",
+      "required": [
+        "repo",
+        "issue",
+        "pr",
+        "head",
+        "main"
+      ],
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pr": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "head": {
+          "type": "string",
+          "minLength": 40,
+          "maxLength": 40,
+          "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+          "description": "Remote PR head supplied to the attempt."
+        },
+        "main": {
+          "type": "string",
+          "minLength": 40,
+          "maxLength": 40,
+          "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+          "description": "Exact main supplied to the attempt."
+        }
+      }
+    },
+    "exit": {
+      "enum": [
+        0,
+        1
+      ],
+      "description": "0 reports a proved outcome. 1 means the outcome cannot be determined now, for example because the lock is held, the forge is unreachable or the history or record cannot be read in full."
+    },
+    "result": {
+      "type": "object",
+      "description": "One JSON result. On error it describes the failure."
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "const": 0
+        },
+        "result": {
+          "type": "object",
+          "required": [
+            "outcome",
+            "head"
+          ],
+          "properties": {
+            "outcome": {
+              "enum": [
+                "pushed",
+                "not_pushed"
+              ]
+            },
+            "head": {
+              "type": "string",
+              "minLength": 40,
+              "maxLength": 40,
+              "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+              "description": "For pushed, the attempt's merge commit proved to be in the remote branch history, even if a later commit is now at its tip. For not_pushed, the observed remote head, either the input head or another whose history lacks the attempt's merge."
+            }
+          }
+        }
+      }
+    },
+    {
+      "properties": {
+        "exit": {
+          "const": 1
+        },
+        "result": {
+          "type": "object",
+          "required": [
+            "error"
+          ],
+          "properties": {
+            "error": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    }
+  ]
+}
