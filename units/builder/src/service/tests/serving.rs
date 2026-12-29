@@ -357,7 +357,10 @@ needs=['step:compile']
     site.submit(SECOND).await;
     let second = site.ended(SECOND).await;
     assert_eq!(second["status"], "pass", "{second}");
-    assert_eq!(step(&second, "lint")["reason"], format!("passed in {FIRST}"));
+    assert_eq!(
+        step(&second, "lint")["reason"],
+        format!("passed in {FIRST}")
+    );
     for name in ["compile", "check"] {
         let rerun = step(&second, name);
         assert_eq!(rerun["status"], "pass", "{second}");
