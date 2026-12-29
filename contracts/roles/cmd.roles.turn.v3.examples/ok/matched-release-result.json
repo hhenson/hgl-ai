@@ -42,5 +42,16 @@
       "head": "4141414141414141414141414141414141414141", "asked": ["ask-release-41"]
     }}}
   },
-  "result": {"outcome": "clean", "messages": []}
+  "result": {
+    "outcome": "clean",
+    "messages": [{
+      "kind": "evt.roles.ready",
+      "body": {"text": "[claude] Ready for demo#41 at 4141414141414141414141414141414141414141.", "branch": "q41-release"},
+      "about": {"repo": "demo", "issue": 41, "head": "4141414141414141414141414141414141414141"}
+    }],
+    "handoff": {"role": {
+      "turn": "20261221T090000Z-host-b-impl-demo-41-1-2", "head": "4141414141414141414141414141414141414141", "commits": [], "asked": []
+    }},
+    "round_end": {"head": "4141414141414141414141414141414141414141", "branch": "task", "pushed": true, "commits": []}
+  }
 }

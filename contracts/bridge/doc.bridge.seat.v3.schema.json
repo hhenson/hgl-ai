@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "doc.bridge.seat.<seat>: what a seat has in hand (bridge card), under the seat's parts (`<seat>` as seat-parts.v1 keys it: `worker.impl.hgl-ai.2734`, `control.designer`, `topic.designer.hgl-ai.2445`). Level: the task's (page 2, the two levels of state); a binding's session is named here, and is the model's, in the vendor's CLI. One document for each seat; a worker's is the worker's on whichever host it is bound, and is there only by the coordinator's word (req.bridge.bind). A control seat's names its topics; each topic has a document of its own, shaped as a worker's. Every write is the kit's put-if-revision at the revision read; the bridge writes here first and the note's end (doc.bridge.note) second. From v2 SeatTurn and EndedRecord (crates/proto/src/records.rs) and TaskFile's seat, repo and issue; the rest is added (card). Replaces doc.bridge.task.<seat>.<repo>.<n>: its releases, barred asks, copies and dropped messages are gone with standing seats and the reviewer's copy. Left out of TaskFile: as before, tree's (cmd.tree.make returns it whole). v3 (hgl-ai#4960): a kept end and its round-end-done body are evt.bridge.turn.v3's, whose closed `ending.kind` gains `refused`, so the document takes the next major number. Nothing else differs from doc.bridge.seat.v2, which stays while a unit.toml names it.",
+  "description": "doc.bridge.seat.<seat>: what a seat has in hand (bridge card), under the seat's parts (`<seat>` as seat-parts.v1 keys it: `worker.impl.hgl-ai.2734`, `control.designer`, `topic.designer.hgl-ai.2445`). Level: the task's (page 2, the two levels of state); a binding's session is named here, and is the model's, in the vendor's CLI. One document for each seat; a worker's is the worker's on whichever host it is bound, and is there only by the coordinator's word (req.bridge.bind). A control seat's names its topics; each topic has a document of its own, shaped as a worker's. Every write is the kit's put-if-revision at the revision read; the bridge writes here first and the note's end (doc.bridge.note) second. From v2 SeatTurn and EndedRecord (crates/proto/src/records.rs) and TaskFile's seat, repo and issue; the rest is added (card). Replaces doc.bridge.task.<seat>.<repo>.<n>: its releases, barred asks, copies and dropped messages are gone with standing seats and the reviewer's copy. Left out of TaskFile: as before, tree's (cmd.tree.make returns it whole). v3 (hgl-ai#4960): a kept end and its round-end-done body are evt.bridge.turn.v3's, whose closed `ending.kind` gains `refused`, so the document takes the next major number. Fields added in v3: `turn.flow` (hgl-ai#6694) and `result` in each `turn.matched` entry (hgl-ai#6957). doc.bridge.seat.v2 stays while a unit.toml names it.",
   "type": "object",
   "properties": {
     "seat": {
@@ -164,6 +164,18 @@
                         }
                       }
                     },
+                    "$ref": "#/properties/turn/properties/matched/additionalProperties/properties/result/oneOf/0",
+                    "oneOf": [{}, {"required": ["test"]}]
+                  },
+                  "test": {
+                    "$ref": "#/properties/turn/properties/matched/additionalProperties/properties/result/properties/build"
+                  }
+                },
+                "required": [
+                  "build"
+                ],
+                "oneOf": [
+                  {
                     "oneOf": [
                       {},
                       {"required": ["log"]},
@@ -174,7 +186,6 @@
                       {"required": ["request"]},
                       {"required": ["requester"]},
                       {"required": ["test_plan"]},
-                      {"required": ["test"]},
                       {"required": ["handoff"]},
                       {"required": ["completion"]},
                       {"required": ["files"]},
@@ -185,33 +196,7 @@
                       {"required": ["notify"]},
                       {"required": ["notify_parts"]}
                     ]
-                  },
-                  "test": {
-                    "$ref": "#/properties/turn/properties/matched/additionalProperties/properties/result/properties/build"
                   }
-                },
-                "required": [
-                  "build"
-                ],
-                "oneOf": [
-                  {},
-                  {"required": ["log"]},
-                  {"required": ["log_dir"]},
-                  {"required": ["path"]},
-                  {"required": ["log_path"]},
-                  {"required": ["asked"]},
-                  {"required": ["request"]},
-                  {"required": ["requester"]},
-                  {"required": ["test_plan"]},
-                  {"required": ["handoff"]},
-                  {"required": ["completion"]},
-                  {"required": ["files"]},
-                  {"required": ["packed"]},
-                  {"required": ["errors"]},
-                  {"required": ["tests"]},
-                  {"required": ["resources"]},
-                  {"required": ["notify"]},
-                  {"required": ["notify_parts"]}
                 ]
               }
             }
