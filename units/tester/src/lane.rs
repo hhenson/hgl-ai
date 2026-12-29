@@ -1279,10 +1279,13 @@ impl Lane {
         };
         fetch(pieces, &root, &mut inputs, cancel, &progress).await?;
         let pack = root.join("artifacts/pack");
-        // Keep the actual pack path for notes published after scratch cleanup or restart.
+        // Keep the step's pack path for notes published after scratch cleanup or restart.
         if place.is_some()
-            && let Some(checkout) = pack.to_str()
-            && let Err(e) = fs::write(dir.join(crate::log::CHECKOUT_FILE), checkout)
+            && pack.to_str().is_some()
+            && let Err(e) = fs::write(
+                dir.join(crate::log::CHECKOUT_FILE),
+                crate::exec::step_path(&pack),
+            )
         {
             tracing::warn!(%id, kind = ?e.kind(), "could not save test pack path");
         }
