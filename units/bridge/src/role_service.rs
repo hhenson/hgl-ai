@@ -4,7 +4,7 @@ use crate::note_send::{ENDPOINT_ENV, Endpoint, Handler, TOKEN_ENV};
 use sha2::{Digest, Sha256};
 use std::process::Stdio;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command,
     sync::watch,
 };
@@ -340,6 +340,27 @@ async fn write_control(
     }
 }
 
+const ROLES_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
+
+fn decode_output(line: &[u8], remaining: &mut usize) -> Result<Value> {
+    let mut value: Value = serde_json::from_slice(line)?;
+    let size = if line.len() > *remaining
+        && value.get("warning").is_none()
+        && value["last_message"].is_string()
+    {
+        // Only the complete display text is exempt from the stdout budget.
+        let fields = value.as_object_mut().context("invalid roles result")?;
+        let message = fields.remove("last_message").context("missing message")?;
+        let size = serde_json::to_vec(fields)?.len() + 1;
+        fields.insert("last_message".into(), message);
+        size
+    } else {
+        line.len()
+    };
+    *remaining = remaining.checked_sub(size).context("roles output limit")?;
+    Ok(value)
+}
+
 async fn run_command(
     program: PathBuf,
     job: &Job,
@@ -370,7 +391,8 @@ async fn run_command(
         .spawn()
         .map_err(|e| NotStarted::new("spawn", e))?;
     let mut input = child.stdin.take().unwrap();
-    let mut output = BufReader::new(child.stdout.take().unwrap().take(4 * 1024 * 1024 + 1));
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut remaining = ROLES_OUTPUT_LIMIT;
     let mut line = Vec::new();
     let mut result = None;
     loop {
@@ -381,7 +403,7 @@ async fn run_command(
             read=output.read_until(b'\n',&mut line) => {
                 if read?==0 {break}
                 ensure!(result.is_none(),"output after result");
-                let value:Value=serde_json::from_slice(&line)?;
+                let value=decode_output(&line,&mut remaining)?;
                 line.clear();
                 if let Some(warning)=value.get("warning") {
                     handler.warning(warning).await?;
@@ -390,10 +412,7 @@ async fn run_command(
         }
     }
     drop(input);
-    ensure!(
-        output.get_ref().limit() > 0 && child.wait().await?.success(),
-        "roles turn failed"
-    );
+    ensure!(child.wait().await?.success(), "roles turn failed");
     let result = result.context("no result")?;
     let args = [&["--request", "turn.json"], flags].concat();
     handler.bus.check(
@@ -406,6 +425,20 @@ async fn run_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_closing_text_does_not_spend_the_roles_output_budget() {
+        let text = "\n".repeat(ROLES_OUTPUT_LIMIT);
+        let result = json!({"outcome":"clean","messages":[],"last_message":text});
+        let line = serde_json::to_vec(&result).unwrap();
+        let mut remaining = ROLES_OUTPUT_LIMIT;
+        assert_eq!(decode_output(&line, &mut remaining).unwrap(), result);
+        assert!(remaining > 0);
+
+        let result = json!({"outcome":"clean","messages":[text],"last_message":"preview"});
+        let line = serde_json::to_vec(&result).unwrap();
+        assert!(decode_output(&line, &mut remaining).is_err());
+    }
 
     #[test]
     fn a_command_failure_requires_its_own_turn_and_a_valid_ending() {

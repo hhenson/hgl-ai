@@ -2328,6 +2328,11 @@ mod tests {
 
     /// The bridge's bus, and the state unit that writes threads.
     fn bus() -> (Bus, Arc<dyn Hub>) {
+        let (bus, state, _) = bus_with_hub();
+        (bus, state)
+    }
+
+    fn bus_with_hub() -> (Bus, Arc<dyn Hub>, kit::hub::memory::MemoryHub) {
         let contracts = std::path::PathBuf::from("../../contracts");
         let p = kit::testing::player::Player::new(std::slice::from_ref(&contracts)).unwrap();
         let state = p.connect(&p.identity("state"));
@@ -2339,70 +2344,77 @@ mod tests {
             senders: Default::default(),
             link: None,
         };
-        (bus, state)
+        (bus, state, p.hub)
     }
 
     #[tokio::test(start_paused = true)]
     async fn worker_message_parts_resume_after_an_interrupted_write() {
-        let (bus, _) = bus();
-        let seat = json!(seat::parts("worker.impl.demo.12").unwrap());
-        let mut turn = turn();
-        turn["id"] = json!(T1);
-        turn["start"]["id"] = json!(T1);
-        turn["start"]["seat"] = seat.clone();
-        let prefix = "a".repeat(65_535);
-        let text = format!("{prefix}é\nsecond line\n");
-        let mut result = out(json!({
-            "record":{"id":T1,"seat":seat,"summary_truncated":true},
-            "last_message":text
-        }));
-        result
-            .diagnostics
-            .insert("summary".into(), json!("preview"));
-        let first = json!({"end":"t2-end","turn":T1,"part":0,"text":prefix});
-        let key = "doc.bridge.turn-message.t2-end.0";
-        let revision = bus.hub.doc_create(key, first.clone()).await.unwrap();
+        for conflict in [false, true] {
+            let (bus, _, hub) = bus_with_hub();
+            let name = "worker.impl.demo.12";
+            let seat = json!(seat::parts(name).unwrap());
+            let host = bus.host().unwrap();
+            let at = "20261218T000000Z";
+            let turn = json!({
+                "id":T1,"end_id":"t1-end","binding":1,"started_at":at,"notes":[],
+                "start":{"id":T1,"phase":"started","host":host,"seat":seat,
+                    "binding":1,"started_at":at,"notes":[],"family":"gpt","can_write":false}
+            });
+            let value = json!({"seat":seat,"repo":"demo","issue":12,
+                "bindings":[{"number":1,"host":host}],"turn":turn});
+            bus.hub
+                .doc_create(&seat::document(name), value)
+                .await
+                .unwrap();
+            let doc = Arc::new(tokio::sync::Mutex::new(Record::unknown(name)));
+            let prefix = "a".repeat(65_535);
+            let text = format!("{prefix}é\nsecond line\n");
+            let mut result = out(json!({
+                "record":{"id":T1,"seat":seat,"summary_truncated":true},
+                "last_message":text
+            }));
+            result.outcome = "clean".into();
+            result
+                .diagnostics
+                .insert("summary".into(), json!("preview"));
 
-        for _ in 0..2 {
+            let first = "doc.bridge.turn-message.t1-end.0";
+            let second = "doc.bridge.turn-message.t1-end.1";
+            let held = hub.gate(&format!("create:{second}"));
+            // Drop the finish future after the first durable write.
+            tokio::select! {
+                () = held.reached() => {}
+                done = finish(&bus, &doc, T1, &result, false) => {
+                    panic!("finished before the second part: {done:?}");
+                }
+            }
+            assert!(bus.hub.fetch("t1-end").await.unwrap().is_none());
+            assert!(bus.hub.doc_get(second).await.unwrap().is_none());
+            let before = bus.hub.doc_get(first).await.unwrap().unwrap();
             assert_eq!(
-                store_last_message(&bus, &seat, &turn, &result).await,
-                Some(2)
+                before.value,
+                json!({"end":"t1-end","turn":T1,"part":0,"text":prefix})
             );
+
+            let tail = if conflict { "different" } else { "é\nsecond line\n" };
+            let part = json!({"end":"t1-end","turn":T1,"part":1,"text":tail});
+            if conflict {
+                bus.hub.doc_create(second, part.clone()).await.unwrap();
+            }
+            assert!(finish(&bus, &doc, T1, &result, false).await.unwrap());
+            let end = bus.hub.fetch("t1-end").await.unwrap().unwrap();
+            assert_eq!(end.body["summary"], "preview");
+            assert_eq!(end.body["summary_truncated"], true);
+            if conflict {
+                assert!(end.body.get("last_message_parts").is_none());
+            } else {
+                assert_eq!(end.body["last_message_parts"], 2);
+            }
+            let after = bus.hub.doc_get(first).await.unwrap().unwrap();
+            assert_eq!(after.revision, before.revision);
+            assert_eq!(after.value, before.value);
+            assert_eq!(bus.hub.doc_get(second).await.unwrap().unwrap().value, part);
         }
-        let stored = bus.hub.doc_get(key).await.unwrap().unwrap();
-        assert_eq!(stored.revision, revision);
-        assert_eq!(stored.value, first);
-        let last = bus
-            .hub
-            .doc_get("doc.bridge.turn-message.t2-end.1")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            last.value,
-            json!({"end":"t2-end","turn":T1,"part":1,"text":"é\nsecond line\n"})
-        );
-
-        result.result["last_message"] = json!(format!("{prefix}é\nchanged"));
-        assert_eq!(store_last_message(&bus, &seat, &turn, &result).await, None);
-        let body = end_body(&turn, &result, now()).unwrap();
-        assert_eq!(body["summary"], "preview");
-        assert_eq!(body["summary_truncated"], true);
-        assert!(body.get("last_message_parts").is_none());
-
-        result.result["record"]
-            .as_object_mut()
-            .unwrap()
-            .remove("summary_truncated");
-        result
-            .result
-            .as_object_mut()
-            .unwrap()
-            .remove("last_message");
-        assert_eq!(store_last_message(&bus, &seat, &turn, &result).await, None);
-        let legacy = end_body(&turn, &result, now()).unwrap();
-        assert_eq!(legacy["summary"], "preview");
-        assert!(legacy.get("summary_truncated").is_none());
     }
 
     #[tokio::test(start_paused = true)]
