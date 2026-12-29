@@ -48,6 +48,17 @@ fn in_step(cmd: Command) -> Command {
     cmd
 }
 
+fn soft_warning(line: &str) -> Option<Value> {
+    // Admission can report a wait on stderr before the command starts.
+    if line.starts_with("hgl-ai cap: ") {
+        return None;
+    }
+    let warning: Value = serde_json::from_str(line)
+        .unwrap_or_else(|error| panic!("expected a soft warning, got {line:?}: {error}"));
+    assert_eq!(warning["cap"], "soft", "{line}");
+    Some(warning)
+}
+
 /// Build a record from what the executable actually wrote. A result is
 /// always last, and may never be followed by another result or error.
 fn check(args: &[&str], out: &Output) -> Value {
@@ -57,13 +68,9 @@ fn check(args: &[&str], out: &Output) -> Value {
     let mut lines = stderr.lines().collect::<Vec<_>>();
     let last = lines.pop().expect("no result or error");
     for line in lines {
-        // A busy host makes a cap wait, and it says so.
-        if line.starts_with("hgl-ai cap: ") {
-            continue;
+        if let Some(soft) = soft_warning(line) {
+            record["lines"].as_array_mut().unwrap().push(soft);
         }
-        let soft: Value = serde_json::from_str(line).unwrap_or_else(|_| panic!("{stderr}"));
-        assert_eq!(soft["cap"], "soft");
-        record["lines"].as_array_mut().unwrap().push(soft);
     }
     if last.starts_with("hgl-ai cap: ") {
         record["error"] = json!(last);
@@ -239,12 +246,13 @@ fn check_soft_warnings(args: &[&str], hard_limit_ms: Option<u64>) {
         .unwrap();
     let mut stderr = BufReader::new(child.stderr.take().unwrap());
     let mut lines = String::new();
-    for _ in 0..2 {
+    let mut warnings = 0;
+    while warnings < 2 {
+        let start = lines.len();
         assert_ne!(stderr.read_line(&mut lines).unwrap(), 0, "{lines}");
-        let raw = lines.lines().last().unwrap();
-        let line: Value = serde_json::from_str(raw)
-            .unwrap_or_else(|error| panic!("expected a soft warning, got {raw:?}: {error}"));
-        assert_eq!(line["cap"], "soft");
+        if soft_warning(lines[start..].trim_end_matches(['\r', '\n'])).is_some() {
+            warnings += 1;
+        }
     }
     let after_warning = hard_limit_ms.map(|_| monotonic_ms());
     child.stdin.take().unwrap().write_all(b"continued").unwrap();
