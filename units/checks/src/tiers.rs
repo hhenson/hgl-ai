@@ -18,26 +18,71 @@ fn mentions_program(run: &str) -> bool {
         .any(integration_target)
 }
 
+/// The words of one shell line without their quotes. Operators only separate words, and
+/// expansions stay as they are written.
+fn shell_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(open), c) if open == c => quote = None,
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            (None | Some('"'), '\\') => {
+                let escaped =
+                    chars.next_if(|n| quote.is_none() || matches!(n, '"' | '\\' | '$' | '`'));
+                word.get_or_insert_default().push(escaped.unwrap_or(c));
+            }
+            (None, c)
+                if c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>') =>
+            {
+                words.extend(word.take());
+            }
+            _ => word.get_or_insert_default().push(c),
+        }
+    }
+    words.extend(word);
+    words
+}
+
+fn selects_integration(line: &str, aliases: &BTreeSet<String>) -> bool {
+    let refused = |value: &str| {
+        value.contains(['$', '`', '\\'])
+            || value
+                .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+                .any(|f| f == "integration" || aliases.contains(f))
+    };
+    let words = shell_words(line);
+    words.iter().enumerate().any(|(at, word)| {
+        if word.contains("--all-features") {
+            return true;
+        }
+        let option = word
+            .split_once("--features")
+            .or_else(|| word.split_once("-F"))
+            .filter(|(before, value)| {
+                !before.contains(char::is_whitespace) && !value.starts_with(char::is_whitespace)
+            });
+        match option {
+            Some((_, "")) => words.get(at + 1).is_some_and(|value| refused(value)),
+            Some((_, value)) => refused(value),
+            // A quoted command, as in `sh -c "cargo test --features full"`. It has lost its
+            // quotes here, so it is shorter than the line and the recursion ends.
+            None => word.contains(char::is_whitespace) && selects_integration(word, aliases),
+        }
+    })
+}
+
 fn opts_in(pack: &str, aliases: &BTreeSet<String>) -> bool {
     let script = pack.replace("\\\n", " ");
     script
         .lines()
         .filter(|l| !l.trim_start().starts_with('#'))
-        .any(|l| {
-            re!(r"(^|\s)--all-features\b").is_match(l)
-                || re!(r"(^|\s)-Fintegration\b").is_match(l)
-                || mentions_program(l)
-                || re!(r#"(?:--features[=\s]+|-F[=\s]*)("[^"]*"|'[^']*'|[^\s;|&]+)"#)
-                    .captures_iter(l)
-                    .any(|args| {
-                        args[1].contains(['$', '`', '\\'])
-                            || args[1]
-                                .split(|c: char| {
-                                    !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-                                })
-                                .any(|f| aliases.contains(f))
-                    })
-        })
+        .any(|l| mentions_program(l) || selects_integration(l, aliases))
 }
 
 type Env = BTreeMap<String, String>;
@@ -408,27 +453,79 @@ mod tests {
                 ("safe", Some("full"), true),
                 ("safe", Some("$UNRESOLVED"), true),
             ] {
-                for script in [true, false] {
-                    let run = if script { "sh pack.sh" } else { command };
-                    let recipe = format!(
-                        "env = {{ TIER = '{base}' }}\n[[step]]\nrun = '{run}'\n{}",
-                        step.map(|v| format!("env = {{ TIER = '{v}' }}"))
-                            .unwrap_or_default()
-                    );
-                    let tree = Mem::new([
-                        (
-                            "units/a/Cargo.toml",
-                            "[features]\nfull=['integration']\nintegration=[]\nsafe=[]",
-                        ),
-                        ("units/a/recipe.toml", &recipe),
-                        ("units/a/pack.sh", if script { command } else { "true" }),
-                    ]);
-                    let mut out = Report::new("units");
-                    check(&tree, &tree.paths().unwrap(), &mut out).unwrap();
-                    assert_eq!(!out.findings().is_empty(), refused, "{recipe} {command}");
-                }
+                let env = step
+                    .map(|v| format!("env = {{ TIER = '{v}' }}"))
+                    .unwrap_or_default();
+                assert_eq!(
+                    refusals(command, base, &env),
+                    [refused; 2],
+                    "{command} {env}"
+                );
             }
         }
+    }
+
+    #[test]
+    fn quoted_and_joined_feature_selectors_are_read_as_the_shell_reads_them() {
+        for (command, tier, refused) in [
+            (r#"cargo test "--all-features""#, "safe", true),
+            (r#"cargo test --features "safe","$TIER""#, "full", true),
+            (r#"cargo test --features "safe","$TIER""#, "safe", false),
+            (r#"cargo test --features "safe""#, "full", false),
+            (r#"cargo test --features="safe $TIER""#, "full", true),
+            (r#"cargo test --features="safe $TIER""#, "safe", false),
+            (r#"cargo test "--features" "$TIER""#, "full", true),
+            (r#"cargo test "--features" "$TIER""#, "safe", false),
+            (r#"cargo test "-F$TIER""#, "full", true),
+            (r#"cargo test "-F$TIER""#, "safe", false),
+            (r#"cargo test --features "safe","$OTHER""#, "safe", true),
+        ] {
+            assert_eq!(
+                refusals(command, tier, ""),
+                [refused; 2],
+                "{command} {tier}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_nested_command_keeps_its_own_words() {
+        let aliases = BTreeSet::from(["full".to_owned()]);
+        for run in [
+            r#"sh -c "cargo test --features full""#,
+            r#"sh -c "cargo test --features \"safe\",\"full\"""#,
+            r#"sh -c 'cargo test "--all-features"'"#,
+            "FLAGS='--features safe,full'",
+            "cargo test '--all-features'",
+        ] {
+            assert!(opts_in(run, &aliases), "{run}");
+        }
+        for run in [
+            r#"sh -c "cargo test --features safe" && cp "$OUT" full"#,
+            r#"sh -c "cargo test --features \"safe\"""#,
+            r#"cargo test --features "safe" && echo "full""#,
+        ] {
+            assert!(!opts_in(run, &aliases), "{run}");
+        }
+    }
+
+    /// Whether `command` is refused in a normal recipe, and in the pack that one calls.
+    fn refusals(command: &str, tier: &str, step_env: &str) -> [bool; 2] {
+        [(command, "true"), ("sh pack.sh", command)].map(|(run, pack)| {
+            let recipe =
+                format!("env = {{ TIER = '{tier}' }}\n[[step]]\nrun = '{run}'\n{step_env}");
+            let tree = Mem::new([
+                (
+                    "units/a/Cargo.toml",
+                    "[features]\nfull=['integration']\nintegration=[]\nsafe=[]",
+                ),
+                ("units/a/recipe.toml", &recipe),
+                ("units/a/pack.sh", pack),
+            ]);
+            let mut out = Report::new("units");
+            check(&tree, &tree.paths().unwrap(), &mut out).unwrap();
+            !out.findings().is_empty()
+        })
     }
 
     #[test]

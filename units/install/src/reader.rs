@@ -23,14 +23,8 @@ pub fn accepts(id: &str, value: &Value) -> bool {
         "evt.lander.landed.v1" => {
             include_str!("../../../contracts/lander/evt.lander.landed.v1.schema.json")
         }
-        "landing-attempt.v1" => {
-            include_str!("../../../contracts/lander/landing-attempt.v1.schema.json")
-        }
-        "landing-attempt.v2" => {
-            include_str!("../../../contracts/lander/landing-attempt.v2.schema.json")
-        }
-        "landing-attempt.v4" => {
-            // The kit resolves the mark's references to v2 and landed events.
+        "landing-attempt.v1" | "landing-attempt.v2" | "landing-attempt.v4" => {
+            // The kit compares numbers by value, and resolves the references of v4.
             return hgl_ai_kit::testing::player::Contracts::built()
                 .is_ok_and(|mut schemas| schemas.check_value(id, value).is_empty());
         }

@@ -29,6 +29,7 @@ mod prepared;
 mod program;
 mod recovery;
 mod replies;
+mod repositories;
 mod requests;
 mod role_service;
 mod routing;
@@ -533,6 +534,8 @@ struct RunState {
     told: std::collections::BTreeSet<String>,
     /// What was read of the logins here, for the check before a turn.
     logins: accounts::Shown,
+    /// The repositories of the context layers in the rules, for health.
+    repositories: repositories::Named,
     unavailable: Vec<SeatConfig>,
     retiring_docs: Vec<String>,
     /// The documents of seats that are not served here and left sessions here ([`deputy`]).
