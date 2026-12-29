@@ -1,0 +1,20 @@
+{
+  "repo": "hgl-compiler",
+  "unit": "repository",
+  "step": [
+    {
+      "name": "compile",
+      "run": "sh ci/build.sh"
+    },
+    {
+      "name": "compile-sanitize",
+      "run": "sh ci/build.sh --sanitize",
+      "needs": [
+        "step:compile"
+      ],
+      "on": [
+        "train"
+      ]
+    }
+  ]
+}

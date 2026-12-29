@@ -1,0 +1,39 @@
+{
+  "env": {
+    "id": "gate-compile-failed",
+    "kind": "evt.builder.built",
+    "v": 3,
+    "time": "20261218T164400Z",
+    "sender": "builder.lab1",
+    "about": {
+      "repo": "hgl-ai",
+      "pr": 2420,
+      "head": "081758b904176822cd468d609fe391b124fd07d3"
+    }
+  },
+  "body": {
+    "v": 1,
+    "id": "20261218-164111-a70102",
+    "repo": "hgl-ai",
+    "head": "081758b904176822cd468d609fe391b124fd07d3",
+    "host": "lab1",
+    "platform": "linux",
+    "arch": "x86_64",
+    "executor": "local",
+    "purpose": "gate",
+    "unit": "builder",
+    "base_sha": "dd89230b3cad6c215c3fa63ace259db25906413a",
+    "tree": "1a2b3c4d1a2b3c4d1a2b3c4d1a2b3c4d1a2b3c4d",
+    "recipe_rev": 41,
+    "started_at": "20261218T164110Z",
+    "log_dir": "",
+    "steps": [
+      {
+        "name": "compile",
+        "status": "fail"
+      }
+    ],
+    "status": "fail",
+    "compile_only": {}
+  }
+}

@@ -11,6 +11,7 @@ mod claims;
 mod election;
 pub(super) use crate::examples;
 mod gone;
+mod listing;
 mod placement;
 mod reads;
 mod ready_placement;

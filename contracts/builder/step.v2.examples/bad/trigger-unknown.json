@@ -1,0 +1,7 @@
+{
+  "name": "sdk-sanitize",
+  "run": "sh ci/sdk.sh --sanitize",
+  "on": [
+    "gate"
+  ]
+}

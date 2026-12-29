@@ -124,6 +124,26 @@ impl Live {
     }
 }
 
+/// `state`'s health for the key in `file`, asked from a thread with a clock that stands still.
+/// `Plan` computes on the test's own thread, and it waits there for memory while other tests
+/// start processes (a fork holds the allocator's locks). Neither that time nor the pause of
+/// the runtime may end this request: only its reply does (hgl-ai#6721).
+async fn asked_beside(url: String, file: PathBuf) -> Result<hgl_ai_kit::Answer> {
+    let ask = move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let clock = Arc::new(ScriptedClock::new(hgl_ai_kit::UtcClock.now()));
+            let hub = NatsHub::connect_with(&url, &key_in(&file)?, clock.clone()).await?;
+            let until = clock.now() + std::time::Duration::from_secs(60);
+            let ask = Draft::new("req.state.health", serde_json::json!({}));
+            Ok(hub.request(ask, until).await?)
+        })
+    };
+    tokio::task::spawn_blocking(ask).await?
+}
+
 /// The next request of `asks`, which `state` answers after `meanwhile`.
 async fn served(
     state: &NatsHub,
@@ -145,7 +165,6 @@ async fn what_is_added_reaches_a_running_hub_and_every_connection_stays() -> Res
     let mut live = Live::start(layout.clone()).await?;
     let state = live.connect("state").await?;
     let operator = live.connect("operator").await?;
-    let deploy = live.connect("deploy").await?;
     let mut asks = state.requests("state").await?;
     let denied = live.health(&operator).await;
     assert!(matches!(denied, Err(HubError::Denied { .. })), "{denied:?}");
@@ -159,9 +178,10 @@ async fn what_is_added_reaches_a_running_hub_and_every_connection_stays() -> Res
         live.untouched(0).await?;
         live.run(Mode::Apply, &layout).await
     };
-    let (answer, done) = tokio::join!(live.health(&deploy), served(&state, &mut asks, change));
-    done?;
-    assert!(matches!(answer?, hgl_ai_kit::Answer::Reply(_)));
+    let deploy = live.paths.root.join("credentials/deploy.cred");
+    let ask = asked_beside(live.manager.url(), deploy);
+    let (answer, ()) = tokio::try_join!(ask, served(&state, &mut asks, change))?;
+    assert!(matches!(answer, hgl_ai_kit::Answer::Reply(_)));
     live.untouched(1).await?;
     // The same connections have it, and the reader that waited goes on.
     let none = async { Ok(()) };

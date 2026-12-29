@@ -548,14 +548,11 @@ impl Worker {
         tokio::task::spawn_blocking(move || lane.build_users()).await?
     }
 
-    /// Hold checkouts of ended builds from `users`, removing those settled here.
-    async fn hold_listed(&self, h: &dyn Hub, users: &mut BTreeSet<String>) -> Result<bool> {
-        let mut handled = Vec::new();
-        let mut held = false;
-        for id in users.iter() {
+    /// Hold the checkouts of the ended builds among `users`.
+    async fn hold_listed(&self, h: &dyn Hub, users: BTreeSet<String>) -> Result<()> {
+        for id in &users {
             // A shell is such a user too. It has no record.
             let Some(d) = h.doc_get(&key(id)).await? else {
-                handled.push(id.clone());
                 continue;
             };
             // A peer has a build that moved, but not the checkout that it had here.
@@ -569,30 +566,40 @@ impl Worker {
                 if moved {
                     self.forget_moved(h, id).await;
                 }
-                handled.push(id.clone());
-                held = true;
             }
         }
-        for id in handled {
-            users.remove(&id);
-        }
-        Ok(held)
-    }
-
-    async fn free_listed(&self, h: &dyn Hub, users: &mut BTreeSet<String>) -> Result<()> {
-        if self.hold_listed(h, users).await? {
-            self.free_kept(h, None).await;
-        }
         Ok(())
     }
 
-    /// Free the checkouts whose user is an ended build. A former builder took such a one
-    /// after this one had read the record, and could not give it back.
+    /// Free the checkouts whose user is an ended build, and those of shells that ended. A
+    /// former builder can have taken such a one after this one had read the record. Those
+    /// that are known are tried also where tree or the hub does not answer.
     pub(super) async fn free_left(&self, h: &dyn Hub) -> Result<()> {
-        let mut users = self.list_build_users().await?;
-        let _ = self.hold_listed(h, &mut users).await?;
+        let held = async { self.hold_listed(h, self.list_build_users().await?).await };
+        let held = held.await;
         self.free_kept(h, None).await;
-        Ok(())
+        held
+    }
+
+    /// [`Worker::free_left`], and whether to do it again. No build starts before one of these
+    /// has succeeded and the landings that were saved until then are looked at: a checkout can
+    /// still be a former build's, and a place can be one that a former end removes.
+    async fn look_at_checkouts(&self, h: &dyn Hub) -> bool {
+        if self.looked("checkouts", self.free_left(h).await) {
+            return true;
+        }
+        if self.slots.awaits_look() {
+            self.slots.listed();
+            if self.looked("landings", self.resume_landings(h).await) {
+                return true;
+            }
+            self.lane.first_look_over();
+            self.slots.looked();
+            // Until here the removal of a place that another process still builds in was left
+            // to its retry: a wait for that process would have held up every build.
+            self.follows_from_now();
+        }
+        false
     }
 
     pub(super) async fn kept_pause(&self, h: &dyn Hub) {
@@ -675,13 +682,6 @@ impl Worker {
         })
         .await??;
         self.forget_gone(&beside);
-        // Tried again with the kept checkouts. One that cannot be freed must not keep the
-        // builder from starting.
-        let lane = self.lane.clone();
-        let shells = tokio::task::spawn_blocking(move || lane.reclaim_shells(None));
-        if let Err(error) = shells.await.unwrap_or_else(|e| Err(e.into())) {
-            tracing::warn!(%error, "cannot free the checkout of a shell yet");
-        }
         let mut ownership = h.doc_watch(&owner).await?;
         ensure!(
             h.doc_get(&owner)
@@ -700,26 +700,12 @@ impl Worker {
         };
         alive::drop_old(h.as_ref(), &self.lane.cfg.host).await?;
         let mut late = h.doc_watch(&late_doc(&self.lane.cfg.host)).await?;
-        // Read the working copies before reconciling or dispatching queued builds
-        // (hgl-ai#5257), then free checkouts of builds already ended and of any that
-        // reconciliation ends.
-        let mut listed = self.list_build_users().await;
-        let mut checkouts = match &mut listed {
-            Ok(users) => self.looked("checkouts", self.free_listed(h.as_ref(), users).await),
-            Err(_) => false,
-        };
-        self.reconcile_runs(h.clone()).await?;
-        checkouts |= match listed {
-            Ok(mut users) => {
-                let freed = self.free_listed(h.as_ref(), &mut users).await;
-                self.looked("checkouts", freed)
-            }
-            Err(error) => self.looked("checkouts", Err(error)),
-        };
-        let mut look = Look {
-            queue: false,
-            checkouts,
-        };
+        // Tree can take minutes for its list, so the start does not wait for it: requests are
+        // taken meanwhile (hgl-ai#6569). The builds wait until the checkouts that ended ones
+        // left are freed (hgl-ai#5257).
+        self.slots.await_look();
+        self.lane.await_first_look();
+        self.settle_runs(h.clone()).await?;
         self.signs.lock().await.owner = epoch;
         self.shows.send_replace(Some(epoch));
         let worker = self.clone();
@@ -734,6 +720,10 @@ impl Worker {
                 bail!("lost ownership")
             };
             let joins = async {
+                let mut look = Look {
+                    queue: false,
+                    checkouts: worker.look_at_checkouts(h.as_ref()).await,
+                };
                 loop {
                     tokio::select! {
                         change = late.next() => { change.context("lost queue watch")??; look = Look::ALL; }
@@ -751,8 +741,7 @@ impl Worker {
                         look.queue = worker.looked("queue", moved.and(adopted));
                     }
                     if look.checkouts {
-                        look.checkouts =
-                            worker.looked("checkouts", worker.free_left(h.as_ref()).await);
+                        look.checkouts = worker.look_at_checkouts(h.as_ref()).await;
                     }
                     worker.look_at_landings(h.as_ref()).await;
                 }

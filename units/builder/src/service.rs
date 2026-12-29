@@ -518,6 +518,8 @@ impl Unit for Builder {
 #[derive(Clone)]
 pub struct Worker {
     lane: Arc<Lane>,
+    #[cfg(all(test, feature = "integration"))]
+    missing_input: Option<Arc<tokio::sync::Barrier>>,
     admin: Arc<dyn Admin>,
     history: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     artifact_claims: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
@@ -597,6 +599,8 @@ impl Worker {
             history: Default::default(),
             artifact_claims: Default::default(),
             lane,
+            #[cfg(all(test, feature = "integration"))]
+            missing_input: None,
             active: Default::default(),
             slots: queue::Places::new(slots),
             reserved: Default::default(),
@@ -1014,6 +1018,11 @@ impl Worker {
             self.save_openings(h, d).await;
             return Ok(error);
         };
+        #[cfg(all(test, feature = "integration"))]
+        if let Some(barrier) = &self.missing_input {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
         // The new build can end at any time. One list of the records shows it either as
         // still to come or as a package.
         let history = self.history(h).await?;
@@ -1622,7 +1631,15 @@ impl Worker {
             share().await;
         }
     }
+    /// What [`Worker::start`] does with the former builds, for a test without its task.
     pub async fn reconcile_runs(&self, h: Bus) -> Result<()> {
+        self.settle_runs(h.clone()).await?;
+        self.free_kept(h.as_ref(), None).await;
+        self.look_at_landings(h.as_ref()).await;
+        Ok(())
+    }
+    /// Settle the builds that a former start left. This asks tree nothing.
+    async fn settle_runs(&self, h: Bus) -> Result<()> {
         let history = self.history(h.as_ref()).await?;
         // Before any build starts, so that its steps reserve what former ones used.
         if let Some(pool) = self.lane.pool() {
@@ -1644,13 +1661,11 @@ impl Worker {
         drop(history);
         self.forget_ends(h.as_ref()).await?;
         self.submit_later(&h, later).await?;
-        self.free_kept(h.as_ref(), None).await;
         if h.host().is_some() {
             self.resume_artifacts(h.clone(), true).await?;
             // Recovery may have finished a build without waking its peers.
             owner::replace(h.as_ref(), landing::WAKE, json!({})).await?;
         }
-        self.look_at_landings(h.as_ref()).await;
         Ok(())
     }
     async fn submit_later(&self, h: &Bus, mut later: Later) -> Result<()> {
@@ -1811,7 +1826,9 @@ impl Worker {
         ensure!(d.value["host"] == self.lane.cfg.host, "different builder");
         if pending(&d.value) {
             self.check_owner(&d.value)?;
-            if !d.value["taking_tree"].is_null() {
+            // Without an error it is a former start's build. Its checkout is kept, and the
+            // caller frees it after.
+            if error.is_some() && !d.value["taking_tree"].is_null() {
                 match self.free_owned(h, id).await {
                     Ok(true) => {
                         d.value.as_object_mut().unwrap().remove("taking_tree");

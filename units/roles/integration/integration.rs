@@ -2158,7 +2158,10 @@ fn turn_end_formats_only_changed_source_and_keeps_a_file_rustfmt_refuses() {
     for path in &formatted {
         fs::write(f.src.join(path), unformatted).unwrap();
     }
-    fs::write(f.src.join("mode.rs"), "fn mode(){}\n").unwrap();
+    // The formatter's chmod must change the mode even under a restrictive umask.
+    let mode = f.src.join("mode.rs");
+    fs::write(&mode, "fn mode(){}\n").unwrap();
+    fs::set_permissions(&mode, fs::Permissions::from_mode(0o644)).unwrap();
     fs::write(f.src.join("broken.rs"), "fn broken(\n").unwrap();
     script(
         &f.root.join("bin/rustup"),
@@ -2185,11 +2188,7 @@ esac
     }
     assert_eq!(committed("mode.rs").trim(), "fn mode(){}");
     assert_eq!(
-        fs::metadata(f.src.join("mode.rs"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
+        fs::metadata(mode).unwrap().permissions().mode() & 0o777,
         0o600
     );
     let request = find(&result, "req.builder.run").unwrap();

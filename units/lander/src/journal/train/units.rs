@@ -211,7 +211,27 @@ impl TrainWork {
 impl SavedTrain {
     pub(super) fn validate_units(&self, record: &Record) -> Result<()> {
         let train = &self.attempt;
-        let Some(gate) = &train.land.gate else {
+        let stack;
+        let gate = if self.stack {
+            let same = |m: &Reviewed| m.unit.as_ref() == Some(&record.unit);
+            ensure!(
+                train.v == 2
+                    && self.remaining
+                    && plan::is_unit(&record.unit.unit)
+                    && self.prefix.iter().all(same)
+                    && record.proofs.len() == record.unit.platforms.len()
+                    && !record.proofs.is_empty(),
+                "invalid saved stack"
+            );
+            stack = mark_rows(&record.proofs);
+            &stack
+        } else if let Some(gate) = &train.land.gate {
+            ensure!(
+                train.v == 4 && self.remaining,
+                "invalid unit train version or suffix"
+            );
+            gate
+        } else {
             ensure!(
                 train.v == 2
                     && self.prefix.iter().all(|m| m.unit.is_none())
@@ -221,10 +241,6 @@ impl SavedTrain {
             );
             return Ok(());
         };
-        ensure!(
-            train.v == 4 && self.remaining,
-            "invalid unit train version or suffix"
-        );
         for unit in record.member_units() {
             let target = unit.context("missing saved member unit")?;
             let platforms = gate
@@ -304,10 +320,19 @@ impl Record {
     /// union. Check the deployed units against the verified chain as well.
     pub(super) async fn verify_units(&self, remote: &Remotes, saved: &SavedTrain) -> Result<()> {
         let train = &saved.attempt;
-        if train.v == 4 {
+        if train.v == 4 || saved.stack {
             for ((base, m), unit) in train.steps().zip(self.member_units()) {
                 let files =
                     crate::evidence::carry::files(&remote.ws, base, &m.merge, false).await?;
+                if saved.stack {
+                    let names = plan::units(&files);
+                    ensure!(
+                        names.len() == 1 && names.contains(&self.unit.unit),
+                        "wrong stack unit for #{}",
+                        m.pr
+                    );
+                    continue;
+                }
                 let actual = landed::changed(train, &files)?.context("missing gate")?;
                 ensure!(
                     actual.iter().eq(unit.filter(|u| plan::is_unit(&u.unit))),

@@ -782,6 +782,10 @@
             "lines"
           ],
           "description": "Added (hgl-ai#3983): the owner's ways of working that are for the role of this turn, or for all, whole. A running session gets a change with its next turn, and `since` says what changed. After the last line is taken back, `lines` is empty in one request, with `since`. Empty `lines` requires a nonempty `since.gone` and empty `since.changed` (reader check). Absent: there is none."
+        },
+        "flow": {
+          "$ref": "./evt.roles.ready.v1.schema.json#/properties/rule",
+          "description": "Added (hgl-ai#6694), for an implementor: the matching doc.rules.v2 `flow` row at turn start, with `rev` and `needs` as defined by evt.roles.ready.v1 `rule`, including the default needs when the row omits `ready`. It holds for the whole turn, and the Ready repeats it as `rule`. If no row matches, omit `flow` and use today's needs."
         }
       },
       "required": [

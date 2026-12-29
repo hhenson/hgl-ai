@@ -654,10 +654,16 @@ No ask, label or result adds to it or takes from it.
   A failed one ends the ask.
 - The attempt in `doc.lander.dispatch` keeps all `proofs`: target, platform, both EVT
   places and the revision of each work record. The landed event has none of them.
+- **A passing stack** proves its final tree for every member whose entire gate it covers.
+  Each member still needs its own head review, sign-off and other evidence. A hold or a
+  set-aside on any member prevents the stack landing.
 
 ### Gates ahead
 
-Several asks have their gates at once, and landings stay one at a time (#4751, `src/past.rs`).
+Several asks have their gates at once (#4751, `src/past.rs`). A longer stack can land
+before its shorter gates finish (#6734). The lander checks the members again and moves
+main once to the proved tree, with a merge for each member in order. On confirmation it
+stops the shorter gates and their automatic release tests.
 
 - **The result of a gate on an earlier `main` counts** on the `main` of now if the earlier one
   is its ancestor, head, visit, unit and platform are the same, and each path that differs
@@ -1033,7 +1039,12 @@ such a base, and the gate is not run.
   leaves, only the gates on top of it are asked for again. A pass that counts on `main`
   already lets the ask land. While an ask before it [holds it up](#gates-ahead) it is gated on
   top meanwhile.
-- **A result decides nothing before its base counts on `main`.** A failure can be the fault of one
+- **A pass on top** can land the stack together when every platform passed on the exact
+  staged base rebuilt from current main and the same ordered requests. The gate must cover
+  every member's unit and platforms. A pass carried from another base cannot do this.
+  The receiver checks all members in one v2 attempt. If the stack cannot land together,
+  the ordinary queue and gate rules still apply.
+- **A failure waits until its base counts on `main`.** A failure can be the fault of one
   below: the ask waits, line 5 says so, and no later ask is stacked on it. It ends the ask once
   those below have landed. The same goes for "not run". A failure on `main` alone ends no ask
   while one before it holds it up: it is gated on top then.

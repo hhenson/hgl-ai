@@ -390,12 +390,14 @@ fn first_profile_keeps_credentials_out_of_worker_roots() -> Result<()> {
             "lander",
             "notifier",
             "operator",
+            "owner",
             "receiver",
             "rules",
             "scheduler",
             "state",
             "tester",
-            "usage"
+            "usage",
+            "watcher"
         ]
     );
     let load = |name: &str| {
@@ -1299,6 +1301,8 @@ async fn a_new_key_reaches_a_running_hub_by_a_reload_and_no_service_is_stopped()
     run(&p, &manager, Mode::Apply).await?;
     without(&paths, "console")?;
     without(&paths, "scheduler")?;
+    without(&paths, "watcher")?;
+    without(&paths, "owner")?;
     let old = without(&paths, "notifier")?;
     manager.launch(&old);
     let (starts, pid) = (manager.starts.get(), manager.inspect(&paths, false)?);
@@ -1350,6 +1354,8 @@ async fn a_new_key_reaches_a_running_hub_by_a_reload_and_no_service_is_stopped()
     assert_ne!(read()?, old);
     assert!(connect("notifier").await.is_err());
     assert!(connect("scheduler").await.is_err());
+    assert!(connect("watcher").await.is_err());
+    assert!(connect("owner").await.is_err());
     assert!(connect("console").await.is_err());
     assert!(run(&p, &manager, Mode::Verify).await.is_err());
     run(&p, &manager, Mode::Apply).await?;
@@ -1369,6 +1375,13 @@ async fn a_new_key_reaches_a_running_hub_by_a_reload_and_no_service_is_stopped()
         .doc_create("doc.scheduler.begun", serde_json::json!({}))
         .await?;
     check_app(&p.home, &paths.managed, "scheduler", false)?;
+    for unit in ["watcher", "owner"] {
+        let hub = connect(unit).await?;
+        hub.doc_get("doc.rules.rules").await?;
+        hub.doc_create(&format!("doc.{unit}.begun"), serde_json::json!({}))
+            .await?;
+        check_app(&p.home, &paths.managed, unit, false)?;
+    }
     let notifier = connect("notifier").await?;
     notifier
         .doc_create("doc.notifier.begun", serde_json::json!({}))

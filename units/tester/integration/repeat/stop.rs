@@ -463,7 +463,9 @@ async fn stop_during_recovery(standby: bool) {
     let row = json!({"id":GATE_RUN,"host":"test-a","status":"queued"});
     h.doc_create(&key, row.clone()).await.unwrap();
     let stop = Arc::new(tokio::sync::Notify::new());
-    *h.stop_on_read.lock().unwrap() = Some((key.clone(), stop.clone()));
+    // Recovery reads the queue in one held snapshot. Signal in the poll
+    // that opens it and returns the queued rows to the worker.
+    *h.stop_on_hold.lock().unwrap() = Some(("doc.tester.run.".into(), stop.clone()));
     let mut lock = None;
     let path = dir.path().join("tester.lock");
     let hub: Arc<dyn Hub> = h.clone();
@@ -477,7 +479,7 @@ async fn stop_during_recovery(standby: bool) {
     }
     .unwrap();
     assert!(lock.is_some());
-    assert!(h.stop_on_read.lock().unwrap().is_none());
+    assert!(h.stop_on_hold.lock().unwrap().is_none());
     assert!(w.at_work().is_empty(), "dispatched {:?}", w.at_work());
     assert!(!active);
     w.shutdown().await;

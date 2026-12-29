@@ -374,7 +374,7 @@ impl Lander {
         slot.fenced &= !open;
         let journal = slot.journal.as_mut().context("no journal")?;
         let show = |j: &Journal| self.show_count(repo, j);
-        let done = settle(journal, remotes, show).await;
+        let done = self.settle(journal, remotes, show).await;
         self.show_count(repo, journal);
         if let Err(mut e) = done {
             let own = journal.overriding() == Some(id);
