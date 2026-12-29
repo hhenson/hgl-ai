@@ -141,6 +141,7 @@ impl Rerun {
                  Once the cause is gone: hgl-ai {command} again {id}"
             ),
             said: vec![("reason".to_owned(), self.reason.clone())],
+            message: None,
         };
         Report::new(halted, Decides::Control(to), tuning)
     }

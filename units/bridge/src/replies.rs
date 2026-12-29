@@ -814,8 +814,8 @@ fn public(ask: &Value) -> Value {
     row
 }
 
-/// The match of a reply: the public snapshot of the wait that it ends. None:
-/// the reply is not proven and the wait stays.
+/// The match of a reply: the wait's public fields and its private Ready flow.
+/// None: the reply is not proven and the wait stays.
 pub(super) async fn prove(
     bus: &Bus,
     value: &Value,
@@ -835,7 +835,13 @@ pub(super) async fn prove(
         }
         _ => None,
     };
-    Ok(row.as_ref().map(public))
+    Ok(row.map(|row| {
+        let mut matched = public(&row);
+        if let Some(flow) = row.get("ready_flow") {
+            matched["ready_flow"] = flow.clone();
+        }
+        matched
+    }))
 }
 
 /// Whether `from` is the seat of `value`.
@@ -1994,7 +2000,7 @@ pub(super) fn commit(name: &str, value: &mut Value) {
         if claim["match"]["kind"] != "question"
             && let Some(note) = claim["note"].as_str()
         {
-            value["turn"]["matched"][note] = claim["match"].clone();
+            value["turn"]["matched"][note] = public(&claim["match"]);
         }
         if claim["source"] == name
             && let Some(turn) = value["turn"].as_object_mut()
@@ -2836,10 +2842,9 @@ mod tests {
             assert_eq!(saved["turn"].get("flow"), expected);
             assert_eq!(job.turn.get("flow"), expected);
             assert_eq!(job.request.get("flow"), expected);
-            assert_eq!(
-                job.request["notes"][0]["matched"].get("ready_flow"),
-                snapshot
-            );
+            let matched = &job.request["notes"][0]["matched"];
+            assert_eq!(matched["id"], "ask-a");
+            assert!(matched.get("ready_flow").is_none());
         }
     }
 

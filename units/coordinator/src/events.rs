@@ -323,6 +323,12 @@ fn turn(b: &Value, v: u32) -> Result<()> {
             "invalid refused Ready"
         );
     }
+    if let Some(truncated) = b.get("summary_truncated").filter(|_| v == 3) {
+        ensure!(
+            crate::schema::accepts_at(&schema, "#/properties/summary_truncated", truncated),
+            "invalid turn summary_truncated"
+        );
+    }
     if let Some(parts) = b.get("last_message_parts") {
         ensure!(
             parts.as_u64().is_some_and(|count| count > 0),
