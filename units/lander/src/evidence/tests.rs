@@ -119,9 +119,9 @@ fn hgl_ai_2513_and_hgraph_2215_before_and_across_a_main_move() {
 }
 
 #[test]
-fn status_identifies_the_clean_review_that_cannot_carry_to_new_main() {
+fn status_identifies_the_clean_review_before_the_visit_cutoff() {
     let doc = policy(
-        1,
+        23025,
         r#"
 [[rule]]
 id = "first-landing"
@@ -130,27 +130,37 @@ id = "one"
 [[rule.path.stage]]
 id = "review"
 proof = ["bridge"]
-main = "disjoint"
+main = "any"
+reviewer = { model = ["gpt-6.3-astra", "gpt-6.2-sol", "gemini-4-neon"] }
+seat_not_in = ["contributors"]
+writer_family_counts = true
+after_findings = true
 "#,
     );
-    // The review starts on BASE. Main touches one of the change's paths
-    // before the same-head receipt arrives.
-    let events = [writer(), review(41, false, BASE)];
-    let before = Checked::check(
+    let events = [writer(), review(744_694, false, BASE)];
+    let originals = originals(&events).unwrap();
+    let on_main = |s: &str| s == BASE;
+    let check = |t, after| {
+        let writers = Writers::from_originals(&t, &originals, on_main).unwrap();
+        let reviews = reviews(t, &originals, &writers, after, |_, _| false).unwrap();
+        Checked::from_originals(t, &[], writers, reviews, on_main, |_| {
+            MainFact::NotCarried("main changed a reviewed path".into())
+        })
+    };
+    // The receipt counts when the landing is requested. Main advances
+    // afterward, and the same receipt still counts until the cutoff is applied.
+    let before = check(
         Target {
             main: BASE,
             ..target()
         },
-        &[],
-        &events,
-        |s| s == BASE,
-        |_| unreachable!(),
-        |_, _| false,
-    )
-    .unwrap();
+        0,
+    );
     assert!(judge(Ok(&doc), &before.change, &before.receipts).holds());
+    let moved = check(target(), 0);
+    assert!(judge(Ok(&doc), &moved.change, &moved.receipts).holds());
 
-    let after = check(&events, false);
+    let after = check(target(), 745_129);
     let judged = judge(Ok(&doc), &after.change, &after.receipts);
     let mut standing = crate::standing::Standing::default();
     standing.take(1, Ok(()));
@@ -169,7 +179,8 @@ main = "disjoint"
         under_way: false,
     };
     let status = standing.status(&ask, Some(MAIN), &[], (1, 1));
-    let reason = "worker.review.demo.12 seq 41: main: not carried (global path), needs disjoint";
+    let reason = "worker.review.demo.12 seq 744694: from before the branch's present visit, \
+                  which counts after EVT 745129";
     for line in [&status["summary"], &status["lines"][1]["record"]] {
         assert!(line.as_str().unwrap().contains(reason), "{line}");
     }
