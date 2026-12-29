@@ -60,7 +60,7 @@ the message of what a wait ended names the value. All are durations but
 `merge_main`, the two numbers of `bundle_*`, which triage's prompt shows,
 `comment_bytes` and `since_bytes`, which a prompt shows where it cuts, `run_poll_ms`,
 `git_busy_tries`, `diagnostic_bytes`, `turn_gib`, `cargo_build_jobs`, `rust_test_threads`,
-`clone_url`, `record_repos`, `record_bytes`, `ask_words` and `merge_lost_lines`.
+`clone_url`, `record_repos`, `record_bytes`, `skill_bytes`, `ask_words` and `merge_lost_lines`.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -88,6 +88,7 @@ the message of what a wait ended names the value. All are durations but
 | `clone_url` | `[tree] clone_url` in the same host file | an address with `{repo}` | where the forge has a repository, to read the context layers and records from; it holds no credential |
 | `record_repos` | none | a list of names | the repositories that `hgl-ai record` reads beside the turn's own |
 | `record_bytes` | `24576` | 1024 to 1048576 | the bytes that `hgl-ai record` prints at most of a file |
+| `skill_bytes` | `4096` | 0 to 65536 | bytes for the skill index including its heading, zero disables it |
 | `record_answer` | `60s` | 5 s to 10 min | for the forge to give `hgl-ai record` its file |
 | `ask_words` | `150` | 10 to 2000 | the words that a question to the owner (`hgl-ai ask`) has at most |
 | `merge_lost_lines` | `20` | 0 to 9223372036854775807 | unexpected main lines a merge can remove from one file at Ready |
@@ -1097,11 +1098,57 @@ result's `layers`.
 
 | A session that goes on | It is told |
 | --- | --- |
-| the text on `main` is that of its version | nothing. Where the commit is the same too, nothing is fetched |
+| the text on `main` is that of its version | nothing. Where the commit is the same too, only a skill index needs a fetch |
 | the text differs | the change, or the new text where that is shorter or the old one is not to be had |
 | it has no version of a layer, as that could not be read before | the whole text |
 | its version is from another place, or it is not known from which | the whole text |
-| the request has no `layers` at all, as until #5109 | nothing: what it has is not known. The result has no `layers` either |
+| the request has no `layers` at all, as until #5109 | the configured skill index only. The prompt omits layer text and the result omits `layers` |
+
+After the layers comes a skill index from the tip of each source's `main`, even
+when the request pins a layer. To configure it, add `skills` to the existing
+`context` section of `doc.rules`. Write the whole section, preserving its
+other fields. For example, the new field alone looks like this
+
+```json
+{
+  "skills": {
+    "all": ["wrapper"],
+    "workers": ["{task}"],
+    "control": ["tooling"]
+  }
+}
+```
+
+Roles visits `all`, then `workers` or `control`, then the turn role (such as
+`reviewer`), in list order, once per repository. `{task}` expands to the turn's
+repository. Replace `wrapper` and `tooling` with your repository names and
+include both in `record_repos`.
+Sources outside the turn's record permissions and absent rows contribute nothing.
+
+In `.agents/skills/NAME/SKILL.md`, start with YAML between lines of `---`
+within the first 16 KiB. For example
+
+```yaml
+---
+name: check-changes
+description: Check a change against the release criteria.
+metadata:
+  roles: [reviewer, implementor]
+---
+```
+
+The index lists matching files in Git tree order, omitting lines that would
+exceed `skill_bytes`. Roles reads only the YAML header for the index.
+Use `hgl-ai record` to open the body from `main`.
+
+The seat commands leave native skill discovery enabled. Codex and agy can discover `.agents/skills` in the checkout. Claude Code looks in the skills directory under its own project settings folder.
+Thus a branch-only skill can reach a reviewer through the CLI independently of
+this index. See the seat adapters' `command.rs` files and the vendor guides
+*Build skills*, *Agent skills* and *Extend Claude with skills*.
+
+Instruction files have separate controls. Codex suppresses `AGENTS.md`, Claude
+suppresses `AGENTS.md` and `CLAUDE.md`, and agy 1.6.4 reads `AGENTS.md`,
+`GEMINI.md` and `.agents/rules/*.md`.
 
 A layer without a place in the rules is left out. Rules or a layer that cannot be read stop
 no turn: the prompt has the reason, and the result leaves the layer out, so the next turn

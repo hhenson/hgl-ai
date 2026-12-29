@@ -671,6 +671,7 @@ pub fn start(base: &Base) -> String {
             Err(why) => writeln!(s, "The text of {name} is not at hand: {why}\n"),
         };
     }
+    s.push_str(&base.skills);
     s
 }
 
