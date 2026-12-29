@@ -376,15 +376,15 @@ impl Gate<'_> {
     /// A pass of this head on this main, or on an earlier one that still counts
     /// ([Past]), whoever asked for it. The newest
     /// that still stands: the records behind both statements are read. If none
-    /// does, why the newest pass of each build was refused, by the build's id.
+    /// does, why the newest pass of each build was refused, with the newest refusal first.
     /// `train`: only what that unit train sent proves its gate.
     async fn pass(
         &self,
         hub: &dyn Hub,
         platform: &str,
         train: Option<&TrainJobs>,
-    ) -> Result<Result<(Work, DispatchPass), BTreeMap<String, String>>> {
-        let mut refused = BTreeMap::new();
+    ) -> Result<Result<(Work, DispatchPass), Refusals>> {
+        let mut refused = Refusals::default();
         let shared = train.is_some() || self.change.is_some_and(Change::is_train);
         // A replacement builder can state the same build ID. An older statement
         // that disagrees with the durable record must not hide the current one.
@@ -407,10 +407,12 @@ impl Gate<'_> {
             });
         for (built, verdict) in pairs {
             let id = built.body["id"].as_str().unwrap_or_default().to_owned();
+            refused.newest.get_or_insert_with(|| id.clone());
             // The builder alone can name the recipe it holds from main. Its
             // statement and its record have to agree on it.
             let Some(build_recipe) = built.body["recipe_rev"].as_u64() else {
                 refused
+                    .reasons
                     .entry(id)
                     .or_insert_with(|| "its build names no recipe".into());
                 continue;
@@ -424,6 +426,7 @@ impl Gate<'_> {
             // Without its tree it cannot be told what an earlier one was built from.
             if base.is_some() && built.body["tree"] != *tree {
                 refused
+                    .reasons
                     .entry(id)
                     .or_insert_with(|| "its build states another tree".into());
                 continue;
@@ -462,7 +465,7 @@ impl Gate<'_> {
                     return Err(e.context("a pass of this gate is unread"));
                 }
                 Err(e) => {
-                    refused.entry(id).or_insert_with(|| e.to_string());
+                    refused.reasons.entry(id).or_insert_with(|| e.to_string());
                 }
             }
         }
@@ -540,7 +543,7 @@ impl Gate<'_> {
         hub: &dyn Hub,
         platform: &str,
         jobs: Option<&TrainJobs>,
-    ) -> Result<Result<(Work, DispatchPass), BTreeMap<String, String>>> {
+    ) -> Result<Result<(Work, DispatchPass), Refusals>> {
         ensure!(self.past.is_none(), "a train needs its own gate");
         self.pass(hub, platform, jobs).await
     }
@@ -550,7 +553,7 @@ impl Gate<'_> {
         &self,
         hub: &dyn Hub,
         platform: &str,
-        refusals: &BTreeMap<String, String>,
+        refusals: &Refusals,
         train: Option<OfTrain<'_>>,
     ) -> Result<State> {
         // Asked for on an earlier main, it stays there for as long as that counts.
@@ -580,15 +583,19 @@ impl Gate<'_> {
         hub: &dyn Hub,
         platform: &str,
         (main, tree): (&str, Option<&str>),
-        refusals: &BTreeMap<String, String>,
+        refusals: &Refusals,
         train: Option<OfTrain<'_>>,
     ) -> Result<State> {
         let units = train.is_some_and(|t| t.units);
         // Not of a request that is itself at fault: that would not run either.
         let later = |m: &Message| {
             let of = train.filter(|_| m.body["not_run_cause"] != "invalid-request")?;
-            let why = m.body["reason"].as_str().unwrap_or("no reason given");
-            Some((m.env.time + of.again, format!("not run: {why}")))
+            let reason = m.body["reason"].as_str().unwrap_or("no reason given");
+            let why = match m.body["id"].as_str() {
+                Some(id) => format!("{id}: not run: {reason}"),
+                None => format!("not run: {reason}"),
+            };
+            Some((m.env.time + of.again, why))
         };
         let retries = train.map(|t| t.retries);
         let train = train.is_some();
@@ -686,7 +693,9 @@ impl Gate<'_> {
                     }
                 }
                 if !retry {
-                    held = Some(later(last).ok_or_else(|| not_run("build", platform, &last.body))?);
+                    held = Some(
+                        later(last).ok_or_else(|| not_run("build", platform, &last.body, train))?,
+                    );
                     continue;
                 }
             }
@@ -699,11 +708,16 @@ impl Gate<'_> {
                     return Ok(State::Building(id));
                 }
                 match sent.map(|(_, told)| told) {
-                    // The builder records a build before it replies.
-                    None if recorded(hub, &id).await? => {
-                        return Ok(State::Unheard(Box::new(request)));
-                    }
                     None => {
+                        // The builder records a build before it replies.
+                        let exists = if unproved {
+                            owned.is_some()
+                        } else {
+                            recorded(hub, &id).await?
+                        };
+                        if exists {
+                            return Ok(State::Unheard(Box::new(request)));
+                        }
                         let now = hub.clock().now();
                         return Ok(match held {
                             Some((again, why)) if now < again => State::Held(why),
@@ -754,8 +768,15 @@ impl Gate<'_> {
                     }
                     return Err(failed("tests", platform, run));
                 }
-                let why = refusals.get(&id).map_or("no reason known", String::as_str);
-                anyhow::bail!("{platform}: the pass {id} does not prove this gate: {why}");
+                let own = refusals
+                    .reasons
+                    .get(&id)
+                    .map_or("no reason known", String::as_str);
+                if train {
+                    let (id, why) = refusals.newest().unwrap_or((&id, own));
+                    anyhow::bail!("the pass {id} does not prove this gate: {why}");
+                }
+                anyhow::bail!("{platform}: the pass {id} does not prove this gate: {own}");
             }
             let mut unrun = None;
             let told = self.events("tester", "evt.tester.not_run");
@@ -765,11 +786,24 @@ impl Gate<'_> {
                 }
             }
             if let Some(m) = unrun {
-                held = Some(later(m).ok_or_else(|| not_run("tests", platform, &m.body))?);
+                held = Some(later(m).ok_or_else(|| not_run("tests", platform, &m.body, train))?);
                 continue;
             }
             return Ok(State::Testing(id));
         }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Refusals {
+    newest: Option<String>,
+    reasons: BTreeMap<String, String>,
+}
+
+impl Refusals {
+    pub(crate) fn newest(&self) -> Option<(&str, &str)> {
+        let id = self.newest.as_deref()?;
+        Some((id, self.reasons.get(id)?.as_str()))
     }
 }
 
@@ -1325,10 +1359,14 @@ fn failed(what: &str, platform: &str, id: &str) -> anyhow::Error {
     ends(Status::Fails, "build_failed", "BLOCKED", why)
 }
 
-fn not_run(what: &str, platform: &str, b: &Value) -> anyhow::Error {
+fn not_run(what: &str, platform: &str, b: &Value, train: bool) -> anyhow::Error {
     let reason = b["reason"].as_str().unwrap_or("no reason given");
-    let unmet = lacks(platform, what, reason);
-    match b["id"].as_str() {
+    let id = b["id"].as_str();
+    let unmet = match id.filter(|_| train) {
+        Some(id) => standing::not_run(format!("{platform}: {id}: {what} not run: {reason}")),
+        None => lacks(platform, what, reason),
+    };
+    match id {
         Some(id) => unmet.lacking(id).into(),
         None => unmet.into(),
     }

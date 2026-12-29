@@ -217,7 +217,6 @@ mod tests {
             given: None,
             limits: &Limits::default(),
             relay: false,
-            results: &[],
         });
         assert!(s.starts_with(HEAD), "{s}");
         let order = ["- short-first: ", "You are seat", "do not hold here"];

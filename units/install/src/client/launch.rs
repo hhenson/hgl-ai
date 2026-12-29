@@ -333,11 +333,8 @@ impl Bundle {
         let path = if host.home == host.base {
             let bin = arg(&host.commands().join("bin"))?;
             let local = arg(&host.home.join(".local/bin"))?;
-            let mut cargo = arg(&host.home.join(".cargo/bin"))?;
-            // As `mac::single_path` has it. A seat's own home has no toolchain.
-            if host.role == Role::Single {
-                cargo = format!("{}:{cargo}", arg(&host.home.join("toolchain/bin"))?);
-            }
+            let toolchain = arg(&host.home.join("toolchain/bin"))?;
+            let cargo = arg(&host.home.join(".cargo/bin"))?;
             format!(
                 r#"bin={bin}
 gitdir=
@@ -346,7 +343,7 @@ case "${{PATH-}}" in
     /*:{SYSTEM_PATH}) gitdir=${{PATH%:{SYSTEM_PATH}}} ;;
 esac
 {git}
-export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
+export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{toolchain}:{cargo}"#,
                 git = mac::GIT_CHECK,
             )
         } else {

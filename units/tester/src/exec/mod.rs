@@ -232,6 +232,8 @@ pub struct Resource {
 /// One step to run.
 #[derive(Debug, Clone)]
 pub struct StepSpec {
+    #[cfg(unix)]
+    pub(crate) reuse: Option<std::sync::Arc<crate::lane::reuse::View>>,
     /// Remaining bytes in this suite’s retained output.
     pub log_budget: u64,
     /// Apply the kill limit to the recorded step slice and its nested scopes.

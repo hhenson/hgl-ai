@@ -28,7 +28,6 @@ pub struct Context<'a> {
     pub limits: &'a Limits,
     /// Whether the run reaches the hub through its bridge.
     pub relay: bool,
-    pub results: &'a [String],
 }
 
 /// What comes from the forge is in JSON, the body as each comment, so no text of it passes
@@ -143,9 +142,6 @@ pub fn build(c: Context<'_>) -> String {
     }
     if j.resume().is_some() {
         new_comments(j, c.given, c.limits, &mut s);
-    }
-    for result in c.results {
-        let _ = writeln!(s, "\n{result}\n");
     }
     context(j, c.limits, &mut s);
     s
@@ -1242,6 +1238,9 @@ fn context(j: &Job, limits: &Limits, s: &mut String) {
             item.delivery,
             e
         );
+        if matches!(e["kind"].as_str(), Some("note.build" | "note.test")) && item.matched.is_some() {
+            let _ = writeln!(s, "{}", crate::note_send::work_result(item));
+        }
         let mut body = item.note["body"].clone();
         if matches!(e["kind"].as_str(), Some("note.build" | "note.test"))
             && let Some(logs) = body
@@ -1333,7 +1332,6 @@ mod tests {
                 given: None,
                 limits: &Limits::default(),
                 relay: false,
-                results: &[],
             })
         };
         let s = render(&v);
@@ -1398,7 +1396,6 @@ mod tests {
             given,
             limits,
             relay: false,
-            results: &[],
         })
     }
 
@@ -1563,7 +1560,6 @@ mod tests {
                 given: None,
                 limits: &Limits::default(),
                 relay,
-                results: &[],
             })
         };
         let (with, without) = (told(true), told(false));
@@ -1603,7 +1599,6 @@ mod tests {
                 given: None,
                 limits: &Limits::default(),
                 relay: false,
-                results: &[],
             })
             .contains("Dispute a finding\n- If a reviewer's finding")
         };

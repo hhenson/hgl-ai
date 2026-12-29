@@ -615,7 +615,7 @@ pub enum Cause<'a> {
     /// The turn's rule allows Ready at the pushed head.
     Pushed(Option<u64>),
     /// The note of the tester's matched release pass.
-    Pass(&'a Item, &'a Value),
+    Pass(&'a Item),
     /// The request of an override, which set the pass aside, and the task's pull request.
     Override(&'a str, Option<u64>),
 }
@@ -627,20 +627,19 @@ fn stated(value: &Value) -> &str {
         .unwrap_or("unknown")
 }
 
-fn result_line(text: &mut String, label: &str, id: &Value, result: &Value, note: &Value) {
-    let field = |key: &str| result.get(key).unwrap_or(&note[key]);
-    let arch = field("arch")
+fn result_line(text: &mut String, label: &str, id: &Value, result: &Value) {
+    let arch = result["arch"]
         .as_str()
         .map_or_else(String::new, |arch| format!("/{}", single_line(arch, 64)));
     let _ = writeln!(
         text,
         "{label} {} ({}) on {}{arch}, host {}.",
         single_line(stated(id), 160),
-        single_line(stated(field("status")), 64),
-        single_line(stated(field("platform")), 64),
-        single_line(stated(field("host")), 64),
+        single_line(stated(&result["status"]), 64),
+        single_line(stated(&result["platform"]), 64),
+        single_line(stated(&result["host"]), 64),
     );
-    match field("steps").as_array() {
+    match result["steps"].as_array() {
         Some(steps) if !steps.is_empty() => {
             for step in steps {
                 let name = single_line(stated(&step["name"]), 80);
@@ -665,16 +664,16 @@ fn result_line(text: &mut String, label: &str, id: &Value, result: &Value, note:
                 let _ = writeln!(text, "- {name} {status}{detail}");
             }
         }
-        Some(_) if result.get("steps").is_some() => text.push_str("No steps recorded.\n"),
+        Some(_) => text.push_str("No steps recorded.\n"),
         _ => text.push_str("Steps unknown.\n"),
     }
 }
 
 /// The admitted build or test result as it is shown to the author and the reviewer.
-pub(crate) fn work_result(item: &Item, result: &Value) -> String {
+pub(crate) fn work_result(item: &Item) -> String {
     let body = &item.note["body"];
     let test = item.note["env"]["kind"] == "note.test";
-    let unknown = Value::Null;
+    let result = item.matched.as_ref().map_or(&Value::Null, |m| &m["result"]);
     let subject = if test && body["kind"] == "release" {
         "Release tests"
     } else if test {
@@ -697,77 +696,23 @@ pub(crate) fn work_result(item: &Item, result: &Value) -> String {
         "{subject} {status} at this head ({}).\n\n",
         single_line(head, 64)
     );
-    let (build_id, build_note) = if test {
-        (&body["build"], &unknown)
-    } else {
-        (&body["id"], body)
-    };
-    result_line(&mut text, "Build", build_id, &result["build"], build_note);
+    let build_id = &body[if test { "build" } else { "id" }];
+    if !result.is_object() {
+        let _ = write!(
+            text,
+            "Build {}. The platform, host, test run and steps are unknown to the bridge.",
+            single_line(stated(build_id), 160)
+        );
+        return text;
+    }
+    result_line(&mut text, "Build", build_id, &result["build"]);
     if test {
         text.push('\n');
-        result_line(&mut text, "Test run", &body["id"], &result["test"], body);
+        let run = &result["test"];
+        result_line(&mut text, "Test run", &run["id"], run);
     }
     text.truncate(text.trim_end().len());
     text
-}
-
-/// Read only the work named by an admitted reply, through the role's bridge.
-pub(crate) async fn work_records(bridge: Option<&crate::prepared::Bridge>, item: &Item) -> Value {
-    let Some(bridge) = bridge.filter(|_| item.matched.is_some()) else {
-        return Value::Null;
-    };
-    let body = &item.note["body"];
-    let test = match item.note["env"]["kind"].as_str() {
-        Some("note.test") => true,
-        Some("note.build") => false,
-        _ => return Value::Null,
-    };
-    let mut result = json!({});
-    let build = &body[if test { "build" } else { "id" }];
-    if let Some(id) = build.as_str().filter(|id| build_id(id)) {
-        let name = format!("doc.builder.build.{id}");
-        let status = if test {
-            Some("pass")
-        } else {
-            body["status"].as_str()
-        };
-        if let Ok(record) = crate::distil::document(bridge, &name).await
-            && matches_work(&record, body, id)
-            && status.is_some_and(|status| record["status"] == status)
-        {
-            result["build"] = record;
-        }
-    }
-    if test
-        && body["steps"].as_array().is_none_or(Vec::is_empty)
-        && let Some(id) = body["id"].as_str().filter(|id| build_id(id))
-    {
-        let name = format!("doc.tester.run.{id}");
-        if let Ok(record) = crate::distil::document(bridge, &name).await
-            && matches_work(&record, body, id)
-            && [
-                "build", "status", "kind", "purpose", "platform", "host", "tests",
-            ]
-            .iter()
-            .all(|key| body.get(*key).is_none_or(|stated| record[*key] == *stated))
-            && (body["status"] != "pass"
-                || record["steps"].as_array().is_some_and(|steps| {
-                    steps
-                        .iter()
-                        .all(|step| matches!(step["status"].as_str(), Some("pass" | "skipped")))
-                }))
-        {
-            result["test"] = record;
-        }
-    }
-    result
-}
-
-fn matches_work(record: &Value, note: &Value, id: &str) -> bool {
-    record["id"] == id
-        && ["head", "repo"]
-            .iter()
-            .all(|key| note.get(*key).is_none_or(|stated| record[*key] == *stated))
 }
 
 /// `branch` is the remote branch that has `head`. A first Ready has no pull request. The
@@ -785,7 +730,7 @@ pub fn stamp_ready(
     about["head"] = json!(head);
     let (pr, tests) = match cause {
         Cause::Pushed(pr) => (*pr, String::new()),
-        Cause::Pass(item, _) => {
+        Cause::Pass(item) => {
             let pr = item.note["env"]["about"]["pr"].as_u64().filter(|n| *n > 0);
             (pr, String::new())
         }
@@ -802,7 +747,7 @@ pub fn stamp_ready(
             rule["rev"]
         );
         match cause {
-            Cause::Pass(..) => format!(
+            Cause::Pass(_) => format!(
                 "This completed the original standalone test wait. The current turn carries {rule}, which supplies no test pass."
             ),
             Cause::Override(..) => format!("{tests} The current turn carries {rule}."),
@@ -831,13 +776,13 @@ pub fn stamp_ready(
         b.model,
         said.unwrap_or("The author's text for this head is not at hand.")
     );
-    if let Cause::Pass(item, records) = cause {
+    if let Cause::Pass(item) = cause {
         if said.is_some() {
             text.push_str("\n\nThe bridge added this result after the author's text above.\n\n");
         } else {
             text.push_str("\n\nThe bridge added this result.\n\n");
         }
-        text.push_str(&work_result(item, records));
+        text.push_str(&work_result(item));
     }
     let mut body = json!({"text":text,"branch":branch});
     if let Some(headline) = headline {
@@ -874,22 +819,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_test_failure_with_an_older_match_reports_unknown_build_details() {
+    fn a_test_failure_with_an_older_match_reports_missing_evidence() {
         let item = Item {
             seq: 1,
             delivery: 1,
             note: json!({"env":{"kind":"note.test"},"body":{
-                "id":"run-1","build":"build-1","kind":"release","status":"fail",
+                "id":"run-1","build":"build-1","head":"a".repeat(40),"kind":"release","status":"fail",
                 "platform":"linux","host":"tester-a","steps":[{"name":"unit","status":"fail"}]
             }}),
             matched: Some(json!({"id":"ask-1","kind":"build"})),
         };
-        let result = work_result(&item, &Value::Null);
-        assert!(result.contains("Release tests failed at this head (unknown)."));
-        assert!(
-            result.contains("Build build-1 (unknown) on unknown, host unknown.\nSteps unknown.")
-        );
-        assert!(result.contains("Test run run-1 (fail) on linux, host tester-a.\n- unit fail"));
+        let result = work_result(&item);
+        assert!(result.contains(&format!(
+            "Release tests failed at this head ({}).",
+            "a".repeat(40)
+        )));
+        assert!(result.contains("Build build-1."));
+        assert!(result.contains("platform, host, test run and steps are unknown to the bridge"));
+        assert!(!result.contains("run-1"));
+        assert!(!result.contains("tester-a"));
+        assert!(!result.contains("- unit fail"));
     }
 
     #[test]

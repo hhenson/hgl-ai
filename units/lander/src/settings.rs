@@ -86,7 +86,7 @@ pub struct Figures {
     pub ask_seconds: u32,
     /// How many asks have a gate under way at once. 1: only the first in line.
     pub gates_ahead: u32,
-    /// How many changes a gate of a repository-only project may cover. 0: no new gate.
+    /// Maximum changes in a shared train. Zero pauses admission and drains shared trains.
     pub batch: u32,
     /// Maximum number of repository trains with a gate in flight.
     pub trains: u32,
@@ -531,7 +531,8 @@ pub struct RecipeWait {
 pub struct Settings {
     #[serde(default)]
     pub recipe_wait: BTreeMap<String, RecipeWait>,
-    /// Explicit opt-in. Only repositories with the sole target `repository`.
+    /// Opt-in for shared repository trains (sole `repository` target) or unit trains.
+    /// Unit trains also require the coordinated Forge receiver setting.
     #[serde(default)]
     pub train_repositories: std::collections::BTreeSet<String>,
     #[serde(default)]

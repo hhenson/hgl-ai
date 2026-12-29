@@ -148,9 +148,9 @@ async fn single_gate(tip: &Tip, admission: Admission, tree: &Tree) -> Result<()>
         .await?;
     assert_eq!(targets, [target(unit)]);
     assert_eq!(jobs.len(), 1);
-    assert_eq!(jobs[0].0, plan::recipe_rev(tree[&file].as_bytes()));
-    assert_eq!(jobs[0].1.body["base"], gate.members[0].staged.main);
-    assert_eq!(jobs[0].1.body["head"], gate.tip().merge);
+    assert_eq!(jobs[0].revision, plan::recipe_rev(tree[&file].as_bytes()));
+    assert_eq!(jobs[0].draft.body["base"], gate.members[0].staged.main);
+    assert_eq!(jobs[0].draft.body["head"], gate.tip().merge);
     Ok(())
 }
 
@@ -331,11 +331,16 @@ async fn one_gate_uses_the_published_base_and_tip_while_the_next_train_grows() -
     assert_eq!(targets, ["bravo", "kit", "alpha", "contracts"].map(target));
     let mut ids = BTreeSet::new();
     assert_eq!(jobs.len(), 7);
-    for ((revision, job), (unit, platform)) in jobs.iter().zip(
+    for (pair, (unit, platform)) in jobs.iter().zip(
         targets
             .iter()
             .flat_map(|t| t.platforms.iter().map(|p| (&t.unit, p))),
     ) {
+        let UnitPair {
+            revision,
+            draft: job,
+            ..
+        } = pair;
         assert!(ids.insert(job.id.as_ref().unwrap()));
         assert_eq!(
             *revision,
@@ -394,7 +399,7 @@ async fn the_plans_of_many_units_are_read_in_groups_that_fit() -> Result<()> {
     assert_eq!(*asked.borrow(), files);
     assert!(targets.iter().map(|t| &t.unit).eq(&units));
     let revisions = files.iter().map(|file| plan::recipe_rev(file.as_bytes()));
-    assert!(jobs.iter().map(|(revision, _)| *revision).eq(revisions));
+    assert!(jobs.iter().map(|pair| pair.revision).eq(revisions));
     // The files of one group cannot stand in for those of another.
     let short = async |files: &[String]| Ok(vec![Some(String::new()); files.len() - 1]);
     assert!(tip.unit_plan(&gate, short).await.is_err());
@@ -450,7 +455,7 @@ async fn even_a_root_only_member_in_a_unit_repository_requires_full_coverage() -
         .unit_plan(&gate, async |_| Ok(vec![Some(String::new())]))
         .await?;
     assert_eq!(jobs.len(), 1);
-    assert_eq!(jobs[0].1.body["full"], true);
+    assert_eq!(jobs[0].draft.body["full"], true);
     assert!(
         tip.unit_plan(&gate, async |_| Ok(vec![Some("changed".into())]))
             .await
