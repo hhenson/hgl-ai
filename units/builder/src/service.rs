@@ -234,11 +234,19 @@ async fn get(h: &dyn Hub, id: &str) -> Result<Doc> {
     crate::build::check_build_id(id)?;
     h.doc_get(&key(id)).await?.context("unknown build")
 }
-pub(crate) async fn saved_host(h: &dyn Hub, id: &str, follow: bool) -> Result<String> {
-    let mut row = get(h, id).await?;
-    if follow && work(&row.value) != id {
-        row = get(h, work(&row.value)).await?;
+pub(crate) async fn saved_work(h: &dyn Hub, id: &str) -> Result<Doc> {
+    let row = get(h, id).await?;
+    match row.value["reused"]["from"].as_str() {
+        Some(source) if source != id => get(h, source).await,
+        _ => Ok(row),
     }
+}
+pub(crate) async fn saved_host(h: &dyn Hub, id: &str, follow: bool) -> Result<String> {
+    let row = if follow {
+        saved_work(h, id).await?
+    } else {
+        get(h, id).await?
+    };
     Ok(field(&row.value, "host")?.to_owned())
 }
 /// A worker reads the logs of its own task alone (hgl-ai#4334). `r` is the record that the

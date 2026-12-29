@@ -39,7 +39,7 @@ struct Schedule<'a> {
     summary: Summary,
     started: Instant,
     stop_rest: Option<String>,
-    stopped_after_exit_failure: bool,
+    stopped_after_failure: bool,
     unreachable: bool,
     /// What the last look found its first step waiting for at the step pool.
     waiting: Option<AdmissionWait>,
@@ -92,7 +92,7 @@ impl<'a> Schedule<'a> {
             summary,
             started,
             stop_rest: None,
-            stopped_after_exit_failure: false,
+            stopped_after_failure: false,
             unreachable: false,
             waiting: None,
         }
@@ -116,14 +116,19 @@ impl<'a> Schedule<'a> {
             return;
         }
         let mut needed = vec![false; self.slots.len()];
+        let mut later_executes = false;
+        let mut later_barrier_executes = false;
         for (index, slot) in self.slots.iter_mut().enumerate().rev() {
             if slot.plan.is_skipped() {
                 continue;
             }
             // Packing needs fresh artifact files and executable Cargo outputs.
-            // An executing dependent needs its prerequisites' workspace output.
+            // Executing steps need fresh outputs from prerequisites and earlier
+            // steps ordered before them by an unaudited barrier.
             let position = u32::try_from(index + 1).ok();
             if !needed[index]
+                && !later_barrier_executes
+                && (slot.step.parallel_safe || !later_executes)
                 && slot.step.artifacts.is_empty()
                 && slot.step.name != "pack"
                 && let Some(pass) = prior.iter().find(|pass| {
@@ -151,6 +156,8 @@ impl<'a> Schedule<'a> {
                 self.findings[index].retain_tests(pass.test_counts.unwrap_or_default());
                 slot.summary = Some(pass);
             } else {
+                later_executes = true;
+                later_barrier_executes |= !slot.step.parallel_safe;
                 for &dep in &slot.deps {
                     needed[dep] = true;
                 }
@@ -477,12 +484,12 @@ impl<'a> Schedule<'a> {
                 self.summary.reason = Some(reason.clone());
             }
             if self.stop_rest.is_none() {
-                self.stopped_after_exit_failure = st.status == StepStatus::Fail
-                    && st.exit.is_some_and(|exit| exit != 0)
-                    && st.limit.is_none();
+                // Record why siblings stopped. A time limit on the failed step
+                // still makes the result retryable in its own right.
+                self.stopped_after_failure = st.status == StepStatus::Fail;
             }
             if st.status == StepStatus::Stopped
-                && self.stopped_after_exit_failure
+                && self.stopped_after_failure
                 && !ctx.build_stop.is_cancelled()
             {
                 st.reason = Some(crate::build::FAIL_FAST_STOP.into());
