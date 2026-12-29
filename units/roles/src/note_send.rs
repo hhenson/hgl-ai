@@ -615,7 +615,7 @@ pub enum Cause<'a> {
     /// The turn's rule allows Ready at the pushed head.
     Pushed(Option<u64>),
     /// The note of the tester's matched release pass.
-    Pass(&'a Item),
+    Pass(&'a Item, &'a Value),
     /// The request of an override, which set the pass aside, and the task's pull request.
     Override(&'a str, Option<u64>),
 }
@@ -668,11 +668,10 @@ fn result_line(text: &mut String, label: &str, id: &Value, result: &Value, note:
 }
 
 /// The admitted build or test result as it is shown to the author and the reviewer.
-pub(crate) fn work_result(item: &Item) -> String {
+pub(crate) fn work_result(item: &Item, result: &Value) -> String {
     let body = &item.note["body"];
     let test = item.note["env"]["kind"] == "note.test";
     let unknown = Value::Null;
-    let result = item.matched.as_ref().map_or(&unknown, |m| &m["result"]);
     let subject = if test && body["kind"] == "release" {
         "Release tests"
     } else if test {
@@ -709,6 +708,56 @@ pub(crate) fn work_result(item: &Item) -> String {
     text
 }
 
+/// Read only the work named by an admitted reply, through the role's bridge.
+pub(crate) async fn work_records(bridge: Option<&crate::prepared::Bridge>, item: &Item) -> Value {
+    let Some(bridge) = bridge.filter(|_| item.matched.is_some()) else {
+        return Value::Null;
+    };
+    let body = &item.note["body"];
+    let test = match item.note["env"]["kind"].as_str() {
+        Some("note.test") => true,
+        Some("note.build") => false,
+        _ => return Value::Null,
+    };
+    let mut result = json!({});
+    let build = &body[if test { "build" } else { "id" }];
+    if let Some(id) = build.as_str().filter(|id| build_id(id)) {
+        let name = format!("doc.builder.build.{id}");
+        let status = if test { Some("pass") } else { body["status"].as_str() };
+        if let Ok(record) = crate::distil::document(bridge, &name).await
+            && matches_work(&record, body, id)
+            && status.is_some_and(|status| record["status"] == status)
+        {
+            result["build"] = record;
+        }
+    }
+    if test
+        && body["steps"].as_array().is_none_or(Vec::is_empty)
+        && let Some(id) = body["id"].as_str().filter(|id| build_id(id))
+    {
+        let name = format!("doc.tester.run.{id}");
+        if let Ok(record) = crate::distil::document(bridge, &name).await
+            && matches_work(&record, body, id)
+            && ["build", "status", "kind", "purpose", "platform", "host", "tests"]
+                .iter()
+                .all(|key| body.get(*key).is_none_or(|stated| record[*key] == *stated))
+            && (body["status"] != "pass" || record["steps"].as_array().is_some_and(|steps| {
+                steps.iter().all(|step| matches!(step["status"].as_str(), Some("pass" | "skipped")))
+            }))
+        {
+            result["test"] = record;
+        }
+    }
+    result
+}
+
+fn matches_work(record: &Value, note: &Value, id: &str) -> bool {
+    record["id"] == id
+        && ["head", "repo"]
+            .iter()
+            .all(|key| note.get(*key).is_none_or(|stated| record[*key] == *stated))
+}
+
 /// `branch` is the remote branch that has `head`. A first Ready has no pull request. The
 /// author's words, from the ask at this head, go to the reviewer with it (hgl-ai#3108).
 /// The headline comes first in them, and in a field of its own for the owner's page.
@@ -724,7 +773,7 @@ pub fn stamp_ready(
     about["head"] = json!(head);
     let (pr, tests) = match cause {
         Cause::Pushed(pr) => (*pr, String::new()),
-        Cause::Pass(item) => {
+        Cause::Pass(item, _) => {
             let pr = item.note["env"]["about"]["pr"].as_u64().filter(|n| *n > 0);
             (pr, String::new())
         }
@@ -741,7 +790,7 @@ pub fn stamp_ready(
             rule["rev"]
         );
         match cause {
-            Cause::Pass(_) => format!(
+            Cause::Pass(..) => format!(
                 "This completed the original standalone test wait. The current turn carries {rule}, which supplies no test pass."
             ),
             Cause::Override(..) => format!("{tests} The current turn carries {rule}."),
@@ -770,13 +819,13 @@ pub fn stamp_ready(
         b.model,
         said.unwrap_or("The author's text for this head is not at hand.")
     );
-    if let Cause::Pass(item) = cause {
+    if let Cause::Pass(item, records) = cause {
         if said.is_some() {
             text.push_str("\n\nThe bridge added this result after the author's text above.\n\n");
         } else {
             text.push_str("\n\nThe bridge added this result.\n\n");
         }
-        text.push_str(&work_result(item));
+        text.push_str(&work_result(item, records));
     }
     let mut body = json!({"text":text,"branch":branch});
     if let Some(headline) = headline {
@@ -823,7 +872,7 @@ mod tests {
             }}),
             matched: Some(json!({"id":"ask-1","kind":"build"})),
         };
-        let result = work_result(&item);
+        let result = work_result(&item, &Value::Null);
         assert!(result.contains("Release tests failed at this head (unknown)."));
         assert!(result.contains("Build build-1 (unknown) on unknown, host unknown.\nSteps unknown."));
         assert!(result.contains("Test run run-1 (fail) on linux, host tester-a.\n- unit fail"));

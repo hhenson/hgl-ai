@@ -806,7 +806,6 @@ fn public(ask: &Value) -> Value {
         "platform",
         "arch",
         "ready_alternatives",
-        "result",
     ] {
         if let Some(value) = ask.get(key) {
             row[key] = value.clone();
@@ -1387,20 +1386,13 @@ fn answer_id(by: &str, request: &str, old: &str) -> Option<String> {
 
 /// What a record and a summary both state is equal. What the record leaves out has the
 /// value that its plan has then, and a summary that states it states that one.
-/// An empty release pass step list supplies no names; the verified run supplies them.
 fn agrees(record: &Value, body: &Value) -> bool {
     const STATED: [&str; 15] = [
         "id", "repo", "head", "base_sha", "host", "platform", "arch", "status", "kind", "build",
         "builder", "purpose", "unit", "steps", "tests",
     ];
     let equal = |key: &&str| match (record.get(*key), body.get(*key)) {
-        (Some(kept), Some(stated)) => {
-            kept == stated
-                || (*key == "steps"
-                    && body["kind"] == "release"
-                    && body["status"] == "pass"
-                    && stated.as_array().is_some_and(Vec::is_empty))
-        }
+        (Some(kept), Some(stated)) => kept == stated,
         _ => true,
     };
     STATED.iter().all(equal)
@@ -1683,32 +1675,6 @@ pub(super) async fn ready_recorded(bus: &Bus, seat: &Value, ask: &Value) -> Resu
         && targets(&build, seat))
 }
 
-/// Evidence for the author's turn, without logs, paths or the private request.
-fn result_fields(record: &Value) -> Value {
-    let mut fields = json!({});
-    for key in ["id", "head", "platform", "arch", "host", "status"] {
-        if let Some(value) = record.get(key) {
-            fields[key] = value.clone();
-        }
-    }
-    if let Some(steps) = record["steps"].as_array() {
-        let rows = steps
-            .iter()
-            .map(|step| {
-                let mut row = json!({});
-                for key in ["name", "status", "reason", "selection", "trigger_skip", "left_for"] {
-                    if let Some(value) = step.get(key) {
-                        row[key] = value.clone();
-                    }
-                }
-                row
-            })
-            .collect::<Vec<_>>();
-        fields["steps"] = Value::Array(rows);
-    }
-    fields
-}
-
 /// The builder's or the tester's reply against the records of the work: the
 /// row as verified, with the work that is in force. None: not proven.
 async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<Option<Value>> {
@@ -1930,10 +1896,6 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
         plan(&mut row, ask["kind"].as_str().unwrap_or_default(), &request);
     }
     row["ref"] = json!(work);
-    row["result"]["build"] = result_fields(&build);
-    if let Some(run) = &run {
-        row["result"]["test"] = result_fields(run);
-    }
     Ok(candidate(&bus.senders, value, &row, msg).then_some(row))
 }
 
@@ -3377,18 +3339,6 @@ mod tests {
         rig.put(BUILDS, &made).await;
         rig.put(RUNS, &good).await;
         assert_eq!(rig.proves(&ask, &of(&good)).await, Some(json!(FIRST)));
-        let no_names = changed(&good, |r| r["steps"] = json!([]));
-        let matched = prove(&rig.bus, &desk(), &ask, &of(&no_names))
-            .await
-            .unwrap()
-            .unwrap();
-        let shown = public(&matched);
-        assert_eq!(shown["result"]["build"]["steps"][0]["name"], "compile");
-        assert_eq!(shown["result"]["test"]["steps"][0]["name"], "unit");
-        assert!(shown["result"]["build"].get("asked").is_none());
-        assert!(shown["result"]["test"].get("log_dir").is_none());
-        let wrong_name = changed(&good, |r| r["steps"][0]["name"] = json!("other"));
-        assert_eq!(rig.proves(&ask, &of(&wrong_name)).await, None);
         for (key, other) in [
             ("builder", json!("build-b")),
             ("notify", json!("other")),

@@ -664,7 +664,7 @@ async fn a_ready_rule_selects_what_goes_out_after_push() {
             note: json!({"env":{"kind":"note.test"},"body":{"build":"build-1","kind":"release","status":"pass"}}),
             matched: None,
         };
-        let cause = Cause::Pass(&pass);
+        let cause = Cause::Pass(&pass, &Value::Null);
         let ready = note_send::stamp_ready(&job, &cause, "task", &head, None, None);
         assert_eq!(ready["body"].get("rule"), request.get("flow"));
         assert!(
@@ -709,16 +709,17 @@ async fn a_ready_rule_selects_what_goes_out_after_push() {
             "id":"run-1","build":"build-1","head":head,"kind":"release","status":"pass",
             "platform":"macos","arch":"aarch64","host":"tester-a","steps":[]
         }}),
-        matched: Some(json!({"result":{
+        matched: Some(json!({"kind":"build","purpose":"ready"})),
+    };
+    let records = json!({
             "build":{"host":"builder-a","platform":"macos","arch":"aarch64","status":"pass",
                 "steps":[{"name":"compile","status":"pass"},
                     {"name":"docs","status":"skipped","selection":"unrelated"}]},
             "test":{"steps":[{"name":"unit","status":"pass"},
                 {"name":"gate","status":"skipped","left_for":"train"}]}
-        }})),
-    };
+    });
     let ready = note_send::stamp_ready(
-        &job, &Cause::Pass(&pass), "topic", &head, Some("Release tests pending."), None,
+        &job, &Cause::Pass(&pass, &records), "topic", &head, Some("Release tests pending."), None,
     );
     assert_eq!(ready["body"]["rule"], request["flow"]);
     let text = ready["body"]["text"].as_str().unwrap();
@@ -1140,7 +1141,13 @@ async fn run_held(
     // discovered, or push a head to make its own precondition true.
     let over = j.ready.as_ref();
     let over = over.map(|o| Cause::Override(&o.request, kept.pr));
-    if let Some(cause) = j.pass().map(Cause::Pass).or(over) {
+    let pass = j.pass();
+    let bridge = control.bridge.clone();
+    let records = match pass {
+        Some(item) => control.step(note_send::work_records(bridge.as_ref(), item)).await,
+        None => Value::Null,
+    };
+    if let Some(cause) = pass.map(|item| Cause::Pass(item, &records)).or(over) {
         let pushed = match &j.ready {
             Some(o) => {
                 let trees = &ck.trees;
@@ -1185,7 +1192,7 @@ async fn run_held(
         draft.round_end(&end, true);
         let waiting = ask::waiting(j, &Outbox::default(), &kept);
         let fits = match cause {
-            Cause::Pass(pass) => check_pass(j, &pass.note, &start),
+            Cause::Pass(pass, _) => check_pass(j, &pass.note, &start),
             Cause::Pushed(..) => unreachable!("only a pass or override starts a Ready turn"),
             // Its head is checked, and an open question holds it as it does a pass. The
             // operator asked, so the turn says that no Ready went out.
@@ -1284,6 +1291,19 @@ async fn run_held(
             } else {
                 Ask::of(&ck.trees, main.as_deref())?
             };
+            let bridge = control.bridge.clone();
+            let results = control.step(async {
+                let mut results = Vec::new();
+                for item in j.items().iter().filter(|item| {
+                    item.matched.is_some()
+                        && matches!(item.note["env"]["kind"].as_str(), Some("note.build" | "note.test"))
+                }) {
+                    let records = note_send::work_records(bridge.as_ref(), item).await;
+                    results.push(note_send::work_result(item, &records));
+                }
+                results
+            }).await;
+            ensure!(control.ended().is_none(), "ended before the run");
             let task = prompt::build(prompt::Context {
                 job: j,
                 file: &ck.meta,
@@ -1295,6 +1315,7 @@ async fn run_held(
                 given: kept.given.get(&j.session_name()),
                 limits: &limits,
                 relay: control.bridge.is_some(),
+                results: &results,
             });
             let prompt = prompt::start(&base) + &task;
             launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await

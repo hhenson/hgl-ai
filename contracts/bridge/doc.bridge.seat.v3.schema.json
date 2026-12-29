@@ -179,10 +179,6 @@
           },
           "arch": {
             "$ref": "../builder/req.builder.run.v2.schema.json#/properties/arch"
-          },
-          "result": {
-            "type": "object",
-            "description": "Optional on an admitted build or test match only. The bridge keeps the result evidence from the records it verified under build and, for note.test, test. Each record copies only id, head, platform, arch, host, status and steps where present. Each step copies only name, status, reason, selection, trigger_skip and left_for. The snapshot is for display and does not change the scope or authority of the match."
           }
         },
         "required": [
