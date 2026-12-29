@@ -309,10 +309,11 @@ mod tests {
     fn a_job_without_mounts_keeps_its_paths_and_its_command() {
         let none = Mounts(Vec::new());
         assert_eq!(none.translate("-I/work/job 1/src"), "-I/work/job 1/src");
-        let mut command = Command::new("/bin/pwd");
-        command.current_dir("/usr").stdin(Stdio::null());
+        let mut command = Command::new("demo");
+        command.arg("--flag").current_dir("/work/job 1/src");
+        let before = format!("{command:?}");
         none.install(&mut command).unwrap();
-        assert_eq!(command.output().unwrap().stdout, b"/usr\n");
+        assert_eq!(format!("{command:?}"), before);
     }
 
     #[test]
