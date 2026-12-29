@@ -19,7 +19,6 @@ use windows_sys::Win32::{
             JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
             QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
         },
-        SystemServices::JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO,
         Threading::{
             GetCurrentProcess, INFINITE, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
             WaitForMultipleObjects,
@@ -131,33 +130,35 @@ impl Job {
 // Termination requests cancellation of pending writes. The job's active
 // count, not return from TerminateJobObject, proves all members have exited.
 fn drain(job: HANDLE, port: HANDLE) -> Result<()> {
-    let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-    // SAFETY: the caller keeps the private job and port open. The buffers
-    // match their API types. Job packets carry opaque values, never dereferenced.
-    unsafe {
-        if QueryInformationJobObject(
-            job,
-            JobObjectBasicAccountingInformation,
-            ptr::from_mut(&mut accounting).cast(),
-            size_of_val(&accounting) as u32,
-            ptr::null_mut(),
-        ) == 0
-        {
+    let active = || {
+        let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: the caller keeps the private job open. The buffer matches its API type.
+        let known = unsafe {
+            QueryInformationJobObject(
+                job,
+                JobObjectBasicAccountingInformation,
+                ptr::from_mut(&mut accounting).cast(),
+                size_of_val(&accounting) as u32,
+                ptr::null_mut(),
+            )
+        };
+        if known == 0 {
             return Err(io::Error::last_os_error()).context("query remaining step processes");
         }
-        if accounting.ActiveProcesses == 0 {
-            return Ok(());
-        }
+        Ok(accounting.ActiveProcesses)
+    };
+    // Read once for each job, so a change needs no restart.
+    let wait = crate::drain::look_again_ms(crate::settings::process_path().ok());
+    let packet = || {
         let (mut message, mut key, mut value) = (0, 0, ptr::null_mut());
-        loop {
-            if GetQueuedCompletionStatus(port, &mut message, &mut key, &mut value, INFINITE) == 0 {
-                return Err(io::Error::last_os_error()).context("wait for step descendants");
-            }
-            if message == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO {
-                return Ok(());
-            }
+        // SAFETY: the caller keeps the private port open. Job packets carry opaque
+        // values, never dereferenced.
+        match unsafe { GetQueuedCompletionStatus(port, &mut message, &mut key, &mut value, wait) } {
+            0 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
         }
-    }
+    };
+    crate::drain::until_empty(active, packet)
 }
 
 /// Before releasing a worker, check cancellation and service exit.

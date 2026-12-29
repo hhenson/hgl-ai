@@ -298,6 +298,12 @@ Finish cleanup before returning. Only success after a stop reports a clean exit.
 Configure SCM restart actions and `SERVICE_CONFIG_FAILURE_ACTIONS_FLAG` so a
 reported failure also restarts the service. The dispatcher never restarts a worker.
 
+On Windows each step runs in a job. After the step, `windows::job::Job::finish` ends what is
+left in it and waits until Windows counts no process there. Windows tells of each end, but
+may lose word, so the count is read again after `[kit] job_look_again` (default `1s`, from 1s
+to 60s) without any. It is read for each job, so a change needs no restart. A bad value
+gives a line in the log and the default.
+
 ## Ready, for systemd
 
 Under `Type=notify` a service sends `READY=1` to `NOTIFY_SOCKET` once: when it takes its
