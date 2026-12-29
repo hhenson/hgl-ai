@@ -3,6 +3,10 @@ use super::*;
 #[tokio::test(start_paused = true)]
 async fn ready_updates_the_generated_closing_block() {
     for (text, expected) in [
+        ("Closes #41,#43", "Closes #12\nAlso settles #41, #43"),
+        ("Closes #41, #43", "Closes #12\nAlso settles #41, #43"),
+        ("Closes #404, #405 after review", "Closes #12"),
+        ("Closes the gap, #404", "Closes #12"),
         (
             "Closes #41\nAlso settles #43, #41\nCloses #12",
             "Closes #12\nAlso settles #41, #43",
@@ -62,6 +66,12 @@ async fn ready_updates_the_generated_closing_block() {
 async fn invalid_closing_targets_are_refused_to_the_worker_before_creating_a_pr() {
     for (line, reason) in [
         ("Closes #404", "#404 is not an issue in demo"),
+        ("Closes #404, #405", "#404 is not an issue in demo"),
+        ("Closes #41, #404", "#404 is not an issue in demo"),
+        (
+            "Closes other/repo#41, #43",
+            "must name issues in this repository",
+        ),
         (
             "Closes https://forge.example/other/repo/issues/41",
             "must name issues in this repository",
