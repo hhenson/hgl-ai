@@ -1,0 +1,42 @@
+{
+  "repos": [
+    "demo"
+  ],
+  "accounts": {
+    "claude-a": {
+      "host": "host-a",
+      "user": "hgl",
+      "runtime": "claude",
+      "plan": "max",
+      "workers": 4,
+      "models": {
+        "claude-opus-5-5": {
+          "workers": 2
+        }
+      }
+    }
+  },
+  "refill": {
+    "enabled": true,
+    "repos": [
+      "demo"
+    ],
+    "accounts": [
+      "claude-a"
+    ],
+    "window": "weekly",
+    "target_pct": 95.5,
+    "least_free": 1,
+    "most_tasks": 3,
+    "every_seconds": 0,
+    "labels": [
+      "class:simple",
+      "class:standard",
+      "risk:ordinary"
+    ],
+    "unblock": true
+  },
+  "stall_limits": {
+    "places_empty": "30m"
+  }
+}

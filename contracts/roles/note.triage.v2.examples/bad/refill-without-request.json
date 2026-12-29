@@ -1,0 +1,16 @@
+{
+  "env": {
+    "id": "triage-demo-6833",
+    "kind": "note.triage",
+    "v": 2,
+    "time": "20261229T120000Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo"
+    },
+    "to": "triage"
+  },
+  "body": {
+    "cause": "refill"
+  }
+}

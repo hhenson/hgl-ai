@@ -1,0 +1,38 @@
+{
+  "free": 3,
+  "by_class": {
+    "simple": 2,
+    "standard": 1,
+    "complex": 0
+  },
+  "accounts": {
+    "claude-a": {
+      "used_pct": 30,
+      "even_pct": 47.75
+    }
+  },
+  "answers": {
+    "demo": {
+      "note": "triage-demo-6833",
+      "repo": "demo",
+      "looked_at": 6,
+      "released": [
+        {
+          "issue": 12,
+          "class": "standard",
+          "risk": "ordinary"
+        }
+      ],
+      "unblocked": [
+        {
+          "issue": 12,
+          "blockers": [
+            3,
+            4
+          ]
+        }
+      ]
+    }
+  },
+  "since": "20261229T115900Z"
+}

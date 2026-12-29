@@ -1,0 +1,46 @@
+{
+  "env": {
+    "id": "triage-demo-6833",
+    "kind": "note.triage",
+    "v": 2,
+    "time": "20261229T120000Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo"
+    },
+    "to": "triage"
+  },
+  "body": {
+    "cause": "refill",
+    "refill": {
+      "tasks": 3,
+      "by_class": {
+        "simple": 2,
+        "standard": 1,
+        "complex": 0
+      },
+      "labels": [
+        "class:simple",
+        "class:standard",
+        "risk:ordinary"
+      ],
+      "unblock": true,
+      "in_hand": [
+        {
+          "issue": 8,
+          "pr": 10,
+          "files": [
+            "src/main.rs"
+          ],
+          "files_complete": true
+        },
+        {
+          "issue": 9,
+          "pr": null,
+          "files": [],
+          "files_complete": false
+        }
+      ]
+    }
+  }
+}

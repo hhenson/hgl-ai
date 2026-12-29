@@ -1,0 +1,121 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.roles.refilled (hgl-ai#6833), new in v3. The bridge publishes this answer for the triage role. The coordinator matches note and repo to the outstanding refill request and checks the sender, role, env.about.repo and release limits. Three empty lists mean the pass found nothing. Level: the task's.",
+  "type": "object",
+  "properties": {
+    "note": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$"
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[a-z0-9_-][a-z0-9._-]{0,99}$"
+    },
+    "looked_at": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Number of issues examined."
+    },
+    "released": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "issue": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "risk": {
+            "type": "string",
+            "enum": [
+              "low",
+              "ordinary",
+              "sensitive"
+            ]
+          },
+          "class": {
+            "type": "string",
+            "enum": [
+              "simple",
+              "standard",
+              "complex"
+            ]
+          }
+        },
+        "required": [
+          "issue",
+          "risk",
+          "class"
+        ]
+      }
+    },
+    "unblocked": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "issue": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "blockers": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "oneOf": [
+              {
+                "const": []
+              },
+              {
+                "type": "array"
+              }
+            ],
+            "description": "Issue numbers of the ended blockers in this repository."
+          }
+        },
+        "required": [
+          "issue",
+          "blockers"
+        ]
+      }
+    },
+    "held": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "issue": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "by": {
+            "type": "string",
+            "enum": [
+              "owner",
+              "operator"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "required": [
+          "issue",
+          "by",
+          "reason"
+        ]
+      }
+    }
+  },
+  "required": [
+    "note",
+    "repo",
+    "looked_at",
+    "released",
+    "unblocked",
+    "held"
+  ]
+}
