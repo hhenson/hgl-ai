@@ -785,7 +785,7 @@
         },
         "flow": {
           "$ref": "./evt.roles.ready.v1.schema.json#/properties/rule",
-          "description": "Added (hgl-ai#6694), for an implementor: the row of doc.rules.v2 `flow` for this change, with the needs of its step `ready`, read when the turn starts. It holds for the whole turn, and the Ready repeats it as `rule`. Absent: today's needs."
+          "description": "Added (hgl-ai#6694), for an implementor: the matching doc.rules.v2 `flow` row at turn start, with `rev` and `needs` as defined by evt.roles.ready.v1 `rule`, including the default needs when the row omits `ready`. It holds for the whole turn, and the Ready repeats it as `rule`. If no row matches, omit `flow` and use today's needs."
         }
       },
       "required": [

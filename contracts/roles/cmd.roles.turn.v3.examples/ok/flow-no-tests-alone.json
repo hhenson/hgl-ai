@@ -84,16 +84,14 @@
     "outcome": "clean",
     "messages": [
       {
-        "kind": "req.builder.run",
+        "kind": "evt.roles.ready",
         "body": {
-          "id": "20261219-085000-4c2a19",
-          "repo": "demo",
-          "issue": 12,
-          "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
-          "purpose": "ready",
-          "unit": "demo",
-          "test": {
-            "release": true
+          "text": "[claude] Ready for task demo#12 at 0e9d8c7b6a5f4e3d2c1b0a99887766554433221f.\n\nRelease tests: not asked for before Ready, by rule compiler (812). No pass is stated.",
+          "branch": "q12-fix",
+          "rule": {
+            "id": "compiler",
+            "rev": 812,
+            "needs": []
           }
         },
         "about": {
@@ -107,7 +105,7 @@
       "model": {
         "turn": "20261219T083000Z-host-a-impl-demo-12-1-1",
         "done": "Drain answers once; test added.",
-        "next": "Ready build.",
+        "next": "Review the pushed change.",
         "open": "",
         "found": "The ack path had no retry.",
         "layer": [
@@ -124,9 +122,7 @@
         "commits": [
           "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
         ],
-        "asked": [
-          "req-0104-7c1e"
-        ]
+        "asked": []
       }
     },
     "round_end": {

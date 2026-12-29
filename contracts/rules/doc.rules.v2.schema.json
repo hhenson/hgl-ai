@@ -3388,54 +3388,9 @@
             "description": "The row's name, on every message that went by it."
           },
           "when": {
-            "type": "object",
+            "$ref": "#/properties/review/properties/rule/items/properties/when",
             "description": "As `when` of `review.rule`, with `labels`: all present conditions must hold, and globs (* and ?) match the whole text. Class and risk come from the task and may list `unknown`. Absent: any change.",
             "properties": {
-              "repo": {
-                "type": "array",
-                "description": "The repository's name.",
-                "items": {
-                  "type": "string",
-                  "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
-                  "maxLength": 128
-                }
-              },
-              "authors_within": {
-                "type": "array",
-                "description": "Every author family matches.",
-                "items": {
-                  "type": "string",
-                  "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
-                  "maxLength": 128
-                }
-              },
-              "authors_include": {
-                "type": "array",
-                "description": "At least one author family matches.",
-                "items": {
-                  "type": "string",
-                  "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
-                  "maxLength": 128
-                }
-              },
-              "class": {
-                "type": "array",
-                "description": "The text of the task's `complexity:` label.",
-                "items": {
-                  "type": "string",
-                  "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
-                  "maxLength": 128
-                }
-              },
-              "risk": {
-                "type": "array",
-                "description": "The text of the task's `risk:` label.",
-                "items": {
-                  "type": "string",
-                  "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
-                  "maxLength": 128
-                }
-              },
               "labels": {
                 "type": "array",
                 "description": "At least one label of the task's issue matches, by its whole name. The pull request's labels do not count: a first Ready has none.",
@@ -3457,7 +3412,7 @@
                 "properties": {
                   "needs": {
                     "type": "array",
-                    "description": "The names of the proofs that this step waits for, each once: all of them and no others. Empty: it waits for none.",
+                    "description": "The step waits for every listed proof and no others. List each proof once. An empty list requires none. `tested-alone` is the tester's release pass at this head. `tested` is the gate's pass on the tree that lands (line 5 of the lander). `pull-request`, `reviewed`, `signed`, `no-finding`, `merges` and `no-hold` correspond to lines 1, 2, 3, 4, 6 and 7 of the lander, respectively.",
                     "items": {
                       "type": "string",
                       "pattern": "^[a-z][a-z0-9-]{0,63}$",
@@ -3474,13 +3429,7 @@
                 "description": "The change is asked for and takes its place in the stack (coordinator and lander).",
                 "properties": {
                   "needs": {
-                    "type": "array",
-                    "description": "The names of the proofs that this step waits for, each once: all of them and no others. Empty: it waits for none.",
-                    "items": {
-                      "type": "string",
-                      "pattern": "^[a-z][a-z0-9-]{0,63}$",
-                      "description": "Open list: `tested-alone`, `pull-request`, `reviewed`, `signed`, `no-finding`, `tested`, `merges`, `no-hold`; a reader takes any other as \"other\". Another name is a proof that is missing: it never counts as met. The rules unit refuses one that no running unit gives, so it does not get here by a set."
-                    }
+                    "$ref": "#/properties/flow/items/properties/steps/properties/ready/properties/needs"
                   }
                 },
                 "required": [
@@ -3492,13 +3441,7 @@
                 "description": "The push to main (lander, and forge's receiver).",
                 "properties": {
                   "needs": {
-                    "type": "array",
-                    "description": "The names of the proofs that this step waits for, each once: all of them and no others. Empty: it waits for none.",
-                    "items": {
-                      "type": "string",
-                      "pattern": "^[a-z][a-z0-9-]{0,63}$",
-                      "description": "Open list: `tested-alone`, `pull-request`, `reviewed`, `signed`, `no-finding`, `tested`, `merges`, `no-hold`; a reader takes any other as \"other\". Another name is a proof that is missing: it never counts as met. The rules unit refuses one that no running unit gives, so it does not get here by a set."
-                    }
+                    "$ref": "#/properties/flow/items/properties/steps/properties/ready/properties/needs"
                   }
                 },
                 "required": [
