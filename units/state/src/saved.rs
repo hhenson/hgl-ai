@@ -47,6 +47,7 @@ pub(super) async fn resume(
     hub: &dyn Hub,
     delivering: Option<u64>,
     before: Option<u64>,
+    defer_tail: bool,
     reading: &Reading,
 ) -> Result<Result<Picture, String>> {
     let no = |why: &str| Ok(Err(why.to_owned()));
@@ -85,13 +86,11 @@ pub(super) async fn resume(
         head.through
     ));
     let mut entries = read_entries(hub, tail, "later events read", reading).await?;
-    let pending_tail =
-        if delivering.is_none() && before.is_none() && entries.last().is_some_and(Entry::can_defer)
-        {
-            entries.pop().map(|entry| entry.msg.place.seq)
-        } else {
-            None
-        };
+    let pending_tail = if defer_tail && entries.last().is_some_and(Entry::can_defer) {
+        entries.pop().map(|entry| entry.msg.place.seq)
+    } else {
+        None
+    };
     if let Some(at) = late::rewind(&picture, &entries, delivering) {
         let count = picture.entries + entries.len() as u64;
         let from = picture.points[at].place;

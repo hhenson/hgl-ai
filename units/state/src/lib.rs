@@ -1164,7 +1164,8 @@ async fn restore(
     reading: &Reading,
 ) -> Result<Picture> {
     let writer = rebuild::claim_writer(hub, false).await?.0;
-    let why = match saved::resume(hub, delivering, None, reading).await? {
+    let starting = cause.is_none();
+    let why = match saved::resume(hub, delivering, None, starting, reading).await? {
         Ok(mut picture) => {
             picture.writer = writer;
             return Ok(picture);
@@ -1179,7 +1180,7 @@ async fn restore(
         writer,
         ..Default::default()
     };
-    replay(hub, &mut picture, delivering, None, reading).await?;
+    replay(hub, &mut picture, delivering, None, starting, reading).await?;
     Ok(picture)
 }
 
@@ -1269,6 +1270,7 @@ async fn replay(
     picture: &mut Picture,
     delivering: Option<u64>,
     before: Option<u64>,
+    defer_tail: bool,
     reading: &Reading,
 ) -> Result<()> {
     use futures::StreamExt;
@@ -1288,8 +1290,9 @@ async fn replay(
     reading.step("events read", 0, total).await;
     while let Some(entry) = reads.next().await {
         let entry = entry?;
-        if delivering.is_none()
-            && before.is_none()
+        // Rebuilds must keep the place of a pending entry in their coverage:
+        // it can commit while they prepare and must fence their decision.
+        if defer_tail
             && places.last() == Some(&entry.msg.place.seq)
             && entry.can_defer()
             && !decisions.contains_key(&entry.msg.env.id)
@@ -1713,11 +1716,11 @@ impl Projector {
                 Some(p) if p.through < msg.place.seq && owns(hub, p.writer).await? => p,
                 _ => {
                     let before = Some(msg.place.seq);
-                    match saved::resume(hub, None, before, reading).await? {
+                    match saved::resume(hub, None, before, false, reading).await? {
                         Ok(p) => prefix = p,
                         Err(why) => {
                             reading.whole(&why, Some(msg));
-                            replay(hub, &mut prefix, None, before, reading).await?;
+                            replay(hub, &mut prefix, None, before, false, reading).await?;
                         }
                     }
                     &prefix
