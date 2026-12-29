@@ -25,6 +25,17 @@ pub(super) enum Formation<'a> {
 }
 use crate::landing::lander_identity;
 
+#[derive(Debug)]
+pub(super) struct PrefixConflict(String);
+
+impl std::fmt::Display for PrefixConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PrefixConflict {}
+
 #[derive(Default)]
 struct Probe {
     failures: Vec<plan::TrainFailure>,
@@ -129,7 +140,7 @@ impl Train {
             if parent == main || ws.is_ancestor(head, main).await? {
                 return Err(gone("BLOCKED", "already on main"));
             }
-            return Err(on(6, "head already included in the train"));
+            return Err(PrefixConflict("head already included in the train".into()).into());
         }
         let Some(tree) = ws.batch_tree(parent, head).await? else {
             // Only a conflict needs to replay the prefixes. A conflict on
@@ -137,7 +148,8 @@ impl Train {
             if !self.members.is_empty() && ws.batch_tree(main, head).await?.is_some() {
                 for member in &self.members {
                     if ws.batch_tree(&member.merge, head).await?.is_none() {
-                        return Err(on(6, format!("conflicts with #{} in the train", member.pr)));
+                        let why = format!("conflicts with #{} in the train", member.pr);
+                        return Err(PrefixConflict(why).into());
                     }
                 }
             }
@@ -409,7 +421,7 @@ impl Lander {
         refused_visits: &BTreeSet<u64>,
         formation: Formation<'_>,
     ) -> Result<()> {
-        let (lease, order, active, jobs, mut answers) = {
+        let (lease, order, active, jobs, mut answers, recheck) = {
             let mut slot = r.slot.lock().await;
             let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
             (
@@ -418,6 +430,7 @@ impl Lander {
                 journal.train_gate().cloned(),
                 journal.train_jobs().clone(),
                 journal.train_answers().clone(),
+                journal.train_wait().cloned(),
             )
         };
         let pinned_first = if let Formation::Pinned(first) = formation {
@@ -677,23 +690,53 @@ impl Lander {
                 && journal.train() == order
                 && journal.train_gate() == active.as_ref()
                 && journal.train_jobs() == &jobs
-                && journal.train_answers() == &answers,
+                && journal.train_answers() == &answers
+                && journal.train_wait() == recheck.as_ref(),
             "train queue changed"
         );
-        if train.live && active.is_none() && gate.is_some() {
+        if train.live && active.is_none() && (gate.is_some() || recheck.is_some()) {
             let current = self.settings.current();
             ensure!(
                 current.train_repositories.contains(&lane.repo)
                     && current.figures.batch == s.figures.batch,
                 "train admission changed"
             );
-            if !capacity::admit(
-                self.hub.as_ref(),
-                journal,
-                &lane.repo,
-                current.figures.trains,
-            )
-            .await?
+            if let Some(recheck) = recheck {
+                let unsettled = statuses
+                    .iter()
+                    .filter(|(_, _, judged)| {
+                        !judged.prefix_conflict && judged.standing.train_recheck_pending()
+                    })
+                    .map(|(ask, _, _)| ask.request.as_str())
+                    .collect();
+                lane.train_recheck_at = recheck.until(
+                    self.now(),
+                    current.figures.train_recheck_seconds,
+                    &unsettled,
+                );
+                if lane.train_recheck_at.is_some() {
+                    train.active = 0;
+                    train.isolating = Some("waiting for the previous train on the new main".into());
+                    gate = None;
+                    // Keep the previous admissions in place across every look,
+                    // including looks where none of them can stage yet.
+                    let mut held = order.clone();
+                    held.extend(
+                        ready
+                            .into_iter()
+                            .filter(|member| !places.contains_key(&member.request)),
+                    );
+                    ready = held;
+                }
+            }
+            if gate.is_some()
+                && !capacity::admit(
+                    self.hub.as_ref(),
+                    journal,
+                    &lane.repo,
+                    current.figures.trains,
+                )
+                .await?
             {
                 train.isolating = Some("waiting for a place under figures.trains".into());
                 gate = None;

@@ -315,6 +315,15 @@ impl Standing {
         (1..=7).all(|n| (n == 5) != (self.row(n).status == Status::Holds))
     }
 
+    pub(crate) fn train_recheck_pending(&self) -> bool {
+        !self.only_gate_open()
+            && self.end().is_none()
+            && !self
+                .rows
+                .iter()
+                .any(|(item, row)| *item != 5 && row.status == Status::Fails)
+    }
+
     pub(crate) fn review_wait(&self) -> Option<&str> {
         let row = self.rows.get(&2)?;
         (row.status != Status::Holds).then_some(&row.record)
@@ -453,6 +462,18 @@ pub fn refused(ask: &LandAsk, end: End, why: &str, main: Option<&str>) -> Value 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_train_waits_for_review_but_can_leave_an_ask_that_needs_a_change() {
+        let mut standing = Standing::default();
+        for item in [1, 3, 4, 6, 7] {
+            standing.take(item, Ok(()));
+        }
+        standing.take::<()>(5, Err(on(5, "waiting for the train gate")));
+        assert!(standing.train_recheck_pending());
+        standing.take::<()>(1, Err(fails(1, "required release list is missing")));
+        assert!(!standing.train_recheck_pending());
+    }
 
     /// Each name of the greatest length.
     #[test]
