@@ -446,8 +446,8 @@ impl Ask {
                 send(" --unit UNIT [--platform linux|macos|windows]")
             ),
             Self::Unit(unit, target) => format!(
-                "Your branch changes the unit `{unit}`. Ask with {}, the body on stdin. That build is on {target}. Name another OS only where `units/{unit}/unit.toml` lists it.",
-                send(&format!(" --unit {unit} --platform {}", target.os))
+                "Your branch changes the unit `{unit}`. Ask with {}, the body on stdin. The default is {target}. To pin the build to an OS, add `--platform` with an OS listed in `units/{unit}/unit.toml`.",
+                send(&format!(" --unit {unit}"))
             ),
             Self::Area(area, target) => {
                 let locks = if *area == "kit" {
@@ -456,8 +456,8 @@ impl Ask {
                     ""
                 };
                 format!(
-                    "Your branch changes `{area}/`. Ask with {}, the body on stdin. That build is on {target}. The builder refuses a change that also holds another area.{locks}",
-                    send(&format!(" --unit {area} --platform {}", target.os))
+                    "Your branch changes `{area}/`. Ask with {}, the body on stdin. The default is {target}. To pin the build to an OS, add `--platform linux` or `--platform macos`. The builder refuses a change that also holds another area.{locks}",
+                    send(&format!(" --unit {area}"))
                 )
             }
             Self::Repository => format!(
@@ -735,13 +735,13 @@ mod tests {
     }
 
     #[test]
-    fn the_prompt_names_the_unit_and_platform_where_they_are_known() {
+    fn the_prompt_names_the_unit_and_describes_the_default_platform() {
         let at = |p| Platform::parse(p).unwrap();
         let text = Ask::Unit("coordinator".into(), at("linux-x86_64")).text();
         assert!(
             text.contains(
-                "`hgl-ai note send --kind ready --headline \"TEXT\" --unit coordinator --platform linux --body-file -`"
-            ) && text.contains("on linux-x86_64"),
+                "`hgl-ai note send --kind ready --headline \"TEXT\" --unit coordinator --body-file -`"
+            ) && text.contains("The default is linux-x86_64"),
             "{text}"
         );
         let text = Ask::Units(at("macos-arm64")).text();
@@ -753,8 +753,11 @@ mod tests {
         );
         for area in AREAS {
             let text = Ask::Area(area, at("macos-arm64")).text();
-            let send = format!("--unit {area} --platform macos --body-file -`");
-            assert!(text.contains(&send), "{text}");
+            let send = format!("--unit {area} --body-file -`");
+            assert!(
+                text.contains(&send) && text.contains("The default is macos-arm64"),
+                "{text}"
+            );
             assert_eq!(text.contains("locks of units"), area == "kit", "{text}");
         }
         let text = Ask::Repository.text();
