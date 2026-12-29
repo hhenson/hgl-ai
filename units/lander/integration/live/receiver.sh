@@ -75,8 +75,8 @@ if [ -n "$probe" ]; then
       echo "Error: the forge has no repository 7" >&2
       exit 1
     fi
-    if [ -e "$here/moves" ]; then
-      rm "$here/moves"
+    if [ -e "$here/moves" ] || [ -e "$here/moves-$pr" ]; then
+      rm -f "$here/moves" "$here/moves-$pr"
       echo "Error: the source branch still moves: ask again" >&2
       exit 1
     fi

@@ -34,15 +34,26 @@ fn figures(run: &Run, builds: u32) -> Result<()> {
 
 /// One pull request for each of these files, from 34 on, in one stack.
 async fn stack_of(files: &[&str], work: Work, builds: u32, red: Rule) -> Result<Play> {
+    let (play, _) = stack_with_waiting(files, files.len(), work, builds, red).await?;
+    Ok(play)
+}
+
+async fn stack_with_waiting(
+    files: &[&str],
+    first: usize,
+    work: Work,
+    builds: u32,
+    red: Rule,
+) -> Result<(Play, Vec<Draft>)> {
     let rig = rig_with(&CHECKS, &[(files[0], "2\n")]).await?;
     let set = set_up(rig, Work::Queued, 6).await?;
-    let (run, _) = split_asks(set, files, "", files.len(), None).await?;
+    let (run, later) = split_asks(set, files, "", first, None).await?;
     caught_up(&run).await?;
     forge_list(&run, true)?;
     figures(&run, builds)?;
     idle(&run).await;
     let base = run.fleet.on(MAIN).await?;
-    Ok(Play {
+    let play = Play {
         run,
         base,
         work,
@@ -50,7 +61,8 @@ async fn stack_of(files: &[&str], work: Work, builds: u32, red: Rule) -> Result<
         mark: 4,
         red,
         done: BTreeSet::new(),
-    })
+    };
+    Ok((play, later))
 }
 
 /// The same in a repository without units, as hgl-compiler: everybody is a suspect. Each gate
@@ -618,8 +630,9 @@ async fn with_a_figure_of_zero_a_person_drops_the_member() -> Result<()> {
 #[tokio::test]
 async fn a_figure_of_zero_ends_a_search_that_is_under_way() -> Result<()> {
     let red: Rule = |prs, unit| unit == "next" && prs.contains(&35);
+    let files = [UNITS[0], UNITS[1], UNITS[2], "units/demo/src/b"];
     for probes in [1, 2] {
-        let mut play = stack_of(&UNITS, Work::BuildFails, 24, red).await?;
+        let (mut play, later) = stack_with_waiting(&files, 3, Work::BuildFails, 24, red).await?;
         for _ in 0..probes {
             assert!(!play.step(|_| false).await?);
         }
@@ -631,6 +644,13 @@ async fn a_figure_of_zero_ends_a_search_that_is_under_way() -> Result<()> {
         assert!(play.step(waits).await?);
         assert!(play.back().is_empty());
         assert_eq!(play.asked().await?, asked);
+        for ask in later {
+            let reply = play.run.fleet.ask("coordinator", ask).await?;
+            assert_eq!(reply.state, Said::Accepted);
+        }
+        play.run.until(|hub| !told(hub, 37).is_empty()).await?;
+        assert!(waits(&play.run.hub));
+        stack::leaves(&play.run, 37).await?;
         figures(&play.run, 24)?;
         let play = play.lands(&[34, 36]).await?;
         assert_eq!(play.back().len(), 1);
