@@ -1235,9 +1235,10 @@ A reviewer's request stands until a newer request, a Ready at another head, a
 push, a send-back or the task's end replaces it (#3713). The decision names the
 head to review. A reviewer's turn needs no `end_head`.
 
-The reason gives the turn and the first non-blank line of each refusal, error or block,
-masked and cut. `evt.roles.blocked` names no turn, so the bridge's
-record of the worker gives it by the time. A control seat's `blocked` is
+The reason gives the turn and the first non-blank line of each refusal or error.
+It quotes blocked reports and recorded closing messages across paragraphs, with
+redaction and a marker where the quotation is cut. `evt.roles.blocked` names
+no turn, so the bridge's record of the worker gives it by the time. A control seat's `blocked` is
 ignored, by the seat's parts. A turn whose `idle` breaks its contract is
 refused, and so is one whose `role` the contract does not have (#4161).
 `evt.bridge.turn` is read as v2 and as v3, and `doc.bridge.seat` too.
@@ -2007,6 +2008,12 @@ one `park` decision says so.
 published (`cmd.coordinator.why.v1`): trigger, rule, reason and candidates.
 The command reads no rules and no task row, so nothing is decided again, and
 it writes nothing. A task is its issue: the PR is shown apart from it.
+
+Worker-stop decisions include a bounded quotation of the worker's message.
+To read the retained message, run `hgl-ai coordinator turn-message EVT`, using the
+trigger number shown by `why`. It reads the complete blocked report or the
+closing summary kept in the turn record. Both come from the shared hub,
+including for turns on another host. The trigger event must still be retained.
 
 For each Ready build with a recorded placement, `why` also shows its ID,
 current host and reason. It reads these together from the builder's record
