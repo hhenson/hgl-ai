@@ -10,6 +10,7 @@ use crate::{
 #[derive(Default, Clone)]
 pub struct Plan {
     pub trigger: Trigger,
+    pub purpose: crate::client::selection::Purpose,
     pub steps: Option<Vec<String>>,
     pub measurement: bool,
     pub arch: Option<String>,
@@ -98,7 +99,7 @@ pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &Plan) -> SdkNeeds {
             let include_pending = job.pending_omissions && paths == StepSelection::Matched;
             // Match driver::drive. Dependencies have already selected
             // their prerequisites when an omission takes effect.
-            crate::client::selection::plan_by(steps.clone(), trigger, |_| paths)
+            crate::client::selection::plan_for(steps.clone(), trigger, job.purpose, |_| paths)
                 .into_iter()
                 .filter(|(s, plan)| {
                     !plan.is_skipped()
@@ -169,7 +170,9 @@ pub(crate) fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
         .into_iter()
         .filter(|s| s.on_arch(b.arch.as_deref()))
         .collect();
-    let plan = crate::client::selection::plan_by(steps, &trigger, |_| StepSelection::Matched);
+    let plan = crate::client::selection::plan_for(steps, &trigger, job.purpose, |_| {
+        StepSelection::Matched
+    });
     for (step, selected) in plan {
         if selected.is_skipped() || job.skips(step) {
             continue;

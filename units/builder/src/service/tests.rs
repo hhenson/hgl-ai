@@ -2237,16 +2237,27 @@ async fn a_whole_repositorys_ready_answers_a_gate_with_its_plan() {
     let mut gate = record(SECOND, "running");
     gate["base"] = main.clone().into();
     gate["asked"] = json!({"request":{"body":ask("repository", false.into())}});
+    // A matching stored key cannot override a deferral in either file.
     let original = get(h.as_ref(), FIRST).await.unwrap();
+    for rows in ["steps", "test_plan"] {
+        let mut marked = original.value.clone();
+        marked[rows] =
+            json!([{"name":"slow","trigger_skip":"trigger-mismatch","left_for":"train"}]);
+        if rows == "steps" {
+            marked[rows][0]["status"] = "skipped".into();
+        }
+        let revision = get(h.as_ref(), FIRST).await.unwrap().revision;
+        h.doc_update(&key(FIRST), marked, revision).await.unwrap();
+        assert!(w.ready_gate(h.as_ref(), &gate).await.unwrap().is_none());
+    }
+    let revision = get(h.as_ref(), FIRST).await.unwrap().revision;
     let mut alias = original.value.clone();
     alias["id"] = THIRD.into();
     alias["reused"] = json!({"from":FIRST,"host":"host-a","how":"pass"});
     let mut stale = original.value;
     stale["ready_key"] = Value::Null;
     stale["compared"] = "c".repeat(40).into();
-    h.doc_update(&key(FIRST), stale, original.revision)
-        .await
-        .unwrap();
+    h.doc_update(&key(FIRST), stale, revision).await.unwrap();
     h.doc_create(&key(THIRD), alias).await.unwrap();
     assert!(w.ready_gate(h.as_ref(), &gate).await.unwrap().is_none());
 }

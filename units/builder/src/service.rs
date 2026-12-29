@@ -968,6 +968,17 @@ impl Worker {
         compared: Option<&str>,
     ) -> Result<Option<Summary>> {
         let leader = get(h, work(proof)).await?.value;
+        // Neither a restatement nor its producer may defer work across purposes.
+        for record in [proof, &leader] {
+            for key in ["steps", "test_plan"] {
+                if record[key]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(|row| row.get("left_for").is_some()))
+                {
+                    return Ok(None);
+                }
+            }
+        }
         // A Ready pass saved before #6137 can point to an iterate build.
         if leader["status"] != "pass"
             || leader["purpose"] == "iterate"

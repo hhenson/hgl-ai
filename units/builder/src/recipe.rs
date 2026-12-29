@@ -395,6 +395,7 @@ pub enum StepTrigger {
     Main,
     Release,
     PullRequest,
+    Train,
     WorkflowDispatch,
     Nightly,
 }

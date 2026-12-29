@@ -68,6 +68,67 @@ async fn a_plain_repository_gate_reuses_only_work_on_its_base() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_ready_omission_in_either_file_cannot_answer_a_gate_on_the_same_tree() {
+    use crate::unit::REPOSITORY;
+
+    for build_only in [false, true] {
+        let file = |name: &str, train: bool| {
+            let mut text = format!("[[step]]\nname='{name}'\nrun='true'\non=['pull-request']\n");
+            if train {
+                text.push_str("[[step]]\nname='slow'\nrun='true'\non=['train']\n");
+            }
+            text
+        };
+        let site = Site::with_unit(REPOSITORY, &file("build", build_only), None, |_| {}).await;
+        fs::write(
+            site.root.path().join("task/src/tests.toml"),
+            format!("repo='hgl-ai'\n{}", file("test", !build_only)),
+        )
+        .unwrap();
+
+        let mut ask = site.ask(FIRST)["asked"].take();
+        ask["request"]["body"]["unit"] = REPOSITORY.into();
+        let row = site.worker.initial(site.h.as_ref(), FIRST, ask);
+        site.worker.submit(site.h.clone(), row).await.unwrap();
+        let ready = site.ended(FIRST).await;
+        site.worker.drained().await;
+        assert_eq!(ready["status"], "pass", "{ready}");
+        assert!(ready["ready_key"].is_null());
+        let rows = if build_only { "steps" } else { "test_plan" };
+        let slow = |record: &Value| {
+            record[rows]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["name"] == "slow")
+                .unwrap()
+                .clone()
+        };
+        let skipped = slow(&ready);
+        assert_eq!(skipped["trigger_skip"], "trigger-mismatch");
+        assert_eq!(skipped["left_for"], "train");
+        if build_only {
+            assert_eq!(skipped["status"], "skipped");
+        }
+
+        submit(&site, SECOND, REPOSITORY).await;
+        let gate = site.ended(SECOND).await;
+        site.worker.drained().await;
+        assert_eq!(gate["status"], "pass", "{gate}");
+        assert_eq!(gate["tree"], ready["tree"]);
+        assert_ne!(gate["work_key"], ready["work_key"]);
+        assert!(gate["reused"].is_null(), "{gate}");
+        let ran = slow(&gate);
+        assert!(ran["left_for"].is_null() && ran["trigger_skip"].is_null());
+        if build_only {
+            assert_eq!(ran["status"], "pass");
+        } else {
+            assert_eq!(ran, json!({"name":"slow"}));
+        }
+    }
+}
+
 async fn kit() -> Site {
     let site = Site::with("[[step]]\nname='lint'\nrun='true'\n", |r| r.concurrency = 3).await;
     site.script
