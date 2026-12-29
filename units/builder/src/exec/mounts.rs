@@ -6,8 +6,9 @@ use std::ffi::{CStr, CString};
 use std::io::{self, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::ptr;
+use std::sync::OnceLock;
 
 #[derive(Clone)]
 struct Bind {
@@ -24,6 +25,9 @@ impl Mounts {
             .sdk_names()
             .into_iter()
             .filter_map(|name| exec.sdk(&name).map(|path| (name, path)));
+        if !permitted()? {
+            return Ok(Self(Vec::new()));
+        }
         Self::new(ws, sdks)
     }
 
@@ -99,7 +103,15 @@ impl Mounts {
         out
     }
 
+    /// Without mounts the command keeps the host's paths and starts as it is.
     pub fn install(&self, command: &mut Command) -> io::Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        self.enter(command)
+    }
+
+    fn enter(&self, command: &mut Command) -> io::Result<()> {
         let cwd = command.get_current_dir().unwrap_or(Path::new("/"));
         let cwd = CString::new(self.translate(&cwd.to_string_lossy()))?;
         let mounts = self.clone();
@@ -149,6 +161,35 @@ impl Mounts {
             });
         }
         Ok(())
+    }
+}
+
+/// Whether this host lets the builder make a job's private mounts. AppArmor can refuse
+/// them to a program without a profile, as Ubuntu does. One trial for the process: another
+/// error than a refusal decides nothing, and the next job tries again.
+fn permitted() -> io::Result<bool> {
+    static PERMITTED: OnceLock<bool> = OnceLock::new();
+    if let Some(&known) = PERMITTED.get() {
+        return Ok(known);
+    }
+    let mut trial = Command::new("/bin/true");
+    trial.stdin(Stdio::null()).stdout(Stdio::null());
+    Mounts(Vec::new()).enter(&mut trial)?;
+    let answer = verdict(trial.status().map(|_| ()))?;
+    if PERMITTED.set(answer).is_ok() && !answer {
+        tracing::warn!(
+            "this host refuses private job mounts, so jobs run on the host's own paths \
+             and share less of the compiler cache"
+        );
+    }
+    Ok(answer)
+}
+
+fn verdict(trial: io::Result<()>) -> io::Result<bool> {
+    match trial {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -253,6 +294,25 @@ mod tests {
         mounts.add("/sdk", "HGL_SDK_MAIN").unwrap();
         mounts.add("/sdk/deps", "HGL_SDK_DEPS").unwrap();
         mounts
+    }
+
+    #[test]
+    fn only_a_refusal_turns_the_mounts_off() {
+        let error = |code| Err(io::Error::from_raw_os_error(code));
+        assert!(verdict(Ok(())).unwrap());
+        assert!(!verdict(error(libc::EPERM)).unwrap());
+        assert!(!verdict(error(libc::EACCES)).unwrap());
+        assert!(verdict(error(libc::EAGAIN)).is_err());
+    }
+
+    #[test]
+    fn a_job_without_mounts_keeps_its_paths_and_its_command() {
+        let none = Mounts(Vec::new());
+        assert_eq!(none.translate("-I/work/job 1/src"), "-I/work/job 1/src");
+        let mut command = Command::new("/bin/pwd");
+        command.current_dir("/usr").stdin(Stdio::null());
+        none.install(&mut command).unwrap();
+        assert_eq!(command.output().unwrap().stdout, b"/usr\n");
     }
 
     #[test]
