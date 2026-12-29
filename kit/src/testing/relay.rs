@@ -6,12 +6,13 @@ use std::ffi::OsString;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
+use futures::{Stream, StreamExt};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::hub::relay::{NOTE_TOKEN_ENV, RELAY_ENV, read_line};
+use crate::hub::relay::{Connection, NOTE_TOKEN_ENV, RELAY_ENV, read_line};
 use crate::hub::{About, Answer, Draft, Hub, HubError, Revision, new_id};
 
 /// The token of a played turn.
@@ -50,6 +51,22 @@ impl PlayedRelay {
     ) -> std::io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
+        let taken = futures::stream::unfold(listener, |listener| async {
+            let (stream, _) = listener.accept().await.ok()?;
+            Some((stream, listener))
+        });
+        Ok(Self::play(address, taken, hub, seat, role, sends))
+    }
+
+    /// As [`Self::serve`], on the connections that `taken` gives.
+    pub(crate) fn play<C: Connection + 'static>(
+        address: SocketAddr,
+        taken: impl Stream<Item = C> + Send + 'static,
+        hub: Arc<dyn Hub>,
+        seat: &str,
+        role: &str,
+        sends: &[(&str, u32)],
+    ) -> Self {
         let exchanges = Arc::default();
         let turn = Arc::new(Turn {
             hub,
@@ -60,15 +77,16 @@ impl PlayedRelay {
         });
         let task = tokio::spawn(async move {
             let mut open = JoinSet::new();
-            while let Ok((stream, _)) = listener.accept().await {
+            let mut taken = std::pin::pin!(taken);
+            while let Some(stream) = taken.next().await {
                 open.spawn(serve(stream, turn.clone()));
             }
         });
-        Ok(Self {
+        Self {
             address,
             exchanges,
             task,
-        })
+        }
     }
 
     /// What roles sets in the turn for a command: give it as [`crate::command::Ctx::env`].
@@ -91,8 +109,27 @@ impl Drop for PlayedRelay {
     }
 }
 
-async fn serve(stream: TcpStream, turn: Arc<Turn>) {
-    let (read, mut write) = stream.into_split();
+/// A listener in memory: each dial gives it a connection. Once it is dropped, a dial is
+/// refused.
+#[cfg(test)]
+pub(crate) fn in_memory() -> (
+    crate::hub::relay::Dial,
+    futures::channel::mpsc::UnboundedReceiver<tokio::io::DuplexStream>,
+) {
+    let (give, taken) = futures::channel::mpsc::unbounded();
+    let dial = move || -> futures::future::BoxFuture<'static, _> {
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let given = give.unbounded_send(theirs);
+        Box::pin(async move {
+            given.map_err(|_| std::io::ErrorKind::ConnectionRefused)?;
+            Ok(Box::new(ours) as Box<dyn Connection>)
+        })
+    };
+    (Arc::new(dial), taken)
+}
+
+async fn serve(stream: impl Connection, turn: Arc<Turn>) {
+    let (read, mut write) = tokio::io::split(stream);
     let request = match read_line(read).await {
         Ok(line) => serde_json::from_slice(&line).unwrap_or(Value::Null),
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Value::Null,

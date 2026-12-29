@@ -1,6 +1,6 @@
 //! An idle follow has a projected Ready and no writer turn. A reproducible
 //! merge explains that gap. Only an unchanged PR diff can also carry review.
-use super::{Checked, Review, Target, Writers, carry, ready, reviews, turn};
+use super::{Checked, Review, Target, VisitCutoff, Writers, carry, ready, reviews, turn};
 use crate::git::{GitWorkspace, MOST_LIST, full_head};
 use crate::{
     journal::Asked,
@@ -172,7 +172,13 @@ fn other_finding<'a>(
         if !group.iter().any(|m| m.body["verdict"] == "findings") {
             continue;
         }
-        let prior = reviews(Target { head, ..t }, &group, writers, 0, &revoked)?;
+        let prior = reviews(
+            Target { head, ..t },
+            &group,
+            writers,
+            VisitCutoff::ForgePush(0),
+            &revoked,
+        )?;
         latest = latest
             .into_iter()
             .chain(prior.eligible)
@@ -214,7 +220,13 @@ pub(crate) async fn extend(
         let Some((observed, through)) = bounds(asked, &path) else {
             return;
         };
-        let Ok(mut prior) = reviews(old, events, writers, after.max(observed), &revoked) else {
+        let Ok(mut prior) = reviews(
+            old,
+            events,
+            writers,
+            VisitCutoff::ForgePush(after.max(observed)),
+            &revoked,
+        ) else {
             return;
         };
         // Leaving the visit ends positive credit. A delayed finding still

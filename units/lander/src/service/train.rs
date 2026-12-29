@@ -59,7 +59,7 @@ impl Merges {
 
 #[derive(Default)]
 pub(super) struct Train {
-    live: bool,
+    live: Option<Batch>,
     members: Vec<Staged>,
     paths: Vec<BTreeSet<String>>,
     member_paths: Vec<crate::tier::MemberPaths>,
@@ -100,9 +100,9 @@ impl Train {
         self.active = 0;
     }
 
-    pub(super) fn live() -> Self {
+    pub(super) fn live(batch: Batch) -> Self {
         Self {
-            live: true,
+            live: Some(batch),
             gate: true,
             dispatch: true,
             ..Self::default()
@@ -132,6 +132,7 @@ impl Train {
             request: ask.request.clone(),
             visit,
             after: judged.after,
+            moved: judged.moved,
             staged,
             overlaps,
             targets,
@@ -421,9 +422,11 @@ impl Lander {
             self.same_evt().await?;
             let (issues, _) =
                 risk::issues(self.hub.as_ref(), &ask.repo, &s.full(&ask.repo), ask.pr).await?;
-            let (mut view, task) = self.read_change(lane, s, ask, issues).await?;
+            // Merge conflict reporting does not judge visit-bound evidence.
+            let (mut view, task) = self.read_change(lane, s, ask, issues, false).await?;
             ensure!(!lane.unread, "incomplete train history");
             let mut judged = Judged {
+                batch: Some(lane.batch),
                 main: Some(main.clone()),
                 fetched: true,
                 ..Default::default()
@@ -459,8 +462,8 @@ impl Lander {
                         == Some(&ask.head),
                 "head or main moved"
             );
-            if lane.train.as_ref().is_none_or(|train| train.live) {
-                self.check_train_enabled(&lane.repo)?;
+            if lane.train.as_ref().is_none_or(|train| train.live.is_some()) {
+                self.check_train_enabled(&lane.repo, lane.batch)?;
             }
             self.terminal(r, s, ask, &judged, end, &why).await?;
             conflicts.insert(ask.pr);
@@ -484,7 +487,10 @@ impl Lander {
         why: &str,
     ) -> Result<()> {
         for (ask, place) in asks {
-            let mut judged = Judged::default();
+            let mut judged = Judged {
+                batch: Some(lane.batch),
+                ..Judged::default()
+            };
             judged.standing.word = lane.words.get(&ask.request).cloned();
             judged.standing.gone = true;
             judged.standing.replace(5, on(5, why));
@@ -691,6 +697,7 @@ impl Lander {
             self.same_evt().await?;
             if let Some((main, why)) = lane.main_wait.get(&ask.request) {
                 let mut judged = Judged {
+                    batch: Some(lane.batch),
                     main: Some(main.clone()),
                     ..Default::default()
                 };
@@ -742,8 +749,8 @@ impl Lander {
                 ensure!(!lane.unread, "incomplete train history");
                 self.tell(ask, &judged.status(ask, *place)?).await?;
                 if self.fresh_decision(lane, ask, &mut view, &judged).await? {
-                    if lane.train.as_ref().expect("preview").live {
-                        self.check_train_enabled(&lane.repo)?;
+                    if let Some(batch) = lane.train.as_ref().expect("preview").live {
+                        self.check_train_enabled(&lane.repo, batch)?;
                     }
                     self.terminal(r, s, ask, &judged, end, &why).await?;
                 }
@@ -787,8 +794,8 @@ impl Lander {
                 // Also on a later main.
                 if !plan_only && let Some(why) = self.set_aside_before(ask, &visit, &view).await? {
                     if self.fresh_decision(lane, ask, &mut view, &judged).await? {
-                        if lane.train.as_ref().expect("preview").live {
-                            self.check_train_enabled(&lane.repo)?;
+                        if let Some(batch) = lane.train.as_ref().expect("preview").live {
+                            self.check_train_enabled(&lane.repo, batch)?;
                         }
                         self.terminal(r, s, ask, &judged, isolate::FAILED, &why)
                             .await?;
@@ -807,10 +814,9 @@ impl Lander {
                 if let Some(first) = candidates.first() {
                     ensure!(first.rows == judged.rows, "train gate settings changed");
                 }
-                let limit = match &active {
-                    Some(_) => pinned.contains(&ask.request),
-                    None => (!units && !train.live) || candidates.len() < s.figures.batch as usize,
-                };
+                let saved = active.as_ref().map(|_| pinned.contains(&ask.request));
+                let limit = lane.batch.fits(saved, candidates.len())
+                    || (saved.is_none() && !units && train.live.is_none());
                 if train.include(units, ready.len(), candidates.len(), limit)? {
                     let remote = lane.remotes.as_ref().context("no Git remotes")?;
                     match train.plan(&remote.ws, &judged, ask, plans.last()).await {
@@ -919,8 +925,8 @@ impl Lander {
             train.isolating = None;
             train.refused = None;
             train.alarm = None;
-            if train.live {
-                self.check_train_enabled(&lane.repo)?;
+            if let Some(batch) = train.live {
+                self.check_train_enabled(&lane.repo, batch)?;
             }
             let withdrawn = old.members.iter().any(|m| {
                 refused_visits.contains(&m.staged.pr)
@@ -929,6 +935,22 @@ impl Lander {
                         v.began(m.staged.pr).is_some() && !v.same_visit(m.staged.pr, &m.visit)
                     })
             });
+            if let Some(batch) = train.live
+                && let Some(next) = &gate
+            {
+                // Keep a valid gate through a pause. A withdrawal still
+                // retires its jobs, with no replacement until work resumes.
+                if batch.limit() == 0 && !withdrawn {
+                    return self.hold_train(lane, asks, batch.held()).await;
+                }
+                // A changed prefix must fit anew. Preserve its order for
+                // the next look after the old jobs have drained.
+                if batch.limit() == 0
+                    || (next.members != old.members && next.members.len() > batch.limit())
+                {
+                    gate = None;
+                }
+            }
             let replacement = gate
                 .as_ref()
                 .map_or(&old.members[0].staged.main, |g| &g.tip().merge);
@@ -988,15 +1010,14 @@ impl Lander {
                 && journal.train_wait() == recheck.as_ref(),
             "train queue changed"
         );
-        if train.live && active.is_none() && (gate.is_some() || recheck.is_some()) {
+        if train.live.is_some() && active.is_none() && (gate.is_some() || recheck.is_some()) {
             let current = self.settings.current();
             ensure!(
                 current.train_repositories.contains(&lane.repo)
-                    && current.figures.batch == s.figures.batch
                     && current.recipe_limits(&lane.repo) == limits,
                 "train admission changed"
             );
-            if let Some(recheck) = recheck {
+            if let Some(recheck) = &recheck {
                 let unsettled = statuses
                     .iter()
                     .filter(|(_, _, judged)| {
@@ -1037,8 +1058,26 @@ impl Lander {
                 gate = None;
             }
         }
-        if train.live {
-            self.check_train_enabled(&lane.repo)?;
+        if let Some(batch) = train.live {
+            let replacing = gate.is_some() && gate != active && train.draining.is_none();
+            let mut enabled = self.check_train_enabled(&lane.repo, batch);
+            if enabled.is_ok() && (replacing || (active.is_none() && recheck.is_some())) {
+                let host = self.settings.current().figures.batch;
+                let current = Batch::read(self.hub.as_ref(), &lane.repo, host).await;
+                if current != batch
+                    || (active.is_none()
+                        && self.settings.current().recipe_limits(&lane.repo) != limits)
+                {
+                    enabled = Err(anyhow::anyhow!("train admission changed"));
+                }
+            }
+            if let Err(e) = enabled {
+                // No gate was saved. Leave the place free for another repository.
+                if active.is_none() {
+                    capacity::release(self.hub.as_ref(), journal, &lane.repo).await?;
+                }
+                return Err(e);
+            }
         }
         train.again = train.draining.is_none()
             && ((active.is_some() && gate.is_none()) || (later && gate != active));
@@ -1126,8 +1165,8 @@ impl Lander {
                     train.passed = true;
                     train.proofs.clone_from(&work.passes);
                     if train.dispatch {
-                        if train.live {
-                            self.check_train_enabled(&lane.repo)?;
+                        if let Some(batch) = train.live {
+                            self.check_train_enabled(&lane.repo, batch)?;
                         }
                         let mark = lane.mark.take().context("no train mark")?;
                         let result = Box::pin(self.land_train(
@@ -1180,10 +1219,11 @@ impl Lander {
 }
 
 impl Lander {
-    fn check_train_enabled(&self, repo: &str) -> Result<()> {
+    fn check_train_enabled(&self, repo: &str, batch: Batch) -> Result<()> {
         let current = self.settings.current();
         ensure!(
-            current.train_repositories.contains(repo) && current.figures.batch > 0,
+            current.train_repositories.contains(repo)
+                && (!matches!(batch, Batch::Host(_)) || current.figures.batch > 0),
             "train dispatch paused"
         );
         let file = landing_file(&current)?;
@@ -1193,8 +1233,8 @@ impl Lander {
 
     /// The same, and that a red train may still cost what these settings say. Asked right
     /// before a refusal or a send, as a look can take long.
-    fn check_train_figures(&self, s: &Settings, repo: &str) -> Result<()> {
-        self.check_train_enabled(repo)?;
+    fn check_train_figures(&self, s: &Settings, repo: &str, batch: Batch) -> Result<()> {
+        self.check_train_enabled(repo, batch)?;
         ensure!(
             self.settings.current().figures.red_builds == s.figures.red_builds,
             "figures.red_builds changed"
@@ -1345,7 +1385,7 @@ impl Lander {
         repo: &str,
         active: &TrainGate,
         requests: Vec<Draft>,
-        live: bool,
+        live: Option<Batch>,
     ) -> Result<()> {
         let head = &active.tip().merge;
         let owner = active.request()?;
@@ -1353,8 +1393,8 @@ impl Lander {
         match remote.ws.remote_ref(&remote.forge, &name).await? {
             Some(at) => ensure!(at == *head, "unexpected train ref"),
             None => {
-                if live {
-                    self.check_train_enabled(repo)?;
+                if let Some(batch) = live {
+                    self.check_train_enabled(repo, batch)?;
                 }
                 remote.keep_ahead(head).await?
             }
@@ -1368,13 +1408,15 @@ impl Lander {
         ensure!(slot.held_fence().is_some(), "train ref is not fenced");
         let journal = self.journal(&mut slot, repo, &s.figures).await?;
         journal.refresh().await?;
-        if live {
-            self.check_train_figures(s, repo)?;
+        if let Some(batch) = live {
+            self.check_train_figures(s, repo, batch)?;
         }
         let until = hgl_ai_kit::clock::whole_second_up(self.now() + seconds(s.figures.ask_seconds));
         let previous = journal.train_jobs().clone();
         journal.sending_train(active, &requests, until).await?;
-        if live && let Err(paused) = self.check_train_figures(s, repo) {
+        if let Some(batch) = live
+            && let Err(paused) = self.check_train_figures(s, repo, batch)
+        {
             journal.unsent_train(active, previous).await?;
             return Err(paused);
         }
@@ -1443,7 +1485,7 @@ impl Lander {
         mark: String,
         work: TrainWork,
         candidates: &[Candidate<'_>],
-        live: bool,
+        live: Option<Batch>,
     ) -> Result<()> {
         let repo = &candidates.first().context("empty train")?.ask.repo;
         let full = s.full(repo);
@@ -1515,8 +1557,8 @@ impl Lander {
                     "stack landing disabled"
                 );
             }
-            if live {
-                self.check_train_enabled(repo)
+            if let Some(batch) = live {
+                self.check_train_enabled(repo, batch)
             } else {
                 Ok(())
             }

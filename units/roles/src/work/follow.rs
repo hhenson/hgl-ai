@@ -12,9 +12,10 @@ use std::{collections::BTreeSet, path::Path};
 pub(crate) struct Offer {
     pub repo: String,
     pub issue: u64,
-    pr: u64,
-    head: String,
-    main: String,
+    pub(crate) pr: u64,
+    pub(crate) head: String,
+    pub(crate) main: String,
+    #[serde(default)]
     offer_revision: u64,
 }
 
@@ -26,13 +27,16 @@ fn valid_sha(s: &str) -> Result<()> {
 
 impl Offer {
     pub(crate) fn parse(request: &Value) -> Result<Self> {
+        let offer = Self::parse_target(request)?;
+        ensure!(offer.offer_revision > 0, "missing follow offer revision");
+        Ok(offer)
+    }
+
+    pub(crate) fn parse_target(request: &Value) -> Result<Self> {
         let o: Self = serde_json::from_value(request.clone())?;
         ensure!(
-            matches(&o.repo, r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$")
-                && o.issue > 0
-                && o.pr > 0
-                && o.offer_revision > 0,
-            "invalid follow offer"
+            matches(&o.repo, r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$") && o.issue > 0 && o.pr > 0,
+            "invalid follow target"
         );
         valid_sha(&o.head)?;
         valid_sha(&o.main)?;
@@ -126,18 +130,41 @@ impl Trees {
         if tip == merge {
             return Ok(true);
         }
-        let walk = args(&["--no-replace-objects", "rev-list", tip, "--"]);
+        let found = self.walk_follow_history(tip, false, |id, _| id == merge)?;
+        if !found {
+            self.complete_follow_history()?;
+        }
+        Ok(found)
+    }
+
+    fn walk_follow_history(
+        &self,
+        tip: &str,
+        with_parents: bool,
+        matches: impl Fn(&str, std::str::SplitAsciiWhitespace<'_>) -> bool,
+    ) -> Result<bool> {
+        let mut walk = args(&["--no-replace-objects", "rev-list"]);
+        if with_parents {
+            walk.push("--parents".into());
+        }
+        walk.extend([tip.to_owned(), "--".into()]);
         let found = self.git.read(&self.checkout, walk, |history| {
             let mut line = String::new();
             let mut found = false;
             let mut first = true;
             while history.read_line(&mut line)? != 0 {
-                let id = line.trim_end();
+                let mut parents = line.split_ascii_whitespace();
+                let id = parents.next().unwrap_or_default();
                 if (first && id != tip) || valid_sha(id).is_err() {
                     return Err(std::io::Error::other("invalid follow history"));
                 }
+                if parents.clone().any(|id| valid_sha(id).is_err())
+                    || (!with_parents && parents.clone().next().is_some())
+                {
+                    return Err(std::io::Error::other("invalid follow parents"));
+                }
                 first = false;
-                found |= id == merge;
+                found |= matches(id, parents);
                 line.clear();
             }
             if first {
@@ -145,12 +172,14 @@ impl Trees {
             }
             Ok(found)
         })?;
-        if !found {
-            let shallow = args(&["rev-parse", "--is-shallow-repository"]);
-            let answer = self.git.run(&self.checkout, shallow)?;
-            ensure!(answer.trim() == "false", "incomplete follow history");
-        }
         Ok(found)
+    }
+
+    fn complete_follow_history(&self) -> Result<()> {
+        let shallow = args(&["rev-parse", "--is-shallow-repository"]);
+        let answer = self.git.run(&self.checkout, shallow)?;
+        ensure!(answer.trim() == "false", "incomplete follow history");
+        Ok(())
     }
 
     async fn observed(
@@ -170,6 +199,82 @@ impl Trees {
             }
         }
         Ok(remote.stale(o))
+    }
+
+    pub(crate) async fn follow_check(
+        &self,
+        dir: Option<&Path>,
+        branch: &str,
+        o: &Offer,
+        intact: bool,
+    ) -> Result<Value> {
+        let _lock = dir
+            .map(|dir| WorkLock::take(dir, std::time::Duration::ZERO))
+            .transpose()?;
+        let record = dir.map(read_work).transpose()?;
+        let target = o.target(branch);
+        let merge = record.as_ref().and_then(|rec| {
+            rec.follow
+                .as_ref()
+                .filter(|a| a.offer.target(&a.branch) == target)
+                .and_then(|a| a.merge.as_deref())
+                .or_else(|| rec.follow_merges.get(&target).map(String::as_str))
+        });
+        let mut raw = self.clone();
+        raw.git.git.env.extend([
+            ("GIT_NO_REPLACE_OBJECTS".into(), "1".into()),
+            ("GIT_GRAFT_FILE".into(), "/dev/null".into()),
+        ]);
+        raw.check_remote(branch, o, merge, intact && dir.is_some())
+            .await
+    }
+
+    async fn check_remote(
+        &self,
+        branch: &str,
+        o: &Offer,
+        merge: Option<&str>,
+        intact: bool,
+    ) -> Result<Value> {
+        let src = &self.checkout;
+        let reference = format!("refs/heads/{branch}");
+        let list = args(&["ls-remote", "origin", &reference]);
+        let listing = self.git.remote(src, list).await?;
+        let mut ids = listing.lines().filter_map(|line| {
+            let (id, name) = line.split_once('\t')?;
+            (name == reference).then_some(id)
+        });
+        let head = ids.next().context("missing remote branch")?;
+        ensure!(ids.next().is_none(), "ambiguous remote branch");
+        valid_sha(head)?;
+        let not_pushed = json!({"outcome":"not_pushed","head":head});
+        if head == o.head || (merge.is_none() && intact) {
+            return Ok(not_pushed);
+        }
+        self.fetch_objects(&[&reference]).await?;
+        // A replacement journal can prove a later exact push. Its absence
+        // from history still leaves an earlier, lost attempt to account for.
+        if let Some(merge) = merge
+            && self.contains_attempt(head, merge)?
+        {
+            self.check_merge_parents(o, merge)?;
+            return Ok(json!({"outcome":"pushed","head":merge}));
+        }
+        if !intact {
+            self.check_missing_record(head, o)?;
+        }
+        Ok(not_pushed)
+    }
+
+    fn check_missing_record(&self, head: &str, o: &Offer) -> Result<()> {
+        let found = self.walk_follow_history(head, true, |_, parents| {
+            parents.eq([o.head.as_str(), o.main.as_str()])
+        })?;
+        ensure!(
+            !found,
+            "a matching merge exists and the attempt record is unavailable"
+        );
+        self.complete_follow_history()
     }
 
     pub(crate) async fn follow(&self, dir: &Path, file: &TaskFile, o: &Offer) -> Result<Value> {
@@ -430,6 +535,127 @@ mod tests {
             ..WorkRecord::default()
         };
         write_work(&f.dir, &rec).unwrap();
+    }
+
+    #[tokio::test]
+    async fn follow_check_only_reads_the_attempt_and_observed_branch() {
+        let o = offer();
+        let merge = "c".repeat(40);
+        let moved = "d".repeat(40);
+        let parents = format!("{} {}", o.head, o.main);
+        let walk = format!("--no-replace-objects rev-list {moved} --");
+        let hit = format!("{moved}\n{merge}\n");
+        let miss = format!("{moved}\n{}\n", o.head);
+        for (recorded, tip, pushed) in [
+            (false, o.head.as_str(), false),
+            (false, moved.as_str(), false),
+            (true, o.head.as_str(), false),
+            (true, merge.as_str(), true),
+            (true, moved.as_str(), true),
+            (true, moved.as_str(), false),
+        ] {
+            let f = fixture();
+            if recorded {
+                interrupted(&f, &o, &merge);
+            }
+            let journal = read_work(&f.dir).unwrap();
+            let checkout = f.dir.join("src/.git");
+            let branch = checkout.join("refs/heads/topic");
+            std::fs::create_dir_all(branch.parent().unwrap()).unwrap();
+            std::fs::write(&branch, &o.head).unwrap();
+            let head = std::fs::read(checkout.join("HEAD")).unwrap();
+            f.script
+                .expect(&[("ls-remote origin refs/heads/topic", 0, &refs(tip, &o.main))]);
+            if recorded && tip != o.head {
+                f.script
+                    .expect(&[("--refmap= origin refs/heads/topic", 0, "")]);
+                if tip != merge {
+                    f.script
+                        .expect(&[(&walk, 0, if pushed { &hit } else { &miss })]);
+                }
+                if pushed {
+                    f.script.expect(&[("show -s --format=%P", 0, &parents)]);
+                } else {
+                    f.script.expect(&[("--is-shallow-repository", 0, "false")]);
+                }
+            }
+            let checked = f.trees.follow_check(Some(&f.dir), "topic", &o, true).await;
+            let expected = if pushed {
+                json!({"outcome":"pushed","head":merge})
+            } else {
+                json!({"outcome":"not_pushed","head":tip})
+            };
+            assert_eq!(checked.unwrap(), expected);
+            assert_eq!(read_work(&f.dir).unwrap(), journal);
+            assert_eq!(std::fs::read(checkout.join("HEAD")).unwrap(), head);
+            assert_eq!(std::fs::read_to_string(&branch).unwrap(), o.head);
+            f.script.done();
+        }
+    }
+
+    #[tokio::test]
+    async fn follow_check_needs_the_journal_to_attribute_a_matching_merge() {
+        let o = offer();
+        let author_merge = "c".repeat(40);
+        let author_parents = format!("{author_merge} {} {}\n", o.head, o.main);
+        let other_parents = format!("{author_merge} {}\n", o.head);
+        for (journal, intact, matching, shallow, failed) in [
+            (true, true, true, false, false),
+            (true, false, true, false, true),
+            (true, false, false, false, false),
+            (true, false, false, true, true),
+            (false, true, true, false, true),
+            (false, true, false, false, false),
+        ] {
+            let f = fixture();
+            f.script
+                .expect(&[("ls-remote", 0, &refs(&author_merge, &o.main))]);
+            if !journal || !intact {
+                let history = if matching {
+                    &author_parents
+                } else {
+                    &other_parents
+                };
+                f.script.expect(&[
+                    ("--refmap= origin refs/heads/topic", 0, ""),
+                    ("rev-list --parents", 0, history),
+                ]);
+                if !matching {
+                    let shallow = shallow.to_string();
+                    f.script.expect(&[("--is-shallow-repository", 0, &shallow)]);
+                }
+            }
+            let checked = f
+                .trees
+                .follow_check(journal.then_some(f.dir.as_path()), "topic", &o, intact)
+                .await;
+            if failed {
+                assert!(checked.is_err());
+            } else {
+                assert_eq!(
+                    checked.unwrap(),
+                    json!({"outcome":"not_pushed","head":author_merge})
+                );
+            }
+            f.script.done();
+        }
+    }
+
+    #[tokio::test]
+    async fn follow_check_refuses_a_held_work_lock_before_asking_the_forge() {
+        let f = fixture();
+        let _held = WorkLock::take(&f.dir, std::time::Duration::ZERO).unwrap();
+        let checked = f
+            .trees
+            .follow_check(Some(&f.dir), "topic", &offer(), true)
+            .await;
+        assert!(
+            checked
+                .unwrap_err()
+                .to_string()
+                .contains("work lock is held")
+        );
+        f.script.done();
     }
 
     #[test]

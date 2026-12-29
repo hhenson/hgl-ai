@@ -140,6 +140,7 @@ impl Rig {
             issues: vec![12],
             after: 0,
             trail: Vec::new(),
+            moved: None,
             began: 0,
         }
     }

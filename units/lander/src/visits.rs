@@ -1,7 +1,6 @@
-//! The visit of each pull request's source branch, and how far EVT had come
-//! when the lander first saw it (#2962). A branch that left a commit and came
-//! back is at another visit, even where no event says so. Evidence counts for
-//! a visit only if the hub stored it after that place.
+//! The visit of each pull request's source branch, its receiver move time and
+//! how far EVT had come when the lander first saw it (#2962). A branch that
+//! left a commit and came back is at another visit, even where no event says so.
 use crate::{queue, unread};
 use anyhow::Result;
 use hgl_ai_kit::{Hub, HubError, Message, Revision, Time, hub::StreamState};
@@ -26,10 +25,20 @@ struct Seen {
     /// record from before this field does not say, and counts as another.
     #[serde(default)]
     first: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    moved: Option<Time>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    timed: bool,
+    #[serde(default, skip_serializing_if = "zero")]
+    floor: u64,
     /// Consecutive receiver visits through this one, oldest first. An
     /// unobserved source, a stream change or a return cannot prove carry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     trail: Vec<(String, u64)>,
+}
+
+fn zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// The receiver did not answer about a pull request. A local refusal lasts
@@ -211,7 +220,7 @@ impl Visits {
     /// The place after which evidence counts for `visit`, which the receiver
     /// has just named. It is saved before it is used.
     pub async fn note(&mut self, pr: u64, visit: &str, told: u64) -> Result<u64> {
-        self.note_head(pr, visit, told, "").await
+        self.note_head(pr, visit, told, "", None).await
     }
 
     pub(crate) fn trail(&self, pr: u64) -> &[(String, u64)] {
@@ -224,19 +233,36 @@ impl Visits {
         visit: &str,
         told: u64,
         head: &str,
+        moved: Option<Time>,
     ) -> Result<u64> {
         let evt = self.evt().await?;
         // It answers now.
         let refused = self.refused.remove(&pr);
-        let old = self.seen.get(&pr);
-        let old = old.filter(|s| {
+        let prior = self.seen.get(&pr);
+        let old = prior.filter(|s| {
             s.visit == visit
                 && s.made == evt.created
                 && (head.is_empty() || s.trail.last().is_none_or(|(h, _)| h == head))
         });
+        let timed = moved.is_some();
+        let prior_evt = prior.filter(|s| s.made == evt.created);
+        let floor = prior_evt.map_or(0, |s| {
+            let earlier = if old.is_none() && !s.timed {
+                s.after
+            } else if s.moved.is_none() {
+                s.trail.iter().rev().nth(1).map_or(0, |(_, after)| *after)
+            } else {
+                0
+            };
+            s.floor.max(earlier)
+        });
+        let moved = prior.and_then(|s| s.moved).max(moved);
         if let Some(old) = old.filter(|s| {
             s.told >= told
                 && refused.is_none()
+                && s.timed == timed
+                && s.moved == moved
+                && s.floor == floor
                 && (head.is_empty() || s.trail.last().is_some_and(|(h, _)| h == head))
         }) {
             return Ok(old.after);
@@ -267,10 +293,27 @@ impl Visits {
             made: evt.created,
             told: old.map_or(told, |old| old.told.max(told)),
             first,
+            timed,
+            moved,
+            floor,
         };
         seen.insert(pr, new);
         self.save(seen).await?;
         Ok(after)
+    }
+
+    pub(crate) fn move_bound(&self, pr: u64, made: Time) -> Option<(Time, u64)> {
+        self.seen
+            .get(&pr)
+            .filter(|s| s.made == made && s.timed)
+            .and_then(|s| Some((s.moved?, s.floor)))
+    }
+
+    pub(crate) fn timed_visit(&self, pr: u64, made: Time) -> Option<&str> {
+        self.seen
+            .get(&pr)
+            .filter(|s| s.made == made && s.timed)
+            .map(|s| s.visit.as_str())
     }
 
     /// The EVT place after which evidence counts for `pr`'s noted visit, if `made` matches.

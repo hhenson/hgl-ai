@@ -74,6 +74,10 @@ fn accepts_part(id: &str, part: &str, v: &Value) -> bool {
         .and_then(|root| resolve(root, part))
         .is_some_and(|(root, target)| check(root, target, v, 0))
 }
+pub(crate) fn lander_rules(value: &Value) -> bool {
+    accepts_part("doc.rules.v2", "#/properties/lander", value)
+}
+
 pub(crate) fn gate_unit(value: &Value) -> bool {
     accepts_part("evt.lander.landed.v1", "#/properties/units/items", value)
 }

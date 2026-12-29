@@ -27,6 +27,19 @@ async fn event(hub: &MemoryHub, kind: &str, pr: u64) -> Message {
     from.read_at(&place).await.unwrap().unwrap()
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_evidence_page_keeps_the_hub_storage_time() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let original = event(&hub, "evt.forge.pr", 12).await;
+    let stored = row(&original);
+    let at = original.accepted_at().unwrap();
+    assert_eq!(fact(&stored)?.accepted_at(), Some(at));
+    let mut legacy = stored;
+    legacy.as_object_mut().unwrap().remove("accepted_at");
+    assert_eq!(fact(&legacy)?.accepted_at(), None);
+    Ok(())
+}
+
 async fn load(hub: &MemoryHub) -> History {
     History::open(Arc::new(hub.connect("lander")), &Figures::default())
         .await

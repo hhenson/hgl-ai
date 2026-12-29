@@ -23,6 +23,8 @@ pub(super) struct Documents {
     pub locks: lock::SeatLocks,
     /// What the builder's and the tester's records are of, for the replies to asks.
     pub kin: replies::Kin,
+    /// Refresh under the turn's tree reservation, including after restart.
+    pub conflicts: tokio::sync::OnceCell<kit::Held>,
 }
 
 impl Documents {
@@ -476,6 +478,10 @@ impl Bound {
 
     pub fn serves(&self, host: &str) -> bool {
         self.inbox.is_some() && self.here(host)
+    }
+
+    pub fn idle_for_follow(&self, now: Time) -> bool {
+        !self.notes_wait(now) && !self.unresolved() && ways::readies(&self.seen).is_none()
     }
 
     /// Whether this bridge speaks for the worker: it serves it, or it leaves and has its
@@ -1169,7 +1175,12 @@ impl Bound {
         // end that must run before it.
         self.known.confirm(bus, &self.name).await?;
         // So does the turn of a `ready`, which runs no model.
-        let ready = ways::readies(&self.seen).filter(|_| !cut && tree == Tree::Free);
+        let mut ready = ways::readies(&self.seen).filter(|_| !cut && tree == Tree::Free);
+        // Let the conflict reach the note loop even if an override is queued.
+        // Recheck under the tree reservation after preparing the override.
+        if ready.is_some() && follow::blocked(bus, &self.seat, None).await? {
+            ready = None;
+        }
         let passes = ready.is_some() || self.waiting_here().any(|msg| self.known.delivers(msg));
         let debt = bindings::due(&self.seen, host, now, closing, state.tuning.debt_retry());
         let owes = bindings::owing(&self.seen, host).next().is_some();
@@ -1228,6 +1239,9 @@ impl Bound {
             let Some(held) = admission.hold(bus).await else {
                 return Ok(());
             };
+            if ready.is_some() && follow::blocked(bus, &self.seat, None).await? {
+                return Ok(());
+            }
             job.tree = held.tree.clone();
             if matches!(
                 work::begin(bus, &self.doc, &mut job, None, rules, None, admission).await?,
@@ -1334,6 +1348,9 @@ impl Bound {
             let Some(held) = admission.hold(bus).await else {
                 return Ok(());
             };
+            if !held::reply(msg) && follow::blocked(bus, &self.seat, Some(&msg.env.id)).await? {
+                return Ok(());
+            }
             job.tree = held.tree.clone();
             let begun =
                 work::begin(bus, &self.doc, &mut job, Some(msg), rules, None, admission).await;

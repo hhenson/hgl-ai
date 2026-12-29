@@ -945,7 +945,10 @@ async fn lands_through_its_gate(per_host: bool) -> Result<()> {
     assert_eq!(first.body["outcome"], "not_ready", "{}", first.body);
     assert_eq!(
         first.body["summary"],
-        format!("demo#34 at {}: missing: gate", &s.head[..12])
+        format!(
+            "demo#34 at {}: missing: gate. New trains: figures.batch 16 (host)",
+            &s.head[..12]
+        )
     );
     assert_eq!(first.body["queue"], json!({"place":1,"of":1}));
     let last = statuses.last().unwrap();
