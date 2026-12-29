@@ -8,7 +8,7 @@
     "flakes": {"$ref": "file.builder.recipe.v1.schema.json#/properties/flakes"},
     "env": {"$ref": "file.builder.recipe.v1.schema.json#/properties/env"},
     "inert": {"$ref": "file.builder.recipe.v1.schema.json#/properties/inert"},
-    "step": {"type": "array", "items": {"$ref": "step.v2.schema.json", "properties": {"needs": {"$ref": "step.v1.schema.json#/properties/needs"}}}},
+    "step": {"type": "array", "items": {"$ref": "step.v2.schema.json"}},
     "resource": {
       "description": "Repository-built directories. Refuse duplicate (name, mode) pairs, empty paths or platforms, and commands and paths that fail the corresponding step checks. Run each producer from the recipe directory under the same execution limits as a step. Output names its one directory relative to that directory and must resolve inside the checkout.",
       "type": "array",
