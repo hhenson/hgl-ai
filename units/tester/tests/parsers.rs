@@ -1607,11 +1607,17 @@ fn printed_objects_in_a_log_are_not_a_broken_report() {
         "<bound method Graph.run of <testcase object at 0x7f00>>",
         "<bound method Graph.run of <tests.Graph object at 0x7f00>",
         "<bound method Graph.run of <tests.Graph object at 0xzz>>",
+        "<bound method Graph.run of <class 'testcase'>>",
+        "<bound method Graph.run of <class 'tests.Graph'>",
+        "<bound method Graph.run of <class 'tests.Graph' `>>",
+        "<bound method Graph.run of <tests.Graph.<locals> object at 0x7f00>>",
         "<built-in function len extra>",
         "<module 'sys' (built-in) extra>",
         "<Perm.R||W: 3>",
         "<Color.NONE: NoneMore>",
         r#"<Token.QUOTE: "unfinished'>"#,
+        r#"<Token.QUOTE: "'\">"#,
+        "<Token.TICK: '`' `>",
     ] {
         let log = failure(object);
         assert!(read(&log).incomplete_xml, "{log}");

@@ -649,15 +649,7 @@ impl<'a> Reader<'a> {
             _ => &mut self.ends.backtick,
         };
         if *end <= self.pos {
-            *end = self.pos + 1;
-            let mut escaped = false;
-            while let Some(&byte) = self.b.get(*end) {
-                if matches!(byte, b'\r' | b'\n') || (!escaped && byte == quote) {
-                    break;
-                }
-                escaped = !escaped && byte == b'\\';
-                *end += 1;
-            }
+            *end = self.pos + 1 + log_quote_end(&self.b[self.pos + 1..], quote);
         }
         let closed = self.b.get(*end) == Some(&quote);
         self.pos = *end + usize::from(closed);
@@ -998,9 +990,20 @@ fn element_start(rest: &[u8]) -> bool {
     )
 }
 
-/// Only skip single-line Python representations without attributes or log
-/// backticks. The only nested brackets are local names and a bound method's
-/// receiver, whose full shape must match before we skip it.
+/// Stop at the first unescaped delimiter or the end of the line.
+fn log_quote_end(body: &[u8], quote: u8) -> usize {
+    let mut escaped = false;
+    for (i, &byte) in body.iter().enumerate() {
+        if matches!(byte, b'\r' | b'\n') || (!escaped && byte == quote) {
+            return i;
+        }
+        escaped = !escaped && byte == b'\\';
+    }
+    body.len()
+}
+
+/// A backtick is text only inside a complete Python string. The only nested
+/// brackets are local names and a bound method's receiver.
 fn printed_object(rest: &[u8]) -> Option<usize> {
     let mut end = 1;
     let mut receiver = false;
@@ -1021,7 +1024,7 @@ fn printed_object(rest: &[u8]) -> Option<usize> {
                     .find(|name| rest[end..].starts_with(name))?
                     .len();
             }
-            b'\r' | b'\n' | b'=' | b'`' => return None,
+            b'\r' | b'\n' | b'=' => return None,
             _ => end += 1,
         }
     }
@@ -1039,10 +1042,24 @@ fn printed_object(rest: &[u8]) -> Option<usize> {
         let (before, address) = text.rsplit_once(" at 0x")?;
         (!address.is_empty() && address.bytes().all(|b| b.is_ascii_hexdigit())).then_some(before)
     }
+    let quote = |c| matches!(c, '"' | '\'');
+    let is_quoted = |text: &str, allow_opposite: bool| {
+        ['"', '\''].iter().any(|&q| {
+            text.strip_prefix(q).is_some_and(|body| {
+                let end = log_quote_end(body.as_bytes(), q as u8);
+                end + 1 == body.len() && (allow_opposite || !body[..end].contains(quote))
+            })
+        })
+    };
     if receiver {
         let (method, instance) = object.strip_prefix("bound method ")?.split_once(" of <")?;
-        let class = address_prefix(instance)?.strip_suffix(" object")?;
-        return (is_name(method) && is_name(class) && rest.get(end + 1) == Some(&b'>'))
+        let qualified = |name: &str| name.split(".<locals>.").all(is_name);
+        let valid_receiver = if let Some(class) = instance.strip_prefix("class ") {
+            is_quoted(class, false) && qualified(&class[1..class.len() - 1])
+        } else {
+            qualified(address_prefix(instance)?.strip_suffix(" object")?)
+        };
+        return (qualified(method) && valid_receiver && rest.get(end + 1) == Some(&b'>'))
             .then_some(end + 2);
     }
     if name == "built-in" {
@@ -1051,14 +1068,6 @@ fn printed_object(rest: &[u8]) -> Option<usize> {
     if !name.split('|').all(is_name) || (name.contains('|') && !name.ends_with(':')) {
         return None;
     }
-    let quote = |c| matches!(c, '"' | '\'');
-    let is_quoted = |text: &str, allow_opposite: bool| {
-        ['"', '\''].iter().any(|&q| {
-            text.strip_prefix(q)
-                .and_then(|text| text.strip_suffix(q))
-                .is_some_and(|text| !text.contains(q) && (allow_opposite || !text.contains(quote)))
-        })
-    };
     let printed = match name {
         "class" | "enum" => is_quoted(value, false),
         "module" => {
@@ -1075,7 +1084,7 @@ fn printed_object(rest: &[u8]) -> Option<usize> {
                 || is_quoted(value, true)
                 || !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
         }
-        _ => address_prefix(object).is_some_and(|before| !before.contains(quote)),
+        _ => address_prefix(object).is_some_and(|before| !before.contains(['"', '\'', '`'])),
     };
     printed.then_some(end + 1)
 }
@@ -1105,6 +1114,16 @@ fn text_that_is_no_printed_object_keeps_an_earlier_failure() {
         ("<\u{a0}testcase at 0x7f00>", false),
         ("<class<lambda>\"unfinished 'int'>", false),
         ("<function t.<locals>.<lambda> at 0x7f00>", true),
+        ("<Token.TICK: '`'>", true),
+        (r#"<Token.QUOTE: "'\\">"#, true),
+        (
+            "<bound method Graph.distribute of <class 'tests.Graph'>>",
+            true,
+        ),
+        (
+            "<bound method make.<locals>.Graph.distribute of <tests.make.<locals>.Graph object at 0x7f00>>",
+            true,
+        ),
     ] {
         for space in ["", "\n"] {
             let log = format!("{prefix}{space}{passed}");
@@ -1116,16 +1135,18 @@ fn text_that_is_no_printed_object_keeps_an_earlier_failure() {
 }
 
 #[test]
-fn backticks_between_objects_quote_the_retry_report() {
+fn quotes_between_objects_hide_the_retry_report() {
     let failed = parse(
         br#"<testsuite><testcase name="x"><failure/></testcase></testsuite>"#,
         None,
     );
-    let retry = parse(
-        br#"<a ` at 0x0><testsuite><testcase name="x"/></testsuite>` `<b ` at 0x1>"#,
-        None,
-    );
-    assert!(!failed.xml_failures_covered_by(&retry));
+    for log in [
+        br#"<a ` at 0x0><testsuite><testcase name="x"/></testsuite>` `<b ` at 0x1>"#.as_slice(),
+        br#"<Token.QUOTE: "'\"><testsuite><testcase name="x"/></testsuite><Token.QUOTE: "ok">"#,
+    ] {
+        let retry = parse(log, None);
+        assert!(!failed.xml_failures_covered_by(&retry));
+    }
 }
 
 fn suite_root(rest: &[u8]) -> bool {
