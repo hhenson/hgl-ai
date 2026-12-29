@@ -19,8 +19,8 @@ mod usual;
 
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
-    Changed, Check, Ctx, Delivery, Handled, Hub, HubError, Message, Override, Place, Service, Unit,
-    WayOutcome, clock::utc_stamp, hub::EVENTS,
+    Changed, Check, Ctx, Delivery, Doc, Handled, Hub, HubError, Message, Override, Place, Service,
+    Unit, WayOutcome, clock::utc_stamp, hub::EVENTS,
 };
 use reading::Reading;
 use serde::{Deserialize, Serialize};
@@ -644,6 +644,9 @@ struct Picture {
     // The place of the first such entry.
     #[serde(skip)]
     unsettled: Option<u64>,
+    // A pending last entry left outside the saved prefix.
+    #[serde(skip)]
+    pending_tail: Option<(u64, String)>,
     #[serde(skip)]
     writer: u64,
     #[serde(skip)]
@@ -1161,10 +1164,16 @@ async fn restore(
     reading: &Reading,
 ) -> Result<Picture> {
     let writer = rebuild::claim_writer(hub, false).await?.0;
-    let why = match saved::resume(hub, delivering, None, reading).await? {
+    let starting = cause.is_none();
+    let why = match saved::resume(hub, delivering, None, starting, reading).await? {
         Ok(mut picture) => {
             picture.writer = writer;
-            return Ok(picture);
+            if picture.pending_tail.is_none()
+                || !repair_partial(hub, &mut picture, &BTreeMap::new(), reading).await?
+            {
+                return Ok(picture);
+            }
+            "an interrupted last event wrote outside the saved picture".into()
         }
         Err(why) => why,
     };
@@ -1176,7 +1185,7 @@ async fn restore(
         writer,
         ..Default::default()
     };
-    replay(hub, &mut picture, delivering, None, reading).await?;
+    replay(hub, &mut picture, delivering, None, starting, reading).await?;
     Ok(picture)
 }
 
@@ -1187,6 +1196,13 @@ struct Entry {
     retried: Option<u64>,
 }
 impl Entry {
+    fn can_defer(&self) -> bool {
+        self.pending
+            && self.retried.is_none()
+            && disposition(&self.msg).is_none()
+            && Event::new(&self.msg, self.at.clone()).valid()
+    }
+
     async fn read(hub: &dyn Hub, seq: u64) -> Result<Self> {
         let doc = hub.doc_get(&entry_key(seq)).await?;
         let doc = doc.context("missing event")?;
@@ -1204,13 +1220,59 @@ impl Entry {
         })
     }
 }
+const INDEX_READS: usize = 64;
+
+fn read_named_doc<'a, T: Send + 'a>(
+    hub: &'a dyn Hub,
+    key: String,
+    tag: T,
+) -> futures::future::BoxFuture<'a, hgl_ai_kit::hub::Result<(T, String, Option<Doc>)>> {
+    Box::pin(async move {
+        let doc = hub.doc_get(&key).await?;
+        Ok((tag, key, doc))
+    })
+}
+
+// Pipeline a bounded number of reads while yielding entries in index order.
+fn index_reads<'a>(
+    hub: &'a dyn Hub,
+    places: &'a [u64],
+) -> futures::stream::BoxStream<'a, Result<Entry>> {
+    use futures::{StreamExt, stream};
+
+    stream::iter(places.iter().map(move |&seq| Entry::read(hub, seq)))
+        .buffered(INDEX_READS)
+        .boxed()
+}
+
+async fn read_entries(
+    hub: &dyn Hub,
+    places: &[u64],
+    what: &str,
+    reading: &Reading,
+) -> Result<Vec<Entry>> {
+    use futures::StreamExt;
+
+    let mut reads = index_reads(hub, places);
+    let mut entries = Vec::with_capacity(places.len());
+    reading.step(what, 0, places.len()).await;
+    while let Some(entry) = reads.next().await {
+        entries.push(entry?);
+        reading.step(what, entries.len(), places.len()).await;
+    }
+    Ok(entries)
+}
 fn entry_key(seq: u64) -> String {
     format!("doc.state.event.{seq:020}")
 }
 // The places of the index in order. The hub lists names without values.
 async fn places(hub: &dyn Hub) -> Result<Vec<u64>> {
+    let keys = match hub.doc_keys("doc.state.event.").await {
+        Err(HubError::Unreachable { .. }) => hub.doc_keys("doc.state.event.").await?,
+        result => result?,
+    };
     let mut places = Vec::new();
-    for key in hub.doc_keys("doc.state.event.").await? {
+    for key in keys {
         if key != WRITER {
             places.push(key.rsplit('.').next().unwrap().parse()?);
         }
@@ -1226,25 +1288,42 @@ async fn replay(
     picture: &mut Picture,
     delivering: Option<u64>,
     before: Option<u64>,
+    defer_tail: bool,
     reading: &Reading,
 ) -> Result<()> {
+    use futures::StreamExt;
+
     let mut places = places(hub).await?;
     if let Some(limit) = before {
         places.retain(|&seq| seq < limit);
     }
     let total = places.len();
     let mut provisional = None;
-    let mut history = Vec::new();
+    let mut history = Vec::with_capacity(total);
     let mut decisions = BTreeMap::new();
     let mut excluded = BTreeMap::new();
-    for (n, seq) in places.into_iter().enumerate() {
-        reading.step("events read", n, total).await;
+    let mut pending_tail = None;
+    let mut reads = index_reads(hub, &places);
+    reading.step("events read", 0, total).await;
+    while let Some(entry) = reads.next().await {
+        let entry = entry?;
+        // Rebuilds must keep the place of a pending entry in their coverage:
+        // it can commit while they prepare and must fence their decision.
+        if defer_tail
+            && places.last() == Some(&entry.msg.place.seq)
+            && entry.can_defer()
+            && !decisions.contains_key(&entry.msg.env.id)
+        {
+            pending_tail = Some((entry.msg.place.seq, entry.msg.env.id));
+            break;
+        }
         let Entry {
             at,
             msg,
             pending,
             retried,
-        } = Entry::read(hub, seq).await?;
+        } = entry;
+        let seq = msg.place.seq;
         let applied = !pending || Some(seq) == delivering;
         if applied && let Some((id, outcome)) = disposition(&msg) {
             // A refusal only fences provisional retries of an outstanding
@@ -1263,7 +1342,9 @@ async fn replay(
             }
         }
         history.push((at, msg, applied, retried));
+        reading.step("events read", history.len(), total).await;
     }
+    let total = history.len();
     picture.whole = true;
     // Resolve skips before discovering links. An unskip puts the original
     // event at its place, even if its first attempt never committed.
@@ -1349,6 +1430,7 @@ async fn replay(
         };
     }
     picture.unsettled = picture.unsettled.or(provisional);
+    picture.pending_tail = pending_tail;
     picture.last_excluded = excluded
         .values()
         .max_by_key(|v| v["place"].as_u64())
@@ -1364,47 +1446,80 @@ async fn replay(
 // first write can leave any family (including continuation parts) behind.
 // Without hub deletion retain only the required identity, mark it withdrawn
 // and hide it from readers until it has a real contributor again.
+// Returns true when a sparse picture needs a full fold to repair a row.
 async fn repair_partial(
     hub: &dyn Hub,
     picture: &mut Picture,
     excluded: &BTreeMap<String, Value>,
     reading: &Reading,
-) -> Result<()> {
+) -> Result<bool> {
+    use futures::{StreamExt, stream};
+
     for kind in [
         "thread", "timeline", "task", "pr", "seat", "host", "unit", "usual", "day",
     ] {
-        if !picture.retires(kind) {
+        if picture.pending_tail.is_none() && !picture.retires(kind) {
             continue;
         }
         let keys = hub.doc_keys(&format!("doc.state.{kind}.")).await?;
         let (what, total) = (format!("{kind} documents checked"), keys.len());
-        for (n, key) in keys.into_iter().enumerate() {
+        let keys = keys
+            .into_iter()
+            .enumerate()
+            .filter(|(_, key)| {
+                !(picture.dirty.contains(key)
+                    || picture.whole && picture.docs.contains_key(key)
+                    || days::past(key, hub.clock().now()))
+            })
+            .collect::<Vec<_>>();
+        let parallel = if picture.pending_tail.is_some() {
+            INDEX_READS
+        } else {
+            1
+        };
+        let requests = keys.into_iter().map(|(n, key)| read_named_doc(hub, key, n));
+        let mut reads = stream::iter(requests).buffered(parallel).boxed();
+        while let Some(row) = reads.next().await {
+            let (n, key, old) = row?;
             reading.step(&what, n, total).await;
-            if picture.docs.contains_key(&key) || days::past(&key, hub.clock().now()) {
-                continue;
-            }
-            let Some(old) = hub.doc_get(&key).await? else {
+            let Some(old) = old else {
                 continue;
             };
             // An excluded link can orphan a review with a different
             // folded id. Only withdraw rows covered by this replay.
             let previous = &old.value["folded"];
             let id = text(&previous["id"]);
-            if old.value["withdrawn"] == true
-                || !picture
+            let pending = picture.is_pending_fold(previous);
+            if pending && !picture.whole {
+                if picture.docs.contains_key(&key) {
+                    picture.dirty.insert(key);
+                    continue;
+                }
+                // A sparse saved picture cannot tell whether this key
+                // existed before the interrupted write.
+                return Ok(true);
+            }
+            let covered = picture.whole
+                && picture.retires(kind)
+                && picture
                     .ids
                     .get(id)
-                    .is_some_and(|seq| previous["place"] == *seq)
-            {
-                continue;
+                    .is_some_and(|seq| previous["place"] == *seq);
+            if old.value["withdrawn"] != true && (pending || covered) {
+                picture.withdraw(key, kind, &old.value, excluded.get(id));
             }
-            picture.withdraw(key, kind, &old.value, excluded.get(id));
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 impl Picture {
+    fn is_pending_fold(&self, folded: &Value) -> bool {
+        self.pending_tail
+            .as_ref()
+            .is_some_and(|(seq, id)| folded["place"] == *seq && folded["id"] == id.as_str())
+    }
+
     // A more precise PR link can move a review and its comments even
     // when no event was skipped. Retire obsolete parts in the same pass.
     // A late event can likewise leave a repository with no duration.
@@ -1500,7 +1615,8 @@ async fn publish(hub: &dyn Hub, picture: &mut Picture, reading: &Reading) -> Res
             }
             Some(old) => {
                 ensure!(
-                    !newer_fold(hub, &old.value, picture.through).await?,
+                    picture.is_pending_fold(&old.value["folded"])
+                        || !newer_fold(hub, &old.value, picture.through).await?,
                     "newer fold already published"
                 );
                 hub.doc_update(k, Value::clone(new), old.revision).await?;
@@ -1540,6 +1656,7 @@ impl Projector {
         let reading = &self.0.reading;
         let mut picture = restore(hub, None, None, reading).await?;
         publish(hub, &mut picture, reading).await?;
+        picture.resave |= picture.through > picture.saved_through;
         self.save(hub, &mut picture).await;
         *slot = Some(picture);
         Ok(())
@@ -1567,6 +1684,9 @@ impl Projector {
         slot.is_some_and(|p| {
             let event = Event::new(msg, String::new());
             msg.place.seq > p.through
+                && p.pending_tail
+                    .as_ref()
+                    .is_none_or(|(seq, _)| *seq == msg.place.seq)
                 && disposition(msg).is_none()
                 && p.fleet.requests.late_source(&event).is_none()
                 && !p.table.needs_discovery(&event)
@@ -1649,11 +1769,11 @@ impl Projector {
                 Some(p) if p.through < msg.place.seq && owns(hub, p.writer).await? => p,
                 _ => {
                     let before = Some(msg.place.seq);
-                    match saved::resume(hub, None, before, reading).await? {
+                    match saved::resume(hub, None, before, false, reading).await? {
                         Ok(p) => prefix = p,
                         Err(why) => {
                             reading.whole(&why, Some(msg));
-                            replay(hub, &mut prefix, None, before, reading).await?;
+                            replay(hub, &mut prefix, None, before, false, reading).await?;
                         }
                     }
                     &prefix
@@ -1695,8 +1815,13 @@ impl Projector {
         {
             *slot = None;
         }
+        let appends = |p: &Picture| match &p.pending_tail {
+            Some((seq, _)) => *seq == msg.place.seq && saved.value["pending"] == true,
+            None => created,
+        };
         let next = match slot.take() {
-            Some(mut p) if created && Self::follows(Some(&p), msg) => {
+            Some(mut p) if appends(&p) && Self::follows(Some(&p), msg) => {
+                p.pending_tail = None;
                 ensure!(
                     p.fold(hub, &mut e).await?,
                     "NOTE evidence changed after validation"
@@ -1705,7 +1830,7 @@ impl Projector {
                 p.publish_summaries()?;
                 Some(p)
             }
-            Some(p) if created && msg.place.seq > p.through && disposition(msg).is_none() => {
+            Some(p) if appends(&p) && msg.place.seq > p.through && disposition(msg).is_none() => {
                 late::relink(hub, p, msg, reading).await?
             }
             _ => None,

@@ -852,7 +852,7 @@ const COMMANDS: [&str; 7] = [
     "seat-claude",
     "seat-codex",
 ];
-const SERVICES: [&str; 12] = [
+const SERVICES: [&str; 14] = [
     "rules",
     "state",
     "usage",
@@ -864,6 +864,8 @@ const SERVICES: [&str; 12] = [
     "notifier",
     "console",
     "scheduler",
+    "watcher",
+    "owner",
     "forge",
 ];
 
@@ -983,8 +985,13 @@ async fn real_services() -> Result<()> {
         .split_once("[settings.sign_in]")
         .context("sign-in")?;
     let console = console.replace("PORT", &page.0.to_string());
+    let owner = example("**Words to a seat, and what is stuck.**", "toml")?;
+    let (_, owner) = owner
+        .split_once("[program.owner.settings]\n")
+        .context("owner")?;
     let settings = |unit: &str| -> Result<String> {
         Ok(match unit {
+            "owner" => owner.into(),
             "notifier" => notices.clone(),
             "console" => console.clone(),
             "forge" => forge.clone(),
@@ -1109,6 +1116,8 @@ async fn real_services() -> Result<()> {
         &["status"],
         &["usage", "show"],
         &["schedule", "list"],
+        &["watcher", "check"],
+        &["thread", "list"],
         &["build", "list"],
         &["test", "list"],
     ] {

@@ -1,6 +1,8 @@
 # Cross-unit file reads declared for `checks units` (`unit-read` rule, hgl-ai#4751,
 # hgl-ai#5470). One row per pair, separated by tabs: reader unit, target unit, reason.
-# Keep `units/lander/src/past.rs` (`reads`) in step when a row is added or removed.
+# Update `reads` in `units/lander/src/past.rs` only for a read by the unit's own gate build
+# or gate tests. A file embedded at compile time counts if the gate compiles that target.
+# A read that only an integration test does at run time needs a row here and none there.
 builder	cap	integration tests build `units/cap/Cargo.toml` (`src/tests/integration.rs`)
 builder	checks	integration tests build `units/checks/Cargo.toml` (`src/tests/integration.rs`)
 builder	usage	integration test copies tracked `units/usage` files (`tests/stamp.rs`)

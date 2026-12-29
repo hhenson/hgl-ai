@@ -2317,6 +2317,128 @@ mod train {
         Ok(())
     }
 
+    const RENEWAL_PLAN: &str = "doc.lander.renewal.demo.renew-1.plan";
+
+    fn receipt_of(members: &[Staged]) -> (String, Value) {
+        let tip = &members.last().unwrap().merge;
+        let rows: Vec<_> = members
+            .iter()
+            .map(|m| json!({"pr":m.pr,"head":m.head,"merge":m.merge}))
+            .collect();
+        (
+            format!("doc.lander.published.demo.{tip}"),
+            json!({"repo":"demo","tip":tip,"members":rows}),
+        )
+    }
+
+    /// Land the passed train and stop after its events and its membership,
+    /// before the receipt. Then lose the attempt and the gate with its jobs.
+    async fn cut_receipt(run: &Run, members: &[Staged], version: u64, left: Value) -> Result<u64> {
+        let (key, _) = receipt_of(members);
+        run.hub.cut(&key, 0);
+        assert!(run.lander.exercise_train("demo").await.is_err());
+        let sent = attempts(&run.fleet.rig.primary);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["v"], version);
+        let prs: Vec<_> = members.iter().map(|m| m.pr).collect();
+        assert_eq!(landings(&run.hub), prs);
+        let h = run.fleet.hub("lander");
+        let overlaps = key.replace(".published.", ".overlaps.");
+        assert!(h.doc_get(&overlaps).await?.is_some());
+        assert!(h.doc_get(&key).await?.is_none());
+        let (at, _) = super::super::queue_renew::edit(&run.fleet, |raw| {
+            raw["attempt"] = left;
+            let raw = raw.as_object_mut().unwrap();
+            for part in ["train_gate", "train_jobs", "train_sent", "train_answers"] {
+                raw.remove(part);
+            }
+            let last = raw["asks"].as_array().unwrap().last().unwrap();
+            assert_eq!(last["pr"], members.last().unwrap().pr);
+            assert_eq!(last["under_way"], true);
+        })
+        .await?;
+        Ok(at)
+    }
+
+    /// The renewal fails at the receipt, then after it, and goes on. It states
+    /// no landing again and does not take the ask under way as landed.
+    async fn receipt_repaired(run: &mut Run, members: &[Staged], at: u64) -> Result<()> {
+        use super::super::queue_renew::{answered, done};
+        let (key, expected) = receipt_of(members);
+        let before = stated(&run.hub, LANDED);
+        run.hub.cut(&key, 0);
+        run.hub.cut(RENEWAL_PLAN, 0);
+        let (reply, tries) = answered(&run.fleet, &mut run.running, at).await?;
+        done(reply);
+        assert_eq!(tries, 2);
+        let doc = run.fleet.hub("lander").doc_get(&key).await?.unwrap();
+        assert_eq!(doc.value, expected);
+        let writes = run.hub.writes();
+        assert_eq!(writes.iter().filter(|w| w.name == key).count(), 1);
+        assert_eq!(stated(&run.hub, LANDED), before);
+        let refused = stated(&run.hub, REFUSED);
+        assert_eq!(refused.len(), 1);
+        let last = members.last().unwrap().pr;
+        assert_eq!(refused[0].body["request"], format!("land-{last}"));
+        Ok(())
+    }
+
+    async fn passed_pair() -> Result<(Run, Vec<Staged>)> {
+        let (run, _) = repository(&["src/a", "src/b"], 2).await?;
+        let (members, _) = run.lander.preview_train_gate("demo").await?;
+        assert_eq!(members.len(), 2);
+        pass_tip(&run, &members[1]).await?;
+        Ok((run, members))
+    }
+
+    #[tokio::test]
+    async fn renewal_repairs_the_receipt_that_a_late_report_needs() -> Result<()> {
+        let other = json!({"nonce":hgl_ai_kit::hub::new_id(),"state":"Dispatched"});
+        // Nothing is left of the attempt, or what is left names another one.
+        for left in [Value::Null, other] {
+            let (run, members) = passed_pair().await?;
+            let at = cut_receipt(&run, &members, 2, left).await?;
+            let mut run = run.restarted().await?;
+            receipt_repaired(&mut run, &members, at).await?;
+
+            let first = stated(&run.hub, LANDED)[0].place.clone();
+            run.hub.remove(&first);
+            replace_primary(&run, false).await?;
+            let run = run.restarted().await?;
+            let tip = &members[1].merge;
+            super::super::follow::told(&run.fleet, "one-push", 34, &members[0].head, tip).await?;
+            run.until(|hub| super::super::byhand::passed(hub, tip))
+                .await?;
+            assert_eq!(landings(&run.hub), [35]);
+            run.running.stop().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn renewal_refuses_another_receipt_for_the_same_tip() -> Result<()> {
+        use super::super::queue_renew::renewal;
+        let (run, members) = passed_pair().await?;
+        let at = cut_receipt(&run, &members, 2, Value::Null).await?;
+        let (key, mut other) = receipt_of(&members);
+        other["members"].as_array_mut().unwrap().remove(0);
+        let h = run.fleet.hub("lander");
+        h.doc_create(&key, other.clone()).await?;
+        let mut run = run.restarted().await?;
+        tokio::select! {
+            reply = renewal(&run.fleet, at) => panic!("conflicting receipt accepted: {reply:?}"),
+            _ = run.running.wait(|s| s.deferred.iter().any(|id| id == "renew-1")) => {}
+        }
+        assert_eq!(h.doc_get(&key).await?.unwrap().value, other);
+        assert!(h.doc_get(RENEWAL_PLAN).await?.is_none());
+        let raw = h.doc_get(KEY).await?.unwrap().value;
+        assert_eq!(raw["asks"][1]["under_way"], true);
+        assert_eq!(landings(&run.hub), [34, 35]);
+        assert!(stated(&run.hub, REFUSED).is_empty());
+        run.running.stop().await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_corrupt_prefix_request_cannot_change_the_suffix_or_cost_reviews() -> Result<()> {
         use super::super::queue_renew::{done, edit, renewal};

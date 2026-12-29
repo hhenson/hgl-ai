@@ -1,0 +1,58 @@
+{
+  "v": 1,
+  "id": "20261229-090301-6210ef",
+  "repo": "demo",
+  "host": "test-a",
+  "platform": "linux",
+  "executor": "local",
+  "status": "pass",
+  "started_at": "20261229T090300Z",
+  "log_dir": "",
+  "steps": [],
+  "test_plan": [
+    {
+      "name": "slow",
+      "trigger_skip": "trigger-mismatch",
+      "left_for": "nightly"
+    }
+  ],
+  "asked": {
+    "request": {
+      "env": {
+        "id": "ask-ready-slow",
+        "kind": "req.builder.run",
+        "v": 2,
+        "time": "20261229T085955Z",
+        "sender": "bridge.host-a",
+        "about": {
+          "repo": "demo",
+          "issue": 7,
+          "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
+        },
+        "seat_parts": {
+          "kind": "worker",
+          "role": "impl",
+          "repo": "demo",
+          "issue": 7
+        },
+        "role": "implementor"
+      },
+      "body": {
+        "id": "20261229-090301-6210ef",
+        "repo": "demo",
+        "issue": 7,
+        "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+        "purpose": "ready",
+        "unit": "repository",
+        "platform": "linux",
+        "arch": "x86_64",
+        "test": {
+          "release": true
+        }
+      }
+    }
+  },
+  "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+  "purpose": "ready",
+  "unit": "repository"
+}

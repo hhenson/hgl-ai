@@ -155,6 +155,25 @@ common shapes:
 - `doc.<unit>.<key>` is key `<key>` of the bucket `doc_<unit>`, and its revision is the
   bucket's.
 
+## Compiling a gate and running named programs
+
+Use `req.builder.run.v3` only once the builder and readers understand the new
+record and event. A v2 reader could ignore `compile_only` and start release
+tests. A v2 successful gate event requires that handoff.
+
+The lander sends `compile_only: {}` for compilation and packing alone, or
+names extra build steps in `compile_only.quick_steps`. The initial reply
+acknowledges the build id. The builder records the result in
+`doc.builder.build.v3` and publishes `evt.builder.built.v3`. Only a successful
+compile-only gate carries `proof` set to `compiled` for its `tree` and
+`base_sha`. Omitting `compile_only` keeps the ordinary gate.
+
+The lander can later send `req.tester.programs.v1` for a kept build.
+The tester answers with `reply.v1`. Its `value` follows `programs-answer.v1`.
+A `done` reply reports each requested program. If the build has gone, the
+tester replies `refused` with a reason and `value.kind` set to `build_not_kept`.
+Neither compilation nor program results count as a verdict on the tree.
+
 ## Rights follow the names
 
 A unit publishes `evt.<unit>.>`, writes `doc.<unit>.>`, and nothing else.

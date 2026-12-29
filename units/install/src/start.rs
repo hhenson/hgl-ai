@@ -468,60 +468,59 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_fleet_scheduler_has_one_key_and_one_health_route() -> Result<()> {
+    async fn a_service_of_the_fleet_has_one_key_and_one_health_route() -> Result<()> {
         use futures::StreamExt as _;
         use hgl_ai_kit::{hub::memory::MemoryHub, way};
 
         let layout = hub::contracts()?;
-        let keys = hub::principals(&layout, &["one".into(), "two".into()])?;
-        let schedulers: Vec<_> = keys
-            .into_iter()
-            .filter(|(p, _)| p.starts_with("scheduler"))
-            .collect();
-        assert_eq!(
-            schedulers,
-            [("scheduler".to_owned(), "scheduler".to_owned())]
-        );
-        let (memory, _) = MemoryHub::scripted();
-        memory.unit("operator", "operator", false);
-        memory.unit("scheduler", "scheduler", false);
-        memory.only("req.scheduler.health", &["operator"]);
-        let operator = memory.connect("operator");
-        let scheduler = memory.connect("scheduler");
-        let mut requests = scheduler.requests("scheduler").await?;
-        let wait = Duration::from_secs(41);
-        let services = [("scheduler", crate::pair::single("scheduler"))];
-        let start = each_with(
-            || async { Ok(()) },
-            &operator,
-            &layout,
-            "one",
-            &services,
-            wait,
-            |args| {
-                assert!(matches!(
-                    args,
-                    ["is-enabled", "hgl-v3-scheduler.service"]
-                        | ["enable", "--now", "hgl-v3-scheduler.service"]
-                ));
-                Ok(String::new())
-            },
-        );
-        let answer = async {
-            let delivery = requests.next().await.unwrap().unwrap();
-            let req = delivery.message.as_ref().unwrap();
-            assert_eq!(req.env.kind, "req.scheduler.health");
-            assert_eq!(req.env.host, None);
-            assert_eq!(req.env.until, Some(operator.clock().now() + wait));
-            let report = way::health("scheduler", "1", &[Check::ok("lease", "active")]);
-            scheduler
-                .answer(req, way::Reply::value(report).body(&req.env.id))
-                .await
-                .unwrap();
-            delivery.ack().await.unwrap();
-        };
-        let (ended, ()) = tokio::join!(start, answer);
-        ended
+        for unit in ["scheduler", "watcher", "owner"] {
+            let mut keys = hub::principals(&layout, &["one".into(), "two".into()])?;
+            keys.retain(|(p, _)| p.starts_with(unit));
+            assert_eq!(keys, [(unit.to_owned(), unit.to_owned())]);
+            let (memory, _) = MemoryHub::scripted();
+            memory.unit("operator", "operator", false);
+            memory.unit(unit, unit, false);
+            let kind = format!("req.{unit}.health");
+            memory.only(&kind, &["operator"]);
+            let operator = memory.connect("operator");
+            let service = memory.connect(unit);
+            let mut requests = service.requests(unit).await?;
+            let wait = Duration::from_secs(41);
+            let label = crate::pair::single(unit);
+            assert_eq!(label, format!("hgl-v3-{unit}.service"));
+            let services = [(unit, label.clone())];
+            let start = each_with(
+                || async { Ok(()) },
+                &operator,
+                &layout,
+                "one",
+                &services,
+                wait,
+                |args| {
+                    assert!(
+                        args == ["is-enabled", &label] || args == ["enable", "--now", &label],
+                        "{args:?}"
+                    );
+                    Ok(String::new())
+                },
+            );
+            let answer = async {
+                let delivery = requests.next().await.unwrap().unwrap();
+                let req = delivery.message.as_ref().unwrap();
+                assert_eq!(req.env.kind, kind);
+                assert_eq!(req.env.host, None);
+                assert_eq!(req.env.until, Some(operator.clock().now() + wait));
+                let report = way::health(unit, "1", &[Check::ok("settings", "read")]);
+                service
+                    .answer(req, way::Reply::value(report).body(&req.env.id))
+                    .await
+                    .unwrap();
+                delivery.ack().await.unwrap();
+            };
+            let (ended, ()) = tokio::join!(start, answer);
+            ended?;
+        }
+        Ok(())
     }
 
     #[tokio::test]

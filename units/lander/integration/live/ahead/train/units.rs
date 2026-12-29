@@ -187,6 +187,20 @@ async fn a_train_of_one_or_of_three_units_lands_by_one_v4_mark() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn renewal_repairs_the_receipt_of_a_v4_train_of_one() -> Result<()> {
+    let run = unit_train(1, Work::Silent).await?;
+    let (members, _) = run.lander.preview_train_gate("demo").await?;
+    assert_eq!(members.len(), 1);
+    let jobs = stated(&run.hub, GATE);
+    answer_jobs(&run, &jobs, &members[0].tree, Work::Pass).await?;
+    let at = cut_receipt(&run, &members, 4, Value::Null).await?;
+    let mut run = run.restarted().await?;
+    receipt_repaired(&mut run, &members, at).await?;
+    run.running.stop().await?;
+    Ok(())
+}
+
 /// A pass of the ordinary gate, whose record does not say that its tests were whole.
 #[tokio::test]
 async fn a_pass_that_forge_would_refuse_lands_nothing_and_line_5_says_why() -> Result<()> {

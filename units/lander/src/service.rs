@@ -1515,7 +1515,7 @@ impl Lander {
         lane.stuck = None;
         lane.unread = false;
         lane.gate_records.lock().expect("recorded").clear();
-        let (asks, refusing, stated) = {
+        let (asks, refusing, stated, pinned_gate) = {
             {
                 let mut slot = r.slot.lock().await;
                 // A changed lease length needs another lease.
@@ -1606,6 +1606,7 @@ impl Lander {
                                 &s.figures,
                                 own,
                                 &mut BTreeSet::new(),
+                                None,
                             )
                             .await
                     {
@@ -1649,7 +1650,8 @@ impl Lander {
                 }
             }
             let stated = slot.journal.as_ref().and_then(Journal::stated);
-            (asks, refusing, stated)
+            let pinned_gate = slot.journal.as_ref().and_then(Journal::train_gate).cloned();
+            (asks, refusing, stated, pinned_gate)
         };
         // The landing is stated by now, and a drop can be taken meanwhile.
         if let Some(done) = stated.filter(|(merge, _)| lane.mirrored.as_ref() != Some(merge)) {
@@ -1682,6 +1684,17 @@ impl Lander {
         lane.asked.retain(|_, (request, _)| open(request));
         // As soon as a head is known: evidence counts only from here on.
         let selected = s.train_repositories.contains(&lane.repo);
+        let prioritize = match &lane.train {
+            Some(train) => train.dispatches(),
+            None => selected && s.figures.batch > 0,
+        };
+        let pinned_gate = pinned_gate.as_ref().filter(|_| prioritize);
+        let pinned_pulls = pinned_gate.map(|gate| {
+            gate.members
+                .iter()
+                .map(|m| m.staged.pr)
+                .collect::<BTreeSet<_>>()
+        });
         let mut refused_visits = BTreeSet::new();
         let own = Own {
             train_tip: lane.train_tip.as_deref(),
@@ -1696,6 +1709,7 @@ impl Lander {
                 &s.figures,
                 own,
                 &mut refused_visits,
+                pinned_pulls.as_ref(),
             )
             .await;
         if unseen.is_ok()
@@ -1774,8 +1788,48 @@ impl Lander {
             if live {
                 lane.train = Some(train::Train::live());
             }
-            let form = self.form_train(lane, &r, &s, asks, &refused_visits);
-            let result = Box::pin(form).await;
+            let formation = pinned_gate.map_or(train::Formation::All, train::Formation::Pinned);
+            let form = self.form_train(lane, &r, &s, &asks, &refused_visits, formation);
+            let mut result = Box::pin(form).await;
+            // Once the pinned gate has had its decision, waiting work can
+            // receive its usual visit checks and train statuses.
+            if result.is_ok()
+                && let Some(pinned) = &pinned_pulls
+                && lane
+                    .train
+                    .as_ref()
+                    .is_some_and(train::Train::can_judge_later)
+            {
+                let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+                let own = Own {
+                    train_tip: lane.train_tip.as_deref(),
+                    sent: &lane.sent,
+                };
+                result = self
+                    .see(
+                        &mut lane.visits,
+                        &lane.repo,
+                        remotes,
+                        &asks,
+                        &s.figures,
+                        own,
+                        &mut refused_visits,
+                        None,
+                    )
+                    .await;
+                if result.is_ok() && asks.iter().any(|(ask, _)| !pinned.contains(&ask.pr)) {
+                    lane.train.as_mut().expect("train").start_formation();
+                    let form = self.form_train(
+                        lane,
+                        &r,
+                        &s,
+                        &asks,
+                        &refused_visits,
+                        train::Formation::Later,
+                    );
+                    result = Box::pin(form).await;
+                }
+            }
             let alarm = lane.train.as_mut().and_then(|t| t.alarm.take());
             let again = live && lane.train.take().is_some_and(|t| t.passed || t.again);
             result?;
@@ -2254,7 +2308,8 @@ impl Lander {
 
     /// Ask the receiver for the visit of each head that Forge has told of
     /// since the last look. Keep the queued refusals even on error so
-    /// withdrawn work can drain without allowing any new work.
+    /// withdrawn work can drain without allowing any new work. A scoped
+    /// look leaves unknown visits outside the scope for the next look.
     #[allow(clippy::too_many_arguments)]
     async fn see(
         &self,
@@ -2265,6 +2320,7 @@ impl Lander {
         figures: &Figures,
         own: Own<'_>,
         unanswered: &mut BTreeSet<u64>,
+        only: Option<&BTreeSet<u64>>,
     ) -> Result<()> {
         let known = self.visits(seen, repo).await?.pulls();
         let (pulls, through) = {
@@ -2279,10 +2335,15 @@ impl Lander {
         }
         let evt = known.evt().await?;
         let mut unseen = Ok(());
+        let mut skipped = false;
         let open = pulls.into_iter().filter_map(|(pr, told)| Some((pr, told?)));
         for (pr, told) in open {
             let known = self.visits(seen, repo).await?;
             if known.knows(pr, told, &evt) {
+                continue;
+            }
+            if only.is_some_and(|only| !only.contains(&pr)) {
+                skipped = true;
                 continue;
             }
             let queued = asks.iter().any(|(ask, _)| ask.pr == pr);
@@ -2329,6 +2390,9 @@ impl Lander {
             }
         }
         unseen?;
+        if skipped {
+            return Ok(());
+        }
         if let Err(e) = self.visits(seen, repo).await?.sure(through).await {
             *seen = None;
             return Err(e);
