@@ -23,16 +23,48 @@ impl UidRange {
 }
 
 pub(crate) fn remove_dir(layout: &Layout, dir: &Path) -> Result<()> {
+    remove_with_parent(layout, dir, false)
+}
+
+/// Only a copied build's own directories may need temporary write access
+/// to unlink a marked child. Keep the original mode for the surviving output.
+pub(crate) fn remove_seeded_child(layout: &Layout, dir: &Path) -> Result<()> {
+    remove_with_parent(layout, dir, true)
+}
+
+fn remove_with_parent(layout: &Layout, dir: &Path, seeded: bool) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
     let Some(dir) = existing_dir(layout, dir)? else {
         return Ok(());
     };
     let parent = dir.parent().expect("a confined directory has a parent");
     let name = dir.file_name().expect("a confined directory has a name");
-    let parent_fd = std::fs::File::open(parent).map_err(|e| TreeError::io(parent, e))?;
+    let parent_fd = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(parent)
+        .map_err(|e| TreeError::io(parent, e))?;
     use std::os::unix::ffi::OsStrExt as _;
     let name = std::ffi::CString::new(name.as_bytes())
         .map_err(|e| TreeError::io(&dir, io::Error::other(e)))?;
+    let mut restore = None;
+    if seeded {
+        let meta = parent_fd.metadata().map_err(|e| TreeError::io(parent, e))?;
+        let mode = meta.permissions().mode();
+        if meta.uid() == unsafe { libc::geteuid() } && mode & 0o200 == 0 {
+            parent_fd
+                .set_permissions(std::fs::Permissions::from_mode(mode | 0o200))
+                .map_err(|e| TreeError::io(parent, e))?;
+            restore = Some(meta.permissions());
+        }
+    }
     let removed = crate::confined::remove_at_detailed(&parent_fd, &name);
+    if let Some(mode) = restore {
+        parent_fd
+            .set_permissions(mode)
+            .map_err(|e| TreeError::io(parent, e))?;
+    }
     finish(layout, &dir, removed)
 }
 

@@ -348,7 +348,12 @@ impl Reads {
             self.add(own);
         }
         if let Some(thread) = &j.owner_thread {
-            self.thread(&j.seat["name"], &thread.record);
+            // The record of a thread that a wake only names is apart, as one that was read.
+            let id = thread.record["id"].as_str().unwrap_or_default();
+            self.stood(j, id, |to| {
+                to.add(id);
+                to.thread(&j.seat["name"], &thread.record);
+            });
         }
         for item in j.items() {
             let body = &item.note["body"];

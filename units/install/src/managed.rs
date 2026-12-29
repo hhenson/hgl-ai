@@ -67,6 +67,23 @@ impl Managed {
         Ok(file)
     }
 
+    pub fn uid(&self) -> u32 {
+        self.uid
+    }
+
+    /// Only the last component may be absent.
+    pub fn optional_dir(&self, path: &Path) -> Result<Option<File>> {
+        let parent = self.dir(path.parent().context("missing parent")?)?;
+        let name = path.file_name().context("missing directory name")?;
+        let dir = match openat(&parent, name, DIRECTORY, Mode::empty()) {
+            Ok(fd) => File::from(fd),
+            Err(Errno::NOENT) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        self.check(path, &dir)?;
+        Ok(Some(dir))
+    }
+
     fn check(&self, path: &Path, file: &File) -> Result<()> {
         let m = file.metadata()?;
         ensure!(

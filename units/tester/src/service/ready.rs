@@ -99,13 +99,21 @@ impl Worker {
         Ok(())
     }
 
-    /// `again` and `fresh` make no run of a build that is to be made elsewhere.
-    pub(super) async fn check_repeat(&self, h: &dyn Hub, r: &Value) -> Result<()> {
+    /// Check before forwarding and again on receipt. Only the receiver
+    /// needs to be the host of the placed build.
+    pub(super) async fn repeat_build(&self, h: &dyn Hub, r: &Value) -> Result<Option<Value>> {
         ensure!(r["ready_rebuild"] != true, FENCED);
-        if let Some(build) = self.placed_build(h, r).await? {
+        let build = self.placed_build(h, r).await?;
+        if let Some(build) = &build {
             ensure!(!self.fenced(h, r).await?, FENCED);
+            self.lane.in_force(h, build).await?;
+        }
+        Ok(build)
+    }
+
+    pub(super) async fn check_repeat(&self, h: &dyn Hub, r: &Value) -> Result<()> {
+        if let Some(build) = self.repeat_build(h, r).await? {
             self.lane.check_placement(r, &build)?;
-            self.lane.in_force(h, &build).await?;
         }
         Ok(())
     }

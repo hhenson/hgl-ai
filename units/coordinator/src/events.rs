@@ -313,18 +313,17 @@ fn turn(b: &Value, v: u32) -> Result<()> {
             "invalid refused Ready"
         );
     }
-    if v == 3 {
-        for (field, pointer) in [
-            ("summary_truncated", "#/properties/summary_truncated"),
-            ("last_message_parts", "#/properties/last_message_parts"),
-        ] {
-            if let Some(value) = b.get(field) {
-                ensure!(
-                    crate::schema::accepts_at(&schema, pointer, value),
-                    "invalid turn {field}"
-                );
-            }
-        }
+    if let Some(truncated) = b.get("summary_truncated").filter(|_| v == 3) {
+        ensure!(
+            crate::schema::accepts_at(&schema, "#/properties/summary_truncated", truncated),
+            "invalid turn summary_truncated"
+        );
+    }
+    if let Some(parts) = b.get("last_message_parts") {
+        ensure!(
+            parts.as_u64().is_some_and(|count| count > 0),
+            "invalid last message part count"
+        );
     }
     if b["phase"] == "round-end-done" {
         ensure!(
