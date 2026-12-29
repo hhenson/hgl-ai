@@ -157,13 +157,18 @@ fn asked_beside(
     (cancel, tokio::task::spawn_blocking(ask))
 }
 
-/// Keep cancellation tied to this future and leave the reader handle with the caller.
+/// Keep cancellation tied to this future and leave any unjoined reader with the caller.
 async fn serve_beside(
     _cancel: oneshot::Sender<()>,
-    reader: &mut JoinHandle<Result<hgl_ai_kit::Answer>>,
+    reader: &mut Option<JoinHandle<Result<hgl_ai_kit::Answer>>>,
     serve: impl Future<Output = Result<()>>,
 ) -> Result<hgl_ai_kit::Answer> {
-    let (answer, ()) = tokio::try_join!(async { reader.await? }, serve)?;
+    let join = async {
+        let result = reader.as_mut().expect("reader has not been joined").await;
+        *reader = None;
+        result?
+    };
+    let (answer, ()) = tokio::try_join!(join, serve)?;
     Ok(answer)
 }
 
@@ -203,7 +208,8 @@ async fn what_is_added_reaches_a_running_hub_and_every_connection_stays() -> Res
     };
     let deploy = live.paths.root.join("credentials/deploy.cred");
     let clock = Arc::new(ScriptedClock::new(hgl_ai_kit::UtcClock.now()));
-    let (cancel, mut reader) = asked_beside(live.manager.url(), deploy, clock);
+    let (cancel, reader) = asked_beside(live.manager.url(), deploy, clock);
+    let mut reader = Some(reader);
     let answer = serve_beside(cancel, &mut reader, served(&state, &mut asks, change)).await?;
     assert!(matches!(answer, hgl_ai_kit::Answer::Reply(_)));
     live.untouched(1).await?;
@@ -265,7 +271,8 @@ async fn check_reload_cancellation(
     let mut asks = state.requests("state").await?;
     let deploy = live.paths.root.join("credentials/deploy.cred");
     let clock = Arc::new(ScriptedClock::new(hgl_ai_kit::UtcClock.now()));
-    let (cancel, mut reader) = asked_beside(live.manager.url(), deploy, clock.clone());
+    let (cancel, reader) = asked_beside(live.manager.url(), deploy, clock.clone());
+    let mut reader = Some(reader);
     let failure = std::panic::AssertUnwindSafe(serve_beside(
         cancel,
         &mut reader,
@@ -273,6 +280,16 @@ async fn check_reload_cancellation(
     ))
     .catch_unwind()
     .await;
+
+    let Some(mut reader) = reader else {
+        match failure {
+            Ok(result) => {
+                result?;
+                anyhow::bail!("health reader completed before cancellation could be checked");
+            }
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    };
 
     // test-sleeps: exception: guard a hang if cancellation fails to wake the reader.
     let joined = tokio::time::timeout(std::time::Duration::from_secs(60), &mut reader).await;
