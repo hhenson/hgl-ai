@@ -12,6 +12,10 @@ pub(crate) struct Change {
 }
 
 impl Change {
+    fn independent(&self, other: &Change) -> bool {
+        !self.depends_on(other) && !other.depends_on(self)
+    }
+
     /// Whether the landing of the other would void a gate of this one.
     fn depends_on(&self, other: &Change) -> bool {
         voided_by(&self.unit, &other.paths)
@@ -88,7 +92,7 @@ impl Stack {
             let pr = waiter.pr;
             match (&waiter.change, change) {
                 (Some(first), Some(then)) => {
-                    let one = first.depends_on(then) || then.depends_on(first);
+                    let one = !first.independent(then);
                     one.then(|| {
                         format!(
                             "#{pr} is ahead in the queue and still waits, and one of the two \
@@ -100,6 +104,23 @@ impl Stack {
                     "#{pr} is ahead in the queue, and its gate is asked for first"
                 )),
             }
+        })
+    }
+
+    /// A stack may pass only independent waiters outside its own membership.
+    pub fn can_land(
+        &self,
+        members: &[&crate::queue::LandAsk],
+        changes: &BTreeMap<String, Change>,
+    ) -> bool {
+        self.waiters.iter().all(|waiter| {
+            members.iter().any(|ask| ask.pr == waiter.pr)
+                || waiter.change.as_ref().is_some_and(|first| {
+                    members.iter().all(|ask| {
+                        let change = changes.get(&ask.request);
+                        change.is_some_and(|then| first.independent(then))
+                    })
+                })
         })
     }
 

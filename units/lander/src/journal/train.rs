@@ -10,6 +10,9 @@ const DISPATCH: &str = "doc.lander.dispatch.";
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub(super) struct SavedTrain {
+    /// One individual gate proved the stack. There is no shared train job.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stack: bool,
     pub attempt: attempt::Train,
     pub prefix: Vec<Reviewed>,
     /// Earlier and later PR of each pair that touched the same path.
@@ -488,6 +491,7 @@ impl Record {
         }
         let (saved, gate) = match (&self.train, gate) {
             (None, None) => return Ok(()),
+            (Some(saved), None) if saved.stack => return Ok(()),
             (None, Some(gate))
                 if !gate.unit_train()
                     && gate.search.is_none()
@@ -516,6 +520,15 @@ impl Record {
             "saved train does not match its train gate"
         );
         Ok(())
+    }
+
+    /// Only the shorter individual gates become redundant on confirmation.
+    pub(crate) fn stack_prefix(&self) -> Vec<&LandAsk> {
+        self.train
+            .iter()
+            .filter(|t| t.stack)
+            .flat_map(|t| t.prefix.iter().map(|m| &m.ask))
+            .collect()
     }
 
     pub(super) fn prefix(&self) -> impl Iterator<Item = &Reviewed> {
@@ -630,6 +643,7 @@ impl Record {
 /// The passes are for the ordered membership and the exact proposed tip: one for each
 /// unit and platform of the gate, in its order.
 pub(crate) struct TrainWork {
+    pub stack: bool,
     pub gate: TrainGate,
     pub passes: Vec<DispatchPass>,
 }
@@ -746,11 +760,13 @@ impl Journal {
             !self.outstanding() && self.overriding().is_none(),
             UNSETTLED
         );
+        let current = if work.stack {
+            self.train_gate().is_none() && members.len() >= 2 && work.gate.unit_train()
+        } else {
+            self.train_gate() == Some(&work.gate) && self.train().starts_with(members)
+        };
         ensure!(
-            work.gate.search.is_none()
-                && checks.len() == members.len()
-                && self.train_gate() == Some(&work.gate)
-                && self.train().starts_with(members),
+            work.gate.search.is_none() && checks.len() == members.len() && current,
             "train changed before dispatch"
         );
         let proofs = work.proofs()?;
@@ -818,7 +834,9 @@ impl Journal {
         }
         let nonce = hub::new_id();
         let final_review = reviewed.pop().context("missing final review")?;
-        let gate = work.gate.unit_train().then(|| units::mark_rows(&proofs));
+        // Individual gate repositories use the v2 atomic push. The v4 receiver
+        // requires jobs requested for the batch commit itself.
+        let gate = (work.gate.unit_train() && !work.stack).then(|| units::mark_rows(&proofs));
         let (train, message) = if reviewed.is_empty() && gate.is_none() {
             // One member of a repository-only train uses the single-landing contract.
             let entry = entries.pop().context("missing member")?;
@@ -848,6 +866,7 @@ impl Journal {
             };
             let message = attempt.message()?;
             let saved = SavedTrain {
+                stack: work.stack,
                 attempt,
                 prefix: reviewed,
                 overlaps: work.gate.overlaps(),

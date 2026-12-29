@@ -96,29 +96,64 @@ async fn a_pass_on_top_of_another_lands_without_a_new_gate() -> Result<()> {
             (&json!(base), &json!(["land-34"]))
         );
 
+        let primary = &run.fleet.rig.primary;
+        let head = run.fleet.on("refs/pull/35/head").await?;
+        let tree = primary.merge_tree(&base, &head).await?.unwrap();
         end(&run, 35, Work::Pass).await?;
-        run.until(|hub| says(hub, 35, "passed on top of #34"))
-            .await?;
-        assert!(landings(&run.hub).is_empty());
         if restart {
             run = run.restarted().await?;
         }
-        end(&run, 34, Work::Pass).await?;
+        // No answer ever comes for #34.
         run.until_or_refused(|hub| landings(hub).len() == 3).await?;
         assert_eq!(landings(&run.hub), [34, 35, 36]);
         assert_eq!(gates(&run.hub), on, "restart: {restart}");
-        // The first landed as another commit than the one that the gate was on.
-        let merge = &stated(&run.hub, LANDED)[0].body["merge"]["merge_commit"];
-        assert_ne!(*merge, json!(base));
-        assert!(says(
-            &run.hub,
-            35,
-            &format!("passed on staged merge {}", &base[..12])
-        ));
+        let events = stated(&run.hub, LANDED);
+        let a = &events[0].body["merge"];
+        let b = &events[1].body["merge"];
+        assert_eq!(a["previous_main"], main);
+        assert_eq!(a["merge_commit"], b["previous_main"]);
+        assert_eq!(a["resulting_main"], b["merge_commit"]);
+        let tip = b["merge_commit"].as_str().unwrap();
+        assert_eq!(run.fleet.rig.primary.tree_of(tip).await?, tree);
         // No gate names it since the second landed.
         assert_eq!(kept(&run).await?, [""; 0]);
         run.running.stop().await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_hold_below_the_passing_tip_prevents_the_whole_landing() -> Result<()> {
+    let run = begun(&SAME[..2], (6, 3), "").await?;
+    run.until(|hub| gates(hub).len() == 2).await?;
+    let facts = run.fleet.facts().await?;
+    let hold = crate::risk::pull_labelled(&facts, "label-on", &["tier-2", "hold"]);
+    run.fleet.publish(&[hold]).await?;
+    end(&run, 35, Work::Pass).await?;
+    // The ordinary path asks for #35 alone once #34 is no longer eligible.
+    run.until_or_refused(|hub| gates(hub).len() == 3).await?;
+    assert_eq!(gates(&run.hub)[2], (35, first(&run)));
+    assert!(told(&run.hub, 34).iter().any(|m| row(m, 7).0 == "fails"));
+    assert!(landings(&run.hub).is_empty());
+    assert_eq!(run.fleet.on(MAIN).await?, first(&run));
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_third_gate_alone_lands_three_in_order() -> Result<()> {
+    let files = [SAME[0], SAME[1], "units/demo/src/c"];
+    let run = begun(&files, (6, 3), "").await?;
+    run.until(|hub| gates(hub).len() == 3).await?;
+    end(&run, 36, Work::Pass).await?;
+    run.until_or_refused(|hub| landings(hub).len() == 3).await?;
+    assert_eq!(landings(&run.hub), [34, 35, 36]);
+    let tip = run.fleet.on(MAIN).await?;
+    for event in stated(&run.hub, LANDED) {
+        assert_eq!(event.body["merge"]["resulting_main"], tip);
+    }
+    assert_eq!(asked_for(&run.hub), [34, 35, 36]);
+    run.running.stop().await?;
     Ok(())
 }
 
@@ -177,10 +212,15 @@ async fn an_independent_unit_passes_a_stack_and_asks_for_no_new_gate() -> Result
     run.until_or_refused(|hub| !landings(hub).is_empty())
         .await?;
     assert_eq!(landings(&run.hub), [35]);
-    // The pass of one that stands on another passes nobody.
+    // Main moved before the tip passed. Even an input-equivalent pass
+    // cannot land the stack. Finish a full look before answering #34.
     end(&run, 36, Work::Pass).await?;
     run.until_or_refused(|hub| says(hub, 36, "passed on top of #34"))
         .await?;
+    tokio::select! {
+        () = run.idle.notified() => {}
+        ended = run.lander.work() => panic!("{ended:?}"),
+    }
     assert_eq!(landings(&run.hub), [35]);
     end(&run, 34, Work::Pass).await?;
     run.until_or_refused(|hub| landings(hub).len() == 3).await?;
@@ -207,9 +247,7 @@ async fn a_late_ask_goes_on_top_and_voids_nothing() -> Result<()> {
     is_on(&run, &base, &main, 35).await?;
     // Its own pass is in first, and it lands second all the same.
     end(&run, 34, Work::Pass).await?;
-    run.until_or_refused(|hub| says(hub, 34, "passed on top of #35"))
-        .await?;
-    end(&run, 35, Work::Pass).await?;
+    // The passed tip also covers the earlier gate of #35.
     run.until_or_refused(|hub| landings(hub).len() == 3).await?;
     assert_eq!(landings(&run.hub), [35, 34, 36]);
     assert_eq!(asked_for(&run.hub), [35, 36, 34]);

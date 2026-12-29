@@ -298,6 +298,47 @@ async fn another_head_interrupts_the_old_gate_and_ready_but_leaves_manual_work()
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_landed_stack_stops_the_queued_prefix_test_and_late_build() -> Result<()> {
+    let bus = fleet();
+    let lander = bus.connect("lander");
+    let builder = bus.connect("builder.build-a");
+    let tester = bus.connect("tester.test-a");
+    let (ask, staged) = staged_ask()?;
+    let asked = plan::Asked::new();
+    let gate = empty_tree_gate(&ask, &staged, &asked);
+    let mut sent = Vec::new();
+    for platform in ["linux-x86_64", "macos-arm64"] {
+        let State::Open(draft) = gate.state(&lander, platform).await? else {
+            panic!()
+        };
+        sent.push(SentGate::of(&ask, &draft)?);
+        if platform == "linux-x86_64" {
+            let (env, body) = draft.stamp("lander", lander.clock().as_ref());
+            let mut b = body.clone();
+            b["asked"] = json!({"request":{"env":env,"body":body}});
+            b["status"] = json!("pass");
+            let key = format!("doc.builder.build.{}", sent[0].build);
+            builder.doc_create(&key, b).await?;
+        }
+    }
+    let build = &sent[0].build;
+    let id = "20261218-010000-000001";
+    let run = json!({"id":id,"purpose":"gate","repo":ask.repo,"head":ask.head,"host":"test-a",
+        "build":build,"status":"queued","asked":{"event":{"kind":"evt.builder.built","build":build}}});
+    let key = format!("doc.tester.run.{id}");
+    tester.doc_create(&key, run).await?;
+    let work = Work::default();
+    let prefix = [&ask];
+    let cancel = work.covered(&lander, &prefix, &sent, seconds(30));
+    let (_, request) = tokio::try_join!(cancel, receive(&tester, "tester"))?;
+    assert_eq!(request.body["id"], id);
+    for row in sent {
+        assert!(is_stopped(&lander, &row.build).await?);
+    }
+    Ok(())
+}
+
 /// Only a whole record of another asker says that a job of this train never ran.
 #[test]
 fn a_build_is_foreign_only_if_its_record_says_whose_it_is() -> Result<()> {

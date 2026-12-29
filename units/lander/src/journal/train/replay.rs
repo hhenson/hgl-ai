@@ -105,6 +105,7 @@ fn dispatch(single: bool) -> Result<Kept> {
         mark: "8".repeat(40),
         proofs,
         train: Some(Box::new(SavedTrain {
+            stack: false,
             attempt: train,
             prefix,
             overlaps: vec![],
@@ -175,6 +176,35 @@ async fn takeover_replays_the_original_units_suffix_and_receipt_after_each_event
         let receipt = hub.doc_get(&key).await?.unwrap();
         assert_eq!(receipt.value["members"].as_array().unwrap().len(), count);
     }
+    Ok(())
+}
+
+#[test]
+fn a_confirmed_stack_replays_without_a_shared_gate_or_new_jobs() -> Result<()> {
+    let mut kept = dispatch(false)?;
+    kept.train_gate = None;
+    kept.train_place = false;
+    kept.train.clear();
+    let record = kept.attempt.as_mut().unwrap();
+    let saved = record.train.as_mut().unwrap();
+    saved.stack = true;
+    saved.attempt.v = 2;
+    saved.attempt.land.gate = None;
+    saved.prefix[0].unit = Some(record.unit.clone());
+    record.proofs.retain(|p| p.unit == record.unit.unit);
+    let bounds = &mut saved.attempt.land.evidence.hub;
+    bounds.retain(|b| !b.subject.ends_with("0001") && !b.subject.ends_with("0002"));
+    let mut raw = kept.value()?;
+    let recovered = Journal::restore("demo", &raw)?.attempt.unwrap();
+    assert_eq!(recovered.stack_prefix()[0].pr, 12);
+    let events = recovered.events()?;
+    assert_eq!(events.len(), 2);
+    for event in events {
+        assert_eq!(event.body["units"][0]["unit"], "bravo");
+        assert_eq!(event.body["merge"]["resulting_main"], recovered.staged.merge);
+    }
+    raw["attempt"]["train"]["prefix"][0]["unit"]["unit"] = json!("alpha");
+    assert!(Journal::restore("demo", &raw).is_err());
     Ok(())
 }
 
@@ -389,7 +419,11 @@ fn each_member_takes_its_own_share_of_one_proof_and_the_mark_takes_it_all() -> R
             ..Default::default()
         })
         .collect();
-    let mut work = TrainWork { gate, passes };
+    let mut work = TrainWork {
+        gate,
+        passes,
+        stack: false,
+    };
     let [first, second] = [0, 1].map(|i| work.gate.members[i].staged.clone());
     assert_eq!(work.of(&first)?, (wide, work.passes.clone()));
     assert_eq!(
