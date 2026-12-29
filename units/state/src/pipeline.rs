@@ -552,7 +552,6 @@ impl Table {
             return;
         };
         let pr = e.pr();
-        let numbered = pr.is_some();
         let Some(key) = pr.or_else(|| self.ready_target(&task, h)) else {
             return;
         };
@@ -574,11 +573,7 @@ impl Table {
             .or_default()
             .entry(h.into())
             .or_default()
-            .record(PendingReady {
-                task,
-                place: e.msg.place.seq,
-                numbered,
-            });
+            .record(PendingReady::from_event(task, e));
     }
     pub fn fold(&mut self, e: &mut Event, out: &mut BTreeMap<String, Value>) -> Option<Task> {
         let b = e.b;
