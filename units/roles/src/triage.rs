@@ -136,7 +136,7 @@ pub async fn turn(
     if let Some((why, ending)) = control.ended() {
         let mut result = json!({"messages":[]});
         fail(j, &mut result, &why, Some(ending));
-        result["record"] = draft.finish(j, &result, "", &cwd, None);
+        draft.finish(j, &mut result, "", &cwd, None);
         return Ok(result);
     }
     let commit = match main {
@@ -144,7 +144,7 @@ pub async fn turn(
         Err(e) => {
             let mut result = json!({"outcome":"prep-failed","messages":[]});
             result["why"] = json!(single_line(&format!("{e:#}"), 512));
-            result["record"] = draft.finish(j, &result, "", &cwd, None);
+            draft.finish(j, &mut result, "", &cwd, None);
             return Ok(result);
         }
     };
@@ -170,7 +170,7 @@ pub async fn turn(
         tracing::warn!("the session of the pass is not forgotten: {e:#}");
     }
     let ran = run.launched.then_some(&run);
-    result["record"] = draft.finish(j, &result, "", &cwd, ran);
+    draft.finish(j, &mut result, "", &cwd, ran);
     Ok(result)
 }
 

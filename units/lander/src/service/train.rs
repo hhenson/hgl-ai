@@ -56,6 +56,7 @@ pub(super) struct Train {
     gate: bool,
     dispatch: bool,
     active: usize,
+    refusals: u64,
     pub(super) passed: bool,
     pub(super) again: bool,
     draining: Option<String>,
@@ -175,6 +176,42 @@ impl Train {
         })
     }
 
+    /// Keep saved sends and report a hold if the next group exceeds the budget.
+    fn affordable(
+        &mut self,
+        active: &TrainGate,
+        spent: &Cost<'_>,
+        (cost, most): (usize, u32),
+        pending: Vec<Draft>,
+        running: bool,
+    ) -> Vec<Draft> {
+        // One that was saved is counted and goes on, whatever becomes of the rest: it can still
+        // show who is at fault.
+        let (mut requests, fresh): (Vec<_>, Vec<_>) =
+            pending.into_iter().partition(|job| spent.saved(job));
+        let more = spent.more(&fresh);
+        if more == 0 || cost + more <= most as usize {
+            requests.extend(fresh);
+        } else {
+            // Their wait is over, so nothing else names them.
+            if active.search.is_none() && self.refused.is_none() && !spent.charged {
+                let name = |job: &Draft| {
+                    let platform = crate::builds::platform(&job.body);
+                    match job.body["unit"].as_str().filter(|_| active.unit_train()) {
+                        Some(unit) => format!("{unit} {platform}: not run"),
+                        None => format!("{platform}: not run"),
+                    }
+                };
+                self.refused = Some(fresh.iter().map(name).collect::<Vec<_>>().join("; "));
+            }
+            match requests.is_empty() && !running {
+                true => self.hold(active, (cost, more), most),
+                false => self.wait_past(active, (cost, more), most),
+            }
+        }
+        requests
+    }
+
     /// What the next step takes, `more`, does not fit.
     fn past(&mut self, gate: &TrainGate, (cost, more): (usize, usize), most: u32) -> String {
         let searched = gate.search.as_ref().map(|s| s.failure.to_string());
@@ -243,6 +280,8 @@ impl Train {
         } else if self.active > 0 {
             let why = if index >= self.active {
                 "waiting for the preceding train to land"
+            } else if self.passed && self.dispatch {
+                "train gate passed, retrying the landing"
             } else if self.passed {
                 "train gate passed, landing disabled in preview"
             } else {
@@ -252,12 +291,15 @@ impl Train {
             let why = refused.fold(why.to_owned(), |why, refused| format!("{why}: {refused}"));
             standing.replace(5, on(5, why));
         }
-        let line = format!(
+        let mut line = format!(
             "{name} member {} of {} on {}, tip {tip}",
             index + 1 - start,
             end - start,
             member.main
         );
+        if index < self.active {
+            line += &format!(", refused attempts: {}", self.refusals);
+        }
         standing.take(9, Ok(()));
         standing.says(9, &line);
     }
@@ -771,6 +813,8 @@ impl Lander {
                 .find(|a| a.request == c.ask.request)
                 .context("train member left")?;
         }
+        train.refusals = journal.train_refusals();
+        let mut failed = None;
         let answers = journal.train_answers().clone();
         let jobs = journal.train_jobs().clone();
         let spent = journal.train_spent();
@@ -811,7 +855,7 @@ impl Lander {
                             self.check_train_enabled(&lane.repo)?;
                         }
                         let mark = lane.mark.take().context("no train mark")?;
-                        return Box::pin(self.land_train(
+                        let result = Box::pin(self.land_train(
                             s,
                             r,
                             remote,
@@ -821,6 +865,15 @@ impl Lander {
                             train.live,
                         ))
                         .await;
+                        // Publish the settled refusal before the retry wait.
+                        match result {
+                            Err(e) if e.is::<crate::journal::PushRefused>() => {
+                                lane.refused_push = true;
+                                train.refusals = train.refusals.saturating_add(1);
+                                failed = Some(e);
+                            }
+                            other => return other,
+                        }
                     }
                 }
                 Progress::Narrow(failed) => {
@@ -842,7 +895,7 @@ impl Lander {
                 lane.told.insert(ask.request.clone(), body);
             }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 }
 
@@ -899,7 +952,7 @@ impl Lander {
         let cost = before + spent.extra();
         let proof = tip
             .prove(
-                self.hub.as_ref(),
+                (self.hub.as_ref(), &self.cancellations),
                 active,
                 &train.planned,
                 (jobs, answers),
@@ -949,31 +1002,8 @@ impl Lander {
                 ..Probe::default()
             }));
         }
-        // One that was saved is counted and goes on, whatever becomes of the rest: it can still
-        // show who is at fault.
-        let is_saved = |job: &Draft| job.id.as_ref().is_some_and(|id| jobs.contains_key(id));
-        let (mut requests, fresh): (Vec<_>, Vec<_>) =
-            waits.requests.into_iter().partition(is_saved);
-        let more = spent.more(&fresh);
-        if more == 0 || cost + more <= most as usize {
-            requests.extend(fresh);
-        } else {
-            // Their wait is over, so nothing else names them.
-            if active.search.is_none() && train.refused.is_none() && !charged {
-                let name = |job: &Draft| {
-                    let platform = crate::builds::platform(&job.body);
-                    match job.body["unit"].as_str().filter(|_| active.unit_train()) {
-                        Some(unit) => format!("{unit} {platform}: not run"),
-                        None => format!("{platform}: not run"),
-                    }
-                };
-                train.refused = Some(fresh.iter().map(name).collect::<Vec<_>>().join("; "));
-            }
-            match requests.is_empty() && !waits.running {
-                true => train.hold(active, (cost, more), most),
-                false => train.wait_past(active, (cost, more), most),
-            }
-        }
+        let requests =
+            train.affordable(active, &spent, (cost, most), waits.requests, waits.running);
         if !requests.is_empty() {
             self.send_train(s, r, remote, &repo, active, requests, train.live)
                 .await?;
@@ -1112,17 +1142,16 @@ fn concerns(candidates: &[Candidate<'_>], m: &Message) -> bool {
 }
 
 impl Lander {
-    async fn train_tail(&self, candidates: &[Candidate<'_>], through: u64) -> Result<u64> {
+    async fn train_tail(&self, candidates: &[Candidate<'_>], through: u64) -> Result<(u64, bool)> {
         let place = self.newest().await?;
         ensure!(place >= through, "train event history moved back");
+        let mut turns = false;
         for seq in through + 1..=place {
-            let event = self.hub.read_at(&Place::new(hub::EVENTS, seq)).await?;
-            ensure!(
-                event.as_ref().is_some_and(|m| !concerns(candidates, m)),
-                "news during train decision"
-            );
+            let event = self.attempt_event(seq).await?;
+            ensure!(!concerns(candidates, &event), "news during train decision");
+            turns |= event.env.kind == "evt.bridge.turn";
         }
-        Ok(place)
+        Ok((place, turns))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1192,9 +1221,9 @@ impl Lander {
         let journal = self.journal(&mut slot, repo, &s.figures).await?;
         let through = Cell::new(last);
         let tail = async || {
-            let place = self.train_tail(candidates, through.get()).await?;
+            let (place, turns) = self.train_tail(candidates, through.get()).await?;
             through.set(place);
-            Ok(place)
+            Ok((place, turns))
         };
         *r.heard.lock().expect("heard") = Some(Vec::new());
         let stack = work.stack;

@@ -182,9 +182,7 @@ echo confined
 
     impl OwnGit {
         fn new(f: &Fixture) -> Result<Self> {
-            // It runs, so the launcher names the directory where it is.
-            let at = f.home.dir.path().canonicalize()?.join("git-tools");
-            let dir = f.home.git_tools(&at.display().to_string())?;
+            let dir = f.home.git_tools(crate::client::build_home::FIXTURE_GIT)?;
             let git = dir.join("git");
             let script = format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.log\"\nPATH={SYSTEM_PATH}\nexec git \"$@\"\n"
@@ -220,7 +218,11 @@ echo confined
 
     #[tokio::test]
     async fn stage_and_doctor_ask_the_git_of_the_bootstrap_for_both_redirects() -> Result<()> {
-        both_ssh_redirects(true).await
+        let case = "stage_and_doctor_ask_the_git_of_the_bootstrap_for_both_redirects";
+        if crate::scratch_child(module_path!(), case)? {
+            both_ssh_redirects(true).await?;
+        }
+        Ok(())
     }
 
     /// With `provided`, each question about a redirect goes to the bootstrap's Git. Without

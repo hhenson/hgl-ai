@@ -2,7 +2,7 @@
 use super::*;
 
 fn example() -> Value {
-    contract("roles/cmd.roles.turn.v2.examples/ok/landed-distil.json")
+    contract("roles/cmd.roles.turn.v3.examples/ok/landed-distil.json")
 }
 
 /// The example's request, at the host whose place tree's examples name.
@@ -306,7 +306,7 @@ fn a_turn_level_end_stops_a_held_removal() {
     assert_eq!(r["messages"], example()["result"]["messages"]);
     let record = json!({"args":["--request","request","--json"],"request":req,"result":r,"exit":0,
         "control":{"out":[],"in":[end]}});
-    let errors = check("cmd.roles.turn.v2", &record);
+    let errors = check("cmd.roles.turn.v3", &record);
     assert!(errors.is_empty(), "{errors:?}");
     drop(stdin);
 }

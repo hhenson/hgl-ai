@@ -113,6 +113,43 @@ pub(crate) fn turn(m: &Message) -> bool {
     bridge(m, "evt.bridge.turn", &[2, 3])
 }
 
+/// Only a known, consistent turn can extend the proof of an unrelated task.
+/// A control seat need not name any task. All task names that are present
+/// must agree, including the checkout target and the stamped sender.
+pub(crate) fn understood_turn(m: &Message) -> bool {
+    if !turn(m) || !stated(m) {
+        return false;
+    }
+    let about = m.env.about.as_ref();
+    let mut repo = about.and_then(|a| a.repo.as_deref());
+    let mut issue = about.and_then(|a| a.issue);
+    for key in ["seat", "task", "target"] {
+        let part = &m.body[key];
+        if let Some(r) = part["repo"].as_str()
+            && repo.replace(r).is_some_and(|old| old != r)
+        {
+            return false;
+        }
+        if let Some(n) = part["issue"].as_u64()
+            && issue.replace(n).is_some_and(|old| old != n)
+        {
+            return false;
+        }
+    }
+    if let Some(
+        Seat::Worker {
+            repo: r, issue: n, ..
+        }
+        | Seat::Topic {
+            repo: r, issue: n, ..
+        },
+    ) = m.env.from_seat()
+    {
+        return repo == Some(r.as_str()) && issue == Some(n);
+    }
+    true
+}
+
 /// Whether a turn's body holds by the schema of its own version.
 fn stated(turn: &Message) -> bool {
     crate::schema::accepts(&format!("evt.bridge.turn.v{}", turn.env.v), &turn.body)
