@@ -193,8 +193,8 @@ pub(super) struct Order<'a> {
     /// again, with no admission of its own.
     pub again: bool,
     pub rules: u64,
-    /// The owner's ways of working, the section of the rules at that revision.
-    pub ways: &'a Value,
+    /// The rules document at that revision.
+    pub document: &'a Value,
 }
 
 /// The task's text. A long thread is kept in parts, all of one fold. A session
@@ -382,6 +382,13 @@ impl Order<'_> {
         }
         let mut turn = json!({"id":id,"started_at":at,"notes":[],"end_id":new_id(),"task":task,
             "binding":cfg.binding["number"]});
+        if cfg.role == "implementor"
+            && let Some(repo) = task["repo"].as_str()
+            && let Some(rule) = flow::select(&self.document["flow"], repo)
+        {
+            request["flow"] = rule.clone();
+            turn["flow"] = rule;
+        }
         if let Some((msg, delivered)) = self.note {
             let from = msg.env.from_seat().map_or_else(
                 || json!(bus.senders.written(&msg.env.sender)),
@@ -461,7 +468,7 @@ impl Order<'_> {
         }
         if models {
             let binding = bindings::in_force(value).filter(|_| !self.first_review());
-            let given = owner_ways::given(self.ways, self.rules, &cfg.role, binding);
+            let given = owner_ways::given(&self.document["ways"], self.rules, &cfg.role, binding);
             if let Some(ways) = given {
                 turn["ways"] = owner_ways::kept(&ways);
                 request["ways"] = ways;
@@ -1035,13 +1042,17 @@ pub(super) async fn first(
         ready: None,
         again: false,
         rules,
-        // It runs no model.
-        ways: &Value::Null,
+        // The interrupted turn already took its rules.
+        document: &Value::Null,
     };
     let Some(mut job) = order.job(bus).await? else {
         tracing::warn!("the run alone of {} waits for its inputs", cfg.name);
         return Ok(None);
     };
+    if let Some(rule) = turn.get("flow") {
+        job.request["flow"] = rule.clone();
+        job.turn["flow"] = rule.clone();
+    }
     let id = turn["id"].as_str().context("missing turn id")?.to_owned();
     let mut record = doc.lock().await;
     let host = bus.host()?;
@@ -2587,7 +2598,7 @@ mod tests {
             ready: None,
             again: false,
             rules: 1,
-            ways: &Value::Null,
+            document: &Value::Null,
         };
         let job = order.job(&bus).await.unwrap().unwrap();
         let expected = kit::About {

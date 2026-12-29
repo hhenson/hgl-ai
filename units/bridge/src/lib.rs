@@ -14,6 +14,7 @@ mod dispatch_hold;
 mod ending;
 mod events;
 mod feed;
+mod flow;
 mod gather;
 mod held;
 mod host;
@@ -536,6 +537,7 @@ struct RunState {
     logins: accounts::Shown,
     /// The repositories of the context layers in the rules, for health.
     repositories: repositories::Named,
+    flow: flow::Shown,
     unavailable: Vec<SeatConfig>,
     retiring_docs: Vec<String>,
     /// The documents of seats that are not served here and left sessions here ([`deputy`]).

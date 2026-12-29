@@ -176,7 +176,7 @@ fn pends(row: &Value) -> bool {
     row["way"] == READY && row.get("outcome").is_none()
 }
 
-/// Why the Ready of an override does not go out.
+/// Why a Ready does not go out.
 #[derive(Debug)]
 pub(super) struct Unfit(String);
 
@@ -210,6 +210,14 @@ impl Made {
     /// override asks for. Roles learns the pull request from its notes alone, so one that
     /// it does not name is named here. None: the turn has no override.
     pub fn fit(seat: &Value, about: &mut About, body: &Value) -> Result<Option<Self>> {
+        let flow = seat["turn"].get("flow");
+        if body.get("rule") != flow {
+            let why = match flow {
+                Some(rule) => format!("Copy this turn's flow into Ready.rule exactly: {rule}"),
+                None => "Omit Ready.rule because this turn has no flow row".into(),
+            };
+            return Err(Unfit(why).into());
+        }
         let by = seat["turn"].get("override");
         if body.get("override") != by {
             return Err(Unfit("its Ready names another override than its turn".into()).into());
@@ -1979,6 +1987,57 @@ mod tests {
         wrote_one(&m, &first).await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn the_implementors_request_and_saved_turn_take_the_same_flow() {
+        let m = Moves::new(1).await;
+        m.bind(|_| {}).await;
+        let rules = m.rules().await;
+        let cfg = config(NAME, "implementor");
+        let value = m.seat().await.value;
+        let bus = &m.ways[0].bus;
+        let msg = &m.replies[0];
+        let document = json!({"flow":[
+            {"id":"other","when":{"repo":["other"]},"steps":{"ready":{"needs":[]}}}
+        ]});
+        let order = work::Order {
+            cfg: &cfg,
+            value: &value,
+            control: None,
+            note: Some((msg, 1)),
+            owing: None,
+            ready: None,
+            again: false,
+            rules,
+            document: &document,
+        };
+        let job = order.job(bus).await.unwrap().unwrap();
+        assert!(job.request.get("flow").is_none());
+        assert!(job.turn.get("flow").is_none());
+
+        let mut matching = document.clone();
+        matching["flow"][0]["when"]["repo"] = json!(["d*"]);
+        let order = work::Order {
+            document: &matching,
+            ..order
+        };
+        let mut job = order.job(bus).await.unwrap().unwrap();
+        let rule = json!({"id":"other","rev":0,"needs":[]});
+        assert_eq!(job.request["flow"], rule);
+        let begun = work::begin(
+            bus,
+            &m.document(),
+            &mut job,
+            Some(msg),
+            rules,
+            None,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(begun, work::Begun::Started));
+        assert_eq!(m.seat().await.value["turn"]["flow"], rule);
+    }
+
     /// The stored handoff lists each wait that a move ended. A turn is told of those
     /// that the seat's document has as the turn starts.
     #[tokio::test(start_paused = true)]
@@ -1998,7 +2057,7 @@ mod tests {
             ready: None,
             again: false,
             rules,
-            ways: &Value::Null,
+            document: &Value::Null,
         };
         let bus = &m.ways[0].bus;
         let mut job = order.job(bus).await.unwrap().unwrap();
@@ -2102,7 +2161,7 @@ mod tests {
                 ready: None,
                 again: false,
                 rules,
-                ways: &Value::Null,
+                document: &Value::Null,
             };
             let mut job = order.job(bus).await.unwrap().unwrap();
             let begun = work::begin(bus, &doc, &mut job, Some(msg), rules, parent, &free).await;
