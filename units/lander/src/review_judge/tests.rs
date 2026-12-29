@@ -933,6 +933,55 @@ fn an_early_receipt_takes_no_last_stage() {
     assert!(matches!(j.outcome, Outcome::SearchLimit { .. }), "{j}");
 }
 
+#[test]
+fn the_designer_read_can_make_a_carried_first_review_necessary() {
+    let policy = doc(
+        r#"
+        [[rule]]
+        id = "r"
+        [[rule.path]]
+        id = "p"
+        [[rule.path.stage]]
+        id = "first"
+        proof = ["bridge"]
+        main = "any"
+        carry = ["merge"]
+        reviewer = { model = ["gemini-4-neon", "claude-4"] }
+        [[rule.path.stage]]
+        id = "final"
+        proof = ["bridge"]
+        main = "any"
+        after = ["first"]
+        family_not_in = ["stage:first"]
+    "#,
+        1,
+    );
+    let mut carried = rc(5, "old", "claude", "claude-4", Proof::Bridge);
+    carried.carry = Carry::Merge;
+    let receipts = [
+        carried,
+        neon(10, "one"),
+        astra(20, "two", "high"),
+        neon(30, "three"),
+    ];
+    let judge = |receipts: &[Receipt], early: &[u64]| {
+        judge_early(
+            Ok(&policy),
+            &gpt_change(),
+            receipts,
+            &searches(100),
+            &early.iter().copied().collect(),
+        )
+    };
+    assert!(judge(&receipts[1..], &[]).holds());
+    assert!(!judge(&receipts[1..], &[10, 20]).holds());
+    let j = judge(&receipts, &[5, 10, 20]);
+    let Outcome::Holds { stages, .. } = &j.outcome else {
+        panic!("{j}");
+    };
+    assert_eq!((stages[0].seq, stages[1].seq), (5, 30));
+}
+
 /// A miss names the stage after the longest prefix some assignment fills: here the
 /// first stage takes the neon receipt so the carbon one fills the second, and the third
 /// is the missing stage (not the second, which would ask for another carbon review).

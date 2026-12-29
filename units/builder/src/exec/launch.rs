@@ -52,6 +52,32 @@ fn probe(program: impl AsRef<std::ffi::OsStr>) -> Command {
     cap
 }
 
+/// The probe changes only its own namespace and exits before exec. It has
+/// no writable executor roots or descendants to record (BUILD-19).
+///
+/// # Safety
+/// The caller must ensure `trial` is safe to run after fork in a multithreaded
+/// process. It must use only async-signal-safe operations, without allocation,
+/// locking or unwinding.
+#[cfg(target_os = "linux")]
+pub(super) unsafe fn trial_mounts(
+    mut trial: impl FnMut() -> i32 + Send + Sync + 'static,
+) -> io::Result<Option<i32>> {
+    use std::os::unix::process::CommandExt;
+
+    let mut command = Command::new("/");
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: the caller guarantees the callback is safe here. _exit is
+    // async-signal-safe and prevents the child from executing a program.
+    unsafe {
+        command.pre_exec(move || libc::_exit(trial()));
+    }
+    Ok(command.status()?.code())
+}
+
 /// Tells cap that the pool holds the memory of this step (units/cap, `POOLED_ENV`).
 const POOLED_ENV: &str = "HGL_AI_STEP_POOLED";
 /// How long a recorded command's leftovers have between TERM and KILL.
@@ -1948,8 +1974,9 @@ mod tests {
     /// a child started, or a process signalled, other than through this launcher and its
     /// records' containers (BUILD-19). Code under
     /// `#[cfg(test)]` is not read.
-    const MODULES: [(&str, &str); 11] = [
+    const MODULES: [(&str, &str); 12] = [
         ("exec/mod.rs", include_str!("mod.rs")),
+        ("exec/mounts.rs", include_str!("mounts.rs")),
         ("exec/local.rs", include_str!("local.rs")),
         (
             "exec/local/hgraph_sdk.rs",

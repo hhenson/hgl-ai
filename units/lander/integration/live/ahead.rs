@@ -738,6 +738,7 @@ mod train {
     mod live;
     mod red;
     mod replay;
+    mod solo;
     mod trial;
     mod units;
 
@@ -844,6 +845,16 @@ mod train {
     ) -> Result<(Run, Vec<Draft>)> {
         let paths = std::iter::once(files[0]).chain(shared).collect::<Vec<_>>();
         let rig = super::super::repository::change_with(tests, "", None, &paths).await?;
+        repository_rig(rig, files, first, work, shared).await
+    }
+
+    async fn repository_rig(
+        rig: Rig,
+        files: &[&str],
+        first: usize,
+        work: Work,
+        shared: Option<&str>,
+    ) -> Result<(Run, Vec<Draft>)> {
         let set = set_up(rig, work, 6).await?;
         let rows = "tiers.2.review_receipt=false\n[github.gate.demo.units.repository]\nverdicts=['linux-x86_64','macos-arm64']\n";
         Fleet::rows(set.0.dir.path(), rows)?;
@@ -948,7 +959,7 @@ mod train {
     }
 
     async fn answer_at(run: &Run, tip: &Staged, work: Work, jobs: usize) -> Result<Vec<Message>> {
-        let requests: Vec<_> = stated(&run.hub, GATE)
+        let requests: Vec<_> = trial::requests(run)
             .into_iter()
             .filter(|m| m.body["head"] == tip.merge)
             .collect();

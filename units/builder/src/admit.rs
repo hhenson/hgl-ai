@@ -82,6 +82,7 @@ pub fn answer(mut own: Summary, leader: &Summary, how: ReuseKind, now: DateTime<
     own.slot_reason.clone_from(&leader.slot_reason);
     own.log_dir = leader.log_dir.clone();
     own.steps = leader.steps.clone();
+    own.resources.clone_from(&leader.resources);
     own.total_steps = leader.total_steps;
     own.errors = leader.errors.clone();
     own.errors_total = leader.errors_total;

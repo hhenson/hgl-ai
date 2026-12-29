@@ -418,8 +418,17 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
         names.contains("artifacts/pack/tests.toml"),
         "no release test recipe"
     );
+    let started = std::time::Instant::now();
+    let resources = crate::exec::resource::prepare(lane, job, tmp.path(), cancel);
+    if !resources.is_empty() {
+        s.wall_ms = s
+            .wall_ms
+            .saturating_add(started.elapsed().as_millis() as u64);
+        s.ended_at = Some(crate::utc_now_stamp());
+    }
     check()?;
     fs::rename(tmp.path(), root.join(&s.id))?;
+    s.resources = resources;
     if let Some(row) = s.steps.iter_mut().find(|s| s.name == "pack") {
         row.artifacts.extend(names);
     } else {
