@@ -1186,6 +1186,8 @@ fn an_oversized_blob_does_not_hide_loss_in_the_next_file() {
 
 #[test]
 fn follow_recovers_on_either_side_of_push_without_a_turn_or_ready() {
+    use std::os::unix::process::ExitStatusExt;
+
     for crash in [NOT_DONE, DONE] {
         let f = Fixture::new();
         f.shared(&[("common", "base\n")]);
@@ -1195,14 +1197,20 @@ fn follow_recovers_on_either_side_of_push_without_a_turn_or_ready() {
         let main = f.land(&[("theirs", "main\n")]);
         let request = json!({"repo":"demo","issue":12,"pr":15,"head":head,
             "main":main,"offer_revision":13});
-        let rows = json!([{"host":"host-a","task":{"repo":"demo","issue":12},
-            "key":"host-a=demo=12","kind":"task","branch":"q12-fix"}]);
-        fs::write(f.root.join("list-answer"), rows.to_string()).unwrap();
+        let place = f.root.join("work/demo-12");
         let mut made =
             contract("tree/cmd.tree.make.v1.examples/ok/implement.json")["result"].clone();
+        made["dir"] = json!(place);
         made["reused"] = json!(true);
         made["file"]["start"] = json!(head);
         fs::write(f.root.join("detached"), made.to_string()).unwrap();
+        let rows = json!([{
+            "host":"host-a", "task":{"repo":"demo","issue":12},
+            "key":made["key"], "kind":"task", "branch":made["file"]["branch"],
+            "path":made["dir"], "created_at":made["file"]["created_at"],
+            "review":false, "life":0, "age_secs":0
+        }]);
+        fs::write(f.root.join("list-answer"), rows.to_string()).unwrap();
         f.git_at("push", 1, crash);
         let child = f.root.join("bin/hgl-ai");
         fs::rename(&child, child.with_extension("player")).unwrap();
@@ -1220,7 +1228,20 @@ exec "$0.player" "$@""#,
                 .output()
                 .unwrap()
         };
-        assert!(!run().status.success());
+        let interrupted = run();
+        assert_eq!(
+            interrupted.status.signal(),
+            Some(libc::SIGKILL),
+            "{interrupted:?}"
+        );
+        // The Git shim inherits the claim and can outlive the killed Roles process.
+        {
+            let path = f.root.join("state/hgl-ai/roles/host-a=demo=12.lock");
+            let claim = fs::File::open(path).unwrap();
+            claim.lock().unwrap();
+        }
+        let remote_before_retry = f.git.run(&f.forge, ["rev-parse", "q12-fix"]).unwrap();
+        assert_eq!(remote_before_retry.trim() == head, crash == NOT_DONE);
         let output = run();
         assert!(output.status.success(), "{output:?}");
         let result: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -1236,7 +1257,7 @@ exec "$0.player" "$@""#,
         assert!(f.run.runs().is_empty() && f.cap.runs().is_empty());
         assert_eq!(f.free.runs().len(), 1);
         assert_eq!(f.at(&["status", "--porcelain"]), "");
-        let work = read(f.root.join("work/demo-12/work.json"));
+        let work = read(place.join("work.json"));
         assert!(work["active"].is_null() && work["ready"].is_null() && work["pending"].is_null());
     }
 }

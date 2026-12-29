@@ -1,7 +1,10 @@
 {
-  "seat": {"kind": "control", "name": "designer"},
+  "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 43},
+  "repo": "demo",
+  "issue": 43,
+  "bindings": [{"number": 1, "host": "host-b", "account": "worker-b", "model": "vendor/model-2"}],
   "turn": {
-    "id": "20261222T094000Z-host-b-designer-1-2",
+    "id": "20261222T094000Z-host-b-impl-demo-43-1-2",
     "started_at": "20261222T094000Z",
     "notes": ["report-debug-43"],
     "end_id": "end-debug-43",

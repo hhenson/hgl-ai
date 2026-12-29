@@ -213,6 +213,23 @@ that no build started, and the path count, order and uniqueness.
 `reader-bad` examples exercise these reader checks, which the schema
 vocabulary cannot fully express.
 
+## Flow at join and landing
+
+The examples for issue 691 in `demo` follow one head. The task waits for
+review and the gate together. The join request names the row used to enter
+the stack. The landed event records the row used at the push, the sign-off
+it omitted and the review waived for that head. A waiver can also apply
+without a matching row, as in `judged-default-waiver.json`.
+
+The kit's `contracts` test checks every example, including the join request
+and both task versions. These unit contract tests also replay examples.
+
+| Contract | Units |
+| --- | --- |
+| `doc.rules.v2` | console, deploy, rules, scheduler, slack, state, tester, watcher |
+| `doc.state.task.v1` | console, notifier, watcher |
+| `evt.lander.landed.v1` | builder, coordinator, deploy, forge, install, notifier, owner, release, state, usage |
+
 ## Rights follow the names
 
 A unit publishes `evt.<unit>.>`, writes `doc.<unit>.>`, and nothing else.
