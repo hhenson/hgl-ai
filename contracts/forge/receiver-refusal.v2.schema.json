@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "receiver-refusal.v2 (#6844). A refusal of a recognized landing-attempt.v6 or v7. An example is the JSON value after the distinct line prefix `hgl-refused-v2 ` in receiver error output or the Forge log. Git may prepend `remote: `. Dispatch by prefix. Match the attempt by nonce. As in v1, the second check may appear only in the log. Use for reporting only. Settle from Git.",
+  "type": "object",
+  "properties": {
+    "nonce": {"$ref": "receiver-refusal.v1.schema.json#/properties/nonce"},
+    "reason": {"$ref": "receiver-refusal.v1.schema.json#/properties/reason"},
+    "hub": {
+      "description": "Include only for a bound violated by a later message. Check EVT in sequence order under Scoped landing marks in contracts/README.md. For gaps, unreadable places or lost streams omit hub and explain in reason.",
+      "type": "object",
+      "properties": {
+        "stream": {"$ref": "receiver-refusal.v1.schema.json#/properties/hub/properties/stream"},
+        "subject": {"$ref": "receiver-refusal.v1.schema.json#/properties/hub/properties/subject"},
+        "after": {"$ref": "receiver-refusal.v1.schema.json#/properties/hub/properties/after"},
+        "found": {
+          "description": "Sequence in stream of the first message on subject above the bound `after` that causes refusal. Skip only unrelated turns passed under Scoped landing marks.",
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": ["stream", "subject", "after", "found"]
+    }
+  },
+  "required": ["nonce", "reason"]
+}
