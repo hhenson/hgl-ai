@@ -1545,7 +1545,7 @@ mod tests {
     #[tokio::test]
     async fn windows_reads_address_the_builder_that_did_the_work() {
         let (hub, _) = hub();
-        let builder = hub.connect("builder");
+        let builder = hub.connect("builder.host-a");
         let op = hub.connect("operator");
         let alias = "20261218-160001-7a6b5d";
         for (id, row) in [
