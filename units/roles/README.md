@@ -1107,16 +1107,17 @@ other fields. For example, the new field alone looks like this
 ```json
 {
   "skills": {
-    "all": ["hgl-project"],
+    "all": ["wrapper"],
     "workers": ["{task}"],
-    "control": ["hgl-ai"]
+    "control": ["tooling"]
   }
 }
 ```
 
 Roles visits `all`, then `workers` or `control`, then the turn role (such as
 `reviewer`), in list order, once per repository. `{task}` expands to the turn's
-repository. Include the wrapper and tooling repositories in `record_repos`.
+repository. Replace `wrapper` and `tooling` with your repository names and
+include both in `record_repos`.
 Sources outside the turn's record permissions and absent rows contribute nothing.
 
 In `.agents/skills/NAME/SKILL.md`, start with YAML between lines of `---`
