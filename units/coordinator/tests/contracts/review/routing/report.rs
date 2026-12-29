@@ -302,7 +302,13 @@ async fn each_event_gives_one_decision_and_one_note_from_the_live_service() {
         let why = reason(m);
         assert!(!why.contains("sekrit") && !why.contains("someone"), "{why}");
         assert!(why.len() <= 1024 + "…".len(), "{}", why.len());
-        assert!(!why.contains('\n'));
+        if of.env.kind == "evt.roles.blocked" {
+            let (_, quote) = why.split_once("\n\n").expect("blocked message is quoted");
+            assert!(quote.lines().all(|line| line.starts_with("> ")), "{why}");
+            assert!(quote.contains("\n> extra detail"), "{why}");
+        } else {
+            assert!(!why.contains('\n'), "{why}");
+        }
     }
     assert!(reason(&said[0]).contains("idle-1"));
     assert!(reason(&said[0]).contains("req.builder.run req-3640-7c1e was refused: "));
