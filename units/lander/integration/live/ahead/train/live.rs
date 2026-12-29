@@ -1016,31 +1016,15 @@ fn other(job: &Message) -> Message {
 /// The builder has this work under its ID, queued.
 async fn taken(run: &Run, job: &Message) -> Result<hgl_ai_kit::hub::Revision> {
     let (builder, key) = (run.fleet.hub("builder"), build_of(job));
-    let mut build = json!({
-        "v": 1,
-        "host": "build-a",
-        "executor": "local",
-        "builder_job": true,
-        "started_at": utc_stamp(run.fleet.clock.now()),
-        "log_dir": "",
-        "steps": [],
-        "status": "queued",
-        "asked": {"request": job.to_json()}
-    });
-    for key in [
-        "repo",
-        "id",
-        "unit",
-        "purpose",
-        "platform",
-        "arch",
-        "head",
-        "base",
-        "issue",
-        "requester",
-    ] {
-        build[key] = job.body[key].clone();
+    let mut build = gate_build_body(job, Some("build-a"))?;
+    let row = build.as_object_mut().unwrap();
+    for key in ["recipe_rev", "test"] {
+        row.remove(key);
     }
+    build["started_at"] = json!(utc_stamp(run.fleet.clock.now()));
+    build["status"] = json!("queued");
+    build["steps"] = json!([]);
+    build["asked"] = json!({"request":job.to_json()});
     let errors = hgl_ai_kit::testing::schema::Schemas::built().validate(
         std::path::Path::new("contracts/builder/doc.builder.build.v2.schema.json"),
         &build,

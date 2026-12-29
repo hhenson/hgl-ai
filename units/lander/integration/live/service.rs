@@ -719,6 +719,22 @@ async fn answer_gate(
     answer_gate_from(builder, tester, work, m, id, tree, None).await
 }
 
+/// A build stated by the scripted builder, based on the gate event contract.
+fn gate_build_body(m: &Message, host: Option<&str>) -> Result<Value> {
+    let example: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/builder/evt.builder.built.v2.examples/ok/gate.json"
+    ))?;
+    let mut built = example["body"].clone();
+    for k in ["id", "repo", "head", "unit", "platform", "arch"] {
+        built[k] = m.body[k].clone();
+    }
+    if let Some(host) = host {
+        built["host"] = json!(host);
+    }
+    built["base_sha"] = m.body["base"].clone();
+    Ok(built)
+}
+
 /// `from`: the build that this one restates. Its tests are its own.
 async fn answer_gate_from(
     builder: &dyn Hub,
@@ -744,23 +760,13 @@ async fn answer_gate_from(
             .await?;
         return Ok(());
     }
-    let example: Value = serde_json::from_str(include_str!(
-        "../../../../contracts/builder/evt.builder.built.v2.examples/ok/gate.json"
-    ))?;
-    let mut built = example["body"].clone();
-    for k in ["id", "repo", "head", "unit", "platform", "arch"] {
-        built[k] = m.body[k].clone();
-    }
-    if let Some(host) = builder.host() {
-        built["host"] = json!(host);
-    }
+    let mut built = gate_build_body(m, builder.host())?;
     if let Some(from) = from {
         built["reused"] = json!({"from":from,"host":built["host"],"how":"pass"});
     }
     if work == Work::LinuxAsX86 {
         built["arch"] = json!("x86_64");
     }
-    built["base_sha"] = m.body["base"].clone();
     built["tree"] = json!(tree);
     // As the builder states it for a release list without packed units.
     if built["unit"] == "release" {

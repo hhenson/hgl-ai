@@ -585,7 +585,10 @@ impl Want<'_> {
         );
         repository::same_plan(&run.record, &build.record)?;
         pass.packed_inputs(h, self, b).await?;
-        let mut builds = vec![&build.record, &build.original];
+        let mut builds = vec![&build.record];
+        if build.original["id"] != build.record["id"] {
+            builds.push(&build.original);
+        }
         let tested_id = string(&run.original["build"]);
         let mut prior = None;
         if tested_id == b["id"] {
@@ -597,7 +600,9 @@ impl Want<'_> {
                 prior.original["id"] == build.original["id"],
                 "different artifact tested"
             );
-            builds.push(&prior.record);
+            if prior.record["id"] != build.original["id"] {
+                builds.push(&prior.record);
+            }
         }
         repository::check(self, &builds, &run.record)?;
         Ok((pass, train::Found { build, run, prior }))

@@ -10,7 +10,7 @@ mod isolate;
 mod passed;
 mod proof;
 mod solo;
-use formation::Tip;
+use formation::{Tip, UnitPair};
 use proof::Proof;
 
 enum Progress {
@@ -64,7 +64,7 @@ pub(super) struct Train {
     paths: Vec<BTreeSet<String>>,
     member_paths: Vec<crate::tier::MemberPaths>,
     plan_only: bool,
-    planned: Vec<(u64, Draft)>,
+    planned: Vec<UnitPair>,
     targets: Vec<GateUnit>,
     /// Of each unit and platform of `targets`, once all of them passed.
     proofs: Vec<crate::builds::DispatchPass>,
@@ -587,7 +587,10 @@ impl Lander {
                 },
             )
             .await?
-            .planned)
+            .planned
+            .into_iter()
+            .map(|pair| (pair.revision, pair.draft))
+            .collect())
     }
 
     /// The EVT places of the build and the verdict of each pair, once the whole unit gate

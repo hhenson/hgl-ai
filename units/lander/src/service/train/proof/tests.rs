@@ -119,7 +119,7 @@ impl Pair {
 
 struct Scene {
     gate: TrainGate,
-    planned: Vec<(u64, Draft)>,
+    planned: Vec<UnitPair>,
     jobs: crate::journal::TrainJobs,
     asked: plan::Asked,
     pairs: Vec<Pair>,
@@ -155,12 +155,12 @@ impl Scene {
         let (_, planned) = tip.unit_plan(&gate, read).await?;
         let jobs = planned
             .iter()
-            .map(|(_, draft)| (draft.id.clone().unwrap(), job(draft)))
+            .map(|pair| (pair.draft.id.clone().unwrap(), job(&pair.draft)))
             .collect();
         let tree = &gate.tip().tree;
         let pairs = planned
             .iter()
-            .map(|(revision, draft)| Pair::of(tree, *revision, draft))
+            .map(|pair| Pair::of(tree, pair.revision, &pair.draft))
             .collect();
         Ok(Self {
             gate,
@@ -250,7 +250,10 @@ impl Scene {
     fn unanswered(mut self, told: &[Told]) -> Result<Self> {
         self.pairs.clear();
         let owner = self.gate.request()?;
-        let ids = self.planned.iter().map(|(_, job)| job.id.clone().unwrap());
+        let ids = self
+            .planned
+            .iter()
+            .map(|pair| pair.draft.id.clone().unwrap());
         let replies = told.iter().map(|told| (owner.clone(), told.clone()));
         self.asked = ids.zip(replies).collect();
         Ok(self)
@@ -288,7 +291,11 @@ async fn the_latest_refusal_follows_events_and_a_valid_pass_still_counts() -> Re
     let mut scene = Scene::new().await?;
     let (mut tip, _) = Scene::tip(&["bravo", "alpha"])?;
     tip.ask.request = scene.gate.request()?;
-    let (revision, first) = scene.planned[1].clone();
+    let UnitPair {
+        revision,
+        draft: first,
+        ..
+    } = scene.planned[1].clone();
     let mut second = plan::builder_request(
         &tip.ask,
         (scene.gate.after(), None),
@@ -355,7 +362,9 @@ async fn an_unanswered_pair_reads_its_build_once() -> Result<()> {
     for owned in [None, Some(true), Some(false)] {
         let mut scene = Scene::new().await?.unanswered(&[])?;
         if let Some(owned) = owned {
-            let (revision, draft) = &scene.planned[1];
+            let UnitPair {
+                revision, draft, ..
+            } = &scene.planned[1];
             let mut pair = Pair::of(&scene.gate.tip().tree, *revision, draft);
             pair.said = 0;
             if !owned {
@@ -367,7 +376,8 @@ async fn an_unanswered_pair_reads_its_build_once() -> Result<()> {
         let gates: Vec<_> = scene
             .planned
             .iter()
-            .map(|(_, draft)| {
+            .map(|pair| {
+                let draft = &pair.draft;
                 let id = draft.body["id"].as_str().unwrap();
                 let point = format!("get:doc.builder.build.{id}");
                 (hub.gate(&point), hub.gate(&point))
@@ -448,6 +458,56 @@ async fn a_collision_drains_the_owning_job_and_its_release_run() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_long_not_run_reason_leaves_the_id_on_line_five() -> Result<()> {
+    for terminal in [false, true] {
+        for tests in [false, true] {
+            let mut scene = Scene::new().await?;
+            scene.again = chrono::Duration::days(100_000);
+            let pair = &mut scene.pairs[1];
+            let (event, kind) = if tests {
+                (&mut pair.verdict, "evt.tester.not_run")
+            } else {
+                pair.said = 1;
+                (&mut pair.built, "evt.builder.not_run")
+            };
+            event["env"]["kind"] = json!(kind);
+            event["env"]["v"] = json!(1);
+            event["env"]["time"] = json!("19700101T000000Z");
+            event["body"]["reason"] = json!("x".repeat(600));
+            if terminal {
+                event["body"]["not_run_cause"] = json!("invalid-request");
+            }
+            let id = event["body"]["id"].as_str().unwrap().to_owned();
+            let waits = scene.waits().await;
+            assert_eq!(waits.stuck, terminal);
+            assert!(waits.requests.is_empty());
+            let (tip, _) = Scene::tip(&["bravo", "alpha"])?;
+            let mut standing = crate::standing::Standing::default();
+            standing.replace(5, on(5, waits.why.unwrap()));
+            let status = standing.status(&tip.ask, Some(&tip.staged.main), &[], (1, 2));
+            let line = status["lines"][4]["record"].as_str().unwrap();
+            assert!(
+                line.starts_with(&format!("alpha linux-x86_64: {id}: ")),
+                "{line}"
+            );
+            assert_eq!(line.len(), crate::standing::LINE);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_incomplete_or_reordered_unit_plan_cannot_prove_the_gate() -> Result<()> {
+    let mut scene = Scene::new().await?;
+    scene.planned.swap(0, 1);
+    assert!(scene.prove().await.is_err());
+    scene.planned.swap(0, 1);
+    scene.planned.pop();
+    assert!(scene.prove().await.is_err());
+    Ok(())
+}
+
 fn ids(jobs: &[Draft]) -> Vec<&str> {
     jobs.iter().map(|job| job.id.as_deref().unwrap()).collect()
 }
@@ -455,7 +515,11 @@ fn ids(jobs: &[Draft]) -> Vec<&str> {
 #[tokio::test(start_paused = true)]
 async fn each_pair_is_sent_once_and_again_under_its_own_id_until_it_is_answered() -> Result<()> {
     let mut scene = Scene::new().await?.unanswered(&[])?;
-    let planned: Vec<_> = scene.planned.iter().map(|(_, job)| job.clone()).collect();
+    let planned: Vec<_> = scene
+        .planned
+        .iter()
+        .map(|pair| pair.draft.clone())
+        .collect();
     // The jobs are saved before they leave. A stop between the two changes no request.
     let jobs = std::mem::take(&mut scene.jobs);
     let first = scene.waits().await;
@@ -472,7 +536,8 @@ async fn each_pair_is_sent_once_and_again_under_its_own_id_until_it_is_answered(
     let scene = Scene::of(&units).await?.unanswered(&[])?;
     let sent = scene.waits().await.requests;
     assert_eq!(sent.len(), scene.planned.len());
-    for (one, (_, other)) in sent.iter().zip(&scene.planned) {
+    for (one, pair) in sent.iter().zip(&scene.planned) {
+        let other = &pair.draft;
         assert_eq!((&one.id, &one.body), (&other.id, &other.body));
     }
     let late = Told::Late {
@@ -481,7 +546,8 @@ async fn each_pair_is_sent_once_and_again_under_its_own_id_until_it_is_answered(
     let scene = scene.unanswered(&vec![late; sent.len()])?;
     let retries = scene.waits().await.requests;
     assert_eq!(retries.len(), sent.len());
-    for (retry, (_, first)) in retries.iter().zip(&scene.planned) {
+    for (retry, pair) in retries.iter().zip(&scene.planned) {
+        let first = &pair.draft;
         let mut expected = first.body.clone();
         assert_ne!(retry.body["id"], expected["id"]);
         expected["id"] = retry.body["id"].clone();
@@ -492,7 +558,11 @@ async fn each_pair_is_sent_once_and_again_under_its_own_id_until_it_is_answered(
     let mut scene = Scene::new()
         .await?
         .unanswered(&[Told::Accepted, Told::Accepted])?;
-    let (revision, last) = scene.planned[2].clone();
+    let UnitPair {
+        revision,
+        draft: last,
+        ..
+    } = scene.planned[2].clone();
     let mut pair = Pair::of(&scene.gate.tip().tree, revision, &last);
     pair.build["status"] = json!("running");
     pair.said = 0;
@@ -526,7 +596,7 @@ async fn a_request_not_taken_is_sent_again_under_an_id_that_the_gate_owns() -> R
         panic!("{} requests", waits.requests.len());
     };
     assert_eq!(retry.body["unit"], "alpha");
-    assert_ne!(retry.id, scene.planned[1].1.id);
+    assert_ne!(retry.id, scene.planned[1].draft.id);
     scene.jobs.insert(retry.id.clone().unwrap(), job(retry));
     scene.gate.check_jobs(&scene.jobs)?;
     // Refused twice, it is about the request.
@@ -550,7 +620,11 @@ async fn a_refused_reply_counts_only_while_the_gate_has_no_build_of_it() -> Resu
     };
     let scene = Scene::new().await?;
     let mut scene = scene.unanswered(&[Told::Accepted, refused, Told::Accepted])?;
-    let (revision, own) = scene.planned[1].clone();
+    let UnitPair {
+        revision,
+        draft: own,
+        ..
+    } = scene.planned[1].clone();
     let mut pair = Pair::of(&scene.gate.tip().tree, revision, &own);
     pair.build["status"] = json!("running");
     pair.said = 0;
@@ -628,7 +702,11 @@ async fn a_failed_pair_is_named_and_one_that_was_not_run_is_asked_for_again() ->
     pair.built["env"]["time"] = json!("19700101T000000Z");
     pair.built["body"]["reason"] = json!("no builder for this platform");
     // Nobody failed. The next request follows the one that was not run, once its wait is over.
-    let (revision, own) = scene.planned[1].clone();
+    let UnitPair {
+        revision,
+        draft: own,
+        ..
+    } = scene.planned[1].clone();
     let waits = scene.waits().await;
     assert_eq!(waits.requests.len(), 1);
     assert!(waits.failures.is_empty() && waits.why.is_none());
@@ -639,7 +717,7 @@ async fn a_failed_pair_is_named_and_one_that_was_not_run_is_asked_for_again() ->
     let waits = scene.waits().await;
     assert!(waits.requests.is_empty());
     let id = scene.pairs[1].built["body"]["id"].as_str().unwrap();
-    let why = format!("alpha linux-x86_64: not run: no builder for this platform ({id})");
+    let why = format!("alpha linux-x86_64: {id}: not run: no builder for this platform");
     assert_eq!(waits.why, Some(why));
     // The second try proves the pair.
     let first = std::mem::replace(
@@ -655,7 +733,7 @@ async fn a_failed_pair_is_named_and_one_that_was_not_run_is_asked_for_again() ->
     let waits = scene.waits().await;
     assert!(waits.requests.is_empty() && waits.failures.is_empty());
     let id = scene.pairs[1].built["body"]["id"].as_str().unwrap();
-    let why = format!("alpha linux-x86_64: build not run: no builder for this platform ({id})");
+    let why = format!("alpha linux-x86_64: {id}: build not run: no builder for this platform");
     assert_eq!(waits.why, Some(why));
     assert!(waits.stuck);
     Ok(())
@@ -666,17 +744,14 @@ async fn a_failed_pair_is_named_and_one_that_was_not_run_is_asked_for_again() ->
 async fn a_request_at_fault_or_a_contradiction_comes_before_a_failure() -> Result<()> {
     type Change = fn(&mut Pair);
     let each: [(&str, Change); 2] = [
-        (
-            "alpha linux-x86_64: build not run: no such recipe",
-            |pair| {
-                pair.said = 1;
-                pair.built["env"]["kind"] = json!("evt.builder.not_run");
-                pair.built["env"]["v"] = json!(1);
-                pair.built["env"]["time"] = json!("19700101T000000Z");
-                pair.built["body"]["reason"] = json!("no such recipe");
-                pair.built["body"]["not_run_cause"] = json!("invalid-request");
-            },
-        ),
+        ("build not run: no such recipe", |pair| {
+            pair.said = 1;
+            pair.built["env"]["kind"] = json!("evt.builder.not_run");
+            pair.built["env"]["v"] = json!(1);
+            pair.built["env"]["time"] = json!("19700101T000000Z");
+            pair.built["body"]["reason"] = json!("no such recipe");
+            pair.built["body"]["not_run_cause"] = json!("invalid-request");
+        }),
         ("does not prove this gate", |pair| {
             pair.builds("tree", json!("d".repeat(40)))
         }),
@@ -739,7 +814,7 @@ async fn only_the_tests_of_the_gate_itself_are_asked_for_again() -> Result<()> {
     verdict["reason"] = json!("no tester");
     verdict["not_run_cause"] = json!("invalid-request");
     let id = verdict["id"].as_str().unwrap();
-    let why = format!("alpha linux-x86_64: tests not run: no tester ({id})");
+    let why = format!("alpha linux-x86_64: {id}: tests not run: no tester");
     let waits = scene.waits().await;
     assert_eq!(waits.why, Some(why));
     assert!(waits.stuck && waits.requests.is_empty());
@@ -765,7 +840,7 @@ async fn only_the_tests_of_the_gate_itself_are_asked_for_again() -> Result<()> {
 #[tokio::test(start_paused = true)]
 async fn an_exhausted_train_reports_the_hold_without_sending() -> Result<()> {
     let mut scene = Scene::of(&["bravo"]).await?;
-    let (_, draft) = scene.planned[0].clone();
+    let UnitPair { draft, .. } = scene.planned[0].clone();
     scene.pairs.remove(0);
     scene.jobs.remove(draft.id.as_ref().unwrap());
     let waits = scene.waits().await;
@@ -863,7 +938,11 @@ async fn follow_the_automatic_attempt_of_an_unrun_job() -> Result<()> {
     assert_eq!(retry.len(), 1);
     assert_eq!(Cost::of(&scene.jobs, &scene.asked, false).more(&retry), 1);
 
-    let (revision, job) = &scene.planned[0];
+    let UnitPair {
+        revision,
+        draft: job,
+        ..
+    } = &scene.planned[0];
     let mut attempt = Pair::of(&scene.gate.tip().tree, *revision, job);
     let id = "20261220-080000-ab0009";
     attempt.builds("id", json!(id));
@@ -912,7 +991,11 @@ async fn follow_the_automatic_attempt_of_an_unrun_job() -> Result<()> {
 async fn only_what_this_gate_sent_proves_it() -> Result<()> {
     // The retry of a request that came too late, and then its pass.
     let mut scene = Scene::new().await?;
-    let (revision, first) = scene.planned[0].clone();
+    let UnitPair {
+        revision,
+        draft: first,
+        ..
+    } = scene.planned[0].clone();
     let mut ask = member(2, "alpha").0;
     ask.head = scene.gate.tip().merge.clone();
     ask.request = scene.gate.request()?;
@@ -955,7 +1038,11 @@ async fn only_what_this_gate_sent_proves_it() -> Result<()> {
     let read = async |files: &[String]| Ok(vec![Some(PLAN.to_owned()); files.len()]);
     let (tip, _) = Scene::tip(&["bravo", "alpha"])?;
     let (_, planned) = tip.unit_plan(&other.gate, read).await?;
-    scene.pairs[0] = Pair::of(&scene.gate.tip().tree, planned[0].0, &planned[0].1);
+    scene.pairs[0] = Pair::of(
+        &scene.gate.tip().tree,
+        planned[0].revision,
+        &planned[0].draft,
+    );
     scene.refused("gate request of another train").await;
     // Nor can a job of one pair answer for another.
     let mut scene = Scene::new().await?;
@@ -1204,6 +1291,35 @@ async fn restated_tests_keep_the_build_event_that_they_answered() -> Result<()> 
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_distinct_prior_build_keeps_its_own_train_checks() -> Result<()> {
+    let mut scene = Scene::new().await?;
+    let pair = &mut scene.pairs[0];
+    pair.reused();
+    let id = "20261219-120100-b00003";
+    let mut prior = pair.build.clone();
+    prior["id"] = json!(id);
+    prior["asked"]["request"]["env"]["id"] = json!("another-gate-of-the-same-tip");
+    prior["asked"]["request"]["body"]["id"] = json!(id);
+    let tested = &mut pair.more[1].1;
+    tested["build"] = json!(id);
+    tested["asked"]["event"]["build"] = json!(id);
+    pair.more.push(("builder", prior));
+    let pass = scene.passes().await;
+    assert!(
+        pass[0]
+            .records
+            .contains_key(&format!("doc.builder.build.{id}"))
+    );
+
+    scene.pairs[0].more[2].1["checkout_sha"] = json!("c".repeat(40));
+    scene.refused("no gate of this train's tip").await;
+    drop_key(&mut scene.pairs[0].more[2].1, "checkout_sha");
+    scene.pairs[0].more[2].1["asked"]["request"]["body"]["host"] = json!("build-b");
+    scene.refused("not built as its request asked").await;
+    Ok(())
+}
+
 /// The ordinary gate takes this work, by the same tree.
 #[tokio::test(start_paused = true)]
 async fn ready_work_of_the_same_tree_is_no_producer() -> Result<()> {
@@ -1322,7 +1438,7 @@ fn a_probe_without_units_proves_the_failed_platform_and_what_was_asked_for() -> 
     let mut jobs = TrainJobs::new();
     let of = |platform: &str| (plan::REPOSITORY.to_owned(), platform.to_owned(), 1);
     assert_eq!(
-        planned_pairs(&gate, &jobs, &[], Some(1))?,
+        repository_pairs(&gate, &jobs, Some(1))?,
         [of("macos-arm64")]
     );
     for platform in ["macos-arm64", "linux-x86_64"] {
@@ -1335,7 +1451,7 @@ fn a_probe_without_units_proves_the_failed_platform_and_what_was_asked_for() -> 
         jobs.insert(format!("gate-{platform}"), job);
     }
     assert_eq!(
-        planned_pairs(&gate, &jobs, &[], Some(1))?,
+        repository_pairs(&gate, &jobs, Some(1))?,
         [of("linux-x86_64"), of("macos-arm64")]
     );
     Ok(())

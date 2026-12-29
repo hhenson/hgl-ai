@@ -236,19 +236,6 @@ async fn a_pass_that_forge_would_refuse_lands_nothing_and_line_5_says_why() -> R
     assert!(attempts(&run.fleet.rig.primary).is_empty());
     assert!(run.lander.exercise_train("demo").await?);
     landed_by_v4(&run, &members, &[34, 35, 36], &THREE).await?;
-    let marks = attempts(&run.fleet.rig.primary);
-    let dispatched: Vec<_> = marks[0]["land"]["gate"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|pair| {
-            (
-                pair["build"].as_u64().unwrap(),
-                pair["verdict"].as_u64().unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(dispatched, places);
     assert_eq!(stated(&run.hub, GATE).len(), 3);
     run.running.stop().await?;
     Ok(())

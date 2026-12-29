@@ -5,6 +5,14 @@ use super::*;
 #[cfg(test)]
 pub(super) mod tests;
 
+#[derive(Clone)]
+pub(super) struct UnitPair {
+    pub(super) unit: String,
+    pub(super) platform: String,
+    pub(super) revision: u64,
+    pub(super) draft: Draft,
+}
+
 pub(super) struct Tip {
     pub(super) ask: LandAsk,
     pub(super) staged: Staged,
@@ -151,7 +159,7 @@ impl Tip {
         &self,
         gate: &TrainGate,
         read: impl AsyncFn(&[String]) -> Result<Vec<Option<String>>>,
-    ) -> Result<(Vec<GateUnit>, Vec<(u64, Draft)>)> {
+    ) -> Result<(Vec<GateUnit>, Vec<UnitPair>)> {
         let targets = gate.targets()?;
         let files: Vec<_> = targets
             .iter()
@@ -200,7 +208,12 @@ impl Tip {
                     "",
                     true,
                 )?;
-                planned.push((revision, draft));
+                planned.push(UnitPair {
+                    unit: target.unit.clone(),
+                    platform: platform.clone(),
+                    revision,
+                    draft,
+                });
             }
         }
         Ok((targets, planned))

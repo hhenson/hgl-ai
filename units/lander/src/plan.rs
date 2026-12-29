@@ -592,7 +592,7 @@ impl Gate<'_> {
             let of = train.filter(|_| m.body["not_run_cause"] != "invalid-request")?;
             let reason = m.body["reason"].as_str().unwrap_or("no reason given");
             let why = match m.body["id"].as_str() {
-                Some(id) => format!("not run: {reason} ({id})"),
+                Some(id) => format!("{id}: not run: {reason}"),
                 None => format!("not run: {reason}"),
             };
             Some((m.env.time + of.again, why))
@@ -693,7 +693,9 @@ impl Gate<'_> {
                     }
                 }
                 if !retry {
-                    held = Some(later(last).ok_or_else(|| not_run("build", platform, &last.body))?);
+                    held = Some(
+                        later(last).ok_or_else(|| not_run("build", platform, &last.body, train))?,
+                    );
                     continue;
                 }
             }
@@ -784,7 +786,7 @@ impl Gate<'_> {
                 }
             }
             if let Some(m) = unrun {
-                held = Some(later(m).ok_or_else(|| not_run("tests", platform, &m.body))?);
+                held = Some(later(m).ok_or_else(|| not_run("tests", platform, &m.body, train))?);
                 continue;
             }
             return Ok(State::Testing(id));
@@ -1357,10 +1359,14 @@ fn failed(what: &str, platform: &str, id: &str) -> anyhow::Error {
     ends(Status::Fails, "build_failed", "BLOCKED", why)
 }
 
-fn not_run(what: &str, platform: &str, b: &Value) -> anyhow::Error {
+fn not_run(what: &str, platform: &str, b: &Value, train: bool) -> anyhow::Error {
     let reason = b["reason"].as_str().unwrap_or("no reason given");
-    let unmet = lacks(platform, what, reason);
-    match b["id"].as_str() {
+    let id = b["id"].as_str();
+    let unmet = match id.filter(|_| train) {
+        Some(id) => standing::not_run(format!("{platform}: {id}: {what} not run: {reason}")),
+        None => lacks(platform, what, reason),
+    };
+    match id {
         Some(id) => unmet.lacking(id).into(),
         None => unmet.into(),
     }

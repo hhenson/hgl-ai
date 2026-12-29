@@ -16,7 +16,9 @@ use crate::{events::Resent, redact::quoted};
 #[derive(Default, Serialize, Deserialize)]
 pub(in crate::dispatch) struct RefusedCommit {
     /// The EVT place of the last event that was judged.
-    at: u64,
+    pub(in crate::dispatch) at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::dispatch) at_in: Option<Origin>,
     turn: String,
     tries: usize,
 }
@@ -82,10 +84,15 @@ impl Row {
     }
 
     /// The implementor's turn at this place was clean.
-    pub(super) fn commit_passed(&mut self, at: u64) {
-        if let Some(last) = self.refused_commit.as_mut().filter(|r| r.at < at) {
+    pub(super) fn commit_passed(&mut self, at: At) {
+        if let Some(last) = self
+            .refused_commit
+            .as_mut()
+            .filter(|r| at.newer(&At::of(r.at, r.at_in)))
+        {
             *last = RefusedCommit {
-                at,
+                at: at.seq,
+                at_in: at.origin,
                 ..Default::default()
             };
         }
@@ -100,18 +107,20 @@ impl Handling<'_> {
         row: &mut Row,
         m: &Message,
         doc: &Value,
+        place: At,
     ) -> Result<Next> {
-        let at = m.place.seq;
+        let at = place.seq;
         let refused = &m.body["commit_refused"];
         let turn = refused["turn"].as_str().context("missing turn")?;
         let last = row.refused_commit.get_or_insert_default();
-        if last.at >= at {
+        if !place.newer(&At::of(last.at, last.at_in)) {
             return Ok(Next::Handled);
         }
         // A cut repeat before it still owes its decision.
         self.finish_repeat(hub, row).await?;
         let last = row.refused_commit.get_or_insert_default();
         last.at = at;
+        last.at_in = place.origin;
         last.turn = turn.into();
         last.tries += 1;
         let tries = last.tries;
@@ -148,6 +157,7 @@ impl Handling<'_> {
         let visit = row.review.visit();
         let request = Resent {
             at,
+            at_in: place.origin,
             kind: "note.sendback".into(),
             body: json!({"text":text}),
             pr: visit.as_ref().map(|v| v.pr),
@@ -158,14 +168,15 @@ impl Handling<'_> {
             refused: true,
         };
         // A row that was made anew does not know that it is out.
-        let place = At::read(hub, m).await?;
-        if hub.fetch(&request.id(&row.task)).await?.is_none()
+        let notes = taken(doc, turn);
+        if !request.decided(hub, &row.task, &notes).await?
             && !report::told(hub, &row.task, place).await?
         {
             row.spent = Some(Box::new(Spent {
                 request,
-                notes: taken(doc, turn),
+                notes,
                 tried: 0,
+                tried_in: None,
                 short: None,
                 pause: None,
             }));
