@@ -4170,8 +4170,6 @@ mod tests {
             pid,
             ppid,
             pgid: 1,
-            #[cfg(target_os = "linux")]
-            sid: 1,
             zombie: false,
             rss: 0,
         };

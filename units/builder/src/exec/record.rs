@@ -101,7 +101,7 @@ pub struct Held {
 
 /// A record whose owner is gone, held by this process now.
 pub struct Dead {
-    pub(super) warned: std::sync::atomic::AtomicBool,
+    pub(super) last_warning: std::sync::Mutex<Option<Result<(), String>>>,
     /// `None`: only looked at ([`Records::seen`]).
     lock: Option<FileLock>,
     dir: PathBuf,
@@ -237,7 +237,7 @@ impl Records {
                 .filter(|seen| !seen.is_empty()),
         });
         Dead {
-            warned: Default::default(),
+            last_warning: Default::default(),
             boot,
             current,
             lock,
@@ -497,7 +497,7 @@ impl Held {
     /// former holder's, still locked by this process.
     pub(crate) fn into_dead(self) -> Dead {
         Dead {
-            warned: Default::default(),
+            last_warning: Default::default(),
             lock: Some(self.lock),
             dir: self.dir,
             nonce: self.record.nonce.clone(),
@@ -602,45 +602,6 @@ impl Dead {
             }
             _ => Ok(false),
         }
-    }
-
-    /// An interrupted read-only tree command has no cap report. Check the
-    /// recorded owner, slice and every process in the recorded session.
-    #[cfg(target_os = "linux")]
-    pub(super) fn abandoned_tree_list(&self, cgroups: Option<&Path>) -> io::Result<bool> {
-        let (
-            Some(root),
-            Some(Record {
-                what,
-                owner,
-                roots,
-                container:
-                    Container::Session {
-                        sid: Some(sid),
-                        leader: Some(_),
-                    },
-                slice: Some(slice),
-                ..
-            }),
-        ) = (cgroups, &self.record)
-        else {
-            return Ok(false);
-        };
-        if !self.current
-            || self.lock.is_none()
-            || what != "tree list"
-            || !roots.is_empty()
-            || *sid <= 1
-            || i32::try_from(*sid).is_err()
-            || !crate::procs::is_absent(*owner)
-            || !crate::container::valid_slice(slice)
-            || !crate::container::cgroups(root, |name| name == slice.as_str())?.is_empty()
-        {
-            return Ok(false);
-        }
-        Ok(crate::procs::table()?
-            .iter()
-            .all(|process| process.sid != *sid))
     }
 
     /// Whether the command may write outside each of the directories `others`.
