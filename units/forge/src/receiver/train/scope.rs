@@ -21,6 +21,7 @@ const BOTH: [&str; 2] = ["linux-x86_64", "macos-arm64"];
 pub(super) struct RepositoryGate {
     pub platforms: Names,
     pub recipes_changed: bool,
+    pub root: plan::Root,
 }
 
 #[derive(Deserialize)]
@@ -154,9 +155,14 @@ impl Gate {
         let mut required = if units {
             None
         } else {
+            let text = Objects(cfg).file(&main.new, "tests.toml")?;
+            let stacked = matches!(land, super::Landing::Train(t) if t.members.len() > 1);
+            let mut root = plan::Root::repository(&text, stacked)?;
+            root.observe(&Objects(cfg).paths(&main.old, &main.new)?.paths)?;
             Some(RepositoryGate {
                 platforms: gate.repository_platforms()?,
                 recipes_changed: false,
+                root,
             })
         };
         let architect = gate.owner_bar && gate.bar.as_deref() != Some("owner");
@@ -168,6 +174,9 @@ impl Gate {
                 let branch = Objects(cfg).paths(&fork, head)?;
                 for paths in [&branch.paths, &change.paths] {
                     gate.repository_paths(paths)?;
+                    if matches!(land, super::Landing::Train(_)) {
+                        repository.root.observe(paths)?;
+                    }
                     repository.recipes_changed |=
                         paths.contains("recipe.toml") || paths.contains("tests.toml");
                 }

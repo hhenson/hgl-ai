@@ -2492,6 +2492,10 @@ impl Trees {
             "--quiet",
             "--no-tags",
             "--no-write-fetch-head",
+            "--no-auto-maintenance",
+            "--no-prune",
+            "--no-prune-tags",
+            "--no-recurse-submodules",
             "--refmap=",
             "origin",
         ]);

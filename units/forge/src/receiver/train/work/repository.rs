@@ -1,7 +1,7 @@
 //! Repository marks bind records without identifying the gate by event
 //! number. Only runs that are not producers may establish platform coverage.
 use super::*;
-use crate::receiver::train::scope::RepositoryGate;
+use crate::receiver::train::{plan::ReleaseGate, scope::RepositoryGate};
 use hgl_ai_kit::hub::{Envelope, is_head};
 use std::collections::BTreeSet;
 
@@ -22,6 +22,39 @@ fn by_path(build: &Value) -> bool {
         .iter()
         .chain(rows(build, "test_plan"))
         .any(|row| row["selection"] == "unrelated")
+}
+
+fn release_work(rule: &ReleaseGate<'_>, build: &Value, run: &Value, base: &str) -> Result<()> {
+    match rule {
+        ReleaseGate::None => {}
+        ReleaseGate::Ordinary => {
+            // Without the staged comparison the builder may have selected
+            // nightly and left out a required pull-request step.
+            let mismatch = rows(build, "steps")
+                .iter()
+                .chain(rows(build, "test_plan"))
+                .any(|row| row["trigger_skip"] == "trigger-mismatch");
+            ensure!(
+                !mismatch || build["compared"] == base,
+                "unproved trigger comparison"
+            );
+        }
+        ReleaseGate::Cut(names) => {
+            let plan = build["test_plan"]
+                .as_array()
+                .context("missing release plan")?;
+            for &name in names {
+                ensure!(
+                    plan.iter().any(|row| row["name"] == name)
+                        && rows(run, "steps")
+                            .iter()
+                            .any(|r| r["name"] == name && r["status"] == "pass"),
+                    "required release step did not pass"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn tested(run: &Value, build: &Value) -> Result<()> {
@@ -273,6 +306,7 @@ impl<S: Source> Proof<'_, S> {
                 );
                 tested(actual, prior)?;
             }
+            let release = gate.root.release_for(&pass.platform)?;
             let chain = [build, maker, prior];
             let omitted = chain.iter().any(|b| by_path(b));
             ensure!(
@@ -300,6 +334,7 @@ impl<S: Source> Proof<'_, S> {
                 if b["id"] != build["id"] && b["id"] != prior["id"] {
                     plan_agrees(actual, b)?;
                 }
+                release_work(&release, b, actual, self.target.base)?;
                 used_builds.insert(b["id"].as_str().context("missing build ID")?);
             }
             used_runs.insert(id.as_str());

@@ -974,8 +974,12 @@ Ready work from another head if its request, tree, steps and tested
 artifact agree. Test results must account for every planned step and
 its skip reason. Every train build and every build behind a path omission
 must compare against published main. Recipe edits forbid path omissions.
-A single may test an independent
-merge commit with the same tree. Its gate still names the PR head and base.
+Read release paths and required steps from the merged `tests.toml`.
+On ordinary changes with release paths, a trigger mismatch requires
+that build to have compared against published main. On a release cut
+every applicable release step must appear in the plan and pass, including
+in reused work. A single may test an independent merge commit with the
+same tree. Its gate still names the PR head and base.
 
 Check for later document changes and confirm stream identity before
 reporting a blocking place. Take one

@@ -1298,13 +1298,20 @@ struct Repo<'a> {
 
 impl<'a> Repo<'a> {
     async fn new(forge: &'a Forge, name: &str, fork: bool) -> Self {
-        let mut r = Self::unmarked(forge, name, fork).await;
-        r.mark = r.mark_after("", None);
-        r.ok(r.push("lander", "owner", &format!("{}:{MARK}", r.mark)));
-        r
+        Self::initial(forge, name, fork, None).await.marked()
+    }
+
+    fn marked(mut self) -> Self {
+        self.mark = self.mark_after("", None);
+        self.ok(self.push("lander", "owner", &format!("{}:{MARK}", self.mark)));
+        self
     }
 
     async fn unmarked(forge: &'a Forge, name: &str, fork: bool) -> Self {
+        Self::initial(forge, name, fork, None).await
+    }
+
+    async fn initial(forge: &'a Forge, name: &str, fork: bool, tests: Option<&str>) -> Self {
         let made = forge
             .api("owner", "POST", "user/repos", json!({"name": name}))
             .await;
@@ -1327,7 +1334,12 @@ impl<'a> Repo<'a> {
             receiver: String::new(),
         };
         r.ok(Command::new("git").args(["init", "-q"]).arg(r.work()));
-        r.base = r.commit("owner", &[]);
+        if let Some(text) = tests {
+            write(&r.work().join("tests.toml"), text, 0o600);
+            r.ok(r.git("owner").args(["add", "tests.toml"]));
+        }
+        let tree = r.ok(r.git("owner").arg("write-tree"));
+        r.base = r.commit_tree("owner", &tree, &[]);
         r.ok(r.push("owner", "owner", &format!("{}:{MAIN}", r.base)));
         let rule = json!({"rule_name": "main", "enable_push": true,
             "enable_push_whitelist": true, "push_whitelist_usernames": ["lander"]});
@@ -1340,10 +1352,10 @@ impl<'a> Repo<'a> {
                 .await;
             r.source = "writer".into();
         }
-        r.head = r.commit("writer", &[&r.base]);
+        r.head = r.commit_tree("writer", &tree, &[&r.base]);
         let pr = r.open_pull(&r.source, TASK, &r.head, "work").await;
         assert_eq!(pr["number"], 1);
-        r.merge = r.commit("lander", &[&r.base, &r.head]);
+        r.merge = r.commit_tree("lander", &tree, &[&r.base, &r.head]);
         r.install();
         r.receiver = r.probe(None).receiver;
         r
@@ -1460,8 +1472,12 @@ impl<'a> Repo<'a> {
     /// A new commit each time, even with the same parents.
     fn commit(&self, who: &str, parents: &[&str]) -> String {
         let tree = self.ok(self.git(who).args(["mktree"]).stdin(Stdio::null()));
+        self.commit_tree(who, &tree, parents)
+    }
+
+    fn commit_tree(&self, who: &str, tree: &str, parents: &[&str]) -> String {
         let mut cmd = self.git(who);
-        cmd.args(["commit-tree", &tree, "-m", &hgl_ai_kit::hub::new_id()]);
+        cmd.args(["commit-tree", tree, "-m", &hgl_ai_kit::hub::new_id()]);
         for p in parents {
             cmd.args(["-p", p]);
         }

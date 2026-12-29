@@ -2,8 +2,10 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read};
+use std::os::{fd::AsRawFd as _, unix::process::CommandExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use crate::{
     Env, Result, TreeError,
@@ -20,6 +22,7 @@ pub struct Git {
     pub env: Vec<(OsString, OsString)>,
     /// Names the host file with the settings.
     pub(crate) host: Stop,
+    pub(crate) follow_claim: Option<Arc<std::fs::File>>,
 }
 
 /// Whether a program that was busy once more is started again.
@@ -36,6 +39,7 @@ impl Default for Git {
             program: PathBuf::from("git"),
             env: Vec::new(),
             host: Stop::new(&Env::new()),
+            follow_claim: None,
         }
     }
 }
@@ -75,6 +79,7 @@ impl Git {
                 ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
             ],
             host: Stop::new(&Env::new()),
+            follow_claim: None,
         }
     }
 
@@ -198,6 +203,20 @@ impl Git {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("LC_ALL", "C")
             .stdin(Stdio::null());
+        if let Some(claim) = &self.follow_claim {
+            let fd = claim.as_raw_fd();
+            // SAFETY: the claim stays open in self through spawn. Clear
+            // close-on-exec in the child only, so a surviving push fences
+            // follow-check even if the role that started it was killed.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
         cmd
     }
 

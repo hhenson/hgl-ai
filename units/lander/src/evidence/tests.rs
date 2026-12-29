@@ -119,6 +119,126 @@ fn hgl_ai_2513_and_hgraph_2215_before_and_across_a_main_move() {
 }
 
 #[test]
+fn a_receiver_move_excludes_its_whole_second_and_keeps_other_bounds() {
+    use hgl_ai_kit::Time;
+
+    let moved = Time::from_timestamp(5, 0).unwrap();
+    let mut same = review(3, false, MAIN);
+    same.place = same
+        .place
+        .with_accepted_at(Time::from_timestamp(5, 999_999_999).unwrap());
+    let mut later = review(4, false, MAIN);
+    later.place = later
+        .place
+        .with_accepted_at(Time::from_timestamp(6, 0).unwrap());
+    let mut build = later.clone();
+    build.env.kind = "evt.builder.built".into();
+    build.env.id = "legacy-build".into();
+    build.place = Place::new("EVT", 5);
+    let accepts = |m, push, bound| {
+        let cutoff = VisitCutoff::for_visit(push, 5, false, bound);
+        in_visit(m, cutoff.after(), cutoff.moved())
+    };
+    assert!(!accepts(&same, 0, Some((moved, 0))));
+    assert!(!accepts(&build, 0, Some((moved, 0))));
+    assert!(!accepts(&later, 4, Some((moved, 0))));
+    assert!(!accepts(&later, 0, Some((moved, 4))));
+    assert!(!accepts(&later, 0, None));
+
+    let events = [writer(), same, later, build];
+    let originals = originals(&events).unwrap();
+    let cutoff = VisitCutoff::for_visit(0, 5, false, Some((moved, 0)));
+    assert!(!crate::journal::current_visit(
+        &events[3],
+        &originals,
+        cutoff.after(),
+        cutoff.moved(),
+    ));
+    let found = reviews(target(), &originals, &Writers::default(), cutoff, |_, _| {
+        false
+    })
+    .unwrap();
+    let accepted: Vec<_> = found.eligible.iter().map(Review::seq).collect();
+    assert_eq!(accepted, [4]);
+}
+
+#[test]
+fn status_identifies_the_clean_review_before_the_visit_cutoff() {
+    let doc = policy(
+        23025,
+        r#"
+[[rule]]
+id = "first-landing"
+[[rule.path]]
+id = "one"
+[[rule.path.stage]]
+id = "review"
+proof = ["bridge"]
+main = "any"
+reviewer = { model = ["gpt-6.3-astra", "gpt-6.2-sol", "gemini-4-neon"] }
+seat_not_in = ["contributors"]
+writer_family_counts = true
+after_findings = true
+"#,
+    );
+    let events = [writer(), review(744_694, false, BASE)];
+    let originals = originals(&events).unwrap();
+    let on_main = |s: &str| s == BASE;
+    let check = |t, after| {
+        let writers = Writers::from_originals(&t, &originals, on_main).unwrap();
+        let reviews = reviews(t, &originals, &writers, after, |_, _| false).unwrap();
+        Checked::from_originals(t, &[], writers, reviews, on_main, |_| {
+            MainFact::NotCarried("main changed a reviewed path".into())
+        })
+    };
+    // The receipt counts when the landing is requested. Main advances
+    // afterward, and the same receipt still counts until the cutoff is applied.
+    let before = check(
+        Target {
+            main: BASE,
+            ..target()
+        },
+        VisitCutoff::ForgePush(0),
+    );
+    assert!(judge(Ok(&doc), &before.change, &before.receipts).holds());
+    let moved = check(target(), VisitCutoff::ForgePush(0));
+    assert!(judge(Ok(&doc), &moved.change, &moved.receipts).holds());
+
+    let after = check(
+        target(),
+        VisitCutoff::Receiver {
+            after: 745_129,
+            first: true,
+        },
+    );
+    let judged = judge(Ok(&doc), &after.change, &after.receipts);
+    let mut standing = crate::standing::Standing::default();
+    standing.take(1, Ok(()));
+    standing.take(
+        2,
+        after.require_review(Ok(&doc), judged, &Limits::default()),
+    );
+    let ask = crate::queue::LandAsk {
+        repo: "demo".into(),
+        pr: 40,
+        issue: Some(12),
+        head: HEAD.into(),
+        asked_at: hgl_ai_kit::Time::UNIX_EPOCH,
+        request: "land-review".into(),
+        revision: 1,
+        under_way: false,
+    };
+    let status = standing.status(&ask, Some(MAIN), &[], (1, 1));
+    let reason = "worker.review.demo.12 seq 744694: from before the branch's present visit, \
+                  which counts after EVT 745129 (first receiver observation, \
+                  no push bound to this visit)";
+    for line in [&status["summary"], &status["lines"][1]["record"]] {
+        assert!(line.as_str().unwrap().contains(reason), "{line}");
+    }
+    assert!(crate::schema::accepts("evt.lander.status.v1", &status));
+}
+
+#[test]
 fn each_original_survives_replay() {
     let mut a = review(41, false, MAIN);
     a.body["receipt_effort"] = json!("high");
@@ -449,9 +569,13 @@ fn only_eligible_originals_supply_review_and_signoff_bases() {
     let events = [replay, wrong_target, unstamped, signoff, first, zero];
     let originals = complete_originals(&events, &[]).unwrap();
     for (cutoff, expected) in [(0, vec![1, 2]), (1, vec![2]), (2, vec![])] {
-        let eligible = reviews(target(), &originals, &Writers::default(), 0, |_, seq| {
-            seq <= cutoff
-        })
+        let eligible = reviews(
+            target(),
+            &originals,
+            &Writers::default(),
+            VisitCutoff::ForgePush(0),
+            |_, seq| seq <= cutoff,
+        )
         .unwrap();
         let bases: Vec<_> = eligible
             .eligible

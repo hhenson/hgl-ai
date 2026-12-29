@@ -1,6 +1,9 @@
 use super::*;
 use crate::receiver::gate_parallelism;
-use crate::receiver::train::plan::tests::{demo, test_rev};
+use crate::receiver::train::plan::{
+    Root,
+    tests::{RELEASE, demo, test_rev},
+};
 use crate::receiver::train::{Bounds, Member};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -499,6 +502,27 @@ impl Example {
         train: bool,
         recipes_changed: bool,
     ) -> Result<()> {
+        let root = Root::repository(
+            "repo='demo'\nunit='repository'\n[[step]]\nname='unit'\nrun='true'",
+            false,
+        )?;
+        self.with_root(platforms, train, recipes_changed, root)
+            .await
+    }
+
+    async fn release_single(&self, path: &str) -> Result<()> {
+        let mut root = Root::repository(RELEASE, false)?;
+        root.observe(&std::collections::BTreeSet::from([path.into()]))?;
+        self.with_root(LINUX, false, false, root).await
+    }
+
+    async fn with_root(
+        &self,
+        platforms: &[&str],
+        train: bool,
+        recipes_changed: bool,
+        root: Root,
+    ) -> Result<()> {
         let mut target = Target::train(&self.train)?;
         target.train = train;
         let proof = Proof::new(
@@ -513,6 +537,7 @@ impl Example {
             .repository(&crate::receiver::train::scope::RepositoryGate {
                 platforms: platforms.iter().map(|p| p.to_string()).collect(),
                 recipes_changed,
+                root,
             })
             .await
     }
@@ -622,8 +647,7 @@ async fn every_planned_test_has_one_matching_result_even_under_reuse() {
     assert!(e.repository(LINUX).await.is_err());
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_gate_can_restate_same_tree_ready_work_from_another_head() {
+fn ready_whole() -> Example {
     let mut e = whole();
     let mut maker = fixture!("builder/doc.builder.build.v2.examples/ok/ready-worker");
     let mut actual = fixture!("tester/doc.tester.run.v2.examples/ok/ready-worker");
@@ -646,10 +670,73 @@ async fn a_gate_can_restate_same_tree_ready_work_from_another_head() {
     actual["asked"]["event"]["unit"] = json!("repository");
     *e.at(21) = maker;
     *e.at(22) = actual;
+    e
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_gate_can_restate_same_tree_ready_work_from_another_head() {
+    let mut e = ready_whole();
     e.repository(LINUX).await.unwrap();
     e.at(22)["asked"]["event"]["ask"] = json!("other");
     assert!(e.repository(LINUX).await.is_err());
     e.at(22)["asked"]["event"]["ask"] = json!("ask-ready-worker");
     e.at(21)["tree"] = json!("a".repeat(40));
     assert!(e.repository(LINUX).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordinary_change_needs_the_staged_comparison_for_each_trigger_mismatch() {
+    for seq in [11, 21] {
+        let mut e = ready_whole();
+        e.release_single("cutsets/a").await.unwrap();
+        e.at(seq)["compared"] = json!("b".repeat(40));
+        // Only the build steps currently have a trigger mismatch.
+        assert!(e.release_single("cutsets/a").await.is_err());
+        for id in [11, 21] {
+            e.at(id)["steps"] = json!([{"name":"compile","status":"pass"}]);
+        }
+        e.release_single("cutsets/a").await.unwrap();
+        for id in [11, 21] {
+            e.at(id)["test_plan"] =
+                json!([{"name":"day"},{"name":"night","trigger_skip":"trigger-mismatch"}]);
+        }
+        for id in [12, 22] {
+            e.at(id)["steps"] = json!([{"name":"day","status":"pass"},
+                {"name":"night","status":"skipped","trigger_skip":"trigger-mismatch"}]);
+        }
+        assert!(e.release_single("cutsets/a").await.is_err());
+        e.at(seq).as_object_mut().unwrap().remove("compared");
+        assert!(e.release_single("cutsets/a").await.is_err());
+        let base = json!(e.train.base);
+        e.at(seq)["compared"] = base;
+        e.release_single("cutsets/a").await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_release_cut_needs_the_nightly_step_in_the_plan_and_in_the_results() {
+    let mut e = ready_whole();
+    assert!(e.release_single("cuts/a").await.is_err());
+    for id in [11, 21] {
+        e.at(id)["test_plan"] = json!([{"name":"day"}]);
+    }
+    for id in [12, 22] {
+        e.at(id)["steps"] = json!([{"name":"day","status":"pass"}]);
+    }
+    assert!(e.release_single("cuts/a").await.is_err());
+    for id in [11, 21] {
+        e.at(id)["test_plan"] = json!([{"name":"night","trigger_skip":"trigger-mismatch"}]);
+    }
+    for id in [12, 22] {
+        e.at(id)["steps"] =
+            json!([{"name":"night","status":"skipped","trigger_skip":"trigger-mismatch"}]);
+    }
+    assert!(e.release_single("cuts/a").await.is_err());
+    for id in [11, 21] {
+        e.at(id)["test_plan"] = json!([{"name":"night"}]);
+    }
+    for id in [12, 22] {
+        e.at(id)["steps"] = json!([{"name":"night","status":"pass"}]);
+    }
+    e.release_single("cuts/a").await.unwrap();
 }

@@ -345,6 +345,13 @@ async fn a_ready_after_the_train_compares_both_versions_of_the_change() {
     assert_eq!(files, ["landed", "later"]);
 }
 
+async fn scoped_repo<'a>(forge: &'a Forge, name: &str) -> Repo<'a> {
+    let tests = format!("repo='{name}'\nunit='repository'\n[[step]]\nname='unit'\nrun='true'\n");
+    Repo::initial(forge, name, false, Some(&tests))
+        .await
+        .marked()
+}
+
 /// Stop after pre-receive, then put all 200 places inside the final check.
 #[tokio::test]
 async fn only_unrelated_turns_let_both_refs_advance() {
@@ -362,7 +369,7 @@ async fn only_unrelated_turns_let_both_refs_advance() {
             "[landing]\noverriders=['operator']\n[github.gate.{case}.units.repository]\nverdicts=['linux-x86_64']\n"
         );
         write(&forge.path("landing.toml"), &settings, 0o600);
-        let mut r = Repo::new(&forge, case, false).await;
+        let mut r = scoped_repo(&forge, case).await;
         // Each member must independently change a covered path.
         write(&r.work().join("first"), "one\n", 0o600);
         r.ok(r.git("writer").args(["add", "first"]));
@@ -574,7 +581,7 @@ async fn a_scoped_single_can_test_a_merge_after_main_diverges() {
     let hub = &forge.hub;
     let settings = "[landing]\noverriders=['operator']\n[github.gate.diverged.units.repository]\nverdicts=['linux-x86_64']\n";
     write(&forge.path("landing.toml"), settings, 0o600);
-    let mut r = Repo::new(&forge, "diverged", false).await;
+    let mut r = scoped_repo(&forge, "diverged").await;
     let first = r.mark_after(&r.mark, Some(r.land().await));
     r.ok(&mut r.landing(&first));
     r.assert_landed(&first);
