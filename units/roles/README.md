@@ -611,7 +611,9 @@ log comes back in the turn through its relay, as untrusted text of at most 64 Ki
 note is sent (#6412). The builder and the tester refuse one of another task. The text is
 in `skills/`, compiled into the program: no home is read or written, and
 v2's skill is not needed. Where the branch has changed one unit since
-`main`, the prompt has the whole command with that unit and its platform.
+`main`, or changes only the kit or contracts, the prompt gives a command
+with the target and without `--platform`. It states the default platform
+separately and explains how to pin an OS.
 Where it has changed only what `repository` covers, the prompt names that.
 The prompts of a review and a sign-off have none of this.
 
@@ -1097,7 +1099,7 @@ result's `layers`.
 | the text differs | the change, or the new text where that is shorter or the old one is not to be had |
 | it has no version of a layer, as that could not be read before | the whole text |
 | its version is from another place, or it is not known from which | the whole text |
-| the request has no `layers` at all, as until #5109 | nothing: what it has is not known. The result has no `layers` either |
+| the request has no `layers` at all, as until #5109 | the configured skill index only. The prompt omits layer text and the result omits `layers` |
 
 After the layers comes a skill index from the tip of each source's `main`, even
 when the request pins a layer. To configure it, add `skills` to the existing
@@ -1133,9 +1135,17 @@ metadata:
 ```
 
 The index lists matching files in Git tree order, omitting lines that would
-exceed `skill_bytes`. Only `hgl-ai record` on request supplies the body.
+exceed `skill_bytes`. Roles reads only the YAML header for the index.
+Use `hgl-ai record` to open the body from `main`.
 
-Checkout defaults per seat adapter — Codex suppresses `AGENTS.md`, Claude suppresses `AGENTS.md` and `CLAUDE.md`, and agy 1.6.4 reads both `AGENTS.md` and `GEMINI.md` plus `.agents/rules/*.md`. Independent discovery of `.agents/skills` is unverified for all three.
+The seat commands leave native skill discovery enabled. Codex and agy can discover `.agents/skills` in the checkout. Claude Code looks in the skills directory under its own project settings folder.
+Thus a branch-only skill can reach a reviewer through the CLI independently of
+this index. See the seat adapters' `command.rs` files and the vendor guides
+*Build skills*, *Agent skills* and *Extend Claude with skills*.
+
+Instruction files have separate controls. Codex suppresses `AGENTS.md`, Claude
+suppresses `AGENTS.md` and `CLAUDE.md`, and agy 1.6.4 reads `AGENTS.md`,
+`GEMINI.md` and `.agents/rules/*.md`.
 
 A layer without a place in the rules is left out. Rules or a layer that cannot be read stop
 no turn: the prompt has the reason, and the result leaves the layer out, so the next turn

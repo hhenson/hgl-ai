@@ -424,16 +424,32 @@ fn a_version_that_the_forge_has_no_more_gives_the_whole_text() {
 }
 
 #[test]
-fn a_session_whose_versions_the_request_does_not_give_is_told_nothing() {
+fn a_resumed_session_without_versions_gets_skills_but_no_layers() {
     let f = Fixture::implementor();
     f.layered();
+    f.lands(
+        "demo",
+        ".agents/skills/check/SKILL.md",
+        "---\ndescription: Check changes\nmetadata:\n  roles: [implementor]\n---\nSkill body",
+    );
     let mut req = assign();
     req["binding"]["session"] = json!("continued");
     req.as_object_mut().unwrap().remove("layers");
-    let (r, prompt) = f.run_told(&req, &ARGS, |bridge| {
-        assert!(serve(bridge, accept).is_some());
-    });
-    assert!(prompt.starts_with("You are seat"), "{prompt}");
+    let mut context = places("implementor");
+    context["skills"] = json!({"workers":["{task}"]});
+    let (r, prompt) = f.placed(&req, &context);
+    ordered(
+        &prompt,
+        &[
+            "Skills for your role",
+            "hgl-ai record demo .agents/skills/check/SKILL.md",
+            "You are seat",
+        ],
+    );
+    assert!(
+        !prompt.contains("Context:") && !prompt.contains("Skill body"),
+        "{prompt}"
+    );
     assert!(r.get("layers").is_none(), "{r}");
 }
 

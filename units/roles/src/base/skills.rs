@@ -1,6 +1,7 @@
 //! Only main supplies the catalogue. Opening a skill still goes through record.
 use crate::{
     Result,
+    child::Prefix,
     git::TreeGit,
     job::{Job, matches},
     limits::{Limits, SKILL_BYTES},
@@ -9,10 +10,7 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use std::{
-    io::{BufRead, Read},
-    path::Path,
-};
+use std::path::Path;
 
 const HEADING: &str = "Skills for your role. Open a relevant skill with its command.\n";
 const HEADER_BYTES: u64 = 16384;
@@ -61,24 +59,6 @@ struct Metadata {
     roles: Vec<String>,
 }
 
-/// Stop at the closing delimiter even for a very large body.
-fn header(input: &mut dyn BufRead) -> Option<Skill> {
-    let mut lines = Read::take(input, HEADER_BYTES).lines();
-    if lines.next()?.ok()? != "---" {
-        return None;
-    }
-    let mut yaml = String::new();
-    for line in lines {
-        let line = line.ok()?;
-        if line == "---" {
-            return serde_yaml_ng::from_str(&yaml).ok();
-        }
-        yaml.push_str(&line);
-        yaml.push('\n');
-    }
-    None
-}
-
 pub(super) struct Index<'a> {
     role: &'a str,
     cap: usize,
@@ -104,7 +84,11 @@ impl<'a> Index<'a> {
         // ls-tree orders the paths by bytes. Ignore links, submodules and nested skills.
         let args = ["ls-tree", "-rz", main, "--", ".agents/skills/"];
         let tree = git.stoppable_bytes(dir, args).await?;
-        for entry in tree.split(|b| *b == 0) {
+        for (i, entry) in tree.split(|b| *b == 0).enumerate() {
+            // Let Control poll replies even across runs of non-skill paths.
+            if i > 0 && i.is_multiple_of(64) {
+                tokio::task::yield_now().await;
+            }
             if git.stop.stopped() || self.text.len() >= self.cap {
                 break;
             }
@@ -124,13 +108,11 @@ impl<'a> Index<'a> {
                 continue;
             }
             let at = format!("{main}:{path}");
-            // Closing the pipe after the header can give cat-file SIGPIPE.
-            let mut skill = None;
-            let _ = git.read(dir, ["cat-file", "blob", &at], |input| {
-                skill = header(input);
-                Ok(())
-            });
-            if let Some(skill) = skill {
+            let args = ["cat-file", "blob", &at];
+            let prefix = Prefix::FrontMatter(HEADER_BYTES);
+            let out = git.stoppable_output(dir, args, None, Some(prefix)).await?;
+            // A complete header can close the pipe before cat-file finishes.
+            if let Ok(skill) = serde_yaml_ng::from_slice(&out.stdout) {
                 self.include(repo, name, path, skill);
             }
         }
@@ -245,12 +227,42 @@ mod tests {
         assert_eq!(sources(&j, &rules, &limits), ["demo"]);
     }
 
-    #[test]
-    fn only_the_header_is_read_and_only_whole_lines_fit() {
+    #[tokio::test]
+    async fn a_controller_end_interrupts_a_stalled_header_and_skips_the_next() {
+        let mut f = scripted::fixture();
+        let dir = f.dir.join("src");
+        let j = Job::parse(&example("review-with-effort")).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let mut control = crate::soft_limit::Control::new(&j, rx);
+        f.trees.git.under(control.stop.clone());
+        f.script.expect(&[(
+            "ls-tree",
+            0,
+            "100644 blob a\t.agents/skills/a/SKILL.md\0\
+             100644 blob b\t.agents/skills/b/SKILL.md\0",
+        )]);
+        f.script
+            .expect_silence("cat-file blob refs/layers/main:.agents/skills/a/SKILL.md");
+        let mut index = Index::new(&j, &Limits::default());
+        // Control polls the scan first. Only a pending read lets it take this end.
+        tx.send(json!({"turn":j.turn_id,"reason":"stop","decision":{"action":"end"}}))
+            .await
+            .unwrap();
+        let scan = index.add("demo", &f.trees.git, &dir, TIP);
+        assert!(control.step(scan).await.is_err());
+        assert!(control.ended().is_some());
+        assert!(index.text.is_empty());
+        f.script.done();
+    }
+
+    #[tokio::test]
+    async fn only_the_header_is_read_and_only_whole_lines_fit() {
         let bytes =
             b"---\r\ndescription: Check\r\nmetadata:\r\n  roles:\r\n    - reviewer\r\n---\r\nBody";
         let mut input = bytes.as_slice();
-        let skill = header(&mut input).unwrap();
+        let prefix = Prefix::FrontMatter(HEADER_BYTES);
+        let yaml = prefix.read(&mut input).await.unwrap();
+        let skill = serde_yaml_ng::from_slice(&yaml).unwrap();
         assert_eq!(input, b"Body");
         let mut index = Index {
             role: "reviewer",
@@ -259,7 +271,19 @@ mod tests {
         };
         index.include("demo", "check", ".agents/skills/check/SKILL.md", skill);
         assert!(index.text.is_empty());
-        assert!(header(&mut b"---\nmetadata: {}\n---\n".as_slice()).is_none());
-        assert!(header(&mut b"---\ndescription: unclosed".as_slice()).is_none());
+        assert!(
+            prefix
+                .read(b"---\ndescription: unclosed".as_slice())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            Prefix::FrontMatter(9)
+                .read(b"---\nx\n---more".as_slice())
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

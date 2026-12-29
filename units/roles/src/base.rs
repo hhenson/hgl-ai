@@ -88,8 +88,7 @@ impl Place {
 
 impl Base {
     /// Whether nothing is known of what the session has: it began before its layers did, or
-    /// the bridge does not say. It is told nothing, else each of its turns would have the
-    /// whole text again.
+    /// the bridge does not say. Skip layer text and state, but still index skills.
     fn unknown(&self) -> bool {
         self.goes_on && !self.had.is_object()
     }
@@ -180,10 +179,6 @@ fn kept(env: &Env, j: &Job) -> Value {
 
 /// The base of a turn that has not read the rules yet.
 pub async fn start(env: &Env, j: &Job, control: &mut Control<'_>) -> Base {
-    let base = begin(j);
-    if base.unknown() {
-        return base;
-    }
     let rules = crate::lines::rules(control).await;
     load(env, j, rules.map_err(|e| e.to_string()), &[], control).await
 }
@@ -213,20 +208,21 @@ pub async fn load(
     control: &mut Control<'_>,
 ) -> Base {
     let mut base = begin(j);
-    if base.unknown() {
-        return base;
-    }
     let rules = match rules {
         Ok(rules) if rules.is_null() => Err("there is no `doc.rules`".to_owned()),
         rules => rules,
     };
     let rules = rules.unwrap_or_else(|why| {
         tracing::warn!("the core's and the role's layer have no place: {why}");
-        base.unplaced = Some(single_line(&why, 300));
+        if !base.unknown() {
+            base.unplaced = Some(single_line(&why, 300));
+        }
         Value::Null
     });
-    base.layers = wanted(j, &rules, extra);
-    if base.goes_on {
+    if !base.unknown() {
+        base.layers = wanted(j, &rules, extra);
+    }
+    if base.goes_on && !base.layers.is_empty() {
         let kept = kept(env, j);
         for layer in &mut base.layers {
             if let (Some(key), Some(version)) = (layer.key, &layer.version) {
