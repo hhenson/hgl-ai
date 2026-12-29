@@ -52,6 +52,10 @@ pub(super) struct Land {
     prior: Option<String>,
     // Evidence through this place did not give the lander its review.
     denied_at: u64,
+    // The latest review judgment rejected the evidence, even if a later
+    // queue status did not judge review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review_rejection: Option<At>,
     // Families that wrote the change, by the lander's chain of turns.
     wrote: BTreeSet<String>,
     // The newest status, and the head at which it finds that chain broken.
@@ -268,6 +272,18 @@ impl Land {
         }
     }
 
+    fn rejected_review(&self) -> Option<At> {
+        match &self.state {
+            Standing::Queued if self.status.1.is_none() => self.review_rejection.or_else(|| {
+                // Rows written before the review judgment had its own place.
+                let denied = self.denied_through();
+                (denied.seq > 0 && denied.is(&self.status_at())).then_some(denied)
+            }),
+            Standing::Refused(r) if r.failure == "review" => Some(r.at()),
+            _ => None,
+        }
+    }
+
     /// Signoffs through this place did not count for the lander.
     fn unsigned_through(&self) -> At {
         At {
@@ -451,17 +467,27 @@ impl Land {
                 if !self.news(a.at()) {
                     return;
                 }
+                if matches!(review, Review::Unjudged) {
+                    self.review_rejection = self.rejected_review();
+                }
                 self.status = (a.seq, None);
                 self.origins.status = a.origin;
                 self.missing = None;
                 match review {
-                    Review::Holds => (self.denied_at, self.origins.denied) = (0, None),
+                    Review::Holds => {
+                        (self.denied_at, self.origins.denied) = (0, None);
+                        self.review_rejection = None;
+                    }
                     // It says nothing new of the review.
                     Review::Unjudged => (),
                     // Another review mends no broken chain.
-                    Review::Breaks(at) => self.status.1 = Some(at.clone()),
+                    Review::Breaks(at) => {
+                        self.status.1 = Some(at.clone());
+                        self.review_rejection = None;
+                    }
                     Review::Missing | Review::Wrote(_) => {
                         self.deny(a.at());
+                        self.review_rejection = Some(a.at());
                         self.missing = Some(a.seq);
                         self.origins.missing = a.origin;
                     }
@@ -517,6 +543,7 @@ impl Land {
         // An older one says nothing against the newest status.
         if r.failure == "review" && self.news(r.at()) {
             self.deny(r.at());
+            self.review_rejection = Some(r.at());
             self.status.0 = r.seq;
             self.origins.status = r.origin;
         }
@@ -803,15 +830,7 @@ pub(super) struct Ask<'a> {
 impl routing::Routing {
     /// The current land ask's last rejection of review evidence.
     pub(super) fn review_rejected(&self, now: Option<&Visit>) -> Option<At> {
-        let land = self.step(now)?;
-        match &land.state {
-            Standing::Queued if land.status.1.is_none() => {
-                let denied = land.denied_through();
-                (denied.seq > 0 && denied.is(&land.status_at())).then_some(denied)
-            }
-            Standing::Refused(r) if r.failure == "review" => Some(r.at()),
-            _ => None,
-        }
+        self.step(now)?.rejected_review()
     }
 
     /// Take the lander's word on an ask.
@@ -1154,6 +1173,7 @@ impl Handling<'_> {
                 .filter(|l| matches!(l.state, Standing::Refused(_)))
                 .map(|l| l.entry.clone().unwrap_or_else(|| l.request.clone())),
             denied_at: same.map_or(0, |l| l.denied_at),
+            review_rejection: None,
             wrote: same.map_or_else(BTreeSet::new, |l| l.wrote.clone()),
             status: (0, None),
             missing: None,
@@ -1468,6 +1488,7 @@ impl Land {
             self.status = (0, None);
             self.origins.status = None;
             self.missing = None;
+            self.review_rejection = None;
             self.unsigned = None;
         }
         self.state = Standing::Queued;

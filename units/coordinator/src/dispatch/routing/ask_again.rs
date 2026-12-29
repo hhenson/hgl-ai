@@ -4,7 +4,6 @@
 //! takes the old one's place in the row once both are out.
 use super::*;
 use crate::events::AskedBy;
-use hgl_ai_kit::hub::NOTES;
 
 /// Why an order is a repeat of the one that it supersedes.
 #[derive(Clone, Serialize, Deserialize)]
@@ -16,9 +15,9 @@ pub(super) struct Again {
     notes: Vec<u64>,
     /// How many receipts these had when it was asked for. None earned credit.
     answers: usize,
-    /// The lander's rejection and the note recovered from the proof record.
+    /// The lander's rejection that lets a cleared request be repeated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    rejected: Option<(At, u64)>,
+    rejected: Option<At>,
 }
 
 impl Again {
@@ -237,11 +236,12 @@ impl Handling<'_> {
         }
         let standing = row.routing.review.as_ref().filter(|o| row.reviews_now(o));
         let rejection = row.review_rejected().filter(|_| by.seat.is_none());
-        let recovered = match (standing, rejection) {
-            (None, Some(at)) => self.recover_review(hub, row, at).await?,
-            _ => None,
-        };
-        let order = standing.or_else(|| recovered.as_ref().map(|(order, _)| order));
+        let recovered = row
+            .routing
+            .last_review
+            .as_deref()
+            .filter(|o| standing.is_none() && rejection.is_some() && row.reviews_now(o));
+        let order = standing.or(recovered);
         let Some(order) = order else {
             return refused("no review request stands for this change".into());
         };
@@ -260,7 +260,7 @@ impl Handling<'_> {
             ));
         }
         let note = order.note_id();
-        if let Some(why) = reviewer_busy(hub, worker, &note).await? {
+        if let Some(why) = reviewer_busy(hub, worker, &note, None).await? {
             return refused(why);
         }
         let mut notes = order.again.as_ref().map_or(Vec::new(), |a| a.notes.clone());
@@ -309,95 +309,8 @@ impl Handling<'_> {
             set_aside: held.into_iter().chain(waits).collect(),
             answers,
             notes,
-            rejected: recovered.as_ref().map(|(_, rejected)| *rejected),
+            rejected: recovered.and(rejection),
         })))
-    }
-
-    /// Recover the exact request from its published note and binding proof.
-    async fn recover_review(
-        &self,
-        hub: &dyn Hub,
-        row: &Row,
-        rejected: At,
-    ) -> Result<Option<(Order, (At, u64))>> {
-        let Some(now) = row.review.visit() else {
-            return Ok(None);
-        };
-        let Some((seq, visit, worker, binding)) = row.proofs.request_for(&now) else {
-            return Ok(None);
-        };
-        let Some(note) = hub.read_at(&Place::new(NOTES, seq)).await? else {
-            return Ok(None);
-        };
-        let Some(about) = &note.env.about else {
-            return Ok(None);
-        };
-        let Some(id) = about.step.as_ref() else {
-            return Ok(None);
-        };
-        let recipient = worker.seat();
-        if note.env.kind != "note.review"
-            || note.env.sender != "coordinator"
-            || note.env.id != format!("note-{id}")
-            || note.env.recipient().as_ref() != Some(&recipient)
-            || about.repo.as_deref() != Some(row.task.repo.as_str())
-            || about.issue != Some(row.task.issue)
-            || about.pr != Some(now.pr)
-            || about.head.as_deref() != Some(now.head.as_str())
-        {
-            return Ok(None);
-        }
-        let rules = rules(hub).await?;
-        let Some(candidate) = row
-            .review
-            .current(&row.task, &rules, &self.landing)
-            .and_then(|s| s.choice.ok())
-            .filter(|c| (c.pr, &c.head) == (now.pr, &now.head))
-        else {
-            return Ok(None);
-        };
-        let Some(decision) = hub.fetch(id).await? else {
-            return Ok(None);
-        };
-        let revision = decision.body["reason"]
-            .as_str()
-            .and_then(|text| text.split_once("rules r").map(|(_, tail)| tail))
-            .and_then(|text| text.split_once(':'))
-            .and_then(|(revision, _)| revision.parse().ok());
-        let Some(revision) = revision else {
-            return Ok(None);
-        };
-        let text = note.body["text"].as_str().unwrap_or_default();
-        let prefix = format!(
-            "[coord] Review {}#{} at {}. ",
-            row.task.repo, now.pr, now.head
-        );
-        let text = text.strip_prefix(&prefix).unwrap_or(text);
-        let (reason, words) = text
-            .split_once('\n')
-            .map_or((text, None), |(reason, words)| {
-                (reason, Some(words.to_owned()))
-            });
-        let mut intent = Intent::new(&candidate, "review", Some(recipient), reason.to_owned());
-        intent.reviewer = Some((worker.clone(), binding.clone()));
-        intent.stamp = note.body.get("review").cloned();
-        intent.words = words;
-        let trigger = row.proofs.request_place(seq).unwrap_or(visit);
-        let order = Order {
-            id: id.clone(),
-            trigger: trigger.seq,
-            trigger_origin: trigger.origin,
-            visit: visit.seq,
-            visit_origin: visit.origin,
-            intent,
-            revision: Revision(revision),
-            supersedes: None,
-            bind: false,
-            sent: true,
-            again: None,
-            by: None,
-        };
-        Ok(Some((order, (rejected, seq))))
     }
 
     /// Send such an order, or finish one that was cut. One whose note is out
@@ -422,26 +335,28 @@ impl Handling<'_> {
             if row.work.ended {
                 return Ok(Handled::Refused("the task is over".into()));
             }
-            let recovers = recovered.is_some_and(|(at, seq)| {
+            let recovers = recovered.is_some_and(|at| {
                 !has_review
                     && row.review_rejected().is_some_and(|current| current.is(&at))
                     && row
-                        .review
-                        .visit()
-                        .and_then(|v| row.proofs.request_for(&v))
-                        .is_some_and(|(note, ..)| note == seq)
+                        .routing
+                        .last_review
+                        .as_ref()
+                        .is_some_and(|previous| order.supersedes.as_ref() == Some(&previous.id))
             });
             if !(stands || recovers) || !row.reviews_now(order) {
                 let why = "the review request that it repeats stands no longer";
                 return Ok(Handled::Refused(why.into()));
             }
             if recovers {
-                let (worker, _) = i.reviewer.as_ref().context("missing reviewer")?;
+                let (worker, binding) = i.reviewer.as_ref().context("missing reviewer")?;
                 let previous = order
                     .supersedes
                     .as_ref()
                     .context("missing original request")?;
-                if let Some(why) = reviewer_busy(hub, worker, &format!("note-{previous}")).await? {
+                if let Some(why) =
+                    reviewer_busy(hub, worker, &format!("note-{previous}"), Some(binding)).await?
+                {
                     return Ok(Handled::Refused(why));
                 }
             }
@@ -480,7 +395,12 @@ impl Handling<'_> {
     }
 }
 
-async fn reviewer_busy(hub: &dyn Hub, worker: &Worker, note: &str) -> Result<Option<String>> {
+async fn reviewer_busy(
+    hub: &dyn Hub,
+    worker: &Worker,
+    note: &str,
+    binding: Option<&Binding>,
+) -> Result<Option<String>> {
     // Read the note before the turn so either read sees a turn that starts between them.
     let name = worker.seat().written();
     if crate::dispatch::step::note_open(hub, note).await? {
@@ -492,7 +412,22 @@ async fn reviewer_busy(hub: &dyn Hub, worker: &Worker, note: &str) -> Result<Opt
     if doc["cleared"] == true || doc.get("ended").is_some() {
         return Ok(Some("the task is over".into()));
     }
-    Ok(doc["turn"]["id"]
-        .as_str()
-        .map(|id| format!("a turn of {name} runs: {id}")))
+    if let Some(id) = doc["turn"]["id"].as_str() {
+        return Ok(Some(format!("a turn of {name} runs: {id}")));
+    }
+    if let Some(binding) = binding {
+        let mut snapshot = Snapshot::default();
+        snapshot.seat(doc)?;
+        if snapshot
+            .workers
+            .get(worker)
+            .and_then(|h| h.current.as_ref())
+            != Some(binding)
+        {
+            return Ok(Some(format!(
+                "the bridge does not show {name} in the binding that was asked"
+            )));
+        }
+    }
+    Ok(None)
 }

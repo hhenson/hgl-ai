@@ -1117,24 +1117,70 @@ async fn an_operator_can_repeat_a_cleared_review_after_the_lander_disagrees() {
     let busy = ask_again::step("reviewer-still-busy", |_| ());
     assert!(refusal(take(&busy).await).contains(&first.env.id));
     over(&p, &first).await;
+    let mut unjudged = re(&p, stands(44, MAIN, "missing"));
+    unjudged.body["lines"][0]["status"] = json!("missing");
+    give(&ctx, &unjudged).await;
 
     let wrong = ask_again::step("wrong-head", |b| b["item"]["head"] = json!(NEXT));
     assert!(refusal(take(&wrong).await).contains(HEAD));
+    let first_decision = decisions(&p, "review").pop().unwrap();
+    p.hub.remove(&first.place);
+    p.hub.remove(&first_decision.place);
     let ask = ask_again::step("fresh-review", |_| ());
     for _ in 0..2 {
         assert!(set_aside(take(&ask).await).is_empty());
     }
     let notes = asks(&p);
-    assert_eq!(notes.len(), 2);
-    assert_eq!(on(&notes[1]).1, Some(40));
-    assert_eq!(on(&notes[1]).2.as_deref(), Some(HEAD));
-    assert_eq!(notes[1].env.recipient(), first.env.recipient());
-    assert_eq!(notes[1].body["review"], first.body["review"]);
+    assert_eq!(notes.len(), 1);
+    assert_eq!(on(&notes[0]).1, Some(40));
+    assert_eq!(on(&notes[0]).2.as_deref(), Some(HEAD));
+    assert_eq!(notes[0].env.recipient(), first.env.recipient());
+    assert_eq!(notes[0].body["review"], first.body["review"]);
     let recorded = decisions(&p, "review").pop().unwrap();
     assert_eq!(recorded.body["override"], json!({"request":"fresh-review"}));
-    assert_eq!(recorded.body["note"]["id"], notes[1].env.id);
+    assert_eq!(recorded.body["note"]["id"], notes[0].env.id);
+    assert_eq!(recorded.body["supersedes"], first_decision.env.id);
     assert!(answering.findings().is_empty());
     keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_cut_recovery_refuses_a_reviewer_rebound_before_publication() {
+    use super::{ask_again, report::seated};
+    use crate::step::{CutNote, over, refusal};
+
+    let (p, _unit, ctx, answering) = queued(|_| ()).await;
+    let first = asks(&p).pop().unwrap();
+    seated(&p, &first).await;
+    over(&p, &first).await;
+    give(&ctx, &re(&p, stands(43, MAIN, "missing"))).await;
+
+    let once = HostFile::new("recovered-review");
+    once.set("step_tries = 1");
+    let d = Dispatch {
+        notes: Arc::new(CutNote(false)),
+        ..once.start(lands())
+    };
+    let ask = ask_again::step("fresh-review", |_| ());
+    let why = refusal(ask_again::take(&d, &ctx, &ask).await);
+    assert!(why.contains("no outcome after 1 tries"), "{why}");
+
+    let seat = first.env.recipient().unwrap().key().unwrap();
+    revise(
+        &p,
+        "bridge.host-b",
+        &format!("doc.bridge.seat.{seat}"),
+        |d| {
+            let mut binding = d["bindings"][0].clone();
+            binding["number"] = json!(2);
+            d["bindings"].as_array_mut().unwrap().push(binding);
+        },
+    )
+    .await;
+    let why = refusal(ask_again::take(&lands(), &ctx, &ask).await);
+    assert!(why.contains("in the binding that was asked"), "{why}");
+    assert_eq!(asks(&p).len(), 1);
+    assert!(answering.findings().is_empty());
 }
 
 #[tokio::test]
