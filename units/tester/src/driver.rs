@@ -110,6 +110,8 @@ impl std::fmt::Debug for FailureSource {
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
+    #[cfg(unix)]
+    pub(crate) reuse: Option<crate::lane::reuse::Store>,
     pub(crate) resources: BTreeMap<String, crate::exec::Resource>,
     pub release: bool,
     pub times: u32,

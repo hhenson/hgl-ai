@@ -551,6 +551,51 @@ If the tester cannot supply the directory, the step still runs. Both variables
 above stay unset. The step log gives the reason. The step's `resources` in the
 run record lists each resource with its key when taken or its reason when missing.
 
+## Reusing test output on one host
+
+On Linux and macOS, opt in by setting a step environment value to
+`$HGL_AI_REUSE_DIR` or `${HGL_AI_REUSE_DIR}` in `tests.toml`.
+
+```toml
+[[step]]
+name = "suite"
+run = "tests/check"
+env = { CACHE = "${HGL_AI_REUSE_DIR}" }
+```
+
+Both variables give the absolute path of a private, writable directory in
+this attempt's scratch. The step gets a fresh copy of the repository's
+eligible entries. Other steps get no access by default. This adds no cap
+grant and is independent of the read-only build resources above.
+
+Choose a key of 64 lowercase hexadecimal characters covering all inputs,
+including the toolchain and target. On a miss, populate a directory such as
+`.making-one` in the same directory and rename it to the key when complete.
+Use ordinary directories and regular files without links, at most 64
+directory levels including the key. Files keep owner execute permission.
+If two names coincide on the destination filesystem, Tester discards
+the whole copy of that key.
+Treat any miss as a cold start.
+
+Every opted-in packed run can read. Tester saves new keys from the final
+attempt of a passing step in a release run of a main artifact or release
+build, including a nightly run of that artifact. The build must have its
+own work, no omission, and equal head and base. Runs testing a different
+build, named runs, Ready and gates cannot publish. Edits to existing keys
+stay private. Tester copies new entries to staging and renames them under
+a lock. The first complete publication wins.
+
+The host keeps entries under `test-reuse` in the tester root, outside
+task and run cleanup. Set `reuse_seconds` in `[tester]` and restart to
+change the maximum age from seven days (604800 seconds). Zero disables
+reuse and saving. Each opted-in step sweeps abandoned staging directories
+and expired entries across repositories. Expired entries miss for new
+readers. Each step lists the repository and keys it holds through retries.
+Cleanup can remove an expired entry on the first sweep after its last
+reader finishes, even while other keys are in use. All steps in one
+process share one lock per store. After a crash the next sweep discards
+the abandoned lists.
+
 ## Retrying failed programs in a packed step
 
 A packed runner can set `env = { HGL_AI_RETRY_PROGRAMS = "1" }` on its

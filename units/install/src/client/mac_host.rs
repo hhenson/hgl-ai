@@ -55,6 +55,12 @@ pub(crate) fn build_check() -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn seat_check() -> Result<()> {
+    let host = Host::open()?;
+    ensure!(host.role == Role::Seat, "expected a Mac seat home");
+    build_home::seat_formatter(&host.system(), &host)
+}
+
 fn word(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
@@ -308,6 +314,7 @@ impl Plan {
                 &format!("{} {} {}", self.headroom_gib, self.v2_gib, self.v3_jobs),
             )
             .replace("@SERVICES@", &services.join(" "))
+            .replace("@RUST_SERIES@", env!("HGL_AI_RUST_SERIES"))
             .replace("@CHECKS@", &checks)
             .replace("@RETIRE@", &retirement)
             .replace("@PLAN@", plan)

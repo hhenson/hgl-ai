@@ -922,13 +922,13 @@ impl Host {
     /// bridge's launcher finds it.
     fn seat_path(&self) -> String {
         match self.role {
-            Role::Single => mac::single_path(&self.home),
+            Role::Seat | Role::Single => mac::seat_path(&self.home),
             _ => self.service_path(),
         }
     }
 
     /// Where the services of this home find their tools. On a person's own Mac these are
-    /// the workers: the bridge and its roles have [`mac::single_path`].
+    /// the workers: the bridge and its roles have [`mac::seat_path`].
     pub fn service_path(&self) -> String {
         if self.role.builds() {
             mac::service_path(&self.home)
@@ -1264,7 +1264,7 @@ impl Host {
         };
         let builds = self.role == Role::Build || self.role == Role::Single && workers;
         if builds {
-            mac::toolchain(self)?;
+            mac::toolchain(self, &["cargo", "rustc"])?;
             if let Some(given) = &s.contracts {
                 contracts = Some(mac::Contracts::check(self, given)?);
             }

@@ -5,6 +5,15 @@ use super::*;
 #[cfg(test)]
 pub(super) mod tests;
 
+#[derive(Clone)]
+pub(super) struct UnitPair {
+    pub(super) unit: String,
+    pub(super) platform: String,
+    pub(super) revision: u64,
+    #[cfg(any(test, feature = "integration"))]
+    pub(super) draft: Draft,
+}
+
 pub(super) struct Tip {
     pub(super) ask: LandAsk,
     pub(super) staged: Staged,
@@ -151,7 +160,7 @@ impl Tip {
         &self,
         gate: &TrainGate,
         read: impl AsyncFn(&[String]) -> Result<Vec<Option<String>>>,
-    ) -> Result<(Vec<GateUnit>, Vec<(u64, Draft)>)> {
+    ) -> Result<(Vec<GateUnit>, Vec<UnitPair>)> {
         let targets = gate.targets()?;
         let files: Vec<_> = targets
             .iter()
@@ -165,20 +174,22 @@ impl Tip {
                 revisions.push(text.map(|text| plan::recipe_rev(text.as_bytes())));
             }
         }
-        let mut ask = self.ask.clone();
         let tip = gate.tip();
         ensure!(
             gate.unit_train()
                 && self.staged.main == gate.members[0].staged.main
-                && ask.pr == tip.pr
-                && ask.head == tip.merge
+                && self.ask.pr == tip.pr
+                && self.ask.head == tip.merge
                 && self.staged.merge == tip.merge
                 && self.staged.tree == tip.tree
                 && targets.len() == revisions.len(),
             "unit gate differs from staged plan"
         );
-        ask.request = gate.request()?;
-        let after = gate.after();
+        #[cfg(any(test, feature = "integration"))]
+        let ask = LandAsk {
+            request: gate.request()?,
+            ..self.ask.clone()
+        };
         let mut planned = Vec::new();
         for (target, revision) in targets.iter().zip(revisions) {
             let revision =
@@ -190,17 +201,24 @@ impl Tip {
                 );
             }
             for platform in &target.platforms {
+                #[cfg(any(test, feature = "integration"))]
                 let draft = plan::builder_request(
                     &ask,
                     // The members can be of tasks in several lives.
-                    (after, None),
+                    (gate.after(), None),
                     &self.staged.main,
                     &target.unit,
                     platform,
                     "",
                     true,
                 )?;
-                planned.push((revision, draft));
+                planned.push(UnitPair {
+                    unit: target.unit.clone(),
+                    platform: platform.clone(),
+                    revision,
+                    #[cfg(any(test, feature = "integration"))]
+                    draft,
+                });
             }
         }
         Ok((targets, planned))

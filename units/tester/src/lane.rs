@@ -33,8 +33,14 @@ mod local;
 mod memory_disk;
 #[cfg(unix)]
 pub(crate) mod resource;
+#[cfg(unix)]
+pub(crate) mod reuse;
 pub(crate) mod scratch;
 use followed::{Followed, InForce};
+
+fn reuse_seconds() -> u64 {
+    7 * 24 * 3600
+}
 
 fn queue_stall_seconds() -> u32 {
     180
@@ -47,6 +53,8 @@ pub struct Settings {
     /// Alert when a queued test has free capacity but no step starts.
     #[serde(default = "queue_stall_seconds")]
     pub queue_stall_seconds: u32,
+    #[serde(default = "reuse_seconds")]
+    pub reuse_seconds: u64,
     /// The local builder's service root, set independently of any file offer.
     pub builder_root: Option<PathBuf>,
     #[serde(flatten)]
@@ -1475,6 +1483,13 @@ impl Lane {
         #[cfg(unix)]
         let opts = {
             let mut opts = opts;
+            opts.reuse = Some(reuse::Store::new(
+                &self.cfg.root,
+                self.cfg.reuse_seconds,
+                &recipe.repo,
+                r,
+                &b,
+            ));
             let tested = under_test.as_ref().unwrap_or(&b);
             let mut resources = Pieces {
                 once: true,
