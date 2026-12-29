@@ -135,7 +135,7 @@ it.
 - **A unit:** in `units/<unit>/`, `cargo fmt --check`,
   `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. The
   script also lints the integration tests, and runs none:
-  `cargo clippy --test 'integration*' --all-features --locked -- -D warnings`.
+  `cargo clippy --bins --test 'integration*' --all-features --locked -- -D warnings`.
   The normal pack builds without the integration feature, including release programs.
 - **The integration tier** runs only by explicit recipe selection (#5807).
   `sh ci/v3-gate.sh --integration [--hub] [NAME]` runs each selected unit's

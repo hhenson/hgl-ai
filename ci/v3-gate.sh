@@ -548,13 +548,14 @@ silent_tests() {
   rm "$scratch/silent-$key" || die "cannot remove the list of silent tests"
 }
 # The unit tier. A unit runs the lint of its other targets in recipe.toml. The integration
-# tests are linted here and not at night, where a lint would keep them from running
-# (hgl-ai#6719). Not with --all-targets: the feature leaves helpers of the unit tests unused.
+# tests, and the programs that they start, are linted here and not at night, where a lint
+# would keep the tests from running (hgl-ai#6719). Not with --all-targets: the feature leaves
+# helpers of the unit tests unused.
 tests() {
   if [ "$1" = kit ]; then
     run "$1" cargo clippy --all-targets --all-features --locked -- -D warnings
   elif [ -f "$1/integration.toml" ]; then
-    run "$1" cargo clippy --test 'integration*' --all-features --locked -- -D warnings
+    run "$1" cargo clippy --bins --test 'integration*' --all-features --locked -- -D warnings
   else
     run "$1" cargo check --all-targets --all-features --locked
   fi

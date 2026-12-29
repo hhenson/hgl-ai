@@ -22,7 +22,7 @@ case "$*" in
     esac
     exec "$REAL_CARGO" "$@" ;;
   *'--bin v3-recipe') exec "$REAL_CARGO" "$@" ;;
-  'clippy --test integration* --all-features --locked -- -D warnings')
+  'clippy --bins --test integration* --all-features --locked -- -D warnings')
     echo "${PWD##*/}: cargo $*" >>"$LOG"
     [ -z "${REAL_CHECKS:-}" ] || exec "$REAL_CARGO" "$@" ;;
   'test '*)
@@ -91,7 +91,7 @@ recipe=units/first/recipe.toml
 gate first
 diff - "$LOG" <<'EXPECTED'
 first
-first: cargo clippy --test integration* --all-features --locked -- -D warnings
+first: cargo clippy --bins --test integration* --all-features --locked -- -D warnings
 first: cargo test --locked
 EXPECTED
 # An identical manifest keeps its inode. A stale one must be replaced.
@@ -164,7 +164,7 @@ diff - "$LOG" <<'EXPECTED'
 first
 unique
 after
-first: cargo clippy --test integration* --all-features --locked -- -D warnings
+first: cargo clippy --bins --test integration* --all-features --locked -- -D warnings
 first: cargo test --locked
 EXPECTED
 # The integration tier runs the separate recipe and judges no change (#3362).
@@ -303,7 +303,7 @@ test ! -s "$LOG"
 gate --hub rules
 diff - "$LOG" <<'EXPECTED'
 rules
-rules: cargo clippy --test integration* --all-features --locked -- -D warnings
+rules: cargo clippy --bins --test integration* --all-features --locked -- -D warnings
 rules: cargo test --locked
 EXPECTED
 
@@ -756,6 +756,15 @@ commit
 (HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD^) REAL_CHECKS=1 REAL_TESTS=1
 export HGL_AI_STRUCTURE_BASE REAL_CHECKS REAL_TESTS
 gate) >"$work/out" 2>&1 || { cat "$work/out"; exit 1; }
+# A fault that only the feature shows, in the program that the tests start.
+mkdir -p units/first/src
+printf 'fn main() {}\n#[cfg(feature = "integration")]\ncompile_error!("broken program");\n' >units/first/src/main.rs
+commit
+(HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD^) REAL_CHECKS=1 REAL_TESTS=1
+export HGL_AI_STRUCTURE_BASE REAL_CHECKS REAL_TESTS
+reject 'error: broken program')
+echo 'fn main() {}' >units/first/src/main.rs
+commit
 sed 's/^    panic/    let unused = 1;\n&/' units/first/tests/integration_case.rs >"$work/case"
 cp "$work/case" units/first/tests/integration_case.rs
 commit
@@ -767,7 +776,7 @@ commit
 (HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD^) REAL_CHECKS=1 REAL_TESTS=1
 export HGL_AI_STRUCTURE_BASE REAL_CHECKS REAL_TESTS
 reject 'error: broken integration target')
-grep -F 'FAIL units/first: cargo clippy --test integration* --all-features --locked -- -D warnings' "$work/out"
+grep -F 'FAIL units/first: cargo clippy --bins --test integration* --all-features --locked -- -D warnings' "$work/out"
 git restore --source="$good" --staged --worktree .
 
 for bad in x 05 100000; do

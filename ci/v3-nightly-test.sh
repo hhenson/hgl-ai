@@ -20,6 +20,16 @@ status=$(tail -n 1 "$file")
 [ "$status" != wait ] || { echo ready >"$MEET"; exec cat "$MEET.never"; }
 exit "$status"
 STUB
+# Two locked packages, and a Cargo that only says what it is to fetch.
+mkdir -p units/a kit "$work/bin"
+touch units/a/Cargo.lock kit/Cargo.lock
+cat >"$work/bin/cargo" <<'STUB'
+#!/bin/sh
+echo "${*##*/src/}" >>"$FETCH_LOG"
+[ "${*##*/src/}" != "${NO_FETCH:-}" ]
+STUB
+chmod +x "$work/bin/cargo"
+export PATH="$work/bin:$PATH" FETCH_LOG="$work/fetched"
 git add -A
 git commit -qm fixture
 commit=$(git rev-parse HEAD)
@@ -44,7 +54,8 @@ passes
 night 0
 has 'v3 nightly: passed'
 has "commit:  $commit (main)"
-has 'minutes: 0, integration 0, hub 0, landing 0, pack 0'
+grep -Ex 'minutes: [0-9]+, integration [0-9]+, hub [0-9]+, landing [0-9]+, pack [0-9]+' "$work/dir/result"
+printf 'kit/Cargo.toml\nunits/a/Cargo.toml\n' | cmp - "$FETCH_LOG"
 for target in units/a units/b units/hub landing; do has "pass  $target"; done
 if grep Failures "$work/dir/result"; then exit 1; fi
 # One target directory for all steps, no debug information, and nothing of another build.
@@ -65,6 +76,9 @@ v3-gate: failed:
 v3-gate: failed:
   units/a: /path/v3-recipe a integration.toml
   units/a: test deep::red
+  units/a: tests.toml: other: exit status: 3
+  units/a: tests.toml: third: signal: 9 (SIGKILL)
+  units/a: test deep::red
 1
 SAID
 printf 'v3-gate: gates: landing\nv3-gate: failed:\n  integration/landing: test lands\n1\n' >"$GATE/--integration--hublanding"
@@ -75,6 +89,8 @@ has 'FAIL  units/a  (integration)'
 has 'pass  units/b'
 has 'FAIL  landing  (landing)'
 has 'integration: units/a: test deep::red'
+has 'integration: units/a: tests.toml: other: exit status: 3'
+has 'integration: units/a: tests.toml: third: signal: 9 (SIGKILL)'
 # `--tell` gives this result to the command. A run that wrote none is not told by an older one.
 export HGL_AI_NIGHTLY_TELL='cat >"$TOLD"' TOLD="$work/told"
 sh "$root/ci/v3-nightly.sh" --tell "$work/dir"
@@ -94,10 +110,37 @@ printf 'v3-gate: gates: units/a units/b\nv3-gate: units/a: ends\n0\n' >"$GATE/--
 printf 'v3-gate: gates: units/hub\nv3-gate: failed:\n  missing tool forgejo, which the v3 targets need\n1\n' >"$GATE/--integration--hub"
 printf 'cannot run rustc\n2\n' >"$GATE/--pack"
 night 1
-has 'FAIL  units/a  (integration not run)'
-has 'FAIL  units/hub  (hub not run)'
+has 'FAIL  units/a  (integration not run, pack not run)'
+has 'FAIL  units/hub  (hub not run, pack not run)'
 has 'hub: missing tool forgejo, which the v3 targets need'
 has 'pack: the gate named no target (status 2): cannot run rustc'
+
+# A pass counts for the targets that it names, and those must be all.
+passes
+printf 'v3-gate: gates: units/a units/b\nv3-gate: pass: units/a\n0\n' >"$GATE/--integration"
+night 1
+has 'FAIL  units/b  (integration not run)'
+# A target list with a gap: the packs passed, and no integration run named units/b.
+passes
+printf 'v3-gate: gates: units/a\nv3-gate: pass: units/a\n0\n' >"$GATE/--integration"
+night 1
+has 'pass  units/a'
+has 'FAIL  units/b  (integration not run)'
+# A result that cannot be worked out is no pass.
+passes
+cat >"$work/bin/awk" <<'STUB'
+#!/bin/sh
+case "$*" in *step=hub*) exit 2 ;; esac
+exec "$REAL_AWK" "$@"
+STUB
+chmod +x "$work/bin/awk"
+(REAL_AWK=$(PATH=${PATH#*:} command -v awk) && export REAL_AWK && night 1)
+rm "$work/bin/awk"
+has 'hub: its output could not be judged'
+# Packages that cannot be fetched are named, and the tests run.
+(NO_FETCH=units/a/Cargo.toml && export NO_FETCH && night 1)
+has 'fetch: units/a: cannot fetch its packages'
+has 'pass  units/a'
 
 # A stop, as systemd's time limit gives it, still leaves a result.
 passes
@@ -113,8 +156,8 @@ kill "$night"
 status=0
 wait "$night" || status=$?
 test "$status" -eq 1
-has 'pass  units/a'
-has 'FAIL  units/hub  (hub not run)'
+has 'FAIL  units/a  (pack not run)'
+has 'FAIL  units/hub  (hub not run, pack not run)'
 has 'the run was stopped'
 
 # No copy, no pass. A directory of something else is left alone.
@@ -126,4 +169,12 @@ status=0
 sh "$root/ci/v3-nightly.sh" "$work/other" >"$work/out" 2>&1 || status=$?
 test "$status" -eq 2
 test -d "$work/other/src"
+# Nor is one whose content cannot be listed taken for empty. Root can list it.
+chmod 300 "$work/other"
+status=0
+sh "$root/ci/v3-nightly.sh" "$work/other" >"$work/out" 2>&1 || status=$?
+chmod 700 "$work/other"
+test "$status" -eq 2
+test -d "$work/other/src"
+test ! -e "$work/other/.v3-nightly"
 echo "v3 nightly proof passed"

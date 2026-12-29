@@ -63,7 +63,8 @@ repo=${HGL_AI_NIGHTLY_REPO:-$(git -C "$(dirname "$0")" remote get-url origin)} |
 # The run removes what is in DIR, so only a directory that it made itself will do.
 if [ ! -f "$dir/.v3-nightly" ]; then
   mkdir -p "$dir" || usage "cannot make $dir"
-  [ -z "$(ls -A "$dir")" ] || usage "$dir holds something else"
+  held=$(ls -A "$dir") || usage "cannot read $dir"
+  [ -z "$held" ] || usage "$dir holds something else"
   : >"$dir/.v3-nightly" || usage "cannot write in $dir"
 fi
 exec 9>"$dir/.v3-nightly" || usage "cannot write in $dir"
@@ -74,6 +75,7 @@ start=$(date '+%Y-%m-%d %H:%M %z')
 commit='not known'
 tmp=$dir/tmp
 child=
+bad=0
 : >"$dir/result.new" || usage "cannot write in $dir"
 rm -rf "$dir/src" "$dir/target" "$tmp" "$dir/logs" "$dir/result" || usage "cannot clear $dir"
 mkdir "$dir/logs" "$tmp" || usage "cannot write in $dir"
@@ -82,11 +84,21 @@ mkdir "$dir/logs" "$tmp" || usage "cannot write in $dir"
 : >"$tmp/minutes"
 
 minutes() { echo $((($(date +%s) - $1 + 30) / 60)); }
-# `finish STATUS`: writes the result, whole or not at all, and ends.
+# `finish`: writes the result, whole or not at all, and ends. It has passed only if each step
+# said so and nothing else speaks against it.
 finish() {
   trap '' HUP INT TERM
+  # Each unit has a release test, and an integration run of one of the two kinds. A step that
+  # named no target, or did not start, leaves a gap here.
+  awk '$1 ~ /^units\// { unit[$1] = 1; ran[$1, $2 == "hub" ? "integration" : $2] = 1 }
+    END { for (u in unit) {
+      if (!((u, "integration") in ran)) print u, "integration", "not-run"
+      if (!((u, "pack") in ran)) print u, "pack", "not-run"
+    } }' "$tmp/targets" >"$tmp/gaps" && cat "$tmp/gaps" >>"$tmp/targets" || bad=1
   verdict=passed
-  [ "$1" = 0 ] || verdict=FAILED
+  if [ "$bad" = 1 ] || [ -s "$tmp/failures" ] || [ ! -s "$tmp/targets" ] || grep -qv ' pass$' "$tmp/targets"; then
+    verdict=FAILED
+  fi
   {
     echo "v3 nightly: $verdict"
     echo "commit:  $commit ($ref)"
@@ -110,7 +122,9 @@ finish() {
     exit 1
   }
   cat "$dir/result"
-  exit "$1"
+  # With the status: in a trap a bare `exit` gives the one from before it.
+  [ "$verdict" = passed ] || exit 1
+  exit 0
 }
 # The gate runs beside this shell, so that a stop is answered at once.
 stopped() {
@@ -118,14 +132,15 @@ stopped() {
   [ -z "$child" ] || { kill "$child" 2>/dev/null && wait "$child" 2>/dev/null; }
   [ -z "${step:-}" ] || judge "$step" 143
   echo "the run was stopped" >>"$tmp/failures"
-  finish 1
+  finish
 }
 trap stopped HUP INT TERM
 
 # `judge STEP STATUS`: each target's result, from the gate's own end. A test's output can hold
 # lines like the gate's, so nothing before the last `failed:` counts. A target has passed only
-# if the gate reached its end, and what failed there are targets, each by name.
+# if the gate reached its end, and named there all its targets as passed, or those that failed.
 judge() {
+  [ "$2" = 0 ] || bad=1
   LC_ALL=C awk -v step="$1" -v status="$2" -v targets="$tmp/targets" -v failures="$tmp/failures" '
     !gates && sub(/^v3-gate: gates: /, "") { gates = $0; next }
     /^v3-gate: failed:$/ { said = 1; n = 0; next }
@@ -135,7 +150,7 @@ judge() {
       count = split(gates, list, " ")
       if (list[1] == "nothing") count = 0
       for (i = 1; i <= count; i++) known[list[i]] = 1
-      whole = status == 0 ? said_last ~ /^v3-gate: pass:/ : status == 1 && n > 0
+      whole = status == 0 ? said_last == "v3-gate: pass: " gates : status == 1 && n > 0
       if (status == 0) n = 0
       for (i = 1; i <= n; i++) {
         goal = line[i]
@@ -144,16 +159,19 @@ judge() {
         if (goal in known) red[goal] = 1
         else whole = 0
         by[i] = goal
-        if (index(line[i], ": test ")) named[goal] = 1
       }
-      # Where tests are named, the command that ran them says nothing more.
+      # The command of a target that named its failed tests says nothing more. They follow it.
       for (i = 1; i <= n; i++)
-        if (!(by[i] in named) || index(line[i], ": test ")) print step ": " line[i] >>failures
+        if (index(line[i], ": test ") || line[i] ~ /signal/ || by[i + 1] != by[i] || !index(line[i + 1], ": test "))
+          print step ": " line[i] >>failures
       if (!count) print step ": the gate named no target (status " status "): " said_last >>failures
       else if (!whole) print step ": the gate did not judge every target (status " status ")" >>failures
       for (i = 1; i <= count; i++)
         print list[i], step, (list[i] in red ? "fail" : whole ? "pass" : "not-run") >>targets
-    }' "$dir/logs/$1"
+    }' "$dir/logs/$1" || {
+    bad=1
+    echo "$1: its output could not be judged" >>"$tmp/failures"
+  }
 }
 # `run STEP ARGUMENT...`: one run of the gate. It is not run again, whatever it says.
 run() {
@@ -175,7 +193,7 @@ if ! git clone --quiet --single-branch --branch "$ref" "$repo" "$dir/src" >"$dir
   ! commit=$(git -C "$dir/src" rev-parse --verify HEAD); then
   commit='not known'
   echo "clone: cannot copy the branch $ref" >>"$tmp/failures"
-  finish 1
+  finish
 fi
 echo "v3-nightly: $commit"
 
@@ -186,12 +204,19 @@ unset HGL_AI_BUILD_ID HGL_AI_BUILD_DIR HGL_AI_STRUCTURE_BASE HGL_AI_CI RUSTUP_TO
 # `landing` builds programs with the dev profile.
 export TMPDIR="$tmp" CARGO_TARGET_DIR="$dir/target" CARGO_BUILD_JOBS="$jobs" RUST_TEST_THREADS="$jobs" \
   CARGO_PROFILE_TEST_DEBUG=false CARGO_PROFILE_DEV_DEBUG=false CARGO_TERM_COLOR=never
+# The gate builds the units offline. What cannot be fetched is named, and the tests run.
+for lock in "$dir"/src/kit/Cargo.lock "$dir"/src/units/*/Cargo.lock "$dir"/src/integration/*/Cargo.lock; do
+  [ -f "$lock" ] || continue
+  cargo fetch --quiet --locked --manifest-path "${lock%lock}toml" >>"$dir/logs/fetch" 2>&1 </dev/null 9>&- &
+  child=$!
+  wait "$child" || {
+    lock=${lock#"$dir/src/"}
+    echo "fetch: ${lock%/*}: cannot fetch its packages" >>"$tmp/failures"
+  }
+  child=
+done
 run integration --integration
 run hub --integration --hub
 run landing --integration --hub landing
 run pack --pack
-
-if [ -s "$tmp/failures" ] || [ ! -s "$tmp/targets" ] || grep -qv ' pass$' "$tmp/targets"; then
-  finish 1
-fi
-finish 0
+finish
