@@ -57,7 +57,12 @@ impl Place {
 
     fn remember(&self, env: &Env, key: &str, o: &Offer) -> Result<()> {
         let path = Self::record_path(env, key, o)?;
-        if Self::read(env, key, o)?.is_none() {
+        if let Some(original) = Self::read(env, key, o)? {
+            ensure!(
+                original.branch == self.branch,
+                "follow target changed branch"
+            );
+        } else {
             let parent = path.parent().context("missing follow record directory")?;
             std::fs::create_dir_all(parent)?;
             let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
@@ -100,9 +105,6 @@ pub(crate) async fn check(env: &Env, request: &Value) -> Result<Value> {
         .as_ref()
         .or(current.as_ref())
         .context("missing task branch")?;
-    let same = original
-        .as_ref()
-        .is_none_or(|place| Some(place) == current.as_ref());
     let intact = current
         .as_ref()
         .is_some_and(|place| place.intact(original.as_ref()));
@@ -111,23 +113,16 @@ pub(crate) async fn check(env: &Env, request: &Value) -> Result<Value> {
         .as_ref()
         .map(|place| Checkout::paths(place.path.clone(), false))
         .transpose()?;
-    let _turn = paths
-        .as_ref()
-        .map(|(_, dir)| Checkout::lock(dir))
-        .transpose()?;
     let result = if let Some((src, dir)) = paths {
+        // A checkout returned directly by Tree may precede its first Roles
+        // state directory. The task claim still fences a concurrent follow.
+        let journal = dir.try_exists()?.then_some(dir.as_path());
+        let _turn = journal.map(Checkout::lock).transpose()?;
         let mut trees = Trees::new(src, Git::default());
         trees.git.under(stop.clone());
-        if same {
-            trees
-                .follow_check(Some(&dir), &branch.branch, &offer, intact)
-                .await?
-        } else {
-            let _work = crate::work::WorkLock::take(&dir, std::time::Duration::ZERO)?;
-            trees
-                .follow_check(None, &branch.branch, &offer, false)
-                .await?
-        }
+        trees
+            .follow_check(journal, &branch.branch, &offer, intact)
+            .await?
     } else {
         let clone = shared_clone(env, &offer.repo)?;
         let git = Git::default();

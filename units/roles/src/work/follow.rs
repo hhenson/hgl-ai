@@ -130,18 +130,41 @@ impl Trees {
         if tip == merge {
             return Ok(true);
         }
-        let walk = args(&["--no-replace-objects", "rev-list", tip, "--"]);
+        let found = self.walk_follow_history(tip, false, |id, _| id == merge)?;
+        if !found {
+            self.complete_follow_history()?;
+        }
+        Ok(found)
+    }
+
+    fn walk_follow_history(
+        &self,
+        tip: &str,
+        with_parents: bool,
+        matches: impl Fn(&str, std::str::SplitAsciiWhitespace<'_>) -> bool,
+    ) -> Result<bool> {
+        let mut walk = args(&["--no-replace-objects", "rev-list"]);
+        if with_parents {
+            walk.push("--parents".into());
+        }
+        walk.extend(args(&[tip, "--"]));
         let found = self.git.read(&self.checkout, walk, |history| {
             let mut line = String::new();
             let mut found = false;
             let mut first = true;
             while history.read_line(&mut line)? != 0 {
-                let id = line.trim_end();
+                let mut parents = line.split_ascii_whitespace();
+                let id = parents.next().unwrap_or_default();
                 if (first && id != tip) || valid_sha(id).is_err() {
                     return Err(std::io::Error::other("invalid follow history"));
                 }
+                if parents.clone().any(|id| valid_sha(id).is_err())
+                    || (!with_parents && parents.clone().next().is_some())
+                {
+                    return Err(std::io::Error::other("invalid follow parents"));
+                }
                 first = false;
-                found |= id == merge;
+                found |= matches(id, parents);
                 line.clear();
             }
             if first {
@@ -149,9 +172,6 @@ impl Trees {
             }
             Ok(found)
         })?;
-        if !found {
-            self.complete_follow_history()?;
-        }
         Ok(found)
     }
 
@@ -230,54 +250,24 @@ impl Trees {
         if head == o.head || (merge.is_none() && intact) {
             return Ok(not_pushed);
         }
-        let fetch = args(&[
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--no-auto-maintenance",
-            "--no-prune",
-            "--no-prune-tags",
-            "--no-recurse-submodules",
-            "--refmap=",
-            "origin",
-            &reference,
-        ]);
-        self.git.remote(src, fetch).await?;
-        if let Some(merge) = merge {
-            if self.contains_attempt(head, merge)? {
-                self.check_merge_parents(o, merge)?;
-                return Ok(json!({"outcome":"pushed","head":merge}));
-            }
-        } else {
+        self.fetch_objects(&[&reference]).await?;
+        // A replacement journal can prove a later exact push. Its absence
+        // from history still leaves an earlier, lost attempt to account for.
+        if let Some(merge) = merge
+            && self.contains_attempt(head, merge)?
+        {
+            self.check_merge_parents(o, merge)?;
+            return Ok(json!({"outcome":"pushed","head":merge}));
+        }
+        if !intact {
             self.check_missing_record(head, o)?;
         }
         Ok(not_pushed)
     }
 
     fn check_missing_record(&self, head: &str, o: &Offer) -> Result<()> {
-        let walk = args(&["rev-list", "--parents", head, "--"]);
-        let found = self.git.read(&self.checkout, walk, |history| {
-            let mut line = String::new();
-            let mut first = true;
-            let mut found = false;
-            while history.read_line(&mut line)? != 0 {
-                let mut ids = line.split_ascii_whitespace();
-                let id = ids.next();
-                if (first && id != Some(head)) || id.is_none_or(|id| valid_sha(id).is_err()) {
-                    return Err(std::io::Error::other("invalid follow history"));
-                }
-                first = false;
-                found |= ids.clone().eq([o.head.as_str(), o.main.as_str()]);
-                if ids.any(|id| valid_sha(id).is_err()) {
-                    return Err(std::io::Error::other("invalid follow parents"));
-                }
-                line.clear();
-            }
-            if first {
-                return Err(std::io::Error::other("empty follow history"));
-            }
-            Ok(found)
+        let found = self.walk_follow_history(head, true, |_, parents| {
+            parents.eq([o.head.as_str(), o.main.as_str()])
         })?;
         ensure!(
             !found,
