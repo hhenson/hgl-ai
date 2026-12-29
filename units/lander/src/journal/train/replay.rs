@@ -51,6 +51,7 @@ fn dispatch(single: bool) -> Result<Kept> {
             staged: staged.clone(),
             overlaps: vec![],
             targets: vec![target.clone()],
+            recipe_wait: None,
         });
         prefix.push(Reviewed {
             ask,

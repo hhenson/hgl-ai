@@ -44,6 +44,10 @@ pub(crate) struct Admission {
     /// For v4, the member's own gate followed by the other targets of a wide gate.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<GateUnit>,
+    /// Only a deferred root recipe edit has this. Count landed trains,
+    /// once in the same write that settles the push.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_wait: Option<u32>,
 }
 
 /// The admitted asks that remained open when the last train landed.
@@ -3370,6 +3374,13 @@ impl Journal {
             kept.queue.settle(&record.ask, true)?;
             if record.train.as_ref().is_some_and(|train| !train.stack) {
                 let open: BTreeSet<_> = kept.queue.asks().iter().map(|ask| &ask.request).collect();
+                for member in &mut kept.train {
+                    if open.contains(&member.request)
+                        && let Some(waited) = &mut member.recipe_wait
+                    {
+                        *waited = waited.saturating_add(1);
+                    }
+                }
                 let requests: BTreeSet<_> = kept
                     .train
                     .iter()
