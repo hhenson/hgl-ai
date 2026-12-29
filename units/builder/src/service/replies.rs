@@ -30,8 +30,8 @@ struct Pieces {
     kept: HashMap<Ask, (Time, watch::Sender<()>)>,
     /// Those that were taken, until the same end: their requests may be delivered again.
     taken: HashMap<Ask, Time>,
-    /// How many of these there are when the ended ones are next dropped.
-    sweep_at: usize,
+    /// Twice the number that remained after the last sweep.
+    doubled_survivors: usize,
 }
 
 impl Pieces {
@@ -39,9 +39,9 @@ impl Pieces {
         let Some((until, _)) = self.kept.remove(&ask) else {
             return;
         };
-        if self.taken.len() >= self.sweep_at {
+        if self.taken.len() >= self.doubled_survivors.max(floor) {
             self.taken.retain(|_, until| *until > now);
-            self.sweep_at = self.taken.len().saturating_mul(2).max(floor);
+            self.doubled_survivors = self.taken.len().saturating_mul(2);
         }
         self.taken.insert(ask, until);
     }
@@ -54,6 +54,8 @@ pub(crate) struct Replies {
     pieces: Arc<Mutex<Pieces>>,
     /// Counts the pieces that made room.
     pub(crate) freed: Arc<watch::Sender<u64>>,
+    #[cfg(all(unix, test))]
+    pub(crate) settled: Arc<watch::Sender<u64>>,
 }
 
 impl Replies {
@@ -67,6 +69,8 @@ impl Replies {
             shutdown: shutdown.boxed().shared(),
             pieces: Default::default(),
             freed: Default::default(),
+            #[cfg(all(unix, test))]
+            settled: Default::default(),
         }
     }
 
@@ -76,6 +80,19 @@ impl Replies {
         let pieces = self.pieces.lock().unwrap();
         let until = pieces.taken.get(&ask)?;
         (*until > hub.clock().now()).then(|| Reply::refused(GONE))
+    }
+
+    #[cfg(all(unix, test))]
+    pub(crate) fn tracked_taken(&self, sender: &str) -> Vec<String> {
+        let pieces = self.pieces.lock().unwrap();
+        let mut ids: Vec<_> = pieces
+            .taken
+            .keys()
+            .filter(|(who, _)| who == sender)
+            .map(|(_, id)| id.clone())
+            .collect();
+        ids.sort();
+        ids
     }
 
     /// Answer `request`. For a piece, nothing but the reply itself is awaited.
@@ -108,7 +125,7 @@ impl Replies {
             } else if reply.value.as_ref().is_some_and(|v| v["data"].is_string()) {
                 // Before it is sent: the hub may have a piece whose sending failed.
                 let ask = (sender.clone(), id.clone());
-                drop(self.free_later(hub, ask, until, request.reply_target()?));
+                self.free_later(hub, ask, until, request.reply_target()?);
             }
         }
         // The first answer stays. Another delivery may find the file removed, and a piece
@@ -116,24 +133,18 @@ impl Replies {
         hub.answer_if_empty(request, reply.body(id)).await
     }
 
-    fn free_later(
-        &self,
-        hub: &Bus,
-        ask: Ask,
-        until: Time,
-        target: ReplyTarget,
-    ) -> Option<tokio::task::JoinHandle<()>> {
+    fn free_later(&self, hub: &Bus, ask: Ask, until: Time, target: ReplyTarget) {
         let mut taken = {
             let kept = &mut self.pieces.lock().unwrap().kept;
             if kept.contains_key(&ask) {
-                return None;
+                return;
             }
             let (sender, taken) = watch::channel(());
             kept.insert(ask.clone(), (until, sender));
             taken
         };
         let (replies, hub) = (self.clone(), hub.clone());
-        Some(tokio::spawn(async move {
+        tokio::spawn(async move {
             let clock = hub.clock();
             let over = async {
                 clock.until(until).await;
@@ -152,10 +163,10 @@ impl Replies {
                 {
                     if !matches!(error, HubError::Unreachable { .. }) {
                         refusals += 1;
-                    }
-                    if refusals >= replies.waits.get().reply_refusals {
-                        tracing::warn!(%error, id = target.id(), "cannot free a piece on the hub");
-                        return;
+                        if refusals >= replies.waits.get().reply_refusals {
+                            tracing::warn!(%error, id = target.id(), "cannot free a piece on the hub");
+                            return;
+                        }
                     }
                     tracing::warn!(%error, id = target.id(), "cannot yet free a piece on the hub");
                     replies
@@ -169,97 +180,8 @@ impl Replies {
                 () = replies.shutdown.clone() => {}
                 () = free => {}
             }
-        }))
-    }
-}
-
-#[cfg(all(unix, test))]
-mod tests {
-    use super::*;
-    use crate::service::{Fault, Faulty, tests::Waits};
-    use chrono::Duration;
-    use futures::FutureExt;
-    use hgl_ai_kit::{Clock, Draft, clock::ScriptedClock, hub::memory::MemoryHub};
-    use serde_json::json;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[test]
-    fn taking_a_piece_sweeps_expired_entries_at_the_configured_floor() {
-        let mut pieces = Pieces::default();
-        let zero = ScriptedClock::at_epoch().now();
-        let ask = |id: &str| ("tester".to_owned(), id.to_owned());
-        for (id, at, expires) in [("a", 0, 1), ("b", 0, 10), ("c", 2, 10)] {
-            pieces.kept.insert(
-                ask(id),
-                (zero + Duration::seconds(expires), watch::channel(()).0),
-            );
-            pieces.take(ask(id), zero + Duration::seconds(at), 2);
-        }
-        assert!(!pieces.taken.contains_key(&ask("a")));
-        assert!(pieces.taken.contains_key(&ask("b")));
-        assert!(pieces.taken.contains_key(&ask("c")));
-        pieces.kept.insert(
-            ask("d"),
-            (zero + Duration::seconds(10), watch::channel(()).0),
-        );
-        pieces.take(ask("d"), zero + Duration::seconds(2), 2);
-        assert_eq!(pieces.sweep_at, 4);
-    }
-
-    #[tokio::test]
-    async fn freeing_a_taken_piece_counts_refusals_without_counting_outages() {
-        for (limit, attempts, freed) in [(2, 3, 0), (5, 4, 1)] {
-            let clock = ScriptedClock::at_epoch();
-            let (sender, mut armed) = tokio::sync::mpsc::unbounded_channel();
-            let memory = MemoryHub::new(Arc::new(Waits {
-                clock: clock.clone(),
-                armed: sender,
-            }));
-            memory.only("req.builder.artifact", &["operator"]);
-            let operator = memory.connect("operator");
-            let builder: Bus = Arc::new(memory.connect("builder"));
-            let until = clock.now() + Duration::minutes(1);
-            let mut request = Box::pin(operator.request(
-                Draft::new("req.builder.artifact", json!({})).id("piece"),
-                until,
-            ));
-            assert!(request.as_mut().now_or_never().is_none());
-            let request = memory.stored()[0].decode().unwrap();
-            builder
-                .answer(&request, Reply::value(json!({"data":"YQ=="})).body("piece"))
-                .await
-                .unwrap();
-
-            let calls = Arc::new(AtomicUsize::new(0));
-            let counter = calls.clone();
-            let faulty = Faulty::picked(&builder, move |call, id, _| {
-                assert_eq!((call, id), ("answer", "piece"));
-                match counter.fetch_add(1, Ordering::SeqCst) {
-                    0 => Fault::Away,
-                    1 | 2 => Fault::Invalid,
-                    _ => Fault::No,
-                }
-            });
-            let waits = crate::waits::Live::default();
-            waits.set(crate::waits::Waits {
-                reply_refusals: limit,
-                ..Default::default()
-            });
-            let replies = Replies::new(waits, std::future::pending());
-            let ask = ("operator".to_owned(), "piece".to_owned());
-            let cleanup = replies
-                .free_later(&faulty, ask.clone(), until, request.reply_target().unwrap())
-                .unwrap();
-            replies.pieces.lock().unwrap().take(ask, clock.now(), 1000);
-
-            let retry = Duration::seconds(15);
-            for _ in 1..attempts {
-                while armed.recv().await.unwrap() != retry {}
-                clock.advance(retry);
-            }
-            cleanup.await.unwrap();
-            assert_eq!(calls.load(Ordering::SeqCst), attempts);
-            assert_eq!(*replies.freed.borrow(), freed);
-        }
+            #[cfg(all(unix, test))]
+            replies.settled.send_modify(|n| *n += 1);
+        });
     }
 }

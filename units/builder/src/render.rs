@@ -446,7 +446,7 @@ const RESOURCE_COLUMNS: [(&str, bool); 9] = [
     ("STATUS", false),
 ];
 
-const WAITS_COLUMNS: [(&str, bool); 2] = [("WAIT", false), ("DURATION", false)];
+const WAITS_COLUMNS: [(&str, bool); 2] = [("WAIT", false), ("VALUE", false)];
 
 /// One group's summary row for the human-readable `build speed` table.
 #[derive(Debug, Clone, PartialEq)]
@@ -1927,7 +1927,7 @@ demo/tester/macos-aarch64      1  2m05s  2m05s  2m05s  -
         let want = "\
 waits on host-a (owner 1734540000000000000)
 ready_placement = false
-WAIT               DURATION
+WAIT               VALUE
 absent_for         45m
 alive_every        30s
 alive_for          2m
@@ -1968,7 +1968,7 @@ step_output        5s
         let want = "\
 waits on host-b (owner 7)
 refused: waits.kept_retry is not from 1s to 3600s
-WAIT           DURATION
+WAIT           VALUE
 artifact_copy  0s
 fetch_main     1h
 kept_retry     90s

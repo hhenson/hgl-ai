@@ -2568,7 +2568,7 @@ impl Worker {
     /// only the first piece of a build asks the hub (hgl-ai#6604). Once they are removed,
     /// the files say so.
     async fn pack(&self, h: &dyn Hub, id: &str) -> Result<Arc<Summary>> {
-        if let Some(pack) = self.packs.get(id) {
+        if let Some(pack) = self.packs.get(id, self.lane.cfg.waits.get().artifact_cache) {
             return Ok(pack);
         }
         if let Some(reason) = self.owner_away(h, id).await? {

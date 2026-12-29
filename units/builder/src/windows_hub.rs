@@ -274,7 +274,11 @@ impl Intake {
             if artifact && let Some(gone) = self.replies.taken(h.as_ref(), m) {
                 return Ok(gone);
             }
-            let row = match self.packs.get(id).filter(|_| artifact) {
+            let row = match self
+                .packs
+                .get(id, self.waits.get().artifact_cache)
+                .filter(|_| artifact)
+            {
                 Some(row) => row,
                 None => {
                     let doc = h.doc_get(&key).await?.context("unknown build")?;

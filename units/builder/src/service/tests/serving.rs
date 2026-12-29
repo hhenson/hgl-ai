@@ -1846,22 +1846,26 @@ async fn artifact_reads_and_replies_leave_the_builder_responsive() {
         .unwrap();
     site.worker.admit();
 
-    let inject_piece = |n| {
+    let hold_piece = |n| {
         let id = format!("piece-{n}");
-        let subject = format!("_INBOX.operator.{id}");
-        let (mut env, body) = Draft::new("req.builder.artifact", json!({"id":FIRST,"step":PATH}))
-            .id(id)
-            .stamp("operator", clock.as_ref());
-        env.until = Some(until);
-        env.reply = Some(subject.clone());
-        let request = Message {
-            env,
-            body,
-            place: hgl_ai_kit::Place::new("REQ", 0),
-        };
+        let mut pending = Box::pin(operator.request(
+            Draft::new("req.builder.artifact", json!({"id":FIRST,"step":PATH})).id(id.clone()),
+            until,
+        ));
+        // The current-thread executor has not polled Builder since this request was stored.
+        assert!(pending.as_mut().now_or_never().is_none());
+        let subject = site
+            .memory
+            .stored()
+            .into_iter()
+            .filter_map(|entry| entry.decode().ok())
+            .find(|m| m.env.id == id)
+            .unwrap()
+            .env
+            .reply
+            .unwrap();
         let gate = site.memory.gate(&format!("answer:{subject}"));
-        site.memory.inject(&request.env.kind, request.encode());
-        (subject, gate)
+        (subject, gate, pending)
     };
     let args = [FIRST.into()];
     let log = || async {
@@ -1884,13 +1888,13 @@ async fn artifact_reads_and_replies_leave_the_builder_responsive() {
         let _ = started.send(());
         let _ = futures::executor::block_on(read_finish);
     }));
-    let mut pieces = vec![inject_piece(0)];
+    let mut pieces = vec![hold_piece(0)];
     read_started.await.unwrap();
     log().await;
     finish.send(()).unwrap();
-    pieces.extend((1..16).map(inject_piece));
+    pieces.extend((1..16).map(hold_piece));
 
-    for (_, gate) in &pieces {
+    for (_, gate, _) in &pieces {
         gate.reached().await;
     }
     log().await;
@@ -1939,51 +1943,20 @@ async fn artifact_reads_and_replies_leave_the_builder_responsive() {
     assert!(
         pieces
             .iter()
-            .all(|(subject, _)| site.memory.take_reply(subject).is_none())
+            .all(|(subject, _, _)| site.memory.take_reply(subject).is_none())
     );
 
-    for (_, gate) in &pieces {
+    for (_, gate, _) in &pieces {
         gate.open();
     }
-    site.memory
-        .until(|memory| {
-            let replies = memory.replies();
-            pieces
-                .iter()
-                .all(|(subject, _)| replies.iter().any(|(to, _)| to == subject))
-        })
-        .await;
-    for (subject, _) in pieces {
-        let reply = site.memory.take_reply(&subject).unwrap();
+    for (_, _, pending) in pieces {
+        let Answer::Reply(reply) = pending.await.unwrap() else {
+            panic!("no artifact reply");
+        };
         assert_eq!(reply.body["state"], "done", "{}", reply.body);
         let data = reply.body["value"]["data"].as_str().unwrap();
         assert_eq!(STANDARD.decode(data).unwrap(), DATA);
     }
-    // Change the live cache limit, then use the same artifact read path with three builds.
-    let waits = &site.worker.lane.cfg.waits;
-    let config = site.root.path().join("host.toml");
-    fs::write(
-        &config,
-        "[builder.waits]\nartifact_cache=2\nreply_refusals=2\nreply_sweep_floor=2\n",
-    )
-    .unwrap();
-    waits.reread();
-    let good = waits.get();
-    assert_eq!(
-        (
-            good.artifact_cache,
-            good.reply_refusals,
-            good.reply_sweep_floor
-        ),
-        (2, 2, 2)
-    );
-    for name in ["artifact_cache", "reply_refusals", "reply_sweep_floor"] {
-        fs::write(&config, format!("[builder.waits]\n{name}=0\n")).unwrap();
-        waits.reread();
-        assert_eq!(waits.get(), good);
-        assert!(waits.shown().refused.unwrap().contains(name));
-    }
-
     let row = site.saved(FIRST).await;
     let b = THIRD;
     let c = "20261218-163500-4c2a22";
@@ -2015,6 +1988,31 @@ async fn artifact_reads_and_replies_leave_the_builder_responsive() {
     for id in [b, FIRST, c] {
         assert!(read(site.h.as_ref(), id).await.is_ok());
     }
+    // Reduce a populated cache while the remaining inventories are still hits.
+    let waits = &site.worker.lane.cfg.waits;
+    let config = site.root.path().join("host.toml");
+    fs::write(
+        &config,
+        "[builder.waits]\nartifact_cache=2\nreply_refusals=2\nreply_sweep_floor=2\n",
+    )
+    .unwrap();
+    waits.reread();
+    let good = waits.get();
+    assert_eq!(
+        (
+            good.artifact_cache,
+            good.reply_refusals,
+            good.reply_sweep_floor
+        ),
+        (2, 2, 2)
+    );
+    for name in ["artifact_cache", "reply_refusals", "reply_sweep_floor"] {
+        fs::write(&config, format!("[builder.waits]\n{name}=0\n")).unwrap();
+        waits.reread();
+        assert_eq!(waits.get(), good);
+        assert!(waits.shown().refused.unwrap().contains(name));
+    }
+
     let unreadable = Faulty::picked(&site.h, |call, name, _| {
         if call == "get" && name.starts_with(PREFIX) {
             Fault::Invalid
@@ -2033,6 +2031,136 @@ async fn artifact_reads_and_replies_leave_the_builder_responsive() {
 
     service.stop().await.unwrap();
     site.worker.drained().await;
+}
+
+async fn serve_artifact_fixture(site: &Site, hub: Bus) -> (Worker, hgl_ai_kit::Running) {
+    let worker = log_fixture(site.root.path(), site.h.as_ref(), b"line\n").await;
+    let examples = hosts::examples::Examples::new();
+    let contracts = Contracts::open(&examples.roots()).unwrap();
+    let service = Builder::service(hub)
+        .start(Builder::new(contracts, worker.clone()))
+        .await
+        .unwrap();
+    (worker, service)
+}
+
+async fn take_artifact_piece(h: &dyn Hub, id: &str, taken: Option<&str>, seconds: i64) {
+    let mut body = json!({"id":FIRST,"step":"artifacts/check/report"});
+    if let Some(taken) = taken {
+        body["taken"] = taken.into();
+    }
+    let until = h.clock().now() + chrono::Duration::seconds(seconds);
+    let answer = h
+        .request(Draft::new("req.builder.artifact", body).id(id), until)
+        .await
+        .unwrap();
+    let hgl_ai_kit::Answer::Reply(reply) = answer else {
+        panic!("no reply for {id}");
+    };
+    assert_eq!(reply.body["state"], "done", "{}", reply.body);
+    assert_eq!(
+        STANDARD
+            .decode(reply.body["value"]["data"].as_str().unwrap())
+            .unwrap(),
+        b"report"
+    );
+}
+
+#[tokio::test]
+async fn taking_artifacts_uses_the_current_sweep_floor() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let (worker, service) = serve_artifact_fixture(&site, site.h.clone()).await;
+    let operator = site.memory.connect("operator");
+    take_artifact_piece(&operator, "a", None, 1).await;
+    take_artifact_piece(&operator, "b", Some("a"), 10).await;
+    take_artifact_piece(&operator, "c", Some("b"), 20).await;
+    assert_eq!(worker.replies.tracked_taken("operator"), ["a", "b"]);
+    site.clock.advance(chrono::Duration::seconds(2));
+    worker.lane.cfg.waits.set(crate::waits::Waits {
+        reply_sweep_floor: 2,
+        ..Default::default()
+    });
+    take_artifact_piece(&operator, "d", Some("c"), 20).await;
+    assert_eq!(worker.replies.tracked_taken("operator"), ["b", "c"]);
+    take_artifact_piece(&operator, "e", Some("d"), 20).await;
+    site.clock.advance(chrono::Duration::seconds(9));
+    take_artifact_piece(&operator, "f", Some("e"), 20).await;
+    assert_eq!(
+        worker.replies.tracked_taken("operator"),
+        ["b", "c", "d", "e"]
+    );
+    worker.lane.cfg.waits.set(crate::waits::Waits {
+        reply_sweep_floor: 5,
+        ..Default::default()
+    });
+    take_artifact_piece(&operator, "g", Some("f"), 20).await;
+    assert_eq!(
+        worker.replies.tracked_taken("operator"),
+        ["b", "c", "d", "e", "f"]
+    );
+    take_artifact_piece(&operator, "h", Some("g"), 20).await;
+    assert_eq!(
+        worker.replies.tracked_taken("operator"),
+        ["c", "d", "e", "f", "g"]
+    );
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn taking_artifacts_counts_refusals_and_retries_outages() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for (limit, lower_live, attempts, freed) in
+        [(2, false, 3, 0), (5, false, 4, 1), (5, true, 4, 0)]
+    {
+        let mut site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let hub = Faulty::picked(&site.h, move |call, id, value| {
+            if call != "answer" || id != "retry-a" || value["state"] != "refused" {
+                return Fault::No;
+            }
+            match (lower_live, counter.fetch_add(1, Ordering::SeqCst)) {
+                (false, 0) | (true, 2) => Fault::Away,
+                (_, 0..=2) | (true, 3) => Fault::Invalid,
+                _ => Fault::No,
+            }
+        });
+        let (worker, service) = serve_artifact_fixture(&site, hub).await;
+        let set_limit = |reply_refusals| {
+            worker.lane.cfg.waits.set(crate::waits::Waits {
+                reply_refusals,
+                ..Default::default()
+            })
+        };
+        set_limit(limit);
+        let mut settled = worker.replies.settled.subscribe();
+        let operator = site.memory.connect("operator");
+        take_artifact_piece(&operator, "retry-a", None, 60).await;
+        take_artifact_piece(&operator, "retry-b", Some("retry-a"), 60).await;
+        let retry = chrono::Duration::seconds(15);
+        let armed = &mut site.armed;
+        let mut next_retry = async || {
+            while armed.recv().await.unwrap() != retry {}
+        };
+        for completed in 1..attempts {
+            tokio::select! {
+                () = next_retry() => {}
+                _ = settled.changed() => panic!("cleanup stopped after {completed} calls"),
+            }
+            if lower_live && completed == 2 {
+                set_limit(2);
+            }
+            site.clock.advance(retry);
+        }
+        tokio::select! {
+            () = next_retry() => panic!("cleanup scheduled a retry after {attempts} calls"),
+            result = settled.changed() => result.unwrap(),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), attempts);
+        assert_eq!(*worker.replies.freed.borrow(), freed);
+        service.stop().await.unwrap();
+    }
 }
 
 /// hgl-ai#3026

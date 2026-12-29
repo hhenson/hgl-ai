@@ -888,9 +888,9 @@ async fn an_accepted_build_stays_queued_while_its_owner_cannot_be_read() {
 }
 
 /// A scripted clock that tells how long each wait is, once it is armed.
-pub(super) struct Waits {
-    pub(super) clock: hgl_ai_kit::clock::ScriptedClock,
-    pub(super) armed: tokio::sync::mpsc::UnboundedSender<chrono::Duration>,
+struct Waits {
+    clock: hgl_ai_kit::clock::ScriptedClock,
+    armed: tokio::sync::mpsc::UnboundedSender<chrono::Duration>,
 }
 
 #[async_trait]

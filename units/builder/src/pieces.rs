@@ -57,8 +57,9 @@ impl<T> Default for Recent<T> {
 }
 
 impl<T> Recent<T> {
-    pub(crate) fn get(&self, id: &str) -> Option<Arc<T>> {
+    pub(crate) fn get(&self, id: &str, most: usize) -> Option<Arc<T>> {
         let mut builds = self.0.lock().unwrap();
+        builds.truncate(most);
         let at = builds.iter().position(|(build, _)| build == id)?;
         let found = builds.remove(at)?;
         let pack = found.1.clone();
@@ -132,10 +133,10 @@ fn the_builds_asked_for_last_are_kept() {
     for n in 1..most {
         recent.put(&n.to_string(), Arc::new(n), most);
     }
-    assert_eq!(recent.get("first").as_deref(), Some(&0));
+    assert_eq!(recent.get("first", most).as_deref(), Some(&0));
     recent.put("new", Arc::new(99), most);
-    assert_eq!(recent.get("first").as_deref(), Some(&0));
-    assert_eq!(recent.get("1"), None);
+    assert_eq!(recent.get("first", most).as_deref(), Some(&0));
+    assert_eq!(recent.get("1", most), None);
 }
 
 #[cfg(test)]
