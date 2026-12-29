@@ -740,11 +740,22 @@ starts the real service on JetStream with played peers and an in-process
 host helper. Linux also runs the privileged helper under mapped Podman
 users, with real user managers that see only the test's own units, and with
 scripted managers. On macOS the integration target `integration_launchd` needs a
-non-root login with a working `user/UID` launchd domain. It fails explicitly if the
-domain is unavailable. It uses private plists and fresh labels for a roll, a failed
+non-root login with a working `user/UID` launchd domain, outside any sandbox. It uses private plists and fresh labels for a roll, a failed
 start, a drain held open by the old worker, and an abandon that kills the rejected
 worker. It checks the replaced executable with `lsof` and unloads both labels on
 exit. Only the fixture names a user domain. The installed helper uses `system`.
+
+The sandbox of a builder step denies process information, and launchd then refuses
+`launchctl print` (hgl-ai#6425). In a single-user install it denies the start of
+`launchctl` itself. In both cases the target prints `NOT RUN integration_launchd` and
+ends with 0, so a green `v3-integration` on a Mac does not show that the rehearsal ran:
+only the line `PASSED integration_launchd` does. Any other failure to read the domain
+fails, also a denial outside a sandbox. For evidence, run it from a checkout in
+`units/deploy`, as an ordinary login of a Mac. There `NOT RUN` is a failure:
+
+```
+cargo test --locked --features integration --test integration_launchd -- --required
+```
 
 `tests.toml` leaves out `tests/helper.rs` and `tests/deploy_deadline.rs`. They
 need rootless Podman, which cannot start in the profile that the tester gives

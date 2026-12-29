@@ -2093,6 +2093,10 @@ struct ShardEntry<T> {
 /// `doc.usage.record-mleaf.<account>.<model>.<bbbb>` or `doc.usage.record-hleaf.<host>.<bbbb>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct TargetLeaf {
+    /// Overflow pages may be on the hub for this leaf, also where it now fits its document.
+    /// Written before the first page is, and kept from then on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    paged: bool,
     #[serde(default)]
     tasks: BTreeMap<String, ShardEntry<TaskContribution>>,
     #[serde(default)]
@@ -2106,7 +2110,8 @@ struct TargetLeaf {
 // over. A pointer over `base` can be published only while the leaf is still at `base`, so
 // once the leaf is at a later revision, a page of an earlier base is either in the pointer
 // of that revision or never needed again. That lets any writer reclaim what others left,
-// after a lost race or a crash too, without knowing who else is writing.
+// after a lost race or a crash too, without knowing who else is writing. `paged` tells it
+// where to look: without it, a leaf that has fitted its document so far has no page.
 const MAX_INLINE_LEAF_BYTES: usize = 900_000;
 const LEAF_PAGE_BYTES: usize = 128 * 1024;
 const LEAF_PAGE_PREFIX: &str = "doc.usage.record-leaf-page.";
@@ -2126,18 +2131,17 @@ fn leaf_page_scope(name: &str) -> String {
     format!("{:x}.", Sha256::digest(name))
 }
 
-/// The value to publish for `leaf` over revision `base` of the document `name` (0 where
-/// there is none), and the ids of the pages that it links.
+/// The value to publish for the leaf that `serialized` is, over revision `base` of the
+/// document `name` (0 where there is none), and the ids of the pages that it links.
 async fn encode_leaf(
     hub: &dyn Hub,
     name: &str,
     base: u64,
-    leaf: &TargetLeaf,
+    serialized: &str,
 ) -> Result<(Value, BTreeSet<String>)> {
     let mut pages = BTreeSet::new();
-    let serialized = serde_json::to_string(leaf)?;
     if serialized.len() <= MAX_INLINE_LEAF_BYTES {
-        return Ok((serde_json::from_str(&serialized)?, pages));
+        return Ok((serde_json::from_str(serialized)?, pages));
     }
 
     // Each JSON string may expand up to six times when embedded in a page.
@@ -2569,8 +2573,6 @@ async fn sync_leaf(
     payload: ShardPayload<'_>,
 ) -> Result<Result<LeafSync, String>> {
     let name = key.leaf_doc_name(leaf_id)?;
-    // Whether a try of this call made pages, also one that then lost its race.
-    let mut has_made_pages = false;
     loop {
         let held = load_leaf(hub, &name).await?;
         let base = held.rev();
@@ -2579,13 +2581,15 @@ async fn sync_leaf(
             mut leaf,
             pages: held_pages,
         } = held;
+        // One that overflowed before leaves were marked shows it by its pages.
+        leaf.paged |= !held_pages.is_empty();
         let held_rev = match &payload {
             ShardPayload::Task(_) => leaf.tasks.get(source_key).map(|held| held.rev),
             ShardPayload::Control(_) => leaf.control.get(source_key).map(|held| held.rev),
         };
         if held_rev.is_some_and(|rev| rev >= source_rev) {
             // Also a replay after a stop between the publication and its cleanup.
-            if has_made_pages || !held_pages.is_empty() {
+            if leaf.paged {
                 reclaim_pages(hub, &name, base, &held_pages).await;
             }
             let summary = match leaf.summary(base) {
@@ -2621,10 +2625,21 @@ async fn sync_leaf(
                 );
             }
         }
-        let (value, pages) = encode_leaf(hub, &name, base, &leaf).await?;
-        has_made_pages |= !pages.is_empty();
+        let serialized = serde_json::to_string(&leaf)?;
+        if serialized.len() > MAX_INLINE_LEAF_BYTES && !leaf.paged {
+            // Mark the leaf as it is held, and only then write pages: where this stops
+            // before their pointer, the next update of the leaf finds them.
+            let mut marked = match &doc {
+                Some(held) => held.value.clone(),
+                None => json!({}),
+            };
+            marked["paged"] = json!(true);
+            put_rev(hub, &name, doc.as_ref(), marked).await?;
+            continue;
+        }
+        let (value, pages) = encode_leaf(hub, &name, base, &serialized).await?;
         if let Some(rev) = put_rev(hub, &name, doc.as_ref(), value).await? {
-            if has_made_pages || !held_pages.is_empty() {
+            if leaf.paged {
                 reclaim_pages(hub, &name, rev, &pages).await;
             }
             let summary = match leaf.summary(rev) {
@@ -3335,22 +3350,9 @@ mod tests {
     async fn oversized_leaf_round_trips_and_keeps_its_revision_fence() {
         let (bus, _) = MemoryHub::scripted();
         let hub = bus.connect("usage");
-        let key = RecordKey::Host {
-            host: "host-a".into(),
-        };
+        let key = host_a();
         let name = key.leaf_doc_name("abcd").unwrap();
-        let contribution = TaskContribution {
-            cost: FigureSum {
-                input_tokens: 3,
-                output_tokens: 1,
-            },
-            done_rows: (1..=8_000).map(|issue| sample_done_row(issue, 1)).collect(),
-            folded: Folded {
-                place: 10,
-                id: "done".into(),
-            },
-            ..TaskContribution::default()
-        };
+        let contribution = large_contribution("done");
         assert!(serde_json::to_vec(&contribution).unwrap().len() > 1_114_112);
         let written = sync_leaf(
             &hub,
@@ -3564,6 +3566,39 @@ mod tests {
         assert_eq!(replayed.summary, written.summary);
         assert_eq!(replayed.leaf.tasks["demo#2"].value.as_ref(), Some(&second));
         assert_eq!(stored_pages(&hub).await, live);
+    }
+
+    /// Pages are left while the leaf's document holds the leaf itself: by a failed cleanup
+    /// after it shrank, and by a first overflow that stopped before its pointer.
+    #[tokio::test]
+    async fn pages_left_beside_a_leaf_that_fits_its_document_are_reclaimed() {
+        let (bus, _) = MemoryHub::scripted();
+        let hub = bus.connect("usage");
+        let name = host_a().leaf_doc_name("abcd").unwrap();
+        let large = large_contribution("done");
+        put_task(&hub, "demo#2", 1, &large).await.unwrap();
+        let first = stored_pages(&hub).await;
+        bus.cut(&leaf_page_name(first.first().unwrap()), 0);
+        let small = small_contribution(7);
+        put_task(&hub, "demo#2", 2, &small).await.unwrap();
+        assert!(load_leaf(&hub, &name).await.unwrap().pages.is_empty());
+        assert_eq!(stored_pages(&hub).await, first);
+        put_task(&hub, "demo#2", 2, &small).await.unwrap();
+        assert!(stored_pages(&hub).await.is_empty());
+
+        let (bus, _) = MemoryHub::scripted();
+        let hub = bus.connect("usage");
+        put_task(&hub, "demo#1", 1, &small).await.unwrap();
+        // The mark is written, and the pointer is not.
+        bus.cut(&name, 1);
+        assert!(put_task(&hub, "demo#2", 1, &large).await.is_err());
+        assert!(!stored_pages(&hub).await.is_empty());
+        let next = small_contribution(9);
+        put_task(&hub, "demo#1", 2, &next).await.unwrap();
+        assert!(stored_pages(&hub).await.is_empty());
+        let live = load_leaf(&hub, &name).await.unwrap().leaf;
+        assert_eq!(live.tasks.len(), 1);
+        assert_eq!(live.tasks["demo#1"].value.as_ref(), Some(&next));
     }
 
     #[tokio::test]

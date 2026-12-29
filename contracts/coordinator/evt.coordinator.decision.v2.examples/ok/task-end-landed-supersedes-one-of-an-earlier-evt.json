@@ -1,0 +1,26 @@
+{
+  "env": {
+    "id": "end-10-b27c05e6913fda48-74599fa14f19f843",
+    "kind": "evt.coordinator.decision",
+    "v": 2,
+    "time": "20261228T120100Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "pr": 40,
+      "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445"
+    }
+  },
+  "body": {
+    "trigger": 10,
+    "trigger_evt_created": "2026-12-28T10:00:00Z",
+    "candidates": [],
+    "state": "applied",
+    "to": null,
+    "rule": "task-end",
+    "action": "landed",
+    "reason": "Landed on demo main: #40 at 7c1e9a02. Closes #12.",
+    "supersedes": "end-50-4f1c2a9be07d5836-74599fa14f19f843"
+  }
+}
