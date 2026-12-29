@@ -746,7 +746,8 @@ worker. It checks the replaced executable with `lsof` and unloads both labels on
 exit. Only the fixture names a user domain. The installed helper uses `system`.
 
 The sandbox of a builder step denies process information, and launchd then refuses
-`launchctl print` (hgl-ai#6425). There the target prints `NOT RUN integration_launchd` and
+`launchctl print` (hgl-ai#6425). In a single-user install it denies the start of
+`launchctl` itself. In both cases the target prints `NOT RUN integration_launchd` and
 ends with 0, so a green `v3-integration` on a Mac does not show that the rehearsal ran:
 only the line `PASSED integration_launchd` does. Any other failure to read the domain
 fails, also a denial outside a sandbox. For evidence, run it from a checkout in

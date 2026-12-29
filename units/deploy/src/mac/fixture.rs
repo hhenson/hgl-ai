@@ -10,9 +10,20 @@ pub(super) enum Access {
     Withheld,
 }
 
-/// Read the answer to `launchctl print DOMAIN`. Only a denial inside a sandbox is a missing
-/// prerequisite. Every other failure is an error, also a denial without a sandbox.
-pub(super) fn access(domain: &str, confined: bool, probe: &Output) -> Result<Access> {
+/// Read the answer to `launchctl print DOMAIN`. Only a denial inside a sandbox, of the answer
+/// or of the start of launchctl (EPERM), is a missing prerequisite. Every other failure is an
+/// error, also a denial without a sandbox.
+pub(super) fn access(domain: &str, confined: bool, probe: Result<Output>) -> Result<Access> {
+    let probe = match probe {
+        Ok(probe) => probe,
+        Err(error) => {
+            let cause = error.downcast_ref::<std::io::Error>();
+            if confined && cause.and_then(|e| e.raw_os_error()) == Some(libc::EPERM) {
+                return Ok(Access::Withheld);
+            }
+            return Err(error.context(format!("cannot ask launchd for {domain}")));
+        }
+    };
     if probe.ok() {
         return Ok(Access::Usable);
     }

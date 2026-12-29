@@ -235,8 +235,8 @@ pub fn rolls() -> Result<Outcome> {
     let (uid, effective) = unsafe { (libc::getuid(), libc::geteuid()) };
     ensure!(uid != 0 && uid == effective, "run as an ordinary login");
     let domain = domain_of(uid);
-    let probe = Mac(Instant::now()).run(CTL, &["print", &domain], REQUEST)?;
-    if fixture::access(&domain, confined()?, &probe)? == fixture::Access::Withheld {
+    let probe = Mac(Instant::now()).run(CTL, &["print", &domain], REQUEST);
+    if fixture::access(&domain, confined()?, probe)? == fixture::Access::Withheld {
         return Ok(Outcome::NotRun(domain));
     }
     lifecycle(uid)?;
