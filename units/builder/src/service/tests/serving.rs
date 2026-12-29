@@ -312,6 +312,15 @@ async fn a_handover_ends_while_a_build_waits_for_a_queued_fresh_build() {
 
 #[tokio::test(start_paused = true)]
 async fn repeated_ready_retains_an_independent_pass_and_runs_the_timed_out_step() {
+    fn step<'a>(row: &'a Value, name: &str) -> &'a Value {
+        row["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["name"] == name)
+            .unwrap_or_else(|| panic!("missing step {name}: {row}"))
+    }
+
     let site = Site::new(
         "[[step]]
 name='lint'
@@ -337,8 +346,8 @@ needs=['step:compile']
     });
     site.submit(FIRST).await;
     let first = site.ended(FIRST).await;
-    assert_eq!(first["steps"][0]["status"], "pass", "{first}");
-    assert_eq!(first["steps"][2]["limit"], "time", "{first}");
+    assert_eq!(step(&first, "lint")["status"], "pass", "{first}");
+    assert_eq!(step(&first, "check")["limit"], "time", "{first}");
     site.worker.drained().await;
 
     site.run(|_, step, _, _| {
@@ -348,11 +357,12 @@ needs=['step:compile']
     site.submit(SECOND).await;
     let second = site.ended(SECOND).await;
     assert_eq!(second["status"], "pass", "{second}");
-    assert_eq!(second["steps"][0]["reason"], format!("passed in {FIRST}"));
-    assert_eq!(second["steps"][1]["status"], "pass", "{second}");
-    assert!(second["steps"][1]["reason"].is_null(), "{second}");
-    assert_eq!(second["steps"][2]["status"], "pass", "{second}");
-    assert!(second["steps"][2]["reason"].is_null(), "{second}");
+    assert_eq!(step(&second, "lint")["reason"], format!("passed in {FIRST}"));
+    for name in ["compile", "check"] {
+        let rerun = step(&second, name);
+        assert_eq!(rerun["status"], "pass", "{second}");
+        assert!(rerun["reason"].is_null(), "{second}");
+    }
     site.worker.drained().await;
 }
 
