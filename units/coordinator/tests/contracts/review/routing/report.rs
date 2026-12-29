@@ -75,11 +75,7 @@ pub(super) async fn check_follow_up(p: &Player, ctx: &Ctx, first_line: &str) {
     let original = &notes[0];
     assert!(original.body["text"].as_str().unwrap().contains(first_line));
 
-    for (id, seconds, count) in [
-        ("before", 86_399, 1),
-        ("due", 1, 2),
-        ("later", 86_400, 2),
-    ] {
+    for (id, seconds, count) in [("before", 86_399, 1), ("due", 1, 2), ("later", 86_400, 2)] {
         p.clock.advance(chrono::Duration::seconds(seconds));
         let tick = follow_up_tick(p, id);
         for _ in 0..2 {
