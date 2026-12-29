@@ -282,13 +282,27 @@ async fn a_review_counts_only_after_the_lander_saw_the_visit() -> Result<()> {
         past_errors(&fleet, &hub, &idle, &lander, landed).await;
         running.stop().await?;
     }
-    // The review was there first, so no one can say which visit it saw.
+    // A cutoff can come from the lander's first observation, with no
+    // intervening push. A refusal alone does not prove the branch moved.
     let (fleet, hub, idle) = unseen().await?;
     let facts = fleet.facts().await?;
     fleet.publish(&facts).await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
     fleet.ask("coordinator", fleet.landing()).await?;
     past_errors(&fleet, &hub, &idle, &lander, lacks_review).await;
+    let visits = fleet.hub("lander").doc_get(VISITS).await?.unwrap();
+    let visit = &visits.value["seen"]["34"];
+    assert_eq!(visit["first"], true);
+    let after = visit["after"].as_u64().unwrap();
+    let receipt = super::stated(&hub, "evt.roles.receipt").pop().unwrap();
+    assert!(receipt.place.seq <= after);
+    let status = super::stated(&hub, STATUS).pop().unwrap();
+    assert!(
+        row(&status, 2)
+            .1
+            .contains(&format!("which counts after EVT {after}")),
+        "{status:?}"
+    );
     fleet.publish(&[reviewed_again(&facts)]).await?;
     past_errors(&fleet, &hub, &idle, &lander, landed).await;
     running.stop().await?;

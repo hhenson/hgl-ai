@@ -137,7 +137,10 @@ main = "disjoint"
     // before the same-head receipt arrives.
     let events = [writer(), review(41, false, BASE)];
     let before = Checked::check(
-        Target { main: BASE, ..target() },
+        Target {
+            main: BASE,
+            ..target()
+        },
         &[],
         &events,
         |s| s == BASE,
@@ -151,7 +154,10 @@ main = "disjoint"
     let judged = judge(Ok(&doc), &after.change, &after.receipts);
     let mut standing = crate::standing::Standing::default();
     standing.take(1, Ok(()));
-    standing.take(2, after.require_review(Ok(&doc), judged, &Limits::default()));
+    standing.take(
+        2,
+        after.require_review(Ok(&doc), judged, &Limits::default()),
+    );
     let ask = crate::queue::LandAsk {
         repo: "demo".into(),
         pr: 40,
