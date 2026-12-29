@@ -853,23 +853,33 @@ async fn a_fresh_run_of_a_task_that_was_given_out_again_starts() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_fresh_run_and_its_retry_can_be_retried_after_losing_the_owner() {
-    for retry in [false, true] {
+async fn losing_the_owner_after_a_fresh_override_keeps_either_retry_path_open() {
+    for (from_original, retries) in [(false, 0), (false, 1), (true, 1), (true, 2)] {
         let mut two = Two::new();
         let (a, peer) = two.tester("host-a", linux(), &[("host-b", mac())]);
         let (b, owner) = two.tester("host-b", mac(), &[("host-a", linux())]);
         let (id, successor) = fresh(&two, &owner, &b).await;
-        let lost = if retry {
-            end_without_result(&b, &successor).await;
-            let (m, next) = again(&two, &successor, "retry-fresh");
+        let mut lost = successor.clone();
+        for attempt in 0..retries {
+            end_without_result(&b, &lost).await;
+            let source = if from_original && attempt == 0 {
+                &id
+            } else {
+                &lost
+            };
+            let (m, next) = again(&two, source, &format!("retry-{attempt}"));
             accepts(&owner, &b, &m).await;
-            next
-        } else {
-            successor.clone()
-        };
+            let retry = get(b.as_ref(), &next).await.unwrap().value;
+            assert_eq!(retry["retry_of"], source.as_str());
+            lost = next;
+        }
         let saved = lose_owner(&two, &peer, &a, &lost).await;
         assert!(saved["ready_rebuild"].is_null());
-        assert_eq!(saved["replaces"], id);
+        if from_original {
+            assert!(saved["replaces"].is_null());
+        } else {
+            assert_eq!(saved["replaces"], id);
+        }
         assert_eq!(saved["opening"], 2);
         assert_eq!(verdicts(&two), 2);
 
@@ -881,7 +891,7 @@ async fn a_fresh_run_and_its_retry_can_be_retried_after_losing_the_owner() {
         let result = get(b.as_ref(), &next).await.unwrap().value;
         assert_eq!(result["status"], "pass");
         assert_eq!(result["retry_of"], lost);
-        assert_eq!(result["replaces"], id);
+        assert_eq!(result["replaces"], saved["replaces"]);
         for k in ["asked", "build"] {
             assert_eq!(result[k], original[k]);
         }
