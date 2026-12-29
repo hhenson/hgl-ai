@@ -5,7 +5,7 @@
     "turn_id": "20261221T090000Z-host-b-impl-demo-41-1-2",
     "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 41},
     "role": "implementor",
-    "binding": {"host": "host-b", "number": 1, "runtime": "claude", "family": "claude", "model": "vendor/model-2", "account": "worker-b"},
+    "binding": {"host": "host-b", "number": 1, "session": "vendor/model-2-[impl-demo#41]", "runtime": "claude", "family": "claude", "model": "vendor/model-2", "account": "worker-b"},
     "target": {"kind": "tree", "repo": "demo", "issue": 41},
     "notes": [{
       "seq": 120041,
@@ -13,7 +13,7 @@
       "note": {
         "env": {
           "id": "test-release-41", "kind": "note.test", "v": 1,
-          "time": "20261221T085900Z", "sender": "tester",
+          "time": "20261221T085900Z", "sender": "tester.test-b",
           "about": {"repo": "demo", "issue": 41, "ask": "ask-release-41", "head": "4141414141414141414141414141414141414141"},
           "to_parts": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 41}
         },
