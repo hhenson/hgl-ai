@@ -14,6 +14,7 @@ struct Pair {
     build: Value,
     run: Value,
     more: Vec<(&'static str, Value)>,
+    earlier: Vec<Value>,
     /// How many of the two events were stated.
     said: usize,
 }
@@ -78,6 +79,7 @@ impl Pair {
             build,
             run,
             more: Vec::new(),
+            earlier: Vec::new(),
             said: 2,
         }
     }
@@ -176,6 +178,12 @@ impl Scene {
     }
 
     async fn prove(&self) -> Result<Proof> {
+        let (hub, clock) = MemoryHub::scripted();
+        clock.advance(self.elapsed);
+        self.prove_on(&hub).await
+    }
+
+    async fn prove_on(&self, hub: &MemoryHub) -> Result<Proof> {
         let units: Vec<_> = self
             .gate
             .members
@@ -183,8 +191,6 @@ impl Scene {
             .map(|m| &*m.targets[0].unit)
             .collect();
         let (tip, _) = Self::tip(&units)?;
-        let (hub, clock) = MemoryHub::scripted();
-        clock.advance(self.elapsed);
         let mut events = Vec::new();
         for pair in &self.pairs {
             let own = [
@@ -196,7 +202,11 @@ impl Scene {
                 let key = format!("doc.{owner}.{kind}.{}", doc["id"].as_str().unwrap());
                 hub.connect(owner).doc_create(&key, doc.clone()).await?;
             }
-            for event in [&pair.built, &pair.verdict].into_iter().take(pair.said) {
+            for event in pair
+                .earlier
+                .iter()
+                .chain([&pair.built, &pair.verdict].into_iter().take(pair.said))
+            {
                 let place = Place::new("EVT", 101 + events.len() as u64);
                 let event = Message::decode(&serde_json::to_vec(event)?, place);
                 events.push(event.map_err(anyhow::Error::msg)?);
@@ -262,9 +272,179 @@ async fn two_units_on_one_platform_and_one_on_two_are_each_proved_in_order() -> 
         ];
         assert_eq!(keys, expected);
     }
+    let (first, rest) = scene.pairs.split_at_mut(1);
+    std::mem::swap(&mut first[0].verdict, &mut rest[0].verdict);
+    scene.waits().await;
+    let (first, rest) = scene.pairs.split_at_mut(1);
+    std::mem::swap(&mut first[0].verdict, &mut rest[0].verdict);
     // One pair is missing, and nothing says why.
     scene.pairs.pop();
     assert_eq!(scene.waits().await.why, None);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_latest_refusal_follows_events_and_a_valid_pass_still_counts() -> Result<()> {
+    let mut scene = Scene::new().await?;
+    let (mut tip, _) = Scene::tip(&["bravo", "alpha"])?;
+    tip.ask.request = scene.gate.request()?;
+    let (revision, first) = scene.planned[1].clone();
+    let mut second = plan::builder_request(
+        &tip.ask,
+        (scene.gate.after(), None),
+        &tip.staged.main,
+        "alpha",
+        "linux-x86_64",
+        first.body["id"].as_str().unwrap(),
+        true,
+    )?;
+    let suffix = &second.body["id"].as_str().unwrap()[16..];
+    second.body["id"] = json!(format!("19691231-235959-{suffix}"));
+    assert!(second.body["id"].as_str() < first.body["id"].as_str());
+    for draft in [&first, &second] {
+        scene.jobs.insert(draft.id.clone().unwrap(), job(draft));
+    }
+    assert_ne!(first.id, second.id);
+    let tree = &scene.gate.tip().tree;
+    let mut older = Pair::of(tree, revision, &first);
+    drop_key(&mut older.built["body"], "recipe_rev");
+    let mut newer = Pair::of(tree, revision, &second);
+    newer.build["checkout_sha"] = newer.build["head"].clone();
+    scene.pairs.splice(1..2, [older, newer]);
+    // Another platform's newest statement also fails, but its earlier pass still counts.
+    let mac = &mut scene.pairs[3];
+    mac.earlier.push(mac.built.clone());
+    mac.built["env"]["id"] = json!("macos-without-recipe");
+    drop_key(&mut mac.built["body"], "recipe_rev");
+    let refused = |job: &Draft, reason: &str| {
+        let id = job.body["id"].as_str().unwrap();
+        format!("alpha linux-x86_64: the pass {id} does not prove this gate: {reason}")
+    };
+    let waits = scene.waits().await;
+    assert!(!waits.running && waits.failures.is_empty() && waits.requests.is_empty());
+    assert_eq!(
+        waits.why,
+        Some(refused(&second, "event differs from record"))
+    );
+    scene.pairs.swap(1, 2);
+    assert_eq!(
+        scene.waits().await.why,
+        Some(refused(&first, "its build names no recipe"))
+    );
+    // The same build now has an older, different refusal. Its latest one stays.
+    let mut earlier = scene.pairs[2].built.clone();
+    earlier["env"]["id"] = json!("earlier-statement");
+    earlier["body"]["recipe_rev"] = scene.pairs[2].build["recipe_rev"].clone();
+    scene.pairs[2].earlier.push(earlier);
+    assert_eq!(
+        scene.waits().await.why,
+        Some(refused(&first, "its build names no recipe"))
+    );
+    // A fresh valid statement of the second build proves the pair.
+    scene.pairs[1]
+        .build
+        .as_object_mut()
+        .unwrap()
+        .remove("checkout_sha");
+    scene.passes().await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_pair_reads_its_build_once() -> Result<()> {
+    for owned in [None, Some(true), Some(false)] {
+        let mut scene = Scene::new().await?.unanswered(&[])?;
+        if let Some(owned) = owned {
+            let (revision, draft) = &scene.planned[1];
+            let mut pair = Pair::of(&scene.gate.tip().tree, *revision, draft);
+            pair.said = 0;
+            if !owned {
+                pair.build["asked"]["request"]["env"]["id"] = json!("another-request");
+            }
+            scene.pairs.push(pair);
+        }
+        let (hub, _) = MemoryHub::scripted();
+        let gates: Vec<_> = scene
+            .planned
+            .iter()
+            .map(|(_, draft)| {
+                let id = draft.body["id"].as_str().unwrap();
+                let point = format!("get:doc.builder.build.{id}");
+                (hub.gate(&point), hub.gate(&point))
+            })
+            .collect();
+        let proof = scene.prove_on(&hub);
+        tokio::pin!(proof);
+        for (first, _) in &gates {
+            assert!(futures::poll!(proof.as_mut()).is_pending());
+            assert!(futures::poll!(std::pin::pin!(first.reached())).is_ready());
+            first.open();
+        }
+        let std::task::Poll::Ready(proof) = futures::poll!(proof.as_mut()) else {
+            panic!("proof tried another build document read");
+        };
+        let Proof::Waiting(waits) = proof? else {
+            panic!("a pair without events passed");
+        };
+        assert_eq!(waits.requests.len(), 3);
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_collision_drains_the_owning_job_and_its_release_run() -> Result<()> {
+    let gate = whole(2)?;
+    let (mut ask, _) = crate::plan::tests::staged_ask()?;
+    ask.request = gate.request()?;
+    ask.head = gate.tip().merge.clone();
+    ask.pr = gate.tip().pr;
+    let draft = plan::builder_request(
+        &ask,
+        (gate.after(), None),
+        &gate.members[0].staged.main,
+        plan::REPOSITORY,
+        "linux-x86_64",
+        "",
+        true,
+    )?;
+    let owner = draft.id.as_ref().unwrap();
+    let last = if owner.ends_with('0') { '1' } else { '0' };
+    let loser = format!("{}{last}", &owner[..owner.len() - 1]);
+    let mut saved = job(&draft);
+    saved.unit = None;
+    let mut other = saved.clone();
+    other.platform = "macos-arm64".into();
+    let jobs = TrainJobs::from([(owner.clone(), saved), (loser, other)]);
+    let mut pair = Pair::of(&gate.tip().tree, 7, &draft);
+    let (hub, _) = MemoryHub::scripted();
+    let builder = hub.connect("builder");
+    let lander = hub.connect("lander");
+    let work = cancel::Work::default();
+    let answers = plan::Asked::new();
+    let build = format!("doc.builder.build.{}", pair.build["id"].as_str().unwrap());
+    pair.build["status"] = json!("running");
+    let rev = builder.doc_create(&build, pair.build.clone()).await?;
+    assert!(
+        work.train_ended(&lander, "demo", &gate, &jobs, &answers, None)
+            .await?
+            .is_none()
+    );
+
+    pair.build["status"] = json!("pass");
+    builder.doc_update(&build, pair.build, rev).await?;
+    assert!(
+        work.train_ended(&lander, "demo", &gate, &jobs, &answers, None)
+            .await?
+            .is_none()
+    );
+
+    let run = format!("doc.tester.run.{}", pair.run["id"].as_str().unwrap());
+    hub.connect("tester").doc_create(&run, pair.run).await?;
+    assert_eq!(
+        work.train_ended(&lander, "demo", &gate, &jobs, &answers, None)
+            .await?,
+        Some(BTreeSet::new())
+    );
     Ok(())
 }
 
@@ -458,8 +638,9 @@ async fn a_failed_pair_is_named_and_one_that_was_not_run_is_asked_for_again() ->
     scene.again = chrono::Duration::days(100_000);
     let waits = scene.waits().await;
     assert!(waits.requests.is_empty());
-    let why = "alpha linux-x86_64: not run: no builder for this platform";
-    assert_eq!(waits.why.as_deref(), Some(why));
+    let id = scene.pairs[1].built["body"]["id"].as_str().unwrap();
+    let why = format!("alpha linux-x86_64: not run: no builder for this platform ({id})");
+    assert_eq!(waits.why, Some(why));
     // The second try proves the pair.
     let first = std::mem::replace(
         &mut scene.pairs[1],
@@ -473,8 +654,9 @@ async fn a_failed_pair_is_named_and_one_that_was_not_run_is_asked_for_again() ->
     scene.pairs[1].built["body"]["not_run_cause"] = json!("invalid-request");
     let waits = scene.waits().await;
     assert!(waits.requests.is_empty() && waits.failures.is_empty());
-    let why = "alpha linux-x86_64: build not run: no builder for this platform";
-    assert_eq!(waits.why.as_deref(), Some(why));
+    let id = scene.pairs[1].built["body"]["id"].as_str().unwrap();
+    let why = format!("alpha linux-x86_64: build not run: no builder for this platform ({id})");
+    assert_eq!(waits.why, Some(why));
     assert!(waits.stuck);
     Ok(())
 }
@@ -552,6 +734,16 @@ async fn only_the_tests_of_the_gate_itself_are_asked_for_again() -> Result<()> {
     let mut scene = Scene::new().await?;
     own(&mut scene, "release");
     assert_eq!(scene.waits().await.requests.len(), 1);
+
+    let verdict = &mut scene.pairs[1].verdict["body"];
+    verdict["reason"] = json!("no tester");
+    verdict["not_run_cause"] = json!("invalid-request");
+    let id = verdict["id"].as_str().unwrap();
+    let why = format!("alpha linux-x86_64: tests not run: no tester ({id})");
+    let waits = scene.waits().await;
+    assert_eq!(waits.why, Some(why));
+    assert!(waits.stuck && waits.requests.is_empty());
+    drop_key(&mut scene.pairs[1].verdict["body"], "not_run_cause");
 
     // Its record says what it was, whatever the event is of.
     let asked = scene.pairs[1].run["asked"].clone();
@@ -793,6 +985,15 @@ async fn partial_or_misplaced_work_does_not_prove_a_pair() -> Result<()> {
         ("the plan of another target", |p| {
             let main = p.build["base_sha"].clone();
             p.builds("compared", main)
+        }),
+        ("unexpected build target", |p| {
+            p.build["asked"]["request"]["env"]["seat"] = Value::Null
+        }),
+        ("unexpected build target", |p| {
+            p.build["asked"]["request"]["env"]["seat_parts"] = Value::Null
+        }),
+        ("unexpected build target", |p| {
+            p.build["asked"]["request"]["env"]["about"]["ask"] = Value::Null
         }),
         ("asked for by another gate", |p| {
             p.build["asked"]["request"]["body"]["requester"] = json!("operator")
@@ -1119,8 +1320,11 @@ fn a_probe_without_units_proves_the_failed_platform_and_what_was_asked_for() -> 
     let search = json!({"good":0,"bad":4,"failure":failure,"siblings":[],"passed":{}});
     gate.search = Some(serde_json::from_value(search)?);
     let mut jobs = TrainJobs::new();
-    let of = |platform: &str| (plan::REPOSITORY.to_owned(), platform.to_owned());
-    assert_eq!(pairs(&gate, &jobs)?, [of("macos-arm64")]);
+    let of = |platform: &str| (plan::REPOSITORY.to_owned(), platform.to_owned(), 1);
+    assert_eq!(
+        planned_pairs(&gate, &jobs, &[], Some(1))?,
+        [of("macos-arm64")]
+    );
     for platform in ["macos-arm64", "linux-x86_64"] {
         let job = crate::journal::TrainJob {
             unit: None,
@@ -1131,7 +1335,7 @@ fn a_probe_without_units_proves_the_failed_platform_and_what_was_asked_for() -> 
         jobs.insert(format!("gate-{platform}"), job);
     }
     assert_eq!(
-        pairs(&gate, &jobs)?,
+        planned_pairs(&gate, &jobs, &[], Some(1))?,
         [of("linux-x86_64"), of("macos-arm64")]
     );
     Ok(())

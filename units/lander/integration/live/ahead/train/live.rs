@@ -1016,10 +1016,36 @@ fn other(job: &Message) -> Message {
 /// The builder has this work under its ID, queued.
 async fn taken(run: &Run, job: &Message) -> Result<hgl_ai_kit::hub::Revision> {
     let (builder, key) = (run.fleet.hub("builder"), build_of(job));
-    let mut build = job.body.clone();
-    build["host"] = json!("build-a");
-    build["status"] = json!("queued");
-    build["asked"] = json!({"request":job.to_json()});
+    let mut build = json!({
+        "v": 1,
+        "host": "build-a",
+        "executor": "local",
+        "builder_job": true,
+        "started_at": utc_stamp(run.fleet.clock.now()),
+        "log_dir": "",
+        "steps": [],
+        "status": "queued",
+        "asked": {"request": job.to_json()}
+    });
+    for key in [
+        "repo",
+        "id",
+        "unit",
+        "purpose",
+        "platform",
+        "arch",
+        "head",
+        "base",
+        "issue",
+        "requester",
+    ] {
+        build[key] = job.body[key].clone();
+    }
+    let errors = hgl_ai_kit::testing::schema::Schemas::built().validate(
+        std::path::Path::new("contracts/builder/doc.builder.build.v2.schema.json"),
+        &build,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
     let old = builder.doc_get(&key).await?.unwrap();
     Ok(builder.doc_update(&key, build, old.revision).await?)
 }

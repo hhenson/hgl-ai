@@ -28,25 +28,48 @@ pub(super) struct Waits {
     pub(super) running: bool,
 }
 
-/// What the gate of now has to prove, in the order of its targets. A lander before #6624
-/// asked for a probe of a repository without units on every platform. Such a probe ends as
-/// it began.
-fn pairs(gate: &TrainGate, jobs: &TrainJobs) -> Result<Vec<(String, String)>> {
+/// What the gate of now has to prove, in the order of its plan.
+fn planned_pairs(
+    gate: &TrainGate,
+    jobs: &TrainJobs,
+    planned: &[(u64, Draft)],
+    root_revision: Option<u64>,
+) -> Result<Vec<(String, String, u64)>> {
     let now = gate.targets()?;
-    let all = if gate.unit_train() {
-        now.clone()
-    } else {
-        gate.whole()?
-    };
-    let asked = |unit: &str, platform: &String| {
-        now.iter()
-            .any(|t| t.unit == unit && t.platforms.contains(platform))
-            || jobs.values().any(|job| job.target() == (unit, platform))
-    };
+    if gate.unit_train() {
+        let mut pairs = Vec::new();
+        let mut planned = planned.iter();
+        for GateUnit { unit, platforms } in now {
+            for platform in platforms {
+                let (revision, job) = planned.next().context("unit gate differs from its plan")?;
+                ensure!(
+                    job.body["unit"] == unit && crate::builds::platform(&job.body) == platform,
+                    "unit gate differs from its plan"
+                );
+                pairs.push((unit.clone(), platform, *revision));
+            }
+        }
+        ensure!(planned.next().is_none(), "unit gate differs from its plan");
+        return Ok(pairs);
+    }
+
+    // A lander before #6624 asked for a repository probe on every platform.
+    // Such a probe ends as it began.
+    ensure!(planned.is_empty(), "repository gate has a unit plan");
+    let revision = root_revision.context("missing repository plan")?;
     let mut pairs = Vec::new();
-    for GateUnit { unit, platforms } in all {
-        let of = platforms.into_iter().filter(|p| asked(&unit, p));
-        pairs.extend(of.map(|platform| (unit.clone(), platform)));
+    for GateUnit { unit, platforms } in gate.whole()? {
+        for platform in platforms {
+            if now
+                .iter()
+                .any(|t| t.unit == unit && t.platforms.contains(&platform))
+                || jobs
+                    .values()
+                    .any(|job| job.target() == (&*unit, &*platform))
+            {
+                pairs.push((unit.clone(), platform, revision));
+            }
+        }
     }
     Ok(pairs)
 }
@@ -66,18 +89,7 @@ impl Tip {
     ) -> Result<Proof> {
         gate.check_jobs(jobs)?;
         let units = gate.unit_train();
-        let pairs = pairs(gate, jobs)?;
-        ensure!(
-            planned.len() == if units { pairs.len() } else { 0 }
-                && pairs
-                    .iter()
-                    .zip(planned)
-                    .all(|((unit, platform), (_, job))| {
-                        job.body["unit"] == **unit
-                            && crate::builds::platform(&job.body) == **platform
-                    }),
-            "unit gate differs from its plan"
-        );
+        let pairs = planned_pairs(gate, jobs, planned, self.root.as_ref().map(|(_, r)| *r))?;
         let mut ask = self.ask;
         ask.request = gate.request()?;
         let after = gate.after();
@@ -123,19 +135,15 @@ impl Tip {
         let (mut found, mut waits) = (Vec::new(), Waits::default());
         // Each that a person has to see to, then the first of what else holds the gate up.
         let (mut stuck, mut held, mut refused) = (Vec::new(), None, None);
-        for (i, (unit, platform)) in pairs.iter().enumerate() {
+        for (unit, platform, test_recipe) in &pairs {
             let own = root.as_ref().filter(|_| unit == plan::REPOSITORY);
-            let test_recipe = match planned.get(i) {
-                Some((recipe, _)) => *recipe,
-                None => own.context("missing repository plan")?.1,
-            };
             let pair = plan::Gate {
                 ask: &ask,
                 // The members can be of tasks in several lives.
                 life: None,
                 staged: &self.staged,
                 unit,
-                test_recipe,
+                test_recipe: *test_recipe,
                 change: own.map(|(change, _)| change),
                 originals,
                 after,
@@ -155,7 +163,7 @@ impl Tip {
                 Err(refusals) => refusals,
             };
             // The newest build says the most.
-            if let Some((id, why)) = refusals.last_key_value() {
+            if let Some((id, why)) = refusals.newest() {
                 refused.get_or_insert(format!("{name}: {id}: {why}"));
             }
             let train = Some(plan::OfTrain {
@@ -172,7 +180,17 @@ impl Tip {
                 Ok(State::Pass(_)) => anyhow::bail!("missing train pass revisions"),
                 Err(e) if e.is::<HubError>() => return Err(e),
                 // Its text begins with the platform.
-                Err(e) if plan::is_end(&e) => stuck.push(format!("{}{e}", named(unit))),
+                Err(e) if plan::is_end(&e) => {
+                    let mut why = format!("{}{e}", named(unit));
+                    if let Some(id) = e
+                        .downcast_ref::<crate::standing::Unmet>()
+                        .and_then(|e| e.lacked())
+                    {
+                        use std::fmt::Write;
+                        write!(&mut why, " ({id})")?;
+                    }
+                    stuck.push(why);
+                }
                 Err(e) => match e.downcast::<plan::TrainFailure>() {
                     Ok(failure) => waits.failures.push(failure),
                     Err(e) => stuck.push(format!("{name}: {e}")),

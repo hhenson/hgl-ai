@@ -1163,7 +1163,6 @@ impl Lander {
                 }
                 Progress::Passed(work) => {
                     train.passed = true;
-                    train.proofs.clone_from(&work.passes);
                     if train.dispatch {
                         if let Some(batch) = train.live {
                             self.check_train_enabled(&lane.repo, batch)?;
@@ -1188,6 +1187,8 @@ impl Lander {
                             }
                             other => return other,
                         }
+                    } else {
+                        train.proofs = work.passes;
                     }
                 }
                 Progress::Narrow(failed) => {
