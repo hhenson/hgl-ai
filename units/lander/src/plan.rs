@@ -272,7 +272,9 @@ pub struct Gate<'a> {
 
 /// That a gate is of a shared train.
 #[derive(Clone, Copy)]
-pub(crate) struct OfTrain {
+pub(crate) struct OfTrain<'a> {
+    /// Automatic attempts of saved requests, by request ID.
+    pub(crate) retries: &'a BTreeMap<String, Vec<String>>,
     /// Work that was not run is asked for once more after this wait, each time.
     pub(crate) again: chrono::Duration,
     /// Of a repository with units.
@@ -528,7 +530,7 @@ impl Gate<'_> {
         hub: &dyn Hub,
         platform: &str,
         refusals: &BTreeMap<String, String>,
-        train: Option<OfTrain>,
+        train: Option<OfTrain<'_>>,
     ) -> Result<State> {
         // Asked for on an earlier main, it stays there for as long as that counts.
         let on = |past: &Past<'_>| {
@@ -558,7 +560,7 @@ impl Gate<'_> {
         platform: &str,
         (main, tree): (&str, Option<&str>),
         refusals: &BTreeMap<String, String>,
-        train: Option<OfTrain>,
+        train: Option<OfTrain<'_>>,
     ) -> Result<State> {
         let units = train.is_some_and(|t| t.units);
         // Not of a request that is itself at fault: that would not run either.
@@ -567,6 +569,7 @@ impl Gate<'_> {
             let why = m.body["reason"].as_str().unwrap_or("no reason given");
             Some((m.env.time + of.again, format!("not run: {why}")))
         };
+        let retries = train.map(|t| t.retries);
         let train = train.is_some();
         let mut after = String::new();
         let mut seen = BTreeSet::new();
@@ -638,22 +641,40 @@ impl Gate<'_> {
             };
             // Of a unit train, an event without a record is not its own either.
             let ours = owned.unwrap_or(!(units && unproved));
-            let matches = |b: &Value| ours && b["id"] == id;
-            // Completion and handoff compete for the same revision before publication.
-            // A peer may report either service's saved not-run (README, #6385).
-            if let Some(m) = self
-                .events("builder", "evt.builder.not_run")
-                .find(|m| matches(&m.body))
-            {
-                held = Some(later(m).ok_or_else(|| not_run("build", platform, &m.body))?);
-                after = id;
-                continue;
+            // The next lander request always chains from the saved job, even when
+            // another builder attempt of that same request supplied the event.
+            after = id.clone();
+            let unrun = |build: &str| {
+                self.events("builder", "evt.builder.not_run")
+                    .find(|m| m.body["id"] == build)
+            };
+            let mut retry = false;
+            if ours && let Some(first) = unrun(&id) {
+                let mut last = first;
+                if let Some(attempts) = request.id.as_ref().and_then(|key| retries?.get(key)) {
+                    for attempt in attempts {
+                        if let Some(m) = unrun(attempt) {
+                            if m.place.seq > last.place.seq {
+                                last = m;
+                            }
+                        } else {
+                            ensure!(!retry, "multiple automatic attempts of one gate request");
+                            id.clone_from(attempt);
+                            retry = true;
+                        }
+                    }
+                }
+                if !retry {
+                    held = Some(later(last).ok_or_else(|| not_run("build", platform, &last.body))?);
+                    continue;
+                }
             }
+            let matches = |b: &Value| ours && b["id"] == id;
             let Some(b) = self
                 .statements("builder", "evt.builder.built")
                 .find(|b| matches(b))
             else {
-                if owned == Some(true) && sent.is_some() {
+                if retry || owned == Some(true) && sent.is_some() {
                     return Ok(State::Building(id));
                 }
                 match sent.map(|(_, told)| told) {
@@ -679,7 +700,6 @@ impl Gate<'_> {
                         held = Some((*again, why.clone()));
                     }
                 }
-                after = id;
                 continue;
             };
             ensure!(stated(b) == platform, "a gate built on another platform");
@@ -688,7 +708,6 @@ impl Gate<'_> {
                 "the build {id} states another main or tree"
             );
             if build_replaced(hub, &id).await? {
-                after = id;
                 continue;
             }
             if b["status"] != "pass" {
@@ -705,7 +724,6 @@ impl Gate<'_> {
             {
                 let run = v["id"].as_str().context("a verdict names no run")?;
                 if run_replaced(hub, run).await? {
-                    after = id;
                     continue;
                 }
                 if v["word"] != "pass" {
@@ -727,7 +745,6 @@ impl Gate<'_> {
             }
             if let Some(m) = unrun {
                 held = Some(later(m).ok_or_else(|| not_run("tests", platform, &m.body))?);
-                after = id;
                 continue;
             }
             return Ok(State::Testing(id));
@@ -742,11 +759,21 @@ const RUN: &str = "doc.tester.run";
 /// that the tester made. Nobody asked for either.
 pub(crate) fn automatic_release(r: &Value) -> bool {
     r["kind"] == "release"
-        && r["replaces"].is_null()
+        && gate_release(r)
         && r["asked"]["event"]["kind"] == "evt.builder.built"
         && r["asked"]["event"]["build"] == r["build"]
         && r["asked"]["request"].is_null()
         && (r["retry_of"].is_null() || r["automatic_retry"] == true)
+}
+
+// Older peers can omit purpose. Explicit evidence of a separate ask rules it out.
+fn gate_release(r: &Value) -> bool {
+    r["purpose"]
+        .as_str()
+        .is_none_or(|purpose| purpose == "gate")
+        && r["notify"].is_null()
+        && r["notify_parts"].is_null()
+        && r["replaces"].is_null()
 }
 
 /// Whether these tests that were not run are those of the gate. A role can have asked for
@@ -754,8 +781,8 @@ pub(crate) fn automatic_release(r: &Value) -> bool {
 async fn tests_of_gate(hub: &dyn Hub, told: &Value) -> Result<bool> {
     let run = told["id"].as_str().unwrap_or_default();
     Ok(match hub.doc_get(&format!("{RUN}.{run}")).await? {
-        Some(doc) => automatic_release(&doc.value),
-        None => !matches!(told["kind"].as_str(), Some("custom" | "rehearsal")),
+        Some(doc) => doc.value["build"] == told["build"] && automatic_release(&doc.value),
+        None => gate_release(told) && matches!(told["kind"].as_str(), None | Some("release")),
     })
 }
 

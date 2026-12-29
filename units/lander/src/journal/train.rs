@@ -678,6 +678,17 @@ fn combined(evidence: Vec<attempt::Evidence>) -> Result<attempt::Bounds> {
     })
 }
 
+impl Kept {
+    fn narrow(&mut self, gate: &TrainGate, next: TrainGate) {
+        self.replace_gate((self.refusal.is_none() || next.members.len() > 1).then_some(next));
+        // From here on each build is extra, also those of what a refusal leaves.
+        let back = self.refusal.as_ref().map(|r| r.ask.request.clone());
+        let red = self.red(gate);
+        red.charged = true;
+        red.back = back;
+    }
+}
+
 impl Journal {
     /// The next probe or the one refusal and the retirement of the old
     /// requests are a single fenced write. On a crash, state_refusal
@@ -715,12 +726,7 @@ impl Journal {
                 next.search = None;
             }
         }
-        kept.replace_gate((kept.refusal.is_none() || next.members.len() > 1).then_some(next));
-        // From here on each build is extra, also those of what a refusal leaves.
-        let back = kept.refusal.as_ref().map(|r| r.ask.request.clone());
-        let red = kept.red(gate);
-        red.charged = true;
-        red.back = back;
+        kept.narrow(gate, next);
         self.save(kept).await?;
         self.state_refusal().await
     }
