@@ -15,7 +15,6 @@ mod ending;
 mod events;
 mod feed;
 mod flow;
-mod formatter;
 mod follow;
 mod gather;
 mod held;

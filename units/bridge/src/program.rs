@@ -93,15 +93,49 @@ impl command::Command for Program {
     /// What a start needs, without the hub. The running service answers
     /// `req.bridge.health` with its own state.
     fn checks(&self, ctx: &command::Ctx) -> Vec<Check> {
-        checks_with_formatter(ctx, || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_or_else(
-                    |_| formatter::unavailable(),
-                    |runtime| runtime.block_on(formatter::check()),
-                )
-        })
+        let read = ctx
+            .host_file()
+            .and_then(|file| Ok(Options::load_from_with_warnings(&file)?));
+        let (opts, login_warnings) = match read {
+            Ok(both) => both,
+            Err(error) => {
+                return vec![Check::fail(
+                    "settings",
+                    format!("{error:#}"),
+                    "correct [bridge] in the host file",
+                )];
+            }
+        };
+        let settings_check = if login_warnings.is_empty() {
+            Check::ok("settings", format!("host {}, {}", opts.host, opts.tuning))
+        } else {
+            Check::warn(
+                "settings",
+                format!(
+                    "host {}, {}; {}",
+                    opts.host,
+                    opts.tuning,
+                    login_warnings.join("; ")
+                ),
+                "correct the login files in data_dir/logins",
+            )
+        };
+        let mut checks = vec![settings_check];
+        checks.push(match credential(&opts) {
+            Ok(_) => Check::ok("credential", "readable"),
+            Err(error) => Check::fail(
+                "credential",
+                format!("{error:#}"),
+                "stage the bridge again with install",
+            ),
+        });
+        let built = Contracts::built().and_then(|_| Senders::built());
+        checks.push(match built {
+            Ok(_) => Check::ok("contracts", "built into the program"),
+            Err(error) => Check::fail("contracts", error, "stage the bridge again with install"),
+        });
+        checks.push(Programs::of(&opts).check());
+        checks
     }
 
     fn run(&self, ctx: &command::Ctx) -> Result<command::Done> {
@@ -154,53 +188,6 @@ impl command::Command for Program {
             })?;
         Ok(command::Done::new(Value::Null, ""))
     }
-}
-
-fn checks_with_formatter(ctx: &command::Ctx, formatter: impl FnOnce() -> Check) -> Vec<Check> {
-    let read = ctx
-        .host_file()
-        .and_then(|file| Ok(Options::load_from_with_warnings(&file)?));
-    let (opts, login_warnings) = match read {
-        Ok(both) => both,
-        Err(error) => {
-            return vec![Check::fail(
-                "settings",
-                format!("{error:#}"),
-                "correct [bridge] in the host file",
-            )];
-        }
-    };
-    let settings_check = if login_warnings.is_empty() {
-        Check::ok("settings", format!("host {}, {}", opts.host, opts.tuning))
-    } else {
-        Check::warn(
-            "settings",
-            format!(
-                "host {}, {}; {}",
-                opts.host,
-                opts.tuning,
-                login_warnings.join("; ")
-            ),
-            "correct the login files in data_dir/logins",
-        )
-    };
-    let mut checks = vec![settings_check];
-    checks.push(match credential(&opts) {
-        Ok(_) => Check::ok("credential", "readable"),
-        Err(error) => Check::fail(
-            "credential",
-            format!("{error:#}"),
-            "stage the bridge again with install",
-        ),
-    });
-    let built = Contracts::built().and_then(|_| Senders::built());
-    checks.push(match built {
-        Ok(_) => Check::ok("contracts", "built into the program"),
-        Err(error) => Check::fail("contracts", error, "stage the bridge again with install"),
-    });
-    checks.push(Programs::of(&opts).check());
-    checks.push(formatter());
-    checks
 }
 
 fn end(ctx: &command::Ctx, words: &[&str]) -> Result<command::Done> {
@@ -351,10 +338,7 @@ mod tests {
             host_file: Some(file),
             ..Default::default()
         };
-        checks_with_formatter(&ctx, formatter::unavailable)
-            .iter()
-            .map(Check::line)
-            .collect()
+        Program.checks(&ctx).iter().map(Check::line).collect()
     }
 
     /// The tables that install writes: its own beside the bridge's, and a
@@ -390,8 +374,7 @@ mod tests {
         executable(&adaptor);
         let set = format!("[bridge.adaptors]\nnone-such = '{}'\n", adaptor.display());
         let lines = health(dir.path(), &format!("{set}{all}"));
-        assert!(lines[..4].iter().all(|l| l.starts_with("ok")), "{lines:?}");
-        assert!(lines[4].starts_with("warn formatter"), "{lines:?}");
+        assert!(lines.iter().all(|l| l.starts_with("ok")), "{lines:?}");
 
         for bad in [
             "[bridge.hub]\nurl = 'x'\ncredential = 'y'\ntoken = 'z'\n",
