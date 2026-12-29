@@ -10,7 +10,7 @@ bin=$(mktemp -d)
 trap 'rm -rf "$bin"' EXIT
 for unit in cap tree checks cli roles seat-claude seat-codex seat-agy \
     rules state usage coordinator lander builder tester deploy notifier console forge \
-    release scheduler; do
+    release scheduler watcher owner; do
     cargo build --quiet --locked --manifest-path "../$unit/Cargo.toml"
     # Two units name their program hgl-ai.
     for name in "hgl-ai-$unit" "$unit" hgl-ai; do

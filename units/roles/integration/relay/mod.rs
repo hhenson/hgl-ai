@@ -64,7 +64,7 @@ impl Held {
         self.command(&["issue", "new"], args)
     }
     /// Start the command `words` as the run would, with its environment alone.
-    fn command(&self, words: &[&str], args: &[&str]) -> Child {
+    pub(super) fn command(&self, words: &[&str], args: &[&str]) -> Child {
         let env = self.env.lines().filter_map(|l| l.split_once('='));
         Command::new(program())
             .args(words)

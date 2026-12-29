@@ -1,0 +1,32 @@
+{
+  "env": {
+    "id": "rs-flow",
+    "kind": "req.rules.set",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "operator",
+    "until": "20261218T170500Z",
+    "reply": "_INBOX.operator.rs-flow"
+  },
+  "body": {
+    "key": "flow",
+    "value": [
+      {
+        "id": "compiler",
+        "when": {
+          "repo": [
+            "hgl-compiler"
+          ]
+        },
+        "steps": {
+          "ready": {
+            "needs": []
+          }
+        }
+      }
+    ],
+    "if_revision": 812,
+    "reason": "the stack is tested once (hgl-ai#6689)",
+    "by": "operator"
+  }
+}

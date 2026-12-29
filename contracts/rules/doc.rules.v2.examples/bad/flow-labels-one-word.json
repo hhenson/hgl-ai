@@ -1,0 +1,15 @@
+{
+  "flow": [
+    {
+      "id": "urgent",
+      "when": {
+        "labels": "urgent"
+      },
+      "steps": {
+        "ready": {
+          "needs": []
+        }
+      }
+    }
+  ]
+}

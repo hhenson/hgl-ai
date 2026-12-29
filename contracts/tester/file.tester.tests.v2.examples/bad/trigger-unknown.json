@@ -1,0 +1,13 @@
+{
+  "repo": "hgl-compiler",
+  "unit": "repository",
+  "step": [
+    {
+      "name": "sdk-plain",
+      "run": "tests/sdk",
+      "on": [
+        "gate"
+      ]
+    }
+  ]
+}

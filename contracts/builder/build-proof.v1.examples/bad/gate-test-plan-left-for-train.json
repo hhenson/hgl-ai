@@ -1,0 +1,9 @@
+{
+  "purpose": "gate",
+  "steps": [
+    {"name": "compile", "status": "pass"}
+  ],
+  "test_plan": [
+    {"name": "slow", "trigger_skip": "trigger-mismatch", "left_for": "train"}
+  ]
+}

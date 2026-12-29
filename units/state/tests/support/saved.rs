@@ -101,6 +101,118 @@ async fn a_start_reads_only_the_events_after_the_saved_picture() {
 }
 
 #[tokio::test]
+async fn a_start_saves_the_prefix_before_finishing_the_pending_tail() {
+    let (bus, c) = context();
+    let mut service = start_with(c.hub.clone(), Projector::default())
+        .await
+        .unwrap();
+    let event = || example("evt.forge.issue.v1", "opened-with-text");
+    let prefix = give(&bus, &mut service, event(), 0).await;
+    service.stop().await.unwrap();
+
+    let mut pending = event();
+    pending["env"]["id"] = json!("pending-tail");
+    pending["body"]["number"] = json!(50);
+    let place = bus.inject("evt.forge.issue", serde_json::to_vec(&pending).unwrap());
+    let message = Message::decode(&serde_json::to_vec(&pending).unwrap(), place.clone()).unwrap();
+    let key = format!("doc.state.event.{:020}", place.seq);
+    c.hub
+        .doc_create(&key, json!({"message": message.to_json(), "pending": true}))
+        .await
+        .unwrap();
+
+    let counted = rejection::RejectOnce::new(c.hub.clone());
+    counted.arm("listing timeout:doc.state.event.");
+    let mut service = start_with(counted.clone(), Projector::default())
+        .await
+        .unwrap();
+    let done = service
+        .wait(|s| s.handled.iter().any(|(p, _, _)| p == &place))
+        .await;
+    let handled = done.handled.iter().find(|(p, _, _)| p == &place).unwrap();
+    assert_eq!(handled.2, Handled::Done);
+    assert!(counted.fired());
+    assert_eq!(get(&c, HEAD).await["through"], prefix);
+    let timeline = get(&c, "timeline.demo.50").await;
+    assert_eq!(timeline["folded"]["place"], place.seq);
+    let read = entries(&counted);
+    assert_eq!(read.iter().filter(|&&seq| seq == prefix).count(), 1);
+    let committed = c.hub.doc_get(&key).await.unwrap().unwrap();
+    assert!(committed.value["pending"].is_null());
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn startup_repairs_partial_pending_tail_writes_before_delivery() {
+    for warm in [false, true] {
+        let (bus, c) = context();
+        let projector = if warm {
+            Projector::saving_every(1)
+        } else {
+            Projector::default()
+        };
+        let mut service = start_with(c.hub.clone(), projector).await.unwrap();
+        let mut event = example("evt.forge.issue.v1", "opened-with-text");
+        event["body"]["number"] = json!(50);
+        let prefix = give(&bus, &mut service, event.clone(), 0).await;
+        service.stop().await.unwrap();
+        if warm {
+            assert_eq!(get(&c, HEAD).await["through"], prefix);
+        }
+
+        event["env"]["id"] = json!("interrupted-tail");
+        let bytes = serde_json::to_vec(&event).unwrap();
+        let place = bus.inject("evt.forge.issue", bytes.clone());
+        let message = Message::decode(&bytes, place.clone()).unwrap();
+        let index = format!("doc.state.event.{:020}", place.seq);
+        c.hub
+            .doc_create(
+                &index,
+                json!({"message": message.to_json(), "pending": true}),
+            )
+            .await
+            .unwrap();
+
+        let key = "doc.state.timeline.demo.50";
+        let original = c.hub.doc_get(key).await.unwrap().unwrap();
+        let mut partial = original.value.clone();
+        partial["folded"] = json!({"id": "interrupted-tail", "place": place.seq});
+        c.hub
+            .doc_update(key, partial.clone(), original.revision)
+            .await
+            .unwrap();
+        partial["issue"] = json!(51);
+        let stray = "doc.state.timeline.demo.51";
+        c.hub.doc_create(stray, partial).await.unwrap();
+
+        let delivery = bus.gate(&format!("create:{index}"));
+        let mut service = start_with(c.hub.clone(), Projector::default())
+            .await
+            .unwrap();
+        delivery.reached().await;
+        assert_eq!(
+            c.hub.doc_get(key).await.unwrap().unwrap().value,
+            original.value
+        );
+        assert_eq!(
+            c.hub.doc_get(stray).await.unwrap().unwrap().value["withdrawn"],
+            true
+        );
+        assert_eq!(get(&c, HEAD).await["through"], prefix);
+        delivery.open();
+
+        let done = service
+            .wait(|s| s.handled.iter().any(|(p, _, _)| p == &place))
+            .await;
+        let handled = done.handled.iter().find(|(p, _, _)| p == &place).unwrap();
+        assert_eq!(handled.2, Handled::Done);
+        let committed = c.hub.doc_get(&index).await.unwrap().unwrap();
+        assert!(committed.value["pending"].is_null());
+        service.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn each_event_from_a_saved_picture_folds_as_in_one_run() {
     let (_, warm) = context();
     let (_, cold) = context();
