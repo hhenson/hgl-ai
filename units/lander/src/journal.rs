@@ -94,6 +94,24 @@ mod train_wait_tests {
     }
 }
 
+/// The active gate of one repository, as shown by land status.
+#[derive(Debug, Serialize)]
+pub struct TrainStatus {
+    pub repo: String,
+    pub members: Vec<u64>,
+    pub refused_attempts: u64,
+}
+
+impl std::fmt::Display for TrainStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} train", self.repo)?;
+        for pr in &self.members {
+            write!(f, " #{pr}")?;
+        }
+        write!(f, ", refused attempts: {}", self.refused_attempts)
+    }
+}
+
 /// Once recorded, this prefix owns the gate even as the queue grows.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TrainGate {
@@ -1053,6 +1071,7 @@ struct Kept {
     /// Replies are separate from the membership that determines request IDs.
     train_answers: crate::plan::Asked,
     train_red: Option<Red>,
+    train_refusals: u64,
     train_wait: Option<TrainWait>,
     /// By the request of each `queue-renew` whose answer the kit has not recorded: what
     /// it set aside.
@@ -1080,6 +1099,7 @@ impl Kept {
             train_jobs: TrainJobs::new(),
             train_answers: BTreeMap::new(),
             train_red: None,
+            train_refusals: 0,
             train_wait: None,
             renewed: BTreeMap::new(),
             untold: None,
@@ -1102,6 +1122,7 @@ impl Kept {
             self.train_wait = None;
         }
         self.train_gate = gate;
+        self.train_refusals = 0;
         self.train_jobs.clear();
         self.train_answers.clear();
     }
@@ -1159,6 +1180,9 @@ impl Kept {
         }
         if let Some(gate) = &self.train_gate {
             value["train_gate"] = json!(gate);
+            if self.train_refusals > 0 {
+                value["train_refusals"] = json!(self.train_refusals);
+            }
             value["train_jobs"] = json!(self.train_jobs);
             // The send fence survives damage to either queue field. Never
             // release the ahead ref on the strength of an empty default.
@@ -1234,13 +1258,27 @@ impl Kept {
     }
 }
 
+/// Only a failed push gets the short retry, after settlement against Git.
+#[derive(Debug)]
+pub(crate) struct PushRefused(String);
+
+impl std::fmt::Display for PushRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PushRefused {}
+
 /// What this lander knows of its own outstanding push.
 enum Sent {
     /// Nothing: another run of the lander made the attempt.
     Lost,
     /// It stopped before the push.
     No,
-    /// It pushed. The forge's own reason, where one came.
+    /// The push has no answer yet.
+    Pending,
+    /// The push failed. The forge's own reason, where one came.
     Yes(Option<attempt::Refusal>),
 }
 
@@ -1822,6 +1860,7 @@ impl Journal {
             train_jobs,
             train_answers,
             train_red: part(value, "train_red")?,
+            train_refusals: part(value, "train_refusals")?.unwrap_or_default(),
             train_wait: part(value, "train_wait")?,
             renewed: part(value, "renewed")?.unwrap_or_default(),
             untold,
@@ -1931,6 +1970,7 @@ impl Journal {
         match &self.sent {
             Sent::No => None,
             Sent::Lost => Some(Fate::Lost),
+            Sent::Pending => Some(Fate::Unknown),
             Sent::Yes(refusal) => Some(Fate::refused(refusal.clone(), self.reason_chars)),
         }
     }
@@ -2323,6 +2363,10 @@ impl Journal {
 
     pub(crate) fn train(&self) -> &[Admission] {
         &self.kept.train
+    }
+
+    pub(crate) fn train_refusals(&self) -> u64 {
+        self.kept.train_refusals
     }
 
     pub(crate) fn train_wait(&self) -> Option<&TrainWait> {
@@ -3167,7 +3211,7 @@ impl Journal {
         // After the blocking settings read and immediately before the push.
         // A former holder stops here even before a successor advances the mark.
         self.require_held()?;
-        self.sent = Sent::Yes(None);
+        self.sent = Sent::Pending;
         let mut movement = record.staged.clone();
         if let Some(train) = &record.train {
             movement.main.clone_from(&train.attempt.land.base);
@@ -3186,13 +3230,14 @@ impl Journal {
         };
         let why = refusal.as_ref().map(|r| r.reason.clone());
         self.sent = Sent::Yes(refusal);
-        match why {
-            Some(why) => anyhow::bail!("the forge refused attempt {}: {why}", record.nonce),
-            None => anyhow::bail!(
+        let message = match why {
+            Some(why) => format!("the forge refused attempt {}: {why}", record.nonce),
+            None => format!(
                 "the push of attempt {} failed, no reason given",
                 record.nonce
             ),
-        }
+        };
+        Err(PushRefused(message).into())
     }
 
     /// The local deadline, without a read. A takeover still needs the
@@ -3232,6 +3277,12 @@ impl Journal {
                 if landed {
                     record.state = State::Landed;
                 } else {
+                    if record.over.is_none()
+                        && kept.train_gate.is_some()
+                        && matches!(self.sent, Sent::Yes(_))
+                    {
+                        kept.train_refusals = kept.train_refusals.saturating_add(1);
+                    }
                     // A fenced miss settles the push only. Retain the passed
                     // group and its jobs until the next look revalidates them.
                     if record.over.is_none() {

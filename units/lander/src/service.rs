@@ -159,6 +159,7 @@ struct Lane {
     /// Per-look train state. Rebuild from the journal on every look.
     train: Option<train::Train>,
     train_recheck_at: Option<Time>,
+    refused_push: bool,
     /// Synthetic gate heads must never be treated as old PR heads.
     train_tip: Option<String>,
     /// The staged merges that the forge keeps for gates. `None`: not known.
@@ -200,6 +201,7 @@ impl Lane {
             stack: Stack::default(),
             train: None,
             train_recheck_at: None,
+            refused_push: false,
             train_tip: None,
             kept: None,
             owed: None,
@@ -207,6 +209,14 @@ impl Lane {
             mains: follow::Mains::default(),
             unread: false,
             served: false,
+        }
+    }
+
+    fn retry_delay(&self, figures: &Figures) -> u32 {
+        if self.refused_push {
+            figures.refusal_retry_seconds
+        } else {
+            figures.retry_seconds
         }
     }
 
@@ -1469,15 +1479,17 @@ impl Lander {
         loop {
             news.borrow_and_update();
             let figures = self.settings.current().figures;
-            let (wait, why) = match self.round(&mut lane).await {
+            let result = self.round(&mut lane).await;
+            let retry = lane.retry_delay(&figures);
+            let (wait, why) = match result {
                 Ok((true, _)) => continue,
                 // Refresh the lease well inside its time.
                 Ok((false, None)) => {
                     let most = (figures.lease_seconds / figures.lease_refreshes).max(1);
                     (figures.recheck_seconds.min(most), None)
                 }
-                Ok((false, why)) => (figures.retry_seconds, why),
-                Err(e) => (figures.retry_seconds, Some(format!("{e:#}"))),
+                Ok((false, why)) => (retry, why),
+                Err(e) => (retry, Some(format!("{e:#}"))),
             };
             self.note(&lane.repo, why);
             let next = self.now() + seconds(wait);
@@ -1496,6 +1508,7 @@ impl Lander {
     /// ([Ahead], [stack::order]).
     async fn round(&self, lane: &mut Lane) -> Result<(bool, Option<String>)> {
         lane.train_recheck_at = None;
+        lane.refused_push = false;
         let s = self.settings.current();
         let r = self.repo(&lane.repo);
         // An error leaves the workspace, with the history that it has fetched.
@@ -1896,6 +1909,7 @@ impl Lander {
                 Ok(Next::Waits) => {}
                 Ok(Next::Again) => return Ok((true, None)),
                 Err(e) => {
+                    lane.refused_push |= e.is::<crate::journal::PushRefused>();
                     trouble.get_or_insert(format!("{}#{}: {e:#}", ask.repo, ask.pr));
                 }
             }
@@ -2875,6 +2889,24 @@ impl Lander {
         self.same_evt().await?;
         self.tail.fetch_max(place, Ordering::Relaxed);
         Ok(place)
+    }
+
+    /// A malformed turn cannot prove it belongs to another task.
+    async fn attempt_event(&self, seq: u64) -> Result<Message> {
+        let place = Place::new(hub::EVENTS, seq);
+        let m = self
+            .hub
+            .read_at(&place)
+            .await?
+            .with_context(|| format!("unreadable EVT {seq}"))?;
+        ensure!(m.place == place, "wrong event at EVT {seq}");
+        if m.env.kind == "evt.bridge.turn" {
+            ensure!(
+                crate::evidence::turn(&m) && crate::evidence::stated(&m),
+                "unreadable turn at EVT {seq}"
+            );
+        }
+        Ok(m)
     }
 
     async fn tell(&self, ask: &LandAsk, body: &Value) -> Result<()> {
@@ -4070,8 +4102,8 @@ impl Lander {
             let place = self.hub.events_tail().await?.seq;
             self.tail.fetch_max(place, Ordering::Relaxed);
             for seq in last.get() + 1..=place {
-                let m = self.hub.read_at(&Place::new(hub::EVENTS, seq)).await?;
-                if m.is_none_or(|m| view.concerns(&m)) {
+                let m = self.attempt_event(seq).await?;
+                if view.concerns(&m) {
                     return Ok(place);
                 }
             }

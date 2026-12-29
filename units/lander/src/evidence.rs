@@ -113,7 +113,7 @@ pub(crate) fn turn(m: &Message) -> bool {
 }
 
 /// Whether a turn's body holds by the schema of its own version.
-fn stated(turn: &Message) -> bool {
+pub(crate) fn stated(turn: &Message) -> bool {
     crate::schema::accepts(&format!("evt.bridge.turn.v{}", turn.env.v), &turn.body)
 }
 

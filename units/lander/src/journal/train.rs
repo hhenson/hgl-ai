@@ -314,6 +314,32 @@ impl Journal {
         done
     }
 
+    /// Read the gate and its count together, without acquiring the lease.
+    pub async fn train_status(hub: &dyn Hub, repo: Option<&str>) -> Result<Vec<TrainStatus>> {
+        let keys = match repo {
+            Some(repo) => vec![format!("{DISPATCH}{}", queue::token(repo)?)],
+            None => hub.doc_keys(DISPATCH).await?,
+        };
+        let mut rows = Vec::new();
+        for key in keys {
+            let token = key.strip_prefix(DISPATCH).context("wrong dispatch key")?;
+            let repo = hub::read_key_token(token).map_err(anyhow::Error::msg)?;
+            let Some(doc) = hub.doc_get(&key).await? else {
+                continue;
+            };
+            if let Some(gate) = TrainGate::read(&doc.value)? {
+                let members = gate.members[..gate.width()].iter().map(|m| m.staged.pr);
+                rows.push(TrainStatus {
+                    repo,
+                    members: members.collect(),
+                    refused_attempts: part(&doc.value, "train_refusals")?.unwrap_or_default(),
+                });
+            }
+        }
+        rows.sort_by(|a, b| a.repo.cmp(&b.repo));
+        Ok(rows)
+    }
+
     /// The repositories whose dispatch document says that they can own a place in the roster:
     /// it says so before the roster does, and until after the place is given up. One that
     /// does not read and does not say so is an error, as its place may only be lost there.

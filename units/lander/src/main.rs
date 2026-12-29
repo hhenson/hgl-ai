@@ -1,7 +1,8 @@
-//! The landing service (`serve`), and the land pending and override commands.
+//! The landing service (`serve`), and the land pending, status and override commands.
 use anyhow::{Result, bail};
 use hgl_ai_kit::{Draft, Hub, UtcClock, command, hub, hub::nats::NatsHub, settings};
 use hgl_ai_lander::{
+    journal::Journal,
     overrides,
     queue::{PendingLandAsk, read_pending},
     service::{Hosts, Lander},
@@ -26,6 +27,7 @@ enum Action {
     Serve,
     Override(Box<Draft>),
     Pending(PendingFilter),
+    Status(Option<String>),
 }
 
 fn is_pending_repo(repo: &str) -> bool {
@@ -169,6 +171,16 @@ impl command::Command for Land {
                 }
                 Action::Override(Box::new(overrides::draft(args, ctx.request.as_ref())?))
             }
+            [cmd, args @ ..] if cmd == "status" => {
+                if ctx.request.is_some() {
+                    return Err(usage("status takes no request").into());
+                }
+                match args {
+                    [] => Action::Status(None),
+                    [repo] if is_pending_repo(repo) => Action::Status(Some(repo.clone())),
+                    _ => return Err(usage("expected land status [REPO]").into()),
+                }
+            }
             [cmd, args @ ..] if cmd == "pending" => {
                 let wrap = |u| command::WithValue::new(u, serde_json::json!({}));
                 if ctx.request.is_some() {
@@ -177,7 +189,7 @@ impl command::Command for Land {
                 let filter = PendingFilter::parse(args).map_err(wrap)?;
                 Action::Pending(filter)
             }
-            _ => bail!("expected land pending, override or serve"),
+            _ => bail!("expected land pending, status, override or serve"),
         };
         let cfg: Settings = settings::load_from(&ctx.host_file()?, self.unit())?;
         let (figures, bad) = Figures::of_command(cfg.figures);
@@ -204,6 +216,18 @@ impl command::Command for Land {
                     Action::Override(draft) => {
                         let wait = seconds(figures.override_request_seconds);
                         overrides::send(&hub, *draft, wait).await
+                    }
+                    Action::Status(repo) => {
+                        let rows = Journal::train_status(&hub, repo.as_deref()).await?;
+                        let text = if rows.is_empty() {
+                            "No running trains.".into()
+                        } else {
+                            rows.iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        };
+                        Ok(command::Done::new(serde_json::to_value(rows)?, text))
                     }
                     Action::Pending(filter) => {
                         run_pending(&hub, &filter, figures.overdue_seconds).await
@@ -281,6 +305,9 @@ mod tests {
             &["override"][..],
             &["override", "drop"],
             &["override", "merge", "demo#34", "short", "--reason", "test"],
+            &["status", "--host-file", none],
+            &["status", "demo", "--host-file", none],
+            &["status", "one", "two"],
             &["pending", "--all"],
             &["pending", "demo", "--host-file", none],
             &["pending", "--repo", "demo", "--host-file", none],
@@ -295,7 +322,10 @@ mod tests {
         for args in [&["land"][..], &["land", "land", "pending"]] {
             let (code, out, err) = answer(args);
             assert_eq!((code, out.as_str()), (1, ""), "{args:?}");
-            assert_eq!(err, "lander: expected land pending, override or serve\n");
+            assert_eq!(
+                err,
+                "lander: expected land pending, status, override or serve\n"
+            );
         }
     }
 
