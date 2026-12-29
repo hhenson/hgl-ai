@@ -72,8 +72,8 @@ impl Lander {
         let first = candidates.first().context("empty train")?.ask;
         let repo = &first.repo;
         let enabled = || {
-            if train.live {
-                self.check_train_figures(s, repo)
+            if let Some(batch) = train.live {
+                self.check_train_figures(s, repo, batch)
             } else {
                 Ok(())
             }
