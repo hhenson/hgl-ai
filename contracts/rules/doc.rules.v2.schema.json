@@ -2166,6 +2166,11 @@
           "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
           "description": "How long free places may persist while a preferred account is behind, measured from doc.coordinator.refill since."
         },
+        "reader_stopped": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "How long a service's durable reader may go without advancing while events wait."
+        },
         "not_run_wait": {
           "type": "string",
           "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
