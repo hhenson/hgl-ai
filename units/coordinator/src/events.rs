@@ -1326,16 +1326,14 @@ mod tests {
 
     #[test]
     fn a_refused_ready_is_an_implementors_and_names_its_pushed_head() {
-        let example = |path: &str| -> Value {
-            let path = format!(
-                "{}/../../contracts/bridge/{path}",
-                env!("CARGO_MANIFEST_DIR")
-            );
-            let event: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-            event["body"].clone()
-        };
-        let sent = example("evt.bridge.turn.v3.examples/ok/failed-ready-refused.json");
-        let kept = example("evt.bridge.turn.v3.examples/ok/failed-kept-ready-refused.json");
+        macro_rules! example {
+            ($path:literal) => {{
+                let text = include_str!(concat!("../../../contracts/bridge/", $path));
+                serde_json::from_str::<Value>(text).unwrap()["body"].clone()
+            }};
+        }
+        let sent = example!("evt.bridge.turn.v3.examples/ok/failed-ready-refused.json");
+        let kept = example!("evt.bridge.turn.v3.examples/ok/failed-kept-ready-refused.json");
         for good in [&sent, &kept] {
             turn(good, 3).unwrap();
             for (place, value) in [
@@ -1354,7 +1352,7 @@ mod tests {
         writer["can_write"] = json!(true);
         assert!(turn(&writer, 3).is_err());
 
-        let mut old = example("evt.bridge.turn.v2.examples/ok/failed.json");
+        let mut old = example!("evt.bridge.turn.v2.examples/ok/failed.json");
         old["ready_refused"] = json!({"head": "x"});
         turn(&old, 2).unwrap();
     }
