@@ -1,0 +1,146 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "note.triage: the coordinator's, to the control seat whose role is `triage`: one pass over the open issues of one repository (hgl-ai#4061). env.about names `repo` and no issue, so it opens no topic at the seat, as note.distil: its turn runs in a session of its own, which is forgotten when the turn ends. A reader refuses a note whose env.about has no `repo` or has an `issue`. For an ordinary pass, env.id comes from the repository and the id of the tick or event that reached the count. For a refill, the coordinator derives env.id from the repository and a unique refill request number, using the prefix `refill-` reserved for these notes. It records the id in doc.coordinator.refill.request.note before sending and reuses it on every retry, including after restart. Version 2 adds a bounded request to release work (hgl-ai#6833). Only cause refill with the refill object authorizes this work. All other causes request the ordinary pass. Level: the task's.",
+  "type": "object",
+  "properties": {
+    "cause": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$",
+      "description": "Open list: `daily`, `new-issues`, `refill`; a reader takes any other as \"other\"."
+    },
+    "since": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "When the pass before this one was started. Absent: there was none."
+    },
+    "opened": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "How many issues of the repository were opened since then and are still open. Absent: not counted."
+    },
+    "refill": {
+      "type": "object",
+      "properties": {
+        "tasks": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "At most this many releases in total."
+        },
+        "by_class": {
+          "type": "object",
+          "properties": {
+            "simple": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "standard": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "complex": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "simple",
+            "standard",
+            "complex"
+          ],
+          "description": "Maximum releases in each class, subject to the total."
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+            "maxLength": 128
+          },
+          "description": "Only these whole forge label names may be set. No patterns. An empty list allows none."
+        },
+        "unblock": {
+          "type": "boolean",
+          "description": "Whether triage may remove the blocked label when all blockers have ended."
+        },
+        "in_hand": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "issue": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "pr": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "description": "Null until there is a pull request."
+              },
+              "files": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "A repository-relative path."
+                }
+              },
+              "files_complete": {
+                "type": "boolean",
+                "description": "False if the paths known so far may omit changes."
+              }
+            },
+            "required": [
+              "issue",
+              "pr",
+              "files",
+              "files_complete"
+            ]
+          },
+          "description": "Tasks already in hand in env.about.repo. Check for overlap before releasing more work."
+        }
+      },
+      "required": [
+        "tasks",
+        "by_class",
+        "labels",
+        "unblock",
+        "in_hand"
+      ]
+    }
+  },
+  "required": [
+    "cause"
+  ],
+  "oneOf": [
+    {
+      "properties": {
+        "cause": {
+          "const": "refill"
+        }
+      },
+      "required": [
+        "refill"
+      ]
+    },
+    {
+      "properties": {
+        "cause": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": "refill"
+            }
+          ]
+        },
+        "refill": {
+          "enum": []
+        }
+      }
+    }
+  ]
+}

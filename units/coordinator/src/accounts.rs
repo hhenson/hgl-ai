@@ -23,7 +23,7 @@ use std::{
 };
 
 const DOC: &str = "doc.coordinator.accounts";
-const SEATS: &str = "doc.bridge.seat.";
+pub(crate) const SEATS: &str = "doc.bridge.seat.";
 
 pub const USAGE: &str =
     "usage: hgl-ai coordinator accounts [--family FAMILY] [--available|--blocked] [--json]";
@@ -504,13 +504,13 @@ impl Log {
     }
 }
 
-fn every(tuning: &Live) -> chrono::Duration {
+pub(crate) fn every(tuning: &Live) -> chrono::Duration {
     tuning.refresh();
     chrono::Duration::seconds(tuning.get().accounts_look_seconds as i64)
 }
 
 /// A watch that ends is an error, so that it is opened again.
-fn changes(docs: Revisions) -> BoxStream<'static, Result<()>> {
+pub(crate) fn changes(docs: Revisions) -> BoxStream<'static, Result<()>> {
     let docs = docs.map(|doc| doc.map(drop).map_err(Error::from));
     let end = stream::once(async { Err(anyhow!("a watch ended")) });
     docs.chain(end).boxed()

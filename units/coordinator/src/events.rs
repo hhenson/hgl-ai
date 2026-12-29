@@ -503,7 +503,7 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             };
             Ok(Fact::Reading(crate::allowance::Reading { login, account }))
         }
-        // Only the triage passes read these two (dispatch/triage.rs).
+        // Only the notes to triage need these two (dispatch/triage.rs, refill.rs).
         ("evt.bridge.note", 1) => {
             ensure!(
                 bridge && crate::schema::accepts("evt.bridge.note.v1", b),
@@ -515,6 +515,14 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             ensure!(
                 m.env.sender == "scheduler" && crate::schema::accepts("evt.scheduler.tick.v1", b),
                 "invalid tick"
+            );
+            Ok(Fact::Other)
+        }
+        // Only the search for more work reads it (dispatch/refill.rs).
+        ("evt.roles.refilled", 1) => {
+            ensure!(
+                bridge && crate::schema::accepts("evt.roles.refilled.v1", b),
+                "invalid answer to a refill"
             );
             Ok(Fact::Other)
         }

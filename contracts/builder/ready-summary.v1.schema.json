@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "A body part for a Ready build result or verdict. It takes Summary v1 whole, with base_sha absent for the head alone and the merged root tree required when base_sha names a commit.",
+  "$ref": "summary.v1.schema.json",
+  "type": "object",
+  "required": ["head"],
+  "oneOf": [
+    {"properties": {"base_sha": {"type": "null"}}},
+    {"required": ["base_sha", "tree"]}
+  ]
+}

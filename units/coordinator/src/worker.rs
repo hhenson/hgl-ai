@@ -76,6 +76,12 @@ pub struct Rules {
     /// By repository, the labels that its tasks start by.
     pub start_labels: BTreeMap<String, Vec<String>>,
     pub triage: Triage,
+    /// The repositories that the rules name.
+    pub repos: Vec<String>,
+    /// By repository. A frozen one starts no task.
+    pub freezes: BTreeMap<String, Value>,
+    #[serde(deserialize_with = "refill_section")]
+    refill: Section,
     /// Absent, or not readable: no reviewer of a writer's family counts.
     #[serde(deserialize_with = "review_rows")]
     pub review: Option<review_policy::Policy>,
@@ -99,6 +105,73 @@ impl Default for Triage {
             new_issues: 10,
             schedule: "triage".into(),
         }
+    }
+}
+
+/// When and for what triage is asked for more work.
+#[derive(Debug, Deserialize)]
+pub struct Refill {
+    pub repos: Vec<String>,
+    /// The preferred logins.
+    pub accounts: Vec<String>,
+    pub window: String,
+    pub target_pct: f64,
+    pub least_free: usize,
+    pub most_tasks: usize,
+    pub every_seconds: u64,
+    pub labels: Vec<String>,
+    pub unblock: bool,
+}
+
+/// The section `refill`, or why it cannot be read. A fault in it stops nothing
+/// else of the rules.
+type Section = Option<Result<Refill, String>>;
+
+fn refill_section<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Section, D::Error> {
+    let section = Value::deserialize(d)?;
+    if section.get("enabled").is_none_or(|on| *on == false) {
+        return Ok(None);
+    }
+    if section["enabled"] != true {
+        return Ok(Some(Err("enabled is not true or false".into())));
+    }
+    let read = Refill::deserialize(section);
+    Ok(Some(read.map_err(|e| e.to_string())))
+}
+
+impl Rules {
+    /// What the rules ask for, or why it cannot be done. None: it is off.
+    pub(crate) fn refilling(&self) -> Result<Option<&Refill>, String> {
+        let set = match &self.refill {
+            None => return Ok(None),
+            Some(Err(why)) => return Err(why.clone()),
+            Some(Ok(set)) => set,
+        };
+        let listed = |what: &str, names: &[String], known: &dyn Fn(&String) -> bool| {
+            if names.is_empty() {
+                return Err(format!("{what} is empty"));
+            }
+            for (i, name) in names.iter().enumerate() {
+                if names[..i].contains(name) {
+                    return Err(format!("{what} has {name} twice"));
+                }
+                if !known(name) {
+                    return Err(format!("the rules have no entry in {what} for {name}"));
+                }
+            }
+            Ok(())
+        };
+        listed("repos", &set.repos, &|r| self.repos.contains(r))?;
+        let login = |a: &String| self.accounts.contains_key(a);
+        listed("accounts", &set.accounts, &login)?;
+        if !(set.target_pct > 0.0 && set.target_pct <= 100.0) {
+            return Err("target_pct is not above 0 and up to 100".into());
+        }
+        let least = [set.least_free, set.most_tasks];
+        if least.contains(&0) || set.every_seconds == 0 {
+            return Err("least_free, most_tasks and every_seconds must be 1 or more".into());
+        }
+        Ok(Some(set))
     }
 }
 
