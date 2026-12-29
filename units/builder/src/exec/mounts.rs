@@ -6,7 +6,7 @@ use std::ffi::{CStr, CString};
 use std::io::{self, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::ptr;
 use std::sync::Mutex;
 
@@ -112,7 +112,17 @@ impl Mounts {
             return Ok(());
         }
         let cwd = command.get_current_dir().unwrap_or(Path::new("/"));
-        let cwd = CString::new(self.translate(&cwd.to_string_lossy()))?;
+        let setup = self.setup(&cwd.to_string_lossy())?;
+        // SAFETY: `setup` keeps to what a child may do before exec.
+        unsafe {
+            command.pre_exec(setup);
+        }
+        Ok(())
+    }
+
+    /// Makes the mounts in a forked child.
+    fn setup(&self, cwd: &str) -> io::Result<impl FnMut() -> io::Result<()> + Send + Sync + use<>> {
+        let cwd = CString::new(self.translate(cwd))?;
         let mounts = self.clone();
         // SAFETY: no preconditions. Preserve numeric IDs. A non-root exec
         // loses the capabilities used to set up the namespace.
@@ -124,42 +134,39 @@ impl Mounts {
         let groups = format!("{gid} {gid} 1\n");
         // SAFETY: prepare all storage before fork. Only raw syscalls and
         // errno handling in the child, no allocation, locks or shell.
-        unsafe {
-            command.pre_exec(move || {
-                check(libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS))?;
-                mapping(c"/proc/self/uid_map", users.as_bytes())?;
-                mapping(c"/proc/self/setgroups", b"deny")?;
-                mapping(c"/proc/self/gid_map", groups.as_bytes())?;
+        Ok(move || unsafe {
+            check(libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS))?;
+            mapping(c"/proc/self/uid_map", users.as_bytes())?;
+            mapping(c"/proc/self/setgroups", b"deny")?;
+            mapping(c"/proc/self/gid_map", groups.as_bytes())?;
+            check(libc::mount(
+                ptr::null(),
+                c"/".as_ptr(),
+                ptr::null(),
+                libc::MS_REC | libc::MS_PRIVATE,
+                ptr::null(),
+            ))?;
+            check(libc::mount(
+                c"tmpfs".as_ptr(),
+                c"/mnt".as_ptr(),
+                c"tmpfs".as_ptr(),
+                libc::MS_NOSUID | libc::MS_NODEV,
+                c"mode=755,size=1m".as_ptr().cast(),
+            ))?;
+            check(libc::mkdir(c"/mnt/hgl".as_ptr(), 0o755))?;
+            for bind in &mounts.0 {
+                check(libc::mkdir(bind.guest.as_ptr(), 0o755))?;
                 check(libc::mount(
+                    bind.host.as_ptr(),
+                    bind.guest.as_ptr(),
                     ptr::null(),
-                    c"/".as_ptr(),
-                    ptr::null(),
-                    libc::MS_REC | libc::MS_PRIVATE,
+                    libc::MS_BIND | libc::MS_REC,
                     ptr::null(),
                 ))?;
-                check(libc::mount(
-                    c"tmpfs".as_ptr(),
-                    c"/mnt".as_ptr(),
-                    c"tmpfs".as_ptr(),
-                    libc::MS_NOSUID | libc::MS_NODEV,
-                    c"mode=755,size=1m".as_ptr().cast(),
-                ))?;
-                check(libc::mkdir(c"/mnt/hgl".as_ptr(), 0o755))?;
-                for bind in &mounts.0 {
-                    check(libc::mkdir(bind.guest.as_ptr(), 0o755))?;
-                    check(libc::mount(
-                        bind.host.as_ptr(),
-                        bind.guest.as_ptr(),
-                        ptr::null(),
-                        libc::MS_BIND | libc::MS_REC,
-                        ptr::null(),
-                    ))?;
-                }
-                check(libc::chdir(cwd.as_ptr()))?;
-                check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
-            });
-        }
-        Ok(())
+            }
+            check(libc::chdir(cwd.as_ptr()))?;
+            check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
+        })
     }
 }
 
@@ -173,7 +180,7 @@ fn permitted() -> io::Result<bool> {
     if let Some(known) = *known {
         return Ok(known);
     }
-    let answer = verdict(trial())?;
+    let answer = verdict(trial()?)?;
     if !answer {
         tracing::warn!(
             "this host refuses private job mounts, so jobs run on the host's own paths \
@@ -184,30 +191,38 @@ fn permitted() -> io::Result<bool> {
     Ok(answer)
 }
 
+/// The exit status of a trial whose mounts were refused.
+const REFUSED: i32 = 77;
+
 /// Makes the mounts of a job, one bind of a directory that every host has, in a child that
-/// ends before it runs a program. So each error is one of the mounts.
-fn trial() -> io::Result<()> {
+/// ends before it runs a program. The child says itself whether they were refused, so an
+/// error on the way to it is none.
+fn trial() -> io::Result<Option<i32>> {
     let mut mounts = Mounts(Vec::new());
     mounts.add("/usr", "trial")?;
+    let mut setup = mounts.setup("/")?;
     let mut command = Command::new("/");
-    command.stdin(Stdio::null()).stdout(Stdio::null());
-    mounts.install(&mut command)?;
-    // SAFETY: `_exit` is async-signal-safe.
+    // SAFETY: `setup` keeps to what a child may do before exec, and `_exit` is
+    // async-signal-safe.
     unsafe {
-        command.pre_exec(|| libc::_exit(0));
+        command.pre_exec(move || {
+            libc::_exit(match setup() {
+                Ok(()) => 0,
+                Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EACCES)) => REFUSED,
+                Err(_) => 1,
+            })
+        });
     }
-    let status = command.status()?;
-    if !status.success() {
-        return Err(io::Error::other(format!("trial of job mounts: {status}")));
-    }
-    Ok(())
+    Ok(command.status()?.code())
 }
 
-fn verdict(trial: io::Result<()>) -> io::Result<bool> {
-    match trial {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(false),
-        Err(e) => Err(e),
+fn verdict(exit: Option<i32>) -> io::Result<bool> {
+    match exit {
+        Some(0) => Ok(true),
+        Some(REFUSED) => Ok(false),
+        other => Err(io::Error::other(format!(
+            "the trial of the job mounts ended with {other:?}"
+        ))),
     }
 }
 
@@ -316,12 +331,10 @@ mod tests {
 
     #[test]
     fn only_a_refusal_turns_the_mounts_off() {
-        let error = |code| Err(io::Error::from_raw_os_error(code));
-        assert!(verdict(Ok(())).unwrap());
-        assert!(!verdict(error(libc::EPERM)).unwrap());
-        assert!(!verdict(error(libc::EACCES)).unwrap());
-        assert!(verdict(error(libc::EAGAIN)).is_err());
-        assert!(verdict(Err(io::Error::other("ended by a signal"))).is_err());
+        assert!(verdict(Some(0)).unwrap());
+        assert!(!verdict(Some(REFUSED)).unwrap());
+        assert!(verdict(Some(1)).is_err());
+        assert!(verdict(None).is_err());
     }
 
     #[test]
