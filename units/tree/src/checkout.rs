@@ -809,6 +809,7 @@ impl Trees {
                 && real_dir(&primary.join("build"))?
             {
                 seed_output(&primary.join("build"), &build)?;
+                drop_cmake_trees(&build)?;
                 seed_roots(primary, dir)?;
             } else {
                 mkdir(&build)?
@@ -958,6 +959,23 @@ fn seed_roots(primary: &Path, dir: &Path) -> Result<()> {
     std::fs::write(&target, record).map_err(|e| TreeError::io(&target, e))
 }
 
+/// Remove the copied build trees of CMake and Ninja that stand directly in `build`. Their
+/// files name the sources of the place that they were made in, which the sandbox on macOS
+/// refuses to a build of another place.
+fn drop_cmake_trees(build: &Path) -> Result<()> {
+    let entries = std::fs::read_dir(build).map_err(|e| TreeError::io(build, e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| TreeError::io(build, e))?;
+        let dir = entry.path();
+        let kind = entry.file_type().map_err(|e| TreeError::io(&dir, e))?;
+        let holds = |name| dir.join(name).symlink_metadata().is_ok();
+        if kind.is_dir() && [".ninja_deps", "CMakeCache.txt"].into_iter().any(holds) {
+            std::fs::remove_dir_all(&dir).map_err(|e| TreeError::io(&dir, e))?;
+        }
+    }
+    Ok(())
+}
+
 fn seed_output(source: &Path, target: &Path) -> Result<()> {
     if clone_tree(source, target).is_ok() {
         return Ok(());
@@ -976,4 +994,35 @@ fn seed_output(source: &Path, target: &Path) -> Result<()> {
         return Err(invalid("copying build output failed"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_seeded_build_keeps_all_but_the_trees_of_cmake_and_ninja() {
+        let root = tempfile::tempdir().unwrap();
+        let [source, target] = ["from", "to"].map(|name| root.path().join(name));
+        for file in [
+            "out",
+            "groups/a/lib",
+            "groups/a/CMakeCache.txt",
+            "cpp-plain/CMakeCache.txt",
+            "cpp-fast/.ninja_deps",
+        ] {
+            let file = source.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "made").unwrap();
+        }
+        seed_output(&source, &target).unwrap();
+        drop_cmake_trees(&target).unwrap();
+        for kept in ["out", "groups/a/lib", "groups/a/CMakeCache.txt"] {
+            assert!(target.join(kept).is_file(), "{kept}");
+        }
+        for gone in ["cpp-plain", "cpp-fast"] {
+            assert!(!target.join(gone).exists(), "{gone}");
+            assert!(source.join(gone).is_dir(), "{gone}");
+        }
+    }
 }

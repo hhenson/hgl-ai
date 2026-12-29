@@ -43,7 +43,8 @@ makefiles of GCC stop at one. A task that ever had a place as `<repo>#N` keeps
 that name: removals leave their records under it. Each directory has `src`, `build`
 and `tmp`. The first copy seeds its build directory from the idle build
 output of the primary tree, and takes along the builder's record of the roots
-of that output (`tmp/build-generation`). Main builds use `.main/<repo>`. One bare clone
+of that output (`tmp/build-generation`). It leaves out the build trees of CMake and
+Ninja, whose files name the sources of the primary tree. Main builds use `.main/<repo>`. One bare clone
 serves the repository. Legacy seat directories still list, rebind and remove.
 
 A stable lock serializes changes to the place. `make` and `copy` leave the
