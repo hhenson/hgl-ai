@@ -198,8 +198,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   GitHub `v*` tags, `workflow_dispatch`, and nightly (`schedule`), even when given
   `--pr-base`.
 - The summary records why a path-filtered step was selected or omitted. For example,
-  the summary can show `integration skipped - (no changed paths matched)` and its
-  passing gate verdict can include `skipped: integration`. A missing tool or SDK for a
+  the summary can show `example-check skipped - (no changed paths matched)` and its
+  passing gate verdict can include `skipped: example-check`. A missing tool or SDK for a
   selected step reports `not-run` with the prerequisite and blocks the gate.
 - `needs`: `sdk:NAME` is met by `[builder.sdk] NAME = PREFIX` on the builder's host (steps
   see `HGL_SDK_NAME`); `tool:NAME` by a command on `PATH`; `step:NAME` by that earlier step
@@ -1926,7 +1926,7 @@ label, which holds the same label and the same delivery sequence:
   - Startup order: lease, epochs (BUILD-16), the custody decision for results on disk,
     executor takeover, owed records, recovery of runs, cleanup, then jobs.
 - **BUILD-20 — Tests.** Scripted time in unit tests; real processes and lease expiry in
-  the path-gated integration tier (hgl-ai#305).
+  the periodic integration tier (hgl-ai#1942).
   - **The acceptance case** (live NATS JetStream, real processes, `locks_max_age` of
     seconds). Builder P serves label L and runs job J with a live child. `SIGSTOP` P. The
     lease expires. S, on another work root and host id, takes L: its epochs are written,

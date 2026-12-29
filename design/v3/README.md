@@ -119,8 +119,10 @@ choice of a worker for each task. An upgrade is
 
 Where the first draft of v3 had followed the code and not `design/`, it now follows
 `design/`. The watcher and the notifier are units of their own. A role speaks to the hub
-only through its bridge. No turn waits on a build. A question is an event. Each revision of
-the rules document is recorded on the forge. Page 7 lists all of these.
+only through its bridge. An implementor may run Cargo on local edits, fix a failure and
+run again in the same turn. These checks produce no build record or verdict. For a builder
+or tester request the role pushes and ends the turn. A question is an event. Each revision
+of the rules document is recorded on the forge. Page 7 lists all of these.
 
 ## Decided by the owner
 
@@ -335,6 +337,8 @@ the owner any that should be the owner's.
     head and the `main` that the result names.
 15. **No state of a tree is recorded for a build.** With the round end, every build of a
     role's tree is of a pushed commit. The `tree record` of the earlier text goes.
+    This decision records the rule at the time. For the current exception for local Cargo
+    checks (hgl-ai#6517), see [page 5](5-build-and-change.md#where-a-unit-is-built-and-tested).
 16. **A debugger or a test writer counts in its account's limit only while an ask of it
     is open.** It stays bound, with its session and its tree, until the task is over
     (decision 9). An idle one takes no room of the limit. Otherwise one debug would cost

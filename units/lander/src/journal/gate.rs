@@ -6,7 +6,7 @@ use crate::{
     builds::{Change, DispatchPass, Want},
     contract_read,
     evidence::{
-        Checked, Passed, Review, Target, Writers, complete_originals, main_carries, reviews,
+        Checked, Passed, Review, Target, Writers, complete_originals, main_carries, merged, reviews,
     },
     follow,
     git::full_head,
@@ -60,6 +60,8 @@ pub struct Asked {
     /// The first EVT place proved to be of this visit, or 0 if the lander saw
     /// no other visit before.
     pub began: u64,
+    /// Receiver heads and their exclusive EVT bounds, ending at this visit.
+    pub trail: Vec<(String, u64)>,
 }
 
 /// A bound place as the hub gave it, before what it holds was read.
@@ -520,12 +522,40 @@ impl Gate<'_> {
             policy
         };
         let rules = policy.as_ref().map_err(String::as_str);
+        // On line 1: the coordinator asks for the read itself, and would take
+        // another line for a missing review or sign-off.
+        let contract = self.unit == plan::CONTRACTS;
+        let needed = match contract {
+            true => Ok(true),
+            false => Box::pin(read_needed(remote, target, staged, &file, stage)).await,
+        };
+        let read = needed.and_then(|needed| {
+            if !needed {
+                return Ok(None);
+            }
+            // Read the designer from the current rules on every check.
+            let designer = policy.as_ref().ok().and_then(PolicyDoc::designer);
+            let listed = revocations(&file)?;
+            let revoked = |who: &str, seq| (self.revoked)(who, seq) || listed(who, seq);
+            contract_read::check(target, &originals, present, designer, contract, revoked).map(Some)
+        });
         let facts = self
             .facts(
-                remote, target, names, &originals, after, &file, rules, stage,
+                remote,
+                target,
+                names,
+                &originals,
+                after,
+                &file,
+                rules,
+                stage,
+                read.as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .map(|r| (r, present.after)),
             )
             .await;
-        let mut facts = match facts {
+        let facts = match facts {
             Ok(facts) => Some(facts),
             Err(e) => {
                 let unread = (!e.is::<Broken>()).then(|| format!("the review is not judged: {e}"));
@@ -536,30 +566,7 @@ impl Gate<'_> {
                 none
             }
         };
-        // On line 1: the coordinator asks for the read itself, and would take
-        // another line for a missing review or sign-off.
-        let contract = self.unit == plan::CONTRACTS;
-        let needed = match contract {
-            true => Ok(true),
-            false => Box::pin(read_needed(remote, target, staged, &file, stage)).await,
-        };
-        let read = match st.take(1, needed) {
-            Some(true) => {
-                // By the rules read above, at each check: they can name another
-                // designer while the gate runs.
-                let designer = policy.as_ref().ok().and_then(PolicyDoc::designer);
-                let read = revocations(&file).and_then(|listed| {
-                    let revoked = |who: &str, seq| (self.revoked)(who, seq) || listed(who, seq);
-                    contract_read::check(target, &originals, present, designer, contract, revoked)
-                });
-                st.take(1, read)
-            }
-            _ => None,
-        };
-        if let (Some(facts), Some(read)) = (&mut facts, &read) {
-            facts.early =
-                contract_read::early(target, &originals, present.after, read, &facts.receipts);
-        }
+        let read = st.take(1, read).flatten();
         // Taken below, in the order of the lines. The review needs it here.
         let tier = match &risk {
             Some((_, labels)) => Some(
@@ -752,13 +759,19 @@ impl Gate<'_> {
         file: &Value,
         policy: Result<&PolicyDoc, &str>,
         stage: Stage<'_>,
+        read: Option<(&contract_read::Read, u64)>,
     ) -> Result<Checked<'a>> {
         let broken = |at: String| anyhow::Error::new(Broken(at));
-        let chain = Writers::trace(&target, originals).map_err(broken)?;
         ensure!(
             full_head(target.main) && remote.ws.commit_exists(target.main).await?,
             "missing staged main"
         );
+        let published = match stage {
+            Stage::Single => target.main,
+            Stage::Member { base, .. } => base,
+        };
+        let links = merged::links(&remote.ws, target, originals, published).await?;
+        let chain = Writers::trace(&target, originals, &links).map_err(broken)?;
         let mut on_main = BTreeSet::from([target.main]);
         prove_ancestors(
             remote,
@@ -773,10 +786,9 @@ impl Gate<'_> {
         let global = crate::tier::global_paths(file, target.repo)?;
         let listed = revocations(file)?;
         // A writer's own signoff must never cause a Git read.
-        let reviews = reviews(target, originals, &writers, after, |sender, seq| {
-            (self.revoked)(sender, seq) || listed(sender, seq)
-        })
-        .map_err(anyhow::Error::msg)?;
+        let revoked = |sender: &str, seq| (self.revoked)(sender, seq) || listed(sender, seq);
+        let reviews =
+            reviews(target, originals, &writers, after, revoked).map_err(anyhow::Error::msg)?;
         let mut mains = BTreeMap::new();
         let build = |on_main: &BTreeSet<&str>, mains: &BTreeMap<&str, MainFact>| {
             Checked::from_originals(
@@ -835,27 +847,48 @@ impl Gate<'_> {
                 mains.insert(reviewed, fact);
             }
         }
-        let facts = build(&on_main, &mains).with_unread_bases(&own);
-        let open = facts.unanswered_finding(policy, rule.as_ref());
-        let Some(open) = open.filter(|open| !open.old_main) else {
-            return Ok(facts);
+        let mut facts = build(&on_main, &mains).with_unread_bases(&own);
+        if let Some(open) = facts
+            .unanswered_finding(policy, rule.as_ref())
+            .filter(|open| !open.old_main)
+        {
+            // An open finding stops the landing. Whether it waits for a review of this main
+            // (#3526) can depend on the base of one that no stage can use.
+            let later = usable(true);
+            let later = reviews
+                .eligible
+                .iter()
+                .filter(|r| r.seq() > open.at && later.contains(&r.seq()));
+            own.extend(later.clone().map(Review::seq));
+            prove_ancestors(
+                remote,
+                target.main,
+                later.filter_map(Review::base),
+                &mut on_main,
+            )
+            .await?;
+            facts = build(&on_main, &mains).with_unread_bases(&own);
+        }
+        // The exact reviews can only settle the rule if the last stage
+        // was asked for after the designer's read.
+        let mark_early = |facts: &mut Checked<'_>| {
+            if let Some((read, after)) = read {
+                facts.early = contract_read::early(target, originals, after, read, &facts.receipts);
+            }
         };
-        // An open finding stops the landing. Whether it waits for a review of this main
-        // (#3526) can depend on the base of one that no stage can use.
-        let later = usable(true);
-        let later = reviews
-            .eligible
-            .iter()
-            .filter(|r| r.seq() > open.at && later.contains(&r.seq()));
-        own.extend(later.clone().map(Review::seq));
-        prove_ancestors(
-            remote,
-            target.main,
-            later.filter_map(Review::base),
-            &mut on_main,
-        )
-        .await?;
-        Ok(build(&on_main, &mains).with_unread_bases(&own))
+        mark_early(&mut facts);
+        if let (Some(asked), Some(rule)) = (self.asked.ok(), rule.as_ref())
+            && links.contains_key(target.head)
+            && !judged(policy, &facts, &self.limits).holds()
+        {
+            merged::extend(
+                &remote.ws, originals, &writers, &links, &global, revoked, asked, policy, rule,
+                &mut facts,
+            )
+            .await;
+            mark_early(&mut facts);
+        }
+        Ok(facts)
     }
 
     /// Work out again what this member has to prove, and take it from the shared gate.

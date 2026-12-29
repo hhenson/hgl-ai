@@ -1,0 +1,188 @@
+use super::*;
+
+#[tokio::test]
+async fn row_metadata_survives_reorder_and_unrelated_edits_and_tracks_reverts() {
+    let (_, ctx) = fixture();
+    let base = ok(&ctx, &set("base", "tasks_in_hand", json!(2))).await;
+    let mut rows = json!([
+        {"id":"fast","when":{"repo":["compiler"]},"steps":{"ready":{"needs":[]}},"set":"ignored"},
+        {"id":"other","when":{"repo":["other"]},"steps":{}}
+    ]);
+    let first = ok(&ctx, &set("first", "flow", rows.clone())).await;
+    let saved = current(&ctx).await["flow"].clone();
+    assert_eq!(saved[0]["set"]["rev"], base["revision"]);
+    assert_eq!(saved[0]["set"]["by"], "op");
+    assert_eq!(saved[0]["set"]["reason"], "adjust");
+    assert_eq!(saved[0]["set"], saved[1]["set"]);
+    assert!(
+        first["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("tested-alone")
+    );
+
+    rows.as_array_mut().unwrap().swap(0, 1);
+    let moved = ok(&ctx, &set("move", "flow", rows.clone())).await;
+    assert_eq!(current(&ctx).await["flow"], json!([saved[1], saved[0]]));
+    let replay = ok(&ctx, &set("same", "flow", rows.clone())).await;
+    assert_eq!(replay["state"], "unchanged");
+    assert_eq!(replay["revision"], moved["revision"]);
+
+    let batch = ok(&ctx, &set("batch", "lander.batch.compiler", json!(0))).await;
+    assert_eq!(current(&ctx).await["lander"]["batch"]["compiler"], 0);
+    assert_eq!(current(&ctx).await["flow"], json!([saved[1], saved[0]]));
+    rows[1]["steps"]["ready"]["needs"] = json!(["tested-alone"]);
+    let edited = ok(&ctx, &set("edit", "flow", rows)).await;
+    let after = current(&ctx).await;
+    assert_eq!(after["flow"][0], saved[1]);
+    assert_eq!(after["flow"][1]["set"]["rev"], batch["revision"]);
+
+    let denied = controller(revert("denied-undo", &first["revision"]));
+    refuse(&ctx, &denied).await;
+    ok(&ctx, &revert("operator-undo", &first["revision"])).await;
+    let after = current(&ctx).await;
+    assert_eq!(after["flow"][0]["set"]["rev"], edited["revision"]);
+    assert_eq!(after["flow"][1], saved[1]);
+}
+
+#[tokio::test]
+async fn rejects_malformed_rows_and_proofs_that_the_step_cannot_read() {
+    let (_, ctx) = fixture();
+    for (i, (row, why)) in [
+        (json!({"id":"f","steps":{"ready":{}}}), "invalid flow"),
+        (
+            json!({"id":"f","steps":{},"when":{"branch":["main"]}}),
+            "unread condition branch",
+        ),
+        (
+            json!({"id":"f","steps":{"ready":{"needs":[]}},"when":{"labels":["urgent"]}}),
+            "unread condition labels",
+        ),
+        (
+            json!({"id":"f","steps":{"publish":{"needs":[]}}}),
+            "unread step publish",
+        ),
+        (
+            json!({"id":"f","steps":{"land":{"needs":["benchmarked"]}}}),
+            "cannot read proof benchmarked",
+        ),
+        (
+            json!({"id":"f","steps":{"ready":{"needs":["tested"]}}}),
+            "cannot read proof tested",
+        ),
+        (
+            json!({"id":"f","steps":{"join":{"needs":["signed","signed"]}}}),
+            "repeats proof signed",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reply = Rules
+            .request(&ctx, &set(&format!("bad-{i}"), "flow", json!([row])))
+            .await;
+        assert_eq!(reply.state, State::Refused);
+        assert!(reply.reason.unwrap().contains(why));
+        assert!(ctx.hub.doc_get(RULES).await.unwrap().is_none());
+    }
+    for (i, (key, value)) in [
+        ("flow.row", json!({})),
+        ("lander.batch.compiler", json!(65)),
+        ("lander.batch.bad/repo", json!(2)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        refuse(&ctx, &set(&format!("invalid-{i}"), key, value)).await;
+    }
+}
+
+#[tokio::test]
+async fn default_document_has_no_flow_and_show_reports_active_omissions() {
+    let (_, ctx) = fixture();
+    store::apply(ctx.hub.as_ref(), store::Input::Initialize)
+        .await
+        .unwrap();
+    let show = ["rules", "show", "flow"].map(String::from);
+    let empty = command::run(ctx.hub.as_ref(), &show, None).await.unwrap();
+    assert_eq!(empty.value["flow"], json!([]));
+    assert!(empty.value.get("warnings").is_none());
+    assert!(current(&ctx).await.get("flow").is_none());
+    assert!(current(&ctx).await.get("lander").is_none());
+
+    let active = ok(
+        &ctx,
+        &set(
+            "policy",
+            "flow",
+            json!([
+                    {"id":"broad","when":{"repo":["hgl-*"]},"steps":{"land":{"needs":["tested"]}}},
+            {"id":"narrow","when":{"repo":["hgl-compiler*"]},"steps":{}}
+                ]),
+        ),
+    )
+    .await;
+    let shown = command::run(ctx.hub.as_ref(), &show, None).await.unwrap();
+    assert_eq!(shown.value["flow"], current(&ctx).await["flow"]);
+    assert_eq!(shown.value["warnings"], active["warnings"]);
+    assert_eq!(active["warnings"].as_array().unwrap().len(), 7);
+    assert!(shown.text.contains("narrow is never reached"));
+    assert!(shown.text.contains("no-hold"));
+    assert!(!shown.text.contains("omits tested"));
+    let unrelated = ok(&ctx, &set("unrelated", "tasks_in_hand", json!(3))).await;
+    assert_eq!(unrelated["warnings"], active["warnings"]);
+
+    ok(&ctx, &set("clear", "flow", Value::Null)).await;
+    let cleared = command::run(ctx.hub.as_ref(), &show, None).await.unwrap();
+    assert_eq!(cleared.value["flow"], empty.value["flow"]);
+    assert!(cleared.value.get("warnings").is_none());
+}
+
+#[tokio::test]
+async fn a_repository_outside_the_configured_flow_keeps_the_default_proofs() {
+    let (_, ctx) = fixture();
+    ok(
+        &ctx,
+        &set(
+            "policy",
+            "flow",
+            json!([{
+                "id":"compiler",
+                "when":{"repo":["hgl-compiler*"]},
+                "steps":{"ready":{"needs":[]},"join":{"needs":[]},"land":{"needs":[]}}
+            }]),
+        ),
+    )
+    .await;
+
+    // This unit writes the policy. Exercise the contract's selection and
+    // fallback against what a consumer reads from the stored document.
+    let doc = current(&ctx).await;
+    let needs = |repo: &str, step: &str| {
+        let chosen = doc["flow"].as_array().unwrap().iter().find(|row| {
+            let patterns: Vec<_> = row["when"]["repo"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            crate::glob::covers(&patterns, repo, &mut crate::glob::Budget::new(1_000_000))
+                == Some(true)
+        });
+        chosen
+            .and_then(|row| row["steps"][step].get("needs"))
+            .cloned()
+            .unwrap_or_else(|| json!(crate::flow::proofs(step).unwrap().collect::<Vec<_>>()))
+    };
+    let baseline: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/rules/doc.rules.v2.examples/ok/flow-as-today.json"
+    ))
+    .unwrap();
+    for step in ["ready", "join", "land"] {
+        assert_eq!(needs("hgl-compiler-next", step), json!([]));
+        assert_eq!(
+            needs("hgl-ai", step),
+            baseline["flow"][0]["steps"][step]["needs"]
+        );
+    }
+}
