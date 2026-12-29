@@ -437,6 +437,11 @@ impl<'a> Reader<'a> {
                 }
                 b'<' if suite_root(rest) => return true,
                 b'<' if element_start(rest) => {
+                    if let Some(length) = printed_object(rest) {
+                        self.pos += length;
+                        self.log_prefix = Some(self.pos);
+                        continue;
+                    }
                     // Check the candidate's ancestors from the outermost
                     // element, including across line and attribute boundaries.
                     let Some(token) = self.next(None) else {
@@ -991,6 +996,36 @@ fn element_start(rest: &[u8]) -> bool {
         rest.get(1),
         Some(b'a'..=b'z' | b'A'..=b'Z' | b'_' | b':' | b'/' | 128..=255)
     )
+}
+
+/// The length of an object as Python prints it, such as `<function f at 0x7f00>` or
+/// `<class 'int'>`. One of its words is a number or a quoted text, where a tag has only
+/// attribute names. It is on one line and holds no `=` and no other `<`, except the names
+/// of local functions, so it cannot hide a part of a report.
+fn printed_object(rest: &[u8]) -> Option<usize> {
+    let mut end = 1;
+    loop {
+        match *rest.get(end)? {
+            b'>' => break,
+            b'<' => {
+                let local: [&[u8]; 2] = [b"<locals>", b"<lambda>"];
+                end += local.iter().find(|name| rest[end..].starts_with(name))?.len();
+            }
+            b'\r' | b'\n' | b'=' => return None,
+            _ => end += 1,
+        }
+    }
+    let object = &rest[1..end];
+    let name = tag_name(object);
+    let is_value = |word: &[u8]| match word {
+        [b'0'..=b'9', ..] => true,
+        [first @ (b'"' | b'\''), text @ .., last] => first == last && !text.contains(first),
+        _ => false,
+    };
+    (!name.starts_with(b"/")
+        && !report_element(name)
+        && object[name.len()..].split(u8::is_ascii_whitespace).any(is_value))
+    .then_some(end + 1)
 }
 
 fn suite_root(rest: &[u8]) -> bool {

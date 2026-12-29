@@ -1542,6 +1542,65 @@ fn same_named_cases_in_different_xml_suites_keep_both_byte_ranges() {
     }
 }
 
+/// pytest prints the arguments of a failed test. The report itself is another file.
+#[test]
+fn printed_objects_in_a_log_are_not_a_broken_report() {
+    let failure = |object: &str| {
+        format!(
+            "=================== FAILURES ===================\n\
+             ____ test_wiring[dmap-session] ____\n\n\
+             run = {object}, in_session = True\n\n\
+             >       assert places == expected\n\
+             E       ValueError: not enough values to unpack (expected 2, got 0)\n\n\
+             FAILED tests/test_wiring.py::test_wiring[dmap-session]\n"
+        )
+    };
+    let read = |log: &str| {
+        parse(
+            ParserKind::Junit,
+            log.as_bytes(),
+            None,
+            &Reports { files: vec![] },
+        )
+    };
+    let passed = r#"<testsuite><testcase name="ok"/></testsuite>"#;
+    let cut = r#"<testsuite><testcase name="ok"/><testcase name="cut">"#;
+    for object in [
+        "<function _distribute_a_graph at 0x000001A36CCEE840>",
+        "<function test.<locals>.<lambda> at 0x7f00>",
+        "<tests.Graph object at 0x7f00>",
+        "<class 'int'>",
+        "<Color.RED: 1>",
+    ] {
+        let log = failure(object);
+        let p = read(&log);
+        assert!(!p.incomplete_xml && p.tests.is_empty(), "{log}");
+        let p = read(&format!("{log}{passed}\n"));
+        assert!(!p.incomplete_xml && p.tests.len() == 1, "{log}");
+        // What follows it on the line or below is still read.
+        for broken in [cut, "<testcase name=\"cut\">", "<wrapper>", "</testsuite>"] {
+            for log in [format!("{log}{broken}\n"), format!("{object} {broken}\n")] {
+                assert!(read(&log).incomplete_xml, "{log}");
+            }
+        }
+    }
+    // A tag, a part of a report or a line that ends too early is still not text.
+    for object in [
+        "<wrapper>",
+        "<wrapper open>",
+        "<wrapper size=\"1\">",
+        "<wrapper size=1 at 0x7f00>",
+        "<testcase at 0x7f00>",
+        "<failure 'int'>",
+        "</wrapper at 0x7f00>",
+        "<function f at 0x7f00",
+        "<function <testcase> at 0x7f00>",
+    ] {
+        let log = failure(object);
+        assert!(read(&log).incomplete_xml, "{log}");
+    }
+}
+
 #[test]
 fn junit_from_reports_and_log() {
     for (file, kind) in [
