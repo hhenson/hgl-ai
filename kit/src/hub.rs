@@ -1100,7 +1100,8 @@ pub type Revisions = BoxStream<'static, Result<Doc>>;
 /// `BusError` of v2, without what stays with the units that use it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HubError {
-    /// Exit code 10.
+    /// Exit code 10. For a write, the outcome may be unknown. If the hub received
+    /// the write or it is still in transit, it may take effect after this error.
     #[error("hub unreachable at {url}: {reason}")]
     Unreachable { url: String, reason: String },
     /// The hub refused what this identity may not publish, write, send or read.
@@ -1128,6 +1129,9 @@ pub type Result<T, E = HubError> = std::result::Result<T, E>;
 
 /// The hub, as one identity has connected to it. Each implementation is one of these:
 /// [`memory::MemoryHub`] for the unit tier and the hub on NATS for the rest.
+/// A write that returns [`HubError::Unreachable`] may still take effect. Retry an
+/// event or note with the same id to use the duplicate window in [`Self::publish`].
+/// A document write still has to meet its original revision condition when applied.
 #[async_trait]
 pub trait Hub: Send + Sync {
     /// The identity this connection publishes as: the envelope's sender.
