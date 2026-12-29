@@ -724,9 +724,11 @@ impl Writers {
             .filter(|h| crate::events::commit(h))
             .ok_or("missing turn end head")?;
             tips.insert(id, end);
-            starts.insert(start);
-            if start != end && links.insert(end, start).is_some() {
-                return Err("conflicting writer chain");
+            if start != end {
+                starts.insert(start);
+                if links.insert(end, start).is_some() {
+                    return Err("conflicting writer chain");
+                }
             }
             let origin = began
                 .filter(|s| s.carried.is_some() || s.wrote.is_some())
