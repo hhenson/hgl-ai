@@ -19,15 +19,15 @@ pub(crate) const PREFIX: &str = "doc.tester.run.";
 // The run includes the original ask and about, which publication strips.
 const RUN_LIMIT: usize = hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES - (64 << 10);
 
-/// What a row keeps in a result that is too large: the outcome, and the word
-/// of the build's plan, which readers compare with it.
-const KEPT: [&str; 6] = [
+/// Keep the outcome, the build's plan and the resources supplied or missing.
+const KEPT: [&str; 7] = [
     "name",
     "status",
     "flaky",
     "selection",
     "trigger_skip",
     "left_for",
+    "resources",
 ];
 /// What a row keeps beside it while there is room: a restart reserves by these.
 const MEASURED: [&str; 3] = ["jobs", "peak_bytes", "reserved_bytes"];
@@ -2638,6 +2638,23 @@ mod tests {
         let many = of(RUN_LIMIT / 70);
         assert_eq!(many["steps"][7], json!({"name":"suite-7","status":"pass"}));
         assert_eq!(many["status"], "pass");
+    }
+
+    #[test]
+    fn compact_run_keeps_taken_keys_and_missing_reasons() {
+        let resources = json!([
+            {"name":"support","mode":"plain","status":"taken","key":"1".repeat(64)},
+            {"name":"other","status":"missing","reason":"ambiguous"}
+        ]);
+        let mut run = json!({"status":"pass","steps":[{
+            "name":"suite","status":"pass","resources":resources,
+            "artifacts":["x".repeat(RUN_LIMIT)]
+        }]});
+        assert!(serde_json::to_vec(&run).unwrap().len() > RUN_LIMIT);
+        fit_result(&mut run).unwrap();
+        assert_eq!(run["status"], "pass");
+        assert_eq!(run["steps"][0]["resources"], resources);
+        assert!(run["steps"][0].get("artifacts").is_none());
     }
 
     #[test]

@@ -546,6 +546,7 @@ mod tests {
                 sockets: false,
                 terminal: false,
                 sdks: vec![],
+                resources: vec![],
                 macos_debug: false,
             };
             self.states.attempt(&self.ws, &step, cancel)

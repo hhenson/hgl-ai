@@ -7,7 +7,7 @@ use std::time::Instant;
 use super::{Options, read_log, test_retry};
 use crate::build::{FailedAttempt, StepStatus, StepSummary};
 use crate::exec::{
-    ArtifactVersions, Cancel, Executor, HostError, StepRun, StepSpec, Workspace, expand_vars,
+    ArtifactVersions, Cancel, Executor, HostError, StepRun, StepSpec, Workspace, step_value,
 };
 use crate::parse::{self, Parsed, Reports};
 use crate::recipe::{Need, Recipe, Step, sdk_var};
@@ -315,18 +315,29 @@ impl StepContext<'_> {
         ];
         let reserved = |key: &str| paths.iter().any(|(k, _)| key.eq_ignore_ascii_case(k));
         let mut env = self.build_env.clone();
-        env.retain(|(key, _)| !reserved(key));
+        let resource = |key: &str| key.starts_with("HGL_AI_RESOURCE_");
+        env.retain(|(key, _)| !reserved(key) && !resource(key));
         env.extend_from_slice(&paths);
         for n in exec.sdk_names() {
             if let Some(p) = exec.sdk(&n) {
                 env.push((sdk_var(&n), p));
             }
         }
+        let mut resources = Vec::new();
         let mut sdks = Vec::new();
         let mut tools = Vec::new();
         for need in step.needs() {
             match &need {
                 Need::Step(_) => {} // The coordinator checks planned prerequisites.
+                Need::Resource(name, _) => {
+                    let var = format!("HGL_AI_RESOURCE_{}", name.to_ascii_uppercase());
+                    if let Some(item) = self.opts.resources.get(&need.to_string()) {
+                        if let Some(dir) = &item.directory {
+                            env.push((var, dir.path().display().to_string()));
+                        }
+                        resources.push(item.clone());
+                    }
+                }
                 Need::Sdk(n) => match exec.sdk(n) {
                     Some(p) => {
                         env.push((sdk_var(n), p));
@@ -356,11 +367,14 @@ impl StepContext<'_> {
             if matches!(k.as_str(), "HGL_AI_BUILD_COLD" | "HGL_AI_RECORD") {
                 continue;
             }
-            if reserved(k) {
+            if reserved(k) || resource(k) {
                 continue;
             }
-            let v = expand_vars(v, &env);
-            env.push((k.clone(), v));
+            if let Some(v) = step_value(v, &env) {
+                env.push((k.clone(), v));
+            } else {
+                env.retain(|(key, _)| key != k);
+            }
         }
         let named = named_compilers(step, &env);
         tools.extend(named.map(|(name, tool)| (format!("{name}={tool}"), tool.to_owned())));
@@ -391,6 +405,7 @@ impl StepContext<'_> {
             sockets: step.sockets,
             terminal: step.terminal,
             sdks,
+            resources,
             macos_debug: step.macos_debug.unwrap_or(false),
         })
     }
