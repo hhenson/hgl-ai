@@ -135,7 +135,7 @@
     {
       "description": "A release of a unit (the release card builds every unit): the commit on `base_sha` and the version. The release unit's also names each unit's artifact it packs by its build (`packed`, by `packing.v1`), which it reads for a replacement. Built, it hands on the unit's `tests.toml` whole.",
       "$ref": "packing.v1.schema.json",
-      "properties": {"purpose": {"const": "release"}, "notify": {"type": "null"}, "notify_parts": {"type": "null"}, "worktree": {"const": false}, "steps": {"items": {"properties": {"changed_paths": {"type": "null"}}}}, "without": {"type": "null"}},
+      "properties": {"purpose": {"const": "release"}, "notify": {"type": "null"}, "notify_parts": {"type": "null"}, "worktree": {"const": false}, "steps": {"items": {"properties": {"changed_paths": {"type": "null"}, "left_for": {"type": "null"}}}}, "without": {"type": "null"}},
       "required": ["base_sha", "version"],
       "oneOf": [
         {"properties": {"status": {"const": "fail"}}},
@@ -151,7 +151,7 @@
     {
       "description": "An artifact: the landed commit (`head` and `base_sha` are that commit of `main`) and the version that deploy selects. The one purpose that takes `without`. Built, it hands on the unit's `tests.toml` whole.",
       "$ref": "packing.v1.schema.json",
-      "properties": {"purpose": {"const": "artifact"}, "notify": {"type": "null"}, "notify_parts": {"type": "null"}, "worktree": {"const": false}, "steps": {"items": {"properties": {"changed_paths": {"type": "null"}}}}},
+      "properties": {"purpose": {"const": "artifact"}, "notify": {"type": "null"}, "notify_parts": {"type": "null"}, "worktree": {"const": false}, "steps": {"items": {"properties": {"changed_paths": {"type": "null"}, "left_for": {"type": "null"}}}}},
       "required": ["base_sha", "version"],
       "oneOf": [
         {"properties": {"status": {"const": "fail"}}},

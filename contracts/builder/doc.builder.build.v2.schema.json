@@ -97,7 +97,7 @@
             "$ref": "summary.v1.schema.json#/properties/steps/items/properties/trigger_skip"
           },
           "left_for": {
-            "description": "Added (hgl-ai#6210): left out by its `on` for the train to run. Beside `trigger_skip`, and no pass. The run has it in its row. Only a Ready build has it, in `steps` or here: `evt.builder.built` refuses it on a gate, and holds a Ready row to `ready-row.v1`. This schema has no choice by purpose and gains none in v2, so a reader of the record checks both.",
+            "description": "Added (hgl-ai#6210): left out by its `on` for the train to run. Beside `trigger_skip`, and no pass. The run has it in its row. Only a Ready build has it, in `steps` or here: `evt.builder.built` refuses it on a gate, a release and an artifact, and holds a Ready row to `ready-row.v1`. This schema has no choice by purpose and gains none in v2, so a reader of the record checks both.",
             "$ref": "summary.v1.schema.json#/properties/steps/items/properties/left_for"
           }
         },
