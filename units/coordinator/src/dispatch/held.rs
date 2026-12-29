@@ -102,6 +102,8 @@ pub(super) struct Sets {
 /// The bridges' seats.
 #[derive(Clone, Default)]
 pub(super) struct Seats {
+    // Indexed separately from past writers, who may now be on another task.
+    running: BTreeMap<String, Task>,
     /// What each document says by itself.
     read: BTreeMap<String, Arc<Snapshot>>,
     /// The documents that say something of a task, or whose key names it.
@@ -125,15 +127,18 @@ fn unlist(index: &mut BTreeMap<Task, BTreeSet<String>>, task: &Task, key: &str) 
     }
 }
 
-/// The tasks that a seat's document is of.
-fn touched(key: &str, read: &Snapshot) -> BTreeSet<Task> {
-    let named = key.strip_prefix(Seats::PREFIX);
-    let named = match named.and_then(|key| Seat::from_key(key).ok()) {
-        Some(Seat::Worker { repo, issue, .. } | Seat::Topic { repo, issue, .. }) => {
+fn seat_task(key: &str) -> Option<Task> {
+    match Seat::from_key(key.strip_prefix(Seats::PREFIX)?).ok()? {
+        Seat::Worker { repo, issue, .. } | Seat::Topic { repo, issue, .. } => {
             Some(Task { repo, issue })
         }
-        _ => None,
-    };
+        Seat::Control { .. } => None,
+    }
+}
+
+/// The tasks that a seat's document is of.
+fn touched(key: &str, read: &Snapshot) -> BTreeSet<Task> {
+    let named = seat_task(key);
     let workers = read.workers.keys().map(|w| &w.task);
     let said = workers.chain(read.tasks.keys()).chain(read.unread.keys());
     said.cloned().chain(named).collect()
@@ -143,6 +148,7 @@ impl Shape for Seats {
     const PREFIX: &'static str = "doc.bridge.seat.";
 
     fn change(&mut self, key: &str, _: Option<&Doc>, new: Option<&Arc<Doc>>) -> Result<()> {
+        self.running.remove(key);
         if let Some(was) = self.read.remove(key) {
             for task in touched(key, &was) {
                 unlist(&mut self.of, &task, key);
@@ -153,6 +159,14 @@ impl Shape for Seats {
         let Some(new) = new else {
             return Ok(());
         };
+        let turn = &new.value["turn"];
+        if turn.is_object()
+            && let Some(task) = Task::deserialize(&turn["task"])
+                .ok()
+                .or_else(|| seat_task(key))
+        {
+            self.running.insert(key.into(), task);
+        }
         let mut read = Snapshot::default();
         read.take(key, &new.value);
         for task in touched(key, &read) {
@@ -170,6 +184,10 @@ impl Shape for Seats {
 }
 
 impl Seats {
+    pub fn running(&self) -> impl Iterator<Item = &Task> {
+        self.running.values()
+    }
+
     /// All that the seats say of each task with a worker that is not cleared, and
     /// of the named ones. Of the others only what cannot be read is in it.
     pub fn snapshot(&self, named: &[&Task]) -> Snapshot {
@@ -266,6 +284,7 @@ impl Tasks {
 pub(super) struct Open {
     pub repo: String,
     pub number: u64,
+    pub head: Option<String>,
     pub task: Option<Task>,
     /// The place that state folded it through, and when it wrote that.
     pub folded: Option<(u64, Time)>,
@@ -290,6 +309,7 @@ impl Shape for Pulls {
         let open = Open {
             repo: pr["repo"].as_str().context("missing repo")?.into(),
             number: pr["number"].as_u64().context("missing PR")?,
+            head: pr["head"].as_str().map(str::to_owned),
             task: pr.get("task").map(Task::deserialize).transpose()?,
             folded: pr["folded"]["place"].as_u64().map(|at| (at, new.created)),
         };
@@ -393,6 +413,26 @@ mod tests {
             Some(old) => hub.doc_update(key, value, old.revision).await.unwrap(),
             None => hub.doc_create(key, value).await.unwrap(),
         };
+    }
+
+    #[tokio::test]
+    async fn running_turns_follow_the_current_task_only() {
+        let hub = client("bridge");
+        let set = Set::<Seats>::default();
+        let key = key("pin", 8);
+        let mut doc = seat("pin", 8, false, 7);
+        doc["turn"] = json!({"id":"active"});
+        write(&hub, &key, doc.clone()).await;
+        let (seats, _) = set.newest(&hub).await.unwrap();
+        assert!(seats.keys(&task(7)).any(|k| k == &key));
+        assert_eq!(seats.running().cloned().collect::<Vec<_>>(), [task(8)]);
+        doc["turn"]["task"] = json!(task(9));
+        write(&hub, &key, doc.clone()).await;
+        let (seats, _) = set.newest(&hub).await.unwrap();
+        assert_eq!(seats.running().cloned().collect::<Vec<_>>(), [task(9)]);
+        doc["turn"] = Value::Null;
+        write(&hub, &key, doc).await;
+        assert_eq!(set.newest(&hub).await.unwrap().0.running().count(), 0);
     }
 
     #[tokio::test]

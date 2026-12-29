@@ -5,7 +5,6 @@ use chrono::Duration;
 use hgl_ai_kit::{
     Doc, Draft, Time,
     clock::{parse_stamp, utc_stamp},
-    hub::key_token,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -33,23 +32,6 @@ struct Job {
 
 fn stamp(v: &Value) -> Option<Time> {
     parse_stamp(v.as_str()?)
-}
-
-fn token(part: &str) -> Result<String> {
-    key_token(part).map_err(anyhow::Error::msg)
-}
-
-async fn save(hub: &dyn Hub, key: &str, old: Option<&Doc>, value: Value) -> Result<()> {
-    match old {
-        Some(d) if d.value == value => (),
-        Some(d) => {
-            hub.doc_update(key, value, d.revision).await?;
-        }
-        None => {
-            hub.doc_create(key, value).await?;
-        }
-    }
-    Ok(())
 }
 
 async fn read(hub: &dyn Hub, key: &str) -> Result<Value> {
