@@ -26,8 +26,6 @@ pub mod service;
 pub mod settings;
 #[cfg(target_os = "linux")]
 pub mod slice_record;
-#[cfg(unix)]
-pub mod systemd;
 pub mod testing;
 pub mod way;
 #[cfg(windows)]

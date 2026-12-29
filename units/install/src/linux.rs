@@ -130,23 +130,31 @@ impl<'a> Host<'a> {
 }
 /// The same as [`control`], for a caller that limits it.
 pub fn user_manager(home: &Path, args: &[&str]) -> crate::sys::Cmd {
-    let mut cmd = crate::sys::Cmd::new("/usr/bin/systemctl")
+    let runtime = format!("/run/user/{}", unsafe { libc::geteuid() });
+    crate::sys::Cmd::new("/usr/bin/systemctl")
         .args(["--user", "--no-ask-password", "--no-pager"])
         .args(args.iter().copied())
-        .env("HOME", home.display().to_string());
-    for (key, value) in hgl_ai_kit::systemd::user_manager_env() {
-        cmd = cmd.env(key, value);
-    }
-    cmd.bounded_output(1 << 16)
+        .env("HOME", home.display().to_string())
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={runtime}/bus"),
+        )
+        .bounded_output(1 << 16)
 }
 
 /// The user manager of this login.
 pub fn control(home: &Path, args: &[&str]) -> Result<String> {
+    let runtime = format!("/run/user/{}", unsafe { libc::geteuid() });
     let out = Command::new("systemctl")
         .args(["--user", "--no-ask-password", "--no-pager"])
         .args(args)
         .env("HOME", home)
-        .envs(hgl_ai_kit::systemd::user_manager_env())
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={runtime}/bus"),
+        )
         .stdin(Stdio::null())
         .output()?;
     let text = String::from_utf8(out.stdout)?;

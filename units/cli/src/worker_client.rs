@@ -93,6 +93,8 @@ fn resolve(home: &Path, unit: &str) -> Selection {
 }
 
 fn systemd_show(mut command: Command, name: &str) -> Command {
+    // A non-login invocation can inherit a different account's bus or no bus at all.
+    let runtime = format!("/run/user/{}", unsafe { libc::geteuid() });
     command
         .args([
             "--user",
@@ -100,7 +102,11 @@ fn systemd_show(mut command: Command, name: &str) -> Command {
             "--property=LoadState,ActiveState,MainPID",
             name,
         ])
-        .envs(hgl_ai_kit::systemd::user_manager_env());
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={runtime}/bus"),
+        );
     command
 }
 
@@ -421,8 +427,10 @@ mod tests {
         fs::write(config.join(a), "").unwrap();
         fs::write(config.join("hgl-v3-builder-b.service"), "").unwrap();
 
-        let [(_, runtime), (_, bus)] = hgl_ai_kit::systemd::user_manager_env();
-        let other_uid = u32::from(runtime == "/run/user/0");
+        let uid = unsafe { libc::geteuid() };
+        let runtime = format!("/run/user/{uid}");
+        let bus = format!("unix:path={runtime}/bus");
+        let other_uid = u32::from(uid == 0);
         let other_runtime = format!("/run/user/{other_uid}");
         let other_bus = format!("unix:path={other_runtime}/bus");
         let proc_exe = Path::new("/proc").join("41").join("exe");
