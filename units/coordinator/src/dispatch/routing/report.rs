@@ -30,6 +30,8 @@ pub(in crate::dispatch) struct Report {
     /// None if the rules name no controller.
     to: Option<Seat>,
     reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message_reason: Option<String>,
     text: String,
     /// Its decision is out; its note was held before #3677.
     decided: bool,
@@ -308,6 +310,7 @@ pub(super) struct Halted {
     pub head: Option<String>,
     pub what: String,
     pub said: Vec<(String, String)>,
+    pub message: Option<String>,
 }
 
 impl Halted {
@@ -315,6 +318,13 @@ impl Halted {
         let b = &m.body;
         let name = worker.seat().written();
         let turn = b["id"].as_str().unwrap_or_default();
+        let message = match halt {
+            Halt::Blocked => b["text"].as_str(),
+            Halt::Refused => None,
+            _ => b["summary"].as_str(),
+        }
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_owned);
         let mut head = b["end_head"].as_str().map(str::to_owned);
         let (rule, what, said) = match halt {
             Halt::Idle { refused, owed } => {
@@ -413,11 +423,10 @@ impl Halted {
                     Some(turn) => format!("in turn {turn}"),
                     None => "in a turn that the bridge no longer shows".into(),
                 };
-                let words = b["text"].as_str().unwrap_or_default().to_owned();
                 (
                     "worker-blocked",
                     format!("{name} says {turn} that it is blocked"),
-                    vec![("its words".to_owned(), words)],
+                    Vec::new(),
                 )
             }
             Halt::Refused => {
@@ -437,6 +446,7 @@ impl Halted {
             head,
             what,
             said,
+            message,
         }
     }
 }
@@ -450,6 +460,7 @@ impl Report {
             head,
             what,
             said,
+            message,
         } = halted;
         let trigger = place.seq;
         let Task { repo, issue } = &worker.task;
@@ -477,7 +488,7 @@ impl Report {
             );
         }
         let what = single_line(&what, tuning.escalation_bytes);
-        let item = Item {
+        let mut item = Item {
             seq: trigger,
             head: format!("\nAt EVT {trigger} {what}.\n"),
             parts: said
@@ -486,6 +497,12 @@ impl Report {
                 .collect(),
         };
         let owner = matches!(decides, Decides::Owner);
+        if let Some(message) = &message {
+            item.parts.insert(
+                0,
+                format!("\n{}", excerpt(message, tuning.escalation_bytes)),
+            );
+        }
         let mut reason = what;
         for (k, v) in &said {
             reason += &format!("; {k}: {v}");
@@ -509,6 +526,7 @@ impl Report {
             reason_bytes: Some(tuning.escalation_bytes),
             // Masked above. Its escapes must not be escaped again.
             reason: crate::redact::bound(reason, tuning.escalation_bytes),
+            message_reason: message.map(|message| excerpt(&message, tuning.escalation_bytes)),
             text: fit(title, &[item], tuning.sendback_note_bytes.min(ESCALATION)),
             worker,
             decided: false,
@@ -615,17 +633,41 @@ impl Report {
         };
         let id = self.id();
         let (id, rule, reason) = if reminder {
+            let mut summary = format!("Still waiting after a day. {}", self.reason);
+            if let Some(first) = self.message_reason.as_deref().and_then(|text| {
+                text.lines().find_map(|line| {
+                    line.strip_prefix("> ").filter(|text| !text.trim().is_empty())
+                })
+            }) {
+                summary += " — ";
+                summary += first;
+            }
             (
                 format!("reminder-{id}"),
                 "worker-stop-reminder",
                 crate::redact::bound(
-                    format!("Still waiting after a day. {}", self.reason),
+                    summary,
                     self.reason_bytes
                         .unwrap_or_else(|| Tuning::default().escalation_bytes),
                 ),
             )
         } else {
             (id, self.rule.as_str(), self.reason.clone())
+        };
+        let reason = if reminder {
+            reason
+        } else if let Some(message) = &self.message_reason {
+            // Keep the reason's existing bound, including its heading.
+            let limit = self.reason_bytes.unwrap_or_else(|| Tuning::default().escalation_bytes);
+            let room = limit.saturating_sub(reason.len() + 2);
+            if room < super::sendback::CUT.len() && message.len() > room {
+                let keep = limit.saturating_sub(super::sendback::CUT.len() + 2);
+                format!("{}\n\n{}", crate::redact::bound(reason, keep), super::sendback::CUT)
+            } else {
+                format!("{reason}\n\n{}", bound_quote(message, room))
+            }
+        } else {
+            reason
         };
         let body = json!({"trigger":self.trigger,"rule":rule,"action":"escalate","to":to,
             "reason":reason,"candidates":[],
@@ -634,6 +676,25 @@ impl Report {
             .v(2)
             .id(id)
             .about(self.about())
+    }
+}
+
+fn excerpt(message: &str, limit: usize) -> String {
+    bound_quote(&quoted(message, usize::MAX), limit)
+}
+
+fn bound_quote(message: &str, limit: usize) -> String {
+    if message.len() <= limit {
+        return message.to_owned();
+    }
+    let cut = super::sendback::CUT;
+    let room = limit.saturating_sub(cut.len() + 1);
+    let end = message.floor_char_boundary(room);
+    let kept = message[..end].trim_end();
+    if kept.is_empty() {
+        cut.to_owned()
+    } else {
+        format!("{kept}\n{cut}")
     }
 }
 

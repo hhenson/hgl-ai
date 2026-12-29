@@ -104,6 +104,26 @@ impl Draft {
     }
 }
 
+/// Keep the worker's closing text as display data. Longer messages travel
+/// separately from the turn event, whose summary is bounded.
+pub fn worker_message(j: &Job, result: &mut Value, run: &Run) {
+    if j.seat["kind"] != "worker" {
+        return;
+    }
+    let Some(summary) = run.capture.as_ref().and_then(|c| c.summary.as_deref()) else {
+        return;
+    };
+    let summary = hgl_ai_kit::redact::redact(summary);
+    if summary.len() > 8192 {
+        const CUT: &str = "\n… (cut here)";
+        let end = summary.floor_char_boundary(8192 - CUT.len());
+        result["record"]["summary"] = json!(format!("{}{CUT}", &summary[..end]));
+        result["last_message"] = json!(summary);
+    } else {
+        result["record"]["summary"] = json!(summary);
+    }
+}
+
 /// The optional capture of seat-claude (#2501). Keep the closing text
 /// separate from audit commands. Ignore the rest of the vendor file.
 #[derive(serde::Deserialize)]

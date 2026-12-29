@@ -1935,6 +1935,12 @@ published (`cmd.coordinator.why.v1`): trigger, rule, reason and candidates.
 The command reads no rules and no task row, so nothing is decided again, and
 it writes nothing. A task is its issue: the PR is shown apart from it.
 
+Worker-stop decisions include a bounded quotation of the worker's message.
+To read the whole message, run `hgl-ai coordinator turn-message EVT`, using
+the trigger number shown by `why`. It reads the blocked report or turn
+record from the shared hub and also works for turns on another host. The
+trigger event must still be retained.
+
 For each Ready build with a recorded placement, `why` also shows its ID,
 current host and reason. It reads these together from the builder's record
 so that a takeover supersedes the original choice. The command limits

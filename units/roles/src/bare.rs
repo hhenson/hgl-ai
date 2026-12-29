@@ -84,6 +84,9 @@ impl Bare {
     pub fn finish(self, j: &Job, mut result: Value, run: Option<&Run>) -> Value {
         let ran = run.filter(|r| r.launched);
         result["record"] = self.draft.finish(j, &result, "", &self.cwd, ran);
+        if let Some(run) = ran {
+            crate::record::worker_message(j, &mut result, run);
+        }
         result
     }
 }

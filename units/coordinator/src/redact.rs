@@ -17,6 +17,15 @@ static HIDDEN: LazyLock<Regex> =
 /// The line that ends a quote which does not have the whole text.
 pub const QUOTE_CUT: &str = "> … (cut here; the receipt has the rest)\n";
 
+/// Render multiline display data without terminal controls.
+pub fn multiline(s: &str) -> String {
+    let safe = redact(s).replace("\r\n", "\n");
+    safe.split('\n')
+        .map(|line| HIDDEN.replace_all(line, "\u{fffd}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Quote untrusted text for a note. Keep its lines and code readable, mask
 /// sensitive text and hidden characters, and bound the source bytes shown.
 pub fn quoted(s: &str, max_bytes: usize) -> String {

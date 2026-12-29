@@ -24,6 +24,9 @@ impl command::Command for Why {
         "test"
     }
     fn run(&self, ctx: &command::Ctx) -> anyhow::Result<command::Done> {
+        if let Some(place) = why::message_asked(ctx)? {
+            return self.runtime.block_on(why::turn_message(self.hub.as_ref(), place));
+        }
         let task = why::asked(ctx)?.expect("a question, not the service");
         // The only example with a host file names a hub that is not there.
         if ctx.host_file.is_some() {
@@ -135,6 +138,35 @@ fn reasons(result: &Value) -> Vec<&str> {
         .iter()
         .map(|d| d["reason"].as_str().unwrap())
         .collect()
+}
+
+#[test]
+fn why_shows_paragraphs_and_turn_message_reads_shared_archive_parts() {
+    let rig = Rig::new();
+    let reason = "Turn ended.\n\n> First paragraph.\n> \n> Second paragraph.";
+    let decision = rig.event(&decision("paragraphs", 12, reason));
+    rig.timeline(12, &[&decision]);
+    let (code, shown, err) = rig.ask(&["why", "hgl-ai#12"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(shown.contains("    > First paragraph.\n    > \n    > Second paragraph."));
+    assert_eq!(reasons(&rig.json("hgl-ai#12")), [reason]);
+
+    let mut ended = example("bridge/evt.bridge.turn.v2.examples/ok/ended-idle-ready-build-refused.json");
+    ended["env"]["id"] = json!("remote-end");
+    ended["env"]["sender"] = json!("bridge.host-b");
+    ended["body"]["host"] = json!("host-b");
+    ended["body"]["summary"] = json!("Preview\n… (cut here)");
+    let place = rig.player.hub.inject("evt.bridge.turn", serde_json::to_vec(&ended).unwrap());
+    let first = "é".repeat(32768);
+    let second = "\n\nLast paragraph from the other host.";
+    for (i, text) in [first.as_str(), second].into_iter().enumerate() {
+        rig.doc("bridge.host-b", &format!("doc.bridge.turn-message.remote-end.{i}"),
+            json!({"text":text,"parts":2}));
+    }
+    let (code, out, err) = rig.ask(&["turn-message", &place.seq.to_string(), "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let value: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(value["message"], first + second);
 }
 
 #[test]

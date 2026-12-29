@@ -154,6 +154,12 @@ pub(super) async fn finish_result(job: &Job, handler: &Handler, result: Value) -
     if !sends {
         return Ok(out);
     }
+    if job.turn["start"]["seat"]["kind"] == "worker"
+        && let Some(message) = result["last_message"].as_str()
+        && let Err(error) = archive_message(handler.bus.hub.as_ref(), &job.turn, message).await
+    {
+        tracing::warn!("closing message of {} could not be archived: {error}", job.id);
+    }
     // A close may run again: its notes keep their ids, one per place in
     // its list, so each goes once (roles, close: the layers in order).
     let closing = job
@@ -180,6 +186,9 @@ pub(super) async fn finish_result(job: &Job, handler: &Handler, result: Value) -
             failed.model_ran = out.model_ran;
             // The round end and the session stand, whatever became of the message.
             failed.result = std::mem::take(&mut out.result);
+            if let Some(summary) = out.diagnostics.remove("summary") {
+                failed.diagnostics.insert("summary".into(), summary);
+            }
             // A close whose notes did not all go runs again; the task is
             // not over meanwhile.
             if closing.is_some() {
@@ -201,6 +210,34 @@ pub(super) async fn finish_result(job: &Job, handler: &Handler, result: Value) -
     }
     out.said = handler.said();
     Ok(out)
+}
+
+/// Keep large messages in shared storage without growing the seat document or
+/// the turn event. Write the first part last so readers only see complete archives.
+async fn archive_message(hub: &dyn Hub, turn: &Value, message: &str) -> Result<()> {
+    let id = turn["end_id"].as_str().context("missing turn end ID")?;
+    ensure!(kit::hub::is_id(id), "invalid turn end ID");
+    let key = format!("doc.bridge.turn-message.{id}");
+    let mut rest = message;
+    let mut parts = Vec::new();
+    while !rest.is_empty() {
+        let end = rest.floor_char_boundary(rest.len().min(64 * 1024));
+        let (part, tail) = rest.split_at(end);
+        parts.push(part);
+        rest = tail;
+    }
+    // The roles command's entire result is at most 4 MiB on the wire.
+    ensure!(parts.len() <= 65, "closing message too large");
+    for (index, text) in parts.iter().enumerate().rev() {
+        let name = format!("{key}.{index}");
+        let value = json!({"text":text,"parts":parts.len()});
+        if let Err(error) = hub.doc_create(&name, value.clone()).await
+            && hub.doc_get(&name).await?.is_none_or(|doc| doc.value != value)
+        {
+            return Err(error.into());
+        }
+    }
+    Ok(())
 }
 
 /// What stands of the command's result, and whether its messages may go. Its
@@ -403,6 +440,23 @@ async fn run_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_large_closing_message_is_archived_on_utf8_boundaries() {
+        let player = kit::testing::player::Player::new(&[PathBuf::from("../../contracts")]).unwrap();
+        let hub = player.connect(&player.identity("bridge"));
+        let turn = json!({"end_id":"turn-end"});
+        let head = "a".repeat(65535);
+        let tail = "é\n\nSecond paragraph.";
+        let message = format!("{head}{tail}");
+        archive_message(hub.as_ref(), &turn, &message).await.unwrap();
+        archive_message(hub.as_ref(), &turn, &message).await.unwrap();
+        for (i, text) in [head.as_str(), tail].into_iter().enumerate() {
+            let part = hub.doc_get(&format!("doc.bridge.turn-message.turn-end.{i}"))
+                .await.unwrap().unwrap();
+            assert_eq!(part.value, json!({"text":text,"parts":2}));
+        }
+    }
 
     #[test]
     fn a_command_failure_requires_its_own_turn_and_a_valid_ending() {

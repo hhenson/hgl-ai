@@ -31,6 +31,61 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Task>> {
     }
 }
 
+const MESSAGE_USAGE: &str = "usage: hgl-ai coordinator turn-message EVT";
+
+/// The EVT place is the trigger displayed by why for a stopped worker.
+pub fn message_asked(ctx: &command::Ctx) -> Result<Option<u64>> {
+    let args: Vec<&str> = ctx.args.iter().map(String::as_str).collect();
+    let args = args.strip_prefix(&["coordinator"]).unwrap_or(&args);
+    match args {
+        ["turn-message", place] => {
+            ensure!(ctx.request.is_none(), "{MESSAGE_USAGE}");
+            Ok(Some(place.parse::<u64>().ok().filter(|n| *n > 0).context(MESSAGE_USAGE)?))
+        }
+        ["turn-message", ..] => bail!(MESSAGE_USAGE),
+        _ => Ok(None),
+    }
+}
+
+/// Read from shared EVT and, for large captures, the bridge's shared archive.
+pub async fn turn_message(hub: &dyn Hub, place: u64) -> Result<Done> {
+    let event = hub.read_at(&Place::new(EVENTS, place)).await?
+        .with_context(|| format!("EVT {place} is no longer available"))?;
+    let preview = match event.env.kind.as_str() {
+        "evt.roles.blocked" => event.body["text"].as_str(),
+        "evt.bridge.turn" if matches!(event.body["phase"].as_str(), Some("ended" | "failed")) => {
+            event.body["summary"].as_str()
+        }
+        _ => None,
+    }.with_context(|| format!("EVT {place} has no worker message"))?;
+
+    let full = if event.env.kind == "evt.bridge.turn" {
+        archived_message(hub, &event.env.id).await?
+    } else {
+        None
+    };
+    let message = crate::redact::multiline(full.as_deref().unwrap_or(preview));
+    Ok(Done::new(json!({"place":place,"message":message}), message))
+}
+
+async fn archived_message(hub: &dyn Hub, id: &str) -> Result<Option<String>> {
+    let key = format!("doc.bridge.turn-message.{id}");
+    let Some(first) = hub.doc_get(&format!("{key}.0")).await? else {
+        return Ok(None);
+    };
+    let count = first.value["parts"]
+        .as_u64()
+        .filter(|count| (1..=65).contains(count))
+        .context("invalid message archive")?;
+    let mut text = first.value["text"].as_str().context("invalid message archive")?.to_owned();
+    for index in 1..count {
+        let part = hub.doc_get(&format!("{key}.{index}")).await?.context("incomplete message archive")?;
+        ensure!(part.value["parts"].as_u64() == Some(count), "invalid message archive");
+        text.push_str(part.value["text"].as_str().context("invalid message archive")?);
+    }
+    Ok(Some(text))
+}
+
 pub(crate) fn named(text: &str) -> Result<Task> {
     text.split_once('#')
         .filter(|(repo, n)| {
@@ -202,7 +257,17 @@ fn describe(out: &mut String, m: &Message) -> std::fmt::Result {
         field("rule"),
         b["trigger"]
     )?;
-    writeln!(out, "  reason: {}", field("reason"))?;
+    let reason = text(&b["reason"]);
+    let reason = if reason.contains('\n') {
+        crate::redact::multiline(reason)
+    } else {
+        field("reason")
+    };
+    let mut lines = reason.split('\n');
+    writeln!(out, "  reason: {}", lines.next().unwrap_or_default())?;
+    for line in lines {
+        writeln!(out, "    {line}")?;
+    }
     let candidates: Vec<&str> = b["candidates"]
         .as_array()
         .into_iter()

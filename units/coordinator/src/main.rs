@@ -90,6 +90,11 @@ impl command::Command for Coordinator {
                 one_more::send(hub.as_ref(), asked, &figures(ctx)).await
             });
         }
+        if let Some(place) = why::message_asked(ctx)? {
+            return with_hub(ctx, |hub| async move {
+                why::turn_message(hub.as_ref(), place).await
+            });
+        }
         let step = step::asked(ctx)?;
         let asked = match step {
             Some(_) => None,

@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "One part of a worker's closing message at doc.bridge.turn-message.<turn-end event ID>.<zero-based part>. The bridge writes part zero last. Text is redacted display data and has no authority over task state.",
+  "properties": {
+    "text": {"type": "string", "minLength": 1, "maxLength": 65536},
+    "parts": {"type": "integer", "minimum": 1, "maximum": 65}
+  },
+  "required": ["text", "parts"],
+  "additionalProperties": false
+}
