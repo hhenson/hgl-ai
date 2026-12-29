@@ -1,0 +1,11 @@
+{
+  "issue": 39,
+  "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "main": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "conflict": true,
+  "result": null,
+  "last_push": 1798555600,
+  "paths": [
+    "src/lib.rs"
+  ]
+}
