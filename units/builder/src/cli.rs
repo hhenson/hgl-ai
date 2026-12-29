@@ -1458,7 +1458,9 @@ async fn windows_host(h: &dyn Hub, cmd: &str, body: &Value) -> Option<String> {
         _ if in_turn(h) => None,
         "run" => named(body),
         "log" | "artifact" => {
-            let owner = crate::service::saved_work(h, body["id"].as_str()?).await.ok()?;
+            let owner = crate::service::saved_work(h, body["id"].as_str()?)
+                .await
+                .ok()?;
             named(&owner.value)
         }
         _ => None,
@@ -1547,7 +1549,10 @@ mod tests {
         let op = hub.connect("operator");
         let alias = "20261218-160001-7a6b5d";
         for (id, row) in [
-            (BUILT, json!({"id":BUILT,"platform":"windows","host":"win-a"})),
+            (
+                BUILT,
+                json!({"id":BUILT,"platform":"windows","host":"win-a"}),
+            ),
             (
                 alias,
                 json!({
