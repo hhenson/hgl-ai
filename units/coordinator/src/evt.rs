@@ -50,6 +50,11 @@ impl Origin {
         }
     }
 
+    /// Stream creation time, never the acceptance time of a message.
+    pub fn created(self) -> Option<Time> {
+        self.created
+    }
+
     /// Each origin in this record whose EVT is known.
     pub fn all_in(record: &Value) -> Vec<Self> {
         match record {

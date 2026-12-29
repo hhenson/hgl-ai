@@ -38,7 +38,9 @@ use hgl_ai_kit::Time;
 #[derive(Default, Serialize, Deserialize)]
 pub(in crate::dispatch) struct Failures {
     /// The EVT place of the last end that was judged.
-    at: u64,
+    pub(in crate::dispatch) at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::dispatch) at_in: Option<Origin>,
     /// How often its request went out again.
     pub(super) tries: usize,
     /// How many of the last ones in a row ended `prep-failed`.
@@ -256,7 +258,7 @@ impl Row {
 
     /// A clean turn sets its worker's count back. A round end alone names no
     /// note: it can follow each failure, and proves nothing of the request.
-    pub(super) fn ended_clean(&mut self, m: &Message) -> Result<()> {
+    pub(super) fn ended_clean(&mut self, m: &Message, at: At) -> Result<()> {
         let b = &m.body;
         if b["phase"] != "ended"
             || b["outcome"] != "clean"
@@ -268,12 +270,13 @@ impl Row {
         let worker: Worker = serde_json::from_value(b["seat"].clone())?;
         if worker.task == self.task {
             if worker.role == "impl" {
-                self.commit_passed(m.place.seq);
+                self.commit_passed(at);
             }
             let last = self.failures.entry(worker.role).or_default();
-            if last.at < m.place.seq {
+            if at.newer(&At::of(last.at, last.at_in)) {
                 *last = Failures {
-                    at: m.place.seq,
+                    at: at.seq,
+                    at_in: at.origin,
                     unready: last.unready,
                     ..Failures::default()
                 };
@@ -292,11 +295,11 @@ impl Handling<'_> {
         row: &mut Row,
         m: &Message,
         worker: &Worker,
+        place: At,
     ) -> Result<bool> {
-        let at = m.place.seq;
-        let place = At::read(hub, m).await?;
+        let at = place.seq;
         let last = row.failures.get(&worker.role);
-        if last.is_some_and(|last| last.at >= at) {
+        if last.is_some_and(|last| !place.newer(&At::of(last.at, last.at_in))) {
             // Judged before, or the worker has ended a later turn.
             return Ok(true);
         }
@@ -305,6 +308,7 @@ impl Handling<'_> {
         let key = Row::reason_of(worker, &m.body);
         let last = row.failures.entry(worker.role.clone()).or_default();
         last.at = at;
+        last.at_in = place.origin;
         let mut unready = 0;
         if no_ready.is_some() {
             let before = last.unready.unwrap_or_default();
@@ -397,7 +401,7 @@ impl Handling<'_> {
             return Ok(false);
         }
         let again = if author {
-            self.keep_request(hub, row, m, Some(tries)).await?
+            self.keep_request(hub, row, m, place, Some(tries)).await?
         } else if review {
             self.keep_review(hub, row, m, worker).await?
         } else {
@@ -408,7 +412,8 @@ impl Handling<'_> {
                 if let Some(unread) = &mut row.routing.quota {
                     unread.pause = Some(pause);
                 }
-            } else if let Some(spent) = row.spent.as_mut().filter(|s| s.request.at == at) {
+            } else if let Some(spent) = row.spent.as_mut().filter(|s| s.request.place().is(&place))
+            {
                 spent.request.busy = true;
                 spent.pause = Some(pause);
             }

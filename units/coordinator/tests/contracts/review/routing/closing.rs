@@ -264,6 +264,7 @@ async fn the_operator_ends_a_task_whose_merge_has_no_record_once() {
         let closed = decisions(&p, "closed");
         assert_eq!(closed.len(), 1, "{cut:?}");
         assert_eq!(closed[0].body["state"], "applied");
+        assert!(closed[0].body.get("trigger_evt_created").is_none());
         assert_eq!(closed[0].body["override"], json!({"request":"ov-1"}));
 
         // The lander records it after all: that corrects the end, and no seat
@@ -271,6 +272,8 @@ async fn the_operator_ends_a_task_whose_merge_has_no_record_once() {
         play(&ctx, &landed(25, Some(12), Some(40))).await;
         let landed = decisions(&p, "landed");
         assert_eq!(landed.len(), 1, "{cut:?}");
+        let evt = ctx.hub.stream_state("evt.forge.pr").await.unwrap();
+        assert_eq!(landed[0].body["trigger_evt_created"], json!(evt.created));
         assert_eq!(landed[0].body["supersedes"], closed[0].env.id);
         assert_eq!(landed[0].body["rule"], "task-end");
         assert_eq!(told(&p, "note.closed"), sorted(&own()), "{cut:?}");

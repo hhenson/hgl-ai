@@ -672,6 +672,48 @@ fn turn_started(p: &Player) -> Message {
     turn(p, "started", "started-1", |_| ())
 }
 
+#[tokio::test]
+async fn quota_retries_at_the_same_place_in_two_evts_have_distinct_notes() {
+    use super::super::landing::restored::remake;
+    let (p, unit, ctx) = writing(&["claude-a"]).await;
+    let answering = p.answer_requests(&unit).await;
+    read_again(&p, &ctx, "claude-a").await;
+    upgrade(&p, 58);
+    play(&ctx, &author_ran_out(&p)).await;
+    let first = decisions(&p, "assign").remove(0);
+    remake(&p);
+    upgrade(&p, 58);
+    let next = failed(&p, "quota-2", |m| {
+        on_quota(m, "claude-a");
+        m.body["notes"] = json!([{"kind":"assign","id":first.body["note"]["id"]}]);
+    });
+    for _ in 0..2 {
+        play(&ctx, &next).await;
+    }
+    let steps = decisions(&p, "assign");
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].body["trigger"], first.body["trigger"]);
+    assert_ne!(steps[0].env.id, first.env.id);
+    assert_eq!(all(&p, "note.assign").len(), 2);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_turn_in_a_new_evt_consumes_the_pending_request() {
+    use super::super::landing::restored::remake;
+    let (p, unit, ctx) = writing(&["claude-a"]).await;
+    let answering = p.answer_requests(&unit).await;
+    upgrade(&p, 58);
+    play(&ctx, &author_ran_out(&p)).await;
+    assert_eq!(waiting(&ctx).await, 1);
+    remake(&p);
+    upgrade(&p, 18);
+    play(&ctx, &turn_started(&p)).await;
+    assert_eq!(waiting(&ctx).await, 0);
+    assert!(all(&p, "note.assign").is_empty());
+    assert!(answering.findings().is_empty());
+}
+
 /// Another note started a turn, so the session goes on without this one.
 #[tokio::test]
 async fn an_implementor_that_went_on_is_not_asked_again() {

@@ -664,6 +664,61 @@ async fn a_land_ask_goes_out_again_with_the_life_that_its_step_saved() {
     }
 }
 
+#[tokio::test]
+async fn a_saved_end_names_its_trigger_even_when_published_in_another_evt() {
+    use super::super::landing::restored::remake;
+    for legacy in [false, true] {
+        let (p, _, ctx, _) = setup_route(19, true, false).await;
+        let original = ctx.hub.stream_state("evt.forge.pr").await.unwrap().created;
+        play(&ctx, &pull(30, 40, "pull-request-closed")).await;
+        let close = issue(50, "issue-closed");
+        p.hub.cut("evt.coordinator.decision", 0);
+        assert!(matches!(
+            service().handle(&ctx, &close).await,
+            Handled::Stuck(_)
+        ));
+        assert!(ended(&ctx).await);
+        if legacy {
+            revise(&p, "coordinator", "doc.coordinator.pool", |d| {
+                d["row"]["closing"]["end"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("trigger_in");
+            })
+            .await;
+        }
+
+        remake(&p);
+        upgrade(&p, 38);
+        let mut open = issue(40, "issue-opened");
+        inject(&p, &mut open);
+        let mut pr = pr(41, "opened-with-files", HEAD, Some(12));
+        inject(&p, &mut pr);
+        upgrade(&p, 48);
+        let mut later = issue(50, "issue-closed");
+        inject(&p, &mut later);
+        assert_eq!(later.place.seq, 50);
+        // The opening reaches the service after both closures have the same number.
+        p.hub.cut("evt.coordinator.decision", 0);
+        assert!(matches!(
+            service().handle(&ctx, &open).await,
+            Handled::Stuck(_)
+        ));
+        for _ in 0..2 {
+            play(&ctx, &open).await;
+            let ends = decisions(&p, "closed");
+            assert_eq!(ends.len(), 1);
+            assert_eq!(ends[0].place.seq, 51);
+            assert_eq!(ends[0].body["trigger"], 50);
+            if legacy {
+                assert!(ends[0].body.get("trigger_evt_created").is_none());
+            } else {
+                assert_eq!(ends[0].body["trigger_evt_created"], json!(original));
+            }
+        }
+    }
+}
+
 /// EVT is made again between the end and the opening, whose places are then below
 /// those of the end or the same (#6238).
 #[tokio::test]
