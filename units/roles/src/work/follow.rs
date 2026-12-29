@@ -1,5 +1,7 @@
 //! Follow a bridge reservation without creating a turn or an owed push.
-use super::{LOCK_WAIT, MergeFor, Merged, Stamp, WorkLock, WorkRecord, args, message, read_work, write_work};
+use super::{
+    LOCK_WAIT, MergeFor, Merged, Stamp, WorkLock, WorkRecord, args, message, read_work, write_work,
+};
 use crate::{TaskFile, Trees, check_head, job::matches, nul_paths};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -27,7 +29,9 @@ impl Offer {
         let o: Self = serde_json::from_value(request.clone())?;
         ensure!(
             matches(&o.repo, r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$")
-                && o.issue > 0 && o.pr > 0 && o.offer_revision > 0,
+                && o.issue > 0
+                && o.pr > 0
+                && o.offer_revision > 0,
             "invalid follow offer"
         );
         valid_sha(&o.head)?;
@@ -36,8 +40,11 @@ impl Offer {
     }
 
     fn same_target(&self, other: &Self) -> bool {
-        self.repo == other.repo && self.issue == other.issue && self.pr == other.pr
-            && self.head == other.head && self.main == other.main
+        self.repo == other.repo
+            && self.issue == other.issue
+            && self.pr == other.pr
+            && self.head == other.head
+            && self.main == other.main
     }
 }
 
@@ -74,23 +81,36 @@ impl Trees {
     async fn follow_refs(&self, branch: &str) -> Result<Remote> {
         let task = format!("refs/heads/{branch}");
         let main = "refs/heads/main";
-        let text = self.git.remote(&self.checkout, args(&["ls-remote", "origin", &task, main])).await?;
+        let list = args(&["ls-remote", "origin", &task, main]);
+        let text = self.git.remote(&self.checkout, list).await?;
         let read = |name: &str| -> Result<String> {
-            let mut ids = text.lines().filter_map(|line| line.split_once('\t'))
-                .filter(|(_, r)| *r == name).map(|(id, _)| id);
+            let mut ids = text
+                .lines()
+                .filter_map(|line| line.split_once('\t'))
+                .filter(|(_, r)| *r == name)
+                .map(|(id, _)| id);
             let id = ids.next().context("missing remote branch")?;
             ensure!(ids.next().is_none(), "ambiguous remote branch");
             valid_sha(id)?;
             Ok(id.into())
         };
-        Ok(Remote { head: read(&task)?, main: read(main)? })
+        Ok(Remote {
+            head: read(&task)?,
+            main: read(main)?,
+        })
     }
 
     async fn fetch_follow(&self, branch: &str) -> Result<()> {
-        self.git.remote(&self.checkout, args(&[
-            "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin",
-            &format!("refs/heads/{branch}"), "refs/heads/main",
-        ])).await?;
+        let fetch = args(&[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "origin",
+            &format!("refs/heads/{branch}"),
+            "refs/heads/main",
+        ]);
+        self.git.remote(&self.checkout, fetch).await?;
         Ok(())
     }
 
@@ -98,16 +118,25 @@ impl Trees {
     /// independently, including when reading a previous attempt from disk.
     fn check_merge_parents(&self, o: &Offer, merge: &str) -> Result<()> {
         valid_sha(merge)?;
-        let parents = self.git.run(&self.checkout, args(&["--no-replace-objects", "show", "-s", "--format=%P", merge]))?;
-        ensure!(parents.trim() == format!("{} {}", o.head, o.main), "wrong follow parents");
+        let show = args(&["--no-replace-objects", "show", "-s", "--format=%P", merge]);
+        let parents = self.git.run(&self.checkout, show)?;
+        ensure!(
+            parents.trim() == format!("{} {}", o.head, o.main),
+            "wrong follow parents"
+        );
         Ok(())
     }
 
     async fn observed(
-        &self, branch: &str, o: &Offer, merge: Option<&str>,
+        &self,
+        branch: &str,
+        o: &Offer,
+        merge: Option<&str>,
     ) -> Result<Option<Value>> {
         let remote = self.follow_refs(branch).await?;
-        if remote.head != o.head && let Some(merge) = merge {
+        if remote.head != o.head
+            && let Some(merge) = merge
+        {
             self.fetch_follow(branch).await?;
             self.check_merge_parents(o, merge)?;
             if self.holds(&self.checkout, &remote.head, merge)? {
@@ -122,21 +151,33 @@ impl Trees {
         let mut rec = read_work(dir)?;
         let branch = file.branch.as_deref().context("missing branch")?;
         ensure!(
-            rec.active.is_none() && rec.successor.is_none() && rec.pending.is_none()
-                && rec.committing.is_none() && rec.formatting.is_none()
+            rec.active.is_none()
+                && rec.successor.is_none()
+                && rec.pending.is_none()
+                && rec.committing.is_none()
+                && rec.formatting.is_none()
                 && rec.pr.is_none_or(|pr| pr == o.pr),
             "task is not idle or belongs to another PR"
         );
         if let Some(m) = &rec.merging {
-            ensure!(!m.shown && rec.follow.as_ref().is_some_and(|a| {
-                a.branch == branch && a.offer.main == m.base && m.head.as_ref() == Some(&a.offer.head)
-            }), "another merge is waiting");
+            let ours = rec.follow.as_ref().is_some_and(|a| {
+                a.branch == branch
+                    && a.offer.main == m.base
+                    && m.head.as_ref() == Some(&a.offer.head)
+            });
+            ensure!(!m.shown && ours, "another merge is waiting");
             self.undo_merge(dir, &mut rec, true)?;
         }
-        let saved = rec.follow.as_ref()
+        let saved = rec
+            .follow
+            .as_ref()
             .filter(|a| a.branch == branch && a.offer.same_target(o))
             .and_then(|a| a.merge.clone());
-        rec.follow = Some(Attempt { offer: o.clone(), branch: branch.into(), merge: saved.clone() });
+        rec.follow = Some(Attempt {
+            offer: o.clone(),
+            branch: branch.into(),
+            merge: saved.clone(),
+        });
         write_work(dir, &rec)?;
         if let Some(result) = self.observed(branch, o, saved.as_deref()).await? {
             return Ok(result);
@@ -147,8 +188,10 @@ impl Trees {
         }
         let src = &self.checkout;
         let local = file.local().context("missing local branch")?;
-        ensure!(self.off_branch(src, local)?.is_none() && self.head()? == o.head,
-            "checkout is not at the offered head");
+        ensure!(
+            self.off_branch(src, local)?.is_none() && self.head()? == o.head,
+            "checkout is not at the offered head"
+        );
         if self.holds(src, &o.head, &o.main)? {
             return Ok(json!({"outcome":"current","head":o.head}));
         }
@@ -174,7 +217,8 @@ impl Trees {
             }
         };
         self.check_merge_parents(o, &merge)?;
-        rec.follow.as_mut().context("missing follow journal")?.merge = Some(merge.clone());
+        let attempt = rec.follow.as_mut().context("missing follow journal")?;
+        attempt.merge = Some(merge.clone());
         write_work(dir, &rec)?;
         self.push_follow(branch, o, &merge).await
     }
@@ -183,12 +227,16 @@ impl Trees {
         if let Some(result) = self.observed(branch, o, Some(merge)).await? {
             return Ok(result);
         }
-        let push = self.git.remote(&self.checkout, args(&[
-            "push", "--porcelain", "--no-verify", "--no-follow-tags",
+        let push = args(&[
+            "push",
+            "--porcelain",
+            "--no-verify",
+            "--no-follow-tags",
             &format!("--force-with-lease=refs/heads/{branch}:{}", o.head),
-            "origin", &format!("{merge}:refs/heads/{branch}"),
-        ])).await;
-        match push {
+            "origin",
+            &format!("{merge}:refs/heads/{branch}"),
+        ]);
+        match self.git.remote(&self.checkout, push).await {
             Ok(_) => Ok(json!({"outcome":"pushed","head":merge})),
             Err(e) => match self.observed(branch, o, Some(merge)).await? {
                 Some(result) => Ok(result),
@@ -198,7 +246,11 @@ impl Trees {
     }
 
     fn prepare_follow(
-        &self, dir: &Path, file: &TaskFile, rec: &mut WorkRecord, o: &Offer,
+        &self,
+        dir: &Path,
+        file: &TaskFile,
+        rec: &mut WorkRecord,
+        o: &Offer,
     ) -> Result<Prepared> {
         let stale = |head: &str| (head != o.head).then(|| "local branch moved".into());
         match self.merge_locked(dir, rec, &o.main, MergeFor::Follow, &stale)? {
@@ -208,12 +260,19 @@ impl Trees {
         let src = &self.checkout;
         let paths = self.unmerged(src)?;
         if !paths.is_empty() {
-            return Ok(Prepared::Conflict(paths.into_iter().map(String::from_utf8)
-                .collect::<Result<_, _>>()?));
+            let paths = paths
+                .into_iter()
+                .map(String::from_utf8)
+                .collect::<Result<_, _>>()?;
+            return Ok(Prepared::Conflict(paths));
         }
         let tree = self.git.run(src, args(&["write-tree"]))?;
-        let (clean, expected) = self.merge_tree(src, &["--no-replace-objects"], &o.head, &o.main)?;
-        ensure!(clean && tree.trim() == expected, "index differs from the offered merge");
+        let config = ["--no-replace-objects"];
+        let (clean, expected) = self.merge_tree(src, &config, &o.head, &o.main)?;
+        ensure!(
+            clean && tree.trim() == expected,
+            "index differs from the offered merge"
+        );
         let stamp = Stamp {
             seat: format!("impl-{}#{}", o.repo, o.issue),
             family: String::new(),
@@ -221,9 +280,17 @@ impl Trees {
         };
         let msg = message("Merge main into task branch", &stamp, file)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let id = self.git.run(src, args(&[
-            "commit-tree", tree.trim(), "-p", &o.head, "-p", &o.main, "-m", &msg,
-        ]))?;
+        let commit = args(&[
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            &o.head,
+            "-p",
+            &o.main,
+            "-m",
+            &msg,
+        ]);
+        let id = self.git.run(src, commit)?;
         Ok(Prepared::Merge(id.trim().into()))
     }
 
@@ -236,10 +303,17 @@ impl Trees {
         // name on main. Connect both rename maps through the base.
         let mut renames = vec![];
         for tip in [&o.head, &o.main] {
-            let bytes = self.git.run_bytes_env(src, args(&[
-                "diff", "--name-status", "--find-renames", "--diff-filter=R",
-                "-z", base, tip, "--",
-            ]), &[])?;
+            let diff = args(&[
+                "diff",
+                "--name-status",
+                "--find-renames",
+                "--diff-filter=R",
+                "-z",
+                base,
+                tip,
+                "--",
+            ]);
+            let bytes = self.git.run_bytes_env(src, diff, &[])?;
             let mut fields = nul_paths(&bytes);
             while let Some(status) = fields.next() {
                 ensure!(status.starts_with(b"R"), "unexpected rename status");
@@ -262,7 +336,8 @@ impl Trees {
             }
         }
         let range = format!("{base}..{}", o.main);
-        let history = self.git.run(src, args(&["rev-list", "--first-parent", &range]))?;
+        let list = args(&["rev-list", "--first-parent", &range]);
+        let history = self.git.run(src, list)?;
         let mut all = Vec::new();
         let mut hits = Vec::new();
         for commit in history.lines() {
@@ -287,7 +362,8 @@ mod tests {
         Offer::parse(&json!({
             "repo":"demo","issue":7,"pr":9,"offer_revision":31,
             "head":"a".repeat(40),"main":"b".repeat(40)
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
     fn refs(head: &str, main: &str) -> String {
@@ -297,7 +373,9 @@ mod tests {
     fn interrupted(f: &Fixture, o: &Offer, merge: &str) {
         let rec = WorkRecord {
             follow: Some(Attempt {
-                branch: "topic".into(), offer: o.clone(), merge: Some(merge.into()),
+                branch: "topic".into(),
+                offer: o.clone(),
+                merge: Some(merge.into()),
             }),
             ..WorkRecord::default()
         };
@@ -307,8 +385,11 @@ mod tests {
     #[test]
     fn rejects_unpinned_requests() {
         for (field, bad) in [
-            ("offer_revision", json!(0)), ("main", json!("0".repeat(40))),
-            ("head", json!("HEAD")), ("pr", json!(0)), ("repo", json!("../other")),
+            ("offer_revision", json!(0)),
+            ("main", json!("0".repeat(40))),
+            ("head", json!("HEAD")),
+            ("pr", json!(0)),
+            ("repo", json!("../other")),
         ] {
             let mut request = json!(offer());
             request[field] = bad;
@@ -322,8 +403,11 @@ mod tests {
         let o = offer();
         let listing = refs(&o.head, &o.main);
         f.script.expect(&[
-            ("ls-remote", 0, &listing), ("fetch", 0, ""), ("ls-remote", 0, &listing),
-            ("symbolic-ref", 0, "refs/heads/topic"), ("rev-parse", 0, &o.head),
+            ("ls-remote", 0, &listing),
+            ("fetch", 0, ""),
+            ("ls-remote", 0, &listing),
+            ("symbolic-ref", 0, "refs/heads/topic"),
+            ("rev-parse", 0, &o.head),
             ("merge-base --is-ancestor", 0, ""),
         ]);
         let result = f.trees.follow(&f.dir, &f.file, &o).await.unwrap();
@@ -339,7 +423,8 @@ mod tests {
         let merge = "c".repeat(40);
         interrupted(&f, &o, &merge);
         f.script.expect(&[
-            ("ls-remote", 0, &refs(&merge, &o.main)), ("fetch", 0, ""),
+            ("ls-remote", 0, &refs(&merge, &o.main)),
+            ("fetch", 0, ""),
             ("show -s --format=%P", 0, &format!("{} {}", o.main, o.head)),
         ]);
         assert!(f.trees.follow(&f.dir, &f.file, &o).await.is_err());
@@ -355,12 +440,20 @@ mod tests {
         o.offer_revision += 1;
         let listing = refs(&o.head, &o.main);
         let parents = format!("{} {}", o.head, o.main);
-        let lease = format!("--force-with-lease=refs/heads/topic:{} origin {merge}:refs/heads/topic", o.head);
+        let lease = format!(
+            "--force-with-lease=refs/heads/topic:{} origin {merge}:refs/heads/topic",
+            o.head
+        );
         f.script.expect(&[
-            ("ls-remote", 0, &listing), ("fetch", 0, ""), ("ls-remote", 0, &listing),
-            ("symbolic-ref", 0, "refs/heads/topic"), ("rev-parse", 0, &o.head),
-            ("merge-base --is-ancestor", 1, ""), ("show -s --format=%P", 0, &parents),
-            ("ls-remote", 0, &listing), (&lease, 0, ""),
+            ("ls-remote", 0, &listing),
+            ("fetch", 0, ""),
+            ("ls-remote", 0, &listing),
+            ("symbolic-ref", 0, "refs/heads/topic"),
+            ("rev-parse", 0, &o.head),
+            ("merge-base --is-ancestor", 1, ""),
+            ("show -s --format=%P", 0, &parents),
+            ("ls-remote", 0, &listing),
+            (&lease, 0, ""),
         ]);
         let result = f.trees.follow(&f.dir, &f.file, &o).await.unwrap();
         assert_eq!(result, json!({"outcome":"pushed","head":merge}));
@@ -375,18 +468,22 @@ mod tests {
         let o = offer();
         let merge = "c".repeat(40);
         let other = "d".repeat(40);
+        let ancestry = format!("merge-base --is-ancestor {merge} {other}");
         for status in [0, 1, 128] {
             let f = fixture();
             interrupted(&f, &o, &merge);
             f.script.expect(&[
-                ("ls-remote", 0, &refs(&other, &o.main)), ("fetch", 0, ""),
+                ("ls-remote", 0, &refs(&other, &o.main)),
+                ("fetch", 0, ""),
                 ("show -s --format=%P", 0, &format!("{} {}", o.head, o.main)),
-                (&format!("merge-base --is-ancestor {merge} {other}"), status, ""),
+                (&ancestry, status, ""),
             ]);
             let result = f.trees.follow(&f.dir, &f.file, &o).await;
+            let pushed = json!({"outcome":"pushed","head":merge});
+            let stale = json!({"outcome":"stale_head","head":other});
             match status {
-                0 => assert_eq!(result.unwrap(), json!({"outcome":"pushed","head":merge})),
-                1 => assert_eq!(result.unwrap(), json!({"outcome":"stale_head","head":other})),
+                0 => assert_eq!(result.unwrap(), pushed),
+                1 => assert_eq!(result.unwrap(), stale),
                 _ => assert!(result.is_err()),
             }
             f.script.done();
@@ -401,18 +498,23 @@ mod tests {
         let f = fixture();
         f.script.expect(&[("ls-remote", 0, &refs(&o.head, &main))]);
         let push = || f.trees.push_follow("topic", &o, &merge);
-        assert_eq!(push().await.unwrap(), json!({"outcome":"stale_main","main":main}));
+        let stale = json!({"outcome":"stale_main","main":main});
+        assert_eq!(push().await.unwrap(), stale);
         let listing = refs(&o.head, &o.main);
         for landed in [false, true] {
             let after = refs(if landed { &merge } else { &o.head }, &o.main);
             f.script.expect(&[
-                ("ls-remote", 0, &listing), ("push", 128, ""), ("ls-remote", 0, &after),
+                ("ls-remote", 0, &listing),
+                ("push", 128, ""),
+                ("ls-remote", 0, &after),
             ]);
             if landed {
                 f.script.expect(&[
-                    ("fetch", 0, ""), ("show -s --format=%P", 0, &format!("{} {}", o.head, o.main)),
+                    ("fetch", 0, ""),
+                    ("show -s --format=%P", 0, &format!("{} {}", o.head, o.main)),
                 ]);
-                assert_eq!(push().await.unwrap(), json!({"outcome":"pushed","head":merge}));
+                let pushed = json!({"outcome":"pushed","head":merge});
+                assert_eq!(push().await.unwrap(), pushed);
             } else {
                 assert!(push().await.is_err());
             }

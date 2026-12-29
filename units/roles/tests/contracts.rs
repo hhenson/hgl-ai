@@ -21,7 +21,10 @@ fn command_examples() {
             .any(|s| s.contains("cmd.roles.note-send.v1.examples/ok/"))
     );
     assert!(
-        report.played.iter().any(|s| s.contains("cmd.roles.follow.v1.examples/ok/"))
+        report
+            .played
+            .iter()
+            .any(|s| s.contains("cmd.roles.follow.v1.examples/ok/"))
     );
     // The live control exchange is checked with the built program.
     assert!(

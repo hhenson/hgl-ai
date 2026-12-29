@@ -697,7 +697,9 @@ impl Job {
         let about = &env["about"];
         let sender = env["sender"].as_str().unwrap_or_default();
         if sender != "coordinator" && !matches(sender, r"^bridge\.[a-z0-9][a-z0-9-]{0,31}$") {
-            return Some("the conflict that was sent back is not from the coordinator or a bridge".into());
+            return Some(
+                "the conflict that was sent back is not from the coordinator or a bridge".into(),
+            );
         }
         if about["repo"] != self.repo() || about["issue"] != self.issue() {
             return Some("the conflict that was sent back does not name this task".into());

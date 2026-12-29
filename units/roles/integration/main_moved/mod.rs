@@ -1198,7 +1198,8 @@ fn follow_recovers_on_either_side_of_push_without_a_turn_or_ready() {
         let rows = json!([{"host":"host-a","task":{"repo":"demo","issue":12},
             "key":"host-a=demo=12","kind":"task","branch":"q12-fix"}]);
         fs::write(f.root.join("list-answer"), rows.to_string()).unwrap();
-        let mut made = contract("tree/cmd.tree.make.v1.examples/ok/implement.json")["result"].clone();
+        let mut made =
+            contract("tree/cmd.tree.make.v1.examples/ok/implement.json")["result"].clone();
         made["reused"] = json!(true);
         made["file"]["start"] = json!(head);
         fs::write(f.root.join("detached"), made.to_string()).unwrap();
@@ -1211,7 +1212,10 @@ fn follow_recovers_on_either_side_of_push_without_a_turn_or_ready() {
         let remote = f.git.run(&f.forge, ["rev-parse", "q12-fix"]).unwrap();
         assert_eq!(result, json!({"outcome":"pushed","head":remote.trim()}));
         assert_eq!(
-            fs::read_to_string(f.root.join("hits")).unwrap().lines().count(),
+            fs::read_to_string(f.root.join("hits"))
+                .unwrap()
+                .lines()
+                .count(),
             if crash == DONE { 1 } else { 2 }
         );
         assert!(f.run.runs().is_empty() && f.cap.runs().is_empty());

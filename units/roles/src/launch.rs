@@ -108,7 +108,9 @@ pub async fn trees(env: &Env, stop: &Stop) -> Result<Value> {
 pub async fn task_trees(env: &Env, repo: &str, stop: &Stop) -> Result<Value> {
     let words = ["tree", "list"];
     let mut cmd = command(env, "hgl-ai")?;
-    cmd.args(words).args(["--kind", "task", "--no-size", "--json"]).arg(format!("--repo={repo}"));
+    cmd.args(words)
+        .args(["--kind", "task", "--no-size", "--json"])
+        .arg(format!("--repo={repo}"));
     answered(cmd, "hgl-ai", &words, stop).await
 }
 
