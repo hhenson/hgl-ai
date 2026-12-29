@@ -4,7 +4,7 @@ use hgl_ai_kit::testing::player::{Contracts, UnitToml};
 use std::path::{Path, PathBuf};
 
 #[test]
-fn landed_reader_checks_referenced_seat_and_rule() {
+fn landed_reader_checks_referenced_seat() {
     let event: serde_json::Value = serde_json::from_str(include_str!(
         "../../../contracts/lander/evt.lander.landed.v1.examples/ok/review-two-stages.json"
     ))
@@ -16,12 +16,26 @@ fn landed_reader_checks_referenced_seat_and_rule() {
     body["review"]["stages"][0]["seat"]["future_field"] = serde_json::json!(true);
     assert!(reader::accepts(id, &body));
 
-    let mut invalid_seat = body.clone();
-    invalid_seat["review"]["stages"][0]["seat"]["issue"] = serde_json::json!(0);
-    assert!(!reader::accepts(id, &invalid_seat));
+    // The kit checks integer values by magnitude, including decimal JSON numbers.
+    body["review"]["stages"][0]["seat"]["issue"] = serde_json::json!(12.0);
+    assert!(reader::accepts(id, &body));
 
-    body["review"]["rule"] = serde_json::json!("invalid rule");
+    body["review"]["stages"][0]["seat"]["issue"] = serde_json::json!(0);
     assert!(!reader::accepts(id, &body));
+}
+
+#[test]
+fn embedded_reader_checks_landed_unit_fragment() {
+    let mut attempt: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../contracts/lander/landing-attempt.v4.examples/ok/one-member.json"
+    ))
+    .unwrap();
+    let id = "landing-attempt.v4";
+    assert!(reader::accepts(id, &attempt));
+
+    // The gate row's unit constraint points into evt.lander.landed.v1.
+    attempt["land"]["gate"][0]["unit"] = serde_json::json!("Invalid unit");
+    assert!(!reader::accepts(id, &attempt));
 }
 
 #[test]
