@@ -1267,7 +1267,11 @@ fn drive_inner<const WIDTH: usize>(
                     .summary
                     .steps
                     .iter()
-                    .any(|s| s.name == *name && s.status == crate::build::StepStatus::Pass)
+                    .any(|s| {
+                        s.name == *name
+                            && s.status == crate::build::StepStatus::Pass
+                            && s.log.is_some()
+                    })
             })
         {
             Some("build did not pass")

@@ -637,6 +637,14 @@ impl StepContext<'_> {
             }
         }
         let bytes = read_log(&log);
+        if step.parser == crate::ParserKind::Cargo && st.status == StepStatus::Pass {
+            st.cargo_pack_empty = std::fs::metadata(&log)
+                .is_ok_and(|m| m.len() == bytes.len() as u64)
+                && !bytes.split(|&b| b == b'\n').any(|line| {
+                    serde_json::from_slice::<serde_json::Value>(line)
+                        .is_ok_and(|v| crate::pack::cargo_executable(&v).is_some())
+                });
+        }
         let parsed = parse::parse(
             step.parser,
             &bytes,

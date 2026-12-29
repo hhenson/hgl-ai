@@ -1838,8 +1838,9 @@ impl Sorter<'_> {
         if missed {
             return Ok(None);
         }
-        if !exact {
-            let other = attempt["nonce"].as_str().is_some_and(hub::is_id)
+        // What is left names another attempt than this train's.
+        let other = !exact
+            && (attempt["nonce"].as_str().is_some_and(hub::is_id)
                 || attempt["staged"]["merge"]
                     .as_str()
                     .is_some_and(crate::git::full_head)
@@ -1851,11 +1852,7 @@ impl Sorter<'_> {
                             .iter()
                             .any(|m| a.pr == m.pr && a.head == m.head)
                     })
-                });
-            if other {
-                return Ok(None);
-            }
-        }
+                }));
         let pin = gate.filter(|gate| gate.matches_mark(train));
         let active = pin.and_then(|p| p.members.last()).is_some_and(|last| {
             known.get(&last.request).is_some_and(|k| {
@@ -1874,6 +1871,14 @@ impl Sorter<'_> {
         let mut prior = Vec::new();
         for m in &train.land.members {
             prior.push(self.hub.fetch(&landed_id(repo, m.pr, &m.merge)).await?);
+        }
+        // Such a train states nothing more and retires no ask. Only its
+        // receipt can be owed, and only the whole set of events proves that.
+        if other
+            && (prior.iter().any(Option::is_none)
+                || train::is_published(self.hub.as_ref(), repo, train).await?)
+        {
+            return Ok(None);
         }
         // An already published suffix proves the original entry even
         // after the queue and decision have gone. Check the whole suffix
@@ -2020,7 +2025,12 @@ impl Sorter<'_> {
                 event,
             });
         }
-        if !exact && !active && prefix.iter().all(|m| m.event.is_none()) {
+        if other || !exact && !active && prefix.iter().all(|m| m.event.is_none()) {
+            // It is not certain whose ask is under way, so none is retired. But
+            // each member's event was checked above. The lander can have stopped
+            // before the receipt, without which a late report of Forge finds no
+            // landing once an event has expired (hgl-ai#6540).
+            train::archive_published(self.hub.as_ref(), repo, train, &pairs).await?;
             return Ok(None);
         }
         ensure!(primary == r.receiver, "train mark is from another receiver");

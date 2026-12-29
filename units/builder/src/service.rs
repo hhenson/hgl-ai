@@ -114,12 +114,15 @@ fn ready_passes(r: &Value) -> Vec<StepSummary> {
         .flatten()
         .filter(|step| step["status"] == "pass")
         .filter_map(|step| serde_json::from_value::<StepSummary>(step.clone()).ok())
+        .filter(|step| step.errors == 0 && step.warnings == 0)
         .map(|step| {
             let mut pass = StepSummary::new(step.name, StepStatus::Pass);
             pass.index = step.index;
             pass.exit = step.exit;
             pass.selection = step.selection;
             pass.changed_paths = step.changed_paths;
+            pass.test_counts = step.test_counts;
+            pass.cargo_pack_empty = step.cargo_pack_empty;
             pass.reason = step.reason.or_else(|| Some(format!("passed in {id}")));
             pass
         })

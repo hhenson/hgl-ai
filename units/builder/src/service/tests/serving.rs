@@ -322,9 +322,25 @@ async fn repeated_ready_retains_an_independent_pass_and_runs_the_timed_out_step(
     }
 
     let site = Site::new(
-        "[[step]]
+        "[[source]]
+name='ccache-linux'
+url='https://example.invalid/ccache.tar.gz'
+sha256='0bc8e7d2f7f23a9c31d824955d51e6b61eb4ffbe32ae2615696769d87c3a07a2'
+[[step]]
 name='lint'
-run='true'
+run='cargo clippy --message-format=json'
+parser='cargo'
+[[step]]
+name='runtime-plain'
+run='cmake --build cpp-plain'
+env={CXX='g++-15'}
+cxx_cache={source='ccache-linux', mode='plain'}
+parser='gcc'
+[[step]]
+name='runtime-plain-test'
+run='ctest --test-dir cpp-plain'
+needs=['step:runtime-plain']
+parser='ctest'
 [[step]]
 name='compile'
 run='true'
@@ -335,8 +351,12 @@ needs=['step:compile']
 ",
     )
     .await;
-    site.run(|_, step, _, _| match step.name.as_str() {
-        "lint" | "compile" => Script::pass(),
+    site.run(|_, step, log, _| match step.name.as_str() {
+        "lint" | "compile" | "runtime-plain" => Script::pass(),
+        "runtime-plain-test" => {
+            fs::write(log, "1/1 Test #1: smoke .... Passed 0.01 sec\n").unwrap();
+            Script::pass()
+        }
         "check" => StepRun {
             exit: Some(1),
             limit: Some("time"),
@@ -357,10 +377,16 @@ needs=['step:compile']
     site.submit(SECOND).await;
     let second = site.ended(SECOND).await;
     assert_eq!(second["status"], "pass", "{second}");
-    assert_eq!(
-        step(&second, "lint")["reason"],
-        format!("passed in {FIRST}")
-    );
+    let retained = format!("passed in {FIRST}");
+    for name in ["lint", "runtime-plain", "runtime-plain-test"] {
+        assert_eq!(step(&second, name)["reason"], retained, "{second}");
+    }
+    let tests = json!([1, 0, 0]);
+    assert_eq!(step(&first, "runtime-plain-test")["test_counts"], tests);
+    assert_eq!(step(&second, "runtime-plain-test")["test_counts"], tests);
+    let logs = site.worker.lane.log_dir(SECOND).unwrap();
+    let summary = crate::store::saved_builder_result(&logs, SECOND, None).unwrap();
+    assert_eq!(summary.tests.passed, 1);
     for name in ["compile", "check"] {
         let rerun = step(&second, name);
         assert_eq!(rerun["status"], "pass", "{second}");

@@ -12,7 +12,7 @@ use super::admission::{Admission, BuildAdmission, Client, Permit};
 use super::figures::Rules;
 use super::step::{Completion, StepContext};
 use crate::exec::{Cancel, HostError, StepSpec};
-use crate::recipe::{Need, Step};
+use crate::recipe::{Need, ParserKind, Step};
 use crate::render::waiting;
 use crate::selection::StepPlan;
 use crate::summary::{Collect, overall};
@@ -120,23 +120,35 @@ impl<'a> Schedule<'a> {
             if slot.plan.is_skipped() {
                 continue;
             }
-            // Packing needs fresh artifact files and Cargo logs. An executing
-            // dependent also needs its prerequisites' workspace output.
+            // Packing needs fresh artifact files and executable Cargo outputs.
+            // An executing dependent needs its prerequisites' workspace output.
             let position = u32::try_from(index + 1).ok();
             if !needed[index]
                 && slot.step.artifacts.is_empty()
-                && slot.step.parser != crate::ParserKind::Cargo
-                && slot.step.cxx_cache.is_none()
                 && slot.step.name != "pack"
                 && let Some(pass) = prior.iter().find(|pass| {
                     pass.status == StepStatus::Pass
                         && pass.name == slot.step.name
                         && pass.index.is_none_or(|_| pass.index == position)
                         && pass.selection == slot.plan.selection
+                        && (slot.step.parser != ParserKind::Cargo || pass.cargo_pack_empty)
+                        && pass.test_counts.map_or_else(
+                            || {
+                                matches!(
+                                    slot.step.parser,
+                                    ParserKind::Lines
+                                        | ParserKind::Gcc
+                                        | ParserKind::Clang
+                                        | ParserKind::Msvc
+                                )
+                            },
+                            |counts| counts[1] == 0,
+                        )
                 })
             {
                 let mut pass = pass.clone();
                 pass.index = position;
+                self.findings[index].retain_tests(pass.test_counts.unwrap_or_default());
                 slot.summary = Some(pass);
             } else {
                 for &dep in &slot.deps {
@@ -144,6 +156,7 @@ impl<'a> Schedule<'a> {
                 }
             }
         }
+        Collect::fill_ordered(&self.findings, &mut self.summary);
     }
 
     /// Record an immediate outcome or prepare a command. A missing static
@@ -476,6 +489,9 @@ impl<'a> Schedule<'a> {
             self.stop_after(reason, cancel);
         }
         (st.errors, st.warnings) = self.findings[index].add(&st.name, done.parsed);
+        if st.status == StepStatus::Pass {
+            st.test_counts = Some(self.findings[index].test_counts());
+        }
         self.slots[index].summary = Some(st);
         Collect::fill_ordered(&self.findings, &mut self.summary);
     }
