@@ -1,5 +1,5 @@
-//! Select the longest compatible prefix. Only a root plan can depend on
-//! the other members' triggers. Bind the rest once the prefix is known.
+//! Select the longest prefix compatible with published plans and root
+//! triggers. Bind the gate once the prefix is known.
 use super::*;
 
 #[cfg(test)]
@@ -27,6 +27,50 @@ impl Train {
         Ok(self.gate && admitted == planned && eligible)
     }
 
+    /// Builder and Forge read reviewed plans on published main. A later
+    /// member cannot use a plan changed in this prefix, or treat a unit
+    /// created here as established. Leave file validation to Builder.
+    async fn compatible_tip(
+        &self,
+        judged: &Judged,
+        ask: &LandAsk,
+        inventory: impl AsyncFnOnce(&str) -> Result<BTreeSet<String>>,
+    ) -> Result<Tip> {
+        let tip = Tip::new(judged, ask)?;
+        if self.member_paths.is_empty() {
+            return Ok(tip);
+        }
+        let changed = |dir: String| {
+            self.member_paths.iter().any(|member| {
+                member
+                    .merged
+                    .range::<String, _>(&dir..)
+                    .next()
+                    .is_some_and(|path| path.starts_with(&dir))
+            })
+        };
+        let mut candidates = Vec::new();
+        for target in &judged.targets {
+            let unit = target.unit.as_str();
+            let plan_changed = || changed(format!("units/builder/plans/{}/{unit}/", ask.repo));
+            if plan::is_area(unit) && plan_changed() {
+                return Err(on(5, format!("waiting for the reviewed plan of {unit}")));
+            }
+            // Even without a reviewed plan, the build recipe comes from
+            // published main. This also applies to units in a kit gate.
+            if plan::is_unit(unit) && (changed(format!("units/{unit}/")) || plan_changed()) {
+                candidates.push(unit);
+            }
+        }
+        if !candidates.is_empty() {
+            let published = inventory(&tip.staged.main).await?;
+            if let Some(unit) = candidates.into_iter().find(|u| !published.contains(*u)) {
+                return Err(on(5, format!("waiting for {unit} or its plan on main")));
+            }
+        }
+        Ok(tip)
+    }
+
     pub(super) async fn plan(
         &self,
         ws: &GitWorkspace,
@@ -34,7 +78,15 @@ impl Train {
         ask: &LandAsk,
         previous: Option<&Tip>,
     ) -> Result<Tip> {
-        let mut tip = Tip::new(judged, ask)?;
+        let mut tip = self
+            .compatible_tip(judged, ask, async |main| {
+                Ok(ws
+                    .unit_manifests(main, "units/ in published main", &[])
+                    .await?
+                    .into_keys()
+                    .collect())
+            })
+            .await?;
         let staged = &tip.staged;
         let root = judged.targets[0].unit == plan::REPOSITORY
             || previous.is_some_and(|p| p.root.is_some());
