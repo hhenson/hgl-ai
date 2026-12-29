@@ -298,11 +298,18 @@ fn turn(b: &Value, v: u32) -> Result<()> {
             "invalid idle"
         );
     }
-    if let Some(refused) = b.get("ready_refused") {
+    // Of v3 only: to a v2 turn it is a field that a reader ignores.
+    if let Some(refused) = b.get("ready_refused").filter(|_| v == 3) {
+        let pushed = match b.get("end_head") {
+            None if b["can_write"] == false => b.get("start_head"),
+            end => end,
+        };
         ensure!(
             b["phase"] == "failed"
                 && b["outcome"] == "failed"
-                && crate::schema::accepts_at(&schema, "#/properties/ready_refused", refused),
+                && b["role"] == "implementor"
+                && crate::schema::accepts_at(&schema, "#/properties/ready_refused", refused)
+                && refused.get("head") == pushed,
             "invalid refused Ready"
         );
     }
@@ -1315,6 +1322,41 @@ mod tests {
     /// What a restart has of it.
     fn saved(step: &Step) -> Step {
         serde_json::from_value(json!(step)).unwrap()
+    }
+
+    #[test]
+    fn a_refused_ready_is_an_implementors_and_names_its_pushed_head() {
+        let example = |path: &str| -> Value {
+            let path = format!(
+                "{}/../../contracts/bridge/{path}",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let event: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            event["body"].clone()
+        };
+        let sent = example("evt.bridge.turn.v3.examples/ok/failed-ready-refused.json");
+        let kept = example("evt.bridge.turn.v3.examples/ok/failed-kept-ready-refused.json");
+        for good in [&sent, &kept] {
+            turn(good, 3).unwrap();
+            for (place, value) in [
+                ("/role", json!("reviewer")),
+                ("/ready_refused/head", json!("ab".repeat(20))),
+            ] {
+                let mut bad = good.clone();
+                *bad.pointer_mut(place).unwrap() = value;
+                assert!(turn(&bad, 3).is_err(), "{place}");
+            }
+        }
+        let mut start = sent.clone();
+        start["ready_refused"]["head"] = start["start_head"].clone();
+        assert!(turn(&start, 3).is_err());
+        let mut writer = kept.clone();
+        writer["can_write"] = json!(true);
+        assert!(turn(&writer, 3).is_err());
+
+        let mut old = example("evt.bridge.turn.v2.examples/ok/failed.json");
+        old["ready_refused"] = json!({"head": "x"});
+        turn(&old, 2).unwrap();
     }
 
     #[test]
