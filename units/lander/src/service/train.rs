@@ -695,8 +695,11 @@ impl Lander {
                     .filter(|(_, _, judged)| judged.standing.train_recheck_pending())
                     .map(|(ask, _, _)| ask.request.as_str())
                     .collect();
-                lane.train_recheck_at =
-                    recheck.until(self.now(), current.figures.train_recheck_seconds, &unsettled);
+                lane.train_recheck_at = recheck.until(
+                    self.now(),
+                    current.figures.train_recheck_seconds,
+                    &unsettled,
+                );
                 if lane.train_recheck_at.is_some() {
                     train.active = 0;
                     train.isolating = Some("waiting for the previous train on the new main".into());

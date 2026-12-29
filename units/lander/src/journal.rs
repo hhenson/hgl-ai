@@ -55,12 +55,7 @@ pub(crate) struct TrainWait {
 }
 
 impl TrainWait {
-    pub(crate) fn until(
-        &self,
-        now: Time,
-        limit: u32,
-        unsettled: &BTreeSet<&str>,
-    ) -> Option<Time> {
+    pub(crate) fn until(&self, now: Time, limit: u32, unsettled: &BTreeSet<&str>) -> Option<Time> {
         let deadline = self.since + crate::settings::seconds(limit);
         (limit > 0
             && now < deadline
