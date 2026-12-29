@@ -275,6 +275,8 @@ struct Judged {
     /// All that the change has to prove, the changed target first.
     targets: Vec<GateUnit>,
     staged: Option<Staged>,
+    /// A conflict with the proposed prefix makes this ask ineligible for its gate.
+    prefix_conflict: bool,
     /// The paths that the change can have.
     scope: Vec<String>,
     /// The owner's rows that chose the unit.
@@ -3038,6 +3040,11 @@ impl Lander {
         };
         let staged = match staged {
             Ok(staged) => staged,
+            Err(e) if e.is::<train::PrefixConflict>() => {
+                j.prefix_conflict = true;
+                j.standing.take::<()>(6, Err(on(6, e.to_string())));
+                return Ok(j);
+            }
             Err(e) if e.is::<Unmet>() => {
                 j.standing.take::<()>(6, Err(e));
                 return Ok(j);

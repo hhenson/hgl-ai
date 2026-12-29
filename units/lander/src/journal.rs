@@ -73,31 +73,6 @@ mod train_wait_tests {
     use hgl_ai_kit::clock::{Clock, ScriptedClock};
 
     #[test]
-    fn both_remaining_members_make_the_next_gate() {
-        let clock = ScriptedClock::at_epoch();
-        let before = ["ask-1", "ask-2", "ask-3", "ask-4"];
-        let wait = TrainWait {
-            since: clock.now(),
-            requests: before[2..].iter().map(|ask| (*ask).to_owned()).collect(),
-        };
-        let gate = |ready: &[&'static str]| {
-            let unsettled = before[2..]
-                .iter()
-                .copied()
-                .filter(|ask| !ready.contains(ask))
-                .collect();
-            wait.until(clock.now(), 180, &unsettled)
-                .is_none()
-                .then(|| ready.to_vec())
-        };
-        assert_eq!(gate(&[]), None);
-        clock.advance(seconds(40));
-        assert_eq!(gate(&["ask-3"]), None);
-        clock.advance(seconds(40));
-        assert_eq!(gate(&["ask-3", "ask-4"]), Some(vec!["ask-3", "ask-4"]));
-    }
-
-    #[test]
     fn the_deadline_releases_the_ready_prefix() {
         let clock = ScriptedClock::at_epoch();
         let wait = TrainWait {

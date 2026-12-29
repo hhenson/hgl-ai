@@ -18,6 +18,104 @@ pub(super) fn enable(run: &Run, batch: u32, trains: u32) -> Result<()> {
 }
 
 #[tokio::test]
+async fn the_next_gate_keeps_both_previous_members_as_they_settle() -> Result<()> {
+    recheck_after_landing(false).await
+}
+
+#[tokio::test]
+async fn the_next_gate_leaves_an_unsettled_member_at_the_deadline() -> Result<()> {
+    recheck_after_landing(true).await
+}
+
+async fn recheck_after_landing(expires: bool) -> Result<()> {
+    let (run, later) = repository(&["src/a", "src/b", "src/c", "src/d", "src/d"], 4).await?;
+    enable(&run, 2, 4)?;
+    if expires {
+        run.fleet.figures(&format!(
+            "batch=2\ntrains=4\nretry_seconds={RETRY}\nlease_seconds={}\ntrain_recheck_seconds=41",
+            3 * RETRY
+        ))?;
+    }
+    idle(&run).await;
+    let tip = saved_tip(&run).await?;
+    assert_eq!(tip.pr, 35);
+
+    let ws = &run.fleet.rig.primary;
+    let first = "refs/pull/36/head";
+    let second = "refs/pull/37/head";
+    let first_head = run.fleet.on(first).await?;
+    let second_head = run.fleet.on(second).await?;
+    for name in [first, second] {
+        ws.run_checked(&["update-ref", "-d", name], None, None)
+            .await?;
+    }
+    pass_tip(&run, &tip).await?;
+    tokio::select! {
+        () = run.hub.until(|hub| {
+            told(hub, 37)
+                .last()
+                .is_some_and(|m| row(m, 1).1 == "missing pull request head ref")
+        }) => {}
+        ended = run.lander.work() => panic!("{ended:?}"),
+    }
+    assert_eq!(landings(&run.hub), [34, 35]);
+    assert!(saved_gate(&run).await?.is_null());
+    let hub = run.fleet.hub("lander");
+    let after = hub.doc_get(KEY).await?.unwrap().value;
+    assert_eq!(after["train_wait"]["requests"], json!(["land-36", "land-37"]));
+
+    ws.run_checked(&["update-ref", first, &first_head], None, None)
+        .await?;
+    if !expires {
+        // A newer ask conflicts with #37. It can stage now, while #37 cannot,
+        // but must not gain priority over #37 on the next look.
+        let [joining]: [Draft; 1] = later.try_into().expect("one later ask");
+        assert_eq!(
+            run.fleet.ask("coordinator", joining).await?.state,
+            Said::Accepted
+        );
+        caught_up(&run).await?;
+    }
+    run.fleet.clock.advance(seconds(40));
+    let finish = async {
+        run.hub
+            .until(|hub| {
+                told(hub, 36)
+                    .last()
+                    .is_some_and(|m| row(m, 5).1.contains("waiting for the previous train"))
+            })
+            .await;
+        assert!(saved_gate(&run).await?.is_null());
+        if expires {
+            // Let the deadline wake the lane without another event or a retry interval.
+            run.fleet.clock.advance(seconds(1));
+        } else {
+            ws.run_checked(&["update-ref", second, &second_head], None, None)
+                .await?;
+            run.fleet.clock.advance(seconds(40));
+        }
+        run.hub.until(|hub| gates(hub).len() == 4).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        done = finish => done?,
+        ended = run.lander.work() => panic!("{ended:?}"),
+    }
+    let doc = hub.doc_get(KEY).await?.unwrap().value;
+    let prs: Vec<_> = doc["train_gate"]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| member["staged"]["pr"].as_u64().unwrap())
+        .collect();
+    assert_eq!(prs, if expires { vec![36] } else { vec![36, 37] });
+    assert!(doc["train_wait"].is_null());
+    assert_eq!(doc["train_gate"]["members"][0]["staged"]["main"], tip.merge);
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_ask_appended_during_judgement_does_not_delay_a_passed_train() -> Result<()> {
     let (run, later) = repository(&["src/a", "src/b", "src/c"], 1).await?;
     assert!(!run.lander.exercise_train("demo").await?);
