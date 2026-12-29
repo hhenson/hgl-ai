@@ -172,7 +172,7 @@ pub(super) async fn finish_result(job: &Job, handler: &Handler, result: Value) -
                 Sha256::digest(format!("{note}\0{i}").as_bytes())
             )
         });
-        if let Err(error) = handler.send_as(message, stable).await {
+        if let Err(error) = handler.send_result(message, stable).await {
             if error.is::<note_send::NoAccount>() {
                 continue;
             }
