@@ -668,7 +668,11 @@ impl Lander {
             ready.extend(
                 order
                     .iter()
-                    .filter(|member| deferred.iter().any(|(ask, _)| ask.request == member.request))
+                    .filter(|member| {
+                        deferred
+                            .iter()
+                            .any(|(ask, _)| ask.request == member.request)
+                    })
                     .cloned(),
             );
         }
