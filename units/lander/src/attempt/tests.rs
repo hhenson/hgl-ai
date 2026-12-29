@@ -256,7 +256,8 @@ fn answers_and_refusals_are_read_as_their_contracts_have_them() -> Result<()> {
 
 #[test]
 fn a_v2_refusal_reports_the_blocking_place() -> Result<()> {
-    let blocked = example!("forge/receiver-refusal.v2.examples/ok/member-turn-after-unrelated-turns");
+    let blocked =
+        example!("forge/receiver-refusal.v2.examples/ok/member-turn-after-unrelated-turns");
     let unreadable = example!("forge/receiver-refusal.v2.examples/ok/unreadable-place");
     let line = |prefix: &str, body: &Value| format!("remote: {prefix}{body}\n");
     let refusal = line(REFUSED_V2, &blocked);
