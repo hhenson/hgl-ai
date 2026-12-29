@@ -297,12 +297,8 @@ async fn a_review_counts_only_after_the_lander_saw_the_visit() -> Result<()> {
     let receipt = super::stated(&hub, "evt.roles.receipt").pop().unwrap();
     assert!(receipt.place.seq <= after);
     let status = super::stated(&hub, STATUS).pop().unwrap();
-    assert!(
-        row(&status, 2)
-            .1
-            .contains(&format!("which counts after EVT {after}")),
-        "{status:?}"
-    );
+    let reason = format!("which counts after EVT {after} (first receiver observation)");
+    assert!(row(&status, 2).1.contains(&reason), "{status:?}");
     fleet.publish(&[reviewed_again(&facts)]).await?;
     past_errors(&fleet, &hub, &idle, &lander, landed).await;
     running.stop().await?;

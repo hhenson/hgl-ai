@@ -274,6 +274,29 @@ pub(crate) fn earlier(after: u64) -> String {
     format!("from before the branch's present visit, which counts after EVT {after}")
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum VisitCutoff {
+    ForgePush(u64),
+    Receiver { after: u64, first: bool },
+}
+
+impl VisitCutoff {
+    pub(crate) fn after(self) -> u64 {
+        match self {
+            Self::ForgePush(after) | Self::Receiver { after, .. } => after,
+        }
+    }
+
+    fn reason(self) -> String {
+        let source = match self {
+            Self::ForgePush(_) => "forge push",
+            Self::Receiver { first: true, .. } => "first receiver observation",
+            Self::Receiver { first: false, .. } => "receiver observation",
+        };
+        format!("{} ({source})", earlier(self.after()))
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Reviews<'a> {
     pub eligible: Vec<Review<'a>>,
@@ -411,12 +434,13 @@ pub(crate) fn reviews<'a>(
     t: Target<'_>,
     originals: &[&'a Message],
     writers: &Writers,
-    after: u64,
+    cutoff: VisitCutoff,
     revoked: impl Fn(&str, u64) -> bool,
 ) -> Result<Reviews<'a>, String> {
     if !full_head(t.head) || !full_head(t.main) {
         return Err("invalid review target".into());
     }
+    let after = cutoff.after();
     let mut reviews = Reviews::default();
     let mut answers = BTreeMap::<u64, &Message>::new();
     let mut revoked_answers = BTreeSet::new();
@@ -492,7 +516,7 @@ pub(crate) fn reviews<'a>(
                 let why = if revoked {
                     format!("revoked bridge identity {}", m.env.sender)
                 } else {
-                    earlier(after)
+                    cutoff.reason()
                 };
                 reviews.excluded.note(signoff, m.place.seq, seat, why);
             }
@@ -699,7 +723,7 @@ impl<'a> Checked<'a> {
         } else {
             0
         };
-        let reviews = reviews(t, &events, &writers, after, revoked)?;
+        let reviews = reviews(t, &events, &writers, VisitCutoff::ForgePush(after), revoked)?;
         Ok(Self::from_originals(
             t, names, writers, reviews, on_main, main_fact,
         ))

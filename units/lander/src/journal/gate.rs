@@ -6,7 +6,8 @@ use crate::{
     builds::{Change, DispatchPass, Want},
     contract_read,
     evidence::{
-        Checked, Passed, Review, Target, Writers, complete_originals, main_carries, reviews,
+        Checked, Passed, Review, Target, VisitCutoff, Writers, complete_originals, main_carries,
+        reviews,
     },
     follow,
     git::full_head,
@@ -497,7 +498,14 @@ impl Gate<'_> {
         {
             st.take::<()>(1, Err(anyhow::anyhow!("landing settings changed")));
         }
-        let after = seen.after.max(self.asked.ok().map_or(0, |a| a.after));
+        let cutoff = match self.asked {
+            Ok(a) if a.after > seen.after => VisitCutoff::Receiver {
+                after: a.after,
+                first: a.began == 0,
+            },
+            _ => VisitCutoff::ForgePush(seen.after),
+        };
+        let after = cutoff.after();
         let present = contract_read::Present::of(&seen, self.asked.ok());
         let read = risk::Read {
             events: self.events,
@@ -522,7 +530,7 @@ impl Gate<'_> {
         let rules = policy.as_ref().map_err(String::as_str);
         let facts = self
             .facts(
-                remote, target, names, &originals, after, &file, rules, stage,
+                remote, target, names, &originals, cutoff, &file, rules, stage,
             )
             .await;
         let mut facts = match facts {
@@ -748,7 +756,7 @@ impl Gate<'_> {
         target: Target<'a>,
         names: Option<&[String]>,
         originals: &[&Message],
-        after: u64,
+        cutoff: VisitCutoff,
         file: &Value,
         policy: Result<&PolicyDoc, &str>,
         stage: Stage<'_>,
@@ -773,7 +781,7 @@ impl Gate<'_> {
         let global = crate::tier::global_paths(file, target.repo)?;
         let listed = revocations(file)?;
         // A writer's own signoff must never cause a Git read.
-        let reviews = reviews(target, originals, &writers, after, |sender, seq| {
+        let reviews = reviews(target, originals, &writers, cutoff, |sender, seq| {
             (self.revoked)(sender, seq) || listed(sender, seq)
         })
         .map_err(anyhow::Error::msg)?;

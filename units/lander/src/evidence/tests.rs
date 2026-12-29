@@ -154,13 +154,19 @@ after_findings = true
             main: BASE,
             ..target()
         },
-        0,
+        VisitCutoff::ForgePush(0),
     );
     assert!(judge(Ok(&doc), &before.change, &before.receipts).holds());
-    let moved = check(target(), 0);
+    let moved = check(target(), VisitCutoff::ForgePush(0));
     assert!(judge(Ok(&doc), &moved.change, &moved.receipts).holds());
 
-    let after = check(target(), 745_129);
+    let after = check(
+        target(),
+        VisitCutoff::Receiver {
+            after: 745_129,
+            first: true,
+        },
+    );
     let judged = judge(Ok(&doc), &after.change, &after.receipts);
     let mut standing = crate::standing::Standing::default();
     standing.take(1, Ok(()));
@@ -180,7 +186,7 @@ after_findings = true
     };
     let status = standing.status(&ask, Some(MAIN), &[], (1, 1));
     let reason = "worker.review.demo.12 seq 744694: from before the branch's present visit, \
-                  which counts after EVT 745129";
+                  which counts after EVT 745129 (first receiver observation)";
     for line in [&status["summary"], &status["lines"][1]["record"]] {
         assert!(line.as_str().unwrap().contains(reason), "{line}");
     }
@@ -518,9 +524,13 @@ fn only_eligible_originals_supply_review_and_signoff_bases() {
     let events = [replay, wrong_target, unstamped, signoff, first, zero];
     let originals = complete_originals(&events, &[]).unwrap();
     for (cutoff, expected) in [(0, vec![1, 2]), (1, vec![2]), (2, vec![])] {
-        let eligible = reviews(target(), &originals, &Writers::default(), 0, |_, seq| {
-            seq <= cutoff
-        })
+        let eligible = reviews(
+            target(),
+            &originals,
+            &Writers::default(),
+            VisitCutoff::ForgePush(0),
+            |_, seq| seq <= cutoff,
+        )
         .unwrap();
         let bases: Vec<_> = eligible
             .eligible
