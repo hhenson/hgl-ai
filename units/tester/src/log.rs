@@ -136,7 +136,10 @@ pub(crate) fn attach_failure_logs(path: &Path, id: &str, host: &str, body: &mut 
         (path.len() as u64 <= MAX).then_some(path)
     })();
     let fallback = path.join("work/artifacts/pack");
+    // Retained checkout files may predate the switch to step-visible paths.
     let checkout = checkout.as_deref().or_else(|| fallback.to_str());
+    let checkout = checkout.map(|path| crate::exec::step_path(Path::new(path)));
+    let checkout = checkout.as_deref();
     let paths = checkout.and_then(CheckoutPaths::new);
     failure_log::attach(body, checkout, |step| {
         if !summary.steps.iter().any(|row| {
@@ -665,6 +668,43 @@ mod tests {
             "executor": "local", "status": "pass", "started_at": "now", "log_dir": "", "steps": []
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn failure_excerpts_use_step_paths_for_default_and_recorded_packs() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap().join("id");
+        std::fs::create_dir(&dir).unwrap();
+        let mut s = summary();
+        s.status = crate::build::BuildStatus::Fail;
+        let mut row = StepSummary::new("suite", StepStatus::Fail);
+        row.log = Some("suite.log".into());
+        s.steps.push(row);
+        crate::store::write_final(&dir, &s).unwrap();
+
+        let fallback = dir.join("work/artifacts/pack");
+        let scratch = root.path().canonicalize().unwrap().join("scratch/pack");
+        for (pack, recorded) in [(&fallback, false), (&scratch, true)] {
+            let stored = pack.to_str().unwrap();
+            if recorded {
+                std::fs::write(dir.join(CHECKOUT_FILE), stored).unwrap();
+            }
+            #[cfg(windows)]
+            let visible = stored.strip_prefix(r"\\?\").unwrap();
+            #[cfg(unix)]
+            let visible = stored;
+            let separator = std::path::MAIN_SEPARATOR;
+            let diagnostic = format!("Diff in {visible}{separator}suite.rs:17:");
+            let sibling = format!("Diff in {visible}-other{separator}suite.rs:18:");
+            std::fs::write(dir.join("suite.log"), format!("{diagnostic}\n{sibling}\n")).unwrap();
+            let mut body = serde_json::to_value(&s).unwrap();
+            body["errors"] = serde_json::json!([{"step": "suite", "message": diagnostic}]);
+            attach_failure_logs(&dir, "id", "host", &mut body);
+            assert_eq!(
+                body["failure_logs"][0]["text"],
+                "Diff in suite.rs:17:\nDiff in suite.rs:17:\n[redacted]\n"
+            );
+        }
     }
 
     #[test]
