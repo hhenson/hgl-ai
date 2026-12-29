@@ -685,11 +685,10 @@ impl Job {
     }
 
     /// The matched release pass of a Ready build.
-    pub fn pass(&self) -> Option<&Value> {
+    pub fn pass(&self) -> Option<&Item> {
         self.items()
             .iter()
             .find(|i| crate::replies::ready(&i.note, i.matched.as_ref()))
-            .map(|i| &i.note)
     }
     /// The newest assign or send-back of the turn, by its kind and body: the coordinator
     /// sends the request of a failed turn again with both unchanged, under another id.
