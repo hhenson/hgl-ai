@@ -12,59 +12,16 @@
   "log_dir": "",
   "status": "pass",
   "steps": [
-    {
-      "name": "test",
-      "status": "pass"
-    },
-    {
-      "name": "docs-links",
-      "status": "skipped",
-      "selection": "unrelated"
-    },
-    {
-      "name": "test-full",
-      "status": "skipped",
-      "trigger_skip": "trigger-mismatch"
-    },
-    {
-      "name": "sdk-sanitize",
-      "status": "skipped",
-      "trigger_skip": "trigger-mismatch",
-      "left_for": "train"
-    }
+    {"name": "test", "status": "pass"},
+    {"name": "sdk-sanitize", "status": "skipped", "trigger_skip": "trigger-mismatch", "left_for": "train"}
   ],
-  "tests": {
-    "passed": 12,
-    "failed": 0,
-    "skipped": 0
-  },
+  "tests": {"passed": 1, "failed": 0, "skipped": 0},
   "build": "20261229-090000-6210ab",
   "builder": "build-a",
-  "full": false,
+  "full": true,
   "kind": "release",
   "purpose": "ready",
   "unit": "repository",
-  "notify_parts": {
-    "kind": "worker",
-    "role": "impl",
-    "repo": "hgl_core",
-    "issue": 31
-  },
-  "asked": {
-    "event": {
-      "kind": "evt.builder.built",
-      "id": "built-ready-step-left-for-train",
-      "build": "20261229-090000-6210ab",
-      "purpose": "ready",
-      "worktree_trigger": "full",
-      "unit": "repository",
-      "notify_parts": {
-        "kind": "worker",
-        "role": "impl",
-        "repo": "hgl_core",
-        "issue": 31
-      },
-      "ask": "ask-ready-step-left-for-train"
-    }
-  }
+  "notify_parts": {"kind": "worker", "role": "impl", "repo": "hgl_core", "issue": 31},
+  "asked": {"event": {"kind": "evt.builder.built", "id": "built-ready-step-left-for-train", "build": "20261229-090000-6210ab", "purpose": "ready", "worktree_trigger": "full", "unit": "repository", "notify_parts": {"kind": "worker", "role": "impl", "repo": "hgl_core", "issue": 31}, "ask": "ask-ready-step-left-for-train"}}
 }

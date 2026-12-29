@@ -7,35 +7,11 @@
   "platform": "linux",
   "arch": "x86_64",
   "executor": "local",
-  "recipe_rev": 3,
   "started_at": "20261229T090200Z",
   "log_dir": "",
   "status": "pass",
   "steps": [
-    {
-      "name": "test",
-      "status": "pass"
-    },
-    {
-      "name": "docs-links",
-      "status": "skipped",
-      "selection": "unrelated"
-    },
-    {
-      "name": "test-full",
-      "status": "skipped",
-      "trigger_skip": "trigger-mismatch"
-    },
-    {
-      "name": "sdk-sanitize",
-      "status": "skipped",
-      "trigger_skip": "trigger-mismatch",
-      "left_for": "train"
-    }
-  ],
-  "tests": {
-    "passed": 12,
-    "failed": 0,
-    "skipped": 0
-  }
+    {"name": "test", "status": "pass"},
+    {"name": "sdk-sanitize", "status": "skipped", "trigger_skip": "trigger-mismatch", "left_for": "train"}
+  ]
 }

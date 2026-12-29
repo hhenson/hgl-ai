@@ -1,17 +1,5 @@
 {
-  "env": {
-    "id": "built-ready-step-left-for-train",
-    "kind": "evt.builder.built",
-    "v": 2,
-    "time": "20261229T090130Z",
-    "sender": "builder",
-    "about": {
-      "repo": "hgl_core",
-      "issue": 31,
-      "head": "6210f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d9e",
-      "ask": "ask-ready-step-left-for-train"
-    }
-  },
+  "env": {"id": "built-ready-step-left-for-train", "kind": "evt.builder.built", "v": 2, "time": "20261229T090130Z", "sender": "builder", "about": {"repo": "hgl_core", "issue": 31, "head": "6210f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d9e", "ask": "ask-ready-step-left-for-train"}},
   "body": {
     "v": 1,
     "id": "20261229-090000-6210ab",
@@ -25,52 +13,17 @@
     "log_dir": "",
     "purpose": "ready",
     "unit": "repository",
-    "notify_parts": {
-      "kind": "worker",
-      "role": "impl",
-      "repo": "hgl_core",
-      "issue": 31
-    },
+    "notify_parts": {"kind": "worker", "role": "impl", "repo": "hgl_core", "issue": 31},
     "recipe_rev": 3,
     "status": "pass",
     "steps": [
-      {
-        "name": "compile",
-        "status": "pass"
-      },
-      {
-        "name": "docs",
-        "status": "skipped",
-        "selection": "unrelated"
-      },
-      {
-        "name": "compile-sanitize",
-        "status": "skipped",
-        "trigger_skip": "trigger-mismatch",
-        "left_for": "train"
-      }
+      {"name": "compile", "status": "pass"},
+      {"name": "compile-sanitize", "status": "skipped", "trigger_skip": "trigger-mismatch", "left_for": "train"}
     ],
-    "test": {
-      "release": true
-    },
-    "compared": "2b4d6f8091a3b5c7d9e1f3a5b7c9d0e2f4a6b8ca",
+    "test": {"release": true},
     "test_plan": [
-      {
-        "name": "test"
-      },
-      {
-        "name": "docs-links",
-        "selection": "unrelated"
-      },
-      {
-        "name": "test-full",
-        "trigger_skip": "trigger-mismatch"
-      },
-      {
-        "name": "sdk-sanitize",
-        "trigger_skip": "trigger-mismatch",
-        "left_for": "train"
-      }
+      {"name": "test"},
+      {"name": "sdk-sanitize", "trigger_skip": "trigger-mismatch", "left_for": "train"}
     ]
   }
 }

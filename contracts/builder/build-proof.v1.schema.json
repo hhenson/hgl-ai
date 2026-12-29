@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "build-proof.v1 (hgl-ai#6210): what a build record has to satisfy, beside `doc.builder.build.v2`, before a reader admits it as evidence for a gate, a landing, a release or a deployment. A part: an example has only the fields that it judges, and a reader gives it the whole record. `doc.builder.build.v2` alone does not show this: it also holds records that prove nothing, and has no choice by purpose. In a Ready record each row of `steps` and of `test_plan` satisfies `ready-row.v1`. In a gate, a release or an artifact no row of either has `left_for`. No other purpose gives proof. It is necessary and not enough: a Ready record with a row that has `left_for` satisfies it, and is still no proof of a gate. A reader checks each record of a chain (`reused`), since a restatement can lose the mark.",
+  "type": "object",
+  "properties": {
+    "purpose": {"enum": ["ready", "gate", "release", "artifact"]},
+    "steps": {"type": "array"},
+    "test_plan": {"type": "array"}
+  },
+  "required": ["purpose", "steps"],
+  "oneOf": [
+    {
+      "properties": {
+        "purpose": {"const": "ready"},
+        "steps": {"items": {"$ref": "ready-row.v1.schema.json"}},
+        "test_plan": {"items": {"$ref": "ready-row.v1.schema.json"}}
+      }
+    },
+    {
+      "properties": {
+        "purpose": {"enum": ["gate", "release", "artifact"]},
+        "steps": {"items": {"properties": {"left_for": {"type": "null"}}}},
+        "test_plan": {"items": {"properties": {"left_for": {"type": "null"}}}}
+      }
+    }
+  ]
+}
