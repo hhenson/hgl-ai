@@ -242,6 +242,10 @@ impl End {
             // It answers no event.
             body["trigger"] = json!(0);
             word.by.mark(&mut body);
+        } else if self.trigger != 0
+            && let Some(created) = self.trigger_in.and_then(Origin::created)
+        {
+            body["trigger_evt_created"] = json!(created);
         }
         Draft::new("evt.coordinator.decision", body)
             .v(2)
@@ -856,8 +860,22 @@ impl Handling<'_> {
         if let Some(end) = &mut j.row.closing.end
             && !end.decided
         {
-            let decision = end.decision(&task);
-            if routing::published(hub, &decision, None).await?.is_none() {
+            let mut decision = end.decision(&task);
+            if let Some(sent) = hub.fetch(&end.id(&task)).await? {
+                // An older publisher could stop before recording delivery.
+                // Only the optional creation time was absent from its draft.
+                if sent.body.get("trigger_evt_created").is_none() {
+                    decision
+                        .body
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("trigger_evt_created");
+                }
+                ensure!(
+                    routing::matches_draft(hub, &sent, &decision, None),
+                    "review routing id already used"
+                );
+            } else {
                 hub.publish(decision).await?;
             }
             end.decided = true;
