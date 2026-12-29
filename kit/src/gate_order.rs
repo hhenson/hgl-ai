@@ -55,7 +55,13 @@ mod tests {
         waiting.sort_by_key(|(_, repo)| order.priority(*repo));
         assert_eq!(
             waiting.map(|(id, _)| id),
-            ["b first", "a first", "b second", "ordinary first", "ordinary second"],
+            [
+                "b first",
+                "a first",
+                "b second",
+                "ordinary first",
+                "ordinary second"
+            ],
         );
     }
 }
