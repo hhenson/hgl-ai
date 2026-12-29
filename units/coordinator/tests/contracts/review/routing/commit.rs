@@ -134,6 +134,35 @@ async fn a_refused_commit_of_a_failed_turn_is_not_run_again_unchanged() {
 }
 
 #[tokio::test]
+async fn a_lower_refusal_in_a_new_evt_parks_until_a_clean_turn() {
+    use super::super::landing::restored::remake;
+    let (p, _, ctx) = coding().await;
+    upgrade(&p, 58);
+    play(&ctx, &refused(&p, "first").await).await;
+    play(&ctx, &blocked_end(&p, "first").await).await;
+    let original = decisions(&p, "sendback").remove(0);
+    remake(&p);
+    upgrade(&p, 18);
+    let second = refused(&p, "second").await;
+    for _ in 0..2 {
+        play(&ctx, &second).await;
+    }
+    play(&ctx, &blocked_end(&p, "second").await).await;
+    assert_eq!((notes(&p).len(), parks(&p).len()), (1, 1));
+    play(&ctx, &turn(&p, "ended", "clean", |_| ())).await;
+    play(&ctx, &second).await;
+    upgrade(&p, 58);
+    play(&ctx, &refused(&p, "third").await).await;
+    let end = blocked_end(&p, "third").await;
+    play(&ctx, &end).await;
+    play(&ctx, &end).await;
+    assert_eq!((notes(&p).len(), parks(&p).len()), (2, 1));
+    let next = decisions(&p, "sendback").remove(0);
+    assert_eq!(next.body["trigger"], original.body["trigger"]);
+    assert_ne!(next.env.id, original.env.id);
+}
+
+#[tokio::test]
 async fn a_second_refusal_parks_the_task_for_a_change_until_a_clean_turn() {
     let (mut p, unit, ctx) = coding().await;
     for id in ["one", "two"] {
