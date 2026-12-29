@@ -153,15 +153,51 @@ pub(super) struct Root {
     stacked: bool,
 }
 
+pub(super) enum ReleaseGate<'a> {
+    None,
+    Ordinary,
+    Cut(Vec<&'a str>),
+}
+
 impl Root {
     pub(super) fn read(src: &impl Source, train: &Train, gate: &[Pass]) -> Result<Self> {
-        let mut root = Self::default();
         if gate.iter().any(|p| p.unit == REPOSITORY) {
             let text = src.file(&train.tip, "tests.toml")?;
-            root.tests = Some((Recipe::parse(&text, TESTS)?, revision(&text)));
-            root.stacked = train.members.len() > 1;
+            return Self::repository(&text, train.members.len() > 1);
         }
-        Ok(root)
+        Ok(Self::default())
+    }
+
+    pub(super) fn repository(text: &str, stacked: bool) -> Result<Self> {
+        Ok(Self {
+            tests: Some((Recipe::parse(text, TESTS)?, revision(text))),
+            nightly: None,
+            stacked,
+        })
+    }
+
+    // No release rule, an ordinary change under a release rule, or a
+    // release cut with the steps required on this platform.
+    pub(super) fn release_for(&self, platform: &str) -> Result<ReleaseGate<'_>> {
+        let Some((recipe, _)) = &self.tests else {
+            anyhow::bail!("missing merged tests.toml");
+        };
+        let Some(rule) = &recipe.release else {
+            return Ok(ReleaseGate::None);
+        };
+        if !self.nightly.context("missing release comparison")? {
+            return Ok(ReleaseGate::Ordinary);
+        }
+        let (os, arch) = platform.split_once('-').context("invalid gate platform")?;
+        let cpu = if arch == "arm64" { "aarch64" } else { arch };
+        let names: Vec<_> = recipe
+            .step
+            .iter()
+            .filter(|s| rule.steps.contains(&s.name) && s.here(os, cpu))
+            .map(|s| s.name.as_str())
+            .collect();
+        ensure!(!names.is_empty(), "no release step on this platform");
+        Ok(ReleaseGate::Cut(names))
     }
 
     /// Consume each branch and each first-parent diff before discarding

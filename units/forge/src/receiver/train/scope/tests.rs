@@ -195,6 +195,7 @@ fn history(changes: &[&str]) -> (History, Train) {
         src.branch.insert(head.clone(), paths(&[path]));
         src.merged.insert(merge.clone(), paths(&[path]));
         train.members.push(Member {
+            issue: None,
             pr,
             head,
             merge,
@@ -380,7 +381,7 @@ fn a_valid_bound_train_still_needs_its_work_and_plan_verified() {
     ))
     .unwrap();
     example["land"]["evidence"]["settings"] = hex::encode(Sha256::digest(text)).into();
-    let mark = Mark::read(&format!("lander mark\n\n{example}\n"), |_| {}).unwrap();
+    let mark = Mark::read(&format!("lander mark\n\n{example}\n"), |_, _| {}).unwrap();
     let main = Update {
         name: "refs/heads/main".into(),
         old: "a".repeat(40),
@@ -606,4 +607,31 @@ fn an_existing_unit_can_omit_the_test_owner_and_only_the_judge_reserves_checks()
         build.replace("unit='alpha'\n", ""),
     );
     assert!(check(&src, false).is_err());
+}
+
+#[test]
+fn a_whole_repository_requires_a_platform_and_coverage_of_every_member() {
+    let mut gate: Gate = toml::from_str("").unwrap();
+    assert!(gate.repository_platforms().is_err());
+    gate.units.insert(
+        "repository".into(),
+        Row {
+            paths: Some(vec!["docs/".into()]),
+            verdicts: vec![],
+            left_out: vec![],
+        },
+    );
+    assert!(gate.repository_platforms().is_err());
+    gate.units
+        .get_mut("repository")
+        .unwrap()
+        .verdicts
+        .push("linux-x86_64".into());
+    gate.repository_platforms().unwrap();
+    gate.repository_paths(&paths(&["docs/file"])).unwrap();
+    assert!(gate.repository_paths(&paths(&[])).is_err());
+    assert!(
+        gate.repository_paths(&paths(&["docs/file", "src/lib.rs"]))
+            .is_err()
+    );
 }

@@ -669,6 +669,7 @@ redacted and escaped with `redact::line`.
 | `seat_repeat_s` | 300 | 0 to 86400 | Seconds for which a reviewer's stated state stands for each repeat of it, by the events' own times. The next repeat routes the task again; 0 lets each one (see "A seat's state that comes again") |
 | `document_reads` | 64 | 1 to 1024 | Documents asked for at once |
 | `not_run_wait_seconds` | 60 | 1 to 86400 | Seconds before work that was not run is first asked for again, where the rules have no `stall_limits.not_run_wait` (see "Work that was not run") |
+| `worker_stop_reminder_seconds` | 86400 | 1 to 86400 | Seconds before the one reminder for an unanswered worker stop |
 | `override_request_seconds` | 300 | 1 to 86400 | Seconds that `hgl-ai coordinator override` waits for the answer, without `--wait` |
 | `again_request_seconds` | 70 | 1 to 3600 | Seconds that `hgl-ai coordinator again` waits for the answer. In a turn the bridge's deadline counts as well (see below) |
 | `ready_linux_weight` | 1 | 1 to 1000 | Relative Linux share for cross-platform Ready placement |
@@ -1253,7 +1254,9 @@ one controller seat, each sends one `note.escalate`. One whose note was held
 back before #3677 goes out at the task's next visit unless the task has ended
 or the worker takes up new work. An applied escalation reaches the operator
 even without a controller seat. A stop that still stands gets a separate
-operator escalation after a day, with no additional controller note. Scheduler
+operator escalation after a day by default, with no additional controller note.
+Changing `worker_stop_reminder_seconds` leaves saved deadlines in place. A new
+assignment counts as a response even while delivery is held. Scheduler
 ticks check for due follow-ups even when the task has no new events.
 A failed turn whose request goes out again after a release pass uses
 `turn-failed-retrying`.

@@ -249,9 +249,24 @@ pub struct FailedAttempt {
     pub artifacts: Vec<String>,
 }
 
+/// What the step received. Local directory names stay on the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceUse {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// One step of a run. Status and diagnostics describe the final attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepSummary {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<ResourceUse>,
     pub name: String,
     pub status: StepStatus,
     /// Per-attempt timeout from the dispatched command, including file recipes.
@@ -333,6 +348,7 @@ pub const HOST_OOM: &str = "host out of memory";
 impl StepSummary {
     pub fn new(name: impl Into<String>, status: StepStatus) -> Self {
         StepSummary {
+            resources: Vec::new(),
             name: name.into(),
             status,
             time_limit_secs: None,

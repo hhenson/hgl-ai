@@ -201,6 +201,34 @@ pub(crate) fn step_tmp(root: &str, index: usize) -> String {
 pub(crate) fn step_home(scratch: &str) -> String {
     format!("{scratch}.home")
 }
+/// If supervision is lost, cleanup waits for takeover to prove the cap ended.
+#[derive(Debug)]
+pub struct ResourceDir {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) fenced: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ResourceDir {
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+impl Drop for ResourceDir {
+    fn drop(&mut self) {
+        if self.fenced.load(std::sync::atomic::Ordering::Acquire) {
+            self.dir.disable_cleanup(true);
+        }
+    }
+}
+
+/// Clones keep the directory alive through repetitions and retries.
+#[derive(Debug, Clone)]
+pub struct Resource {
+    pub record: crate::build::ResourceUse,
+    pub directory: Option<Arc<ResourceDir>>,
+}
+
 /// One step to run.
 #[derive(Debug, Clone)]
 pub struct StepSpec {
@@ -236,6 +264,7 @@ pub struct StepSpec {
     pub terminal: bool,
     /// The SDKs that the step needs, by name: it may read them.
     pub sdks: Vec<String>,
+    pub resources: Vec<Resource>,
     /// Allow debugging within the same sandbox for a profiled macOS step.
     pub macos_debug: bool,
 }
@@ -406,6 +435,14 @@ pub trait Executor: Send + Sync {
     }
 }
 pub fn expand_vars(s: &str, env: &[(String, String)]) -> String {
+    expand(s, env, false).unwrap()
+}
+
+pub(crate) fn step_value(s: &str, env: &[(String, String)]) -> Option<String> {
+    expand(s, env, true)
+}
+
+fn expand(s: &str, env: &[(String, String)], step: bool) -> Option<String> {
     let get = |k: &str| {
         env.iter()
             .rev()
@@ -433,6 +470,7 @@ pub fn expand_vars(s: &str, env: &[(String, String)]) -> String {
                 out.push_str(&v);
                 rest = &after[used..];
             }
+            (_, None) if step && name.starts_with("HGL_AI_RESOURCE_") => return None,
             _ => {
                 out.push('$');
                 rest = after;
@@ -440,7 +478,7 @@ pub fn expand_vars(s: &str, env: &[(String, String)]) -> String {
         }
     }
     out.push_str(rest);
-    out
+    Some(out)
 }
 
 /// `*` and `?` within one path segment.
@@ -481,6 +519,24 @@ mod tests {
         assert!(wildcard("*.xml", "ctest.xml"));
         assert!(wildcard("t?st-*.xml", "test-1.xml"));
         assert!(!wildcard("*.xml", "ctest.xml.bak"));
+    }
+
+    #[test]
+    fn unset_resources_omit_the_whole_entry_only_for_step_values() {
+        let env = vec![("HGL_AI_RESOURCE_LIB".into(), "kept".into())];
+        assert_eq!(
+            step_value("${HGL_AI_RESOURCE_LIB}/$OTHER", &env).unwrap(),
+            "kept/$OTHER"
+        );
+        assert_eq!(
+            step_value("$HGL_AI_RESOURCE_LIB:$HGL_AI_RESOURCE_X", &env),
+            None
+        );
+        assert_eq!(step_value("${HGL_AI_RESOURCE_X}", &env), None);
+        assert_eq!(
+            expand_vars("$HGL_AI_RESOURCE_X", &env),
+            "$HGL_AI_RESOURCE_X"
+        );
     }
 
     #[test]

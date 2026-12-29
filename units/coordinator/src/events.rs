@@ -323,18 +323,6 @@ fn turn(b: &Value, v: u32) -> Result<()> {
             "invalid refused Ready"
         );
     }
-    if let Some(truncated) = b.get("summary_truncated").filter(|_| v == 3) {
-        ensure!(
-            crate::schema::accepts_at(&schema, "#/properties/summary_truncated", truncated),
-            "invalid turn summary_truncated"
-        );
-    }
-    if let Some(parts) = b.get("last_message_parts") {
-        ensure!(
-            parts.as_u64().is_some_and(|count| count > 0),
-            "invalid last message part count"
-        );
-    }
     if b["phase"] == "round-end-done" {
         ensure!(
             b["forge_has"] == true
@@ -1352,6 +1340,37 @@ mod tests {
     /// What a restart has of it.
     fn saved(step: &Step) -> Step {
         serde_json::from_value(json!(step)).unwrap()
+    }
+
+    #[test]
+    fn only_v3_checks_the_summary_truncated_flag() {
+        let mut example: Value = serde_json::from_str(include_str!(
+            "../../../contracts/bridge/evt.bridge.turn.v3.examples/ok/ended-with-cut-summary.json"
+        ))
+        .unwrap();
+        let body = &mut example["body"];
+        turn(body, 3).unwrap();
+        body["summary_truncated"] = json!("true");
+        assert!(turn(body, 3).is_err());
+        turn(body, 2).unwrap();
+    }
+
+    #[test]
+    fn v3_requires_a_positive_count_when_a_shared_message_is_referenced() {
+        let example: Value = serde_json::from_str(include_str!(
+            "../../../contracts/bridge/evt.bridge.turn.v3.examples/ok/ended-with-shared-message.json"
+        ))
+        .unwrap();
+        let mut body = example["body"].clone();
+        body.as_object_mut().unwrap().remove("last_message_parts");
+        turn(&body, 3).unwrap();
+        body["last_message_parts"] = json!(1);
+        turn(&body, 3).unwrap();
+        for invalid in [json!(0), json!(-1), json!(1.5), json!("1"), Value::Null] {
+            body["last_message_parts"] = invalid;
+            assert!(turn(&body, 3).is_err());
+            turn(&body, 2).unwrap();
+        }
     }
 
     #[test]

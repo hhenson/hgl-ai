@@ -187,6 +187,18 @@ impl Local {
                 .map_err(|e| std::io::Error::other(format!("needs sdk:{name}: {e}")))?;
             launch.readable.push(dir);
         }
+        for resource in &step.resources {
+            if let Some(dir) = &resource.directory {
+                launch.readable.push(dir.path().to_owned());
+            }
+            let row = &resource.record;
+            let name = &row.name;
+            let mode = row.mode.as_ref().map_or(String::new(), |m| format!("/{m}"));
+            let result = row.reason.as_deref().unwrap_or("taken");
+            launch
+                .resource_notes
+                .push(format!("resource:{name}{mode} {result}"));
+        }
         launch.readable.extend(self.rustup_home.clone());
         if step.sockets {
             launch.sockets = step.scratch.as_ref().map(PathBuf::from);

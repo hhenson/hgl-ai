@@ -1356,7 +1356,7 @@ async fn checkout_wait_precedes_a_capped_test_in_the_queue() {
     gate["asked"] = json!({"request":{"env":{"about":{"issue":13}}}});
     let _busy = worker
         .slots
-        .beside_build(Some(queue::tree(&gate)), THIRD, None);
+        .beside_build(Some(queue::tree(&gate)), THIRD, &Value::Null);
     h.doc_create(&key(FIRST), test).await.unwrap();
     h.doc_create(&key(SECOND), gate).await.unwrap();
     let mut test = get(h.as_ref(), FIRST).await.unwrap();
