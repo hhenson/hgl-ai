@@ -479,7 +479,7 @@ mod tests {
     #[test]
     fn remote_cargo_defaults_survive_and_sdk_scripts_receive_a_budget() {
         let recipe = compiler_recipe();
-        for name in ["test", "clippy", "sdk-plain", "sdk-sanitize"] {
+        for name in ["test", "clippy", "sdk-plain", "sdk-sanitize-full"] {
             let step = recipe.steps.iter().find(|s| s.name == name).unwrap();
             let mut env = Vec::new();
             unpooled(step, false, &mut env);
