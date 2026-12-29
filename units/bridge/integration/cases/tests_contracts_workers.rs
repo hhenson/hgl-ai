@@ -3927,6 +3927,21 @@ async fn an_uncertain_push_without_an_offer_only_checks_ancestry() {
             "role":"implementor","source":"original-ready","body":body,
             "account":"login","model":"model-a"}});
     bridge.doc_create(key, flight).await.unwrap();
+    let state = w.h.p.connect("state");
+    let pr = "doc.state.pr.demo.44";
+    let mut row = json!({"repo":"demo","number":44,"head":H1});
+    let at = state.doc_create(pr, row.clone()).await.unwrap();
+    w.roles.answers(json!({"outcome":"not_pushed"}));
+    let running = w.start().await;
+    let saved = w.until(key, |row| row["not_pushed"] == true).await;
+    assert_eq!(saved["ready"]["body"], body);
+    running.stop().await.unwrap();
+    assert_eq!(w.roles.runs().len(), 1);
+    assert!(w.h.events("evt.roles.ready").is_empty());
+
+    // A late push changes the head with no intervening author turn.
+    row["head"] = json!(H3);
+    state.doc_update(pr, row, at).await.unwrap();
     w.roles.answers(json!({"outcome":"pushed","head":H3}));
     let running = w.start().await;
     let journal = "doc.bridge.follow.demo.44";
@@ -3934,9 +3949,11 @@ async fn an_uncertain_push_without_an_offer_only_checks_ancestry() {
     running.stop().await.unwrap();
     assert_eq!(saved["result"], H3);
     assert!(bridge.doc_get(key).await.unwrap().is_none());
-    assert!(w.roles.0.join("recovery").exists());
+    let calls = std::fs::read_to_string(w.roles.0.join("recovery")).unwrap();
+    assert_eq!(calls.lines().count(), 2);
     let runs = w.roles.runs();
-    assert_eq!(runs.len(), 1);
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0], runs[1]);
     assert_eq!(runs[0]["offer_revision"], 31);
     assert_eq!(runs[0]["head"], H1);
     assert_eq!(runs[0]["main"], H2);

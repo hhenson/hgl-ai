@@ -15,6 +15,28 @@ async fn closed() -> kit::hub::Result<Doc> {
     Err(kit::HubError::Invalid("follow watch closed".into()))
 }
 
+// Health comes from durable records so an unavailable checker stays
+// visible after a restart, even before the next recovery pass.
+pub(super) async fn health(bus: &Bus) -> Result<Option<kit::Check>> {
+    let mut waiting = Vec::new();
+    for key in bus.hub.doc_keys(FLIGHT).await? {
+        let Some(doc) = bus.hub.doc_get(&key).await? else {
+            continue;
+        };
+        if doc.value["host"] == bus.host()? && doc.value["uncertain"] == true {
+            let input = Input::saved(&doc).context("invalid follow attempt")?;
+            waiting.push(format!("{}#{}", input.repo, input.pr));
+        }
+    }
+    Ok((!waiting.is_empty()).then(|| {
+        kit::Check::warn(
+            "follow-check",
+            format!("Cannot confirm a push for {}", waiting.join(", ")),
+            "Check roles and forge access on the author host. Recovery retries automatically.",
+        )
+    }))
+}
+
 fn pending(row: &Value) -> bool {
     row.get("pending").is_some() || (row["conflict"] == true && row["sent"].is_null())
 }
@@ -236,7 +258,9 @@ impl Watch {
                     drop(lock);
                     return input.scan(bus, author, cursor).await;
                 }
-                input.apply(&bus, author, roles, &activity, snapshot).await?;
+                input
+                    .apply(&bus, author, roles, &activity, snapshot)
+                    .await?;
                 drop(lock);
                 Ok(None)
             });
@@ -642,15 +666,21 @@ impl Input {
     ) -> Result<Value> {
         let mut request = json!(self);
         request["offer_revision"] = json!(revision.0);
-        // A distinct argument makes an older roles fail closed. Never fall
-        // back to ordinary follow when the original authority has gone.
-        let args: &[&str] = if recover {
-            &["follow", "--recover-only"]
-        } else {
-            &["follow"]
+        let command = match recover {
+            true => "follow-check",
+            false => "follow",
         };
-        let failure = "roles follow failed";
-        let result = chores::request_json(roles, args, &request, failure).await?;
+        let args = [command];
+        let failure = format!("roles {command} failed");
+        let result = chores::request_json(roles, &args, &request, &failure).await?;
+        if recover {
+            match result["outcome"].as_str() {
+                Some("not_pushed") => return Ok(result),
+                Some("pushed") => {}
+                _ => anyhow::bail!("follow-check could not establish the push outcome"),
+            }
+        }
+        // A recovered push needs the same head evidence as an ordinary push.
         bus.check(
             "cmd.roles.follow.v1",
             &json!({"args":args,"request":request,"exit":0,"result":result}),
@@ -693,6 +723,22 @@ impl Input {
             _ => anyhow::bail!("inconsistent follow result"),
         }
         Ok(Some(row))
+    }
+
+    // A branch move after a negative check can be a delayed push. Keep
+    // both author seats' turn identities so a takeover counts as well.
+    async fn turns(&self, bus: &Bus) -> Result<Value> {
+        let mut turns = json!({});
+        for role in ["impl", "pin"] {
+            let name = seat::key(&self.worker(role))?;
+            if let Some(doc) = bound::readable(bus, &name).await? {
+                let last = list(&doc.value, "turns").last();
+                if let Some(turn) = last {
+                    turns[role] = turn["id"].clone();
+                }
+            }
+        }
+        Ok(turns)
     }
 
     async fn apply(
@@ -738,7 +784,28 @@ impl Input {
                 bus.hub.doc_delete(&flight, doc.revision).await?;
                 return Ok(());
             }
+            let pr_key = format!("doc.state.pr.{token}.{}", self.pr);
+            let pr = bus.hub.doc_get(&pr_key).await?;
+            let pr = pr.as_ref().map_or(&Value::Null, |doc| &doc.value);
+            let ours = pr["repo"] == self.repo && pr["number"] == self.pr;
+            if ours && (pr["closed"] == true || !pr["landed"].is_null()) {
+                bus.hub.doc_delete(&flight, doc.revision).await?;
+                return Ok(());
+            }
             let input = Self::saved(doc).context("invalid follow attempt")?;
+            if doc.value["not_pushed"] == true && doc.value["uncertain"] != true {
+                if !ours || !pr["head"].is_string() {
+                    return Ok(());
+                }
+                let turns = input.turns(bus).await?;
+                if doc.value["turns"] != turns {
+                    bus.hub.doc_delete(&flight, doc.revision).await?;
+                    return Ok(());
+                }
+                if pr["head"] == input.head {
+                    return Ok(());
+                }
+            }
             if input != *self || doc.value["host"] != bus.host()? {
                 return Ok(());
             }
@@ -750,26 +817,16 @@ impl Input {
             }
             return Ok(());
         }
-        let uncertain = started.is_some();
-        let (saved, at, ready, last, recover) = if let Some(doc) = started {
+        let (saved, at, ready, last, recover) = if let Some(doc) = &started {
             // A remote push can precede both the PR update and our journal
             // write. Neither today's head nor today's offer proves its fate.
             let row = &doc.value;
             let at = row["offer_revision"].as_u64().context("no revision")?;
             let ready = row.get("ready").filter(|r| !r.is_null()).cloned();
             let last = row["last_push"].as_u64();
-            // Only the identical live offer, reauthorized under the lock,
-            // allows a normal retry. Roles must check ancestry before retry.
-            let at = Revision(at);
-            let mut recover = true;
-            if let (Some(author), Some(snapshot)) = (&author, snapshot)
-                && snapshot.ready == ready
-                && !blocked(bus, author, None).await?
-            {
-                let live = self.authorized(bus, author, &token, activity).await?;
-                recover = live != Some((at, last));
-            }
-            (doc.revision, at, ready, last, recover)
+            // Even a still-live offer cannot authorize a retry until the
+            // read-only check has accounted for this armed attempt.
+            (doc.revision, Revision(at), ready, last, true)
         } else {
             let Some(author) = &author else {
                 return Ok(());
@@ -798,6 +855,7 @@ impl Input {
             row["last_push"] = json!(last);
             row["host"] = json!(bus.host()?);
             row["prepared"] = json!(true);
+            row["turns"] = self.turns(bus).await?;
             let saved = bus.hub.doc_create(&flight, row.clone()).await?;
             row["prepared"] = json!(false);
             let armed = bus.hub.doc_update(&flight, row, saved).await?;
@@ -811,12 +869,39 @@ impl Input {
             (armed, at, ready, last, false)
         };
         let result = match self.invoke(bus, roles, at, recover).await {
-            Err(error) if !uncertain && error.is::<chores::NotStarted>() => {
+            Err(error) if !recover && error.is::<chores::NotStarted>() => {
                 bus.hub.doc_delete(&flight, saved).await?;
                 return Err(error);
             }
-            result => result?,
+            Err(error) => {
+                let doc = bus.hub.doc_get(&flight).await?;
+                if let Some(doc) = doc
+                    && doc.revision == saved
+                    && doc.value["uncertain"] != true
+                {
+                    let mut row = doc.value;
+                    row["uncertain"] = json!(true);
+                    bus.hub.doc_update(&flight, row, saved).await?;
+                }
+                return Err(error);
+            }
+            Ok(result) => result,
         };
+        if recover && result["outcome"] == "not_pushed" {
+            let mut row = started.context("missing checked attempt")?.value;
+            if row["not_pushed"] == true {
+                // The second check ruled out the late push too.
+                bus.hub.doc_delete(&flight, saved).await?;
+            } else {
+                if row.get("turns").is_none() {
+                    row["turns"] = self.turns(bus).await?;
+                }
+                row["not_pushed"] = json!(true);
+                row["uncertain"] = json!(false);
+                bus.hub.doc_update(&flight, row, saved).await?;
+            }
+            return Ok(());
+        }
         let now = bus.hub.clock().now();
         let Some(mut row) = self.settled(previous, &result, ready, now)? else {
             // A classified stale input is spent, but is no settled merge.
@@ -983,8 +1068,8 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn only_an_unarmed_attempt_can_be_retired_without_roles() -> Result<()> {
-        let bus = Bus::test_bus();
+    async fn an_unknown_attempt_stays_visible_until_the_pr_closes() -> Result<()> {
+        let (bus, state) = Bus::test_with_state();
         let input = offers(&bus, &offer(&bus)).pop().unwrap();
         let flight = "doc.bridge.following.demo.40";
         let activity = ActivityDocs::default();
@@ -1003,6 +1088,14 @@ mod tests {
         let failed = input.apply(&bus, None, PathBuf::new(), &activity, None);
         assert!(failed.await.unwrap_err().is::<chores::NotStarted>());
         assert!(bus.hub.doc_get(flight).await?.is_some());
+        let warning = health(&bus).await?.unwrap();
+        assert!(warning.detail.contains("demo#40"));
+        let pr = json!({"repo":"demo","number":40,"head":input.head,"closed":true});
+        state.doc_create("doc.state.pr.demo.40", pr).await?;
+        let roles = PathBuf::new();
+        input.apply(&bus, None, roles, &activity, None).await?;
+        assert!(bus.hub.doc_get(flight).await?.is_none());
+        assert!(health(&bus).await?.is_none());
         Ok(())
     }
 

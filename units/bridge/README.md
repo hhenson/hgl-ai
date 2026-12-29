@@ -530,10 +530,12 @@ retires the exact armed revision. A prepared record can also be retired
 by revision, as can a first call that failed to spawn. A matching settled
 journal lets the new host finish delivery even if the old host stopped
 before removing its attempt.
-A normal retry requires fresh authorization for the same offer revision
-and provenance. After withdrawal or a change of offer, recovery requires
-roles support for `follow --recover-only` to check the attempted merge
-without permission to merge again. If unavailable, the attempt stays open.
+An armed attempt always goes to `roles follow-check` first, even if the
+offer still stands. A failed or inconclusive check keeps the attempt and
+shows the PR in live health. A closed or landed PR retires its attempt.
+A negative check preserves both pinned commits and the original Ready.
+If the branch moves without another author turn, the bridge checks again
+for a push that reached the forge after the first check.
 
 `doc.bridge.follow.<repo>.<pr>` records the outcome before delivery.
 The previous input is kept under `doc.bridge.followed` before replacement.

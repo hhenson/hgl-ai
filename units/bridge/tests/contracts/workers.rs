@@ -68,9 +68,8 @@ const SCRIPT: &str = r#"#!/usr/bin/env bash
 cd "DIR" || exit 1
 # A failed test prints it: the bridge drops the stderr of its commands.
 exec 2>> stderr
-if [ "$1" = follow ] && [ "$2" = --recover-only ]; then
-  : > recovery
-  shift
+if [ "$1" = follow-check ]; then
+  echo check >> recovery
 fi
 IFS= read -r -d '' request < "$3"
 # Each run takes its own slot, created exclusively (O_EXCL) with its input:
