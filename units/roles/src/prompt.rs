@@ -1238,7 +1238,8 @@ fn context(j: &Job, limits: &Limits, s: &mut String) {
             item.delivery,
             e
         );
-        if matches!(e["kind"].as_str(), Some("note.build" | "note.test")) && item.matched.is_some() {
+        if matches!(e["kind"].as_str(), Some("note.build" | "note.test")) && item.matched.is_some()
+        {
             let _ = writeln!(s, "{}", crate::note_send::work_result(item));
         }
         let mut body = item.note["body"].clone();
