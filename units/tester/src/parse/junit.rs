@@ -998,15 +998,22 @@ fn element_start(rest: &[u8]) -> bool {
     )
 }
 
-/// The length of an object as Python prints it: `<function f at 0x7f00>`, `<class 'int'>`,
-/// `<module 'm' from 'm.py'>` or `<Color.RED: 1>`. None of these is a tag. It is on one line
-/// and holds no `=` and no other `<`, except the names of local functions, so it cannot hide
-/// a part of a report.
+/// Only skip single-line Python representations without attributes or log
+/// backticks. The only nested brackets are local names and a bound method's
+/// receiver, whose full shape must match before we skip it.
 fn printed_object(rest: &[u8]) -> Option<usize> {
     let mut end = 1;
+    let mut receiver = false;
     loop {
         match *rest.get(end)? {
             b'>' => break,
+            b'<' if !receiver
+                && rest.starts_with(b"<bound method ")
+                && rest[..end].ends_with(b" of ") =>
+            {
+                receiver = true;
+                end += 1;
+            }
             b'<' => {
                 let local: [&[u8]; 2] = [b"<locals>", b"<lambda>"];
                 end += local
@@ -1014,43 +1021,61 @@ fn printed_object(rest: &[u8]) -> Option<usize> {
                     .find(|name| rest[end..].starts_with(name))?
                     .len();
             }
-            b'\r' | b'\n' | b'=' => return None,
+            b'\r' | b'\n' | b'=' | b'`' => return None,
             _ => end += 1,
         }
     }
     // The name ends where a tag's name ends: at any white space (see parse_tag).
     let object = std::str::from_utf8(&rest[1..end]).ok()?;
     let (name, value) = object.split_once(char::is_whitespace)?;
-    let is_name = name
-        .chars()
-        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':'));
-    if name.is_empty() || !is_name || report_element(name.trim_end_matches(':').as_bytes()) {
+    let is_name = |name: &str| {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':'))
+            && !report_element(name.trim_end_matches(':').as_bytes())
+    };
+    fn address_prefix(text: &str) -> Option<&str> {
+        let (before, address) = text.rsplit_once(" at 0x")?;
+        (!address.is_empty() && address.bytes().all(|b| b.is_ascii_hexdigit())).then_some(before)
+    }
+    if receiver {
+        let (method, instance) = object.strip_prefix("bound method ")?.split_once(" of <")?;
+        let class = address_prefix(instance)?.strip_suffix(" object")?;
+        return (is_name(method) && is_name(class) && rest.get(end + 1) == Some(&b'>'))
+            .then_some(end + 2);
+    }
+    if name == "built-in" {
+        return is_name(value.strip_prefix("function ")?).then_some(end + 1);
+    }
+    if !name.split('|').all(is_name) || (name.contains('|') && !name.ends_with(':')) {
         return None;
     }
     let quote = |c| matches!(c, '"' | '\'');
-    let is_quoted = |text: &str| {
+    let is_quoted = |text: &str, allow_opposite: bool| {
         ['"', '\''].iter().any(|&q| {
             text.strip_prefix(q)
                 .and_then(|text| text.strip_suffix(q))
-                .is_some_and(|text| !text.contains(quote))
+                .is_some_and(|text| !text.contains(q) && (allow_opposite || !text.contains(quote)))
         })
     };
     let printed = match name {
-        "class" | "enum" => is_quoted(value),
-        "module" => value
-            .split_once(" from ")
-            .is_some_and(|(module, file)| is_quoted(module) && is_quoted(file)),
+        "class" | "enum" => is_quoted(value, false),
+        "module" => {
+            value
+                .strip_suffix(" (built-in)")
+                .is_some_and(|module| is_quoted(module, false))
+                || value.split_once(" from ").is_some_and(|(module, file)| {
+                    is_quoted(module, false) && is_quoted(file, false)
+                })
+        }
         _ if name.ends_with(':') => {
             let digits = value.strip_prefix('-').unwrap_or(value);
-            is_quoted(value) || !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            value == "None"
+                || is_quoted(value, true)
+                || !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
         }
-        _ => object
-            .rsplit_once(" at 0x")
-            .is_some_and(|(before, address)| {
-                !before.contains(quote)
-                    && !address.is_empty()
-                    && address.bytes().all(|b| b.is_ascii_hexdigit())
-            }),
+        _ => address_prefix(object).is_some_and(|before| !before.contains(quote)),
     };
     printed.then_some(end + 1)
 }
@@ -1072,6 +1097,7 @@ fn text_that_is_no_printed_object_keeps_an_earlier_failure() {
         ("<wrapper 1>", false),
         ("<wrapper 'text'>", false),
         ("<wrapper \"unfinished at 0x7f00>", false),
+        ("<wrapper `unfinished at 0x7f00>", false),
         ("<wrapper at 0x7f00oops>", false),
         ("<wrapper: 1oops>", false),
         ("<class 'int' \"unfinished>", false),
@@ -1087,6 +1113,19 @@ fn text_that_is_no_printed_object_keeps_an_earlier_failure() {
             assert_eq!(failed.xml_failures_covered_by(&retry), complete, "{log}");
         }
     }
+}
+
+#[test]
+fn backticks_between_objects_quote_the_retry_report() {
+    let failed = parse(
+        br#"<testsuite><testcase name="x"><failure/></testcase></testsuite>"#,
+        None,
+    );
+    let retry = parse(
+        br#"<a ` at 0x0><testsuite><testcase name="x"/></testsuite>` `<b ` at 0x1>"#,
+        None,
+    );
+    assert!(!failed.xml_failures_covered_by(&retry));
 }
 
 fn suite_root(rest: &[u8]) -> bool {
