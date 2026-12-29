@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{Error, ErrorKind, Result},
+    io::{BufWriter, Error, ErrorKind, Result, Write},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
@@ -27,22 +27,71 @@ pub(crate) struct View {
     store: Store,
     dir: PathBuf,
     entries: BTreeSet<String>,
-    // One lease per first hex digit, shared across steps through all retries.
-    leases: Vec<Arc<FileLock>>,
+    // Drop the list before releasing the process lock.
+    pins: Option<(tempfile::TempPath, Arc<Readers>)>,
 }
 
-// The store lock serializes acquisition with eviction, including across
-// processes. Keep at most 16 live shared descriptors per store in this one.
-fn shared(path: &Path) -> Result<Arc<FileLock>> {
-    static LIVE: Mutex<BTreeMap<PathBuf, Weak<FileLock>>> = Mutex::new(BTreeMap::new());
+// One open descriptor per store in this process, regardless of the number
+// of concurrent views or keys. Only the store lock holder creates or sweeps
+// reader directories. A crash leaves an unlocked directory for the next sweep.
+struct Readers {
+    dir: PathBuf,
+    _lock: FileLock,
+}
+
+fn readers(root: &Path) -> Result<Arc<Readers>> {
+    static LIVE: Mutex<BTreeMap<PathBuf, Weak<Readers>>> = Mutex::new(BTreeMap::new());
     let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(lock) = live.get(path).and_then(Weak::upgrade) {
-        return Ok(lock);
+    if let Some(owner) = live.get(root).and_then(Weak::upgrade) {
+        return Ok(owner);
     }
-    live.retain(|_, lock| lock.strong_count() > 0);
-    let lock = Arc::new(FileLock::shared(path)?);
-    live.insert(path.to_owned(), Arc::downgrade(&lock));
-    Ok(lock)
+    live.retain(|_, owner| owner.strong_count() > 0);
+    let dir = tempfile::Builder::new()
+        .prefix(".reader-")
+        .tempdir_in(root)?;
+    let lock = FileLock::lock(&dir.path().join(".lock"))?;
+    let owner = Arc::new(Readers {
+        dir: dir.keep(),
+        _lock: lock,
+    });
+    live.insert(root.to_owned(), Arc::downgrade(&owner));
+    Ok(owner)
+}
+
+fn protect_readers(dir: &Path, expired: &mut BTreeSet<String>) -> Result<()> {
+    if let Some(_abandoned) = FileLock::try_lock(&Store::lock_path(dir)?)? {
+        cleanup::task(dir)?;
+        return Ok(());
+    }
+    if expired.is_empty() {
+        return Ok(());
+    }
+    for file in fs::read_dir(dir)? {
+        let file = file?;
+        if !file.file_name().as_encoded_bytes().starts_with(b"pins-") {
+            continue;
+        }
+        // A view can end during the sweep. Its immutable list either
+        // disappears before open or remains readable through our handle.
+        let path = file.path();
+        let read = || {
+            let meta = path.symlink_metadata()?;
+            if !meta.is_file() || meta.nlink() != 1 {
+                return Err(Error::other("invalid reader list"));
+            }
+            fs::read_to_string(&path)
+        };
+        match read() {
+            Ok(list) => {
+                for key in list.lines() {
+                    expired.remove(key);
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 impl std::fmt::Debug for View {
@@ -97,11 +146,11 @@ impl Store {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => directory(&self.root)?,
             other => other?,
         }
-        FileLock::lock(&self.lock_path(".lock")?)
+        FileLock::lock(&Self::lock_path(&self.root)?)
     }
 
-    fn lock_path(&self, name: &str) -> Result<PathBuf> {
-        let lock = self.root.join(name);
+    fn lock_path(dir: &Path) -> Result<PathBuf> {
+        let lock = dir.join(".lock");
         match lock.symlink_metadata() {
             Ok(m) if m.is_file() && m.nlink() == 1 => (),
             Ok(_) => return Err(Error::other("invalid store lock")),
@@ -111,20 +160,15 @@ impl Store {
         Ok(lock)
     }
 
-    fn shard(&self, digit: char) -> Result<PathBuf> {
-        self.lock_path(&format!(".readers-{digit}"))
-    }
-
     pub(crate) fn view(&self, dir: PathBuf, now: SystemTime) -> View {
         let mut view = View {
             store: self.clone(),
             dir,
             entries: BTreeSet::new(),
-            leases: Vec::new(),
+            pins: None,
         };
         if let Err(e) = view.load(now) {
             view.entries.clear();
-            view.leases.clear();
             tracing::warn!(%e, "could not read reusable test entries");
         }
         view
@@ -137,7 +181,8 @@ impl View {
     fn load(&mut self, now: SystemTime) -> Result<()> {
         let store = &self.store;
         let _guard = store.lock()?;
-        let mut shards = BTreeSet::new();
+        let mut owners = Vec::new();
+        let mut expired = BTreeSet::new();
         for entry in fs::read_dir(&store.root)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -147,33 +192,48 @@ impl View {
                 cleanup::task(&path)?;
                 continue;
             }
+            if name.starts_with(".reader-") && entry.file_type()?.is_dir() {
+                owners.push(path);
+                continue;
+            }
             let Some((repo, id)) = name.split_once('-') else {
                 continue;
             };
             if !key(repo) || !key(id) || !entry.file_type()?.is_dir() {
                 continue;
             }
-            let digit = char::from(id.as_bytes()[0]);
-            let expired = now
+            let age = now
                 .duration_since(entry.metadata()?.modified()?)
-                .unwrap_or_default()
-                >= store.age;
-            if expired {
-                if let Some(_exclusive) = FileLock::try_lock(&store.shard(digit)?)? {
-                    // Interrupted deletion must leave no visible partial entry.
-                    let old = store.root.join(".making-expired");
-                    cleanup::task(&old)?;
-                    fs::rename(&path, &old)?;
-                    cleanup::task(&old)?;
-                }
+                .unwrap_or_default();
+            if age >= store.age {
+                expired.insert(name.to_owned());
             } else if repo == store.repo {
                 self.entries.insert(id.to_owned());
-                shards.insert(digit);
             }
         }
-        // Sweep first so this view cannot pin expired siblings of its keys.
-        for digit in shards {
-            self.leases.push(shared(&store.shard(digit)?)?);
+        // No new reader can pin an expired entry. Only the exact lists
+        // acquired before expiry can defer removal.
+        for owner in owners {
+            protect_readers(&owner, &mut expired)?;
+        }
+        for name in expired {
+            let old = store.root.join(".making-expired");
+            fs::rename(store.root.join(name), &old)?;
+            cleanup::task(&old)?;
+        }
+        if !self.entries.is_empty() {
+            let owner = readers(&store.root)?;
+            let mut list = tempfile::Builder::new()
+                .prefix("pins-")
+                .tempfile_in(&owner.dir)?;
+            {
+                let mut writer = BufWriter::new(&mut list);
+                for id in &self.entries {
+                    writeln!(writer, "{}-{id}", store.repo)?;
+                }
+                writer.flush()?;
+            }
+            self.pins = Some((list.into_temp_path(), owner));
         }
         Ok(())
     }
@@ -300,7 +360,7 @@ mod tests {
     }
 
     #[test]
-    fn readers_share_bounded_leases_and_drop_partial_acquisitions() {
+    fn readers_share_one_lock_and_recover_abandoned_lists() {
         let root = tempfile::tempdir().unwrap();
         let store = store(root.path(), "artifact");
         let now = SystemTime::UNIX_EPOCH;
@@ -317,26 +377,92 @@ mod tests {
         let first = view("first");
         let second = view("second");
         assert_eq!(first.entries.len(), 64);
-        assert_eq!(first.leases.len(), 16);
-        assert_eq!(second.leases.len(), 16);
-        for (a, b) in first.leases.iter().zip(&second.leases) {
-            assert!(Arc::ptr_eq(a, b));
-        }
+        let (list, owner) = first.pins.as_ref().unwrap();
+        let (other, same) = second.pins.as_ref().unwrap();
+        assert!(Arc::ptr_eq(owner, same));
+        assert_ne!(list.to_path_buf(), other.to_path_buf());
+        let abandoned = owner.dir.clone();
+        fs::copy(list, abandoned.join("pins-orphan")).unwrap();
         drop((first, second));
+        assert_eq!(view("after").entries.len(), 64);
+        assert!(!abandoned.exists());
 
-        // Acquisition is in digit order. Refuse the last lock after the
-        // others have been taken, then check the first is already free.
-        let last = store.shard('f').unwrap();
-        fs::remove_file(&last).unwrap();
-        symlink(root.path(), last).unwrap();
+        let broken = store.root.join(".reader-broken");
+        fs::create_dir(&broken).unwrap();
+        symlink(root.path(), broken.join(".lock")).unwrap();
         let failed = view("failed");
         assert!(failed.entries.is_empty());
-        assert!(failed.leases.is_empty());
+        assert!(failed.pins.is_none());
         assert!(
-            FileLock::try_lock_existing(&store.shard('0').unwrap())
+            FileLock::try_lock_existing(&store.root.join(".lock"))
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn overlapping_readers_of_another_key_do_not_delay_republication() {
+        let root = tempfile::tempdir().unwrap();
+        let a = store(root.path(), "artifact");
+        let b = Store::new(
+            root.path(),
+            2,
+            "other",
+            &json!({"kind":"release","purpose":"artifact"}),
+            &json!({"repo":"other","purpose":"artifact","head":"a".repeat(40),"base_sha":"a".repeat(40)}),
+        );
+        let cancel = Cancel::default();
+        let begin = |store: &Store, name: &str, now| {
+            let view = store.view(root.path().join(name), now);
+            view.seed(&cancel).unwrap();
+            view
+        };
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let expiry = start + a.age;
+        let published = |store: &Store, key: &str, at| {
+            let path = store.root.join(format!("{}-{key}", store.repo));
+            fs::File::open(&path).unwrap().set_modified(at).unwrap();
+            path
+        };
+        let id = "a".repeat(64);
+        let sibling = format!("a{}", "b".repeat(63));
+        let first = begin(&a, "first", start);
+        make(&first, "old");
+        first.finish(true, &cancel);
+        let entry = published(&a, &id, start);
+        let original = begin(&a, "original", start);
+        let next = start + Duration::from_secs(1);
+        let fresh = begin(&b, "fresh", next);
+        make(&fresh, "other");
+        fs::rename(fresh.dir.join(&id), fresh.dir.join(&sibling)).unwrap();
+        fresh.finish(true, &cancel);
+        let other = published(&b, &sibling, next);
+        let left = begin(&b, "left", next);
+        let right = begin(&b, "right", expiry);
+        assert!(entry.exists());
+        assert!(!begin(&a, "miss", expiry).dir.join(&id).exists());
+        assert_eq!(
+            fs::read_to_string(original.dir.join(&id).join("lib")).unwrap(),
+            "old"
+        );
+        drop(original);
+        let rebuild = begin(&a, "rebuild", expiry);
+        assert!(!entry.exists());
+        make(&rebuild, "new");
+        rebuild.finish(true, &cancel);
+        assert_eq!(published(&a, &id, expiry), entry);
+        assert!(other.exists());
+        let later = begin(&a, "later", expiry);
+        assert_eq!(
+            fs::read_to_string(later.dir.join(id).join("lib")).unwrap(),
+            "new"
+        );
+        for active in [left, right] {
+            assert_eq!(
+                fs::read_to_string(active.dir.join(&sibling).join("lib")).unwrap(),
+                "other"
+            );
+        }
     }
 
     #[test]

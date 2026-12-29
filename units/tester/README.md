@@ -590,9 +590,11 @@ task and run cleanup. Set `reuse_seconds` in `[tester]` and restart to
 change the maximum age from seven days (604800 seconds). Zero disables
 reuse and saving. Each opted-in step sweeps abandoned staging directories
 and expired entries across repositories. Expired entries miss for new
-readers. To keep at most 16 shared lock files open per store, readers
-hold keys by first hexadecimal digit through retries. Cleanup can remove
-an expired entry when no active reader holds that digit.
+readers. Each step lists the repository and keys it holds through retries.
+Cleanup can remove an expired entry on the first sweep after its last
+reader finishes, even while other keys are in use. All steps in one
+process share one lock per store. After a crash the next sweep discards
+the abandoned lists.
 
 ## Retrying failed programs in a packed step
 
