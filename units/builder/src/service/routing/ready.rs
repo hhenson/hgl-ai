@@ -1,7 +1,7 @@
 //! The original Ready stays in asked.request. Only the eligibility check
 //! sees a request narrowed to one candidate's actual platform and CPU.
 use super::*;
-use hgl_ai_kit::{Answer, State, Time, way::Alive};
+use hgl_ai_kit::{Answer, State, Time};
 
 pub(in crate::service) fn allows(b: &Value, os: &str, cpu: &str, placed: bool) -> bool {
     let exact = |p: &Value| p["platform"] == os && p["arch"] == cpu;
@@ -81,37 +81,6 @@ async fn live_owner(h: &dyn Hub, host: &str, repo: &Value, now: Time) -> Result<
             .as_array()
             .is_some_and(|repos| repos.contains(repo));
     Ok(s["owner"].as_i64().filter(|_| lives))
-}
-
-/// Whether the tester of `host` lives, by its `alive.v1`. The sign says itself after how many
-/// beats it is silent, and three is only the default.
-async fn tester_lives(h: &dyn Hub, host: &str, now: Time) -> Result<bool> {
-    let name = format!("doc.tester.alive.{host}");
-    let Some(sign) = h.doc_get(&name).await? else {
-        return Ok(false);
-    };
-    let mut contracts = Contracts::built().map_err(anyhow::Error::msg)?;
-    if !contracts.check_value("alive.v1", &sign.value).is_empty() {
-        return Ok(false);
-    }
-    let Ok(alive) = serde_json::from_value::<Alive>(sign.value.clone()) else {
-        return Ok(false);
-    };
-    let beats = match sign.value.get("silent_after") {
-        None => Some(3),
-        Some(beats) => beats.as_i64().filter(|n| *n > 0),
-    };
-    let end = i64::try_from(alive.every_s)
-        .ok()
-        .filter(|n| *n > 0)
-        .zip(beats)
-        .and_then(|(every, beats)| every.checked_mul(beats))
-        .and_then(chrono::Duration::try_seconds)
-        .and_then(|span| sign.created.checked_add_signed(span));
-    Ok(alive.unit == "tester"
-        // The host as its `up.v1` has it, which stands in the name as a key token.
-        && Alive::name("tester", &alive.host).is_ok_and(|own| own == name)
-        && end.is_some_and(|end| now <= end))
 }
 
 /// Whether the tester of `host` begins no run any more.
@@ -206,7 +175,7 @@ impl Worker {
                 || !row.reachable
                 || refusing.contains(host)
                 || live_owner(h, host, &b["repo"], now).await? != Some(epoch)
-                || !tester_lives(h, host, now).await?
+                || !alive::service_lives(h, "tester", host, now).await?
             {
                 continue;
             }

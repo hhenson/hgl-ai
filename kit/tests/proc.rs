@@ -171,7 +171,8 @@ fn parent_that_collects_late() {
 /// A line on stderr, past the capture of the test harness.
 fn tell_test(line: &str) {
     use std::io::Write as _;
-    writeln!(std::io::stderr(), "{line}").unwrap();
+    let mut stderr = std::io::stderr();
+    writeln!(stderr, "{line}").unwrap();
 }
 
 /// hgl-ai#6130: a helper that a run ended is no child of this process, and it answers signal

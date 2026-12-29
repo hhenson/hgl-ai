@@ -248,6 +248,13 @@ fn main() -> Result<()> {
             continue;
         };
         let label = format!("units/{unit}: {}", step.name);
+        // The gate of a change runs these lints (ci/v3-gate.sh, `tests` and `gate_landing`).
+        // Here a lint error would keep the tests from running (hgl-ai#6719).
+        if integration && matches!(step.name.as_str(), "clippy" | "lint") {
+            println!("v3-gate: {label}: left to the gate of a change");
+            passed.insert(step.name.as_str());
+            continue;
+        }
         println!("v3-gate: {label}");
         execute(&dir, &recipe, step, script, &passed).context(label)?;
         passed.insert(step.name.as_str());

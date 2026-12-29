@@ -1305,7 +1305,7 @@ impl Lane {
             .await?;
             env.push((
                 "HGL_AI_UNDER_TEST".into(),
-                under.join("artifacts").display().to_string(),
+                crate::exec::step_path(&under.join("artifacts")),
             ));
         }
         // Packed entry points run from the unpacked unit. Preserve the
@@ -1384,12 +1384,8 @@ impl Lane {
         env = taken.into_iter().chain(env).collect();
         fs::create_dir(&tmp)?;
         fs::create_dir(&out)?;
-        env.push(("HGL_AI_BUILD_DIR".into(), out.display().to_string()));
-        let ws = Workspace {
-            src: pack.display().to_string(),
-            build: out.display().to_string(),
-            tmp: tmp.display().to_string(),
-        };
+        let ws = Workspace::of(&pack, &out, &tmp);
+        env.push(("HGL_AI_BUILD_DIR".into(), ws.build.clone()));
         let meta = driver::Meta {
             id: id.into(),
             host: self.cfg.host.clone(),

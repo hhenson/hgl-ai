@@ -298,6 +298,14 @@ fn turn(b: &Value, v: u32) -> Result<()> {
             "invalid idle"
         );
     }
+    if let Some(refused) = b.get("ready_refused") {
+        ensure!(
+            b["phase"] == "failed"
+                && b["outcome"] == "failed"
+                && crate::schema::accepts_at(&schema, "#/properties/ready_refused", refused),
+            "invalid refused Ready"
+        );
+    }
     if b["phase"] == "round-end-done" {
         ensure!(
             b["forge_has"] == true
@@ -516,7 +524,13 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                     && b.get("branch")
                         .is_none_or(|v| v.as_str().is_some_and(|s| !s.is_empty()))
                     && b.get("override")
-                        .is_none_or(|id| id.as_str().is_some_and(is_id)),
+                        .is_none_or(|id| id.as_str().is_some_and(is_id))
+                    // The row of `flow` it went by (hgl-ai#6694).
+                    && b.get("rule").is_none_or(|row| {
+                        row["id"].as_str().is_some_and(|id| !id.is_empty())
+                            && row["rev"].is_u64()
+                            && row["needs"].is_array()
+                    }),
                 "invalid Ready"
             );
             if let Some(parts) = &m.env.seat_parts {

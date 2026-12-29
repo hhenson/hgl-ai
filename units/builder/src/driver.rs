@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::build::{BUILD_VERSION, BuildStatus, NotRunCause, Platform, Summary, Tests};
+use crate::build::{
+    BUILD_VERSION, BuildStatus, NotRunCause, Platform, StepSummary, Summary, Tests,
+};
 use crate::utc_now_stamp;
 use sha2::{Digest, Sha256};
 
@@ -105,6 +107,8 @@ pub struct Options {
     /// A Ready build: its pass is proof a gate can reuse when it has a prepared
     /// comparison base (hgl-ai#2913, #5687).
     pub ready: bool,
+    /// Passing step results from an interrupted Ready with identical inputs.
+    pub prior_passes: Vec<StepSummary>,
     /// Environment of every step, before the recipe's (the caller's build variables).
     pub env: Vec<(String, String)>,
     /// Cargo paths selected by the caller, independently of the recipe environment.
@@ -1243,6 +1247,11 @@ fn drive_inner<const WIDTH: usize>(
     // Still under the build slot lease. Only a passing build on the active
     // recipe whose selected cache steps all passed can contribute a candidate.
     if has_cxx_steps && let Some(origin) = &opts.cxx_origin {
+        let retained_cxx = driven.summary.steps.iter().any(|step| {
+            step.status == crate::build::StepStatus::Pass
+                && step.log.is_none()
+                && selected.contains(&step.name.as_str())
+        });
         let skip = if !origin.active {
             Some("not on the active recipe")
         } else if meta.worktree {
@@ -1255,7 +1264,7 @@ fn drive_inner<const WIDTH: usize>(
             Some(why)
         } else if selected.is_empty() {
             Some("no C++ cache steps selected")
-        } else if !any_tools_staged {
+        } else if !any_tools_staged && !retained_cxx {
             Some("ccache unavailable")
         } else if driven.summary.status != BuildStatus::Pass
             || !selected.iter().all(|name| {
@@ -1273,6 +1282,8 @@ fn drive_inner<const WIDTH: usize>(
         // This build has a cache that was to be saved, so its summary says why it is not.
         let unsaved = if skip.is_some() {
             None
+        } else if retained_cxx {
+            Some("a C++ cache step passed in an earlier build")
         } else if !all_tools_staged {
             Some("ccache tool unavailable for a selected step")
         } else if origin.url.is_none() {

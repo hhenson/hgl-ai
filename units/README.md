@@ -15,6 +15,7 @@ units/README.md         this file
 recipe.toml, tests.toml the unit `repository`: see "The rest of the repository"
 ci/v3-gate.sh           the gate of a v3 change, until v3's own builder and tester gate it
 ci/v3-hub-units.txt     the units that are gated on Linux only
+ci/v3-nightly.sh        the nightly run, with its systemd user service and timer beside it
 ```
 
 The kit and each unit are packages with a `[workspace]` table of their own. The root
@@ -84,7 +85,7 @@ refuses every other path (hgl-ai#3546, hgl-ai#3591):
 | --- | --- | --- |
 | `integration/`, `design/`, `docs/`, `units/README.md`, `README.md`, `AGENTS.md` | in the list | in the list |
 | `recipe.toml`, `tests.toml`, `integration.toml` | v2 lands them | added to the list |
-| `ci/v3-*` | v2 lands them | they go with v2 |
+| `ci/v3-*` | v2 lands them | the nightly run keeps them (`ci/v3-nightly.sh`): added to the list |
 | `.gitignore`, `.gitattributes`, `LICENSE` | v2 lands them | added to the list |
 | `.cargo/`, `clippy.toml`, `rust-toolchain.toml` | v2 lands them | **never in the list** |
 | the rest, such as `crates/`, `recipes/`, `packaging/`, the root `Cargo.toml` | v2 lands them | they go with v2, or the change that keeps one names its gate |
@@ -97,8 +98,9 @@ refuses every other path (hgl-ai#3546, hgl-ai#3591):
   is retired v2 lands both files, and that is the repair. After it the repair is the
   operator's `override merge`, so v2 is not retired before the lander has it
   (hgl-ai#2962). A new `recipe.toml` first runs with the change after it.
-- **`ci/v3-*`** are steps of v2. Their proof, `ci/v3-gate-test.sh`, compiles its fixtures,
-  which v3's tester never does, so it is v2's nightly step `v3-gate-integration`.
+- **`ci/v3-*`** stay when v2 goes: the nightly run uses the gate script and its helpers
+  (hgl-ai#6719). Their proof, `ci/v3-gate-test.sh`, compiles its fixtures, which v3's tester
+  never does. It is v2's nightly step `v3-gate-integration`, and is run by hand after that.
 - **`literals`** needs v2's `ci/deployment-literals.tsv`: a change that must edit that list
   is v2's to land. The change that retires v2 first extends the rule of `units/checks` to
   the paths of this list.
@@ -131,13 +133,17 @@ it.
   has a name and a version, and one with a `source` must be in the root lock with
   that name, version and source.
 - **A unit:** in `units/<unit>/`, `cargo fmt --check`,
-  `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`.
+  `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. The
+  script also lints the integration tests, and runs none:
+  `cargo clippy --bins --test 'integration*' --all-features --locked -- -D warnings`.
   The normal pack builds without the integration feature, including release programs.
 - **The integration tier** runs only by explicit recipe selection (#5807).
   `sh ci/v3-gate.sh --integration [--hub] [NAME]` runs each selected unit's
   `integration.toml`. Its `[pack]` table lists the named Cargo test programs
   under `integration/` in `targets`. The checker and runner both expand that
-  list into the lint, pack and run steps in `units/checks/src/recipe.rs`.
+  list into the lint, pack and run steps in `units/checks/src/recipe.rs`. The gate's
+  runner leaves the lint out: it belongs to the change, and would keep the tests from
+  running (hgl-ai#6719).
   Install sets `prepare = true` to stage the pack its tests use and names
   the extra tools in `needs`.
   Each requires the `integration` feature. A private harness includes the source
@@ -160,6 +166,13 @@ it.
   A test there embeds the contracts that it reads (`units/state/build.rs`) and starts
   the program in the pack's `bin/`. Run it before a change to a unit's `tests.toml`,
   or to what its tests read.
+- **The nightly run** is `sh ci/v3-nightly.sh DIR` (hgl-ai#6719). In a clean copy of `main` it
+  runs the integration tier of all units, the landing test and the release tests, each once,
+  in one Cargo target directory. `DIR/result` has the commit, each target with pass or FAIL,
+  the failed tests and the minutes. It needs no build service and no hub of the fleet.
+  `ci/v3-nightly.service` says how to install it. After a failed night
+  `ci/v3-nightly-failed.service` gives the result to a command of the host's settings.
+  `ci/v3-nightly-test.sh` is its proof.
 - **A failed test's output** comes again at the end of the log, for each target
   (hgl-ai#3753): at most `HGL_AI_V3_FAILED_BYTES` bytes, by default 16384, 0 for none.
 - **The kit:** the same in `kit/`, then each unit.

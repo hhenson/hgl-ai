@@ -755,6 +755,43 @@ fn copy_artifact(
     Ok(Some((to, bytes)))
 }
 
+/// The tester's own directories are canonical, which on Windows is the `\\?\` form.
+#[cfg(windows)]
+#[test]
+fn a_report_below_the_output_directory_is_found_from_canonical_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    assert!(root.to_str().unwrap().starts_with(r"\\?\"));
+    let [pack, out, tmp, kept] = ["pack", "output", "scratch", "kept"].map(|name| {
+        let path = root.join(name);
+        std::fs::create_dir(&path).unwrap();
+        path
+    });
+    std::fs::create_dir(out.join("sub")).unwrap();
+    std::fs::write(out.join("sub").join("x.xml"), "<testsuite/>").unwrap();
+    let ws = Workspace::of(&pack, &out, &tmp);
+    let local = Local {
+        launcher: Launcher::default(),
+        input_root: root.clone(),
+        inputs: Default::default(),
+        place: None,
+        sdk: Default::default(),
+        rustup_home: None,
+        states: Default::default(),
+    };
+    let env = [("HGL_AI_BUILD_DIR".to_owned(), ws.build.clone())];
+    let target = super::ArtifactTarget {
+        before: false,
+        dir: &kept,
+        seen: &mut Default::default(),
+        limit: Default::default(),
+    };
+    let patterns = ["$HGL_AI_BUILD_DIR/sub/*.xml".to_owned()];
+    let found = local.collect(&ws, "", &patterns, &env, target, &Cancel::default());
+    let files: Vec<_> = found.files.into_iter().map(|(path, _)| path).collect();
+    assert_eq!(files, [kept.join("0").join("x.xml")]);
+}
+
 #[cfg(unix)]
 #[test]
 fn the_names_of_an_unchanged_file_are_compared_once() {

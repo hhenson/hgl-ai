@@ -1,0 +1,16 @@
+# Tells of a failed night (ci/v3-nightly.sh --tell, hgl-ai#6719). systemd starts it whenever
+# v3-nightly.service fails, also where the script did not start or was killed. It is installed
+# with v3-nightly.service, which says how. It needs nothing of v2 or of the hub.
+[Unit]
+Description=Tells of a failed nightly run of v3
+StartLimitIntervalSec=2h
+StartLimitBurst=6
+
+[Service]
+Type=oneshot
+EnvironmentFile=%E/hgl-ai/v3-nightly.env
+ExecStart=/bin/sh ${HGL_AI_NIGHTLY_SCRIPT} --tell ${HGL_AI_NIGHTLY_DIR}
+# The place that it tells may be away for some minutes.
+Restart=on-failure
+RestartSec=5min
+TimeoutStartSec=2min

@@ -472,8 +472,12 @@ impl Handling<'_> {
             what,
             said: failure(b),
         };
-        row.reports
-            .push(Report::new(halted, decides, &self.tuning.get()));
+        let mut report = Report::new(halted, decides, &self.tuning.get());
+        report.review_note = row
+            .owed_review(hub, worker, &b["notes"])
+            .await?
+            .map(Order::note_id);
+        row.reports.push(report);
         Ok(())
     }
 

@@ -832,7 +832,8 @@ async fn all_steps_of_a_tester_share_one_weight_that_the_host_file_changes() {
         // SAFETY: a new descriptor that nothing else owns.
         let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
         let interest = tokio::io::Interest::READABLE;
-        let fd = tokio::io::unix::AsyncFd::with_interest(fd, interest).unwrap();
+        // SAFETY: the `AsyncFd` owns the descriptor, which stays open until it is dropped.
+        let fd = unsafe { tokio::io::unix::AsyncFd::register_with_interest(fd, interest) }.unwrap();
         let _ = fd.readable().await.unwrap();
     }
     guarded(async move {

@@ -283,7 +283,11 @@ impl Place {
                 let primary = t.layout.task_dir(&Seat::default(), &task, false)?;
                 let root = primary.parent().unwrap().to_owned();
                 let dir = match suffix {
-                    Some(s) => root.join(format!("{task}-{s}")),
+                    Some(s) => {
+                        let mut name = root.file_name().unwrap().to_owned();
+                        name.push(format!("-{s}"));
+                        root.join(name)
+                    }
                     None => primary,
                 };
                 (Some(task), suffix, root, dir)
@@ -507,11 +511,17 @@ impl Trees {
                 let Some(name) = name.to_str().filter(|n| !n.starts_with('.')) else {
                     continue;
                 };
+                let key = match layout::parse_task_dir_name(name) {
+                    Some((task, false)) if sub == ".tasks" => task.to_string(),
+                    _ => name.to_owned(),
+                };
                 // What tree did not make is no place. It hides no other one.
-                match Place::parse(self, &format!("{}={}", self.host, name.replace('#', "="))) {
+                match Place::parse(self, &format!("{}={}", self.host, key.replace('#', "="))) {
                     Ok(place) if place.root == entry.path() && place.suffix.is_none() => {
                         places.push(place)
                     }
+                    // A place that cannot be looked at is not left out of the list.
+                    Err(e @ TreeError::Io { .. }) => return Err(e),
                     _ => tracing::warn!(path = %entry.path().display(), "no place of a task"),
                 }
             }
