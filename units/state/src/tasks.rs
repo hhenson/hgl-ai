@@ -765,7 +765,11 @@ impl Work {
             }
             "park" if b["for"] == "allowance" && e.pr().is_some() => {
                 if current {
-                    self.wait(Wait::ReviewAllowance(place), "allowance", text(&b["reason"]));
+                    self.wait(
+                        Wait::ReviewAllowance(place),
+                        "allowance",
+                        text(&b["reason"]),
+                    );
                 }
             }
             "block" | "park" | "escalate" => {
@@ -1394,20 +1398,21 @@ impl Work {
                 return true;
             };
             self.waiting.iter().any(|(key, (on, _))| {
-                on == "turn"
-                    && matches!(key, Wait::Note(_, to) | Wait::Bound(to) if to == seat)
+                on == "turn" && matches!(key, Wait::Note(_, to) | Wait::Bound(to) if to == seat)
             })
         });
-        if let Some((key, (on, detail))) = waits.min_by_key(|(key, (on, detail))| match on.as_str() {
-            "hold" => 0,
-            "allowance" | "push" => 1,
-            "review" | "signoff" => 2,
-            "change" if **key == Wait::Landing && detail.starts_with(LANDING_CONFLICT) => 2,
-            "turn" => 5,
-            // Work that was not committed. A block says more.
-            _ if matches!(key, Wait::Push { .. }) => 4,
-            _ => 3,
-        }) {
+        if let Some((key, (on, detail))) =
+            waits.min_by_key(|(key, (on, detail))| match on.as_str() {
+                "hold" => 0,
+                "allowance" | "push" => 1,
+                "review" | "signoff" => 2,
+                "change" if **key == Wait::Landing && detail.starts_with(LANDING_CONFLICT) => 2,
+                "turn" => 5,
+                // Work that was not committed. A block says more.
+                _ if matches!(key, Wait::Push { .. }) => 4,
+                _ => 3,
+            })
+        {
             // The gate's wait has a platform's reason alone. The landing that
             // it stopped says that the gate was not run.
             if *key == Wait::Gate
