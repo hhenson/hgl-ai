@@ -4,8 +4,10 @@
 the bridge holds a checked offer. It journals the revision, PR, head and main
 under the work lock. It undoes the checkout merge before pushing the exact
 two-parent commit with a lease on the offered head. Tree refreshes the local
-branch on its next use. A retry checks whether the remote contains that
-journaled commit, even if the offer revision changed. Conflicts name the paths
+branch on its next use. A retry checks whether the remote contains the
+journaled commit for that target, even after another offer. It ignores local
+Git replacements. If Git pruned an unpublished merge, the role can make it
+again only while both remote refs still match. Conflicts name the paths
 and the first-parent changes on main that touched them. The bridge handles
 delivery and any Ready provenance. Follow emits no turn or build request.
 

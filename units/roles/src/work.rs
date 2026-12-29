@@ -70,6 +70,9 @@ pub struct WorkRecord {
     /// Only another fenced follow can retry this push. It is never owed by a turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) follow: Option<follow::Attempt>,
+    /// Earlier push attempts can still be retried after a different offer.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    follow_merges: BTreeMap<String, String>,
     /// Original writer and starting head, durable before launch through push.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<(String, String)>,
@@ -2478,22 +2481,23 @@ impl Trees {
             .find_map(|(sha, name)| (name == main).then(|| sha.trim().to_string()))
             .ok_or_else(|| TreeError::Invalid("origin has no main".into()))?;
         crate::check_head(&tip)?;
-        // The objects alone. The clone's own refs are tree's.
-        self.git
-            .remote(
-                src,
-                args(&[
-                    "fetch",
-                    "--quiet",
-                    "--no-tags",
-                    "--no-write-fetch-head",
-                    "--refmap=",
-                    "origin",
-                    main,
-                ]),
-            )
-            .await?;
+        self.fetch_objects(&[main]).await?;
         Ok(tip)
+    }
+
+    /// The objects alone. The clone's own refs are tree's.
+    async fn fetch_objects(&self, refs: &[&str]) -> Result<()> {
+        let mut fetch = args(&[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--refmap=",
+            "origin",
+        ]);
+        fetch.extend(refs.iter().map(|name| name.to_string()));
+        self.git.remote(&self.checkout, fetch).await?;
+        Ok(())
     }
 
     /// Whether `base` is on origin's `main`: only such a commit is merged for a conflict.

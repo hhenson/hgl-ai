@@ -39,12 +39,12 @@ impl Offer {
         Ok(o)
     }
 
-    fn same_target(&self, other: &Self) -> bool {
-        self.repo == other.repo
-            && self.issue == other.issue
-            && self.pr == other.pr
-            && self.head == other.head
-            && self.main == other.main
+    // A renewed offer for the same target must find the original push.
+    fn target(&self, branch: &str) -> String {
+        format!(
+            "{}:{}:{}:{}:{}:{branch}",
+            self.repo, self.issue, self.pr, self.head, self.main
+        )
     }
 }
 
@@ -101,16 +101,8 @@ impl Trees {
     }
 
     async fn fetch_follow(&self, branch: &str) -> Result<()> {
-        let fetch = args(&[
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "origin",
-            &format!("refs/heads/{branch}"),
-            "refs/heads/main",
-        ]);
-        self.git.remote(&self.checkout, fetch).await?;
+        let task = format!("refs/heads/{branch}");
+        self.fetch_objects(&[&task, "refs/heads/main"]).await?;
         Ok(())
     }
 
@@ -147,6 +139,15 @@ impl Trees {
     }
 
     pub(crate) async fn follow(&self, dir: &Path, file: &TaskFile, o: &Offer) -> Result<Value> {
+        // Use actual objects throughout, including the ancestry checks in
+        // merge_locked, the merge itself and recovery of an uncertain push.
+        let mut raw = self.clone();
+        let setting = ("GIT_NO_REPLACE_OBJECTS".into(), "1".into());
+        raw.git.git.env.push(setting);
+        raw.follow_task(dir, file, o).await
+    }
+
+    async fn follow_task(&self, dir: &Path, file: &TaskFile, o: &Offer) -> Result<Value> {
         let _lock = WorkLock::take(dir, LOCK_WAIT)?;
         let mut rec = read_work(dir)?;
         let branch = file.branch.as_deref().context("missing branch")?;
@@ -168,11 +169,15 @@ impl Trees {
             ensure!(!m.shown && ours, "another merge is waiting");
             self.undo_merge(dir, &mut rec, true)?;
         }
-        let saved = rec
-            .follow
-            .as_ref()
-            .filter(|a| a.branch == branch && a.offer.same_target(o))
-            .and_then(|a| a.merge.clone());
+        // Move the previous proof and select this target in one journal
+        // write. Even a stale offer can intervene before a lost reply retries.
+        if let Some(previous) = rec.follow.take()
+            && let Some(id) = previous.merge
+        {
+            let target = previous.offer.target(&previous.branch);
+            rec.follow_merges.insert(target, id);
+        }
+        let mut saved = rec.follow_merges.remove(&o.target(branch));
         rec.follow = Some(Attempt {
             offer: o.clone(),
             branch: branch.into(),
@@ -194,6 +199,17 @@ impl Trees {
         );
         if self.holds(src, &o.head, &o.main)? {
             return Ok(json!({"outcome":"current","head":o.head}));
+        }
+        // An unpublished commit-tree object can be pruned. Only rebuild
+        // after observing both original refs and the matching local head.
+        if let Some(id) = &saved {
+            valid_sha(id)?;
+            let exists = self.git.output(src, args(&["cat-file", "-e", id]))?;
+            match exists.code {
+                Some(0) => {}
+                Some(1) => saved = None,
+                _ => bail!("cannot check saved follow commit"),
+            }
         }
         let merge = match saved {
             Some(merge) => merge,
@@ -404,7 +420,7 @@ mod tests {
         let listing = refs(&o.head, &o.main);
         f.script.expect(&[
             ("ls-remote", 0, &listing),
-            ("fetch", 0, ""),
+            ("--refmap= origin refs/heads/topic refs/heads/main", 0, ""),
             ("ls-remote", 0, &listing),
             ("symbolic-ref", 0, "refs/heads/topic"),
             ("rev-parse", 0, &o.head),
@@ -413,6 +429,30 @@ mod tests {
         let result = f.trees.follow(&f.dir, &f.file, &o).await.unwrap();
         assert_eq!(result, json!({"outcome":"current","head":o.head}));
         assert_eq!(read_work(&f.dir).unwrap().follow.unwrap().offer, o);
+        f.script.done();
+    }
+
+    #[tokio::test]
+    async fn a_stale_offer_cannot_erase_an_earlier_push_with_a_lost_reply() {
+        let f = fixture();
+        let first = offer();
+        let merge = "c".repeat(40);
+        interrupted(&f, &first, &merge);
+        let mut later = first.clone();
+        later.main = "d".repeat(40);
+        later.offer_revision += 1;
+        let listing = refs(&merge, &later.main);
+        let parents = format!("{} {}", first.head, first.main);
+        f.script.expect(&[
+            ("ls-remote", 0, &listing),
+            ("ls-remote", 0, &listing),
+            ("--refmap= origin refs/heads/topic refs/heads/main", 0, ""),
+            ("show -s --format=%P", 0, &parents),
+        ]);
+        let stale = f.trees.follow(&f.dir, &f.file, &later).await.unwrap();
+        assert_eq!(stale, json!({"outcome":"stale_head","head":merge}));
+        let retry = f.trees.follow(&f.dir, &f.file, &first).await.unwrap();
+        assert_eq!(retry, json!({"outcome":"pushed","head":merge}));
         f.script.done();
     }
 
@@ -451,6 +491,7 @@ mod tests {
             ("symbolic-ref", 0, "refs/heads/topic"),
             ("rev-parse", 0, &o.head),
             ("merge-base --is-ancestor", 1, ""),
+            ("cat-file -e", 0, ""),
             ("show -s --format=%P", 0, &parents),
             ("ls-remote", 0, &listing),
             (&lease, 0, ""),

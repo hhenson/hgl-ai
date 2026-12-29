@@ -3089,6 +3089,12 @@ fn follow_retries_an_unpublished_merge_and_recognizes_it_after_push() {
     assert_eq!(e.head(), before);
     assert_eq!(e.status(), "");
     assert!(e.record().pending.is_none());
+    let journal = json!(e.record());
+    let saved = journal["follow"]["merge"].as_str().unwrap();
+    let exists = || e.git.output(&e.src(), ["cat-file", "-e", saved]).unwrap().ok;
+    assert!(exists());
+    e.git.run(&e.src(), ["prune"]).unwrap();
+    assert!(!exists());
     e.flag("push-off", false);
     let pushed = run(&offer).unwrap();
     let merge = e.origin().unwrap();
@@ -3099,6 +3105,42 @@ fn follow_retries_an_unpublished_merge_and_recognizes_it_after_push() {
     assert_eq!(e.pushes(), 2);
     let rec = e.record();
     assert!(rec.merging.is_none() && rec.ready.is_none() && rec.active.is_none());
+}
+
+#[cfg(feature = "integration")]
+#[test]
+fn follow_ignores_replacements_for_current_and_recovered_heads() {
+    let e = env();
+    e.write("ours.txt", "ours\n");
+    e.turn_end().unwrap();
+    let head = e.head();
+    let tracking = "refs/remotes/origin/main";
+    let old = e.rev(&e.src(), tracking);
+    commit(&e.git, &e.seed, "other.txt", "other\n", "on main");
+    let main = e.land(&[]);
+    let offer = follow_offer(&e, &main);
+    let run = || e.trees.follow(&e.dir, &e.file, &offer).now().unwrap();
+    let git = |args: &[&str]| e.git.run(&e.src(), args).unwrap();
+    let child = |parent: &str| {
+        git(&["commit-tree", "HEAD^{tree}", "-p", parent, "-m", "child"])
+            .trim()
+            .to_owned()
+    };
+    // The substitute has main as its parent. The actual head lacks it.
+    git(&["replace", &head, &child(&main)]);
+    let pushed = run();
+    git(&["replace", "-d", &head]);
+    let merge = e.origin().unwrap();
+    assert_eq!(pushed, json!({"outcome":"pushed","head":merge}));
+    assert_eq!(e.rev(&e.src(), tracking), old);
+
+    // A different remote tip looks like a child of the saved merge only
+    // when Git follows local replacements.
+    let other = child(&head);
+    git(&["push", "origin", &format!("+{other}:refs/heads/topic")]);
+    git(&["replace", &other, &child(&merge)]);
+    assert!(e.trees.holds(&e.src(), &other, &merge).unwrap());
+    assert_eq!(run(), json!({"outcome":"stale_head","head":other}));
 }
 
 #[cfg(feature = "integration")]

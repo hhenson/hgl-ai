@@ -1204,7 +1204,22 @@ fn follow_recovers_on_either_side_of_push_without_a_turn_or_ready() {
         made["file"]["start"] = json!(head);
         fs::write(f.root.join("detached"), made.to_string()).unwrap();
         f.git_at("push", 1, crash);
-        let run = || f.role_command("follow", &request).output().unwrap();
+        let child = f.root.join("bin/hgl-ai");
+        fs::rename(&child, child.with_extension("player")).unwrap();
+        script(
+            &child,
+            r#"
+[ "$HGL_AI_HOST_FILE" = explicit.toml ] || exit 1
+exec "$0.player" "$@""#,
+        );
+        fs::write(f.root.join("explicit.toml"), "[roles]\n").unwrap();
+        let run = || {
+            f.role_command("follow", &request)
+                .env("HGL_AI_HOST_FILE", "env.toml")
+                .args(["--host-file", "explicit.toml"])
+                .output()
+                .unwrap()
+        };
         assert!(!run().status.success());
         let output = run();
         assert!(output.status.success(), "{output:?}");
