@@ -2787,6 +2787,7 @@ impl Handling<'_> {
         }
         if m.env.kind == "evt.scheduler.tick" {
             expected::observe(hub, m).await?;
+            Box::pin(self.remind_controller(hub)).await?;
         }
         Box::pin(self.triage(hub, m)).await?;
         if let Fact::StepAgain(task) = &fact {
@@ -3215,6 +3216,8 @@ impl Handling<'_> {
                     Ok(false) => return Ok(Handled::Done),
                     Ok(true) => changed = true,
                 };
+                row.reports
+                    .retain(|r| !r.awaiting_reminder() || !r.implementor());
                 if let Some(order) = self.told_before(hub, row, m, at).await? {
                     row.routing.repeat(at, order);
                 }

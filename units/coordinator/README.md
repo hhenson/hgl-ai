@@ -1164,8 +1164,8 @@ A reviewer's request stands until a newer request, a Ready at another head, a
 push, a send-back or the task's end replaces it (#3713). The decision names the
 head to review. A reviewer's turn needs no `end_head`.
 
-The reason gives the turn and each refusal, the turn's error or the worker's
-words, masked and cut. `evt.roles.blocked` names no turn, so the bridge's
+The reason gives the turn and the first line of each refusal, error or block,
+masked and cut. `evt.roles.blocked` names no turn, so the bridge's
 record of the worker gives it by the time. A control seat's `blocked` is
 ignored, by the seat's parts. A turn whose `idle` breaks its contract is
 refused, and so is one whose `role` the contract does not have (#4161).
@@ -1180,7 +1180,10 @@ IDs come from the event's place. What to say is saved in the task's row with
 the event, and the task's end takes back what is not out. Where the rules name
 one controller seat, each sends one `note.escalate`. One whose note was held
 back before #3677 goes out at the task's next visit unless the task has ended
-or the worker's next turn has started.
+or the worker's next turn has started. A stop that still stands gets one
+follow-up on the first scheduler tick at least a day after the note went out.
+A failed turn whose request goes out again after a release pass uses
+`turn-failed-retrying`.
 
 ### One more turn at the controller's word
 

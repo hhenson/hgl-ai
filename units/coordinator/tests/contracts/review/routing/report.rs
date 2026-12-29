@@ -1,6 +1,7 @@
 //! The controller is told of a worker that stands still (#3643).
 use super::*;
 use super::{originals::revoke, sendbacks::stopped};
+use hgl_ai_kit::Clock;
 
 const IMPL: &str = "doc.bridge.seat.worker.impl.demo.12";
 
@@ -48,9 +49,75 @@ fn worker() -> Option<Value> {
 /// What the controller is told of workers.
 fn told(p: &Player) -> Vec<Message> {
     let mut said = decisions(p, "escalate");
-    let rules = ["worker-stalled", "turn-failed", "worker-blocked"];
+    let rules = [
+        "worker-stalled",
+        "turn-failed",
+        "turn-failed-retrying",
+        "worker-blocked",
+    ];
     said.retain(|m| rules.iter().any(|r| m.body["rule"] == *r));
     said
+}
+
+pub(super) async fn check_follow_up(p: &Player, ctx: &Ctx, first_line: &str) {
+    let notes = all(p, "note.escalate");
+    assert_eq!(notes.len(), 1);
+    let original = &notes[0];
+    assert!(original.body["text"].as_str().unwrap().contains(first_line));
+
+    for (id, seconds, count) in [
+        ("before", 86_399, 1),
+        ("due", 1, 2),
+        ("later", 86_400, 2),
+    ] {
+        p.clock.advance(chrono::Duration::seconds(seconds));
+        let mut tick = event("scheduler/evt.scheduler.tick.v1.examples/ok/manual", 0);
+        tick.env.id = format!("follow-up-{id}");
+        tick.env.time = p.clock.now();
+        tick.body["due"] = json!(hgl_ai_kit::clock::utc_stamp(tick.env.time));
+        tick.body["not_after"] = json!(hgl_ai_kit::clock::utc_stamp(
+            tick.env.time + chrono::Duration::minutes(2),
+        ));
+        inject(p, &mut tick);
+        for _ in 0..2 {
+            play(ctx, &tick).await;
+            assert_eq!(all(p, "note.escalate").len(), count, "{id}");
+        }
+    }
+    let notes = all(p, "note.escalate");
+    let reminder = notes[1].body["text"].as_str().unwrap();
+    assert!(reminder.contains("Still waiting after a day"));
+    assert!(reminder.contains(first_line), "{reminder}");
+    assert!(!reminder.contains("extra detail"), "{reminder}");
+    assert_eq!(notes[1].env.to, original.env.to);
+    assert_eq!(notes[1].env.about, original.env.about);
+}
+
+#[tokio::test]
+async fn worker_blocks_and_idle_ends_are_reported_again_after_a_day() {
+    for (kind, first_line) in [
+        ("build", "The Ready build already failed"),
+        ("question", "Waiting for the owner to answer"),
+        ("idle", "nothing open and no Ready in hand"),
+    ] {
+        let (p, _, ctx) = coding().await;
+        let stop = if kind == "idle" {
+            idle(&p, "idle-stop", |_| ())
+        } else {
+            let mut m = blocked(&p, "blocked-fixture", worker());
+            m.env.id = "blocked-stop".into();
+            m.body["text"] = json!(format!("{first_line}\nextra detail"));
+            if kind == "question" {
+                m.env.about.as_mut().unwrap().ask = Some("q-0123abcd".into());
+            }
+            inject(&p, &mut m);
+            m
+        };
+        for _ in 0..2 {
+            play(&ctx, &stop).await;
+        }
+        check_follow_up(&p, &ctx, first_line).await;
+    }
 }
 
 fn reason(m: &Message) -> &str {
