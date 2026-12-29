@@ -2425,16 +2425,7 @@ fn pooled_gate_failure_stops_siblings_and_skips_pending_even_with_keep_going() {
 }
 
 #[test]
-fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
-    let host = super::admission::Host::new(88 << 30, 128, true);
-    let mut build = Build::from_recipe(super::compiler_recipe());
-    build.opts.admission = Some(host.build());
-    build.opts.gate = true;
-    // A full PR exercises the native groups and skips the nightly variants.
-    build.opts.trigger = Trigger::PullRequest {
-        base: None,
-        full: true,
-    };
+fn compiler_gate_starts_every_group_before_any_worker_returns() {
     // `check-lists` has the group of `test` and goes first (compiler#2694).
     let initial = [
         "fmt",
@@ -2443,9 +2434,44 @@ fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
         "runtime-plain",
         "runtime-sanitize",
         "sdk-plain",
-        "sdk-sanitize",
         "core-doc-examples",
     ];
+    // A full PR exercises the native groups and skips the nightly variants.
+    let trigger = Trigger::PullRequest {
+        base: None,
+        full: true,
+    };
+    let summary = compiler_groups_start_together(trigger, 88, &initial);
+    assert_eq!(statuses(&summary), [StepStatus::Pass; 14]);
+}
+
+/// The nightly adds the group of the SDK's sanitizer.
+#[test]
+fn compiler_nightly_starts_eight_groups_before_any_worker_returns() {
+    let initial = [
+        "fmt",
+        "test-full",
+        "runtime-plain",
+        "runtime-sanitize",
+        "sdk-full",
+        "sdk-sanitize-full",
+        "build-tool-test",
+        "core-doc-examples",
+    ];
+    let summary = compiler_groups_start_together(Trigger::Nightly, 128, &initial);
+    let sanitizer = summary.steps.iter().find(|s| s.name == "sdk-sanitize-full");
+    assert_eq!(sanitizer.unwrap().jobs, Some(20));
+    assert!(summary.steps.iter().all(|s| s.status == StepStatus::Pass));
+}
+
+/// Run the compiler's gate on a host of `gib` and hold the `initial` steps, one of each
+/// Cargo group, until all of them run. Returns the steps the trigger selects.
+fn compiler_groups_start_together(trigger: Trigger, gib: u64, initial: &[&str]) -> Summary {
+    let host = super::admission::Host::new(gib << 30, 128, true);
+    let mut build = Build::from_recipe(super::compiler_recipe());
+    build.opts.admission = Some(host.build());
+    build.opts.gate = true;
+    build.opts.trigger = trigger;
     let release = Gate::new();
     let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
         if initial.contains(&step.name.as_str()) {
@@ -2464,10 +2490,10 @@ fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
         assert_eq!(n, jobs("CMAKE_BUILD_PARALLEL_LEVEL"));
         assert_eq!(n, jobs("RUST_TEST_THREADS"));
         match step.name.as_str() {
-            "check-lists" | "check-lists-pins" | "test" | "clippy" => {
+            "check-lists" | "check-lists-pins" | "test" | "test-full" | "clippy" => {
                 assert!((1..=12).contains(&n))
             }
-            "sdk-plain" | "sdk-sanitize" => assert_eq!(n, 20),
+            "sdk-plain" | "sdk-full" | "sdk-sanitize-full" => assert_eq!(n, 20),
             "core-cases" => assert!((1..=9).contains(&n)),
             "core-doc-examples" => assert_eq!(n, 4),
             _ => {}
@@ -2483,26 +2509,22 @@ fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
                     release.open();
                 }
                 released = true;
-                assert!(active.clone().map(|s| s.name.as_str()).eq(initial));
+                assert!(
+                    active
+                        .clone()
+                        .map(|s| s.name.as_str())
+                        .eq(initial.iter().copied())
+                );
                 assert!(active.all(|s| s.status == StepStatus::Running));
             }
         })
         .summary;
     assert!(released);
     summary.steps.retain(|s| s.trigger_skip.is_none());
-    assert_eq!(statuses(&summary), [StepStatus::Pass; 15]);
     assert!(summary.steps.iter().all(|s| s.admission_wait_ms.is_some()));
     assert!(summary.steps.iter().all(|s| s.cmake_jobs.is_none()));
-    assert_eq!(
-        summary
-            .steps
-            .iter()
-            .find(|s| s.name == "sdk-sanitize")
-            .unwrap()
-            .jobs,
-        Some(20)
-    );
     assert!(crate::summary::render(&summary).contains(" admission "));
+    summary
 }
 
 #[test]

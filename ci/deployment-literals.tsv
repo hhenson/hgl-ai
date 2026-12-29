@@ -390,7 +390,7 @@ recipes/hgl-compiler.toml	github.com	2	provenance	Release archive host for the t
 recipes/hgl-compiler.toml	hgl-compiler	4	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl-compiler.toml	hgl_core	5	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl-compiler.toml	hgl_spec	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
-recipes/hgl-compiler.toml	hgraph	30	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
+recipes/hgl-compiler.toml	hgraph	24	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl-compiler.toml	~/sdk	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl-compiler.toml	~/sdk/hgraph-deps	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl_core.toml	HowardHinnant	1	provenance	Upstream owner of the SHA-256 pinned date 3.0.4 archive for offline SDK provisioning (#2034)
