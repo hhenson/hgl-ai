@@ -374,7 +374,7 @@ async fn test_slots_follow_rules_by_host_and_repo_without_taking_a_place_while_w
     assert!(futures::poll!(&mut one).is_pending());
     change(json!(0)).await.unwrap();
     assert!(futures::poll!(&mut one).is_pending());
-    let old = slots.beside_build(None, "old", Some("demo".into()));
+    let old = slots.beside_build(None, "old", &first);
     change(json!(1)).await.unwrap();
     assert!(futures::poll!(&mut one).is_pending());
     drop(old);

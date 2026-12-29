@@ -7,6 +7,83 @@ use std::pin::pin;
 use std::sync::Weak;
 use tokio::sync::watch;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gate(repo: &str, n: u64) -> Value {
+        json!({
+            "id": n.to_string(), "repo": repo, "purpose": "gate",
+            "asked": {"request": {"env": {"about": {"issue": n}}}}
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn later_gates_from_another_repo_take_turns_at_two_places() {
+        for later in [1, 2] {
+            let places = Places::new(2);
+            let ask = |repo, n| places.build(places.number(), &gate(repo, n)).unwrap();
+            let a: Vec<_> = (1..=24).map(|n| ask("a", n)).collect();
+            let first = a[0].take().unwrap();
+            let second = a[1].take().unwrap();
+            let b: Vec<_> = (1..=later).map(|n| ask("b", 24 + n)).collect();
+            assert!(b[0].take().is_none());
+            drop(first);
+            assert!(a[2].take().is_none());
+            let other = b[0].take().unwrap();
+            drop(second);
+            let third = a[2].take().unwrap();
+            drop(other);
+            if later == 2 {
+                assert!(a[3].take().is_none());
+                let next = b[1].take().unwrap();
+                drop(third);
+                assert!(a[3].take().is_some());
+                drop(next);
+            } else {
+                assert!(a[3].take().is_some());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gates_keep_arrival_order_within_one_repo_and_pass_ordinary_builds() {
+        let places = Places::new(2);
+        let ordinary = json!({"id":"ordinary", "repo":"b", "purpose":"ready", "issue":1});
+        let ordinary = places.build(1, &ordinary).unwrap();
+        let line: Vec<_> = (2..=25)
+            .map(|n| places.build(n, &gate("a", n)).unwrap())
+            .collect();
+        let mut running = Vec::new();
+        for (i, next) in line.iter().enumerate() {
+            if running.len() == 2 {
+                drop(running.remove(0));
+            }
+            assert!(ordinary.take().is_none());
+            if let Some(later) = line.get(i + 1) {
+                assert!(later.take().is_none());
+            }
+            running.push(next.take().unwrap());
+        }
+        drop(running);
+        assert!(ordinary.take().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_predecessors_gate_counts_until_its_place_returns() {
+        let places = Places::new(2);
+        let old = gate("a", 1);
+        let old = places.beside_build(Some(tree(&old)), "1", &old);
+        let a = places.build(places.number(), &gate("a", 2)).unwrap();
+        let b = places.build(places.number(), &gate("b", 3)).unwrap();
+        assert!(a.take().is_none());
+        let b = b.take().unwrap();
+        drop(old);
+        assert!(a.take().is_some());
+        drop(b);
+    }
+}
+
 /// What a queued build waits for. Those that need only a place start first.
 #[derive(Clone, PartialEq, Eq)]
 enum For {
@@ -22,9 +99,25 @@ enum For {
 /// unit while it borrows a checkout. None is a missing task identity.
 pub(super) type Tree = Option<(String, u64)>;
 
+struct Build {
+    id: String,
+    repo: String,
+    test_repo: Option<String>,
+}
+
+impl Build {
+    fn of(id: &str, r: &Value) -> Self {
+        Self {
+            id: id.into(),
+            repo: r["repo"].as_str().unwrap_or_default().into(),
+            test_repo: test_repo(r).map(str::to_owned),
+        }
+    }
+}
+
 /// What a build asks for.
 enum Ask {
-    Build(Tree, String, Option<Gate>, Option<String>),
+    Build(Tree, Build, Option<Gate>),
     /// A build of this unit already starting or running on a peer.
     Peer(String),
     /// The end of a build that replaces an input. Like the next, nothing here gives it.
@@ -80,6 +173,10 @@ pub(super) struct Held {
     activating: Option<u64>,
     /// Who waits, by number, so in the order asked.
     line: BTreeMap<u64, (Turn, Ask)>,
+    /// Place grants have their own numbers. A predecessor has no arrival in this line.
+    last_grant: u64,
+    /// Builds holding a place, including those finishing beside this builder.
+    running: BTreeMap<u64, (Turn, Build)>,
     attached: BTreeMap<String, usize>,
 }
 
@@ -101,34 +198,45 @@ impl Users {
 
 impl Held {
     fn capped(&self, ask: &Ask) -> bool {
-        let Ask::Build(_, _, _, Some(repo)) = ask else {
+        let Ask::Build(_, build, _) = ask else {
+            return false;
+        };
+        let Some(repo) = &build.test_repo else {
             return false;
         };
         self.testing.get(repo).copied().unwrap_or(0)
             >= self.test_slots.get(repo).copied().unwrap_or(0)
     }
 
-    fn start_test(&mut self, repo: &Option<String>) {
-        if let Some(repo) = repo {
+    fn start(&mut self, turn: Turn, build: Build) -> u64 {
+        if let Some(repo) = &build.test_repo {
             *self.testing.entry(repo.clone()).or_default() += 1;
+        }
+        self.last_grant += 1;
+        self.running.insert(self.last_grant, (turn, build));
+        self.last_grant
+    }
+
+    fn end(&mut self, grant: u64) {
+        let (_, build) = self.running.remove(&grant).expect("build counted");
+        if let Some(repo) = build.test_repo {
+            let count = self.testing.get_mut(&repo).expect("test counted");
+            *count -= 1;
+            if *count == 0 {
+                self.testing.remove(&repo);
+            }
         }
     }
 
-    fn end_test(&mut self, repo: &Option<String>) {
-        if let Some(repo) = repo {
-            let count = self.testing.get_mut(repo).expect("test counted");
-            *count -= 1;
-            if *count == 0 {
-                self.testing.remove(repo);
-            }
-        }
+    fn is_gate(&self, turn: Turn, build: &Build) -> bool {
+        turn == Turn::Gate || self.attached.contains_key(&build.id)
     }
 
     /// The builds that wait, in the order in which they start, with what each waits for.
     /// One whose checkout is in use cannot start, so it changes the order of no other.
     fn order(&self) -> Vec<(u64, For)> {
         let priority = |turn: Turn, ask: &Ask| match ask {
-            Ask::Build(_, id, ..) if self.attached.contains_key(id) => Turn::Gate,
+            Ask::Build(_, build, _) if self.is_gate(turn, build) => Turn::Gate,
             _ => turn,
         };
         let line = |keep: &dyn Fn(&Ask) -> bool| {
@@ -141,7 +249,7 @@ impl Held {
             self.activating.is_some_and(|last| n > last) && matches!(ask, Ask::Build(..))
         };
         let can_start = |ask: &Ask| match ask {
-            Ask::Build(tree, _, gate, _) => {
+            Ask::Build(tree, _, gate) => {
                 !self.capped(ask)
                     && !self.retiring.contains(tree)
                     && self.trees.get(tree).is_none_or(|users| users.accepts(gate))
@@ -152,16 +260,34 @@ impl Held {
         };
         let mut order = Vec::new();
         let mut taken = BTreeMap::new();
-        for (n, (_, ask)) in line(&can_start) {
+        // Recount on each grant. Stable sorting keeps arrival order on ties.
+        let mut counts = BTreeMap::new();
+        for (turn, build) in self.running.values() {
+            if self.is_gate(*turn, build) {
+                *counts.entry(&build.repo).or_insert(0usize) += 1;
+            }
+        }
+        let mut ready: Vec<_> = self
+            .line
+            .iter()
+            .filter(|(_, (_, ask))| can_start(ask))
+            .collect();
+        ready.sort_by_key(|(_, (turn, ask))| match ask {
+            Ask::Build(_, build, _) if self.is_gate(*turn, build) => {
+                (false, counts.get(&build.repo).copied().unwrap_or_default())
+            }
+            _ => (true, 0),
+        });
+        for (n, (_, ask)) in ready {
             if after_activation(*n, ask) {
                 continue;
             }
             // A free checkout goes to the first request. A shared checkout
             // can serve every compatible reader in slot order.
             let first = match ask {
-                Ask::Build(tree, id, ..) => {
+                Ask::Build(tree, build, ..) => {
                     let first = !taken.contains_key(tree);
-                    taken.entry(tree).or_insert(id);
+                    taken.entry(tree).or_insert(&build.id);
                     first || self.trees.contains_key(tree)
                 }
                 _ => true,
@@ -229,11 +355,11 @@ pub(super) struct Hold {
 
 enum What {
     Activation,
-    Place(Option<String>),
+    Place(Option<u64>),
     Writer(String, Option<Tree>),
     Tree(Tree, String, bool),
     /// The place of a build that another builder of this host runs, and its checkout.
-    Beside(Option<Tree>, String, Option<String>),
+    Beside(Option<Tree>, String, u64),
 }
 
 impl Held {
@@ -273,13 +399,15 @@ impl Drop for Hold {
                 }
             }
             What::Tree(tree, id, _) => held.leave(tree, id),
-            What::Place(repo) => {
-                held.end_test(repo);
+            What::Place(grant) => {
+                if let Some(grant) = grant {
+                    held.end(*grant);
+                }
                 held.free += 1;
                 held.used -= 1;
             }
-            What::Beside(tree, id, repo) => {
-                held.end_test(repo);
+            What::Beside(tree, id, grant) => {
+                held.end(*grant);
                 held.free += 1;
                 if let Some(tree) = tree {
                     held.leave(tree, id);
@@ -336,7 +464,7 @@ impl Asker<'_> {
     /// The build that ended last of those with its checkout, and when, if each of them has
     /// `ended` and none lends it. A unit turn has no fixed physical checkout.
     fn left_by(&self, held: &Held, ended: impl Fn(&str) -> Option<Time>) -> Option<(Time, String)> {
-        let (_, Ask::Build(tree, _, gate, _)) = held.line.get(&self.asked)? else {
+        let (_, Ask::Build(tree, _, gate)) = held.line.get(&self.asked)? else {
             return None;
         };
         if tree.as_ref()?.1 == 0 {
@@ -353,8 +481,8 @@ impl Asker<'_> {
     /// Take what it asks for, if it is the next to start.
     fn take(&self) -> Option<(Option<Hold>, Hold)> {
         let mut got = None;
-        let mut reader = false;
-        self.places.0.send_if_modified(|held| {
+        let mut grant = None;
+        let took = self.places.0.send_if_modified(|held| {
             let own = (self.asked, For::Slot);
             if held.free <= 0
                 || held.stopped > 0
@@ -366,11 +494,12 @@ impl Asker<'_> {
             }
             held.free -= 1;
             held.used += 1;
-            got = held.line.remove(&self.asked);
-            if let Some((_, Ask::Build(tree, id, _, repo))) = &got {
-                held.start_test(repo);
-                reader = held.trees.contains_key(tree);
-                held.enter(tree, id);
+            let (turn, ask) = held.line.remove(&self.asked).expect("next in line");
+            if let Ask::Build(tree, build, _) = ask {
+                let reader = held.trees.contains_key(&tree);
+                held.enter(&tree, &build.id);
+                got = Some(What::Tree(tree, build.id.clone(), reader));
+                grant = Some(held.start(turn, build));
             }
             true
         });
@@ -378,13 +507,7 @@ impl Asker<'_> {
             places: self.places.clone(),
             what,
         };
-        got.map(|(_, ask)| {
-            let (tree, repo) = match ask {
-                Ask::Build(tree, id, _, repo) => (Some(hold(What::Tree(tree, id, reader))), repo),
-                _ => (None, None),
-            };
-            (tree, hold(What::Place(repo)))
-        })
+        took.then(|| (got.map(hold), hold(What::Place(grant))))
     }
 
     /// Wait for what it asks for.
@@ -464,6 +587,8 @@ impl Places {
             last: 0,
             activating: None,
             line: Default::default(),
+            last_grant: 0,
+            running: Default::default(),
             attached: Default::default(),
         })))
     }
@@ -518,20 +643,21 @@ impl Places {
     /// is known. It has its place already, so this waits for none.
     #[cfg(test)]
     pub(super) fn beside(&self, tree: Option<Tree>) -> Hold {
-        self.beside_build(tree, "", None)
+        self.beside_build(tree, "", &Value::Null)
     }
 
-    pub(super) fn beside_build(&self, tree: Option<Tree>, id: &str, repo: Option<String>) -> Hold {
+    pub(super) fn beside_build(&self, tree: Option<Tree>, id: &str, r: &Value) -> Hold {
+        let mut grant = 0;
         self.0.send_modify(|held| {
             held.free -= 1;
-            held.start_test(&repo);
+            grant = held.start(turn(r), Build::of(id, r));
             if let Some(tree) = &tree {
                 held.enter(tree, id);
             }
         });
         Hold {
             places: self.clone(),
-            what: What::Beside(tree, id.into(), repo),
+            what: What::Beside(tree, id.into(), grant),
         }
     }
 
@@ -643,7 +769,15 @@ impl Places {
         tree: Tree,
         cancel: &Cancel,
     ) -> Result<(Option<Hold>, Hold)> {
-        self.ask(asked, turn, Ask::Build(tree, String::new(), None, None))
+        let build = Build {
+            id: String::new(),
+            repo: tree
+                .as_ref()
+                .map(|(repo, _)| repo.clone())
+                .unwrap_or_default(),
+            test_repo: None,
+        };
+        self.ask(asked, turn, Ask::Build(tree, build, None))
             .taken(cancel)
             .await
     }
@@ -652,12 +786,7 @@ impl Places {
         Ok(self.ask(
             asked,
             turn(r),
-            Ask::Build(
-                tree(r),
-                field(r, "id")?.into(),
-                Gate::of(r),
-                test_repo(r).map(str::to_owned),
-            ),
+            Ask::Build(tree(r), Build::of(field(r, "id")?, r), Gate::of(r)),
         ))
     }
 
