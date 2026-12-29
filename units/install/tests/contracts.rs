@@ -4,6 +4,23 @@ use hgl_ai_kit::testing::player::{Contracts, UnitToml};
 use std::path::{Path, PathBuf};
 
 #[test]
+fn landed_reader_checks_referenced_seat() {
+    let event: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../contracts/lander/evt.lander.landed.v1.examples/ok/review-two-stages.json"
+    ))
+    .unwrap();
+    let id = "evt.lander.landed.v1";
+    let mut body = event["body"].clone();
+    assert!(reader::accepts(id, &body));
+
+    body["review"]["stages"][0]["seat"]["future_field"] = serde_json::json!(true);
+    assert!(reader::accepts(id, &body));
+
+    body["review"]["stages"][0]["seat"]["issue"] = serde_json::json!(0);
+    assert!(!reader::accepts(id, &body));
+}
+
+#[test]
 fn installed_contracts() {
     let unit = UnitToml::load(Path::new("unit.toml")).unwrap();
     assert_eq!(unit.commands, ["install", "doctor"]);
