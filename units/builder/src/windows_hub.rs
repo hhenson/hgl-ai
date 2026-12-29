@@ -620,7 +620,7 @@ impl Worker {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use base64::{Engine, engine::general_purpose::STANDARD};
     use hgl_ai_kit::{Answer, hub::memory::MemoryHub};
@@ -629,14 +629,14 @@ mod tests {
         path::PathBuf,
         sync::atomic::{AtomicUsize, Ordering},
     };
-    const HOST: &str = "test-a";
+    pub(crate) const HOST: &str = "test-a";
     const ID: &str = "20261218-171920-5d1a08";
-    const TESTS: &str = "artifacts/pack/tests.toml";
+    pub(crate) const TESTS: &str = "artifacts/pack/tests.toml";
 
     #[derive(Clone)]
-    struct Fixture(PathBuf, Arc<AtomicUsize>);
+    pub(crate) struct Fixture(pub PathBuf, pub Arc<AtomicUsize>);
     impl Fixture {
-        async fn open(&self, h: &Bus) -> (hgl_ai_kit::Running, Worker) {
+        pub(crate) async fn open(&self, h: &Bus) -> (hgl_ai_kit::Running, Worker) {
             let file = self.0.join("host.toml");
             let waits = if file.is_file() {
                 crate::waits::Live::of(file)

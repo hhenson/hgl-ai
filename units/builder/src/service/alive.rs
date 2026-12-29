@@ -3,7 +3,7 @@
 //! own mark, so no clock of a builder counts.
 use super::*;
 use crate::waits::{Shown, Waits};
-use hgl_ai_kit::{Revisions, clock::Time};
+use hgl_ai_kit::{Doc, Revisions, clock::Time, way::Alive};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -14,6 +14,62 @@ const SIGNS: &str = "doc.builder.sign.";
 
 fn name(host: &str) -> String {
     format!("{SIGNS}{host}")
+}
+
+/// Whether the service of `unit` on `host` lives, by its `alive.v1`.
+pub(super) async fn service_lives(h: &dyn Hub, unit: &str, host: &str, now: Time) -> Result<bool> {
+    let name = format!("doc.{unit}.alive.{host}");
+    match h.doc_get(&name).await? {
+        Some(sign) => holds(unit, &sign, now),
+        None => Ok(false),
+    }
+}
+
+/// Whether `sign`, an `alive.v1` of `unit`, still holds. It says itself after how many beats
+/// it is silent, and three is only the default.
+fn holds(unit: &str, sign: &Doc, now: Time) -> Result<bool> {
+    let mut contracts = Contracts::built().map_err(anyhow::Error::msg)?;
+    if !contracts.check_value("alive.v1", &sign.value).is_empty() {
+        return Ok(false);
+    }
+    let Ok(alive) = serde_json::from_value::<Alive>(sign.value.clone()) else {
+        return Ok(false);
+    };
+    let beats = match sign.value.get("silent_after") {
+        None => Some(3),
+        Some(beats) => beats.as_i64().filter(|n| *n > 0),
+    };
+    let end = i64::try_from(alive.every_s)
+        .ok()
+        .filter(|n| *n > 0)
+        .zip(beats)
+        .and_then(|(every, beats)| every.checked_mul(beats))
+        .and_then(chrono::Duration::try_seconds)
+        .and_then(|span| sign.created.checked_add_signed(span));
+    Ok(alive.unit == unit
+        // The host as its `up.v1` has it, which stands in the name as a key token.
+        && Alive::name(unit, &alive.host).is_ok_and(|own| own == sign.name)
+        && end.is_some_and(|end| now <= end))
+}
+
+/// Why no Windows builder on `host` can answer. It gives the kit's sign of life and none of
+/// its own. The hub's time is that of the newest builder's sign or later, as for
+/// [`stand_in`]. `None`: it lives, or no other builder's sign shows that it does not.
+pub(crate) async fn windows_away(h: &dyn Hub, host: &str) -> Result<Option<String>> {
+    let name = Alive::name("builder", host).map_err(anyhow::Error::msg)?;
+    let Some(sign) = h.doc_get(&name).await? else {
+        return Ok(Some(format!("the builder of {host} has given no sign of life")));
+    };
+    let mut now = sign.created;
+    for other in h.doc_keys("doc.builder.alive.").await? {
+        if let Some(other) = h.doc_get(&other).await? {
+            now = now.max(other.created);
+        }
+    }
+    Ok((!holds("builder", &sign, now)?).then(|| {
+        let seen = hgl_ai_kit::clock::utc_stamp(sign.created);
+        format!("the builder of {host} is away: last seen {seen}")
+    }))
 }
 
 /// Another builder that can act for one whose sign of life may hold no longer.

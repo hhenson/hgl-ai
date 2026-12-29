@@ -1375,6 +1375,9 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                     draft = draft.host(host.clone());
                 }
             } else if let Some(host) = windows_host(h, cmd, &draft.body).await {
+                if let Some(why) = crate::service::alive::windows_away(h, &host).await? {
+                    bail!("{why}; nothing was asked");
+                }
                 draft = draft.host(host);
             }
             let reply = match h
@@ -1423,7 +1426,7 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
 }
 /// The Windows builder that the request `cmd` with this `body` is for. It takes only what
 /// names it (hgl-ai#6400), and no other builder knows it, to pass a request on (hgl-ai#6397).
-/// In a turn the bridge addresses. A record that cannot be read leaves the way to the builders.
+/// A worker's relay takes no host, so what a turn asks stays shared. A record that cannot be read leaves the way to the builders.
 async fn windows_host(h: &dyn Hub, cmd: &str, body: &Value) -> Option<String> {
     let named = |v: &Value| {
         let host = v["host"].as_str().filter(|_| v["platform"] == "windows");
@@ -2350,38 +2353,111 @@ mod tests {
         }
     }
 
+    /// The command line `args` of a run, which reads no clock for an ID.
+    fn windows_run(more: &str) -> String {
+        let head = "a".repeat(40);
+        format!(
+            "--id 20261218-160000-7a6b5f --head {head} --purpose artifact --repo demo \
+             --unit demo --arch x86_64 --platform {more}"
+        )
+    }
+
+    /// Builds of a Windows builder on host-b and of a Linux one, by ID.
+    const WINDOWS_BUILD: &str = "20261218-160000-7a6b5c";
+    const LINUX_BUILD: &str = "20261218-160000-7a6b5d";
+
+    async fn windows_fleet() -> (
+        hgl_ai_kit::hub::memory::MemoryHub,
+        hgl_ai_kit::clock::ScriptedClock,
+    ) {
+        let (hub, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        hub.rights(&crate::rights(true));
+        for (id, host, platform) in [
+            (WINDOWS_BUILD, "host-b", "windows"),
+            (LINUX_BUILD, "host-a", "linux"),
+        ] {
+            let row = json!({"id":id,"host":host,"platform":platform});
+            let key = format!("doc.builder.build.{id}");
+            let builder = hub.connect(&format!("builder.{host}"));
+            builder.doc_create(&key, row).await.unwrap();
+        }
+        (hub, clock)
+    }
+
+    /// The kit's sign of life of the builder on `host`.
+    async fn sign(hub: &hgl_ai_kit::hub::memory::MemoryHub, host: &str) {
+        let h = hub.connect(&format!("builder.{host}"));
+        let at = hgl_ai_kit::clock::utc_stamp(h.clock().now());
+        let value = json!({"unit":"builder","host":host,"version":"0.1.0","id":"up-1",
+            "started_at":at,"at":at,"every_s":60});
+        let name = format!("doc.builder.alive.{host}");
+        match h.doc_get(&name).await.unwrap() {
+            Some(old) => h.doc_update(&name, value, old.revision).await.unwrap(),
+            None => h.doc_create(&name, value).await.unwrap(),
+        };
+    }
+
     /// hgl-ai#6397, hgl-ai#6400
     #[tokio::test(start_paused = true)]
     async fn only_requests_for_a_windows_build_name_its_host() {
         use futures::FutureExt;
-        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
-        hub.rights(&crate::rights(true));
-        let builder = hub.connect("builder.host-a");
+        let (hub, _) = windows_fleet().await;
+        sign(&hub, "host-b").await;
         let op = hub.connect("operator");
-        let (windows, linux) = ("20261218-160000-7a6b5c", "20261218-160000-7a6b5d");
-        for (id, platform) in [(windows, "windows"), (linux, "linux")] {
-            let row = json!({"id":id,"host":"host-b","platform":platform});
-            let key = format!("doc.builder.build.{id}");
-            builder.doc_create(&key, row).await.unwrap();
-        }
-        let run = "--purpose artifact --repo demo --unit demo --arch x86_64 --platform";
         let pack = "--step artifacts/pack/a";
         for (cmd, args, host) in [
-            ("run", format!("{run} windows --host host-b"), Some("host-b")),
-            ("run", format!("{run} windows"), None),
-            ("run", format!("{run} linux --host host-b"), None),
-            ("log", windows.into(), Some("host-b")),
-            ("log", linux.into(), None),
+            ("run", windows_run("windows --host host-b"), Some("host-b")),
+            ("run", windows_run("windows"), None),
+            ("run", windows_run("linux --host host-b"), None),
+            ("log", WINDOWS_BUILD.into(), Some("host-b")),
+            ("log", LINUX_BUILD.into(), None),
             ("log", "20261218-160000-7a6b5e".into(), None),
-            ("artifact", format!("{windows} {pack}"), Some("host-b")),
-            ("artifact", format!("{linux} {pack}"), None),
+            ("artifact", format!("{WINDOWS_BUILD} {pack}"), Some("host-b")),
+            ("artifact", format!("{LINUX_BUILD} {pack}"), None),
         ] {
-            let args: Vec<_> = args.split(' ').map(String::from).collect();
+            let args: Vec<_> = args.split_whitespace().map(String::from).collect();
             assert!(client(&op, cmd, &args, None).now_or_never().is_none());
             let request = hub.stored().last().unwrap().decode().unwrap();
             assert_eq!(request.env.kind, format!("req.builder.{cmd}"));
             assert_eq!(request.env.host.as_deref(), host, "{cmd} {args:?}");
         }
+    }
+
+    /// No other builder knows a Windows build, so without this the operator waits until the
+    /// deadline and learns nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_for_an_absent_windows_builder_fails_at_once() {
+        use futures::FutureExt;
+        let (hub, clock) = windows_fleet().await;
+        let op = hub.connect("operator");
+        sign(&hub, "host-b").await;
+        let cases = [
+            ("run", windows_run("windows --host host-b")),
+            ("log", WINDOWS_BUILD.into()),
+            ("artifact", format!("{WINDOWS_BUILD} --step artifacts/pack/a")),
+        ];
+        let ask = |cmd: &str, args: &str| {
+            let args: Vec<_> = args.split_whitespace().map(String::from).collect();
+            client(&op, cmd, &args, None)
+                .now_or_never()
+                .map(|end| end.map(|_| ()).unwrap_err().to_string())
+        };
+        // Its sign holds for three beats, by the time of a builder that still signs.
+        for (secs, away) in [(180, false), (1, true)] {
+            clock.advance(chrono::Duration::seconds(secs));
+            sign(&hub, "host-a").await;
+            for (cmd, args) in &cases {
+                let before = hub.stored().len();
+                let end = ask(cmd, args);
+                assert_eq!(end.is_some(), away, "{cmd}: {end:?}");
+                assert_eq!(hub.stored().len() == before, away, "{cmd}");
+                if let Some(why) = end {
+                    assert!(why.contains("host-b is away: last seen"), "{why}");
+                }
+            }
+        }
+        let why = ask("run", &windows_run("windows --host host-x")).unwrap();
+        assert!(why.contains("host-x has given no sign of life"), "{why}");
     }
 
     #[tokio::test(start_paused = true)]

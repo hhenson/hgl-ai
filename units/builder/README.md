@@ -140,7 +140,8 @@ Every request must name this `host`, health and reads included. The service
 never takes shared requests, which stay for the other builders, also during
 standby and handover. With no other builder they get no answer.
 `build run --platform windows --host HOST` and the operator's `build log` and
-`build artifact` of a Windows build name it.
+`build artifact` of a Windows build name it. They fail at once if that builder has given
+no sign of life, or if another builder's newer sign shows that its own no longer holds.
 
 The service answers health, step log and artifact requests. It resumes
 pending build records after restart and reuses completed publications.

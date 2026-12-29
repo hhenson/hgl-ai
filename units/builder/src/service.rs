@@ -25,7 +25,7 @@ use std::{
 mod absent;
 mod accepted;
 mod admin;
-mod alive;
+pub(crate) mod alive;
 pub use admin::Admin;
 mod beside;
 mod cancel;

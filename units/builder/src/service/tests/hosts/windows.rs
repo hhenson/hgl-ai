@@ -1,42 +1,15 @@
 //! The Windows artifact builder beside a Unix one, on one hub (hgl-ai#6346).
 use super::*;
-use crate::windows_hub::{self, Backend};
+use crate::windows_hub::{
+    self,
+    tests::{Fixture, HOST as WINDOWS, TESTS as PACK},
+};
 
-const WINDOWS: &str = "host-w";
 const HEALTH: &str = "req.builder.health";
-const PACK: &str = "artifacts/pack/tests.toml";
-
-#[derive(Clone)]
-struct Pack(std::path::PathBuf);
-
-impl Backend for Pack {
-    fn build(&self, id: &str, head: &str, repo: &str, unit: &str) -> Result<Value> {
-        Ok(
-            json!({"id":id,"head":head,"verified":true,"version":head,"status":"pass",
-            "recipe":{"repo":repo,"unit":unit,"rev":1},
-            "steps":[{"name":"pack","status":"pass","log":"step-0.log","artifacts":[PACK]}]}),
-        )
-    }
-    fn read(&self, _: &Value, path: &str) -> Result<fs::File> {
-        let name = if path == PACK { "pack" } else { "log" };
-        Ok(fs::File::open(self.0.join(name))?)
-    }
-}
 
 async fn windows(memory: &MemoryHub, root: &Path) -> (Running, windows_hub::Worker) {
     let h: Bus = Arc::new(memory.connect(&format!("builder.{WINDOWS}")));
-    let now = h.clock().now();
-    windows_hub::start(
-        h,
-        WINDOWS,
-        "demo",
-        "demo",
-        Pack(root.to_owned()),
-        now,
-        crate::waits::Live::default(),
-    )
-    .await
-    .unwrap()
+    Fixture(root.to_owned(), Default::default()).open(&h).await
 }
 
 /// A Linux build that names no host arrives while only the Windows builder is up. In each
@@ -69,7 +42,7 @@ async fn windows_leaves_a_shared_linux_build_to_the_unix_builder() {
             r = &mut shared => panic!("{phase}: taken by the Windows builder: {r:?}"),
             r = operator.request(health, until) => reply(r),
         };
-        assert_eq!(health.env.sender, "builder.host-w", "{phase}");
+        assert_eq!(health.env.sender, format!("builder.{WINDOWS}"), "{phase}");
 
         let service = linux.serve().await;
         let answer = reply(shared.await);
@@ -111,8 +84,9 @@ async fn named_windows_builds_and_reads_work_beside_the_unix_builder() {
     let (memory, _) = fleet();
     memory.only(HEALTH, &["operator"]);
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("pack"), "pack").unwrap();
-    fs::write(dir.path().join("log"), "log").unwrap();
+    fs::create_dir_all(dir.path().join("artifacts/pack")).unwrap();
+    fs::write(dir.path().join(PACK), "pack").unwrap();
+    fs::write(dir.path().join("step-0.log"), "log").unwrap();
     let linux = Site::new(&memory, LINUX).await;
     let service = linux.serve().await;
     let (windows, worker) = windows(&memory, dir.path()).await;
@@ -123,10 +97,10 @@ async fn named_windows_builds_and_reads_work_beside_the_unix_builder() {
     let ask = async |kind: &str, v: u32, body: Value| {
         let draft = Draft::new(kind, body).v(v).host(WINDOWS);
         let answer = reply(operator.request(draft, until).await);
-        assert_eq!(answer.env.sender, "builder.host-w", "{kind}");
+        assert_eq!(answer.env.sender, format!("builder.{WINDOWS}"), "{kind}");
         answer.body
     };
-    let build = json!({"id":FIRST,"head":"a".repeat(40),"repo":"demo","unit":"demo",
+    let build = json!({"id":FIRST,"head":"a".repeat(40),"repo":"demo","unit":"sample",
         "purpose":"artifact","platform":"windows","arch":"x86_64"});
     let accepted = ask("req.builder.run", 2, build).await;
     assert_eq!(accepted["state"], "accepted", "{accepted}");
