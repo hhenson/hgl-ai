@@ -198,9 +198,8 @@ fn check_body(
                 fence = Some(open);
                 continue;
             }
-            keeper |= parse_heading(contents).is_some_and(|(_, title)| {
-                title.trim_end_matches('#').trim_end() == "Kept true by"
-            });
+            keeper |= parse_heading(contents)
+                .is_some_and(|(_, title)| title.trim_end_matches('#').trim_end() == "Kept true by");
             spans = code_spans(line);
             for span in &spans {
                 check_commands(report, path, line_number, &line[span.clone()], groups);
@@ -490,7 +489,12 @@ See [file as directory](../../../docs/guide.md/).
         let rules: Vec<_> = report.findings().iter().map(|f| f.rule).collect();
         assert_eq!(
             rules,
-            ["skill-commands", "skill-links", "skill-links", "skill-keeper"]
+            [
+                "skill-commands",
+                "skill-links",
+                "skill-links",
+                "skill-keeper"
+            ]
         );
     }
 }
