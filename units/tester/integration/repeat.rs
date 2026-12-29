@@ -22,6 +22,7 @@ mod replay;
 mod republished;
 mod requests;
 mod reserve;
+mod resources;
 mod scratch;
 mod sdk;
 mod stated;

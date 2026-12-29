@@ -523,6 +523,75 @@ tracked separately in #5587). `--request`, duplicate global flags (`--json`,
 `--host-file`), duplicate or invalid `--repo`, and unknown arguments fail with a
 usage error before reading files, standard input, or the hub.
 
+### Asking triage for more work
+
+The number of tasks in work follows the places and the allowance, with no person (#6826;
+`src/dispatch/refill.rs`). It is off until the rules have a section `refill`.
+
+**When.** A watcher looks when the rules, a reading, a binding, the pool or a triage pass
+changes, when time alone changes the answer, and at least each `every_seconds`. Looks are
+`accounts_look_seconds` apart (`src/watcher.rs`). Work is wanted if
+
+- a preferred account is behind: the used percentage of its window is below the target
+  times the part of the window that has passed. With a target of 60 % that is 30 % in
+  the middle of the week. Only the bucket with that window and the scope `all` counts. An
+  account with no such reading, or whose window was reset since, is not taken for behind;
+  and
+- the picker could place at least `least_free` further tasks now, with the implementor on
+  such an account. It is tried with imagined tasks of each class, so there is no second
+  count of places. Tasks that wait in the queue are placed first.
+
+`doc.coordinator.refill` has the figures. `free` and `by_class` are of the whole fleet,
+also of accounts that are not preferred, and stop at 256 for each class. `since` says from
+when on work is wanted without a break. The watcher unit measures `places_empty` by it,
+whatever became of the request.
+
+**One request.** At most one is out in the whole fleet. It is a `note.triage` v2 with the
+cause `refill`, for one repository, since a pass writes to one alone. The order is
+`queue_priority`, without a repository that is frozen, only followed or has no room. The
+note has the number of tasks, the most for each class, the labels that may be set, and the
+tasks in hand of the repository with the files of their pull requests, up to `refill_files`
+each. The request is saved before the note goes out, so a restart sends the same note. It
+waits while another pass of its repository runs or is to be tried again. It is no daily
+pass for `expected_work`, and `doc.coordinator.triage.<repo>` does not have it.
+
+**The answer.** `evt.roles.refilled` ends the request if its note, repository, seat and
+role are those of the request. The coordinator starts nothing by it: a released task comes
+by its label event and the usual admission, and until then takes one of the free places. If
+at least `least_free` are left, the next repository is asked at once. An answer with more
+releases than the note allows ends the request too, and is not taken. A turn that ends with
+no answer is tried once more after `triage_retry_seconds`, with a new note. A dropped note
+is not. The bridge must publish the answer before the end of the turn.
+
+**Too little.** Each repository is asked once in a round. If all were and places are still
+free, the operator gets one `escalate` decision `refill-short` with the figures, what each
+repository gave, and the issues that need the owner or the operator. The next one comes only
+after the places were filled in between. A new round begins `every_seconds` after the start
+of the last one, so this is also how often triage is asked while there is too little work.
+
+**Settings.** The section is read at each look. Without it, or with `enabled` false, no
+request starts and `since` is absent. A request that is out is finished, but its answer is
+not kept: a new round begins when the section is on again. A section with a fault, or one
+that is no table, asks for nothing, and the health check `refill` says why. It also shows the free
+places and the note that is out. The operator ends a note that triage does not take as
+that of any other pass (see "Triage passes").
+
+| Key | What it sets |
+| --- | --- |
+| `enabled` | The switch |
+| `repos` | The repositories that may be asked |
+| `accounts` | The preferred accounts |
+| `window`, `target_pct` | The usage window, such as `week`, and the target at its end |
+| `least_free` | The least number of free places that starts a request |
+| `most_tasks` | The largest number of tasks that one request may release |
+| `every_seconds` | The time from one round to the next, at least |
+| `labels` | The labels that triage may set |
+| `unblock` | Whether triage may take `blocked` off |
+| `stall_limits.places_empty` | How long places may stay empty (the watcher unit) |
+
+Write the section only once `roles` and `bridge` know the cause `refill`: an older role takes
+the request for an ordinary pass and gives no answer.
+
 ## The state of each account
 
 `doc.coordinator.accounts` says for each account of the rules, and each model
@@ -538,7 +607,7 @@ scope `all` holds the whole account. A model with a guard of its own keeps to
 that one's `max_age_s`, and one without takes that of the guards whose `all`
 limit it is under.
 
-A watcher (`src/accounts.rs`) writes the document beside the decisions, and only
+A watcher (`src/accounts.rs`, by the loop in `src/watcher.rs`) writes the document beside the decisions, and only
 when it says something else. It looks when the rules, a reading, a seat's
 bindings, the pool, the list of sign-outs and spent turns or that of open binds
 (`doc.coordinator.binds`) change, and takes the seats and the readings from the sets that
@@ -594,11 +663,13 @@ redacted and escaped with `redact::line`.
 | `land_retry_seconds` | 300 | 1 to 86400 | Seconds until a land request that waits for the lander is tried again. No other land request goes out while one has had no answer for less than this. A new value counts from the next wait |
 | `not_run_tries` | 3 | 0 to 20 | How often work that was not run is asked for again before the controller is told, where the rules have no `stall_limits.not_run_tries`. The wait is the rules' or `not_run_wait_seconds` (see "Work that was not run") |
 | `failed_turn_tries` | 3 | 0 to 20 | How often in a row a worker's failed turn is run again before the controller is told (see "A turn that failed") |
-| `accounts_look_seconds` | 5 | 1 to 3600 | Seconds from one look at the accounts' state to the next, at least (see "The state of each account") |
+| `accounts_look_seconds` | 5 | 1 to 3600 | Seconds from one look at the accounts' state to the next, at least (see "The state of each account"), and the same for the free places |
+| `refill_files` | 200 | 0 to 10000 | Paths of one task in hand that a request for more work names, at most (see "Asking triage for more work") |
 | `forge_conflicts` | 0 | 0 to 1 | 1: the forge's word that a head does not merge sends it back by itself. Only with an adaptor that says so after the forge's check alone (see "Send-backs") |
 | `seat_repeat_s` | 300 | 0 to 86400 | Seconds for which a reviewer's stated state stands for each repeat of it, by the events' own times. The next repeat routes the task again; 0 lets each one (see "A seat's state that comes again") |
 | `document_reads` | 64 | 1 to 1024 | Documents asked for at once |
 | `not_run_wait_seconds` | 60 | 1 to 86400 | Seconds before work that was not run is first asked for again, where the rules have no `stall_limits.not_run_wait` (see "Work that was not run") |
+| `worker_stop_reminder_seconds` | 86400 | 1 to 86400 | Seconds before the one reminder for an unanswered worker stop |
 | `override_request_seconds` | 300 | 1 to 86400 | Seconds that `hgl-ai coordinator override` waits for the answer, without `--wait` |
 | `again_request_seconds` | 70 | 1 to 3600 | Seconds that `hgl-ai coordinator again` waits for the answer. In a turn the bridge's deadline counts as well (see below) |
 | `ready_linux_weight` | 1 | 1 to 1000 | Relative Linux share for cross-platform Ready placement |
@@ -1164,9 +1235,10 @@ A reviewer's request stands until a newer request, a Ready at another head, a
 push, a send-back or the task's end replaces it (#3713). The decision names the
 head to review. A reviewer's turn needs no `end_head`.
 
-The reason gives the turn and the first non-blank line of each refusal, error or block,
-masked and cut. `evt.roles.blocked` names no turn, so the bridge's
-record of the worker gives it by the time. A control seat's `blocked` is
+The reason gives the turn and the first non-blank line of each refusal or error.
+It quotes blocked reports and recorded closing messages across paragraphs, with
+redaction and a marker where the quotation is cut. `evt.roles.blocked` names
+no turn, so the bridge's record of the worker gives it by the time. A control seat's `blocked` is
 ignored, by the seat's parts. A turn whose `idle` breaks its contract is
 refused, and so is one whose `role` the contract does not have (#4161).
 `evt.bridge.turn` is read as v2 and as v3, and `doc.bridge.seat` too.
@@ -1182,7 +1254,9 @@ one controller seat, each sends one `note.escalate`. One whose note was held
 back before #3677 goes out at the task's next visit unless the task has ended
 or the worker takes up new work. An applied escalation reaches the operator
 even without a controller seat. A stop that still stands gets a separate
-operator escalation after a day, with no additional controller note. Scheduler
+operator escalation after a day by default, with no additional controller note.
+Changing `worker_stop_reminder_seconds` leaves saved deadlines in place. A new
+assignment counts as a response even while delivery is held. Scheduler
 ticks check for due follow-ups even when the task has no new events.
 A failed turn whose request goes out again after a release pass uses
 `turn-failed-retrying`.
@@ -1935,6 +2009,12 @@ published (`cmd.coordinator.why.v1`): trigger, rule, reason and candidates.
 The command reads no rules and no task row, so nothing is decided again, and
 it writes nothing. A task is its issue: the PR is shown apart from it.
 
+Worker-stop decisions include a bounded quotation of the worker's message.
+To read the retained message, run `hgl-ai coordinator turn-message EVT`, using the
+trigger number shown by `why`. It reads the complete blocked report or the
+closing summary kept in the turn record. Both come from the shared hub,
+including for turns on another host. The trigger event must still be retained.
+
 For each Ready build with a recorded placement, `why` also shows its ID,
 current host and reason. It reads these together from the builder's record
 so that a takeover supersedes the original choice. The command limits
@@ -2013,3 +2093,73 @@ connects through the turn's relay where set, else `[coordinator.hub]` or
 also require bridge relay access; tracked separately in #5569). `--request`,
 duplicate global flags (`--json`, `--host-file`), and unknown arguments fail
 with a usage error before reading files, standard input, or the hub.
+
+## Following main after a landing (#6812)
+
+Plan and rollout order
+
+1. Contracts (#6815) publishes doc.coordinator.follow.v1 and doc.bridge.follow.v1
+   below and cmd.roles.follow.v1 for bridge to invoke roles.
+2. Coordinator (#6812) decides. Fold evt.lander.landed.v1 by
+   merge.resulting_main (common to the train). Every 15 seconds reconcile
+   open task PRs, bridge turns, builds, tests and the lander queue. Give a
+   burst a minute to settle. Only the latest target can be offered. An offer
+   is revocable and sends no note, asks for no build and binds no worker.
+3. Bridge (#6814) watches offers on the author's host. Reserve against turn admission,
+   recheck activity, train, live offer, PR and main immediately before work,
+   and invoke roles without a model. Persist the result across restart. Deliver
+   one conflict per PR and main to the author ahead of fresh work, naming
+   paths and the offending main change. Keep the delivery id across retries.
+4. Roles (#6813) owns the merge and push. Use tree's existing checkout and work lock,
+   merge_main and task identity. Require the expected remote head and main,
+   fast-forward the remote branch only, clean up conflicts and recover an
+   uncertain push by checking ancestry. Leave turn-start merges alone.
+   No tree change is needed.
+5. For a head with a valid Ready, bridge must project its provenance onto a
+   successful merge through the existing evt.roles.ready.v1 path without
+   scheduling work. Preserve passed work. Coordinator asks lander to prove
+   carry under the existing review policy. Lander (#6816) compares against main and
+   refuses changed diffs so they go to review. Never infer equivalence from
+   a clean merge or carry an exact-tree gate. Verify this path before rollout.
+6. Only after #6811 is live and these pieces pass together, the operator
+   enables hgl-compiler first. In the host file set
+   `[coordinator.follow.<repo>]` with `enabled = true` and optionally
+   `interval_seconds = 600`. Reload on delivery. Default off. Turning it off
+   withdraws offers on the next scan. Turning it back on resumes the saved
+   target without waiting for a landing. No repository is enabled here.
+
+### Offers and progress
+
+The proposed document keys use key-token.v1 for the repository. Times below
+are Unix seconds. Register the new contracts and their readers and writers
+with #6815 before deployment.
+
+- `doc.coordinator.follow.<repo>` holds `repo`, `enabled`, a cursor
+  `through` (EVT place and origin), landing count `serial`, count at last
+  scan `scanned`, `landings` oldest first and `branches` keyed by PR number.
+  Each landing has `main`, `members` (PR numbers), `landed` and
+  `elapsed_seconds` (null while waiting). Keep the latest 256 measurements.
+  Coalesced landings finish together. Time includes waiting for running work
+  and the interval. A conflict or train membership does not delay this
+  measurement. The queue marks only the final member under way at dispatch,
+  so treat every queued PR as a possible train member. After it leaves,
+  keep checking through other waits and the bridge reply, even after the
+  measurement ends. Once a PR has followed, later author pushes stay current
+  until the next landing.
+- A branch has `issue`, `head`, `behind` (observed landings outstanding),
+  `last_push` (nullable) and `reason`. Only `offer` on an enabled document
+  permits an attempt for the last main. Recheck the revision before acting.
+  The other reasons are `off`, `settling`, `turn`, `build`, `test`, `train`,
+  `interval`, `superseded`, `current` and `conflict`. A repeated read or an unrelated
+  revision gives no second attempt for the same PR, head and main.
+- Bridge writes `doc.bridge.follow.<repo>.<pr>` with `issue`, input `head`,
+  `main`, `conflict`, `result` (new head, input if already current, null
+  for conflict) and `last_push` (last successful tool push time, null if
+  none). Keep that time across subsequent checks. Retain the outcome through
+  restart. The command takes repo, issue, PR, expected head, main and offer
+  revision, and returns the outcome and conflict details. Bridge must check
+  ancestry on recovery and deduplicate notifications even if the head moves.
+
+The existing coordinator contract test
+`a_new_head_asks_the_lander_first_only_where_a_merge_may_carry` covers the
+review request after a refused carry and ignores late answers for the old head.

@@ -7,7 +7,7 @@ use hgl_ai_kit::State;
 
 const WHY: &str = "the builder is back";
 
-fn again(id: &str, escalation: &str) -> Message {
+pub(in crate::review::routing) fn again(id: &str, escalation: &str) -> Message {
     let e = json!({
         "env":{"id":id,"kind":"req.coordinator.again","v":1,"time":"20261223T170000Z",
             "sender":"bridge.host-a","about":{"repo":"demo","issue":12},
@@ -252,7 +252,15 @@ async fn a_second_stall_at_the_same_head_is_the_owners_and_a_push_the_controller
 /// It speaks while its turn runs, so only the turn's end gives the head.
 #[tokio::test]
 async fn a_blocked_worker_is_judged_at_the_head_where_its_turn_ends() {
-    for end in ["same", "new", "lost", "both lost", "remade", "task over"] {
+    for end in [
+        "same",
+        "ready",
+        "new",
+        "lost",
+        "both lost",
+        "remade",
+        "task over",
+    ] {
         let (p, _, ctx) = coding().await;
         upgrade(&p, 60);
         let play = async |m: &Message| {
@@ -274,6 +282,12 @@ async fn a_blocked_worker_is_judged_at_the_head_where_its_turn_ends() {
         for _ in 0..2 {
             play(&spoke).await;
             assert_eq!(told(&p).len(), 1, "{end}");
+        }
+        if end == "ready" {
+            let mut m = ready(0, HEAD, None);
+            inject(&p, &mut m);
+            play(&m).await;
+            assert_eq!(told(&p).len(), 1);
         }
         revise(&p, "bridge.host-a", IMPL, |d| {
             d.as_object_mut().unwrap().remove("turn");
@@ -309,6 +323,11 @@ async fn a_blocked_worker_is_judged_at_the_head_where_its_turn_ends() {
         }
         assert_eq!(said.len(), 2, "{end}");
         assert_eq!(said[1].body["trigger"], spoke.place.seq);
+        if matches!(end, "same" | "ready") {
+            p.clock.advance(chrono::Duration::days(1));
+            play(&follow_up_tick(&p, end)).await;
+            assert_eq!(reminders(&p).len(), usize::from(end == "same"), "{end}");
+        }
         let notes = all(&p, "note.escalate");
         if end != "new" {
             is_the_owners(&said[1]);
@@ -848,3 +867,63 @@ async fn a_cut_turn_whose_worker_went_on_sends_nothing() {
 }
 
 crate::integration_items!("tests_contracts_review_routing_one_more.rs");
+
+#[tokio::test]
+async fn an_assignment_held_across_the_reminder_answers_the_stop() {
+    for controller in [true, false] {
+        let (p, _, ctx) = coding().await;
+        play(&ctx, &idle(&p, "stop", |_| ())).await;
+        assert_eq!(told(&p).len(), 1);
+        p.clock.advance(chrono::Duration::hours(1));
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["dispatch_hold"]["holds"] = json!([{"id":1,"covers":{"kind":"fleet"},
+                "reason":"night","by":"operator","at":"20261218T120000Z"}]);
+        })
+        .await;
+        if controller {
+            given(&ctx, &again("ask-1", &last(&p))).await;
+        } else {
+            let mut ask = request("ov-1", 12, assign());
+            ask.body["item"]["repo"] = json!("demo");
+            set_aside(take(&ctx, &ask).await);
+        }
+        let note = assigns(&p).pop().unwrap();
+        let assignment = decisions(&p, "assign").pop().unwrap();
+        assert_eq!(assignment.body["note"]["id"], note.env.id);
+        p.clock.advance(chrono::Duration::hours(23));
+        play(&ctx, &follow_up_tick(&p, "held")).await;
+        assert!(reminders(&p).is_empty());
+
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["dispatch_hold"]["holds"] = json!([]);
+        })
+        .await;
+        let admit = |m: &mut Message| {
+            m.body["id"] = json!("20261220T100000Z-host-a-resumed");
+            m.body["notes"][0]["id"] = json!(note.env.id);
+            m.body["notes"][0]["seq"] = json!(note.place.seq);
+            if m.body["phase"] == "started" {
+                m.body["note"]["seq"] = json!(note.place.seq);
+            } else {
+                m.body["trigger"][0]["seq"] = json!(note.place.seq);
+            }
+        };
+        play(&ctx, &turn(&p, "started", "resume-start", admit)).await;
+        let mut build = event(
+            "builder/evt.builder.progress.v1.examples/ok/build-starts",
+            0,
+        );
+        let about = build.env.about.as_mut().unwrap();
+        about.repo = Some("demo".into());
+        about.issue = Some(12);
+        about.head = Some(HEAD.into());
+        build.body["task"] = json!({"repo":"demo","issue":12});
+        inject(&p, &mut build);
+        play(&ctx, &turn(&p, "ended", "resume-end", admit)).await;
+        assert!(
+            decisions(&p, "escalate")
+                .iter()
+                .all(|m| m.place.seq < assignment.place.seq)
+        );
+    }
+}

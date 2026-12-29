@@ -1095,6 +1095,183 @@ async fn a_move_of_main_alone_needs_no_new_ask_or_review() {
 }
 
 #[tokio::test]
+async fn an_operator_can_repeat_a_cleared_review_after_the_lander_disagrees() {
+    use super::{ask_again, report::seated};
+    use crate::step::{over, refusal, set_aside};
+
+    let (mut p, unit, ctx, answering) = queued(|_| ()).await;
+    let first = asks(&p).pop().unwrap();
+    seated(&p, &first).await;
+    assert!(standing(&ctx).await["routing"]["review"].is_null());
+
+    let take = async |m: &Message| ask_again::take(&lands(), &ctx, m).await;
+    let unrelated = ask_again::step("unrelated-missing-order", |_| ());
+    assert!(refusal(take(&unrelated).await).contains("no review request stands"));
+
+    give(&ctx, &re(&p, stands(43, MAIN, "missing"))).await;
+    assert!(decisions(&p, "escalate").iter().any(|m| {
+        m.body["reason"]
+            .as_str()
+            .is_some_and(|why| why.contains("but the review holds here"))
+    }));
+    let busy = ask_again::step("reviewer-still-busy", |_| ());
+    assert!(refusal(take(&busy).await).contains(&first.env.id));
+    over(&p, &first).await;
+    let mut unjudged = re(&p, stands(44, MAIN, "missing"));
+    unjudged.body["lines"][0]["status"] = json!("missing");
+    give(&ctx, &unjudged).await;
+
+    let wrong = ask_again::step("wrong-head", |b| b["item"]["head"] = json!(NEXT));
+    assert!(refusal(take(&wrong).await).contains(HEAD));
+    let first_decision = decisions(&p, "review").pop().unwrap();
+    p.hub.remove(&first.place);
+    p.hub.remove(&first_decision.place);
+    let ask = ask_again::step("fresh-review", |_| ());
+    for _ in 0..2 {
+        assert!(set_aside(take(&ask).await).is_empty());
+    }
+    let notes = asks(&p);
+    assert_eq!(notes.len(), 1);
+    assert_eq!(on(&notes[0]).1, Some(40));
+    assert_eq!(on(&notes[0]).2.as_deref(), Some(HEAD));
+    assert_eq!(notes[0].env.recipient(), first.env.recipient());
+    assert_eq!(notes[0].body["review"], first.body["review"]);
+    let recorded = decisions(&p, "review").pop().unwrap();
+    assert_eq!(recorded.body["override"], json!({"request":"fresh-review"}));
+    assert_eq!(recorded.body["note"]["id"], notes[0].env.id);
+    assert_eq!(recorded.body["supersedes"], first_decision.env.id);
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_legacy_row_with_a_cleared_review_backfills_the_order() {
+    use super::{ask_again, report::seated};
+    use crate::step::{over, set_aside};
+
+    let (p, _unit, ctx, answering) = queued(|_| ()).await;
+    let first = asks(&p).pop().unwrap();
+    seated(&p, &first).await;
+    over(&p, &first).await;
+    revise(&p, "coordinator", "doc.coordinator.pool", |d| {
+        let routing = d["row"]["routing"].as_object_mut().unwrap();
+        assert!(routing["review"].is_null());
+        assert!(routing.remove("last_review").is_some());
+    })
+    .await;
+    give(&ctx, &re(&p, stands(43, MAIN, "missing"))).await;
+
+    let ask = ask_again::step("fresh-review", |_| ());
+    assert!(set_aside(ask_again::take(&lands(), &ctx, &ask).await).is_empty());
+    let notes = asks(&p);
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[1].body["review"], first.body["review"]);
+    assert_eq!(
+        standing(&ctx).await["routing"]["last_review"]["id"],
+        first.env.about.unwrap().step.unwrap()
+    );
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_late_receipt_stops_recovery_of_a_legacy_controller_repeat() {
+    use super::{
+        ask_again,
+        report::{one_more, quota, reviewer_idle},
+    };
+    use crate::step::{CutNote, over, refusal};
+
+    let (p, unit, ctx, first) = quota::reviewing(false).await;
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &reviewer_idle(&p, "stop-1", &first)).await;
+    over(&p, &first).await;
+    let stall = decisions(&p, "escalate").pop().unwrap();
+    let repeat = one_more::again("controller-repeat", &stall.env.id);
+    assert_eq!(
+        lands().request(&ctx, &repeat).await.state,
+        hgl_ai_kit::State::Accepted
+    );
+    let second = asks(&p).pop().unwrap();
+    assert_ne!(second.env.id, first.env.id);
+    over(&p, &second).await;
+    give(&ctx, &receipt(&second, 41, NEON, "clean")).await;
+    queue(&p, asked(&p).first()).await;
+
+    revise(&p, "coordinator", "doc.coordinator.pool", |d| {
+        let row = &mut d["row"];
+        assert!(row["routing"]["review"].is_null());
+        row["routing"]
+            .as_object_mut()
+            .unwrap()
+            .remove("last_review");
+        // The controller's stall can be retired before an operator needs it.
+        row["one_more"]["stalls"] = json!([]);
+    })
+    .await;
+    give(&ctx, &re(&p, stands(43, MAIN, "missing"))).await;
+
+    let once = HostFile::new("legacy-controller-repeat");
+    once.set("step_tries = 1");
+    let d = Dispatch {
+        notes: Arc::new(CutNote(false)),
+        ..once.start(lands())
+    };
+    let ask = ask_again::step("fresh-review", |_| ());
+    let why = refusal(ask_again::take(&d, &ctx, &ask).await);
+    assert!(why.contains("no outcome after 1 tries"), "{why}");
+    let mut late = receipt(&first, 45, NEON, "clean");
+    late.env.id = "late-original-review".into();
+    give(&ctx, &late).await;
+
+    assert_eq!(asks(&p).len(), 2);
+    assert!(decisions(&p, "park").iter().any(|m| {
+        m.body["reason"]
+            .as_str()
+            .is_some_and(|why| why.contains("has answered the request that it repeats"))
+    }));
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_cut_recovery_refuses_a_reviewer_rebound_before_publication() {
+    use super::{ask_again, report::seated};
+    use crate::step::{CutNote, over, refusal};
+
+    let (p, _unit, ctx, answering) = queued(|_| ()).await;
+    let first = asks(&p).pop().unwrap();
+    seated(&p, &first).await;
+    over(&p, &first).await;
+    give(&ctx, &re(&p, stands(43, MAIN, "missing"))).await;
+
+    let once = HostFile::new("recovered-review");
+    once.set("step_tries = 1");
+    let d = Dispatch {
+        notes: Arc::new(CutNote(false)),
+        ..once.start(lands())
+    };
+    let ask = ask_again::step("fresh-review", |_| ());
+    let why = refusal(ask_again::take(&d, &ctx, &ask).await);
+    assert!(why.contains("no outcome after 1 tries"), "{why}");
+
+    let seat = first.env.recipient().unwrap().key().unwrap();
+    revise(
+        &p,
+        "bridge.host-b",
+        &format!("doc.bridge.seat.{seat}"),
+        |d| {
+            let mut binding = d["bindings"][0].clone();
+            binding["number"] = json!(2);
+            d["bindings"].as_array_mut().unwrap().push(binding);
+        },
+    )
+    .await;
+    let why = refusal(ask_again::take(&lands(), &ctx, &ask).await);
+    assert!(why.contains("in the binding that was asked"), "{why}");
+    assert_eq!(asks(&p).len(), 1);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
 async fn a_missing_review_goes_back_to_review_and_the_answer_asks_again() {
     for refused in [false, true] {
         let (mut p, unit, ctx, _a) = queued(carries).await;

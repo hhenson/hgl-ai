@@ -237,7 +237,20 @@ impl Work {
             }) else {
                 // IdTaken leaves a foreign record. Never stop that build. The record says
                 // the same as the refusal, where that was lost (#6588).
-                let taken = || doc.is_some_and(|d| foreign(&d.value, &job.build, jobs));
+                let taken = || {
+                    doc.is_some_and(|d| {
+                        let owner = d.value["asked"]["request"]["env"]["id"].as_str();
+                        foreign(&d.value, &job.build, jobs)
+                            || (d.value["id"] == job.build
+                                && owner.filter(|owner| *owner != id.as_str()).is_some_and(
+                                    |owner| {
+                                        jobs.get(owner)
+                                            .is_some_and(|other| other.build == job.build)
+                                            && owns(&d.value)
+                                    },
+                                ))
+                    })
+                };
                 if matches!(reply, Some(Told::Late { .. } | Told::Refused { .. }))
                     || reply.is_none() && taken()
                 {
@@ -442,6 +455,7 @@ impl Work {
             return Ok(false);
         }
         let ask = gate.ask;
+        let visit = gate.request_visit();
         // Also those asked for before the ask named this life of the task.
         let sibling = |b: &Value| {
             let request = &b["asked"]["request"];
@@ -449,13 +463,13 @@ impl Work {
                 && b["repo"] == ask.repo
                 && b["head"] == ask.head
                 && request["env"]["about"]["pr"] == ask.pr
-                && plan::of_entry(request, ask, gate.after)
+                && plan::of_entry(request, ask, &visit)
                 && (!stacked || request["body"]["base"] == gate.staged.main)
         };
         let unrecorded = |row: &SentGate| {
             row.pr == ask.pr
                 && row.head == ask.head
-                && plan::is_id_of(&row.request, ask, gate.after, row.life)
+                && plan::is_id_of(&row.request, ask, &visit, row.life)
                 && (!stacked || row.base == gate.staged.main)
         };
         let reason = format!("ended: the gate failed on {platform}");

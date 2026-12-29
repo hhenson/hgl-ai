@@ -601,8 +601,9 @@ The debugger's `roles run-build` keeps its usual host slot with or without
 `--tests`. It needs no TEST slot. No iterate build can supply a gate.
 
 A build gets its checkout and its place on the host together, so a waiting build holds
-neither. The next free place goes to the first waiting build whose checkout is free: a
-gate before any ordinary build, then arrival order within each class.
+neither. Among builds that can start, gates go before ordinary builds. Each free place
+goes to the gate whose repository has the fewest gates running on this host.
+Ties and ordinary builds follow arrival order.
 A gate whose checkout is in use changes the order of no other build.
 Within a step pool gates also pass ordinary requests, even after their
 backfill window expires.
@@ -748,6 +749,51 @@ repository. Only a command that uses the network gets all of it. Any other gets 
 that configuration (`http.<url>.extraHeader`): a credential helper or a key
 file that needs the home does not work. A step gets
 `GIT_CONFIG_GLOBAL=/dev/null` unless its recipe sets another.
+
+### Repository-built resources
+
+A native builder can keep a directory produced by the repository for its tests.
+For example, a root recipe can declare
+
+```toml
+[[resource]]
+name = "support_lib"
+mode = "plain"
+platforms = ["linux", "macos"]
+paths = ["lib/**", "scripts/build-support.sh"]
+run = "sh scripts/build-support.sh plain"
+output = "out/support"
+```
+
+During packing, the producer runs from the recipe directory under the step
+sandbox with the default memory and time limits. Only the tracked files
+matched by the checkout-relative globs are copied to its read-only source
+tree. Include the producer scripts and any generated sources there. The
+producer has private scratch and a fresh `HGL_AI_BUILD_DIR`. Write the
+directory named by `output` beneath it. Links and special files are refused.
+The producer reads the same SDK directories as a build step, including
+verified SDK installations and their dependencies. The builder sets
+`HGL_SDK_<NAME>` before expanding recipe variables. The producer has no
+access to earlier build outputs or the resource store.
+
+The input key covers the resource declaration, repository and recipe
+directory, selected file names, contents and executable bits, recipe
+environment, host, platform, architecture, toolchain, SDK prefixes,
+read grants and the verified commit for each installed SDK tag. Builds
+with the same key wait for one producer. The builder checks the SHA-256 of every
+copy. The private store under `resource-store` keeps up to
+`step_artifacts_mib` of tar data in all, dropping the least recently used
+idle entries first. Zero removes the limit. Each build publishes its own
+copy under `artifacts/@resource/NAME/MODE.tar` with its other artifacts.
+If busy entries prevent eviction, the build still uses its verified copy
+and the store skips saving a new entry.
+
+The build reports the key and `made`, `taken` or `missing` in `resources`.
+A failed producer or an executor without a local sandbox leaves the
+resource missing. A test can ask for `resource:support_lib/plain` in
+`needs`. The tester verifies the digest, grants read-only access and
+sets `HGL_AI_RESOURCE_SUPPORT_LIB` on success. Keep project-specific
+environment mappings and the fallback for a missing library in the tests.
 
 ## The Rust of a checkout
 

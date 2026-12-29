@@ -20,18 +20,56 @@ pub fn attach(
     checkout: Option<&str>,
     redacted_tail: impl FnMut(&str) -> Option<Vec<u8>>,
 ) {
+    attach_with_priority(body, checkout, tail_reader(redacted_tail));
+}
+
+/// Already redacted excerpt material for one failed step.
+pub struct StepExcerpt {
+    pub priority: Vec<String>,
+    pub tail: Vec<u8>,
+}
+
+/// Read priority blocks and a tail on demand. Priority blocks precede summary
+/// diagnostics and the ordinary tail in the same text and wire budget.
+pub fn attach_with_priority(
+    body: &mut Value,
+    checkout: Option<&str>,
+    read: impl FnMut(&str) -> Option<StepExcerpt>,
+) {
     let limit = std::env::var("HGL_AI_FAILURE_LOG_BYTES")
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(DEFAULT_TEXT_BYTES);
-    attach_bounded(body, checkout, limit, redacted_tail);
+    attach_priority_bounded(body, checkout, limit, read);
 }
 
+#[cfg(test)]
 fn attach_bounded(
     body: &mut Value,
     checkout: Option<&str>,
     limit: usize,
-    mut redacted_tail: impl FnMut(&str) -> Option<Vec<u8>>,
+    redacted_tail: impl FnMut(&str) -> Option<Vec<u8>>,
+) {
+    attach_priority_bounded(body, checkout, limit, tail_reader(redacted_tail));
+}
+
+fn tail_reader(
+    mut read: impl FnMut(&str) -> Option<Vec<u8>>,
+) -> impl FnMut(&str) -> Option<StepExcerpt> {
+    move |step| {
+        let tail = read(step).filter(|tail| !tail.is_empty())?;
+        Some(StepExcerpt {
+            priority: Vec::new(),
+            tail,
+        })
+    }
+}
+
+fn attach_priority_bounded(
+    body: &mut Value,
+    checkout: Option<&str>,
+    limit: usize,
+    mut read: impl FnMut(&str) -> Option<StepExcerpt>,
 ) {
     if body["status"] != "fail" || limit == 0 {
         return;
@@ -57,11 +95,21 @@ fn attach_bounded(
         .filter(|step| step["status"] == "fail")
         .filter_map(|step| step["name"].as_str())
         .filter_map(|step| {
-            let tail = redacted_tail(step).filter(|tail| !tail.is_empty())?;
-            let tail = String::from_utf8(tail)
-                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
             let row = json!({"step": step, "text": ""});
             let overhead = serde_json::to_vec(&row).expect("row is JSON").len();
+            if room <= overhead {
+                return None;
+            }
+            let StepExcerpt { priority, tail } = read(step)?;
+            let tail = String::from_utf8(tail)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            let mut priority = priority;
+            for block in &mut priority {
+                if block.ends_with('\n') {
+                    block.pop();
+                }
+            }
+            priority.retain(|block| !block.is_empty());
             let messages: Vec<_> = diagnostics
                 .into_iter()
                 .flat_map(|rows| rows.as_array().into_iter().flatten())
@@ -70,18 +118,24 @@ fn attach_bounded(
                 .filter(|message| !message.is_empty())
                 .map(|message| diagnostic(message, checkout.as_ref()))
                 .collect();
-            let tail_minimum = wire_bytes(tail.chars().next_back()?);
             let minimum = messages
                 .iter()
                 .filter_map(|message| message.chars().next())
                 .map(|c| wire_bytes(c) + 2) // diagnostic newline
-                .fold(tail_minimum, usize::min);
-            Some((step, tail, overhead, minimum, messages))
+                .chain(
+                    priority
+                        .iter()
+                        .filter_map(|block| block.chars().next())
+                        .map(wire_bytes),
+                )
+                .chain(tail.chars().next_back().map(wire_bytes))
+                .min()?;
+            Some((step, tail, overhead, minimum, priority, messages))
         })
         .collect();
     let count = logs.len();
     let mut excerpts = Vec::new();
-    for (index, (step, tail, overhead, minimum, messages)) in logs.iter().enumerate() {
+    for (index, (step, tail, overhead, minimum, priority, messages)) in logs.iter().enumerate() {
         let remaining = count - index;
         let overhead = overhead + usize::from(!excerpts.is_empty());
         let minimum = overhead + minimum;
@@ -92,7 +146,7 @@ fn attach_bounded(
 
         // Reserve the cheapest eligible text for later rows that fit.
         let mut reserved = 0;
-        for (_, _, later_overhead, later_minimum, _) in &logs[index + 1..] {
+        for (_, _, later_overhead, later_minimum, _, _) in &logs[index + 1..] {
             let cost = later_overhead + later_minimum + 1; // comma between rows
             if cost <= room - minimum - reserved {
                 reserved += cost;
@@ -104,6 +158,23 @@ fn attach_bounded(
             wire: wire_share - overhead,
         };
         let mut text = String::new();
+        for block in priority {
+            let end: usize = block
+                .chars()
+                .take_while(|&c| budget.take(c))
+                .map(char::len_utf8)
+                .sum();
+            if end == 0 {
+                continue;
+            }
+            text.push_str(&block[..end]);
+            if !budget.take('\n') {
+                // The prefix can end the excerpt without a separator.
+                budget.bytes = 0;
+                break;
+            }
+            text.push('\n');
+        }
         for message in messages {
             if budget.bytes < 2 || budget.wire < 3 {
                 break;
@@ -209,7 +280,8 @@ static QUOTED_TEXT: LazyLock<Regex> =
 static FILE_FIELD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"\bfile=([^\s"'\x60\x1b]+)"#).expect("file path field"));
 
-fn formatter_path(line: &str) -> Option<(&str, &str)> {
+/// Parse a rustfmt diff header into its path and line number.
+pub fn formatter_path(line: &str) -> Option<(&str, &str)> {
     let (path, location) = line
         .strip_prefix("Diff in ")?
         .trim_end()
@@ -560,6 +632,72 @@ mod tests {
             repository_line(&format!("Diff in {checkout}/../lib.rs:17:\n"), &checkout).as_deref(),
             Some("[redacted]\n"),
         );
+    }
+
+    #[test]
+    fn producer_priority_uses_the_actual_body_budget() {
+        let fixture = json!({
+            "status": "fail",
+            "steps": [{"name": "format", "status": "fail"}],
+            "padding": "",
+        });
+        let body_limit = MAX_MESSAGE_BYTES - ENVELOPE_BYTES;
+        let base = serde_json::to_vec(&fixture).unwrap().len();
+        let mut body = fixture.clone();
+        body["padding"] = "x".repeat(body_limit - base - 100).into();
+        let calls = std::cell::Cell::new(0);
+        let mut read = |_: &str| {
+            calls.set(calls.get() + 1);
+            Some(StepExcerpt {
+                priority: vec![format!("Diff in src/lib.rs:17:\n{}", "\"".repeat(200))],
+                tail: b"ordinary tail".to_vec(),
+            })
+        };
+        attach_priority_bounded(&mut body, None, 80, &mut read);
+        let excerpt = body["failure_logs"][0]["text"].as_str().unwrap();
+        assert!(excerpt.starts_with("Diff in src/lib.rs:17:\n\""));
+        assert!(excerpt.len() <= 80);
+        assert!(serde_json::to_vec(&body).unwrap().len() <= body_limit);
+
+        assert_eq!(calls.replace(0), 1);
+
+        let mut full = fixture.clone();
+        full["padding"] = "x".repeat(body_limit - base).into();
+        attach_priority_bounded(&mut full, None, 80, &mut read);
+        assert!(full.get("failure_logs").is_none());
+        assert_eq!(calls.get(), 0);
+
+        let mut disabled = fixture;
+        attach_priority_bounded(&mut disabled, None, 0, read);
+        assert!(disabled.get("failure_logs").is_none());
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn clips_priority_when_only_the_prefix_fits() {
+        let mut fixture = json!({
+            "status": "fail",
+            "steps": [{"name": "format", "status": "fail"}],
+            "padding": "",
+        });
+        let body_limit = MAX_MESSAGE_BYTES - ENVELOPE_BYTES;
+        let base = serde_json::to_vec(&fixture).unwrap().len();
+        let row = json!({"step": "format", "text": ""});
+        let overhead = serde_json::to_vec(&row).unwrap().len();
+        let field = r#","failure_logs":[]"#.len();
+        fixture["padding"] = "x".repeat(body_limit - base - field - overhead - 2).into();
+
+        for tail in [b"tail".as_slice(), b"".as_slice()] {
+            let mut body = fixture.clone();
+            attach_priority_bounded(&mut body, None, DEFAULT_TEXT_BYTES, |_| {
+                Some(StepExcerpt {
+                    priority: vec!["Diff in src/lib.rs:17:".into()],
+                    tail: tail.to_vec(),
+                })
+            });
+            assert_eq!(body["failure_logs"][0]["text"], "Di");
+            assert_eq!(serde_json::to_vec(&body).unwrap().len(), body_limit);
+        }
     }
 
     #[test]

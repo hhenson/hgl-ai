@@ -9,6 +9,7 @@ use chrono::{NaiveTime, Timelike};
 use hgl_ai_kit::clock::Time;
 use hgl_ai_kit::settings::{HubSettings, expand, load_from};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -85,10 +86,14 @@ pub struct Figures {
     pub ask_seconds: u32,
     /// How many asks have a gate under way at once. 1: only the first in line.
     pub gates_ahead: u32,
-    /// How many changes a gate of a repository-only project may cover. 0: no new gate.
+    /// Maximum changes in a shared train. Zero pauses admission and drains shared trains.
     pub batch: u32,
     /// Maximum number of repository trains with a gate in flight.
     pub trains: u32,
+    /// A root recipe edit can wait behind this many other ready changes.
+    pub recipe_min_others: u32,
+    /// How many trains may land ahead of that edit.
+    pub recipe_max_trains: u32,
     /// How long a landed train gives its remaining members to qualify on the new main.
     pub train_recheck_seconds: u32,
     /// How many extra builds a red train may cost on one `main`. What does not fit is not sent,
@@ -171,6 +176,8 @@ impl Default for Figures {
             gates_ahead: 6,
             batch: 16,
             trains: 4,
+            recipe_min_others: 4,
+            recipe_max_trains: 2,
             train_recheck_seconds: 180,
             red_builds: 24,
             stack_ahead: 0,
@@ -346,7 +353,7 @@ impl Figures {
             "lease_seconds {}, lease_refreshes {}, lease_retries {}, retry_seconds {}, \
              refusal_retry_seconds {}, \
              recheck_seconds {}, ask_seconds {}, gates_ahead {}, batch {}, trains {}, red_builds {}, \
-             train_recheck_seconds {}, stack_ahead {}, \
+             recipe_min_others {}, recipe_max_trains {}, train_recheck_seconds {}, stack_ahead {}, \
              risk_seconds {}, \
              git_seconds {}, override_wait_seconds {}, override_judge_seconds {}, \
              override_late_seconds {}, override_merge_tries {}, page_bytes {}, \
@@ -368,6 +375,8 @@ impl Figures {
             self.batch,
             self.trains,
             self.red_builds,
+            self.recipe_min_others,
+            self.recipe_max_trains,
             self.train_recheck_seconds,
             self.stack_ahead,
             self.risk_seconds,
@@ -510,10 +519,20 @@ impl Default for Gate {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecipeWait {
+    pub min_others: Option<u32>,
+    pub max_trains: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-    /// Explicit opt-in. Only repositories with the sole target `repository`.
+    #[serde(default)]
+    pub recipe_wait: BTreeMap<String, RecipeWait>,
+    /// Opt-in for shared repository trains (sole `repository` target) or unit trains.
+    /// Unit trains also require the coordinated Forge receiver setting.
     #[serde(default)]
     pub train_repositories: std::collections::BTreeSet<String>,
     #[serde(default)]
@@ -551,6 +570,13 @@ impl Settings {
         settings.figures.check()?;
         ensure!(
             settings
+                .recipe_wait
+                .keys()
+                .all(|r| hgl_ai_kit::hub::is_repo(r)),
+            "invalid name in recipe_wait"
+        );
+        ensure!(
+            settings
                 .train_repositories
                 .iter()
                 .all(|r| hgl_ai_kit::hub::is_repo(r)),
@@ -581,6 +607,17 @@ impl Settings {
     /// As the forge's evidence writes it.
     pub fn full(&self, repo: &str) -> String {
         self.full_name.replace("{repo}", repo).to_ascii_lowercase()
+    }
+
+    pub(crate) fn recipe_limits(&self, repo: &str) -> (usize, u32) {
+        let local = self.recipe_wait.get(repo);
+        let others = local
+            .and_then(|r| r.min_others)
+            .unwrap_or(self.figures.recipe_min_others);
+        let trains = local
+            .and_then(|r| r.max_trains)
+            .unwrap_or(self.figures.recipe_max_trains);
+        (others as usize, trains)
     }
 }
 
@@ -618,11 +655,12 @@ impl Live {
         let settings = self.current();
         let labels = settings.hold_labels.join(", ");
         let line = format!(
-            "{}, {}, gate.stop_on_failure {}, train_repositories {:?}, hold_labels [{labels}]",
+            "{}, {}, gate.stop_on_failure {}, train_repositories {:?}, recipe_wait {:?}, hold_labels [{labels}]",
             settings.figures.line(),
             settings.wide.line(),
             settings.gate.stop_on_failure,
-            settings.train_repositories
+            settings.train_repositories,
+            settings.recipe_wait
         );
         (line, self.state.lock().expect("settings").1.clone())
     }
@@ -635,6 +673,29 @@ mod tests {
     const FILE: &str = "[lander]\nlanding='landing.toml'\nfull_name='Acme/{repo}'\n\
         hub={url='nats://hub',credential='seed'}\n\
         forge={url='https://forge/{repo}.git'}\nmirror={url='https://second/{repo}.git'}\n";
+
+    #[test]
+    fn recipe_limits_are_live_with_independent_repository_overrides() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), FILE)?;
+        let live = Live::open(file.path())?;
+        assert_eq!(live.current().recipe_limits("demo"), (4, 2));
+        std::fs::write(
+            file.path(),
+            format!(
+                "{FILE}[lander.figures]\nrecipe_min_others=6\nrecipe_max_trains=3\n[lander.recipe_wait.demo]\nmax_trains=0\n"
+            ),
+        )?;
+        assert_eq!(live.current().recipe_limits("demo"), (6, 0));
+        assert_eq!(live.current().recipe_limits("other"), (6, 3));
+        std::fs::write(
+            file.path(),
+            format!("{FILE}[lander.recipe_wait.demo]\nmin_others=-1\n"),
+        )?;
+        assert_eq!(live.current().recipe_limits("demo"), (6, 0));
+        assert!(live.shown().1.is_some());
+        Ok(())
+    }
 
     #[test]
     fn a_change_is_live_and_a_bad_value_keeps_the_last_good_one() -> Result<()> {

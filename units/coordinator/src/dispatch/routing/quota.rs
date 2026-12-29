@@ -30,12 +30,14 @@ pub(in crate::dispatch) struct Unread {
 /// The implementor's turn that ran out or failed, with what it was asked.
 #[derive(Clone, Serialize, Deserialize)]
 pub(in crate::dispatch) struct Spent {
-    pub(super) request: Resent,
+    pub(in crate::dispatch) request: Resent,
     /// The notes that the turn took in. They are over.
     pub(super) notes: Vec<String>,
     /// The last event that tried an account.
     #[serde(default)]
-    pub(super) tried: u64,
+    pub(in crate::dispatch) tried: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::dispatch) tried_in: Option<Origin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::dispatch) short: Option<Short>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -268,7 +270,7 @@ fn retry_preserves_only_the_attachment_of_the_request_it_repeats() {
 
 /// Whether this turn is a round end that runs alone (#5096). It takes up no
 /// request. An operator's `ready` has no note either, but sends the work on.
-fn round_end_alone(turn: &Value) -> bool {
+pub(super) fn round_end_alone(turn: &Value) -> bool {
     no_note(turn) && turn["override"].is_null()
 }
 
@@ -306,7 +308,9 @@ impl Row {
     /// that left it, and is in hand. Its review is next, and not the older one.
     fn ready_since(&self, request: &Resent) -> bool {
         self.review.newest_ready().is_some_and(|(at, head)| {
-            at.seq > request.at && request.head.as_deref() != Some(head) && self.in_hand(Some(head))
+            at.newer(&request.place())
+                && request.head.as_deref() != Some(head)
+                && self.in_hand(Some(head))
         })
     }
 
@@ -342,9 +346,10 @@ impl Handling<'_> {
         if b["phase"] == "started" {
             // Its session goes on by itself, but not by a round end alone. An
             // operator's `ready` takes up no send-back either.
+            let at = At::read(hub, m).await?;
             let over = |s: &Spent| {
                 let stays = round_end_alone(b) || (s.request.refused && no_note(b));
-                s.request.at < m.place.seq && !stays
+                at.newer(&s.request.place()) && !stays
             };
             if author && row.spent.as_deref().is_some_and(over) {
                 row.spent = None;
@@ -359,7 +364,8 @@ impl Handling<'_> {
             self.keep_review(hub, row, m, &worker).await?;
         } else if author && !row.parked_commit(&b["id"]) {
             // The next turn's prompt has a refusal of this one's commit.
-            self.keep_request(hub, row, m, None).await?;
+            let at = At::read(hub, m).await?;
+            self.keep_request(hub, row, m, at, None).await?;
         }
         Ok(())
     }
@@ -392,6 +398,7 @@ impl Handling<'_> {
         hub: &dyn Hub,
         row: &mut Row,
         m: &Message,
+        at: At,
         again: Option<usize>,
     ) -> Result<bool> {
         // One that is out is the last note.
@@ -429,7 +436,8 @@ impl Handling<'_> {
             .as_ref()
             .is_some_and(|note| notes.contains(&note.env.id));
         let mut request = Resent {
-            at: m.place.seq,
+            at: at.seq,
+            at_in: at.origin,
             kind: "note.assign".into(),
             body: Value::Null,
             pr: None,
@@ -455,9 +463,11 @@ impl Handling<'_> {
                 }
             }
         }
-        let kept = row.spent.as_ref().map(|s| s.request.at);
-        // Its decision is out: this is a replay.
-        if kept == Some(request.at) || hub.fetch(&request.id(&row.task)).await?.is_some() {
+        let kept = row.spent.as_ref().map(|s| s.request.place());
+        // A replay must not replace a later request or repeat a decision.
+        if kept.is_some_and(|old| !at.newer(&old))
+            || request.decided(hub, &row.task, &notes).await?
+        {
             return Ok(true);
         }
         // Roles compares the whole body with the one that it kept a Ready for.
@@ -472,6 +482,7 @@ impl Handling<'_> {
             request,
             notes,
             tried: 0,
+            tried_in: None,
             short: None,
             pause: None,
         }));
@@ -506,9 +517,13 @@ impl Handling<'_> {
             // answered.
             return Ok(());
         }
-        let Some(mut spent) = j.row.spent.clone().filter(|s| s.tried != trigger) else {
+        let Some(mut spent) = j.row.spent.clone() else {
             return Ok(());
         };
+        let from = self.place_of(hub, trigger).await?;
+        if At::of(spent.tried, spent.tried_in).is(&from) {
+            return Ok(());
+        }
         if j.row.overtaken(&spent.request) {
             j.row.spent = None;
             *rev = j.save(hub, Some(*rev)).await?;
@@ -600,6 +615,7 @@ impl Handling<'_> {
         };
         let first = spent.tried == 0;
         spent.tried = trigger;
+        spent.tried_in = from.origin;
         // Also for a pick: the bridge can refuse its bind.
         let mut stopped = rules.spent(&usage, &signed_out, now);
         stopped.extend(own);
@@ -608,7 +624,6 @@ impl Handling<'_> {
             Ok(_) if !j.fresh() => self.fail_over_anew(hub, j, rev, trigger).await,
             Ok(pick) => {
                 j.reserve(&worker, &pick.binding)?;
-                let from = self.place_of(hub, trigger).await?;
                 j.row.pending = Some(Step {
                     trigger,
                     trigger_in: from.origin,

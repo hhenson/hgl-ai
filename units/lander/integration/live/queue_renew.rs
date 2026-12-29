@@ -12,7 +12,7 @@ use hgl_ai_lander::journal::{Record, UnreadDrop};
 use serde::Deserialize;
 use std::pin::Pin;
 
-mod owed;
+pub(super) mod owed;
 
 const COPY: &str = "doc.lander.renewal.demo.renew-1";
 const PLAN: &str = "doc.lander.renewal.demo.renew-1.plan";

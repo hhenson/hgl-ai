@@ -1979,6 +1979,8 @@ mod late_state;
 mod question;
 #[path = "contracts/reads.rs"]
 mod reads;
+#[path = "contracts/refill.rs"]
+mod refill;
 #[path = "contracts/remade.rs"]
 mod remade;
 #[path = "contracts/review.rs"]

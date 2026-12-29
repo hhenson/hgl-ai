@@ -26,10 +26,12 @@ static FILES: LazyLock<Value> = LazyLock::new(|| {
         "coordinator" / "doc.coordinator.work.v1",
         "common" / "override-record.v1",
         "lander" / "evt.lander.landed.v1",
+        "roles" / "evt.roles.ready.v1",
         "roles" / "evt.roles.receipt.v2",
         "roles" / "evt.roles.signoff.v2",
         "roles" / "evt.roles.blocked.v1",
         "roles" / "evt.roles.asked.v1",
+        "roles" / "evt.roles.refilled.v1",
         "bridge" / "seat-ref.v1",
         "bridge" / "seat-parts.v1",
         "bridge" / "evt.bridge.seat.v1",
@@ -226,5 +228,38 @@ fn same(a: &Value, b: &Value) -> bool {
             x.len() == y.len() && x.iter().all(|(k, a)| y.get(k).is_some_and(|b| same(a, b)))
         }
         _ => a == b,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::accepts_at;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn landed_schema_can_validate_ready_rule_rows() {
+        let accepts_rule = |rule: &Value| {
+            accepts_at(
+                "evt.lander.landed.v1",
+                "../roles/evt.roles.ready.v1.schema.json#/properties/rule",
+                rule,
+            )
+        };
+        let mut rule = json!({"id": "normal", "rev": 0, "needs": ["tested-alone"]});
+        assert!(accepts_rule(&rule));
+        rule["needs"] = json!([]);
+        assert!(accepts_rule(&rule));
+
+        for (field, value) in [
+            ("id", json!("")),
+            ("rev", json!(-1)),
+            ("needs", json!(["Invalid proof"])),
+        ] {
+            let mut invalid = rule.clone();
+            invalid[field] = value;
+            assert!(!accepts_rule(&invalid), "accepted invalid {field}");
+        }
+        rule.as_object_mut().unwrap().remove("needs");
+        assert!(!accepts_rule(&rule));
     }
 }

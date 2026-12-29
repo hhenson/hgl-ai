@@ -15,11 +15,20 @@ pub(super) fn reply(msg: &Message) -> bool {
     )
 }
 
-/// Put `d` into `queue` at its place in the stream: a note given again, as
-/// after a restart, can come after later ones.
+// Only the bridge's saved main conflict goes ahead of fresh work. Keep
+// stream order within both groups even on out-of-order redelivery.
+fn order(d: &Delivery) -> (bool, u64) {
+    let conflict = d.message.as_ref().is_ok_and(|m| {
+        m.env.kind == "note.sendback"
+            && m.env.sender.starts_with("bridge.")
+            && m.body["conflict"]["base"].is_string()
+    });
+    (!conflict, d.place().seq)
+}
+
 pub(super) fn queue(queue: &mut VecDeque<Delivery>, d: Delivery) {
-    let seq = d.place().seq;
-    let after = queue.iter().rposition(|p| p.place().seq < seq);
+    let key = order(&d);
+    let after = queue.iter().rposition(|p| order(p) < key);
     queue.insert(after.map_or(0, |i| i + 1), d);
 }
 
@@ -96,6 +105,22 @@ mod tests {
         let mut d = Delivery::detached(Message { env, body, place });
         d.delivered = delivered;
         d
+    }
+
+    #[test]
+    fn saved_conflicts_precede_fresh_work_even_on_redelivery() {
+        let mut notes = VecDeque::new();
+        for seq in [4, 3, 2, 1] {
+            let mut d = delivery("note.sendback", seq, 2);
+            let msg = d.message.as_mut().unwrap();
+            msg.body["conflict"] = json!({"base":"b".repeat(40)});
+            if seq % 2 == 0 {
+                msg.env.sender = "bridge.host-a".into();
+            }
+            queue(&mut notes, d);
+        }
+        let places: Vec<_> = notes.iter().map(|d| d.place().seq).collect();
+        assert_eq!(places, [2, 4, 1, 3]);
     }
 
     #[test]

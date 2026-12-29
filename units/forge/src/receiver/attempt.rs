@@ -1,11 +1,12 @@
 //! What the lander and the receiver say to each other (#2962):
-//! `landing-attempt.v1`, v2 and v4, `receiver-question.v1`, `receiver-answer.v1` and
-//! `receiver-refusal.v1`. A field that is not known here is ignored, so what the
+//! `landing-attempt.v1`, v2, v4, v6 and v7, `receiver-question.v1`, `receiver-answer.v1` and
+//! `receiver-refusal.v1` and v2. A field that is not known here is ignored, so what the
 //! receiver must enforce comes with a new version.
 use super::hub::{Bound, Passed};
 use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::Value;
+use std::sync::LazyLock;
 
 /// The first line of every mark, before the attempt.
 const TITLE: &str = "lander mark";
@@ -67,14 +68,15 @@ fn nonce(text: &str) -> bool {
 }
 
 /// Extract the nonce before dispatching on version, even on a refusal.
-pub(super) fn stated(message: &str, named: impl FnOnce(&str)) -> Result<Value> {
+pub(super) fn stated(message: &str, named: impl FnOnce(&str, bool)) -> Result<Value> {
     let body = message
         .strip_prefix(TITLE)
         .and_then(|t| t.strip_prefix("\n\n"))
         .context("the mark states no attempt")?;
+    super::unique::check(body.as_bytes()).context("the mark states no valid attempt")?;
     let stated: Value = serde_json::from_str(body).context("the mark states no valid attempt")?;
     if let Some(text) = stated["nonce"].as_str().filter(|n| nonce(n)) {
-        named(text);
+        named(text, matches!(stated["v"].as_u64(), Some(6 | 7)));
     }
     Ok(stated)
 }
@@ -82,7 +84,7 @@ pub(super) fn stated(message: &str, named: impl FnOnce(&str)) -> Result<Value> {
 impl Attempt {
     /// Read a v1 attempt (single PR or fence).
     pub fn read(message: &str, named: impl FnOnce(&str)) -> Result<Self> {
-        Self::from_body(stated(message, named)?)
+        Self::from_body(stated(message, |nonce, _| named(nonce))?)
     }
 
     pub(super) fn from_body(stated: Value) -> Result<Self> {
@@ -176,7 +178,29 @@ pub struct Source {
     pub pr: u64,
     pub head: String,
     pub visit: String,
+    #[serde(
+        default,
+        deserialize_with = "read_moved",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub moved: Option<String>,
     pub facts: String,
+}
+
+fn read_moved<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    static UTC_SECOND: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z$",
+        )
+        .expect("valid receiver-answer.v1 timestamp pattern")
+    });
+    let moved = String::deserialize(deserializer)?;
+    if !UTC_SECOND.is_match(&moved) {
+        return Err(de::Error::custom(
+            "expected UTC to the second for source.moved",
+        ));
+    }
+    Ok(Some(moved))
 }
 
 /// Why a push that states an attempt was refused.

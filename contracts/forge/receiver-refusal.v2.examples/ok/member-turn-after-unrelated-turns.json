@@ -1,0 +1,10 @@
+{
+  "nonce": "scoped-units",
+  "reason": "the hub changed: evt.bridge.turn at 4200, after 4110",
+  "hub": {
+    "stream": "EVT",
+    "subject": "evt.bridge.turn",
+    "after": 4110,
+    "found": 4200
+  }
+}

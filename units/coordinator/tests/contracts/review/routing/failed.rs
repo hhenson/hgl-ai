@@ -16,6 +16,39 @@ fn crashed(p: &Player, id: &str) -> Message {
 }
 
 #[tokio::test]
+async fn a_new_evt_continues_the_count_until_a_clean_turn() {
+    use super::super::landing::restored::{remake, unmark};
+    for (seq, legacy) in [(20, false), (60, false), (20, true)] {
+        let (p, _, ctx) = coding().await;
+        upgrade(&p, 58);
+        let first = crashed(&p, "first");
+        assert_eq!(first.place.seq, 60);
+        play(&ctx, &first).await;
+        let original = decisions(&p, "assign").remove(0);
+        if legacy {
+            unmark(&ctx).await;
+        }
+        remake(&p);
+        upgrade(&p, seq - 3);
+        let stale = crashed(&p, "stale");
+        let second = crashed(&p, "second");
+        assert_eq!(second.place.seq, seq);
+        stopped(&p, &ctx, &second, "evt.coordinator.decision", 0).await;
+        for event in [&second, &second, &stale] {
+            play(&ctx, event).await;
+        }
+        let steps = decisions(&p, "assign");
+        assert_eq!(steps.len(), 1);
+        assert_ne!(steps[0].env.id, original.env.id);
+        assert!(reason(&steps[0]).contains("try 2"));
+        assert_eq!(notes(&p).len(), 2);
+        play(&ctx, &turn(&p, "ended", "clean", |_| ())).await;
+        play(&ctx, &crashed(&p, "next")).await;
+        assert!(reason(&decisions(&p, "assign")[1]).contains("try 1"));
+    }
+}
+
+#[tokio::test]
 async fn a_crash_gives_one_new_note_and_the_try_after_the_last_one_escalation() {
     let (mut p, unit, ctx) = coding().await;
     let mut ends = Vec::new();

@@ -406,10 +406,14 @@ impl Standing {
             (true, false) => ("not_ready", format!("missing: {missing}")),
             (true, true) => ("ready", "all hold; land singly".into()),
         };
-        // Its name alone hides why the ask waits.
-        let said = match &rows[0] {
-            first if first.status == Status::Holds => said,
-            first => format!("{said} ({})", first.record),
+        // Include the result of the review check in the summary once the
+        // pull request is known and the review has actually been judged.
+        let said = match (&rows[0], self.rows.get(&2)) {
+            (first, _) if first.status != Status::Holds => format!("{said} ({})", first.record),
+            (_, Some(review)) if review.status != Status::Holds => {
+                format!("{said} ({})", review.record)
+            }
+            _ => said,
         };
         let lines: Vec<_> = rows
             .iter()

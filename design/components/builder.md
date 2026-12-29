@@ -55,9 +55,9 @@ implementor asks for one.
 8. **Not run is not a failure.** A missing tool, a full disk or a host that is away gives
    "not run" with its reason, published as an event. The controller and the watcher pick
    it up; it is not sent to the author. (O1, O2)
-9. **The changed paths choose the steps.** A change to documents does not run the test
-   suite. An integration step runs only for a change to the paths it names (see the
-   [non-functional requirements](../4-non-functional.md)). (O1)
+9. **The changed paths select gate steps only.** In hgl-ai, integration runs nightly,
+   for a release and on request (hgl-ai#1942, hgl-ai#5807). See the
+   [non-functional requirements](../4-non-functional.md). (O1)
 10. **A build stays inside limits and cleans up.** Memory and time are capped. Build output
     is removed when the job is done, so disks do not fill. (O2)
 11. **Debugging on request.** When a summary is not enough, the implementor asks for a debug

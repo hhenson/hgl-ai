@@ -32,10 +32,13 @@ use std::{
 
 mod closing;
 pub mod expected;
+mod follow;
+pub use follow::{Follow, watch_follow};
 mod held;
 mod helper;
 mod landing;
 mod reading;
+mod refill;
 mod routing;
 mod seat_failures;
 mod seats;
@@ -45,10 +48,28 @@ use closing::Lands;
 pub(crate) use held::Questions;
 pub use reading::Kept;
 pub(crate) use reading::{Reading, Text};
+pub use refill::Refiller;
 pub use triage::watch_retries;
 
 pub(crate) const KEY: &str = "doc.coordinator.pool";
 pub(crate) const RULES: &str = "doc.rules.rules";
+
+fn token(part: &str) -> Result<String> {
+    hgl_ai_kit::key_token(part).map_err(anyhow::Error::msg)
+}
+
+async fn save(hub: &dyn Hub, key: &str, old: Option<&Doc>, value: Value) -> Result<()> {
+    match old {
+        Some(d) if d.value == value => (),
+        Some(d) => {
+            hub.doc_update(key, value, d.revision).await?;
+        }
+        None => {
+            hub.doc_create(key, value).await?;
+        }
+    }
+    Ok(())
+}
 
 /// Publish saved transitions under their original IDs, then commit the cleared outbox.
 async fn publish_pending(
@@ -103,6 +124,8 @@ pub struct Settings {
     pub bind_seconds: u32,
     /// Read by [`crate::Live`], which judges each value alone.
     pub tuning: Option<toml::Value>,
+    #[serde(default)]
+    pub follow: BTreeMap<String, Follow>,
 }
 
 #[async_trait]
@@ -520,6 +543,24 @@ impl Row {
             }
             for report in &mut self.reports {
                 report.date(hub, saved).await?;
+            }
+            // A legacy sequence can predate this EVT even when its creation
+            // time is lost. GONE adds no mark to a saved request's IDs.
+            let mut retries = Vec::new();
+            for last in self.failures.values_mut() {
+                retries.push((last.at, &mut last.at_in));
+            }
+            if let Some(last) = &mut self.refused_commit {
+                retries.push((last.at, &mut last.at_in));
+            }
+            if let Some(spent) = &mut self.spent {
+                retries.push((spent.request.at, &mut spent.request.at_in));
+                retries.push((spent.tried, &mut spent.tried_in));
+            }
+            for (seq, origin) in retries {
+                if seq != 0 && origin.is_none() {
+                    *origin = Origin::left(hub, seq, saved).await?;
+                }
             }
             self.one_more.date(hub, saved).await?;
             if let Some(step) = &mut self.pending {
@@ -1302,6 +1343,7 @@ impl Dispatch {
                         "evt.bridge.note",
                         "evt.scheduler.tick",
                         "evt.roles.asked",
+                        "evt.roles.refilled",
                     ],
                 ]
                 .concat(),
@@ -2790,6 +2832,7 @@ impl Handling<'_> {
             Box::pin(self.remind_controller(hub)).await?;
         }
         Box::pin(self.triage(hub, m)).await?;
+        Box::pin(self.refill(hub, m)).await?;
         if let Fact::StepAgain(task) = &fact {
             Box::pin(self.step_again(hub, task, m.place.seq)).await?;
             return Ok(Handled::Done);
@@ -2878,6 +2921,18 @@ impl Handling<'_> {
             } else {
                 None
             };
+            // Only an accepted train can offer its resulting main. MainWrite
+            // has checked the entire remaining suffix and saved the tip.
+            if landed
+                && let Some(repo) = repo.as_deref()
+                && !self.landing.followed(repo)
+                && self.tuning.follow().get(repo).is_some_and(|f| f.enabled)
+                && routing::newest_main(hub, repo)
+                    .await?
+                    .is_some_and(|(_, tip)| m.body["merge"]["resulting_main"] == tip)
+            {
+                follow::record(hub, repo, m).await?;
+            }
             if let Some(task) = &task
                 && (landed || began)
             {
@@ -3216,8 +3271,7 @@ impl Handling<'_> {
                     Ok(false) => return Ok(Handled::Done),
                     Ok(true) => changed = true,
                 };
-                row.reports
-                    .retain(|r| !r.awaiting_reminder() || !r.implementor());
+                row.reports.retain(|r| !r.resolved_by_ready(at));
                 if let Some(order) = self.told_before(hub, row, m, at).await? {
                     row.routing.repeat(at, order);
                 }
@@ -3520,7 +3574,7 @@ impl Unit for Dispatch {
                     "check the rules and hub",
                 ))
             });
-        let check = match rules {
+        let check = match &rules {
             Ok(r)
                 if r.tasks_in_hand.is_some()
                     && r.mix
@@ -3554,6 +3608,7 @@ impl Unit for Dispatch {
             crate::again::check(&crate::again::RUN, ctx.hub.as_ref()).await,
             not_run,
             triage,
+            refill::check(hub, rules.as_ref().ok()).await,
             Check::ok("nightly", "switched off"),
         ];
         checks.extend(expected);

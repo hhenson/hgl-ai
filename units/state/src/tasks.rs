@@ -17,6 +17,7 @@ const NOT_RUN: &str = "not-run";
 /// ask (hgl-ai#4213). `state.detail` keeps the reason. No reason can read the
 /// same: `single_line` puts a backslash before each quote of one.
 pub(super) const HELD_ASSIGN: &str = r#"an "assign" waits behind an unanswered ask"#;
+pub(super) const LANDING_CONFLICT: &str = "conflict #";
 
 #[derive(Clone, Serialize, Deserialize)]
 struct LastNote {
@@ -154,9 +155,12 @@ struct ActiveTurn {
     seat: String,
     legacy: Option<String>,
     state: String,
+    started: u64,
     reported: Option<ReportedBlock>,
     // The role said that this turn's commit was refused (hgl-ai#4243).
     refused: bool,
+    // A Ready discharges this author's work even after review takes it up.
+    ready: bool,
     // The waits that the start of a control seat's turn would end, where the
     // seat does not work the task itself. They stand until the turn ends.
     kept: Vec<Wait>,
@@ -216,7 +220,7 @@ enum NoteState {
 enum Wait {
     Note(String, String),
     Bound(String),
-    Allowance(String),
+    Allowance(String, u64),
     Push {
         turn: String,
         end: String,
@@ -254,6 +258,8 @@ enum Wait {
         turn: String,
     },
     Landing,
+    SeatAllowance(String),
+    ReviewAllowance(u64),
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -593,18 +599,21 @@ impl Work {
                 question_trigger: previous,
                 ..
             } if previous.is_some() != question_trigger.is_some() => true,
-            Wait::Owner { place: at, .. } | Wait::Admission { place: at, .. } => *at >= place,
+            Wait::Owner { place: at, .. }
+            | Wait::Admission { place: at, .. }
+            | Wait::ReviewAllowance(at) => *at >= place,
             _ => true,
         });
-        self.wait(
+        let key = if on == "allowance" && e.b["action"] == "park" && e.pr().is_some() {
+            Wait::ReviewAllowance(place)
+        } else {
             Wait::Owner {
                 place,
                 ask,
                 question_trigger,
-            },
-            on,
-            detail,
-        );
+            }
+        };
+        self.wait(key, on, detail);
     }
     // The same tree is refused again, so only a change of the files helps.
     fn refuse(&mut self, place: u64, turn: &str, detail: &str) {
@@ -636,7 +645,8 @@ impl Work {
         self.waiting.retain(|key, _| match key {
             Wait::Owner { place, .. }
             | Wait::Admission { place, .. }
-            | Wait::Refused { place, .. } => *place >= origin,
+            | Wait::Refused { place, .. }
+            | Wait::ReviewAllowance(place) => *place >= origin,
             _ => true,
         });
     }
@@ -670,10 +680,33 @@ impl Work {
     fn requires_target(&self, kind: &str) -> bool {
         self.had_pr && matches!(kind, "sendback" | "review" | "signoff")
     }
-    fn ready(&mut self, place: u64) {
-        self.unblock(place);
+    fn ready(&mut self, ready: &PendingReady) {
+        self.unblock(ready.place);
         self.fixing = false;
+        let mut authors = self.turns.values_mut().filter(|turn| {
+            turn.state == "CODING"
+                && turn.started < ready.place
+                && match &ready.seat {
+                    Some(seat) => seat == &turn.seat,
+                    None => ready
+                        .legacy
+                        .as_ref()
+                        .zip(turn.legacy.as_ref())
+                        .is_none_or(|(a, b)| a == b),
+                }
+        });
+        if let Some(turn) = authors.next()
+            && authors.next().is_none()
+        {
+            turn.ready = true;
+        }
+        self.waiting
+            .retain(|key, _| !matches!(key, Wait::Allowance(_, started) if *started < ready.place));
         self.wait(Wait::Ready, "review", "");
+    }
+    fn clear_allowance(&mut self, seat: &str) {
+        self.waiting
+            .retain(|key, _| !matches!(key, Wait::Allowance(owner, _) if owner == seat));
     }
     fn retire_question_park(&mut self, trigger: u64) {
         self.question_from = self.question_from.max(trigger);
@@ -711,6 +744,10 @@ impl Work {
         let worker = b.get("worker").unwrap_or(&b["binding"]["worker"]);
         let to = b.get("to").filter(|v| v.is_string()).unwrap_or(worker);
         let inbox = note_address(to);
+        if current && e.pr().is_some() && matches!(action, "review" | "park" | "escalate") {
+            self.waiting
+                .retain(|key, _| !matches!(key, Wait::ReviewAllowance(_)));
+        }
         self.bind(worker, &b["binding"]);
         if note.is_object() {
             self.note(
@@ -751,6 +788,11 @@ impl Work {
                         b["for"].as_str().unwrap_or("owner"),
                         text(&b["reason"]),
                     );
+                }
+            }
+            "park" if b["for"] == "allowance" && e.pr().is_some() => {
+                if current {
+                    self.block(e, "allowance", text(&b["reason"]), fleet);
                 }
             }
             "block" | "park" | "escalate" => {
@@ -892,9 +934,15 @@ impl Work {
             "started" => {
                 self.holds.remove(&seat);
                 self.waiting.remove(&Wait::Bound(note_address(&b["seat"])));
-                self.waiting.remove(&Wait::Allowance(seat.clone()));
+                self.clear_allowance(&seat);
+                self.waiting
+                    .remove(&Wait::SeatAllowance(note_address(&b["seat"])));
                 if state == "REVIEWING" {
                     self.waiting.remove(&Wait::Ready);
+                    if current {
+                        self.waiting
+                            .retain(|key, _| !matches!(key, Wait::ReviewAllowance(_)));
+                    }
                 }
                 let keys = kept.iter().map(|(key, _)| key.clone()).collect();
                 self.waiting.extend(kept);
@@ -904,8 +952,10 @@ impl Work {
                         seat,
                         legacy: e.msg.env.seat.clone(),
                         state: state.into(),
+                        started: e.msg.place.seq,
                         reported: None,
                         refused: false,
+                        ready: false,
                         kept: keys,
                     },
                 );
@@ -913,6 +963,8 @@ impl Work {
             "ended" | "failed" => {
                 let turn = self.end_turn(&id);
                 let told = turn.as_ref().is_some_and(|turn| turn.refused);
+                let ready = turn.as_ref().is_some_and(|turn| turn.ready);
+                let started = turn.as_ref().map_or(e.msg.place.seq, |turn| turn.started);
                 let reported = turn.and_then(|turn| turn.reported);
                 // A turn that got no further than an earlier owed round end,
                 // or a round end that ran alone, states no `forge_has`.
@@ -977,8 +1029,10 @@ impl Work {
                     }
                 }
                 let limited = matches!(text(&b["ending"]["kind"]), "limit" | "allowance-spent");
-                if limited && !push {
-                    self.wait(Wait::Allowance(seat), "allowance", "");
+                if limited {
+                    if !push && current && state == "CODING" && !ready {
+                        self.wait(Wait::Allowance(seat, started), "allowance", "");
+                    }
                 } else if b["outcome"] == "blocked" && !refused {
                     // The end confirms a block already projected during this
                     // turn, even if an answer or unblock has since cleared it.
@@ -1070,7 +1124,9 @@ impl Work {
             "evt.bridge.turn" => self.turn(t, e, current, fleet, table),
             "evt.bridge.seat" => {
                 let seat = fleet::address(&b["seat"]);
+                let inbox = note_address(&b["seat"]);
                 self.holds.remove(&seat);
+                self.waiting.remove(&Wait::SeatAllowance(inbox.clone()));
                 match text(&b["state"]) {
                     "bound" => {
                         if let Some(binding) = fleet.binding(&b["seat"]) {
@@ -1078,7 +1134,7 @@ impl Work {
                             self.bind(&b["seat"], &binding.row);
                         }
                         self.end_turns_of(&seat);
-                        self.waiting.remove(&Wait::Allowance(seat.clone()));
+                        self.clear_allowance(&seat);
                         self.waiting
                             .entry(Wait::Bound(note_address(&b["seat"])))
                             .or_insert_with(|| {
@@ -1092,10 +1148,12 @@ impl Work {
                     "cleared" => {
                         self.end(&seat);
                         self.waiting.remove(&Wait::Bound(note_address(&b["seat"])));
-                        self.waiting.remove(&Wait::Allowance(seat.clone()));
+                        self.clear_allowance(&seat);
                         self.end_turns_of(&seat);
                     }
-                    "limited" => self.wait(Wait::Allowance(seat), "allowance", ""),
+                    "limited" if matches!(first_note(b, self.fixing).1, "assign" | "sendback") => {
+                        self.wait(Wait::SeatAllowance(inbox), "allowance", "");
+                    }
                     _ => {}
                 }
             }
@@ -1117,7 +1175,7 @@ impl Work {
                 }
             }
             "evt.roles.ready" if self.matches_head(t, table, e.head()) => {
-                self.ready(e.msg.place.seq)
+                self.ready(&PendingReady::from_event(t.clone(), e))
             }
             "evt.roles.blocked" if b["commit_refused"].is_object() => {
                 let refused = &b["commit_refused"];
@@ -1157,6 +1215,12 @@ impl Work {
                 };
                 let reviewer = note_address(&b["reviewer"]);
                 self.waiting.retain(|key, (reason, _)| {
+                    if kind == "review"
+                        && b["verdict"] == "clean"
+                        && matches!(key, Wait::ReviewAllowance(_))
+                    {
+                        return false;
+                    }
                     if reason != kind {
                         return true;
                     }
@@ -1175,14 +1239,25 @@ impl Work {
                 self.landing = b["outcome"] == "ready";
                 self.waiting.remove(&Wait::Landing);
                 if !self.landing {
+                    let mut unmet = rows(&b["lines"])
+                        .iter()
+                        .filter(|line| line["status"] != "holds");
+                    let conflict = unmet
+                        .clone()
+                        .find_map(|line| conflict_detail(text(&line["record"])));
                     let (on, detail) = if let Some(line) = pipeline::landing_hold(b) {
-                        ("hold", &line["record"])
+                        ("hold", text(&line["record"]))
+                    } else if let Some(detail) = &conflict {
+                        ("change", detail.as_str())
                     } else if b["queue"]["place"].is_number() {
-                        ("queue", &b["summary"])
+                        ("queue", text(&b["summary"]))
                     } else {
-                        ("change", &b["summary"])
+                        let reason = unmet
+                            .next()
+                            .map_or(text(&b["summary"]), |line| text(&line["record"]));
+                        ("change", reason)
                     };
-                    self.wait(Wait::Landing, on, text(detail));
+                    self.wait(Wait::Landing, on, detail);
                 }
             }
             "evt.lander.refused" => {
@@ -1197,7 +1272,12 @@ impl Work {
                     } else {
                         &b["failure"]
                     };
-                    self.wait(Wait::Landing, "change", text(detail));
+                    let conflict = conflict_detail(text(detail));
+                    self.wait(
+                        Wait::Landing,
+                        "change",
+                        conflict.as_deref().unwrap_or_else(|| text(detail)),
+                    );
                 }
             }
             "evt.usage.cost" => {
@@ -1335,17 +1415,32 @@ impl Work {
         if !self.holds.is_empty() {
             return ("WAITING", "hold", "", false);
         }
-        if let Some((key, (on, detail))) = self.waiting.iter().min_by_key(|(key, (on, _))| match on
-            .as_str()
+        // A seat can be limited while it has nothing to run for this task.
+        let waits = self.waiting.iter().filter(|(key, _)| {
+            let Wait::SeatAllowance(seat) = key else {
+                return true;
+            };
+            self.waiting.iter().any(|(key, (on, _))| {
+                on == "turn" && matches!(key, Wait::Note(_, to) | Wait::Bound(to) if to == seat)
+            })
+        });
+        let landing_wait = self
+            .waiting
+            .get(&Wait::Landing)
+            .is_some_and(|(on, _)| matches!(on.as_str(), "queue" | "change"));
+        if let Some((key, (on, detail))) =
+            waits.min_by_key(|(key, (on, detail))| match on.as_str() {
+                "hold" => 0,
+                "allowance" | "push" => 1,
+                "review" | "signoff" => 2,
+                "change" if **key == Wait::Landing && detail.starts_with(LANDING_CONFLICT) => 2,
+                "turn" => 5,
+                _ if **key == Wait::Gate && landing_wait => 4,
+                // Work that was not committed. A block says more.
+                _ if matches!(key, Wait::Push { .. }) => 4,
+                _ => 3,
+            })
         {
-            "hold" => 0,
-            "allowance" | "push" => 1,
-            "review" | "signoff" => 2,
-            "turn" => 5,
-            // Work that was not committed. A block says more.
-            _ if matches!(key, Wait::Push { .. }) => 4,
-            _ => 3,
-        }) {
             // The gate's wait has a platform's reason alone. The landing that
             // it stopped says that the gate was not run.
             if *key == Wait::Gate
@@ -1397,6 +1492,7 @@ impl Work {
                     key,
                     Wait::Landing
                         | Wait::Ready
+                        | Wait::ReviewAllowance(_)
                         | Wait::Work { pr: Some(_), .. }
                         | Wait::Request { pr: Some(_), .. }
                 ) && (matches!(key, Wait::Owner { .. } | Wait::Admission { .. })
@@ -1449,7 +1545,7 @@ impl Work {
             && let Some(ready) = &e.confirmed_ready
             && &ready.task == t
         {
-            self.ready(ready.place);
+            self.ready(ready);
         }
         // Occupancy follows NOTE places even if the PR is closed. A
         // completion settles the original work, even after a push or rebind.
@@ -1676,6 +1772,16 @@ fn refused_commit(refused: &Value) -> String {
         String::new()
     };
     format!("commit refused{places}: {}", at.join(", "))
+}
+
+// The lander's gate record names the PR blocking a stacked build.
+fn conflict_detail(record: &str) -> Option<String> {
+    let (_, tail) = record.split_once("conflicts with ")?;
+    let digits = tail.strip_prefix('#')?;
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    (end != 0).then(|| format!("{LANDING_CONFLICT}{}", &digits[..end]))
 }
 
 // A binding can arrive before the decision that names its note. The role

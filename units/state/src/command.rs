@@ -2,7 +2,7 @@
 //! views read the published documents, so they agree with other readers.
 use super::*;
 use crate::redact::{escape_json, single_line};
-use crate::tasks::HELD_ASSIGN;
+use crate::tasks::{HELD_ASSIGN, LANDING_CONFLICT};
 use anyhow::bail;
 use hgl_ai_kit::{
     Answer, Draft, Reply, State,
@@ -552,8 +552,8 @@ impl Filter {
                 }
                 "--for" if filter.wait.is_none() => {
                     let name = value.to_ascii_lowercase();
-                    if !WAITS.contains(&name.as_str()) {
-                        let waits = WAITS.join(", ");
+                    if name != "conflict" && !WAITS.contains(&name.as_str()) {
+                        let waits = format!("{}, conflict", WAITS.join(", "));
                         let shown = single_line(value, 128);
                         return Err(Usage(format!(
                             "\"{shown}\" is no wait cause; the wait causes: {waits}"
@@ -579,9 +579,12 @@ impl Filter {
         let is = |wanted: &Option<String>, found: &Value| {
             wanted.as_deref().is_none_or(|w| found.as_str() == Some(w))
         };
-        is(&self.repo, &task["repo"])
-            && is(&self.state, &task["state"]["name"])
-            && is(&self.wait, &task["state"]["for"])
+        let wait_matches = if self.wait.as_deref() == Some("conflict") {
+            landing_conflict(task).is_some()
+        } else {
+            is(&self.wait, &task["state"]["for"])
+        };
+        is(&self.repo, &task["repo"]) && is(&self.state, &task["state"]["name"]) && wait_matches
     }
 }
 
@@ -1235,6 +1238,24 @@ fn wait_name(task: &Value) -> &str {
     }
 }
 
+fn landing_conflict(task: &Value) -> Option<&str> {
+    let detail = task["state"]["detail"].as_str()?;
+    let pr = detail.strip_prefix(LANDING_CONFLICT)?;
+    (task["state"]["for"] == "change" && !pr.is_empty() && pr.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(detail)
+}
+
+fn wait_text(task: &Value) -> String {
+    if let Some(conflict) = landing_conflict(task) {
+        return conflict.to_owned();
+    }
+    let name = wait_name(task);
+    match (name, task["state"]["detail"].as_str()) {
+        ("change", Some(detail)) => format!("{name} ({detail})"),
+        _ => name.to_owned(),
+    }
+}
+
 /// One line on the task from its own document.
 fn summary(task: &Value) -> String {
     let mut line = format!("{}#{}", text(&task["repo"]), task["issue"]);
@@ -1244,7 +1265,7 @@ fn summary(task: &Value) -> String {
         }
     }
     if task["state"]["name"] == "WAITING" {
-        line += &format!(" {}", wait_name(task));
+        line += &format!(" {}", wait_text(task));
     }
     if let Some(pr) = task["pr"]["number"].as_u64() {
         line += &format!(" PR #{pr}");
@@ -1371,7 +1392,7 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
                     t["issue"],
                     text(&t["state"]["name"]),
                     text(&t["state"]["since"]),
-                    wait_name(t),
+                    wait_text(t),
                     if held { " (assign waits)" } else { "" },
                     single_line(&workers, 1024)
                 )?;

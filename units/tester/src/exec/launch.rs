@@ -126,7 +126,7 @@ pub struct Launcher {
     /// Directories outside the workspace where a test's script marks its attempts.
     #[cfg(all(test, feature = "integration"))]
     pub(crate) marks: Vec<PathBuf>,
-    fenced: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) fenced: Arc<std::sync::atomic::AtomicBool>,
     recorder: Option<Arc<Recorder>>,
     /// What the packed steps start by.
     own: Option<Arc<super::own::Own>>,
@@ -274,6 +274,7 @@ pub struct Launch {
     roots: Vec<PathBuf>,
     /// Directories that the command may read and not write.
     pub(super) readable: Vec<PathBuf>,
+    pub(super) resource_notes: Vec<String>,
     /// The one directory below which the command may have named Unix sockets.
     pub(super) sockets: Option<PathBuf>,
     /// The command may open a pseudo-terminal.
@@ -406,6 +407,7 @@ impl Launcher {
             recorded,
             roots: writable.collect(),
             readable: Vec::new(),
+            resource_notes: Vec::new(),
             sockets: None,
             terminal: false,
             diagnostics: None,
@@ -573,7 +575,13 @@ impl Launch {
     /// copies at most 64 MiB of it into `log`. The child never has a descriptor of the
     /// log file, which it could seek, truncate or keep after the build. The copier has
     /// ended and released `log` before this returns, even if a descendant holds the pipe.
-    pub fn run_piped(self, cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
+    pub fn run_piped(
+        mut self,
+        cmd: &Command,
+        spec: CapSpec,
+        log: &Path,
+        cancel: &Cancel,
+    ) -> StepRun {
         let mut r = StepRun {
             cap: Some(spec.mem_bytes),
             ..StepRun::default()
@@ -592,7 +600,13 @@ impl Launch {
             incomplete: false,
             last_byte: None,
         };
+        let notes = std::mem::take(&mut self.resource_notes);
         let mut r = self.capped(cmd, spec, &mut output, cancel, r);
+        // Supervisor messages cannot count as tests or match a failure pattern.
+        for line in notes {
+            r.parsed_bytes = Some(output.written);
+            output.append_line(&line);
+        }
         record_stop_reason(&mut r, &spec, &mut output);
         r.output_incomplete = output.incomplete;
         r

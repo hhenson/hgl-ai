@@ -260,8 +260,12 @@ pub struct Gate<'a> {
     /// Read for the unit `repository` alone.
     pub change: Option<&'a Change>,
     pub originals: &'a [&'a Message],
-    /// The EVT place that began the head's current visit.
+    /// The EVT boundary used to identify the gate request.
     pub after: u64,
+    /// Receiver visit identity for timed single gates.
+    pub visit: Option<&'a str>,
+    /// Receiver move time and shared sequence floor for evidence eligibility.
+    pub moved: Option<(Time, u64)>,
     pub asked: &'a Asked,
     /// The gates on earlier `main`s. `None`: only one on the staged main counts.
     pub past: Option<&'a Past<'a>>,
@@ -297,6 +301,10 @@ pub enum State {
 }
 
 impl Gate<'_> {
+    pub(crate) fn request_visit(&self) -> String {
+        request_visit(self.after, self.visit)
+    }
+
     fn target<'a>(&'a self, main: &'a str) -> Target<'a> {
         Target {
             repo: &self.ask.repo,
@@ -323,7 +331,7 @@ impl Gate<'_> {
     fn request(&self, main: &str, platform: &str, after: &str, units: bool) -> Result<Draft> {
         builder_request(
             self.ask,
-            (self.after, self.life),
+            (self.request_visit(), self.life),
             main,
             self.unit,
             platform,
@@ -342,7 +350,7 @@ impl Gate<'_> {
             return Ok(false);
         };
         let pair = (self.unit, platform);
-        let visit = (self.after, self.life);
+        let visit = (self.request_visit(), self.life);
         begun_in_another_life(hub, ids, self.ask, &self.staged.main, pair, visit).await
     }
 
@@ -355,25 +363,28 @@ impl Gate<'_> {
         unit: &'a str,
         kind: &'a str,
     ) -> impl DoubleEndedIterator<Item = &'a Message> {
+        let (after, moved) = self
+            .moved
+            .map_or((self.after, None), |(at, floor)| (floor, Some(at)));
         self.originals
             .iter()
             .copied()
             .filter(move |m| is_service(&m.env.sender, unit) && m.env.kind == kind)
-            .filter(|m| current_visit(m, self.originals, self.after))
+            .filter(move |m| current_visit(m, self.originals, after, moved))
     }
 
     /// A pass of this head on this main, or on an earlier one that still counts
     /// ([Past]), whoever asked for it. The newest
     /// that still stands: the records behind both statements are read. If none
-    /// does, why the newest pass of each build was refused, by the build's id.
+    /// does, why the newest pass of each build was refused, with the newest refusal first.
     /// `train`: only what that unit train sent proves its gate.
     async fn pass(
         &self,
         hub: &dyn Hub,
         platform: &str,
         train: Option<&TrainJobs>,
-    ) -> Result<Result<(Work, DispatchPass), BTreeMap<String, String>>> {
-        let mut refused = BTreeMap::new();
+    ) -> Result<Result<(Work, DispatchPass), Refusals>> {
+        let mut refused = Refusals::default();
         let shared = train.is_some() || self.change.is_some_and(Change::is_train);
         // A replacement builder can state the same build ID. An older statement
         // that disagrees with the durable record must not hide the current one.
@@ -396,10 +407,12 @@ impl Gate<'_> {
             });
         for (built, verdict) in pairs {
             let id = built.body["id"].as_str().unwrap_or_default().to_owned();
+            refused.newest.get_or_insert_with(|| id.clone());
             // The builder alone can name the recipe it holds from main. Its
             // statement and its record have to agree on it.
             let Some(build_recipe) = built.body["recipe_rev"].as_u64() else {
                 refused
+                    .reasons
                     .entry(id)
                     .or_insert_with(|| "its build names no recipe".into());
                 continue;
@@ -413,6 +426,7 @@ impl Gate<'_> {
             // Without its tree it cannot be told what an earlier one was built from.
             if base.is_some() && built.body["tree"] != *tree {
                 refused
+                    .reasons
                     .entry(id)
                     .or_insert_with(|| "its build states another tree".into());
                 continue;
@@ -451,7 +465,7 @@ impl Gate<'_> {
                     return Err(e.context("a pass of this gate is unread"));
                 }
                 Err(e) => {
-                    refused.entry(id).or_insert_with(|| e.to_string());
+                    refused.reasons.entry(id).or_insert_with(|| e.to_string());
                 }
             }
         }
@@ -461,6 +475,9 @@ impl Gate<'_> {
     /// The newest build of this gate from before the branch's present visit, and
     /// why it does not count.
     pub fn earlier(&self, platform: &str) -> Option<String> {
+        let (after, moved) = self
+            .moved
+            .map_or((self.after, None), |(at, floor)| (floor, Some(at)));
         let of = |m: &&&Message| {
             let b = &m.body;
             is_service(&m.env.sender, "builder")
@@ -470,12 +487,19 @@ impl Gate<'_> {
                 && b["base_sha"] == self.staged.main
                 && b["unit"] == self.unit
                 && stated(b) == platform
-                && m.place.seq <= self.after
+                && !crate::evidence::in_visit(m, after, moved)
         };
         let built = self.originals.iter().rev().find(of)?;
         let id = built.body["id"].as_str()?;
         let at = built.place.seq;
-        Some(format!("build {id} at EVT {at} is {}", earlier(self.after)))
+        let why = if at <= after {
+            earlier(after)
+        } else if built.accepted_at().is_none() {
+            "missing its hub storage time".into()
+        } else {
+            "from before the branch's present visit (receiver branch move)".into()
+        };
+        Some(format!("build {id} at EVT {at} is {why}"))
     }
 
     /// What already decides on the staged main: a pass, or as `Err` a failure of the work
@@ -519,7 +543,7 @@ impl Gate<'_> {
         hub: &dyn Hub,
         platform: &str,
         jobs: Option<&TrainJobs>,
-    ) -> Result<Result<(Work, DispatchPass), BTreeMap<String, String>>> {
+    ) -> Result<Result<(Work, DispatchPass), Refusals>> {
         ensure!(self.past.is_none(), "a train needs its own gate");
         self.pass(hub, platform, jobs).await
     }
@@ -529,7 +553,7 @@ impl Gate<'_> {
         &self,
         hub: &dyn Hub,
         platform: &str,
-        refusals: &BTreeMap<String, String>,
+        refusals: &Refusals,
         train: Option<OfTrain<'_>>,
     ) -> Result<State> {
         // Asked for on an earlier main, it stays there for as long as that counts.
@@ -559,15 +583,19 @@ impl Gate<'_> {
         hub: &dyn Hub,
         platform: &str,
         (main, tree): (&str, Option<&str>),
-        refusals: &BTreeMap<String, String>,
+        refusals: &Refusals,
         train: Option<OfTrain<'_>>,
     ) -> Result<State> {
         let units = train.is_some_and(|t| t.units);
         // Not of a request that is itself at fault: that would not run either.
         let later = |m: &Message| {
             let of = train.filter(|_| m.body["not_run_cause"] != "invalid-request")?;
-            let why = m.body["reason"].as_str().unwrap_or("no reason given");
-            Some((m.env.time + of.again, format!("not run: {why}")))
+            let reason = m.body["reason"].as_str().unwrap_or("no reason given");
+            let why = match m.body["id"].as_str() {
+                Some(id) => format!("{id}: not run: {reason}"),
+                None => format!("not run: {reason}"),
+            };
+            Some((m.env.time + of.again, why))
         };
         let retries = train.map(|t| t.retries);
         let train = train.is_some();
@@ -598,7 +626,7 @@ impl Gate<'_> {
                     self.ask,
                     main,
                     (self.unit, platform),
-                    (self.after, &seen),
+                    (self.request_visit(), &seen),
                     self.life,
                 )
                 .await?;
@@ -665,7 +693,9 @@ impl Gate<'_> {
                     }
                 }
                 if !retry {
-                    held = Some(later(last).ok_or_else(|| not_run("build", platform, &last.body))?);
+                    held = Some(
+                        later(last).ok_or_else(|| not_run("build", platform, &last.body, train))?,
+                    );
                     continue;
                 }
             }
@@ -678,11 +708,16 @@ impl Gate<'_> {
                     return Ok(State::Building(id));
                 }
                 match sent.map(|(_, told)| told) {
-                    // The builder records a build before it replies.
-                    None if recorded(hub, &id).await? => {
-                        return Ok(State::Unheard(Box::new(request)));
-                    }
                     None => {
+                        // The builder records a build before it replies.
+                        let exists = if unproved {
+                            owned.is_some()
+                        } else {
+                            recorded(hub, &id).await?
+                        };
+                        if exists {
+                            return Ok(State::Unheard(Box::new(request)));
+                        }
                         let now = hub.clock().now();
                         return Ok(match held {
                             Some((again, why)) if now < again => State::Held(why),
@@ -733,8 +768,15 @@ impl Gate<'_> {
                     }
                     return Err(failed("tests", platform, run));
                 }
-                let why = refusals.get(&id).map_or("no reason known", String::as_str);
-                anyhow::bail!("{platform}: the pass {id} does not prove this gate: {why}");
+                let own = refusals
+                    .reasons
+                    .get(&id)
+                    .map_or("no reason known", String::as_str);
+                if train {
+                    let (id, why) = refusals.newest().unwrap_or((&id, own));
+                    anyhow::bail!("the pass {id} does not prove this gate: {why}");
+                }
+                anyhow::bail!("{platform}: the pass {id} does not prove this gate: {own}");
             }
             let mut unrun = None;
             let told = self.events("tester", "evt.tester.not_run");
@@ -744,11 +786,24 @@ impl Gate<'_> {
                 }
             }
             if let Some(m) = unrun {
-                held = Some(later(m).ok_or_else(|| not_run("tests", platform, &m.body))?);
+                held = Some(later(m).ok_or_else(|| not_run("tests", platform, &m.body, train))?);
                 continue;
             }
             return Ok(State::Testing(id));
         }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Refusals {
+    newest: Option<String>,
+    reasons: BTreeMap<String, String>,
+}
+
+impl Refusals {
+    pub(crate) fn newest(&self) -> Option<(&str, &str)> {
+        let id = self.newest.as_deref()?;
+        Some((id, self.reasons.get(id)?.as_str()))
     }
 }
 
@@ -851,7 +906,11 @@ fn body_life(body: &Value) -> Option<Option<u64>> {
 
 /// Whether this recorded request is a gate of this entry and visit, in whichever life of the
 /// task. It never says that a request is the one to send again: that needs the same life.
-pub(crate) fn of_entry(request: &Value, ask: &LandAsk, visit_after: u64) -> bool {
+pub(crate) fn of_entry(
+    request: &Value,
+    ask: &LandAsk,
+    visit_after: impl std::fmt::Display,
+) -> bool {
     let id = request["env"]["id"].as_str();
     let life = body_life(&request["body"]);
     id.zip(life)
@@ -859,14 +918,19 @@ pub(crate) fn of_entry(request: &Value, ask: &LandAsk, visit_after: u64) -> bool
 }
 
 /// Whether this is the ID of a gate request of this entry, visit and life.
-pub(crate) fn is_id_of(id: &str, ask: &LandAsk, visit_after: u64, life: Option<u64>) -> bool {
+pub(crate) fn is_id_of(
+    id: &str,
+    ask: &LandAsk,
+    visit_after: impl std::fmt::Display,
+    life: Option<u64>,
+) -> bool {
     id.starts_with(&format!("gate-{}-", ask_tag(ask, visit_after, life)))
 }
 
 /// The initial request and every retry use the same route and comparison.
 pub(crate) fn builder_request(
     ask: &LandAsk,
-    (visit_after, life): (u64, Option<u64>),
+    (visit_after, life): (impl std::fmt::Display, Option<u64>),
     main: &str,
     unit: &str,
     platform: &str,
@@ -879,7 +943,7 @@ pub(crate) fn builder_request(
         unit,
         platform,
         after,
-        visit_after,
+        &visit_after,
         life,
     );
     let id = build_id_of(ask, &digest);
@@ -897,7 +961,7 @@ pub(crate) fn request_digest(
     unit: &str,
     platform: &str,
     after: &str,
-    visit_after: u64,
+    visit_after: impl std::fmt::Display,
     life: Option<u64>,
 ) -> String {
     let mut key = [
@@ -929,16 +993,31 @@ fn build_id_of(ask: &LandAsk, digest: &str) -> String {
 
 /// Stable prefix in `req.builder.run`'s envelope `id` binding every attempt and retry of
 /// `(ask.request, visit_after, life)` without changing `env.about`.
-pub(crate) fn ask_tag(ask: &LandAsk, visit_after: u64, life: Option<u64>) -> String {
+pub(crate) fn ask_tag(
+    ask: &LandAsk,
+    visit_after: impl std::fmt::Display,
+    life: Option<u64>,
+) -> String {
     request_tag(&ask.request, visit_after, life)
 }
 
-pub(crate) fn request_tag(request: &str, visit_after: u64, life: Option<u64>) -> String {
+pub(crate) fn request_tag(
+    request: &str,
+    visit_after: impl std::fmt::Display,
+    life: Option<u64>,
+) -> String {
     let mut key = format!("{request}\0{visit_after}");
     if let Some(life) = life {
         key.push_str(&format!("\0{life}"));
     }
     format!("{:x}", Sha256::digest(key))[..16].to_owned()
+}
+
+pub(crate) fn request_visit(after: u64, visit: Option<&str>) -> String {
+    visit.map_or_else(
+        || after.to_string(),
+        |visit| format!("{after}\0visit\0{visit}"),
+    )
 }
 
 /// Build IDs recorded on the hub with `ask`'s `asked_at` timestamp prefix. This lists the
@@ -997,13 +1076,13 @@ async fn find_recorded_retry(
     ask: &LandAsk,
     main: &str,
     (unit, platform): (&str, &str),
-    (visit_after, skip): (u64, &BTreeSet<String>),
+    (visit_after, skip): (impl std::fmt::Display, &BTreeSet<String>),
     life: Option<u64>,
 ) -> Result<Option<(String, Draft)>> {
     if recorded_ids.is_empty() {
         return Ok(None);
     }
-    let req_prefix = format!("gate-{}-", ask_tag(ask, visit_after, life));
+    let req_prefix = format!("gate-{}-", ask_tag(ask, &visit_after, life));
     let mut legacy = BTreeMap::new();
     for id in recorded_ids {
         if skip.contains(id) {
@@ -1064,7 +1143,7 @@ async fn find_recorded_retry(
             unit,
             platform,
             &after,
-            visit_after,
+            &visit_after,
             life,
         );
         let id = build_id_of(ask, &digest);
@@ -1111,9 +1190,11 @@ pub(crate) async fn started_on(
     ask: &LandAsk,
     main: &str,
     (unit, platform): (&str, &str),
-    visit_after: u64,
+    (visit_after, timed, visit): (u64, Option<(Time, u64)>, Option<&str>),
     life: Option<u64>,
 ) -> Result<bool> {
+    let (floor, moved) = timed.map_or((visit_after, None), |(at, floor)| (floor, Some(at)));
+    let key = request_visit(visit_after, visit);
     let event_for = |id: &str| {
         originals.iter().copied().find(|m| {
             is_service(&m.env.sender, "builder")
@@ -1125,7 +1206,7 @@ pub(crate) async fn started_on(
                 && m.body["repo"] == ask.repo
                 && m.body["head"] == ask.head
                 && m.body["unit"] == unit
-                && current_visit(m, originals, visit_after)
+                && current_visit(m, originals, floor, moved)
         })
     };
     let mut after = String::new();
@@ -1137,7 +1218,7 @@ pub(crate) async fn started_on(
             unit,
             platform,
             &after,
-            visit_after,
+            &key,
             life,
         );
         let mut id = build_id_of(ask, &digest);
@@ -1151,7 +1232,7 @@ pub(crate) async fn started_on(
                 ask,
                 main,
                 (unit, platform),
-                (visit_after, &seen),
+                (&key, &seen),
                 life,
             )
             .await?;
@@ -1190,7 +1271,7 @@ pub(crate) async fn begun_in_another_life(
     ask: &LandAsk,
     main: &str,
     (unit, platform): (&str, &str),
-    (visit_after, life): (u64, Option<u64>),
+    (visit_after, life): (impl std::fmt::Display, Option<u64>),
 ) -> Result<bool> {
     // An entry never loses its life, so without one there is no other.
     if life.is_none() {
@@ -1207,7 +1288,7 @@ pub(crate) async fn begun_in_another_life(
             Some("queued" | "running" | "pass")
         );
         if has_work
-            && of_entry(request, ask, visit_after)
+            && of_entry(request, ask, &visit_after)
             && body_life(body) != Some(life)
             && body["head"] == ask.head
             && body["base"] == main
@@ -1278,10 +1359,14 @@ fn failed(what: &str, platform: &str, id: &str) -> anyhow::Error {
     ends(Status::Fails, "build_failed", "BLOCKED", why)
 }
 
-fn not_run(what: &str, platform: &str, b: &Value) -> anyhow::Error {
+fn not_run(what: &str, platform: &str, b: &Value, train: bool) -> anyhow::Error {
     let reason = b["reason"].as_str().unwrap_or("no reason given");
-    let unmet = lacks(platform, what, reason);
-    match b["id"].as_str() {
+    let id = b["id"].as_str();
+    let unmet = match id.filter(|_| train) {
+        Some(id) => standing::not_run(format!("{platform}: {id}: {what} not run: {reason}")),
+        None => lacks(platform, what, reason),
+    };
+    match id {
         Some(id) => unmet.lacking(id).into(),
         None => unmet.into(),
     }
@@ -1563,6 +1648,8 @@ pub(crate) mod tests {
                 change: None,
                 originals: &[],
                 after: visit,
+                visit: None,
+                moved: None,
                 asked: &Asked::new(),
                 past: None,
                 recorded: None,
@@ -1625,6 +1712,8 @@ pub(crate) mod tests {
                 change: None,
                 originals: &originals,
                 after,
+                visit: None,
+                moved: None,
                 asked: &Asked::new(),
                 past: None,
                 recorded: None,
@@ -1675,6 +1764,8 @@ pub(crate) mod tests {
                 change: None,
                 originals: &[],
                 after: 0,
+                visit: None,
+                moved: None,
                 asked,
                 past: None,
                 recorded: None,
@@ -1791,6 +1882,8 @@ pub(crate) mod tests {
             change: None,
             originals: &[&built],
             after: 0,
+            visit: None,
+            moved: None,
             asked: &accepted,
             past: None,
             recorded: None,
@@ -1802,14 +1895,25 @@ pub(crate) mod tests {
         let ids = recorded_for(&hub, &ask).await?;
         let known = (&[][..], &ids);
         let pair = ("tree", "linux-x86_64");
-        assert!(started_on(&hub, known, &ask, &staged.main, pair, 0, None).await?);
+        assert!(started_on(&hub, known, &ask, &staged.main, pair, (0, None, None), None).await?);
         let moved_main = "e".repeat(40);
-        assert!(!started_on(&hub, known, &ask, &moved_main, pair, 0, None).await?);
+        assert!(!started_on(&hub, known, &ask, &moved_main, pair, (0, None, None), None).await?);
         let newer_head = LandAsk {
             head: "f".repeat(40),
             ..ask.clone()
         };
-        assert!(!started_on(&hub, known, &newer_head, &staged.main, pair, 0, None).await?);
+        assert!(
+            !started_on(
+                &hub,
+                known,
+                &newer_head,
+                &staged.main,
+                pair,
+                (0, None, None),
+                None
+            )
+            .await?
+        );
         Ok(())
     }
 
@@ -1841,10 +1945,85 @@ pub(crate) mod tests {
             change: None,
             originals: &[],
             after: 0,
+            visit: None,
+            moved: None,
             asked,
             past: None,
             recorded: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_pending_gate_gets_new_work_after_an_unannounced_return() -> Result<()> {
+        let (ask, staged) = staged_ask()?;
+        let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        memory.unit("builder", "builder", false);
+        let (hub, builder) = (memory.connect("lander"), memory.connect("builder"));
+        let platform = "linux-x86_64";
+        let moved = Time::from_timestamp(5, 0).unwrap();
+        let returned = Time::from_timestamp(7, 0).unwrap();
+        let empty = Asked::new();
+        let first = Gate {
+            visit: Some("first"),
+            moved: Some((moved, 0)),
+            ..empty_tree_gate(&ask, &staged, &empty)
+        };
+        let State::Open(old) = first.state(&hub, platform).await? else {
+            panic!("the first visit did not request work");
+        };
+        let old_id = old.body["id"].as_str().unwrap().to_owned();
+        let accepted = Asked::from([(
+            old.id.clone().unwrap(),
+            (ask.request.clone(), Told::Accepted),
+        )]);
+        let (env, body) = (*old).clone().stamp("lander", hub.clock().as_ref());
+        let mut record = body.clone();
+        record["host"] = json!("build-a");
+        record["status"] = json!("pass");
+        record["asked"] = json!({"request":{"env":env,"body":body}});
+        builder
+            .doc_create(&format!("doc.builder.build.{old_id}"), record.clone())
+            .await?;
+        record["base_sha"] = json!(staged.main);
+        let (env, body) = Draft::new("evt.builder.built", record)
+            .v(2)
+            .stamp("builder", hub.clock().as_ref());
+        let built = Message {
+            env,
+            body,
+            place: hgl_ai_kit::Place::new("EVT", 11),
+        };
+        let ids = BTreeSet::from([old_id.clone()]);
+        let originals = [&built];
+        for asked in [&accepted, &empty] {
+            let gate = Gate {
+                after: first.after,
+                visit: Some("return"),
+                moved: Some((returned, 0)),
+                originals: &originals,
+                recorded: Some(&ids),
+                ..empty_tree_gate(&ask, &staged, asked)
+            };
+            let State::Open(fresh) = gate.state(&hub, platform).await? else {
+                panic!("the old request held the returning visit");
+            };
+            assert_ne!(fresh.id, old.id);
+            assert_ne!(fresh.body["id"], old_id);
+            assert!(gate.earlier(platform).unwrap().contains("hub storage time"));
+        }
+        assert!(
+            !started_on(
+                &hub,
+                (&originals, &ids),
+                &ask,
+                &staged.main,
+                ("tree", platform),
+                (first.after, Some((returned, 0)), Some("return")),
+                None,
+            )
+            .await?
+        );
+        Ok(())
     }
 
     /// hgl-ai#5194. Without a life each ID stays as a lander before this one made it.
@@ -1892,7 +2071,7 @@ pub(crate) mod tests {
         let pair = ("tree", platform);
         for (life, runs) in [(None, false), (Some(42), true), (Some(57), false)] {
             assert_eq!(
-                started_on(&hub, known, &ask, &staged.main, pair, 0, life).await?,
+                started_on(&hub, known, &ask, &staged.main, pair, (0, None, None), life).await?,
                 runs,
                 "{life:?}"
             );
@@ -2201,7 +2380,7 @@ pub(crate) mod tests {
         assert!(recorded.contains("20261218-000000-000001"));
         assert!(recorded.contains("20261218-000000-000002"));
         let known = (&[][..], &recorded);
-        assert!(!started_on(&lander, known, &ask, &main, pair, 0, None).await?);
+        assert!(!started_on(&lander, known, &ask, &main, pair, (0, None, None), None).await?);
         let gate = Gate {
             ask: &ask,
             life: None,
@@ -2211,6 +2390,8 @@ pub(crate) mod tests {
             change: None,
             originals: &[],
             after: 0,
+            visit: None,
+            moved: None,
             asked: &asked,
             past: None,
             recorded: Some(&recorded),
@@ -2253,6 +2434,8 @@ pub(crate) mod tests {
             change: None,
             originals: &[],
             after: 0,
+            visit: None,
+            moved: None,
             asked: &asked,
             past: None,
             recorded: Some(&recorded),
@@ -2260,14 +2443,14 @@ pub(crate) mod tests {
         let e = gate.state(&lander, "linux-x86_64").await.err().unwrap();
         assert!(e.to_string().contains("cannot verify legacy"), "{e}");
         let known = (&[][..], &recorded);
-        let e = started_on(&lander, known, &ask, &main, pair, 0, None)
+        let e = started_on(&lander, known, &ask, &main, pair, (0, None, None), None)
             .await
             .unwrap_err();
         assert!(e.to_string().contains("cannot verify legacy"), "{e}");
 
         // A failed legacy build beyond the chain cutoff does not block a fresh gate.
         builder.doc_update(&key, doc("fail"), rev).await?;
-        assert!(!started_on(&lander, known, &ask, &main, pair, 0, None).await?);
+        assert!(!started_on(&lander, known, &ask, &main, pair, (0, None, None), None).await?);
         let state = gate.state(&lander, "linux-x86_64").await?;
         assert!(matches!(state, State::Open(_)));
         Ok(())

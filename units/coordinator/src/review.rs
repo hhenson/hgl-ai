@@ -177,6 +177,9 @@ struct Ready {
     /// The EVT that `at` is of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     origin: Option<Origin>,
+    /// The preceding place of this claim, even if routing was held for both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<At>,
     pr: Option<u64>,
     topic: Option<(String, String)>,
 }
@@ -450,6 +453,12 @@ impl History {
     pub fn open_pull(&self) -> Option<u64> {
         let mut open = self.pulls().filter(|p| p.merged.is_none() && !p.gone());
         open.next().map(|p| p.number)
+    }
+
+    /// The same with the paths that it changes, where they are known whole.
+    pub fn open_files(&self) -> Option<(u64, Option<&[String]>)> {
+        let mut open = self.pulls().filter(|p| p.merged.is_none() && !p.gone());
+        open.next().map(|p| (p.number, p.compared()))
     }
 
     /// The PRs of this lifetime that merged. While the task goes on, the lander
@@ -736,14 +745,19 @@ impl History {
             .iter_mut()
             .find(|r| r.pr == about.pr && r.topic == topic)
         {
-            if new.newer(&claim.place()) {
+            let last = claim.place();
+            if new.newer(&last) {
+                claim.previous = Some(last);
                 (claim.at, claim.origin) = (new.seq, new.origin);
+            } else if last.newer(&new) && claim.previous.is_none_or(|at| new.newer(&at)) {
+                claim.previous = Some(new);
             }
         } else {
             claims.push(Ready {
                 pr: about.pr,
                 at: new.seq,
                 origin: new.origin,
+                previous: None,
                 topic,
             });
         }
@@ -753,6 +767,20 @@ impl History {
             (Some(pull), Some(n)) if n != pull.number => Err("Ready names another PR"),
             _ => Ok(true),
         }
+    }
+
+    /// Either Ready can omit the PR. Check each place against its own cutoff,
+    /// since a late push or reopening can put it outside this visit.
+    pub fn repeated_ready(&self, head: &str, ready: At) -> bool {
+        let claims = self.ready.get(head).into_iter().flatten();
+        let Some(current) = claims.clone().find(|r| r.place().same_place(&ready)) else {
+            return false;
+        };
+        claims.filter(|r| r.topic == current.topic).any(|r| {
+            std::iter::once(r.place())
+                .chain(r.previous)
+                .any(|at| ready.newer(&at) && self.counts(r.pr, at))
+        })
     }
 
     /// The followed PR, as it is now, and the newest Ready that counts for it.

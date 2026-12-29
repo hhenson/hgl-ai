@@ -298,6 +298,16 @@ fn turn(b: &Value, v: u32) -> Result<()> {
             "invalid idle"
         );
     }
+    // Of v3 only, as the refused Ready below. Nothing here reads them.
+    for field in ["summary_truncated", "last_message_parts"] {
+        let place = format!("#/properties/{field}");
+        ensure!(
+            v != 3
+                || b.get(field)
+                    .is_none_or(|x| crate::schema::accepts_at(&schema, &place, x)),
+            "invalid {field}"
+        );
+    }
     // Of v3 only: to a v2 turn it is a field that a reader ignores.
     if let Some(refused) = b.get("ready_refused").filter(|_| v == 3) {
         let pushed = match b.get("end_head") {
@@ -503,7 +513,7 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             };
             Ok(Fact::Reading(crate::allowance::Reading { login, account }))
         }
-        // Only the triage passes read these two (dispatch/triage.rs).
+        // Only the notes to triage need these two (dispatch/triage.rs, refill.rs).
         ("evt.bridge.note", 1) => {
             ensure!(
                 bridge && crate::schema::accepts("evt.bridge.note.v1", b),
@@ -515,6 +525,14 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             ensure!(
                 m.env.sender == "scheduler" && crate::schema::accepts("evt.scheduler.tick.v1", b),
                 "invalid tick"
+            );
+            Ok(Fact::Other)
+        }
+        // Only the search for more work reads it (dispatch/refill.rs).
+        ("evt.roles.refilled", 1) => {
+            ensure!(
+                bridge && crate::schema::accepts("evt.roles.refilled.v1", b),
+                "invalid answer to a refill"
             );
             Ok(Fact::Other)
         }
@@ -871,6 +889,8 @@ pub(crate) struct Step {
 pub(crate) struct Resent {
     /// The EVT place of the turn's end, or of the commit's refusal.
     pub at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_in: Option<Origin>,
     pub kind: String,
     pub body: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -920,6 +940,10 @@ pub(crate) fn lead_with(body: &mut Value, lead: Option<&str>) {
 pub(crate) const COMMIT_REFUSED: &str = "commit-refused";
 
 impl Resent {
+    pub fn place(&self) -> At {
+        At::of(self.at, self.at_in)
+    }
+
     pub fn rule(&self) -> &'static str {
         match self.again {
             _ if self.refused => COMMIT_REFUSED,
@@ -928,13 +952,70 @@ impl Resent {
         }
     }
 
-    fn key(&self, task: &Task) -> String {
+    fn key_with(&self, task: &Task, mark: Option<&str>) -> String {
         let cause = match self.again {
             _ if self.refused => "refused",
             Some(_) => "failed",
             None => "quota",
         };
-        format!("{cause}-{}-{}", self.at, crate::review::scope(task))
+        // A saved request without a stream mark keeps both old IDs.
+        let mark = mark.map(|m| format!("-{m}")).unwrap_or_default();
+        format!("{cause}-{}{mark}-{}", self.at, crate::review::scope(task))
+    }
+
+    fn key(&self, task: &Task) -> String {
+        self.key_with(task, self.place().mark().as_deref())
+    }
+
+    /// An unmarked decision may have finished a saved request from a lost EVT.
+    /// It must follow this event, and its note cannot have started this turn.
+    pub async fn decided(&self, hub: &dyn Hub, task: &Task, taken: &[String]) -> Result<bool> {
+        if self.place().mark().is_some() && hub.fetch(&self.id(task)).await?.is_some() {
+            return Ok(true);
+        }
+        let key = self.key_with(task, None);
+        let Some(route) = hub.fetch(&format!("route-{key}")).await? else {
+            return Ok(false);
+        };
+        let Some(origin) = self.at_in else {
+            return Ok(false);
+        };
+        let body = &route.body;
+        if route.env.sender != hub.identity()
+            || route.env.kind != "evt.coordinator.decision"
+            || route.env.v != 2
+            || !route
+                .env
+                .about
+                .as_ref()
+                .is_some_and(|a| a.repo.as_ref() == Some(&task.repo) && a.issue == Some(task.issue))
+            || body["rule"] != self.rule()
+            || body["state"] != "applied"
+            || route.place.seq <= self.at
+            || !origin.same_evt(&Origin::read(hub, &route).await?)
+        {
+            return Ok(false);
+        }
+        let id = format!("assign-{key}");
+        if taken.contains(&id) {
+            return Ok(false);
+        }
+        // A rebind names the event that made room, and sends its note later.
+        if !body["binding"].is_object() && (body["trigger"] != self.at || body["note"]["id"] != id)
+        {
+            return Ok(false);
+        }
+        // Even a decision published late in this EVT can name an older note.
+        if let Some(note) = hub.fetch(&id).await? {
+            return Ok(note.env.sender == hub.identity()
+                && note.env.recipient() == Some(task.worker("impl").seat())
+                && note.env.about.as_ref().and_then(|a| a.step.as_ref()) == Some(&route.env.id)
+                && note
+                    .accepted_at()
+                    .is_some_and(|at| origin.can_answer_at(at)));
+        }
+        // NOTES may have expired while the decision is still retained.
+        Ok(true)
     }
 
     pub fn id(&self, task: &Task) -> String {
@@ -1325,6 +1406,37 @@ mod tests {
     }
 
     #[test]
+    fn only_v3_checks_the_summary_truncated_flag() {
+        let mut example: Value = serde_json::from_str(include_str!(
+            "../../../contracts/bridge/evt.bridge.turn.v3.examples/ok/ended-with-cut-summary.json"
+        ))
+        .unwrap();
+        let body = &mut example["body"];
+        turn(body, 3).unwrap();
+        body["summary_truncated"] = json!("true");
+        assert!(turn(body, 3).is_err());
+        turn(body, 2).unwrap();
+    }
+
+    #[test]
+    fn v3_requires_a_positive_count_when_a_shared_message_is_referenced() {
+        let example: Value = serde_json::from_str(include_str!(
+            "../../../contracts/bridge/evt.bridge.turn.v3.examples/ok/ended-with-shared-message.json"
+        ))
+        .unwrap();
+        let mut body = example["body"].clone();
+        body.as_object_mut().unwrap().remove("last_message_parts");
+        turn(&body, 3).unwrap();
+        body["last_message_parts"] = json!(1);
+        turn(&body, 3).unwrap();
+        for invalid in [json!(0), json!(-1), json!(1.5), json!("1"), Value::Null] {
+            body["last_message_parts"] = invalid;
+            assert!(turn(&body, 3).is_err());
+            turn(&body, 2).unwrap();
+        }
+    }
+
+    #[test]
     fn a_refused_ready_is_an_implementors_and_names_its_pushed_head() {
         macro_rules! example {
             ($path:literal) => {{
@@ -1355,6 +1467,45 @@ mod tests {
         let mut old = example!("evt.bridge.turn.v2.examples/ok/failed.json");
         old["ready_refused"] = json!({"head": "x"});
         turn(&old, 2).unwrap();
+    }
+
+    #[test]
+    fn retries_keep_both_ids_across_restart_and_distinguish_evts() {
+        for (cause, again, refused) in [
+            ("failed", Some(1), false),
+            ("quota", None, false),
+            ("refused", None, true),
+        ] {
+            let retry = |origin| {
+                let mut step = assigned(At::of(60, origin), None);
+                let request = json!({"at":60,"kind":"note.assign","body":{},
+                    "again":again,"refused":refused});
+                let mut request: Resent = serde_json::from_value(request).unwrap();
+                request.at_in = origin;
+                step.resent = Some(Box::new(request));
+                step
+            };
+            let old = retry(None);
+            let scope = crate::review::scope(&old.worker.task);
+            assert_eq!(saved(&old).id(), format!("route-{cause}-60-{scope}"));
+            assert_eq!(
+                saved(&old).note().id,
+                Some(format!("assign-{cause}-60-{scope}"))
+            );
+            let [a, b] = [0, 1].map(|ns| {
+                retry(Some(Origin::of(
+                    Time::UNIX_EPOCH + chrono::Duration::nanoseconds(ns),
+                )))
+            });
+            assert_ne!(a.id(), b.id());
+            assert_ne!(a.note().id, b.note().id);
+            for step in [a, b] {
+                let restored = saved(&step);
+                assert_eq!(restored.id(), step.id());
+                assert_eq!(restored.note().id, step.note().id);
+                assert_eq!(restored.note().about.unwrap().step, Some(step.id()));
+            }
+        }
     }
 
     #[test]

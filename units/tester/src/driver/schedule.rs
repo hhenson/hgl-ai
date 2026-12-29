@@ -260,6 +260,7 @@ impl<'a> Schedule<'a> {
                         st.reason = Some(why);
                     }
                     None => {
+                        st.resources = spec.resources.iter().map(|r| r.record.clone()).collect();
                         st.log = Some(ctx.log(step).display().to_string());
                         self.slots[index].prepared = Some((spec, st));
                         return true;

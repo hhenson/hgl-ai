@@ -906,9 +906,13 @@ impl Handler {
             return event.send(&self.bus, &self.doc, &self.cfg.name, row).await;
         }
         let journaled = row.is_some();
-        if let Some(row) = row {
+        if let Some(mut row) = row {
             let mut doc = self.bus.record(&self.doc).await?;
             ensure!(doc.value["turn"]["id"] == self.turn, "turn ended");
+            if row["kind"] == "build" && row["purpose"] == "ready" {
+                // Keep the turn's rule with the wait after its draft is cleared.
+                row["ready_flow"] = doc.value["turn"]["flow"].clone();
+            }
             let mut next = doc.value.clone();
             Self::insert_ask(&mut next, row)?;
             if let Err(error) = doc.save(&self.bus, next).await {
@@ -1477,6 +1481,48 @@ mod relay_tests {
         (p, handler, ready)
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn ready_must_repeat_the_saved_rule_even_after_the_rules_change() {
+        let (p, handler, _) = ready_relay().await;
+        let mut message = json!({"kind":"evt.roles.ready","body":{"text":"Release passed"},
+            "about":{"repo":"demo","issue":12,"pr":40,"head":"a".repeat(40)}});
+        let rule = json!({"id":"first","rev":17,"needs":["tested-alone"]});
+        message["body"]["rule"] = rule.clone();
+        let error = handler.send(&message).await.unwrap_err();
+        assert!(error.to_string().contains("Omit Ready.rule"));
+        assert!(p.hub.stored().is_empty());
+        {
+            let mut doc = handler.bus.record(&handler.doc).await.unwrap();
+            let mut next = doc.value.clone();
+            next["turn"]["flow"] = rule.clone();
+            doc.save(&handler.bus, next).await.unwrap();
+        }
+        p.hub
+            .connect("rules")
+            .doc_create(RULES, json!({"flow":[]}))
+            .await
+            .unwrap();
+        for wrong in [
+            json!({"id":"other","rev":17,"needs":["tested-alone"]}),
+            json!({"id":"first","rev":18,"needs":["tested-alone"]}),
+            json!({"id":"first","rev":17,"needs":[]}),
+            Value::Null,
+        ] {
+            message["body"]["rule"] = wrong;
+            let error = handler.send(&message).await.unwrap_err();
+            assert!(error.to_string().contains("Copy this turn's flow"));
+        }
+        message["body"].as_object_mut().unwrap().remove("rule");
+        let error = handler.send(&message).await.unwrap_err();
+        assert!(error.to_string().contains("Copy this turn's flow"));
+        assert!(p.hub.stored().is_empty());
+        message["body"]["rule"] = rule.clone();
+        handler.send(&message).await.unwrap();
+        assert_eq!(p.hub.stored().len(), 1);
+        let event = p.hub.stored()[0].decode().unwrap();
+        assert_eq!(event.body["rule"], rule);
+    }
+
     fn deferred_ready() -> Value {
         let head = "a".repeat(40);
         json!({"kind":"req.builder.run","about":{"repo":"demo","issue":12,"head":head},
@@ -1492,6 +1538,7 @@ mod relay_tests {
         assert_eq!(asks[0]["ref"], request.body["id"]);
         assert_eq!(asks[0]["head"], request.body["head"]);
         assert_eq!(asks[0]["expected"], "release");
+        assert_eq!(asks[0].get("ready_flow"), Some(&doc.value["turn"]["flow"]));
         assert!(asks[0].get("request").is_none());
     }
 
@@ -1512,6 +1559,12 @@ mod relay_tests {
 
     async fn recorded_ready_after_timeout(retry: bool, cut_cleanup: bool) {
         let (p, handler, _) = ready_relay().await;
+        if cut_cleanup {
+            let mut doc = handler.bus.record(&handler.doc).await.unwrap();
+            let mut next = doc.value.clone();
+            next["turn"]["flow"] = json!({"id":"demo","rev":17,"needs":["tested-alone"]});
+            doc.save(&handler.bus, next).await.unwrap();
+        }
         let ask = deferred_ready();
         let send = handler.send_result(&ask, None);
         tokio::pin!(send);

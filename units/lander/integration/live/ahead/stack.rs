@@ -42,8 +42,13 @@ async fn replace(run: &Run, pr: u64) -> Result<()> {
 }
 
 pub(super) async fn leaves(run: &Run, pr: u64) -> Result<()> {
-    let head = run.fleet.on(&format!("refs/pull/{pr}/head")).await?;
-    let item = json!({"repo":"demo","pr":pr,"head":head,"at":1,"id":format!("land-{pr}")});
+    // Train admission advances the entry's revision.
+    let queue = run.fleet.hub("lander").doc_get(QUEUE).await?.unwrap();
+    let asks = hgl_ai_lander::queue::read_document("demo", &queue.value)?;
+    let ask = asks.iter().find(|ask| ask.pr == pr).unwrap();
+    let item = json!({
+        "repo":ask.repo,"pr":pr,"head":ask.head,"at":ask.revision,"id":ask.request
+    });
     let body = json!({"way":"drop","item":item,"reason":"gone"});
     let drop = Draft::new("req.lander.override", body).id(format!("drop-{pr}"));
     let reply = run.fleet.ask("operator", drop).await?;

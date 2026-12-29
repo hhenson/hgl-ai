@@ -29,6 +29,8 @@ mod distil;
 mod ended;
 #[path = "escalate/mod.rs"]
 mod escalate;
+#[path = "follow_check/mod.rs"]
+mod follow_check;
 #[path = "layers/mod.rs"]
 mod layers;
 #[path = "lines/mod.rs"]
@@ -347,9 +349,12 @@ exec '{}' --exact role_helper --nocapture 3>&1 >/dev/null"#,
         if helper.exists() { helper } else { program() }
     }
     fn command(&self, req: &Value) -> Command {
+        self.role_command("turn", req)
+    }
+    fn role_command(&self, action: &str, req: &Value) -> Command {
         fs::write(self.root.join("request"), req.to_string()).unwrap();
         let mut cmd = Command::new(self.role());
-        cmd.args(["roles", "turn", "--request", "request", "--json"])
+        cmd.args(["roles", action, "--request", "request", "--json"])
             .current_dir(&self.root)
             .env("TMPDIR", self.root.join("scratch"))
             .env("XDG_STATE_HOME", self.root.join("state"))

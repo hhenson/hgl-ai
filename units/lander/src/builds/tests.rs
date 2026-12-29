@@ -253,6 +253,8 @@ async fn the_gate_passes_with_the_replacement_build_and_test() -> Result<()> {
         change: None,
         originals: &[],
         after: 0,
+        visit: None,
+        moved: None,
         asked: &plan::Asked::new(),
         past: None,
         recorded: None,
@@ -564,7 +566,7 @@ async fn a_reused_release_run_must_execute_every_test_step() {
             .unwrap();
         assert!(
             DispatchPass::default()
-                .read(&hub.connect("lander"), RUN, id)
+                .read(&hub.connect("lander"), RUN, id, false)
                 .await
                 .is_err()
         );
