@@ -9,7 +9,7 @@
       "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
     },
     "step": {
-      "description": "v2's field: the artifact, by the path that its step's `artifacts` names in the build's summary (`artifacts/<step>/<path>`). Any name that v2 collects, spaces and all; no part of the path is `.` or `..`. The builder serves only a path that the build's summary lists, exactly, and that resolves inside that build's artifact directory.",
+      "description": "v2's field: the artifact, by the path that its step's `artifacts` names in the build's summary (`artifacts/<step>/<path>`). Any name that v2 collects, spaces and all; no part of the path is `.` or `..`. The builder serves only a path that the build's summary lists, exactly, and that resolves inside that build's artifact directory. A made or taken resources row also lists a path under artifacts/@resource/, served by the ID of the build listing it.",
       "type": "string",
       "pattern": "^artifacts(/([^/.][^/]*|\\.[^/.][^/]*|\\.\\.[^/]+))+$"
     },
