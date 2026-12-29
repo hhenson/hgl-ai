@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.tester.verdict, a whole event. For Ready the tester copies head, base_sha and tree from the build it tested. The Ready reader matches these fields and the build id with that build before using the verdict.",
+  "description": "Level: the task's. evt.tester.verdict, a whole event. For Ready the tester copies head, base_sha and tree from the build it tested. The Ready reader matches these fields and the build id with that build before using the verdict.",
   "oneOf": [
     {
       "$ref": "evt.tester.verdict.v1.schema.json",
