@@ -197,15 +197,16 @@
       "items": {
         "type": "object",
         "properties": {
-          "name": {"$ref": "resource.v1.schema.json#/properties/name"},
-          "mode": {"$ref": "resource.v1.schema.json#/properties/mode"},
+          "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_]{0,39}$"},
+          "mode": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
           "key": {
             "type": "string",
             "pattern": "^[0-9a-f]{64}$",
-            "description": "Resource input key (file.builder.recipe.v2)."
+            "description": "Resource input key (resource.v1)."
           },
           "artifact": {
-            "$ref": "req.builder.artifact.v1.schema.json#/properties/step",
+            "type": "string",
+            "pattern": "^artifacts(/([^/.][^/]*|\\.[^/.][^/]*|\\.\\.[^/]+))+$",
             "description": "Reserved path artifacts/@resource/NAME/MODE.tar. Fetch with req.builder.artifact.v1 using this path as step and this build ID for both made and taken. The tar contains the contents of output at its root."
           },
           "digest": {

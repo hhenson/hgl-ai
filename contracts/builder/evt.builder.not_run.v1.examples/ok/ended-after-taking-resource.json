@@ -1,0 +1,44 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000019",
+    "kind": "evt.builder.not_run",
+    "v": 1,
+    "time": "20261218T173100Z",
+    "sender": "builder",
+    "about": {
+      "repo": "sample",
+      "pr": 27,
+      "head": "081758b904176822cd468d609fe391b124fd07d3"
+    }
+  },
+  "body": {
+    "v": 1,
+    "id": "20261218-173000-9a2ef1",
+    "repo": "sample",
+    "head": "081758b904176822cd468d609fe391b124fd07d3",
+    "base": "main",
+    "host": "lab1",
+    "platform": "linux",
+    "arch": "x86_64",
+    "executor": "local",
+    "status": "stopped",
+    "reason": "ended by the operator's override",
+    "started_at": "20261218T173000Z",
+    "log_dir": "",
+    "steps": [],
+    "purpose": "gate",
+    "unit": "sample",
+    "requester": "lander",
+    "not_run_cause": "ended",
+    "resources": [
+      {
+        "name": "support_lib",
+        "mode": "sanitized",
+        "key": "3333333333333333333333333333333333333333333333333333333333333333",
+        "status": "taken",
+        "artifact": "artifacts/@resource/support_lib/sanitized.tar",
+        "digest": "4444444444444444444444444444444444444444444444444444444444444444"
+      }
+    ]
+  }
+}
