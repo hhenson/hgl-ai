@@ -82,15 +82,23 @@ impl Layout {
         self.confine(&self.root.join(seat.as_str()))
     }
 
-    /// `<work_root>/<seat>/<repo>-<issue>` or `.../<repo>-<pr>-review`.
+    /// `<work_root>/<seat>/<repo>-<issue>` or `.../<repo>-<pr>-review`. Without a seat,
+    /// `<work_root>/.tasks/<repo>-<issue>/<repo>-<issue>`: a `#` in the path of a build
+    /// stops Java's own JDK and starts a comment in the makefiles GCC writes for LTO.
     pub fn task_dir(&self, seat: &Seat, task: &TaskKey, review: bool) -> Result<PathBuf> {
         check_repo(&task.repo)?;
         if task.issue == 0 {
             return Err(TreeError::Invalid("issue number 0".into()));
         }
         if seat.absent() {
-            let name = task.to_string();
-            return self.confine(&self.root.join(".tasks").join(&name).join(&name));
+            let tasks = self.root.join(".tasks");
+            // A place made under its former name keeps it until it is removed.
+            let former = task.to_string();
+            let name = match tasks.join(&former).symlink_metadata() {
+                Ok(_) => former,
+                Err(_) => task_dir_name(task, false),
+            };
+            return self.confine(&tasks.join(&name).join(&name));
         }
         self.confine(&self.seat_dir(seat)?.join(task_dir_name(task, review)))
     }
@@ -256,6 +264,15 @@ mod tests {
             l.task_dir(&seat("r1"), &t, true).unwrap(),
             root.join("r1/hgl-compiler-980-review")
         );
+        // Without a seat no `#`, but a place of the former name is used until it goes.
+        let place = |name: &str| root.join(".tasks").join(name).join(name);
+        let dir = || l.task_dir(&Seat::default(), &t, false).unwrap();
+        assert_eq!(dir(), place("hgl-compiler-980"));
+        let former = place("hgl-compiler#980");
+        std::fs::create_dir_all(&former).unwrap();
+        assert_eq!(dir(), former);
+        std::fs::remove_dir_all(former.parent().unwrap()).unwrap();
+        assert_eq!(dir(), place("hgl-compiler-980"));
         assert_eq!(
             l.clone_dir("hgl_spec").unwrap(),
             root.join("clones/hgl_spec")

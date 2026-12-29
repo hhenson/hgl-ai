@@ -83,7 +83,7 @@ fn a_lost_answer_is_told_again() {
         let draft = match (whole, key) {
             (false, _) => salvage.to_owned(),
             (true, MAIN) => salvage.join("src/draft"),
-            (true, _) => salvage.join("demo#12/src/draft"),
+            (true, _) => salvage.join("demo-12/src/draft"),
         };
         assert!(fs::read_to_string(draft).unwrap().contains("draft"));
         // A request at a task's end hears of no saved work, and changes no answer.
@@ -118,8 +118,8 @@ fn a_lost_answer_with_copies_alone_names_them() {
     unheard(&f, KEY);
     let told = asked_again(&f, KEY);
     assert!(told["salvage"].is_null(), "{told}");
-    assert_eq!(told["kept"]["files"], json!(["demo#12/measured.txt"]));
-    let copy = dir(&told["kept"]).join("demo#12/measured.txt");
+    assert_eq!(told["kept"]["files"], json!(["demo-12/measured.txt"]));
+    let copy = dir(&told["kept"]).join("demo-12/measured.txt");
     assert_eq!(fs::read_to_string(copy).unwrap(), "42 ms");
 }
 
@@ -206,7 +206,7 @@ fn a_stopped_rebase_and_an_ignored_file() {
         stalled(&f, &["make"], ask, REMOVE);
         stalled(&f, &["remove", KEY], Value::Null, REMOVE);
 
-        let src = kept(&f, KEY).join("demo#12/src");
+        let src = kept(&f, KEY).join("demo-12/src");
         assert_eq!(fs::read_to_string(src.join("ignored")).unwrap(), "keep me");
         tree = goes_on(&f, life);
         ask = of(life);
@@ -222,7 +222,7 @@ fn a_stopped_rebase_and_an_ignored_file() {
 
 #[test]
 fn a_record_that_cannot_be_read() {
-    for name in ["demo#12/task.json", "life.json"] {
+    for name in ["demo-12/task.json", "life.json"] {
         let f = Fixture::new();
         f.ok(&["make"], of(70));
         f.free(KEY, turn("impl"));
@@ -245,7 +245,7 @@ fn a_record_that_cannot_be_read() {
         let saved = kept(&f, KEY);
         let read = |name: &str| fs::read_to_string(saved.join(name)).unwrap();
         assert_eq!(read(name), "{");
-        assert_eq!(read("demo#12/src/draft"), "draft");
+        assert_eq!(read("demo-12/src/draft"), "draft");
         assert_eq!(read("kept.json"), "theirs");
         f.err(&["make"], of(71), "removed");
         if name == "life.json" {
@@ -285,7 +285,7 @@ fn a_mark_that_lost_the_life() {
         f.ok(&["make"], of(70));
         f.free(KEY, turn("impl"));
         f.ok(&["remove", KEY], Value::Null);
-        let path = f.root.join("work/.tasks/.removed-demo#12");
+        let path = f.root.join("work/.tasks/.removed-demo-12");
         if gone {
             fs::remove_file(&path).unwrap();
             stalled(&f, &["make"], of(70), REMOVE);
@@ -312,7 +312,7 @@ fn a_first_life_whose_mark_is_lost() {
         f.ok(&["make"], make());
         f.free(KEY, turn("impl"));
         f.ok(&["remove", KEY], Value::Null);
-        let mark = f.root.join("work/.tasks/.removed-demo#12");
+        let mark = f.root.join("work/.tasks/.removed-demo-12");
         fs::remove_file(&mark).unwrap();
         if bare {
             // What earlier versions wrote for a place that was never made.
@@ -354,7 +354,7 @@ fn a_removal_that_lost_a_patch() {
         fs::write(&lock, "held").unwrap();
         f.err(&SALVAGE, Value::Null, "tree");
         fs::remove_file(&lock).unwrap();
-        let mark = fs::read(f.root.join("work/.tasks/.removed-demo#12")).unwrap();
+        let mark = fs::read(f.root.join("work/.tasks/.removed-demo-12")).unwrap();
         let mark: Value = serde_json::from_slice(&mark).unwrap();
         let index = &mark["result"]["salvage"];
         let patches = fs::read(index.as_str().unwrap()).unwrap();
@@ -394,9 +394,9 @@ fn a_removal_that_lost_a_patch() {
         let named: Vec<_> = named.values().collect();
         assert!(named.contains(&other) && named.contains(&&json!(left)));
         // The copies of files beside the checkouts are still named.
-        assert_eq!(gone["kept"]["files"], json!(["demo#12/measured.txt"]));
+        assert_eq!(gone["kept"]["files"], json!(["demo-12/measured.txt"]));
         let kept = Path::new(gone["rest"].as_str().unwrap());
-        for name in ["demo#12", "demo#12-test"] {
+        for name in ["demo-12", "demo-12-test"] {
             let draft = kept.join(name).join("src/draft");
             assert_eq!(fs::read_to_string(draft).unwrap(), "draft");
         }
@@ -414,13 +414,13 @@ fn a_renewal_of_a_mark_that_was_cut_short() {
         f.free(KEY, turn("impl"));
         f.ok(&["remove", KEY], Value::Null);
         let places = f.root.join("work/.tasks");
-        let mark = places.join(".removed-demo#12");
-        let moved = f.root.join("work/salvage/mark-demo#12-abc123/mark.json");
+        let mark = places.join(".removed-demo-12");
+        let moved = f.root.join("work/salvage/mark-demo-12-abc123/mark.json");
         fs::create_dir_all(&moved).unwrap();
         fs::write(moved.join("held"), "held").unwrap();
         fs::remove_file(&mark).unwrap();
         let number = json!({"life":70,"moving":[moved]}).to_string();
-        let numbered = places.join(".life-demo#12");
+        let numbered = places.join(".life-demo-12");
         fs::write(&numbered, &number).unwrap();
         stalled(&f, &["make"], of(70), REMOVE);
         if plain {
@@ -451,13 +451,13 @@ fn a_renewal_that_stopped_before_the_next_mark() {
     f.free(KEY, turn("impl"));
     f.ok(&["remove", KEY], Value::Null);
     let places = f.root.join("work/.tasks");
-    let mark = places.join(".removed-demo#12");
+    let mark = places.join(".removed-demo-12");
     fs::write(&mark, "{").unwrap();
-    let saved = f.root.join("work/salvage/mark-demo#12-abc123/mark.json");
+    let saved = f.root.join("work/salvage/mark-demo-12-abc123/mark.json");
     fs::create_dir_all(saved.parent().unwrap()).unwrap();
     fs::hard_link(&mark, &saved).unwrap();
     let number = json!({"life":70,"moving":[saved]});
-    fs::write(places.join(".life-demo#12"), number.to_string()).unwrap();
+    fs::write(places.join(".life-demo-12"), number.to_string()).unwrap();
     let gone = f.ok(&SALVAGE, Value::Null);
     assert_eq!(gone["salvage"], json!(saved));
     assert_eq!(fs::read_to_string(&saved).unwrap(), "{");
@@ -475,7 +475,7 @@ fn a_directory_in_place_of_the_mark_of_a_stopped_removal() {
         let lock = f.root.join("work/clones/demo/refs/heads/q12-fix.lock");
         fs::write(&lock, "held").unwrap();
         f.err(&["remove", KEY], Value::Null, "tree");
-        let mark = f.root.join("work/.tasks/.removed-demo#12");
+        let mark = f.root.join("work/.tasks/.removed-demo-12");
         fs::remove_file(&mark).unwrap();
         fs::create_dir(&mark).unwrap();
         fs::write(mark.join("held"), "held").unwrap();
@@ -516,7 +516,7 @@ fn a_kept_place_of_an_earlier_life_still_counts() {
         &f,
         &REOPEN,
         Value::Null,
-        "unsaved work in salvage/kept-demo#12-",
+        "unsaved work in salvage/kept-demo-12-",
     );
     fs::rename(saved, f.root.join("dealt-with")).unwrap();
     f.ok(&REOPEN, Value::Null);
@@ -541,7 +541,7 @@ fn a_staged_patch_of_an_earlier_life_still_counts() {
     let mut lines = text.lines();
     let staged = lines.find_map(|line| line.strip_prefix("# staged patch: "));
     let staged = Path::new(staged.unwrap());
-    let path = f.root.join("work/.tasks/.removed-demo#12");
+    let path = f.root.join("work/.tasks/.removed-demo-12");
     let mut mark: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     mark.as_object_mut().unwrap().remove("saved").unwrap();
     fs::write(&path, mark.to_string()).unwrap();
@@ -572,10 +572,10 @@ fn short_answer(gone: &Value, path: &Path) {
     assert!(gone.to_string().len() < 64 << 10);
     let mark: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     let listed = &mark["result"]["kept"];
-    assert_eq!(listed["files"], json!(["demo#12/measured.txt"]));
+    assert_eq!(listed["files"], json!(["demo-12/measured.txt"]));
     assert_eq!(listed["left"].as_array().unwrap().len(), 800);
     assert_eq!(gone["kept"], json!({"dir":listed["dir"]}));
-    assert!(dir(&gone["kept"]).join("demo#12/measured.txt").is_file());
+    assert!(dir(&gone["kept"]).join("demo-12/measured.txt").is_file());
 }
 
 /// The record of a removal can be long. Each of its references outlives the removal and the
@@ -594,7 +594,7 @@ fn a_long_record_loses_no_saved_work() {
     many_links(&tree, 800);
     f.free(KEY, turn("impl"));
     let gone = f.ok(&SALVAGE, Value::Null);
-    let path = f.root.join("work/.tasks/.removed-demo#12");
+    let path = f.root.join("work/.tasks/.removed-demo-12");
     assert!(fs::metadata(&path).unwrap().len() > 1 << 20);
     short_answer(&gone, &path);
     assert!(gone.get("rest").is_none(), "the place was kept");
@@ -627,7 +627,7 @@ fn a_long_record_loses_no_saved_work() {
         let copies = record["after"]["result"]["kept"].as_object().unwrap();
         assert_eq!(copies.len(), 1);
         let copies = Path::new(copies["dir"].as_str().unwrap());
-        assert!(copies.join("demo#12/measured.txt").is_file());
+        assert!(copies.join("demo-12/measured.txt").is_file());
     }
     let name = staged.file_name().unwrap().to_str().unwrap();
     let left = format!("unsaved work in salvage/{name}");
@@ -655,12 +655,12 @@ fn a_place_with_too_many_files_to_list() {
     let saved = kept(&f, KEY);
     for entry in fs::read_dir(f.root.join("work/salvage")).unwrap() {
         let name = entry.unwrap().file_name().into_string().unwrap();
-        assert!(name.starts_with("kept-demo#12-"), "{name}");
+        assert!(name.starts_with("kept-demo-12-"), "{name}");
     }
     let note = fs::read_to_string(format!("{}.json", saved.display())).unwrap();
     assert!(note.contains("too many to list"), "{note}");
     // Beside the links are `src` and the records.
-    let saved = saved.join("demo#12");
+    let saved = saved.join("demo-12");
     assert!(fs::read_dir(&saved).unwrap().count() > 3000);
     let staged = ["diff", "--cached", "--name-only"];
     let staged = f.git.run(&saved.join("src"), staged).unwrap();
@@ -680,7 +680,7 @@ fn a_patch_of_a_salvage_that_stopped_is_named() {
     f.free(&format!("{KEY}=debug"), turn("debug"));
     fs::write(debug.join("task.json"), "{").unwrap();
     let saved = kept(&f, KEY);
-    let draft = saved.join("demo#12/src/draft");
+    let draft = saved.join("demo-12/src/draft");
     assert_eq!(fs::read_to_string(draft).unwrap(), "draft");
     let note = fs::read(format!("{}.json", saved.display())).unwrap();
     let note: Value = serde_json::from_slice(&note).unwrap();
@@ -729,7 +729,7 @@ fn a_checkout_whose_link_is_a_fifo() {
             .success()
     );
     stalled(&f, &["remove", KEY], Value::Null, REMOVE);
-    let draft = kept(&f, KEY).join("demo#12/src/draft");
+    let draft = kept(&f, KEY).join("demo-12/src/draft");
     assert_eq!(fs::read_to_string(draft).unwrap(), "draft");
     goes_on(&f, 70);
 }
@@ -770,7 +770,7 @@ fn a_partial_tree_with_a_file_of_another() {
     fs::remove_file(debug.join("task.json")).unwrap();
     fs::write(debug.join("handoff.md"), "keep").unwrap();
     stalled(&f, &["copy"], copy("debug", &f.head), REMOVE);
-    let saved = kept(&f, KEY).join("demo#12-debug/handoff.md");
+    let saved = kept(&f, KEY).join("demo-12-debug/handoff.md");
     assert_eq!(fs::read_to_string(saved).unwrap(), "keep");
     let mut next = copy("debug", &f.head);
     next["life"] = 70.into();
@@ -801,7 +801,7 @@ fn a_mark_that_cannot_be_read() {
     f.ok(&["make"], of(70));
     f.free(KEY, turn("impl"));
     f.ok(&["remove", KEY], Value::Null);
-    let mark = f.root.join("work/.tasks/.removed-demo#12");
+    let mark = f.root.join("work/.tasks/.removed-demo-12");
     // Each damaged mark is saved, also two at the same second.
     let saved = ["{", "["].map(|text| {
         fs::write(&mark, text).unwrap();
@@ -833,12 +833,12 @@ fn a_removal_whose_journal_cannot_be_read() {
     f.err(&SALVAGE, Value::Null, "tree");
     fs::remove_file(blocked).unwrap();
     let places = f.root.join("work/.tasks");
-    fs::write(places.join(".removed-demo#12"), "{").unwrap();
-    fs::write(places.join(".retired-demo#12/.removal.json"), "{").unwrap();
+    fs::write(places.join(".removed-demo-12"), "{").unwrap();
+    fs::write(places.join(".retired-demo-12/.removal.json"), "{").unwrap();
     stalled(&f, &["remove", KEY], Value::Null, REMOVE);
     stalled(&f, &["make"], of(70), REMOVE);
     let saved = kept(&f, KEY);
-    let draft = saved.join("demo#12/src/draft");
+    let draft = saved.join("demo-12/src/draft");
     assert_eq!(fs::read_to_string(draft).unwrap(), "draft");
     opened_by_hand(&f, &saved);
 }

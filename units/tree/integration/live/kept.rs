@@ -210,7 +210,7 @@ fn a_fifo_in_place_of_the_hook_is_refused_without_a_wait() {
     f.ok(&["make"], make());
     // And in place of the log, when the list is removed. A link is refused too.
     let log = shared(&f).join("logs/refs/stash");
-    let src = f.root.join("work/.tasks/demo#12/demo#12/src");
+    let src = f.root.join("work/.tasks/demo-12/demo-12/src");
     stash_unhooked(&f, &src, "one\n");
     let moved = f.root.join("log");
     fs::rename(&log, &moved).unwrap();
@@ -362,21 +362,21 @@ fn removal_keeps_the_files_beside_the_checkouts_of_work_that_did_not_land() {
     assert_eq!(
         kept["files"],
         json!([
-            "demo#12/.tmp-results.csv",
-            "demo#12/life.json",
-            "demo#12/measured.txt",
-            "demo#12-test/run.log",
+            "demo-12/.tmp-results.csv",
+            "demo-12/life.json",
+            "demo-12/measured.txt",
+            "demo-12-test/run.log",
             "notes"
         ])
     );
-    assert_eq!(kept["left"], json!(["demo#12/large", "demo#12/link"]));
+    assert_eq!(kept["left"], json!(["demo-12/large", "demo-12/link"]));
     let to = dir(kept);
     assert_eq!(to.parent().unwrap(), f.root.join("work/salvage"));
     for (name, text) in [
-        ("demo#12/.tmp-results.csv", "1,2"),
-        ("demo#12/life.json", "{}"),
-        ("demo#12/measured.txt", "42 ms"),
-        ("demo#12-test/run.log", "failed"),
+        ("demo-12/.tmp-results.csv", "1,2"),
+        ("demo-12/life.json", "{}"),
+        ("demo-12/measured.txt", "42 ms"),
+        ("demo-12-test/run.log", "failed"),
         ("notes", "seen twice"),
     ] {
         assert_eq!(fs::read_to_string(to.join(name)).unwrap(), text);
@@ -421,5 +421,5 @@ fn removal_keeps_the_files_of_a_follow_up_that_did_not_land() {
         .unwrap();
     f.free(KEY, turn("impl"));
     let removed = f.ok(&["remove", KEY], Value::Null);
-    assert_eq!(removed["kept"]["files"], json!(["demo#12/measured.txt"]));
+    assert_eq!(removed["kept"]["files"], json!(["demo-12/measured.txt"]));
 }

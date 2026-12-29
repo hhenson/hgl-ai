@@ -4356,7 +4356,7 @@ fn a_retired_place_with_a_file_that_cannot_go_stands_aside() {
     use crate::place::{Place, publish};
     let e = env();
     let p = Place::parse(&e.trees, "build-1=demo=12").unwrap();
-    let left = p.retired().join("demo#12/tmp");
+    let left = p.retired().join("demo-12/tmp");
     std::fs::create_dir_all(&left).unwrap();
     std::fs::write(left.join("theirs"), "x").unwrap();
     let journal = serde_json::json!({"result":{"key":p.key,"salvage":null},"old":null,"life":7,
@@ -4447,10 +4447,10 @@ fn a_retired_place_goes_only_by_the_word_of_its_own_journal() {
             None => std::fs::remove_file(&path).unwrap(),
         }
         assert!(e.trees.remove_place(&p.key, false).is_err());
-        assert!(p.retired().join("demo#12/src/draft").is_file());
+        assert!(p.retired().join("demo-12/src/draft").is_file());
         let done = e.trees.remove_place(&p.key, true).unwrap();
         let kept = PathBuf::from(done["salvage"].as_str().unwrap());
-        assert!(kept.join("demo#12/src/draft").is_file());
+        assert!(kept.join("demo-12/src/draft").is_file());
         assert_eq!(p.life().unwrap().life, 8);
         assert!(!p.life().unwrap().unknown && p.removed().unwrap());
     }
@@ -4463,8 +4463,8 @@ fn an_earlier_versions_removal_keeps_its_patch() {
     use crate::place::{Place, publish};
     let e = env();
     let p = Place::parse(&e.trees, "build-1=demo=12").unwrap();
-    std::fs::create_dir_all(p.retired().join("demo#12/src")).unwrap();
-    std::fs::write(p.retired().join("demo#12/src/rest"), "rest").unwrap();
+    std::fs::create_dir_all(p.retired().join("demo-12/src")).unwrap();
+    std::fs::write(p.retired().join("demo-12/src/rest"), "rest").unwrap();
     let patch = e.root.join("work/salvage/task-demo-12.patch");
     let copies = serde_json::json!({"dir":"files-x","files":["notes"],"left":[]});
     std::fs::create_dir_all(patch.parent().unwrap()).unwrap();
@@ -4486,7 +4486,7 @@ fn an_earlier_versions_removal_keeps_its_patch() {
     assert_eq!(done["salvage"], serde_json::json!(patch));
     assert_eq!(done["kept"], copies);
     let kept = PathBuf::from(done["rest"].as_str().unwrap());
-    assert!(kept.join("demo#12/src/rest").is_file());
+    assert!(kept.join("demo-12/src/rest").is_file());
     assert_eq!(p.life().unwrap().life, 8);
     // The receipt alone guards both.
     let mark = std::fs::read_to_string(p.mark()).unwrap();
@@ -4513,7 +4513,7 @@ fn a_gate_tree_that_cannot_be_separated_holds_the_move() {
     let e = env();
     let p = Place::parse(&e.trees, "build-1=demo=12").unwrap();
     let retired = p.retired();
-    for tree in ["demo#12", "demo#12-gate"] {
+    for tree in ["demo-12", "demo-12-gate"] {
         std::fs::create_dir_all(retired.join(tree).join("src")).unwrap();
         std::fs::write(retired.join(tree).join("src/draft"), "draft").unwrap();
     }
@@ -4530,11 +4530,11 @@ fn a_gate_tree_that_cannot_be_separated_holds_the_move() {
     let stopped = e.trees.finish_place(&p);
     mode(0o700);
     assert!(stopped.is_err());
-    assert!(retired.join("demo#12/src/draft").is_file());
+    assert!(retired.join("demo-12/src/draft").is_file());
     assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 0);
     e.trees.finish_place(&p).unwrap();
-    assert!(kept.join("demo#12/src/draft").is_file());
-    assert!(!kept.join("demo#12-gate").exists() && !retired.exists());
+    assert!(kept.join("demo-12/src/draft").is_file());
+    assert!(!kept.join("demo-12-gate").exists() && !retired.exists());
 }
 
 /// hgl-ai#4780: the operator's command for a tree of v2 ends a removal that stopped behind
@@ -4726,7 +4726,7 @@ fn a_staged_patch_of_a_salvage_that_fails_is_named() {
     assert_eq!(files.len(), 1, "{note}");
     assert_eq!(files[0]["path"], serde_json::json!(staged));
     assert_eq!(salvage_names(&e, ".patch"), patches);
-    assert!(Path::new(kept).join("demo#12/src/mine").is_file());
+    assert!(Path::new(kept).join("demo-12/src/mine").is_file());
 }
 
 /// Review of #5104: the directory can turn read-only between the bundle and the outer patch,

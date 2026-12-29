@@ -697,7 +697,7 @@ fn ordinary_files_can_take_the_place_of_a_submodule() {
         let w = world();
         let f = &w.f;
         let key = format!("{KEY}=debug");
-        let mut tree = f.root.join("work/.tasks/demo#12/demo#12-debug");
+        let mut tree = f.root.join("work/.tasks/demo-12/demo-12-debug");
         if stopped {
             w.hide("core");
             w.error(&["copy"], copy("debug", &f.head), "tree");
@@ -1049,7 +1049,7 @@ fn the_operator_gets_past_work_in_a_submodule() {
 
     let gone = f.ok(&["remove", KEY, "--salvage"], Value::Null);
     assert!(!tree.parent().unwrap().exists());
-    let kept = PathBuf::from(gone["salvage"].as_str().unwrap()).join("demo#12/src");
+    let kept = PathBuf::from(gone["salvage"].as_str().unwrap()).join("demo-12/src");
     let status = |path: &str| {
         let at = kept.join(path);
         let top = f.git.run(&at, ["rev-parse", "--show-toplevel"]).unwrap();
@@ -1085,7 +1085,7 @@ fn a_submodule_whose_forge_does_not_answer_is_kept_whole() {
     assert_eq!(rev(f, &core, "HEAD"), mine);
     fs::rename(f.root.join("offline"), f.root.join("demo.git")).unwrap();
     let gone = f.ok(&["remove", KEY, "--salvage"], Value::Null);
-    let kept = PathBuf::from(gone["salvage"].as_str().unwrap()).join("demo#12/src");
+    let kept = PathBuf::from(gone["salvage"].as_str().unwrap()).join("demo-12/src");
     assert_eq!(rev(f, &kept.join(CORE), "HEAD"), mine);
     w.show("core");
     let mut next = again();
