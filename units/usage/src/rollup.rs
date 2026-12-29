@@ -22,7 +22,7 @@ use std::borrow::Cow;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use hgl_ai_kit::clock::{parse_stamp, utc_stamp};
 use hgl_ai_kit::hub::{is_head, is_host, is_model, is_repo, is_seat};
 use hgl_ai_kit::{Doc, Hub, HubError, Message, Seat, key_token};
