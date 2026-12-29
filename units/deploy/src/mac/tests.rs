@@ -1346,3 +1346,42 @@ fn a_failed_print_does_not_confirm_cleanup_of_either_label() {
     }
     assert!(f.sys.jobs.borrow().is_empty());
 }
+
+#[test]
+fn only_a_denial_inside_a_sandbox_withholds_the_rehearsal() {
+    let answer = |code, stderr: &str| -> Result<Output> {
+        Ok(Output {
+            code,
+            stderr: stderr.into(),
+            ..Default::default()
+        })
+    };
+    let unstarted =
+        |errno| -> Result<Output> { Err(std::io::Error::from_raw_os_error(errno).into()) };
+    let refused = || {
+        answer(
+            Some(1),
+            "Could not print domain: 1: Operation not permitted\n",
+        )
+    };
+    let read = |confined, probe| fixture::access("user/471", confined, probe);
+    for denied in [refused(), unstarted(libc::EPERM)] {
+        assert_eq!(read(true, denied).unwrap(), fixture::Access::Withheld);
+    }
+    for denied in [refused(), unstarted(libc::EPERM)] {
+        let error = format!("{:#}", read(false, denied).unwrap_err());
+        assert!(error.contains("user/471") && error.contains("not permitted"));
+    }
+
+    for confined in [true, false] {
+        let usable = read(confined, answer(Some(0), "")).unwrap();
+        assert_eq!(usable, fixture::Access::Usable);
+        let absent = answer(Some(113), "Could not find domain");
+        for broken in [absent, answer(Some(1), "other"), answer(None, "")] {
+            assert!(read(confined, broken).is_err());
+        }
+        for errno in [libc::ENOENT, libc::EACCES] {
+            assert!(read(confined, unstarted(errno)).is_err());
+        }
+    }
+}

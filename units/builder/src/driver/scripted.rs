@@ -269,6 +269,19 @@ impl Build {
 }
 
 #[test]
+fn nonlocal_job_keeps_executor_failure_paths() {
+    let mut build = Build::new(&[("test", &[])]);
+    build.opts.sdk_authority = super::SdkAuthority::Current;
+    let reason = "cannot read /mnt/hgl/src/input";
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| StepRun {
+        error: Some(reason.into()),
+        ..Default::default()
+    });
+    let summary = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(summary.steps[0].reason.as_deref(), Some(reason));
+}
+
+#[test]
 fn unpinned_progress_carries_the_invocation_timeout() {
     let mut build = Build::new(&[("test", &[])]);
     build.recipe.steps[0].time = Some("2h".into());

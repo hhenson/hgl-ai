@@ -1,14 +1,23 @@
-/// A turn that runs through an outage of the refresh goes on, and ends once.
+/// A turn that runs through an outage of the refresh goes on, and ends once. Its command
+/// is a real process, which the outage finds before it has started roles. So Tokio's clock
+/// runs: a paused one could pass a deadline while the system has yet to run the process.
 #[cfg(feature = "integration")]
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_running_turn_survives_an_outage() {
     let mut h = H::new(json!([])).await;
     let release = h.opts.data_dir.join("release");
     let status = std::process::Command::new("mkfifo").arg(&release).status();
     assert!(status.unwrap().success());
+    // Open at both ends, so neither this open nor the write waits for the process, however
+    // late it starts. What is written stays in the pipe for it.
+    let mut gate = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&release)
+        .unwrap();
     let program = h.opts.data_dir.join("waits");
     let text = format!(
-        "#!/usr/bin/env bash\nread -r _ < '{}'\nexec '{}' \"$@\"\n",
+        "#!/usr/bin/env bash\nread -r _ < '{}' || exit 1\nexec '{}' \"$@\"\n",
         release.display(),
         h.opts.roles.display()
     );
@@ -26,11 +35,13 @@ async fn a_running_turn_survives_an_outage() {
     hub.stays(&h, 40).await;
     h.again(&hub);
     h.check_loop(&mut running).await;
-    // Opening the pipe waits for the turn, so another thread does it.
-    tokio::task::spawn_blocking(move || std::fs::write(release, "go\n").unwrap())
-        .await
-        .unwrap();
-    h.ack(&place).await;
+    // The hub went and came back while the turn had yet to reach roles.
+    assert!(hub.went());
+    assert!(h.roles.runs().is_empty());
+    assert_eq!(h.events("evt.bridge.turn").len(), 1);
+    std::io::Write::write_all(&mut gate, b"go\n").unwrap();
+    h.until_without_crash(|hub| hub.events(&place).contains(&Ev::Ack))
+        .await;
     let turns = h.events("evt.bridge.turn");
     assert_eq!(turns.len(), 2);
     assert_eq!(turns[1].body["outcome"], "clean");

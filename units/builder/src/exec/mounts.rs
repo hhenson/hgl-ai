@@ -65,32 +65,37 @@ impl Mounts {
         if !path.is_absolute() || path.parent().is_none() || path.starts_with("/mnt") {
             return Err(io::Error::other("invalid job mount source"));
         }
+        let guest = CString::new(format!("/mnt/hgl/{name}"))?;
+        if self.0.iter().any(|bind| bind.guest == guest) {
+            return Err(io::Error::other(format!(
+                "duplicate job mount /mnt/hgl/{name}"
+            )));
+        }
         self.0.push(Bind {
             host: CString::new(host.trim_end_matches('/'))?,
-            guest: CString::new(format!("/mnt/hgl/{name}"))?,
+            guest,
         });
         Ok(())
     }
 
     pub fn translate(&self, value: &str) -> String {
-        let mut out = String::new();
-        let mut rest = value;
-        while let Some(offset) = rest.find('/') {
-            out.push_str(&rest[..offset]);
-            rest = &rest[offset..];
-            if let Some((bind, tail)) = self.0.iter().find_map(|bind| {
-                let tail = rest.strip_prefix(bind.host.to_str().unwrap())?;
-                let boundary = tail.is_empty() || tail.starts_with(['/', ':', ' ', '"', '\'']);
-                boundary.then_some((bind, tail))
+        let mut out = value.to_owned();
+        for bind in &self.0 {
+            let host = bind.host.to_str().unwrap();
+            let guest = bind.guest.to_str().unwrap();
+            let matches = out
+                .match_indices(host)
+                .map(|(start, _)| start..start + host.len());
+            if let Some(mapped) = crate::redact::replace_path_matches(&out, matches, |span| {
+                let tail = &out[span.end..];
+                (tail.is_empty()
+                    || tail.starts_with(char::is_whitespace)
+                    || tail.starts_with(['/', ':', ';', ',', '"', '\'']))
+                .then_some((span.end, guest))
             }) {
-                out.push_str(bind.guest.to_str().unwrap());
-                rest = tail;
-            } else {
-                out.push('/');
-                rest = &rest[1..];
+                out = mapped;
             }
         }
-        out.push_str(rest);
         out
     }
 
@@ -262,6 +267,29 @@ mod tests {
             mounts.translate("/work/job 1/build/ccache"),
             "/mnt/hgl/build/ccache"
         );
+    }
+
+    #[test]
+    fn translate_only_path_starts_and_handle_lists() {
+        let mounts = job();
+        let unrelated = "/opt/project/sdk/lib https://example.com/sdk/api /sdk-old";
+        assert_eq!(mounts.translate(unrelated), unrelated);
+        assert_eq!(
+            mounts.translate("-DCMAKE_PREFIX_PATH=/sdk;/sdk/lib -Wl,-rpath,/sdk,-z,now"),
+            "-DCMAKE_PREFIX_PATH=/mnt/hgl/HGL_SDK_MAIN;/mnt/hgl/HGL_SDK_MAIN/lib -Wl,-rpath,/mnt/hgl/HGL_SDK_MAIN,-z,now"
+        );
+    }
+
+    #[test]
+    fn sdk_names_must_be_distinct_after_normalization() {
+        let mut mounts = job();
+        mounts
+            .add("/one", &crate::recipe::sdk_var("foo-bar"))
+            .unwrap();
+        let error = mounts
+            .add("/two", &crate::recipe::sdk_var("foo_bar"))
+            .unwrap_err();
+        assert!(error.to_string().contains("/mnt/hgl/HGL_SDK_FOO_BAR"));
     }
 
     #[test]

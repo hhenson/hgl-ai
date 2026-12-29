@@ -657,6 +657,7 @@ impl StepContext<'_> {
         let parsed = {
             let mut parsed = parsed;
             if ws.job.is_some()
+                && exec.kind() == "local"
                 && exec.platform() == crate::build::Platform::Linux
                 && let Ok(mounts) = crate::exec::mounts::Mounts::for_job(ws, exec)
             {
