@@ -1,0 +1,38 @@
+{
+  "repo": "sample",
+  "unit": "sample",
+  "step": [
+    {
+      "name": "check",
+      "run": "true"
+    }
+  ],
+  "resource": [
+    {
+      "name": "support_lib",
+      "paths": [
+        "src/**",
+        "build-support.sh"
+      ],
+      "run": "sh build-support.sh plain",
+      "platforms": [
+        "linux"
+      ],
+      "mode": "plain",
+      "output": "out/support"
+    },
+    {
+      "name": "support_lib",
+      "paths": [
+        "src/**",
+        "build-support.sh"
+      ],
+      "run": "sh build-support.sh sanitized",
+      "platforms": [
+        "linux"
+      ],
+      "mode": "sanitized",
+      "output": "out/support-sanitized"
+    }
+  ]
+}

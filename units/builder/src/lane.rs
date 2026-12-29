@@ -1441,12 +1441,11 @@ impl Lane {
             ws.base_sha = Some(base.clone());
             meta.base = Some(base);
         }
-        let merged_ready = purpose == "ready" && meta.base_sha.is_some();
         let whole = whole::planned(unit, purpose)
             .then(|| {
                 self.plan_whole(
                     &ws,
-                    if merged_ready { &candidate } else { &landed },
+                    &landed,
                     &candidate,
                     main,
                     (b["full"] == true, purpose.into()),
@@ -1454,17 +1453,14 @@ impl Lane {
             })
             .transpose()?;
         let pins = pins::moved(&landed, &candidate);
-        // A gate still runs the landed recipe with the candidate's pins.
-        // A different Ready recipe must neither answer that gate by head
-        // nor populate the active recipe's cache.
-        let mut gate_recipe = landed.clone();
-        pins::take(&mut gate_recipe, &pins);
-        let gate_compatible = !merged_ready || candidate == gate_recipe;
-        let mut recipe = if merged_ready || matches!(purpose, "iterate" | "custom") {
+        let mut recipe = if matches!(purpose, "iterate" | "custom") {
             candidate
         } else {
-            // Before its revision is taken, which then names the recipe that runs.
-            gate_recipe
+            // Both gate and Ready take only matching dependency revisions
+            // from the checkout before computing the recipe revision.
+            let mut recipe = landed.clone();
+            pins::take(&mut recipe, &pins);
+            recipe
         };
         ensure!(recipe.repo == repo, "wrong recipe repository");
         if !matches!(purpose, "iterate" | "custom") {
@@ -1486,7 +1482,6 @@ impl Lane {
         }
         let eligible = matches!(purpose, "artifact" | "release" | "gate" | "ready");
         let current_recipe = eligible
-            && gate_compatible
             && pins.is_empty()
             && (main == fetched_main || {
                 let latest = self.landed_recipe(&ws.src, repo, unit, &fetched_main, false);
@@ -1586,7 +1581,6 @@ impl Lane {
             whole.bind_proof(&mut inputs, meta.base_sha.as_deref(), id);
         }
         let ready_key = if purpose == "ready"
-            && gate_compatible
             && !left_for_train
             && (repo != crate::unit::HOME || !self.batch_tip(&ws.src, head)?)
             && compare::ready_reusable(&recipe, &ws)

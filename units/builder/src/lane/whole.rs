@@ -120,12 +120,12 @@ fn tests_of(text: &str) -> Result<Recipe> {
 }
 
 impl Lane {
-    /// A merged Ready plans both files at the verified checkout. Only a
-    /// head-only Ready compares from where the branch left main.
+    /// Use the landed build recipe and the verified checkout's tests.
+    /// Only a head-only Ready compares from where the branch left main.
     pub(super) fn plan_whole(
         &self,
         ws: &Workspace,
-        selected: &Recipe,
+        landed: &Recipe,
         candidate: &Recipe,
         main: &str,
         run: (bool, Purpose),
@@ -134,20 +134,19 @@ impl Lane {
         let text = text.ok().context("no tests.toml at the root")?;
         let tests = tests_of(&text)?;
         ensure!(
-            tests.repo == selected.repo
+            tests.repo == landed.repo
                 && tests
                     .unit
                     .as_ref()
-                    .is_none_or(|u| Some(u) == selected.unit.as_ref()),
+                    .is_none_or(|u| Some(u) == landed.unit.as_ref()),
             "tests.toml names another unit or repository"
         );
-        distinct(selected, &tests)?;
-        if selected != candidate {
-            distinct(candidate, &tests)?;
+        for recipe in [landed, candidate] {
+            distinct(recipe, &tests)?;
         }
         let base = self.merge_base(ws, main)?;
         let exec = self.exec.as_ref();
-        Ok(plan(exec, ws, &self.arch, (selected, &tests), base, run))
+        Ok(plan(exec, ws, &self.arch, (landed, &tests), base, run))
     }
 }
 

@@ -42,9 +42,17 @@ async fn queued_ready_takes_one_main_and_hands_off_the_merged_plan() {
     assert_eq!(site.saved(FIRST).await["status"], "queued");
     enable(&site);
     *site.script.main.lock().unwrap() = Some(MAIN);
-    *site.script.merged_recipe.lock().unwrap() = Some(format!(
+    *site.script.main_recipe.lock().unwrap() = Some(format!(
         "repo='hgl-ai'\nunit='{unit}'\n[[step]]\nname='new'\nrun='true'\n"
     ));
+    *site.script.merged_recipe.lock().unwrap() = Some(format!(
+        "repo='hgl-ai'\nunit='{unit}'\n[[step]]\nname='candidate'\nrun='true'\n"
+    ));
+    // Main advances again after the probe but before the merge checkout.
+    let script = Arc::downgrade(&site.script);
+    *site.script.free.lock().unwrap() = Some(Box::new(move || {
+        *script.upgrade().unwrap().main.lock().unwrap() = Some(RESTAGED_TIP);
+    }));
     fs::write(
         tests,
         "repo='hgl-ai'\n[[step]]\nname='new-test'\nrun='true'\n",
@@ -89,13 +97,17 @@ async fn queued_ready_takes_one_main_and_hands_off_the_merged_plan() {
     assert_eq!(row["base_sha"], MAIN);
     assert_eq!(row["compared"], MAIN);
     assert_eq!(row["head"], HEAD);
-    assert!(row["ready_key"].is_null());
+    assert!(row["ready_key"].is_string(), "{row}");
+    let steps = row["steps"].as_array().unwrap();
     assert!(
-        row["steps"]
-            .as_array()
-            .unwrap()
+        steps
             .iter()
-            .any(|s| s["name"] == "new")
+            .any(|s| s["name"] == "new" && s["status"] == "pass")
+    );
+    assert!(
+        !steps
+            .iter()
+            .any(|s| s["name"] == "old" || s["name"] == "candidate")
     );
     assert_eq!(row["test_plan"], json!([{"name":"new-test"}]));
     let events = site.memory.stored();
@@ -115,6 +127,60 @@ async fn queued_ready_takes_one_main_and_hands_off_the_merged_plan() {
     assert!(tree.makes.iter().any(|m| m["purpose"] == "gate"));
     let merges: Vec<_> = tree.makes.iter().filter_map(|m| m.get("merge")).collect();
     assert_eq!(merges, [&json!({"base":MAIN,"head":HEAD})]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn merged_tests_cannot_shadow_a_step_of_either_recipe() {
+    let unit = crate::unit::REPOSITORY;
+    for name in ["landed", "candidate"] {
+        let site =
+            Site::with_unit(unit, "[[step]]\nname='landed'\nrun='true'\n", None, |_| {}).await;
+        enable(&site);
+        *site.script.merged_recipe.lock().unwrap() = Some(format!(
+            "repo='hgl-ai'\nunit='{unit}'\n[[step]]\nname='candidate'\nrun='true'\n"
+        ));
+        fs::write(
+            site.root.path().join("task/src/tests.toml"),
+            format!("repo='hgl-ai'\n[[step]]\nname='{name}'\nrun='true'\n"),
+        )
+        .unwrap();
+        site.worker
+            .submit(site.h.clone(), request(&site, unit))
+            .await
+            .unwrap();
+        let row = site.ended(FIRST).await;
+        site.worker.drained().await;
+        assert_eq!(row["status"], "not-run", "{row}");
+        assert!(
+            row["reason"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("step {name} is in both")),
+            "{row}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn merged_ready_reuses_the_primary_checkout_on_a_build_only_host() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    enable(&site);
+    for id in [FIRST, SECOND] {
+        site.submit(id).await;
+        let row = site.ended(id).await;
+        site.worker.drained().await;
+        assert_eq!(row["status"], "pass", "{row}");
+        assert_eq!(row["gate_place"], true, "{row}");
+        site.script.tree.lock().unwrap().list = Some(json!([{"key":PLACE}]));
+    }
+    let tree = site.script.tree.lock().unwrap();
+    let merges: Vec<_> = tree
+        .makes
+        .iter()
+        .filter(|m| m["merge"].is_object())
+        .collect();
+    assert_eq!(merges.len(), 2);
+    assert!(merges.iter().all(|m| m["create"]["kind"] == "implement"));
 }
 
 #[tokio::test(start_paused = true)]

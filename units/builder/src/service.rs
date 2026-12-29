@@ -1285,7 +1285,14 @@ impl Worker {
         let history = self.history(h.as_ref()).await?;
         let rows = || history.values().map(|doc| &doc.value);
         deadline::usual(progress::median(rows(), r, false));
-        if r["purpose"] == "gate" {
+        let choose_main = r["purpose"] == "ready"
+            && r["ready_main"].is_null()
+            && r["resolved"]["main"].is_null()
+            && self.lane.cfg.waits.get().ready_mode.get(field(r, "repo")?)
+                == Some(&crate::waits::ReadyMode::Merged);
+        // Both kinds of merge can establish a detached primary checkout
+        // on a host where no author works on this task.
+        if r["purpose"] == "gate" || choose_main || r["ready_main"].is_string() {
             r["gate_place"] = rows()
                 .any(|old| {
                     old["host"] == r["host"]
@@ -1296,11 +1303,6 @@ impl Worker {
                 })
                 .into();
         }
-        let choose_main = r["purpose"] == "ready"
-            && r["ready_main"].is_null()
-            && r["resolved"]["main"].is_null()
-            && self.lane.cfg.waits.get().ready_mode.get(field(r, "repo")?)
-                == Some(&crate::waits::ReadyMode::Merged);
         if !choose_main && r["purpose"] == "ready" && r["ready_main"].is_null() {
             r["ready_main"] = false.into();
         }
@@ -1326,6 +1328,11 @@ impl Worker {
             let pin = self
                 .blocking(self.writing(r)?, move || lane.ready_main(&input, &stop))
                 .await??;
+            if !pin.is_string() {
+                // A Batch tip stays on the head-only path.
+                waiting.as_object_mut().unwrap().remove("gate_place");
+                r.as_object_mut().unwrap().remove("gate_place");
+            }
             waiting["ready_main"] = pin.clone();
             r["ready_main"] = pin;
             self.save_sure(h.as_ref(), &mut d).await?;
@@ -1364,7 +1371,7 @@ impl Worker {
         }
         r["work_key"] = job.work_key.clone().into();
         r["checked_base"] = job.checked_base.clone().into();
-        if r["purpose"] == "gate" {
+        if r["purpose"] == "gate" || r["ready_main"].is_string() {
             r["gate_place"] = (!tree_key.ends_with("=gate")).into();
         }
         if let Some(k) = job.ready_key.as_ref() {

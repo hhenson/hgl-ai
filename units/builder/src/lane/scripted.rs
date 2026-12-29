@@ -16,6 +16,7 @@ pub(crate) const PROCESSORS: usize = 2;
 pub(crate) const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const TREE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const RECIPE: &str = "dddddddddddddddddddddddddddddddddddddddd";
+const MAIN_RECIPE: &str = "ffffffffffffffffffffffffffffffffffffffff";
 const SECOND_RECIPE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 pub(crate) const MAIN: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
@@ -40,6 +41,8 @@ pub(crate) struct Script {
     pub unit: Option<&'static str>,
     pub ready_base: Option<&'static str>,
     pub main: Mutex<Option<&'static str>>,
+    /// An updated recipe at MAIN, independent of the candidate's edits.
+    pub main_recipe: Mutex<Option<String>>,
     pub merged_recipe: Mutex<Option<String>>,
     pub conflict: AtomicBool,
     pub merged: AtomicBool,
@@ -398,7 +401,16 @@ impl Executor for Script {
             ["--literal-pathspecs", "ls-tree", _, "--", "units/second"] => {
                 "040000 tree second\tunits/second"
             }
-            ["rev-parse", path] if path.ends_with(&recipe_suffix) => RECIPE,
+            ["rev-parse", path] if path.ends_with(&recipe_suffix) => {
+                if path.strip_suffix(&recipe_suffix) == Some(MAIN)
+                    && self.main_recipe.lock().unwrap().is_some()
+                {
+                    MAIN_RECIPE
+                } else {
+                    RECIPE
+                }
+            }
+            ["cat-file", "blob", MAIN_RECIPE] => &self.main_recipe.lock().unwrap().clone().unwrap(),
             ["cat-file", "blob", RECIPE] => &self.recipe,
             ["show", path] if *path == head_recipe && changed => merged_recipe.as_deref().unwrap(),
             ["show", path] if *path == head_recipe => &self.recipe,

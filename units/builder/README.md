@@ -1152,9 +1152,10 @@ A Batch tip keeps its existing checkout policy. A build that changes hosts
 or waits again keeps its choice. Later landings trigger no new work for
 that Ready.
 
-A merged Ready reads the recipe and test list from the verified checkout.
-The rules for targets with a reviewed plan still apply. A recipe that
-differs from the gate recipe cannot supply a gate pass by head. The v4
+A merged Ready uses the build recipe at the pinned main commit, just
+like a gate. The merged checkout supplies the test list and matching
+dependency revisions under [the pin rules](#the-pins-of-a-build).
+The rules for targets with a reviewed plan still apply. The v4
 result names the author's `head`, the pinned `base_sha` and the merged
 `tree`. Tests use the packed files of that build. A merge conflict ends
 before any step and publishes `evt.builder.not_run.v1` with `conflict.head`,
@@ -1184,7 +1185,7 @@ Keys from before this check (`ready.v5` is current) answer no gate.
 ## The steps of a whole repository
 
 A gate or Ready build of the unit `repository` has one plan for the steps of
-both recipe files (#3548): the merged Ready's own recipe or the landed `recipe.toml` with the checkout's pins
+both recipe files (#3548): the landed `recipe.toml`, with the checkout's pins
 (The pins of a build), and the checkout's own `tests.toml`. It follows v2's
 rules for `on`, `paths` and `needs`. `inert` is read from `recipe.toml`,
 `[release]` from `tests.toml`, and each counts for both files. No other build
@@ -1212,7 +1213,7 @@ has a plan, and no path leaves out a step of one.
 
 ## The pins of a build
 
-A gate or head-only Ready build uses main's `recipe.toml`, with one exception (#4140): the
+A gate or Ready build uses main's `recipe.toml`, with one exception (#4140): the
 `rev` of a `[[git]]` entry is that of the commit that is built. So a change can
 raise a pin together with the cases that need it.
 
