@@ -1176,6 +1176,51 @@ mod train {
     }
 
     #[tokio::test]
+    async fn one_look_refuses_three_conflicts_and_gates_the_two_survivors() -> Result<()> {
+        let files = ["src/a", "src/b", "src/c", "src/d", "src/e"];
+        let (run, _) = repository(&files, files.len()).await?;
+        let rig = &run.fleet.rig;
+        let ws = &rig.primary;
+        let mut main = rig.staged.main.clone();
+        for path in [files[0], files[2], files[4]] {
+            main = with_text(ws, &main, path, "on main\n").await?;
+        }
+        ws.run_checked(&["update-ref", MAIN, &main], None, None)
+            .await?;
+        // A conflict must skip the visit question even on a newly reported head.
+        let own = run.fleet.hub("lander");
+        let mut visits = own.doc_get(VISITS).await?.unwrap();
+        for pr in ["34", "36", "38"] {
+            visits.value["seen"][pr]["told"] = json!(0);
+        }
+        own.doc_update(VISITS, visits.value, visits.revision)
+            .await?;
+        let questions = ws.path().join("hooks/questions");
+        std::fs::write(&questions, "")?;
+        let (members, passed) = run.lander.preview_train_gate("demo").await?;
+        assert!(!passed);
+        assert_eq!(members.iter().map(|m| m.pr).collect::<Vec<_>>(), [35, 37]);
+        assert_eq!(members[0].main, main);
+        assert_eq!(members[1].main, members[0].merge);
+        assert_eq!(std::fs::read_to_string(questions)?, "35\n37\n");
+        let refusals = stated(&run.hub, REFUSED);
+        assert_eq!(refusals.len(), 3);
+        for (event, pr) in refusals.iter().zip([34, 36, 38]) {
+            assert_eq!(event.body["kind"], "CONFLICT");
+            assert_eq!(event.body["main"], main);
+            assert_eq!(
+                event.body["line"],
+                format!("demo#{pr}: the head conflicts with main CONFLICT")
+            );
+        }
+        let jobs = stated(&run.hub, GATE);
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs.iter().all(|m| m.body["head"] == members[1].merge));
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn standalone_head_move_and_main_conflict_end_the_entry() -> Result<()> {
         for (name, kind) in [("refs/pull/34/head", "BLOCKED"), (MAIN, "CONFLICT")] {
             let (run, _) = repository(&["src/a"], 1).await?;

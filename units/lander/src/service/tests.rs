@@ -206,3 +206,20 @@ fn receiver_identity_error_in_renewal_diagnostic_honors_receiver_error_chars() {
         "{wide}"
     );
 }
+
+#[test]
+fn only_the_first_request_after_a_landing_measures_the_delay() {
+    let start = Time::UNIX_EPOCH;
+    let mut delay = GateDelay::default();
+    delay.requested(start);
+    assert_eq!(delay.last_ms, None);
+    delay.since = Some(start);
+    delay.requested(start + seconds(7));
+    delay.requested(start + seconds(15));
+    assert_eq!(delay.line("demo", start + seconds(20)), "demo: 7000 ms");
+    delay.since = Some(start + seconds(18));
+    assert_eq!(
+        delay.line("demo", start + seconds(20)),
+        "demo: 7000 ms, waiting 2000 ms"
+    );
+}

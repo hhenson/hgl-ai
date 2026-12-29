@@ -42,6 +42,20 @@ struct Probe {
     passes: Vec<crate::builds::DispatchPass>,
 }
 
+/// Only immutable Git results survive a look. Keep at most one prefix per ask.
+pub(super) struct Merges {
+    main: String,
+    head: String,
+    tree: String,
+    staged: Option<Staged>,
+}
+
+impl Merges {
+    pub(super) fn matches(&self, main: &str, ask: &LandAsk) -> bool {
+        self.main == main && self.head == ask.head
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Train {
     live: bool,
@@ -129,6 +143,7 @@ impl Train {
         ws: &GitWorkspace,
         main: &str,
         ask: &LandAsk,
+        cache: Option<&mut Merges>,
     ) -> Result<Staged> {
         if let Some(first) = self.members.first() {
             ensure!(first.main == main, "main moved during train formation");
@@ -136,16 +151,28 @@ impl Train {
         let pr = ask.pr;
         let head = &ask.head;
         let parent = self.members.last().map_or(main, |m| &m.merge);
+        if let Some(staged) = cache.as_ref().and_then(|m| m.staged.as_ref())
+            && staged.main == parent
+            && staged.pr == pr
+        {
+            return Ok(staged.clone());
+        }
         if ws.is_ancestor(head, parent).await? {
             if parent == main || ws.is_ancestor(head, main).await? {
                 return Err(gone("BLOCKED", "already on main"));
             }
             return Err(PrefixConflict("head already included in the train".into()).into());
         }
-        let Some(tree) = ws.batch_tree(parent, head).await? else {
+        let tree = match &cache {
+            Some(m) if parent == main => Some(m.tree.clone()),
+            _ => ws.batch_tree(parent, head).await?,
+        };
+        let Some(tree) = tree else {
             // Only a conflict needs to replay the prefixes. A conflict on
             // main itself must never be charged to the first member.
-            if !self.members.is_empty() && ws.batch_tree(main, head).await?.is_some() {
+            if !self.members.is_empty()
+                && (cache.is_some() || ws.batch_tree(main, head).await?.is_some())
+            {
                 for member in &self.members {
                     if ws.batch_tree(&member.merge, head).await?.is_none() {
                         let why = format!("conflicts with #{} in the train", member.pr);
@@ -166,13 +193,17 @@ impl Train {
                 Time::UNIX_EPOCH,
             )
             .await?;
-        Ok(Staged {
+        let staged = Staged {
             pr,
             main: parent.to_owned(),
             head: head.clone(),
             tree,
             merge,
-        })
+        };
+        if let Some(cache) = cache {
+            cache.staged = Some(staged.clone());
+        }
+        Ok(staged)
     }
 
     /// What the next step takes, `more`, does not fit.
@@ -264,6 +295,129 @@ impl Train {
 }
 
 impl Lander {
+    /// Check published main independently of the proposed prefix, before even
+    /// the visit sweep asks the receiver. Remove only entries we settled here.
+    pub(super) async fn check_main(
+        &self,
+        lane: &mut Lane,
+        r: &Repo,
+        s: &Settings,
+        asks: &mut Vec<(LandAsk, (usize, usize))>,
+        conflicts: &mut BTreeSet<u64>,
+        scope: impl Fn(u64) -> bool,
+    ) -> Result<()> {
+        let mut removed = BTreeSet::new();
+        if !asks.iter().any(|(a, _)| scope(a.pr)) {
+            return Ok(());
+        }
+        let remote = lane.remotes.as_ref().context("no Git remotes")?;
+        let main = &remote
+            .ws
+            .remote_ref(&remote.forge, MAIN)
+            .await?
+            .context("main is absent")?;
+        // A landing changes the base for everyone, but the workspace usually
+        // has the new main and the waiting heads already. Fetch only missing
+        // histories. The live refs are checked before refusal or admission.
+        if !remote.ws.commit_exists(main).await? {
+            let fetched = remote
+                .ws
+                .fetch_ref_history(&remote.forge, MAIN, "refs/hgl/main")
+                .await?;
+            ensure!(
+                fetched.as_ref() == Some(main),
+                "main moved during train formation"
+            );
+        }
+        for (ask, place) in asks.iter().filter(|(a, _)| scope(a.pr)) {
+            if main == &ask.head
+                || lane
+                    .merges
+                    .get(&ask.request)
+                    .is_some_and(|m| m.matches(main, ask))
+            {
+                continue;
+            }
+            self.keep_lease(&lane.repo, r, s).await?;
+            let remote = lane.remotes.as_ref().context("no Git remotes")?;
+            let ws = &remote.ws;
+            let pull = pull_ref(ask.pr);
+            if !ws.commit_exists(&ask.head).await? {
+                let fetched = ws
+                    .fetch_ref_history(&remote.forge, &pull, "refs/hgl/head")
+                    .await?;
+                if fetched.as_ref() != Some(&ask.head) {
+                    continue;
+                }
+            }
+            if let Some(tree) = ws.batch_tree(main, &ask.head).await? {
+                lane.merges.insert(
+                    ask.request.clone(),
+                    Merges {
+                        main: main.clone(),
+                        head: ask.head.clone(),
+                        tree,
+                        staged: None,
+                    },
+                );
+                continue;
+            }
+
+            if ws.remote_ref(&remote.forge, &pull).await?.as_ref() != Some(&ask.head) {
+                // Let the usual judgement give a moved head its own reason.
+                continue;
+            }
+            self.same_evt().await?;
+            let (issues, _) =
+                risk::issues(self.hub.as_ref(), &ask.repo, &s.full(&ask.repo), ask.pr).await?;
+            let (mut view, task) = self.read_change(lane, s, ask, issues).await?;
+            ensure!(!lane.unread, "incomplete train history");
+            let mut judged = Judged {
+                main: Some(main.clone()),
+                fetched: true,
+                ..Default::default()
+            };
+            if let Some(reason) = over(ask, &view, task) {
+                judged.standing.take::<()>(1, Err(reason));
+            } else {
+                judged
+                    .standing
+                    .take::<()>(6, Err(gone("CONFLICT", "the head conflicts with main")));
+            }
+            if let Some(why) = self.unsure(lane, ask, &judged).await? {
+                anyhow::bail!("{why}");
+            }
+            let (end, why) = judged.standing.end().context("missing conflict decision")?;
+            self.tell(ask, &judged.status(ask, *place)?).await?;
+            ensure!(
+                self.fresh_decision(lane, ask, &mut view, &judged).await?,
+                "news during conflict decision"
+            );
+            let remote = lane.remotes.as_ref().context("no Git remotes")?;
+            ensure!(
+                remote.ws.remote_ref(&remote.forge, MAIN).await?.as_ref() == Some(main)
+                    && remote.ws.remote_ref(&remote.forge, &pull).await?.as_ref()
+                        == Some(&ask.head),
+                "head or main moved"
+            );
+            if lane.train.as_ref().is_none_or(|train| train.live) {
+                self.check_train_enabled(&lane.repo)?;
+            }
+            self.terminal(r, s, ask, &judged, end, &why).await?;
+            conflicts.insert(ask.pr);
+            removed.insert(ask.request.clone());
+        }
+        if !removed.is_empty() {
+            asks.retain(|(a, _)| !removed.contains(&a.request));
+            // Keep the original snapshot for the queue guard, minus our own removals.
+            let total = asks.len();
+            for (index, (_, place)) in asks.iter_mut().enumerate() {
+                *place = (index + 1, total);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn hold_train(
         &self,
         lane: &mut Lane,

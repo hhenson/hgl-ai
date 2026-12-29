@@ -158,6 +158,7 @@ struct Lane {
     stack: Stack,
     /// Per-look train state. Rebuild from the journal on every look.
     train: Option<train::Train>,
+    merges: BTreeMap<String, train::Merges>,
     train_recheck_at: Option<Time>,
     /// Synthetic gate heads must never be treated as old PR heads.
     train_tip: Option<String>,
@@ -199,6 +200,7 @@ impl Lane {
             changes: BTreeMap::new(),
             stack: Stack::default(),
             train: None,
+            merges: BTreeMap::new(),
             train_recheck_at: None,
             train_tip: None,
             kept: None,
@@ -512,6 +514,32 @@ enum Next {
     Again,
 }
 
+#[derive(Default)]
+struct GateDelay {
+    since: Option<Time>,
+    last_ms: Option<i64>,
+}
+
+impl GateDelay {
+    fn requested(&mut self, now: Time) {
+        if let Some(start) = self.since.take() {
+            self.last_ms = Some((now - start).num_milliseconds().max(0));
+        }
+    }
+
+    fn line(&self, repo: &str, now: Time) -> String {
+        let mut line = match self.last_ms {
+            Some(ms) => format!("{repo}: {ms} ms"),
+            None => format!("{repo}: no sample"),
+        };
+        if let Some(start) = self.since {
+            let ms = (now - start).num_milliseconds().max(0);
+            line += &format!(", waiting {ms} ms");
+        }
+        line
+    }
+}
+
 pub struct Lander {
     cancellations: cancel::Work,
     hub: Arc<dyn Hub>,
@@ -534,6 +562,7 @@ pub struct Lander {
     waiting: std::sync::Mutex<BTreeSet<String>>,
     /// The first landing attempts of each repository.
     counted: std::sync::Mutex<BTreeMap<String, Counted>>,
+    gate_delays: std::sync::Mutex<BTreeMap<String, GateDelay>>,
     started: Time,
     /// Each `merge` and `skip-merge` from the front to [Self::merges], which holds the other end.
     jobs: mpsc::UnboundedSender<merge::Job>,
@@ -731,6 +760,8 @@ impl Lander {
     ) -> Result<()> {
         if journal.recover(remotes).await?.is_some() {
             let record = journal.record().expect("landed");
+            let landed = self.now();
+            let repo = record.ask.repo.clone();
             let prefix = record.stack_prefix();
             if !prefix.is_empty() {
                 let wait = seconds(self.settings.current().figures.ask_seconds);
@@ -743,6 +774,14 @@ impl Lander {
                 }
             }
             let finished = journal.finish(remotes).await;
+            if finished.is_ok() {
+                self.gate_delays
+                    .lock()
+                    .expect("gate delays")
+                    .entry(repo)
+                    .or_default()
+                    .since = Some(landed);
+            }
             show(journal);
             journal.unstage(remotes).await;
             finished?;
@@ -784,6 +823,7 @@ impl Lander {
             tail: AtomicU64::new(0),
             waiting: Default::default(),
             counted: Default::default(),
+            gate_delays: Default::default(),
         }))
     }
 
@@ -1502,6 +1542,7 @@ impl Lander {
         let held = lane.remotes.as_ref();
         let new = self.site.remotes(&lane.repo, &s, held).await?;
         if let Some(new) = new {
+            lane.merges.clear();
             lane.remotes = Some(new);
             (lane.mark, lane.kept) = (None, None);
             r.slot.lock().await.fence = None;
@@ -1546,7 +1587,7 @@ impl Lander {
         lane.stuck = None;
         lane.unread = false;
         lane.gate_records.lock().expect("recorded").clear();
-        let (asks, refusing, stated, pinned_gate) = {
+        let (mut asks, refusing, stated, pinned_gate) = {
             {
                 let mut slot = r.slot.lock().await;
                 // A changed lease length needs another lease.
@@ -1637,6 +1678,7 @@ impl Lander {
                                 &s.figures,
                                 own,
                                 &mut BTreeSet::new(),
+                                &BTreeSet::new(),
                                 None,
                             )
                             .await
@@ -1711,6 +1753,7 @@ impl Lander {
             gates.retain(|row| open(&row.request));
         }
         lane.pending_gates.retain(|gates| !gates.is_empty());
+        lane.merges.retain(|request, _| open(request));
         lane.changes.retain(|request, _| open(request));
         lane.asked.retain(|_, (request, _)| open(request));
         // As soon as a head is known: evidence counts only from here on.
@@ -1726,6 +1769,24 @@ impl Lander {
                 .map(|m| m.staged.pr)
                 .collect::<BTreeSet<_>>()
         });
+        // Before any landing of this round, so that the events keep the order of `main`.
+        let (more, unrecorded) = match self.by_hand(&lane.repo, remotes, &file).await {
+            Ok(more) => (more, None),
+            Err(e) => {
+                let why = format!("{UNRECORDED}: {e:#}");
+                (false, Some(why))
+            }
+        };
+        let mut conflicts = BTreeSet::new();
+        if (lane.train.is_some() || (selected && s.figures.batch > 0))
+            && trouble.is_none()
+            && unrecorded.is_none()
+            && file.is_ok()
+        {
+            let scope = |pr| pinned_pulls.as_ref().is_none_or(|set| set.contains(&pr));
+            Box::pin(self.check_main(lane, &r, &s, &mut asks, &mut conflicts, scope)).await?;
+        }
+        let remotes = lane.remotes.as_ref().context("no Git remotes")?;
         let mut refused_visits = BTreeSet::new();
         let own = Own {
             train_tip: lane.train_tip.as_deref(),
@@ -1740,6 +1801,7 @@ impl Lander {
                 &s.figures,
                 own,
                 &mut refused_visits,
+                &conflicts,
                 pinned_pulls.as_ref(),
             )
             .await;
@@ -1751,14 +1813,6 @@ impl Lander {
             let why = "the forge's receiver does not answer about it";
             unseen = Err(anyhow::anyhow!("the visit of #{pr} is not known: {why}"));
         }
-        // Before any landing of this round, so that the events keep the order of `main`.
-        let (more, unrecorded) = match self.by_hand(&lane.repo, remotes, &file).await {
-            Ok(more) => (more, None),
-            Err(e) => {
-                let why = format!("{UNRECORDED}: {e:#}");
-                (false, Some(why))
-            }
-        };
         let live = lane.train.is_none() && (selected || lane.train_tip.is_some());
         if live && (s.figures.batch == 0 || !selected) {
             let mut slot = r.slot.lock().await;
@@ -1831,23 +1885,29 @@ impl Lander {
                     .as_ref()
                     .is_some_and(train::Train::can_judge_later)
             {
+                let scope = |pr| !pinned.contains(&pr);
+                result =
+                    Box::pin(self.check_main(lane, &r, &s, &mut asks, &mut conflicts, scope)).await;
                 let remotes = lane.remotes.as_ref().context("no Git remotes")?;
                 let own = Own {
                     train_tip: lane.train_tip.as_deref(),
                     sent: &lane.sent,
                 };
-                result = self
-                    .see(
-                        &mut lane.visits,
-                        &lane.repo,
-                        remotes,
-                        &asks,
-                        &s.figures,
-                        own,
-                        &mut refused_visits,
-                        None,
-                    )
-                    .await;
+                if result.is_ok() {
+                    result = self
+                        .see(
+                            &mut lane.visits,
+                            &lane.repo,
+                            remotes,
+                            &asks,
+                            &s.figures,
+                            own,
+                            &mut refused_visits,
+                            &conflicts,
+                            None,
+                        )
+                        .await;
+                }
                 if result.is_ok() && asks.iter().any(|(ask, _)| !pinned.contains(&ask.pr)) {
                     lane.train.as_mut().expect("train").start_formation();
                     let form = self.form_train(
@@ -2352,6 +2412,7 @@ impl Lander {
         figures: &Figures,
         own: Own<'_>,
         unanswered: &mut BTreeSet<u64>,
+        conflicts: &BTreeSet<u64>,
         only: Option<&BTreeSet<u64>>,
     ) -> Result<()> {
         let known = self.visits(seen, repo).await?.pulls();
@@ -2374,7 +2435,7 @@ impl Lander {
             if known.knows(pr, told, &evt) {
                 continue;
             }
-            if only.is_some_and(|only| !only.contains(&pr)) {
+            if conflicts.contains(&pr) || only.is_some_and(|only| !only.contains(&pr)) {
                 skipped = true;
                 continue;
             }
@@ -2499,13 +2560,6 @@ impl Lander {
         s: &Settings,
         ask: &LandAsk,
     ) -> Result<(Result<Asked, String>, View, Judged)> {
-        let target = Target {
-            repo: &ask.repo,
-            issue: ask.task(),
-            pr: ask.pr,
-            head: &ask.head,
-            main: "",
-        };
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
         // The task and the closing issues, whose labels and state count. The
         // receiver always covers the pull request itself.
@@ -2531,6 +2585,26 @@ impl Lander {
             Ok((head, _)) => Err(format!("the source branch is at {head}")),
             Err(e) => Err(format!("{e:#}")),
         };
+        let (view, task) = self.read_change(lane, s, ask, issues).await?;
+        let said = asked.as_ref().map_err(String::as_str);
+        let judged = self.judge(lane, s, ask, said, &view, task).await?;
+        Ok((asked, view, judged))
+    }
+
+    async fn read_change(
+        &self,
+        lane: &mut Lane,
+        s: &Settings,
+        ask: &LandAsk,
+        issues: risk::Issues,
+    ) -> Result<(View, Option<u64>)> {
+        let target = Target {
+            repo: &ask.repo,
+            issue: ask.task(),
+            pr: ask.pr,
+            head: &ask.head,
+            main: "",
+        };
         let lost = self.history.lock().await.lost();
         let turns = match lost {
             Some(lost) => {
@@ -2548,9 +2622,7 @@ impl Lander {
         let read = lane.mains.read(self.hub.as_ref(), &lane.repo, &self.mended);
         Box::pin(read).await?;
         lane.unread |= !lane.mains.whole();
-        let said = asked.as_ref().map_err(String::as_str);
-        let judged = self.judge(lane, s, ask, said, &view, task).await?;
-        Ok((asked, view, judged))
+        Ok((view, task))
     }
 
     /// Why this judgement cannot end the ask: it was made against an older `main` than the
@@ -2972,7 +3044,7 @@ impl Lander {
     /// staged merge on the second host.
     async fn judge(
         &self,
-        lane: &Lane,
+        lane: &mut Lane,
         s: &Settings,
         ask: &LandAsk,
         asked: Result<&Asked, &str>,
@@ -3006,7 +3078,16 @@ impl Lander {
             j.standing.take::<()>(1, Err(e));
             return Ok(j);
         }
-        let ends = remotes.fetch_ends(ask.pr, &main, &ask.head).await;
+        let cached = lane.train.is_some()
+            && lane
+                .merges
+                .get(&ask.request)
+                .is_some_and(|m| m.matches(&main, ask));
+        let ends = if cached {
+            Ok(())
+        } else {
+            remotes.fetch_ends(ask.pr, &main, &ask.head).await
+        };
         if ends.is_ok() {
             j.fetched = true;
             // Against an older `main` its own landings would count as the change's (#4815).
@@ -3031,7 +3112,10 @@ impl Lander {
             }
         }
         let staged = match ends {
-            Ok(()) if let Some(train) = &lane.train => train.stage(ws, &main, ask).await,
+            Ok(()) if let Some(train) = &lane.train => {
+                let cache = lane.merges.get_mut(&ask.request).filter(|_| cached);
+                train.stage(ws, &main, ask, cache).await
+            }
             Ok(()) => {
                 let now = self.now();
                 remotes.stage_fetched(ask.pr, &main, &ask.head, now).await
@@ -3943,6 +4027,11 @@ impl Lander {
 
     async fn send(&self, s: &Settings, request: Draft, until: Time) -> Result<(String, Told)> {
         let id = request.id.clone().context("missing gate id")?;
+        if let Some(repo) = request.body["repo"].as_str()
+            && let Some(delay) = self.gate_delays.lock().expect("gate delays").get_mut(repo)
+        {
+            delay.requested(self.now());
+        }
         let answer = self.hub.request(request, until).await?;
         let Answer::Reply(m) = answer else {
             anyhow::bail!("no builder answered gate request {id}");
@@ -4402,6 +4491,20 @@ impl Unit for Front {
                 "read the forge's log for the unknown ones, then ask the architect (#2410)",
             ),
         });
+        let now = lander.now();
+        let delays = lander.gate_delays.lock().expect("gate delays");
+        let lines: Vec<_> = delays
+            .iter()
+            .map(|(repo, delay)| delay.line(repo, now))
+            .collect();
+        checks.push(Check::ok(
+            "landing_to_gate",
+            if lines.is_empty() {
+                "no landing observed".to_owned()
+            } else {
+                lines.join("; ")
+            },
+        ));
         let trouble = lander.trouble.lock().expect("trouble");
         checks.push(deferred(&trouble));
         checks.push(rebuilt(&lander.mended.lines()));
