@@ -121,6 +121,7 @@ pub struct Source {
     pub head: String,
     pub visit: String,
     pub facts: String,
+    pub moved: Option<Time>,
 }
 
 /// The receiver took a question and gave no answer to it: it refuses to answer

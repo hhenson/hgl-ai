@@ -10,7 +10,8 @@
 # `ahead` keeps each move of the staged bases and their fence, and each line of `no-ahead`
 # refuses one push of a base; while `no-drop` is there, none is deleted;
 # `on-identity` is run at each question that is about none, before its answer;
-# `unit-trains` says `on` or `off` as the forge's own list of unit trains would for this repository.
+# `unit-trains` says `on` or `off` as the forge's own list of unit trains would for this repository;
+# `source-moved` holds the UTC second of the last source move for a newer receiver.
 here=$(dirname "$0")
 zero=0000000000000000000000000000000000000000
 id=$(cat "$here/id")
@@ -90,7 +91,11 @@ if [ -n "$probe" ]; then
       echo "    git failed: fatal: Needed a single revision" >&2
       exit 1
     fi
-    source=",\"source\":{\"pr\":$pr,\"head\":\"$head\",\"visit\":\"$(visit "$pr")\",\"facts\":\"$(cat "$here/facts")\"}"
+    move_time=
+    if [ -s "$here/source-moved" ]; then
+      move_time=",\"moved\":\"$(cat "$here/source-moved")\""
+    fi
+    source=",\"source\":{\"pr\":$pr,\"head\":\"$head\",\"visit\":\"$(visit "$pr")\",\"facts\":\"$(cat "$here/facts")\"$move_time}"
   fi
   if [ -z "$pr" ] && [ -e "$here/on-identity" ]; then . "$here/on-identity"; fi
   printf 'hgl-receiver {"receiver":"%s"%s}\n' "$id" "$source" >&2

@@ -288,6 +288,7 @@ struct Judged {
     standing: Standing,
     /// EVT boundary of this member's gate, including the current visit.
     after: u64,
+    moved: Option<(Time, u64)>,
     main: Option<String>,
     /// The change was judged against `main`, and both are in the workspace.
     fetched: bool,
@@ -2284,31 +2285,55 @@ impl Lander {
                 head: &ask.head,
                 main,
             };
-            let (view, made) = {
+            let (mut view, made) = {
                 let mut history = self.history.lock().await;
                 history.configure(&s.figures);
                 let view = history.view_past(target, Default::default(), None).await?;
                 (view, history.made())
             };
+            let seen = self.visits(&mut lane.visits, &lane.repo).await?;
+            let moved = seen.move_bound(ask.pr, made);
+            let visit = seen.timed_visit(ask.pr, made).map(str::to_owned);
+            let observed = seen.after(ask.pr, made).unwrap_or(0);
+            if moved.is_some() {
+                view.restore_visit_times(self.hub.as_ref(), made).await?;
+            }
             let Ok(originals) = complete_originals(&view.events, &view.passed) else {
                 continue;
             };
             let Ok(tier) = crate::tier::from_originals(target, &originals) else {
                 continue;
             };
-            let seen = self.visits(&mut lane.visits, &lane.repo).await?;
-            let visit_after = tier.after.max(seen.after(ask.pr, made).unwrap_or(0));
+            let cutoff =
+                crate::evidence::VisitCutoff::for_visit(tier.after, observed, false, moved);
+            let visit_after = cutoff.request_after(&originals);
             let mut started = false;
             let hub = self.hub.as_ref();
             let recorded_ids = self.recorded_for_ask(lane, ask).await?;
             let known = (originals.as_slice(), &recorded_ids);
             let life = lane.lives.get(&ask.request).copied();
-            let visit = (visit_after, life);
+            let key = plan::request_visit(visit_after, visit.as_deref());
             for (unit, platform) in &targets {
                 let pair = (unit.as_str(), platform.as_str());
-                if plan::started_on(hub, known, ask, main, pair, visit_after, life).await?
-                    || plan::begun_in_another_life(hub, &recorded_ids, ask, main, pair, visit)
-                        .await?
+                if plan::started_on(
+                    hub,
+                    known,
+                    ask,
+                    main,
+                    pair,
+                    (visit_after, cutoff.timed_bound(), visit.as_deref()),
+                    life,
+                )
+                .await?
+                    || plan::begun_in_another_life(
+                        hub,
+                        &recorded_ids,
+                        ask,
+                        main,
+                        pair,
+                        (&key, life),
+                    )
+                    .await?
                 {
                     started = true;
                     break;
@@ -2606,7 +2631,7 @@ impl Lander {
                 .await?;
         }
         let after = match known
-            .note_head(about.0, &source.visit, told, &source.head)
+            .note_head(about.0, &source.visit, told, &source.head, source.moved)
             .await
         {
             Ok(after) => after,
@@ -2616,6 +2641,7 @@ impl Lander {
             }
         };
         let began = known.began(about.0).context("missing visit")?;
+        let moved = known.move_bound(about.0, known.evt().await?.created);
         let asked = Asked {
             receiver: answer.receiver,
             trail: known.trail(about.0).to_vec(),
@@ -2624,6 +2650,7 @@ impl Lander {
             issues: about.1.to_vec(),
             after,
             began,
+            moved,
         };
         Ok((source.head, asked))
     }
@@ -2660,7 +2687,8 @@ impl Lander {
             Ok((head, _)) => Err(format!("the source branch is at {head}")),
             Err(e) => Err(format!("{e:#}")),
         };
-        let (view, task) = self.read_change(lane, s, ask, issues).await?;
+        let timed = asked.as_ref().is_ok_and(|a| a.moved.is_some());
+        let (view, task) = self.read_change(lane, s, ask, issues, timed).await?;
         let said = asked.as_ref().map_err(String::as_str);
         let mut judged = self.judge(lane, s, ask, said, &view, task).await?;
         judged.batch = Some(lane.batch);
@@ -2673,6 +2701,7 @@ impl Lander {
         s: &Settings,
         ask: &LandAsk,
         issues: risk::Issues,
+        timed: bool,
     ) -> Result<(View, Option<u64>)> {
         let target = Target {
             repo: &ask.repo,
@@ -2689,12 +2718,19 @@ impl Lander {
             }
             None => None,
         };
-        let (view, task) = {
+        let (mut view, task, made) = {
             let mut history = self.history.lock().await;
             history.configure(&s.figures);
             let view = history.view_past(target, issues, turns.as_ref()).await?;
-            (view, history.task_of(&ask.repo, ask.pr).await?)
+            (
+                view,
+                history.task_of(&ask.repo, ask.pr).await?,
+                history.made(),
+            )
         };
+        if timed {
+            view.restore_visit_times(self.hub.as_ref(), made).await?;
+        }
         let read = lane.mains.read(self.hub.as_ref(), &lane.repo, &self.mended);
         Box::pin(read).await?;
         lane.unread |= !lane.mains.whole();
@@ -3565,7 +3601,8 @@ impl Lander {
         let originals =
             complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
         let after = crate::tier::from_originals(target, &originals)?.after;
-        let after = after.max(asked.map_or(0, |a| a.after));
+        let cutoff = Asked::cutoff(asked.ok(), after);
+        let after = cutoff.request_after(&originals);
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
         // Area plans are trusted only on published main, never on a
         // preceding member's unlanded change of the builder.
@@ -3591,6 +3628,7 @@ impl Lander {
                 required(&target.unit, recipe)?;
             }
             j.after = after;
+            j.moved = cutoff.timed_bound();
             j.stands = true;
             return Ok(());
         }
@@ -3614,6 +3652,11 @@ impl Lander {
                 change: change.as_ref(),
                 originals: &originals,
                 after,
+                visit: asked
+                    .ok()
+                    .filter(|a| a.moved.is_some())
+                    .map(|a| a.visit.as_str()),
+                moved: cutoff.timed_bound(),
                 asked: &lane.asked,
                 past: Some(past),
                 recorded: Some(&recorded_ids),
