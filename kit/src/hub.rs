@@ -1276,6 +1276,19 @@ pub trait Hub: Send + Sync {
         Err(HubError::Invalid("bounded reads are unsupported".into()))
     }
 
+    /// Inspect a durable on EVT or NOTE without opening or changing it. Only a
+    /// missing reader gives None. A failed or refused observation is an error.
+    async fn reader_state(
+        &self,
+        _identity: &str,
+        _durable: &str,
+        _stream: &str,
+    ) -> Result<Option<ReaderState>> {
+        Err(HubError::Invalid(
+            "reader information is unsupported".into(),
+        ))
+    }
+
     /// The delivery of the message at `place` to `identity`'s durable name `durable`
     /// is settled: acknowledged or terminated, so it is not given again. It confirms a
     /// settlement whose settler stopped before it could write it down. Both hubs
@@ -1332,6 +1345,26 @@ pub trait Hub: Send + Sync {
     /// The names of the documents under `prefix` (`doc.bridge.note.`), in order
     /// (`state_keys`).
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>>;
+}
+
+/// One observation of a durable reader ([`Hub::reader_state`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReaderState {
+    /// Compare progress only while this creation time stays the same.
+    pub created: Time,
+    /// Stream sequence at the acknowledgement floor, initially zero.
+    pub settled: u64,
+    /// Matching messages still to deliver plus outstanding deliveries.
+    pub waiting: u64,
+}
+
+fn check_reader(identity: &str, durable: &str, stream: &str) -> Result<()> {
+    if !is_sender(identity) || !is_token(durable) || !matches!(stream, EVENTS | NOTES) {
+        return Err(HubError::Invalid(format!(
+            "{identity:?}, {durable:?} on {stream:?} is not a message reader"
+        )));
+    }
+    Ok(())
 }
 
 /// A stream as the hub has it now, and what was asked for as that stream names it
