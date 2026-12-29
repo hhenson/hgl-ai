@@ -2,6 +2,7 @@
 //! the source repository. The caller decides what is locked while it is read.
 use super::{Config, Source, hold::Locker, output, train::Input, wait};
 use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, Datelike, SecondsFormat};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::{
@@ -375,6 +376,7 @@ impl Binding {
             pr,
             head,
             visit,
+            moved: None,
             facts,
         };
         Ok((source, moved))
@@ -407,8 +409,11 @@ pub(super) fn answer(
     loop {
         // Before the history is read.
         let now = clock()?;
-        let (source, moved) = read(cfg, dir, repo, pr, issues)?;
+        let (mut source, moved) = read(cfg, dir, repo, pr, issues)?;
         let Some(left) = left(moved, now)? else {
+            source.moved = DateTime::from_timestamp(moved, 0)
+                .filter(|at| (0..=9999).contains(&at.year()))
+                .map(|at| at.to_rfc3339_opts(SecondsFormat::Secs, true));
             return Ok(source);
         };
         if Instant::now() + left > end {

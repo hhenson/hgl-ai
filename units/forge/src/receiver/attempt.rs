@@ -176,6 +176,8 @@ pub struct Source {
     pub pr: u64,
     pub head: String,
     pub visit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved: Option<String>,
     pub facts: String,
 }
 
