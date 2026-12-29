@@ -748,6 +748,45 @@ that configuration (`http.<url>.extraHeader`): a credential helper or a key
 file that needs the home does not work. A step gets
 `GIT_CONFIG_GLOBAL=/dev/null` unless its recipe sets another.
 
+### Repository-built resources
+
+A native builder can keep a directory produced by the repository for its tests.
+For example, a root recipe can declare
+
+```toml
+[[resource]]
+name = "support_lib"
+mode = "plain"
+platforms = ["linux", "macos"]
+paths = ["lib/**", "scripts/build-support.sh"]
+run = "sh scripts/build-support.sh plain"
+output = "out/support"
+```
+
+During packing, the producer runs from the recipe directory under the step
+sandbox with the default memory and time limits. Only the tracked files
+matched by the checkout-relative globs are copied to its read-only source
+tree. Include the producer scripts and any generated sources there. The
+producer has private scratch and a fresh `HGL_AI_BUILD_DIR`. Write the
+directory named by `output` beneath it. Links and special files are refused.
+No other build output, configured SDK or shared cache is granted.
+
+The input key covers the resource declaration, repository and recipe
+directory, selected file names, contents and executable bits, recipe
+environment, host, platform, architecture and toolchain. Builds with the
+same key wait for one producer. The builder checks the SHA-256 of every
+copy. The private store under `resource-store` keeps up to
+`step_artifacts_mib` of tar data in all, dropping the least recently used
+idle entries first. Zero removes the limit. Each build publishes its own
+copy under `artifacts/@resource/NAME/MODE.tar` with its other artifacts.
+
+The build reports the key and `made`, `taken` or `missing` in `resources`.
+A failed producer or an executor without a local sandbox leaves the
+resource missing. A test can ask for `resource:support_lib/plain` in
+`needs`. The tester verifies the digest, grants read-only access and
+sets `HGL_AI_RESOURCE_SUPPORT_LIB` on success. Keep project-specific
+environment mappings and the fallback for a missing library in the tests.
+
 ## The Rust of a checkout
 
 On macOS, before the dependency fetch, the builder reads the channel of the checkout's

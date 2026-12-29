@@ -13,6 +13,7 @@ mod memory;
 pub(crate) mod mounts;
 pub use local::ccache::CxxStore;
 pub mod record;
+pub(crate) mod resource;
 pub use crate::cap::remote_helper;
 pub(crate) mod remote_owner;
 pub mod route;

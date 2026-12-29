@@ -1555,6 +1555,119 @@ denied 'cat "$common/../../../secret"'
     assert!(!task.join("units/demo/new").exists() && !common.join("new").exists());
 }
 
+/// The producer sees only the selected source. A test may read the
+/// extracted tar, but cannot write to it or reach the supervisor's copy.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn real_cap_keeps_the_resource_outside_author_writes() {
+    let fixture = LinkedFixture::with_recipe(
+        r#"repo='hgl-ai'
+unit='demo'
+env={LABEL='demo'}
+[[step]]
+name='compile'
+run='true'
+[[resource]]
+name='lib'
+mode='plain'
+output='out'
+platforms=['linux']
+paths=['units/demo/unit.toml']
+run="""
+set -eu
+grep -q "$LABEL" unit.toml
+test ! -f recipe.toml
+if (echo no > new) 2>/dev/null; then exit 11; fi
+mkdir "$HGL_AI_BUILD_DIR/out"
+cp unit.toml "$HGL_AI_BUILD_DIR/out/data"
+"""
+"#,
+    )
+    .await;
+    fixture.use_real_cap();
+    let lane = &fixture.lane;
+    fs::copy(
+        fixture.common.join("real-cap"),
+        lane.cfg.root.join("real-cap"),
+    )
+    .unwrap();
+    let task = fixture.linked("task", ".tasks/hgl-ai#12", &fixture.head);
+    fixture.play("make", "host-a=hgl-ai=12", &task);
+    let id = "20261218-163500-4c2a40";
+    let record = json!({"id":id,"repo":"hgl-ai","issue":12,"head":fixture.head,
+        "unit":"demo","purpose":"iterate","asked":{"request":{"body":{"issue":12,
+        "repo":"hgl-ai","head":fixture.head,"unit":"demo","purpose":"iterate"}}}});
+    let cancel = crate::exec::Cancel::default();
+    let job = lane.prepare(&record, &[], &cancel).unwrap();
+    let summary = lane.execute_job(&job, &cancel, &mut |_| {}).unwrap();
+    assert_eq!(
+        summary.status,
+        crate::build::BuildStatus::Pass,
+        "{summary:?}"
+    );
+    let row = &summary.resources[0];
+    assert!(
+        matches!(&row.result, crate::build::ResourceResult::Made { .. }),
+        "{summary:?}"
+    );
+    let tar = lane
+        .cfg
+        .root
+        .join("artifacts")
+        .join(id)
+        .join("@resource/lib/plain.tar");
+    let kept = lane
+        .cfg
+        .root
+        .join("resource-store")
+        .join(&row.key)
+        .join("payload");
+    let bytes = fs::read(&tar).unwrap();
+    let extracted = fixture.root.join("extracted");
+    fs::create_dir(&extracted).unwrap();
+    assert!(
+        Command::new("tar")
+            .current_dir(&extracted)
+            .arg("-xf")
+            .arg(&tar)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let scratch = fixture.root.join("private");
+    fs::create_dir(&scratch).unwrap();
+    let result = Command::new(real_cap())
+        .current_dir(&scratch)
+        .args(["cap", "1G", "--profile", "test", "--writable"])
+        .arg(&scratch)
+        .arg("--readable")
+        .arg(&extracted)
+        .args([
+            "--",
+            "/bin/sh",
+            "-c",
+            r#"
+            grep -q demo "$1/data" || exit 1
+            echo private > fallback || exit 2
+            if (echo no > "$1/data") 2>/dev/null; then exit 3; fi
+            if (echo no > "$1/new") 2>/dev/null; then exit 4; fi
+            if (echo no > "$2") 2>/dev/null; then exit 5; fi
+            exit 0
+        "#,
+            "test",
+        ])
+        .arg(&extracted)
+        .arg(&kept)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(fs::read(&kept).unwrap(), bytes);
+    assert_eq!(
+        fs::read(extracted.join("data")).unwrap(),
+        fs::read(task.join("units/demo/unit.toml")).unwrap()
+    );
+}
+
 /// hgl-ai#4453: under the real cap a step runs the program of `units/checks` that main has,
 /// and not the installed one, and cannot write it. What the real rules find in main is
 /// compared there, in a checkout that borrows the clone's objects.

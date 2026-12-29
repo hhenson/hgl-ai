@@ -428,6 +428,34 @@ fn simultaneous_retries_share_a_claim() {
     assert_eq!(f.free(&format!("{KEY}=debug"), turn("debug")), true);
 }
 
+#[test]
+fn a_copy_drops_read_only_cmake_output_and_leaves_the_primary_intact() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    let worker = dir(&f.ok(&["make"], make()));
+    let cpp = worker.join("build/cpp");
+    let readonly = cpp.join("_deps/readonly");
+    fs::create_dir_all(&readonly).unwrap();
+    fs::write(cpp.join("CMakeCache.txt"), "paths").unwrap();
+    fs::write(readonly.join("header.h"), "original").unwrap();
+    fs::set_permissions(&readonly, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let test = dir(&f.ok(&["copy"], copy("test", &f.head)));
+    assert!(!test.join("build/cpp").try_exists().unwrap());
+    let mode = fs::metadata(&readonly).unwrap().permissions().mode();
+    fs::set_permissions(&readonly, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(mode & 0o777, 0o555);
+    assert_eq!(
+        fs::read_to_string(cpp.join("CMakeCache.txt")).unwrap(),
+        "paths"
+    );
+    assert_eq!(
+        fs::read_to_string(readonly.join("header.h")).unwrap(),
+        "original"
+    );
+}
+
 /// The builder starts cold without a record, so a missing one stops no copy. A record
 /// without its output is not copied.
 #[test]

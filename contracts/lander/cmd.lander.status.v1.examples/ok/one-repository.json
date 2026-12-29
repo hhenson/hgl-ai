@@ -1,0 +1,17 @@
+{
+  "args": [
+    "status",
+    "alpha"
+  ],
+  "result": [
+    {
+      "repo": "alpha",
+      "members": [
+        42,
+        17
+      ],
+      "refused_attempts": 2
+    }
+  ],
+  "exit": 0
+}

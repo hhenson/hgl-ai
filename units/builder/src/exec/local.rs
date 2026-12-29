@@ -1167,6 +1167,26 @@ fn step_environment(
     nonce: Option<&str>,
     apple: Option<&crate::cache::apple::Tools>,
 ) -> std::io::Result<()> {
+    shell_environment(
+        cmd,
+        &step.script,
+        &step.env,
+        paths,
+        nonce,
+        apple,
+        task_environment(step),
+    )
+}
+
+pub(super) fn shell_environment(
+    cmd: &mut Command,
+    script: &str,
+    env: &[(String, String)],
+    paths: &[(std::ffi::OsString, std::ffi::OsString)],
+    nonce: Option<&str>,
+    apple: Option<&crate::cache::apple::Tools>,
+    task: Vec<(String, String)>,
+) -> std::io::Result<()> {
     cmd.arg("-i");
     // The recorded command's nonce reaches the step's processes (BUILD-19).
     if let Some(nonce) = nonce {
@@ -1192,7 +1212,7 @@ fn step_environment(
     // The account's file is in its home, which a step cannot read, and Git stops at
     // one it cannot read. It can also hold credentials. A recipe can name its own.
     cmd.arg(NO_GIT_CONFIG);
-    for (key, value) in &step.env {
+    for (key, value) in env {
         if key.is_empty() || key.starts_with('-') || key.contains('=') {
             return Err(std::io::Error::other("invalid recipe environment name"));
         }
@@ -1205,10 +1225,10 @@ fn step_environment(
         cmd.arg(pair);
     }
     // Task paths were selected by the supervisor and are shared across step modes.
-    for (key, value) in task_environment(step) {
+    for (key, value) in task {
         cmd.arg(format!("{key}={value}"));
     }
-    cmd.args(["/bin/sh", "-c", &step.script]);
+    cmd.args(["/bin/sh", "-c", script]);
     Ok(())
 }
 
