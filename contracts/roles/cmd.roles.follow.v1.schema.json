@@ -1,0 +1,209 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One run of roles follow --request FILE --json by the bridge (#6812). New in v3. Level: the task's. Bridge passes the checked live offer revision while holding its reservation. Roles uses the existing task checkout, identity and work lock. Under the lock, require the expected remote PR head and main before merging and recheck remote refs before a fast-forward-only push fenced to the input head. A moved main or head is a stale outcome and grants no authority to switch targets. Clean up conflicts before returning. After an uncertain push, check ancestry before retrying. A changed remote head alone proves nothing. To recognize a completed push, prove that the remote branch contains the attempted merge of the pinned head and main. Report the recovered merge as pushed. An uncertain reply or operational failure grants no permission to publish a settled outcome without evidence. This command launches no model, emits no turn, creates no Ready or new work, and leaves turn-start merging to the existing turn path.",
+  "type": "object",
+  "required": [
+    "args",
+    "exit",
+    "result"
+  ],
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Arguments after the roles executable. The example runner supplies --request FILE and --json."
+    },
+    "request": {
+      "type": "object",
+      "required": [
+        "repo",
+        "issue",
+        "pr",
+        "head",
+        "main",
+        "offer_revision"
+      ],
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pr": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "head": {
+          "type": "string",
+          "minLength": 40,
+          "maxLength": 40,
+          "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+          "description": "Expected remote PR head."
+        },
+        "main": {
+          "type": "string",
+          "minLength": 40,
+          "maxLength": 40,
+          "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+          "description": "Exact expected remote main."
+        },
+        "offer_revision": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Hub revision of the checked coordinator offer."
+        }
+      }
+    },
+    "exit": {
+      "enum": [
+        0,
+        1,
+        10
+      ],
+      "description": "0 returns a classified outcome. 1 is invocation or operational failure. 10 is hub unavailable."
+    },
+    "result": {
+      "type": "object",
+      "description": "One JSON result. On error it describes the failure."
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "const": 0
+        },
+        "result": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": [
+                "outcome",
+                "head"
+              ],
+              "properties": {
+                "outcome": {
+                  "const": "pushed"
+                },
+                "head": {
+                  "type": "string",
+                  "minLength": 40,
+                  "maxLength": 40,
+                  "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+                  "description": "The pushed merge head, including one proved by recovery."
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "outcome",
+                "head"
+              ],
+              "properties": {
+                "outcome": {
+                  "const": "current"
+                },
+                "head": {
+                  "type": "string",
+                  "minLength": 40,
+                  "maxLength": 40,
+                  "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+                  "description": "The unchanged input head, which already contains the offered main."
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "outcome",
+                "paths"
+              ],
+              "properties": {
+                "outcome": {
+                  "const": "conflict"
+                },
+                "paths": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[^/]"
+                  },
+                  "description": "Conflicting paths relative to the repository root."
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "outcome",
+                "head"
+              ],
+              "properties": {
+                "outcome": {
+                  "const": "stale_head"
+                },
+                "head": {
+                  "type": "string",
+                  "minLength": 40,
+                  "maxLength": 40,
+                  "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+                  "description": "The observed remote PR head, different from the expected head."
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "outcome",
+                "main"
+              ],
+              "properties": {
+                "outcome": {
+                  "const": "stale_main"
+                },
+                "main": {
+                  "type": "string",
+                  "minLength": 40,
+                  "maxLength": 40,
+                  "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+                  "description": "The observed remote main, different from the target."
+                }
+              }
+            }
+          ]
+        }
+      },
+      "required": [
+        "request"
+      ]
+    },
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            1,
+            10
+          ]
+        },
+        "result": {
+          "type": "object",
+          "required": [
+            "error"
+          ],
+          "properties": {
+            "error": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Value of doc.bridge.follow.<repo>.<pr> (#6812). New in v3. Level: the task's. Encode repo with key-token.v1 and use the canonical positive decimal PR number. Bridge records the settled outcome for the input head and main and retains it across restarts. Before retrying an uncertain push, verify ancestry to recognize a completed merge. Save the outcome before delivery and retain a stable delivery ID per repo, PR and main across retries and head changes. Deliver one conflict naming paths and the offending main change to the author ahead of fresh work. For a successful merge with a valid Ready, project its provenance through evt.roles.ready.v1 without scheduling work. Carry requires the existing review policy and lander proof. A clean merge alone proves no equivalence and never carries an exact-tree gate.",
+  "type": "object",
+  "required": [
+    "issue",
+    "head",
+    "main",
+    "conflict",
+    "result",
+    "last_push"
+  ],
+  "properties": {
+    "issue": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "head": {
+      "type": "string",
+      "minLength": 40,
+      "maxLength": 40,
+      "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+      "description": "Expected remote head before following main."
+    },
+    "main": {
+      "type": "string",
+      "minLength": 40,
+      "maxLength": 40,
+      "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+      "description": "Exact main from the offer."
+    },
+    "conflict": {
+      "type": "boolean"
+    },
+    "result": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 40,
+      "maxLength": 40,
+      "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+      "description": "New head after a successful push, the input head if already current, or null for a conflict."
+    },
+    "last_push": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "Unix seconds of the last successful tool push for this PR, or null if none. Preserve this value across later checks that do not push."
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "conflict": {
+          "const": false
+        },
+        "result": {
+          "type": "string",
+          "minLength": 40,
+          "maxLength": 40,
+          "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$"
+        }
+      }
+    },
+    {
+      "properties": {
+        "conflict": {
+          "const": true
+        },
+        "result": {
+          "type": "null"
+        }
+      }
+    }
+  ]
+}
