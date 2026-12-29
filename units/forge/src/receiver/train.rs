@@ -231,7 +231,7 @@ impl super::hub::Tasks {
             scope::destination(dir)?.eq_ignore_ascii_case(&self.repo),
             "wrong landing repository"
         );
-        let platforms = scope::Gate::scoped(dir, cfg, main, land)?;
+        let repository = scope::Gate::scoped(dir, cfg, main, land)?;
         let owner = dir
             .parent()
             .and_then(Path::file_name)
@@ -250,7 +250,7 @@ impl super::hub::Tasks {
             .to_owned(),
             Landing::Train(t) | Landing::Units(t, _) => t.tree.clone(),
         };
-        work::scoped::verify(cfg, self, owner, land, &tree, platforms.as_ref())
+        work::scoped::verify(cfg, self, owner, land, &tree, repository.as_ref())
     }
 }
 

@@ -18,6 +18,11 @@ type Names = BTreeSet<String>;
 type Files = BTreeMap<String, (String, String)>;
 const BOTH: [&str; 2] = ["linux-x86_64", "macos-arm64"];
 
+pub(super) struct RepositoryGate {
+    pub platforms: Names,
+    pub recipes_changed: bool,
+}
+
 #[derive(Deserialize)]
 pub(super) struct Gate {
     #[serde(default)]
@@ -134,7 +139,7 @@ impl Gate {
         cfg: &crate::receiver::Config,
         main: &crate::receiver::Update,
         land: &super::Landing,
-    ) -> Result<Option<Names>> {
+    ) -> Result<Option<RepositoryGate>> {
         let (digest, bounds) = land.evidence().context("missing scoped evidence")?;
         let file = cfg
             .landing_settings
@@ -146,19 +151,26 @@ impl Gate {
             units == matches!(land, super::Landing::Units(..)),
             "wrong gate for protected settings"
         );
-        let required = if units {
+        let mut required = if units {
             None
         } else {
-            Some(gate.repository_platforms()?)
+            Some(RepositoryGate {
+                platforms: gate.repository_platforms()?,
+                recipes_changed: false,
+            })
         };
         let architect = gate.owner_bar && gate.bar.as_deref() != Some("owner");
         let bound = |kind: &str| bounds.iter().any(|b| b.subject == kind);
-        let check = |parent: &str, head: &str, merge: &str| -> Result<()> {
+        let mut check = |parent: &str, head: &str, merge: &str| -> Result<()> {
             let change = Objects(cfg).paths(parent, merge)?;
-            if !units {
+            if let Some(repository) = &mut required {
                 let fork = Objects(cfg).fork(parent, head)?;
-                gate.repository_paths(&Objects(cfg).paths(&fork, head)?.paths)?;
-                gate.repository_paths(&change.paths)?;
+                let branch = Objects(cfg).paths(&fork, head)?;
+                for paths in [&branch.paths, &change.paths] {
+                    gate.repository_paths(paths)?;
+                    repository.recipes_changed |=
+                        paths.contains("recipe.toml") || paths.contains("tests.toml");
+                }
             }
             let touches = |prefixes: &[String]| {
                 change

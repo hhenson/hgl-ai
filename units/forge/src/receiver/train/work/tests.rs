@@ -486,38 +486,56 @@ async fn consistent_work_still_has_to_name_the_scoped_routing_task() {
 
 impl Example {
     async fn repository(&self, platforms: &[&str]) -> Result<()> {
-        let proof = Proof {
-            source: self,
-            plans: None,
-            repo: "demo",
-            head: &self.train.tip,
-            base: &self.train.base,
-            tree: &self.train.tree,
-            bounds: &self.train.evidence.hub,
-            pr: 11,
-            schemas: RefCell::new(Contracts::built().unwrap()),
-            task: Cell::new(Some(7)),
-            triggers: RefCell::default(),
-            revisions: RefCell::default(),
-        };
+        self.repository_for(platforms, true).await
+    }
+
+    async fn repository_for(&self, platforms: &[&str], train: bool) -> Result<()> {
+        self.repository_gate(platforms, train, false).await
+    }
+
+    async fn repository_gate(
+        &self,
+        platforms: &[&str],
+        train: bool,
+        recipes_changed: bool,
+    ) -> Result<()> {
+        let mut target = Target::train(&self.train)?;
+        target.train = train;
+        let proof = Proof::new(
+            self,
+            "demo",
+            target,
+            None,
+            Some(7),
+            Contracts::built().unwrap(),
+        );
         proof
-            .repository(&platforms.iter().map(|p| p.to_string()).collect())
+            .repository(&crate::receiver::train::scope::RepositoryGate {
+                platforms: platforms.iter().map(|p| p.to_string()).collect(),
+                recipes_changed,
+            })
             .await
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn repository_proof_requires_every_platform_and_the_exact_producers() {
+fn whole() -> Example {
     let mut e = Example::reused();
     for seq in [11, 12, 21, 22] {
         let row = e.at(seq);
         row["unit"] = json!("repository");
         if row["asked"].get("request").is_some() {
+            row["compared"] = row["base_sha"].clone();
             row["asked"]["request"]["body"]["unit"] = json!("repository");
         } else {
             row["asked"]["event"]["unit"] = json!("repository");
         }
     }
+    e
+}
+
+#[tokio::test(start_paused = true)]
+async fn repository_proof_requires_every_platform_and_the_exact_producers() {
+    let mut e = whole();
     let linux = &["linux-x86_64"];
     e.repository(linux).await.unwrap();
     assert!(
@@ -534,4 +552,104 @@ async fn repository_proof_requires_every_platform_and_the_exact_producers() {
     }
     e.train.evidence.hub[0].after = 99;
     assert!(e.repository(linux).await.is_err());
+}
+
+const LINUX: &[&str] = &["linux-x86_64"];
+
+#[tokio::test(start_paused = true)]
+async fn repository_comparisons_cover_the_statement_and_the_maker() {
+    for seq in [11, 21] {
+        let mut e = whole();
+        e.at(seq).as_object_mut().unwrap().remove("compared");
+        assert!(e.repository(LINUX).await.is_err());
+        e.repository_for(LINUX, false).await.unwrap();
+        e.at(seq)["compared"] = json!("b".repeat(40));
+        assert!(e.repository(LINUX).await.is_err());
+        for build in [11, 21] {
+            e.at(build)["steps"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":"docs","status":"skipped","selection":"unrelated"}));
+        }
+        assert!(e.repository_for(LINUX, false).await.is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_planned_test_has_one_matching_result_even_under_reuse() {
+    let mut e = whole();
+    let plan = json!([{"name":"unit"},{"name":"docs","selection":"unrelated"},
+        {"name":"nightly","trigger_skip":"trigger-mismatch"}]);
+    for seq in [11, 21] {
+        e.at(seq)["test_plan"] = plan.clone();
+    }
+    for seq in [12, 22] {
+        let run = e.at(seq);
+        run["full"] = json!(false);
+        run["steps"] = json!([
+            {"name":"docs","selection":"unrelated","status":"skipped"},
+            {"name":"unit","status":"pass"},
+            {"name":"nightly","trigger_skip":"trigger-mismatch","status":"skipped"}]);
+    }
+    e.at(12)["test_plan"] = plan.clone();
+    e.repository(LINUX).await.unwrap();
+    e.repository_for(LINUX, false).await.unwrap();
+    assert!(e.repository_gate(LINUX, false, true).await.is_err());
+    e.at(21)["compared"] = json!("a".repeat(40));
+    assert!(e.repository_for(LINUX, false).await.is_err());
+    let base = json!(e.train.base);
+    e.at(21)["compared"] = base;
+    e.at(22)["test_plan"] = json!([{"name":"unit"}]);
+    assert!(e.repository(LINUX).await.is_err());
+    e.at(22)["test_plan"] = plan;
+    for seq in [12, 22] {
+        e.at(seq)["full"] = json!(true);
+    }
+    assert!(e.repository(LINUX).await.is_err());
+    for seq in [12, 22] {
+        e.at(seq)["full"] = json!(false);
+        e.at(seq)["steps"][2]["trigger_skip"] = json!("main-only");
+    }
+    assert!(e.repository(LINUX).await.is_err());
+    for seq in [11, 12, 21, 22] {
+        e.at(seq)["test_plan"] = json!([{"name":"unit"},{"name":"required"}]);
+    }
+    for seq in [12, 22] {
+        e.at(seq)["full"] = json!(true);
+        e.at(seq)["steps"] = json!([{"name":"unit","status":"pass"}]);
+        e.at(seq)["total_steps"] = json!(1);
+    }
+    assert!(e.repository(LINUX).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_gate_can_restate_same_tree_ready_work_from_another_head() {
+    let mut e = whole();
+    let mut maker = fixture!("builder/doc.builder.build.v2.examples/ok/ready-worker");
+    let mut actual = fixture!("tester/doc.tester.run.v2.examples/ok/ready-worker");
+    let head = json!("c".repeat(40));
+    for (seq, doc) in [(21, &mut maker), (22, &mut actual)] {
+        doc["head"] = head.clone();
+        doc["unit"] = json!("repository");
+        doc["tree"] = json!(e.train.tree);
+        doc["id"] = e.at(seq)["id"].clone();
+        doc["steps"] = e.at(seq)["steps"].clone();
+        doc["recipe_rev"] = e.at(seq)["recipe_rev"].clone();
+    }
+    maker["compared"] = json!(e.train.base);
+    maker["asked"]["request"]["env"]["about"]["head"] = head;
+    for key in ["id", "unit", "head"] {
+        maker["asked"]["request"]["body"][key] = maker[key].clone();
+    }
+    actual["build"] = maker["id"].clone();
+    actual["asked"]["event"]["build"] = maker["id"].clone();
+    actual["asked"]["event"]["unit"] = json!("repository");
+    *e.at(21) = maker;
+    *e.at(22) = actual;
+    e.repository(LINUX).await.unwrap();
+    e.at(22)["asked"]["event"]["ask"] = json!("other");
+    assert!(e.repository(LINUX).await.is_err());
+    e.at(22)["asked"]["event"]["ask"] = json!("ask-ready-worker");
+    e.at(21)["tree"] = json!("a".repeat(40));
+    assert!(e.repository(LINUX).await.is_err());
 }

@@ -969,6 +969,13 @@ task permits the PR number as fallback. A repository gate needs a single
 repository row covering every branch and merge. For every required platform
 check the exact test run and build, including reused producers and the build
 tested by the original run. Missing or conflicting revisions refuse the push.
+Only gate statements count toward platform coverage. A producer may be
+Ready work from another head if its request, tree, steps and tested
+artifact agree. Test results must account for every planned step and
+its skip reason. Every train build and every build behind a path omission
+must compare against published main. Recipe edits forbid path omissions.
+A single may test an independent
+merge commit with the same tree. Its gate still names the PR head and base.
 
 Check for later document changes and confirm stream identity before
 reporting a blocking place. Take one

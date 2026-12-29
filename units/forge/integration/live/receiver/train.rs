@@ -380,7 +380,7 @@ async fn only_unrelated_turns_let_both_refs_advance() {
         land["repo"] = json!(case);
         land["members"][0]["issue"] = json!(7);
         land["members"][1]["issue"] = json!(13);
-        let docs = scoped_documents(hub, land, index).await;
+        let docs = scoped_documents(hub, land, index, None).await;
         let bounds = land["evidence"]["hub"].as_array_mut().unwrap();
         bounds.retain(|b| b["stream"] != "EVT" && b["stream"] != "KV_doc_builder");
         bounds.extend(docs);
@@ -464,7 +464,12 @@ async fn only_unrelated_turns_let_both_refs_advance() {
     }
 }
 
-async fn scoped_documents(hub: &LaidOut, land: &Value, index: usize) -> Vec<Value> {
+async fn scoped_documents(
+    hub: &LaidOut,
+    land: &Value,
+    index: usize,
+    checkout: Option<&str>,
+) -> Vec<Value> {
     let mut bounds = Vec::new();
     let repo = land["repo"].as_str().unwrap();
     let full = format!("owner/{repo}");
@@ -518,8 +523,13 @@ async fn scoped_documents(hub: &LaidOut, land: &Value, index: usize) -> Vec<Valu
         doc["tree"] = land["tree"].clone();
         doc["host"] = json!("host-a");
     }
-    request["env"]["about"] = json!({"repo":repo,"head":land["tip"],"pr":2,"issue":13});
-    request["body"]["issue"] = json!(2);
+    if let Some(sha) = checkout {
+        build["checkout_sha"] = json!(sha);
+    }
+    let last = land["members"].as_array().unwrap().last().unwrap();
+    request["env"]["about"] =
+        json!({"repo":repo,"head":land["tip"],"pr":last["pr"],"issue":last["issue"]});
+    request["body"]["issue"] = last["pr"].clone();
     request["body"]["base"] = land["base"].clone();
     build["id"] = json!(id);
     build["compared"] = land["base"].clone();
@@ -556,4 +566,57 @@ async fn scoped_documents(hub: &LaidOut, land: &Value, index: usize) -> Vec<Valu
         bounds.push(json!(b));
     }
     bounds
+}
+
+#[tokio::test]
+async fn a_scoped_single_can_test_a_merge_after_main_diverges() {
+    let forge = Forge::start().await;
+    let hub = &forge.hub;
+    let settings = "[landing]\noverriders=['operator']\n[github.gate.diverged.units.repository]\nverdicts=['linux-x86_64']\n";
+    write(&forge.path("landing.toml"), settings, 0o600);
+    let mut r = Repo::new(&forge, "diverged", false).await;
+    let first = r.mark_after(&r.mark, Some(r.land().await));
+    r.ok(&mut r.landing(&first));
+    r.assert_landed(&first);
+    r.mark = first;
+    // Branch from the old main, before the first landing.
+    write(&r.work().join("file"), "second\n", 0o600);
+    r.ok(r.git("writer").args(["add", "file"]));
+    let tree = r.ok(r.git("writer").arg("write-tree"));
+    let head = r.ok(r
+        .git("writer")
+        .args(["commit-tree", &tree, "-p", &r.base, "-m", "second"]));
+    r.base = r.merge.clone();
+    r.merge = merge(&r, &tree, &r.base, &head, 2);
+    let checkout = r.ok(r.git("lander").args([
+        "commit-tree",
+        &tree,
+        "-p",
+        &r.base,
+        "-p",
+        &head,
+        "-m",
+        "gate checkout",
+    ]));
+    let pr = r.open_pull("owner", LAST, &head, "second").await;
+    assert_eq!(pr["number"], 2);
+    let source = r.probe_for(2, Some("")).source.unwrap();
+    let proof = json!({"repo":"diverged","members":[{"pr":2,"issue":13,"head":head}],
+        "base":r.base,"tip":head,"tree":tree});
+    let mut bounds = scoped_documents(hub, &proof, 4, Some(&checkout)).await;
+    for b in bound(hub).await {
+        if b.stream == "KV_doc_rules" || b.stream == "KV_doc_owner" {
+            bounds.push(json!(b));
+        }
+    }
+    for subject in hgl_ai_forge::receiver::hub::scoped_events() {
+        bounds.push(json!(now(hub, "EVT", subject).await));
+    }
+    let body = json!({"v":6,"receiver":r.receiver,"nonce":hgl_ai_kit::hub::new_id(),
+        "land":{"by":"rules","repo":"diverged","pr":2,"issue":13,"head":head,
+            "base":r.base,"visit":source.visit,"evidence":{"issues":[],"facts":source.facts,
+                "hub":bounds,"settings":hex::encode(<Sha256 as sha2::Digest>::digest(settings.as_bytes()))}}});
+    let next = mark(&r, &body);
+    r.ok(&mut r.landing(&next));
+    r.assert_landed(&next);
 }
