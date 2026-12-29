@@ -730,6 +730,20 @@ impl ArtifactTarget<'_> {
 }
 
 const INDEX_TREE: &[&str] = &["--no-replace-objects", "write-tree"];
+
+fn conflict_args<'a>(base: &'a str, head: &'a str) -> [&'a str; 8] {
+    [
+        "--no-replace-objects",
+        "merge-tree",
+        "--write-tree",
+        "--no-messages",
+        "--name-only",
+        "-z",
+        base,
+        head,
+    ]
+}
+
 fn with_merge_tree_args<T>(
     start: &str,
     head: &str,
@@ -823,6 +837,16 @@ pub trait Executor: Send + Sync {
         attributes: Option<&str>,
     ) -> Result<Out, HostError> {
         with_merge_tree_args(start, head, attributes, |args| self.git(src, args))
+    }
+    /// Diagnose a refused merge without parsing Git's human-readable messages.
+    fn conflict_paths(
+        &self,
+        src: &str,
+        _repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Out, HostError> {
+        self.git(src, &conflict_args(base, head))
     }
     /// Update origin/main in a checkout registered by tree.
     fn fetch_main(&self, src: &str, _repo: &str, cancel: &Cancel) -> Result<(), HostError> {

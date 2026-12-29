@@ -1,8 +1,12 @@
 //! A role returns one turn record for the bridge to publish. Audit data is
-//! bounded display text, never the source of a header, handoff or decision.
-use crate::{job::Job, launch::Run, redact::single_line, utc_now_stamp};
+//! display text, never the source of a header, handoff or decision.
+use crate::{
+    job::Job,
+    launch::Run,
+    redact::{cut, escape, redact, single_line},
+    utc_now_stamp,
+};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{io::Read as _, os::unix::fs::OpenOptionsExt, path::Path};
 use tokio::time::Instant;
 
@@ -46,11 +50,11 @@ impl Draft {
     pub fn finish(
         mut self,
         j: &Job,
-        result: &Value,
+        result: &mut Value,
         start: &str,
         dir: &Path,
         run: Option<&Run>,
-    ) -> Value {
+    ) {
         let r = &mut self.record;
         let b = &j.binding;
         r["ended_at"] = json!(utc_now_stamp());
@@ -71,7 +75,7 @@ impl Draft {
             if let Some(capture) = &run.capture {
                 r["files_changed"] = json!(capture.files_changed);
                 if let Some(summary) = &capture.summary {
-                    r["summary"] = json!(single_line(summary, 8192));
+                    closing_message(result, r, summary, j.seat["kind"] == "worker");
                 }
                 let mut actions = capture
                     .actions
@@ -100,8 +104,21 @@ impl Draft {
         } else if let Some(why) = result.get("why") {
             r["error"] = why.clone();
         }
-        self.record
+        result["record"] = self.record;
     }
+}
+
+fn closing_message(result: &mut Value, record: &mut Value, text: &str, worker: bool) {
+    const SUMMARY_MAX: usize = 8192;
+    let text = redact(text);
+    let preview = escape(&text);
+    if worker {
+        record["summary_truncated"] = json!(preview.len() > SUMMARY_MAX);
+        if !text.is_empty() {
+            result["last_message"] = json!(text);
+        }
+    }
+    record["summary"] = json!(cut(preview, SUMMARY_MAX));
 }
 
 /// The optional capture of seat-claude (#2501). Keep the closing text
@@ -156,16 +173,17 @@ fn bound(j: &Job, record: &mut Value) {
     }
 }
 
+/// The run's `evt.roles.run`, without its `account`: the bridge writes the fingerprint of the
+/// vendor account, which roles does not know (hgl-ai#2566).
 pub fn usage(j: &Job, run: &Run) -> Value {
     let b = &j.binding;
-    let fingerprint = format!("{:x}", Sha256::digest(b.account.as_bytes()));
     let provider = match b.runtime.as_str() {
         "codex" => "gpt",
         "agy" => "gemini",
         other => other,
     };
     let mut body = json!({
-        "kind":"provider_turn","runtime":b.runtime,"account":&fingerprint[..12],"host":b.host,
+        "kind":"provider_turn","runtime":b.runtime,"host":b.host,
         "seat":j.seat,"provider":provider,"family":b.family,
         "model":b.model,"at":utc_now_stamp(),"input_tokens":run.usage["input_tokens"],"output_tokens":run.usage["output_tokens"]});
     bound(j, &mut body);
@@ -315,6 +333,57 @@ pub fn read_audit(dir: &Path) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_closing_message_keeps_paragraphs_and_the_tail_after_redaction() {
+        let tail = "é".repeat(4096);
+        let text = format!("First paragraph.\n\n{tail}\ntoken=x\nFinal line.\n");
+        let mut result = json!({});
+        let mut record = json!({});
+        closing_message(&mut result, &mut record, &text, true);
+
+        assert_eq!(
+            result["last_message"],
+            format!("First paragraph.\n\n{tail}\n[redacted]\nFinal line.\n")
+        );
+        let preview = record["summary"].as_str().unwrap();
+        assert_eq!(preview, single_line(&text, 8192));
+        assert!(preview.len() <= 8192);
+        assert!(!preview.contains('\n'));
+        assert_eq!(record["summary_truncated"], true);
+        assert!(record.get("last_message_parts").is_none());
+    }
+
+    #[test]
+    fn closing_message_distinguishes_formatting_from_truncation() {
+        let mut result = json!({});
+        let mut record = json!({});
+        closing_message(&mut result, &mut record, "First.\n\nSecond.", true);
+        assert_eq!(result["last_message"], "First.\n\nSecond.");
+        assert_eq!(record["summary"], r"First.\n\nSecond.");
+        assert_eq!(record["summary_truncated"], false);
+    }
+
+    #[test]
+    fn empty_worker_capture_has_a_known_untruncated_preview() {
+        let mut result = json!({});
+        let mut record = json!({});
+        closing_message(&mut result, &mut record, "", true);
+        assert_eq!(record["summary"], "");
+        assert_eq!(record["summary_truncated"], false);
+        assert!(result.get("last_message").is_none());
+    }
+
+    #[test]
+    fn control_capture_has_only_the_legacy_preview() {
+        let mut result = json!({});
+        let mut record = json!({});
+        closing_message(&mut result, &mut record, "Control seat.", false);
+        assert_eq!(record["summary"], "Control seat.");
+        assert!(record.get("summary_truncated").is_none());
+        assert!(result.get("last_message").is_none());
+    }
+
     #[test]
     fn only_the_model_text_can_replace_its_part() {
         assert!(model("a", &json!({})).is_none());
@@ -323,6 +392,14 @@ mod tests {
             model("a", &json!({"handoff":{"turn":"b","done":"work"}})).unwrap(),
             json!({"turn":"a","done":"work"})
         );
+    }
+    #[test]
+    fn usage_leaves_the_vendor_account_to_the_bridge() {
+        let j = Job::parse(&crate::job::example("assign")).unwrap();
+        let usage = usage(&j, &Run::default());
+        assert_eq!(usage["kind"], "evt.roles.run");
+        assert!(usage["body"].get("account").is_none(), "{usage}");
+        assert!(!usage.to_string().contains(&j.binding.account), "{usage}");
     }
     #[test]
     fn redaction_must_still_fit_the_handoff() {

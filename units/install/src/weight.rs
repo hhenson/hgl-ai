@@ -1,11 +1,10 @@
 //! The one thing that an operator may add to a v3 service: its CPU weight.
-use crate::files;
+use crate::{files, managed::Managed};
 use anyhow::{Context, Result, ensure};
 use rustix::fs::Dir;
 use std::{
-    fs::{File, Metadata},
-    io::ErrorKind,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    fs::File,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -14,22 +13,11 @@ const LIMIT: u64 = 16 * 1024;
 
 /// The drop-ins in the directory beside the service file `unit`. An error if one of them is
 /// not a plain file that sets only a CPU weight, or if another user could change it.
-pub fn drop_ins(unit: &Path) -> Result<Vec<PathBuf>> {
+pub fn drop_ins(managed: &Managed, unit: &Path) -> Result<Vec<PathBuf>> {
     let path = unit.with_extension("service.d");
-    let opened = File::options()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(&path);
-    let dir = match opened {
-        Ok(dir) => dir,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
-        Err(e) => return Err(e).with_context(|| format!("cannot open {}", path.display())),
+    let Some(dir) = managed.optional_dir(&path)? else {
+        return Ok(vec![]);
     };
-    ensure!(
-        private(&dir.metadata()?),
-        "unsafe directory {}",
-        path.display()
-    );
     let mut found = vec![];
     for entry in Dir::read_from(&dir)? {
         let entry = entry?;
@@ -38,13 +26,14 @@ pub fn drop_ins(unit: &Path) -> Result<Vec<PathBuf>> {
             continue;
         }
         let file = path.join(name);
-        check(&dir, name).with_context(|| format!("cannot take {}", file.display()))?;
+        check(&dir, name, managed.uid())
+            .with_context(|| format!("cannot take {}", file.display()))?;
         found.push(file);
     }
     Ok(found)
 }
 
-fn check(dir: &File, name: &str) -> Result<()> {
+fn check(dir: &File, name: &str, uid: u32) -> Result<()> {
     ensure!(
         plain_name(name),
         "its name must end in .conf and have only letters, digits, '.', '_' and '-'"
@@ -52,9 +41,10 @@ fn check(dir: &File, name: &str) -> Result<()> {
     let file = files::open_at(dir, name.as_ref())?;
     let m = file.metadata()?;
     ensure!(
-        m.is_file() && private(&m),
+        m.is_file() && m.uid() == uid && m.mode() & 0o022 == 0,
         "it must be a plain file of this login that nobody else can write"
     );
+    ensure!(m.nlink() == 1, "it has another hard link");
     let bytes = files::read_bounded(file, LIMIT)?.context("it is too large")?;
     ensure!(
         only_weight(std::str::from_utf8(&bytes)?),
@@ -70,11 +60,6 @@ fn plain_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-}
-
-/// This user's, and nobody else can write to it.
-fn private(m: &Metadata) -> bool {
-    m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o022 == 0
 }
 
 /// Whether systemd finds a CPU weight of a service in `text`, and nothing else. What it
@@ -133,6 +118,7 @@ pub mod tests {
     /// A service file with the drop-in `weight.conf`, which has `text`.
     pub fn weighted(text: &str) -> (OwnedDir, PathBuf, PathBuf) {
         let dir = OwnedDir::new("weight").unwrap();
+        mode(dir.path(), 0o700);
         let unit = dir.path().join("hgl-v3-nats.service");
         fs::write(&unit, "").unwrap();
         let own = unit.with_extension("service.d");
@@ -192,6 +178,8 @@ pub mod tests {
     #[test]
     fn each_drop_in_must_pass_and_be_the_users_own() {
         let (dir, unit, file) = weighted(WEIGHT);
+        let managed = Managed::new(dir.path(), dir.path().metadata().unwrap().uid());
+        let drop_ins = |unit: &Path| super::drop_ins(&managed, unit);
         assert_eq!(drop_ins(&unit).unwrap(), std::slice::from_ref(&file));
         let bare = dir.path().join("none.service");
         assert!(drop_ins(&bare).unwrap().is_empty());
@@ -213,6 +201,10 @@ pub mod tests {
         fs::remove_file(&second).unwrap();
 
         let outside = dir.path().join("outside.conf");
+        fs::hard_link(&file, &outside).unwrap();
+        let err = drop_ins(&unit).unwrap_err();
+        assert!(format!("{err:#}").contains("another hard link"));
+        fs::remove_file(&outside).unwrap();
         put(&outside, WEIGHT);
         symlink(&outside, &second).unwrap();
         assert!(drop_ins(&unit).is_err());
