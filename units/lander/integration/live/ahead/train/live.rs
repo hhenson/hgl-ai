@@ -145,7 +145,11 @@ async fn an_ask_appended_during_judgement_does_not_delay_a_passed_train() -> Res
     let questions = run.fleet.rig.primary.path().join("hooks/questions");
     let before = std::fs::read_to_string(&questions)?.len();
     let mut round = pin!(run.lander.exercise_train("demo"));
-    let judging = held_at(&run.hub, round.as_mut(), "get:doc.rules.rules", |_| true).await;
+    let judging = held_at(&run.hub, round.as_mut(), "get:doc.rules.rules", |_| {
+        let asked = std::fs::read_to_string(&questions).unwrap();
+        asked[before..].lines().any(|pr| pr == "34")
+    })
+    .await;
     let reply = run.fleet.ask("coordinator", joining).await;
     judging.open();
     assert_eq!(reply?.state, Said::Accepted);
@@ -200,10 +204,89 @@ async fn a_verdict_during_later_judgement_lands_in_the_next_round() -> Result<()
     Ok(())
 }
 
+async fn batch_rules(run: &Run, rows: Value) -> Result<()> {
+    let rules = run.fleet.hub("rules");
+    let key = "doc.rules.rules";
+    let mut doc = rules.doc_get(key).await?.unwrap();
+    doc.value["lander"] = json!({"batch": rows});
+    rules.doc_update(key, doc.value, doc.revision).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_withdrawal_reforms_an_oversized_train_under_the_new_limit() -> Result<()> {
+    let (run, _) = repository(&["src/a", "src/b", "src/c"], 3).await?;
+    enable(&run, 0, 4)?;
+    batch_rules(&run, json!({"demo":3})).await?;
+    idle(&run).await;
+    let tip = saved_tip(&run).await?;
+    assert_eq!(tip.pr, 36);
+    assert_eq!(gates(&run.hub).len(), 2);
+
+    batch_rules(&run, json!({"demo":1})).await?;
+    stack::leaves(&run, 36).await?;
+    pass_tip(&run, &tip).await?;
+    idle(&run).await;
+    assert_eq!(saved_tip(&run).await?.pr, 34);
+    assert_eq!(gates(&run.hub).len(), 4);
+    assert!(landings(&run.hub).is_empty());
+    assert!(run.hub.writes().iter().filter(|w| w.name == KEY).all(|w| {
+        w.value["train_gate"]["members"]
+            .as_array()
+            .is_none_or(|m| m.len() != 2)
+    }));
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unreadable_rules_preserve_the_saved_gate_until_the_next_look() -> Result<()> {
+    let (run, _) = repository(&["src/a", "src/b"], 2).await?;
+    enable(&run, 2, 4)?;
+    idle(&run).await;
+    let gate = saved_gate(&run).await?;
+    let tip = saved_tip(&run).await?;
+    batch_rules(&run, json!({"demo":65})).await?;
+    pass_tip(&run, &tip).await?;
+    idle(&run).await;
+    assert_eq!(saved_gate(&run).await?, gate);
+    let lander = run.fleet.hub("lander");
+    assert_eq!(
+        lander.doc_get(ROSTER).await?.unwrap().value,
+        json!(["demo"])
+    );
+    assert!(landings(&run.hub).is_empty());
+    assert!(
+        told(&run.hub, 34).last().unwrap().body["summary"]
+            .as_str()
+            .unwrap()
+            .contains("lander.batch unavailable")
+    );
+
+    batch_rules(&run, json!({"demo":0})).await?;
+    idle(&run).await;
+    assert_eq!(landings(&run.hub), [34, 35]);
+    assert_eq!(gates(&run.hub).len(), 2);
+    run.running.stop().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn normal_loop_limits_the_batch_and_waits_for_a_place() -> Result<()> {
     let work = Work::Planned(TESTS, &[("unit", false)]);
     let (run, _) = repository_play(TESTS, &["src/a", "src/b", "src/c"], 3, work).await?;
+    batch_rules(&run, json!({"other": 1})).await?;
+    enable(&run, 0, 4)?;
+    idle(&run).await;
+    assert!(gates(&run.hub).is_empty());
+    let status = told(&run.hub, 34).pop().unwrap();
+    assert!(
+        status.body["summary"]
+            .as_str()
+            .unwrap()
+            .contains("figures.batch 0 (host)")
+    );
+
     enable(&run, 2, 0)?;
     run.until(|h| {
         told(h, 36)

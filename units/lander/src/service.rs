@@ -1771,10 +1771,15 @@ impl Lander {
         };
         let live = lane.train.is_none() && (selected || lane.train_tip.is_some());
         if live && !enabled {
-            let mut slot = r.slot.lock().await;
-            let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
-            let finished = self.drain_train(journal, &lane.repo).await?;
-            drop(slot);
+            let finished = if selected && lane.batch == Batch::Unavailable {
+                // A failed read cannot revoke a saved gate or its reservation.
+                trouble.get_or_insert_with(|| lane.batch.held().into());
+                false
+            } else {
+                let mut slot = r.slot.lock().await;
+                let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
+                self.drain_train(journal, &lane.repo).await?
+            };
             if selected {
                 self.hold_train(lane, &asks, lane.batch.held()).await?;
             }

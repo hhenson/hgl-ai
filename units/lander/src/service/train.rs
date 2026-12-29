@@ -623,6 +623,21 @@ impl Lander {
             // their jobs. Only an unchanged, saved gate keeps its ID.
             next.restart();
         }
+        // The pinned prefix may exceed today's limit only while its membership
+        // survives intact. Drain an oversized replacement and form it afresh
+        // from the saved order on the next look.
+        let new_members = gate.as_ref().is_some_and(|next| {
+            active
+                .as_ref()
+                .is_none_or(|old| old.members != next.members)
+        });
+        if let Some(batch) = train.live
+            && new_members
+            && let Some(next) = &gate
+            && next.members.len() > batch.limit()
+        {
+            gate = None;
+        }
         if let Some(old) = active.as_ref().filter(|old| gate.as_ref() != Some(*old)) {
             train.isolating = None;
             train.refused = None;
@@ -661,10 +676,6 @@ impl Lander {
                 }
             }
         }
-        if train.live.is_some() && lane.batch.limit() == 0 && gate != active {
-            // A changed membership would start a new train under a hold.
-            gate = None;
-        }
         if let Some(gate) = &gate {
             train.active = gate.members.len();
         }
@@ -700,18 +711,9 @@ impl Lander {
                 && journal.train_wait() == recheck.as_ref(),
             "train queue changed"
         );
-        if let Some(batch) = train.live
-            && active.is_none()
-            && (gate.is_some() || recheck.is_some())
-        {
+        if train.live.is_some() && active.is_none() && (gate.is_some() || recheck.is_some()) {
             let current = self.settings.current();
-            ensure!(
-                current.train_repositories.contains(&lane.repo)
-                    && Batch::read(self.hub.as_ref(), &lane.repo, current.figures.batch).await
-                        == batch,
-                "train admission changed"
-            );
-            if let Some(recheck) = recheck {
+            if let Some(recheck) = &recheck {
                 let unsettled = statuses
                     .iter()
                     .filter(|(_, _, judged)| {
@@ -754,6 +756,14 @@ impl Lander {
         }
         if let Some(batch) = train.live {
             self.check_train_enabled(&lane.repo, batch)?;
+            let replacing = new_members && gate.is_some() && train.draining.is_none();
+            if replacing || (active.is_none() && recheck.is_some()) {
+                let host = self.settings.current().figures.batch;
+                ensure!(
+                    Batch::read(self.hub.as_ref(), &lane.repo, host).await == batch,
+                    "train admission changed"
+                );
+            }
         }
         train.again = train.draining.is_none()
             && ((active.is_some() && gate.is_none()) || (later && gate != active));
