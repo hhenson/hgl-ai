@@ -3524,7 +3524,7 @@ impl Unit for Dispatch {
                     "check the rules and hub",
                 ))
             });
-        let check = match rules {
+        let check = match &rules {
             Ok(r)
                 if r.tasks_in_hand.is_some()
                     && r.mix
