@@ -2634,6 +2634,56 @@ mod tests {
         )
     }
 
+    struct WorkerAdmission<'a> {
+        bus: &'a Bus,
+        doc: Document,
+        rules: u64,
+    }
+
+    impl<'a> WorkerAdmission<'a> {
+        async fn new(rig: &Rig, bus: &'a Bus, name: &str) -> Self {
+            let rules = rig
+                .memory
+                .connect("rules")
+                .doc_create(RULES, json!({}))
+                .await
+                .unwrap()
+                .0;
+            let doc = Arc::new(tokio::sync::Mutex::new(Record::unknown(name)));
+            Self { bus, doc, rules }
+        }
+
+        async fn begin(&self, msg: &Message, flow: Option<&Value>) -> (work::Begun, Job) {
+            let id = "20261218T000000Z-one-impl-demo-12-1-2";
+            let mut job = Job {
+                id: id.into(),
+                turn: json!({"id":id,"binding":1,"started_at":"20261218T000000Z",
+                    "notes":[msg.env.id],"end_id":"end-result"}),
+                request: json!({"notes":[{"note":msg.to_json()}]}),
+                delivered: false,
+                ready: false,
+                read: None,
+                tree: None,
+            };
+            if let Some(flow) = flow {
+                job.turn["flow"] = flow.clone();
+                job.request["flow"] = flow.clone();
+            }
+            let begun = work::begin(
+                self.bus,
+                &self.doc,
+                &mut job,
+                Some(msg),
+                self.rules,
+                None,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+            (begun, job)
+        }
+    }
+
     async fn worker_handoff(prefix: &str, kind: &str, unit: &str, mut result: Value) {
         let rig = Rig::new();
         if prefix == RUNS {
@@ -2675,12 +2725,6 @@ mod tests {
         rig.put(prefix, &result).await;
         let current = note(&result, "current-result");
 
-        let rules = rig
-            .memory
-            .connect("rules")
-            .doc_create(RULES, json!({}))
-            .await
-            .unwrap();
         // Restart with an empty seat record and empty bridge indexes on the same hub.
         let bus = Bus {
             bound: Default::default(),
@@ -2688,32 +2732,8 @@ mod tests {
             senders: layout(true),
             ..rig.bus.clone()
         };
-        let doc = Arc::new(tokio::sync::Mutex::new(Record::unknown(name)));
-        let begin = async |msg: &Message| {
-            let turn = "20261218T000000Z-one-impl-demo-12-1-2";
-            let mut job = Job {
-                id: turn.into(),
-                turn: json!({"id":turn,"binding":1,"started_at":"20261218T000000Z",
-                    "notes":[msg.env.id],"end_id":"end-result"}),
-                request: json!({"notes":[{"note":msg.to_json()}]}),
-                delivered: false,
-                ready: false,
-                read: None,
-                tree: None,
-            };
-            let begun = work::begin(
-                &bus,
-                &doc,
-                &mut job,
-                Some(msg),
-                rules.0,
-                None,
-                &Default::default(),
-            )
-            .await
-            .unwrap();
-            (begun, job)
-        };
+        let admission = WorkerAdmission::new(&rig, &bus, name).await;
+        let begin = async |msg: &Message| admission.begin(msg, None).await;
         assert!(matches!(begin(&late).await.0, work::Begun::Not));
         assert_eq!(bus.hub.doc_get(&key).await.unwrap().unwrap().value, card);
         assert!(
@@ -2803,40 +2823,8 @@ mod tests {
                 "bindings":[{"number":1,"host":"one","account":"login","model":"model-a"}]});
             let bus = &rig.bus;
             bus.hub.doc_create(&key, card).await.unwrap();
-            let rules = rig
-                .memory
-                .connect("rules")
-                .doc_create(RULES, json!({}))
-                .await
-                .unwrap()
-                .0;
-            let doc = Arc::new(tokio::sync::Mutex::new(Record::unknown(name)));
-            let id = "20261218T000000Z-one-impl-demo-12-1-2";
-            let mut job = Job {
-                id: id.into(),
-                turn: json!({"id":id,"binding":1,"started_at":"20261218T000000Z",
-                    "notes":[msg.env.id],"end_id":"end-result"}),
-                request: json!({"notes":[{"note":msg.to_json()}]}),
-                delivered: false,
-                ready: false,
-                read: None,
-                tree: None,
-            };
-            if let Some(current) = current {
-                job.turn["flow"] = current.clone();
-                job.request["flow"] = current.clone();
-            }
-            let begun = work::begin(
-                bus,
-                &doc,
-                &mut job,
-                Some(&msg),
-                rules,
-                None,
-                &Default::default(),
-            )
-            .await
-            .unwrap();
+            let admission = WorkerAdmission::new(&rig, bus, name).await;
+            let (begun, job) = admission.begin(&msg, current).await;
             assert!(matches!(begun, work::Begun::Started));
             let saved = bus.hub.doc_get(&key).await.unwrap().unwrap().value;
             assert_eq!(saved["turn"].get("flow"), expected);
