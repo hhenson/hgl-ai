@@ -247,7 +247,6 @@ pub(crate) async fn extend(
             |_| false,
             |_| MainFact::Disjoint,
         );
-        candidate.change.signers.clone_from(&current.change.signers);
         candidate.receipts.retain_mut(|r| {
             if !mains.contains_key(&r.seq) || r.carry != Carry::Exact {
                 return false;
@@ -275,7 +274,18 @@ pub(crate) async fn extend(
         candidate
             .receipts
             .retain(|r| proven.contains(mains[&r.seq]));
-        if candidate.unanswered_finding(policy, Some(rule)).is_none() {
+        // An earlier finding may be answered on either visit. The current
+        // head's own finding is checked separately, without carried credit.
+        let answers = current
+            .receipts
+            .iter()
+            .filter(|r| r.carry == Carry::Exact)
+            .chain(&candidate.receipts);
+        if candidate.finding_here.is_none_or(|at| {
+            current
+                .unanswered_among(policy, Some(rule), at, answers)
+                .is_none()
+        }) {
             // An answer settles the dispute. Each stage still decides
             // whether its own review must follow the finding.
             if let (Fact::Known(here), Fact::Known(prior)) = (

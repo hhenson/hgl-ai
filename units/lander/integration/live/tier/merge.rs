@@ -594,7 +594,17 @@ async fn idle_merges_need_the_same_diff_at_every_push_and_a_new_gate() -> Result
         peers.asked.began += 1;
     }
 
-    for (rename, middle) in [(false, false), (false, true), (true, false)] {
+    enum Case {
+        BothOnSource,
+        MiddleAnswers,
+        CurrentAnswers,
+        ChangedDiff,
+    }
+    use Case::*;
+    for case in [BothOnSource, MiddleAnswers, CurrentAnswers, ChangedDiff] {
+        let rename = matches!(case, ChangedDiff);
+        let middle = matches!(case, MiddleAnswers | CurrentAnswers);
+        let exact_final = matches!(case, CurrentAnswers);
         let mut r = Rig::new().await?;
         let old = sibling(&r, rename).await?;
         let ws = &r.primary;
@@ -719,14 +729,6 @@ async fn idle_merges_need_the_same_diff_at_every_push_and_a_new_gate() -> Result
                 .unwrap_err();
             assert!(err.to_string().contains("first missing"), "{err}");
             assert!(journal.record().is_none());
-            let mut fresh = peers.events[5].clone();
-            fresh.env.id = "fresh".into();
-            fresh.place.seq = 16;
-            fresh.env.about = msg.env.about.clone();
-            fresh.body["head"] = json!(head);
-            fresh.body["main"] = json!(main);
-            fresh.body["receipt_checkout"] = json!({"main":main,"base":"main","request":21});
-            peers.events.push(fresh);
         } else {
             // A receiver-only return either cuts off the original receipt
             // or loses the path to this destination.
@@ -787,14 +789,28 @@ async fn idle_merges_need_the_same_diff_at_every_push_and_a_new_gate() -> Result
                 .unwrap_err();
             assert!(err.to_string().contains("first missing"), "{err}");
             assert!(journal.record().is_none());
-            let mut finding = peers.events.pop().unwrap();
-            if middle {
-                // The same finding before B's clean review is answered.
-                finding.place.seq = 6;
-                peers.events[5] = finding;
+            if !exact_final {
+                let mut finding = peers.events.pop().unwrap();
+                if middle {
+                    // The same finding before B's clean review is answered.
+                    finding.place.seq = 6;
+                    peers.events[5] = finding;
+                }
             }
         }
-        if !rename && !middle {
+        if rename || exact_final {
+            // In the mixed case C's exact final review answers A's delayed
+            // finding after B supplied the first stage from a different seat.
+            let mut fresh = peers.events[5].clone();
+            fresh.env.id = "fresh".into();
+            fresh.place.seq = peers.events.len() as u64 + 1;
+            fresh.env.about = msg.env.about.clone();
+            fresh.body["head"] = json!(head);
+            fresh.body["main"] = json!(main);
+            fresh.body["receipt_checkout"] = json!({"main":main,"base":"main","request":21});
+            peers.events.push(fresh);
+        }
+        if matches!(case, BothOnSource) {
             // The receiver saw the move before Forge reported it.
             peers.asked.trail[1].1 = 6;
             let finding = second_review(&peers.events[5], "finding", 22, "findings")?;
@@ -808,6 +824,8 @@ async fn idle_merges_need_the_same_diff_at_every_push_and_a_new_gate() -> Result
             let answer = second_review(&peers.events[5], "answer", 24, "clean")?;
             insert_review(&mut peers, 8, answer);
             peers.asked.trail[1].1 = 10;
+        }
+        if matches!(case, BothOnSource | CurrentAnswers) {
             let stages = &mut policy["review"]["rule"][0]["path"][0]["stage"];
             let mut last = stages[0].clone();
             last["id"] = json!("final");
@@ -842,7 +860,11 @@ async fn idle_merges_need_the_same_diff_at_every_push_and_a_new_gate() -> Result
                 6
             }
         );
-        if !rename && !middle {
+        if exact_final {
+            let last = &landed.body["review"]["stages"][1];
+            assert_eq!(last["seq"], 18);
+            assert_eq!(last["carry"], "exact");
+        } else if matches!(case, BothOnSource) {
             assert_eq!(landed.body["review"]["stages"][1]["seq"], 8);
         }
     }

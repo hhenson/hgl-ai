@@ -1501,7 +1501,10 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   pull request, shortening those histories to fit the shared document.
   A missing source visit rules out carry. A delayed finding on any earlier
   head still requires a later eligible answer, even when an intermediate
-  head supplies the clean review. Each stage applies its own `after_findings`
+  head supplies the clean review. A proven carried review or an exact
+  review on the current head can answer that earlier finding. A finding
+  on the current head requires an exact review there.
+  Each stage applies its own `after_findings`
   rule. Apply the designer's read cutoff before deciding whether exact
   reviews suffice. Prove each reviewed main against that head.
   A changed or unproved diff needs a new review. No

@@ -249,6 +249,9 @@ fn label(names: &[String], scope: &str, allowed: &[&str]) -> Fact<String> {
 pub struct Checked<'a> {
     pub(crate) target: Target<'a>,
     pub change: Change,
+    // The stage cutoff can also include an answered earlier-head finding.
+    // Only this head's own finding still needs an exact answer at dispatch.
+    finding_here: Option<u64>,
     pub receipts: Vec<Receipt>,
     /// Those that cannot be the final review (`contract_read::early`).
     pub(crate) early: BTreeSet<u64>,
@@ -646,14 +649,28 @@ impl<'a> Checked<'a> {
         policy: Result<&PolicyDoc, &str>,
         judged: Option<&Judgement>,
     ) -> Option<Open> {
-        let last = (*self.change.last_finding.known().ok()?)?;
+        self.unanswered_among(
+            policy,
+            judged,
+            self.finding_here?,
+            self.receipts.iter().filter(|r| r.carry != Carry::Merge),
+        )
+    }
+
+    fn unanswered_among<'r>(
+        &self,
+        policy: Result<&PolicyDoc, &str>,
+        judged: Option<&Judgement>,
+        last: u64,
+        receipts: impl Iterator<Item = &'r Receipt>,
+    ) -> Option<Open> {
         let judged = judged.filter(|j| j.rule().is_some());
         let eligible = |r: &Receipt| match judged {
             Some(j) => j.takes(policy, &self.change, r),
             None => !self.by_writer_family(r) && r.main.carries(),
         };
         let mut old_main = false;
-        for r in &self.receipts {
+        for r in receipts {
             if r.verdict != "clean"
                 || r.seq <= last
                 || !matches!(r.proof, ProofFact::Proven { .. })
@@ -662,7 +679,12 @@ impl<'a> Checked<'a> {
                 continue;
             }
             if eligible(r) {
-                return None;
+                // A delta can fill a stage or explain a wait for newer
+                // main, but only a full review settles a finding.
+                if matches!(r.carry, Carry::Exact | Carry::Merge) {
+                    return None;
+                }
+                continue;
             }
             let main = MainFact::Current;
             old_main |= eligible(&Receipt { main, ..r.clone() });
@@ -830,6 +852,7 @@ impl<'a> Checked<'a> {
         Self {
             target: t,
             change,
+            finding_here: last_finding,
             receipts,
             early: BTreeSet::new(),
             excluded: reviews.excluded,
