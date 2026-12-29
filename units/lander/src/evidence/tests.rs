@@ -186,7 +186,7 @@ after_findings = true
     };
     let status = standing.status(&ask, Some(MAIN), &[], (1, 1));
     let reason = "worker.review.demo.12 seq 744694: from before the branch's present visit, \
-                  which counts after EVT 745129 (first receiver observation)";
+                  which counts after EVT 745129 (first receiver observation, no recognized push)";
     for line in [&status["summary"], &status["lines"][1]["record"]] {
         assert!(line.as_str().unwrap().contains(reason), "{line}");
     }

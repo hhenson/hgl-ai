@@ -1258,10 +1258,12 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
   the set's last sequence from that answer, or how far EVT was read.
 - **Visit.** `doc.lander.visits.<repo>` keeps the visit of each open PR and the EVT
   tail read after the receiver first named it, with the time that EVT was made: in
-  an EVT made again the place is taken anew. Evidence counts only after that place. The record
-  also says whether it is the first visit that the lander saw. So a branch that left a head and came back needs its evidence again, also
-  if no event told of it. Lines 2, 3 and 5 of the status then name the review, sign-off
-  or build that is from before the branch's present visit, and the visit's place.
+  an EVT made again the place is taken anew. On the first observation, a recognized
+  forge push to the present head sets the cutoff for reviews and sign-offs. With no
+  recognized push, they count only after the receiver observation. Later observations
+  keep the later of the forge push and the receiver observation, so a branch that
+  left a head and came back needs new evidence even if no event told of it. Builds
+  also use the later cutoff. Lines 2, 3 and 5 name the evidence that predates its cutoff.
 - **No answer.** The receiver refuses a question about a PR that is not open onto `main`,
   that was pushed to `refs/for/`, or whose source branch or its history is gone. The record
   keeps that with the place that told of the head, and the log has what the push said. The

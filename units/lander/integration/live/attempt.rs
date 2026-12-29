@@ -262,7 +262,7 @@ fn reviewed_again(facts: &[Message]) -> Message {
 }
 
 #[tokio::test]
-async fn a_review_counts_only_after_the_lander_saw_the_visit() -> Result<()> {
+async fn without_a_known_push_a_review_counts_only_after_the_first_observation() -> Result<()> {
     // The push is seen before the review, also where the first save fails.
     for fails in [false, true] {
         let (fleet, hub, idle) = unseen().await?;
@@ -297,7 +297,9 @@ async fn a_review_counts_only_after_the_lander_saw_the_visit() -> Result<()> {
     let receipt = super::stated(&hub, "evt.roles.receipt").pop().unwrap();
     assert!(receipt.place.seq <= after);
     let status = super::stated(&hub, STATUS).pop().unwrap();
-    let reason = format!("which counts after EVT {after} (first receiver observation)");
+    let reason = format!(
+        "which counts after EVT {after} (first receiver observation, no recognized push)"
+    );
     assert!(row(&status, 2).1.contains(&reason), "{status:?}");
     fleet.publish(&[reviewed_again(&facts)]).await?;
     past_errors(&fleet, &hub, &idle, &lander, landed).await;
@@ -305,10 +307,43 @@ async fn a_review_counts_only_after_the_lander_saw_the_visit() -> Result<()> {
     Ok(())
 }
 
+/// Tell of the fixture head's push with the complete comparison.
+fn tell_push(facts: &mut [Message]) {
+    let push = facts
+        .iter_mut()
+        .find(|m| m.body["kind"] == "pull-request-opened")
+        .unwrap();
+    push.body["kind"] = json!("pull-request-synchronized");
+    push.body["push"] = json!(71);
+}
+
+#[tokio::test]
+async fn a_review_after_the_push_counts_before_the_first_observation() -> Result<()> {
+    let (fleet, hub, idle) = unseen().await?;
+    let mut facts = fleet.facts().await?;
+    tell_push(&mut facts);
+    fleet.publish(&facts).await?;
+    let receipt = super::stated(&hub, "evt.roles.receipt").pop().unwrap();
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    past_errors(&fleet, &hub, &idle, &lander, landed).await;
+    let saved = hub
+        .writes()
+        .into_iter()
+        .find(|w| w.name == VISITS && w.value["seen"]["34"]["first"] == true)
+        .unwrap();
+    let visit = &saved.value["seen"]["34"];
+    assert_eq!(visit["first"], true);
+    assert!(receipt.place.seq <= visit["after"].as_u64().unwrap());
+    running.stop().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_branch_that_left_and_came_back_unannounced_needs_a_new_review() -> Result<()> {
     let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
-    let facts = fleet.facts().await?;
+    let mut facts = fleet.facts().await?;
+    tell_push(&mut facts);
     fleet.publish(&facts).await?;
     let example: Value = serde_json::from_str(include_str!(
         "../../../../contracts/builder/evt.builder.built.v2.examples/ok/gate.json"
@@ -330,6 +365,7 @@ async fn a_branch_that_left_and_came_back_unannounced_needs_a_new_review() -> Re
     past_errors(&fleet, &hub, &idle, &lander, lacks_review).await;
     // The status says why the review and the build do not count.
     let last = super::stated(&hub, STATUS).pop().unwrap();
+    assert!(row(&last, 2).1.contains("(receiver observation)"));
     for (item, what) in [(2, " seq "), (5, id.as_str())] {
         let (status, record) = row(&last, item);
         assert_eq!(status, "missing");

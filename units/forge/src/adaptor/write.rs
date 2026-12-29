@@ -449,6 +449,7 @@ async fn attempt(
         repo,
         asked,
         writer: 0,
+        close_bounds: Default::default(),
         begun: hub.clock().now(),
         skew: chrono::Duration::seconds(skew_s.into()),
         hub,
@@ -475,6 +476,12 @@ async fn attempt(
         ),
         _ => None,
     };
+    if let Some(turn) = &turn
+        && saved.record.commented
+        && saved.record.sent.is_some()
+    {
+        target.close_bounds = turn.bounds(&saved.name).await.map_err(Stop::Again)?;
+    }
     let clock = hub.clock();
     loop {
         let read_at = clock.now();
@@ -560,6 +567,8 @@ async fn attempt(
             let seen = Some((plan.after, target.before(target.begun)));
             let claimed = turn.claim(target.writer, &saved.name, seen).await;
             claimed.map_err(Stop::Again)?;
+            // This PATCH now has the last claim, including on immediate readback.
+            target.close_bounds = Default::default();
         }
         let earlier = saved.record.sent.take();
         *dispatched = None;

@@ -498,14 +498,17 @@ impl Gate<'_> {
         {
             st.take::<()>(1, Err(anyhow::anyhow!("landing settings changed")));
         }
+        let after = seen.after.max(self.asked.ok().map_or(0, |a| a.after));
         let cutoff = match self.asked {
+            // A recognized push bounds review evidence on the first visit.
+            // A later observation can be of a return that Forge has not told of.
+            Ok(a) if a.began == 0 && seen.after > 0 => VisitCutoff::ForgePush(seen.after),
             Ok(a) if a.after > seen.after => VisitCutoff::Receiver {
                 after: a.after,
                 first: a.began == 0,
             },
             _ => VisitCutoff::ForgePush(seen.after),
         };
-        let after = cutoff.after();
         let present = contract_read::Present::of(&seen, self.asked.ok());
         let read = risk::Read {
             events: self.events,
