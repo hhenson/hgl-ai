@@ -152,4 +152,12 @@ fn follow_check_preserves_refs_index_and_worktree_across_interrupted_attempts() 
             .unwrap()
             .contains("work lock is held")
     );
+    drop(lock);
+
+    // Tree still reports the original life, but its sibling journal is gone.
+    listed(0);
+    fs::remove_dir_all(&journal).unwrap();
+    check_outcome(None);
+    move_remote(&other);
+    check_outcome(Some(("not_pushed", &other)));
 }

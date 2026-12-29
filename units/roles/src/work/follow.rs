@@ -225,7 +225,8 @@ impl Trees {
             ("GIT_NO_REPLACE_OBJECTS".into(), "1".into()),
             ("GIT_GRAFT_FILE".into(), "/dev/null".into()),
         ]);
-        raw.check_remote(branch, o, merge, intact).await
+        raw.check_remote(branch, o, merge, intact && dir.is_some())
+            .await
     }
 
     async fn check_remote(
@@ -598,16 +599,18 @@ mod tests {
         let author_merge = "c".repeat(40);
         let author_parents = format!("{author_merge} {} {}\n", o.head, o.main);
         let other_parents = format!("{author_merge} {}\n", o.head);
-        for (intact, matching, shallow, failed) in [
-            (true, true, false, false),
-            (false, true, false, true),
-            (false, false, false, false),
-            (false, false, true, true),
+        for (journal, intact, matching, shallow, failed) in [
+            (true, true, true, false, false),
+            (true, false, true, false, true),
+            (true, false, false, false, false),
+            (true, false, false, true, true),
+            (false, true, true, false, true),
+            (false, true, false, false, false),
         ] {
             let f = fixture();
             f.script
                 .expect(&[("ls-remote", 0, &refs(&author_merge, &o.main))]);
-            if !intact {
+            if !journal || !intact {
                 let history = if matching {
                     &author_parents
                 } else {
@@ -624,7 +627,7 @@ mod tests {
             }
             let checked = f
                 .trees
-                .follow_check(Some(&f.dir), "topic", &o, intact)
+                .follow_check(journal.then_some(f.dir.as_path()), "topic", &o, intact)
                 .await;
             if failed {
                 assert!(checked.is_err());
