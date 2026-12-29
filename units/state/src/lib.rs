@@ -1204,6 +1204,35 @@ impl Entry {
         })
     }
 }
+// Pipeline a bounded number of reads while yielding entries in index order.
+fn index_reads<'a>(
+    hub: &'a dyn Hub,
+    places: &'a [u64],
+) -> impl futures::Stream<Item = Result<Entry>> + 'a {
+    use futures::{StreamExt, stream};
+
+    const INDEX_READS: usize = 64;
+    stream::iter(places.iter().map(move |&seq| Entry::read(hub, seq))).buffered(INDEX_READS)
+}
+
+async fn read_entries(
+    hub: &dyn Hub,
+    places: &[u64],
+    what: &str,
+    reading: &Reading,
+) -> Result<Vec<Entry>> {
+    use futures::StreamExt;
+
+    let reads = index_reads(hub, places);
+    futures::pin_mut!(reads);
+    let mut entries = Vec::with_capacity(places.len());
+    reading.step(what, 0, places.len()).await;
+    while let Some(entry) = reads.next().await {
+        entries.push(entry?);
+        reading.step(what, entries.len(), places.len()).await;
+    }
+    Ok(entries)
+}
 fn entry_key(seq: u64) -> String {
     format!("doc.state.event.{seq:020}")
 }
@@ -1228,23 +1257,28 @@ async fn replay(
     before: Option<u64>,
     reading: &Reading,
 ) -> Result<()> {
+    use futures::StreamExt;
+
     let mut places = places(hub).await?;
     if let Some(limit) = before {
         places.retain(|&seq| seq < limit);
     }
     let total = places.len();
     let mut provisional = None;
-    let mut history = Vec::new();
+    let mut history = Vec::with_capacity(total);
     let mut decisions = BTreeMap::new();
     let mut excluded = BTreeMap::new();
-    for (n, seq) in places.into_iter().enumerate() {
-        reading.step("events read", n, total).await;
+    let reads = index_reads(hub, &places);
+    futures::pin_mut!(reads);
+    reading.step("events read", 0, total).await;
+    while let Some(entry) = reads.next().await {
         let Entry {
             at,
             msg,
             pending,
             retried,
-        } = Entry::read(hub, seq).await?;
+        } = entry?;
+        let seq = msg.place.seq;
         let applied = !pending || Some(seq) == delivering;
         if applied && let Some((id, outcome)) = disposition(&msg) {
             // A refusal only fences provisional retries of an outstanding
@@ -1263,6 +1297,7 @@ async fn replay(
             }
         }
         history.push((at, msg, applied, retried));
+        reading.step("events read", history.len(), total).await;
     }
     picture.whole = true;
     // Resolve skips before discovering links. An unskip puts the original

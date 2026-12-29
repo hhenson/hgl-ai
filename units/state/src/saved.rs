@@ -7,6 +7,7 @@
 //! and the head always names whole parts of one save.
 use super::*;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 const HEAD: &str = "doc.state.picture.head";
 const PARTS: &str = "doc.state.picture.";
@@ -55,18 +56,17 @@ pub(super) async fn resume(
     let Ok(head) = serde_json::from_value::<Head>(doc.value) else {
         return no("the saved picture was set aside");
     };
-    let covered = |seq: Option<u64>| seq.is_some_and(|seq| seq <= head.through);
+    let is_covered = |seq: Option<u64>| seq.is_some_and(|seq| seq <= head.through);
     if head.fold != FOLD {
         return no("the saved picture is of a build that folds otherwise");
     }
-    if covered(delivering) || covered(before) {
+    if is_covered(delivering) || is_covered(before) {
         return no("the event comes before the end of the saved picture");
     }
     let mut later = places(hub).await?;
-    let count = later.len();
-    later.retain(|&seq| seq > head.through);
+    let covered = later.partition_point(|&seq| seq <= head.through);
     // Another writer can have added an earlier entry since.
-    if (count - later.len()) as u64 != head.entries {
+    if covered as u64 != head.entries {
         return no("the index has another event before the end of the saved picture");
     }
     later.retain(|&seq| before.is_none_or(|limit| seq < limit));
@@ -78,15 +78,28 @@ pub(super) async fn resume(
     let Some(mut picture) = load(hub, &head, reading).await? else {
         return no("the saved picture cannot be read");
     };
-    let total = later.len();
+    let tail = &later[covered..];
+    let total = tail.len();
     reading.began(format!(
         " from the picture saved at place {} and {total} later events",
         head.through
     ));
-    let mut entries = Vec::with_capacity(total);
-    for (n, seq) in later.into_iter().enumerate() {
-        reading.step("later events read", n, total).await;
-        entries.push(Entry::read(hub, seq).await?);
+    let mut entries = read_entries(hub, tail, "later events read", reading).await?;
+    if let Some(at) = late::rewind(&picture, &entries, delivering) {
+        let from = picture.points[at].place;
+        let start = later.partition_point(|&seq| seq < from);
+        let mut suffix =
+            read_entries(hub, &later[start..covered], "later events read", reading).await?;
+        suffix.append(&mut entries);
+        let count = picture.entries + total as u64;
+        if let Some(relinked) =
+            late::refold(hub, picture, at, &suffix, delivering, count, reading).await?
+            && !relinked.table.moved
+        {
+            return Ok(Ok(relinked));
+        }
+        reading.began(String::new());
+        return no("a late link could not be folded from its saved point");
     }
     let mut why = picture
         .fold_later(hub, &entries, delivering, reading)
@@ -220,9 +233,44 @@ fn pieces(mut text: &str) -> Vec<&str> {
     out
 }
 
-// The documents are left out: they are written, and each is compared with the
-// stored one when an event changes it.
 fn split(picture: &Picture) -> Result<Vec<(String, String)>> {
+    let mut out = split_picture(picture)?;
+    // Unchanged documents stay in the hub. For a rewind, retain the values
+    // on both sides of each point for keys that changed across any point.
+    let mut changed = BTreeSet::new();
+    for point in &picture.points {
+        let old = &point.picture.docs;
+        changed.extend(
+            old.keys()
+                .chain(picture.docs.keys())
+                .filter(|&key| old.get(key) != picture.docs.get(key)),
+        );
+    }
+    let docs = |p: &Picture| {
+        let rows: Vec<_> = changed
+            .iter()
+            .filter_map(|&key| p.docs.get(key).map(|doc| (key, doc.as_ref())))
+            .collect();
+        serde_json::to_string(&rows)
+    };
+    if !picture.points.is_empty() {
+        out.push(("docs".into(), docs(picture)?));
+    }
+    for (n, point) in picture.points.iter().enumerate() {
+        let prefix = format!("point/{n}");
+        out.push((
+            format!("{prefix}/link"),
+            serde_json::to_string(&(&point.link, point.place))?,
+        ));
+        out.push((format!("{prefix}/docs"), docs(&point.picture)?));
+        for (name, text) in split_picture(&point.picture)? {
+            out.push((format!("{prefix}/{name}"), text));
+        }
+    }
+    Ok(out)
+}
+
+fn split_picture(picture: &Picture) -> Result<Vec<(String, String)>> {
     let mut ids: Vec<_> = picture.ids.iter().map(|(id, seq)| (seq, id)).collect();
     // By place, so that a later event changes only the last part.
     ids.sort_unstable();
@@ -252,11 +300,40 @@ fn groups<T: Serialize>(
 }
 
 fn join(sections: &[(&str, String)]) -> Result<Picture> {
+    let mut base = Vec::new();
+    let mut points: BTreeMap<usize, Vec<_>> = BTreeMap::new();
+    for (name, text) in sections {
+        if let Some(point) = name.strip_prefix("point/") {
+            let (n, section) = point.split_once('/').context("invalid point section")?;
+            points.entry(n.parse()?).or_default().push((section, text));
+        } else {
+            base.push((*name, text));
+        }
+    }
+    let mut picture = join_picture(&base)?;
+    for parts in points.into_values() {
+        let text = parts.iter().find(|(name, _)| *name == "link");
+        let (link, place) = serde_json::from_str(text.context("no point link")?.1)?;
+        let point = late::Point {
+            link,
+            place,
+            picture: join_picture(&parts)?,
+        };
+        picture.points.push(point);
+    }
+    Ok(picture)
+}
+
+fn join_picture(sections: &[(&str, &String)]) -> Result<Picture> {
     let rest = sections.iter().find(|(name, _)| *name == "rest");
     let mut picture: Picture = serde_json::from_str(&rest.context("no picture")?.1)?;
     for (name, text) in sections {
         match name.split('/').next().unwrap_or_default() {
-            "rest" => {}
+            "rest" | "link" => {}
+            "docs" => {
+                let rows: Vec<(String, Value)> = serde_json::from_str(text)?;
+                picture.docs = rows.into_iter().map(|(k, v)| (k, Arc::new(v))).collect();
+            }
             "ids" => {
                 let ids: Vec<(u64, String)> = serde_json::from_str(text)?;
                 picture.ids = ids.into_iter().map(|(seq, id)| (id, seq)).collect();
