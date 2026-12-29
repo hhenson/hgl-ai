@@ -45,7 +45,10 @@ pub(in crate::dispatch) struct Report {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ask: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    review_note: Option<String>,
+    pub(super) review_note: Option<String>,
+    // Keep the bound stable if the reminder is published again after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason_bytes: Option<usize>,
 }
 
 /// The turn in which a worker said that it is blocked.
@@ -503,6 +506,7 @@ impl Report {
             remind_at: None,
             ask: None,
             review_note: None,
+            reason_bytes: Some(tuning.escalation_bytes),
             // Masked above. Its escapes must not be escaped again.
             reason: crate::redact::bound(reason, tuning.escalation_bytes),
             text: fit(title, &[item], tuning.sendback_note_bytes.min(ESCALATION)),
@@ -614,7 +618,11 @@ impl Report {
             (
                 format!("reminder-{id}"),
                 "worker-stop-reminder",
-                format!("Still waiting after a day. {}", self.reason),
+                crate::redact::bound(
+                    format!("Still waiting after a day. {}", self.reason),
+                    self.reason_bytes
+                        .unwrap_or_else(|| Tuning::default().escalation_bytes),
+                ),
             )
         } else {
             (id, self.rule.as_str(), self.reason.clone())

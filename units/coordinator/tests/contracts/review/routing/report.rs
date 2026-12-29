@@ -149,6 +149,19 @@ async fn worker_blocks_and_idle_ends_are_reported_again_after_a_day() {
 }
 
 #[tokio::test]
+async fn a_reminder_reason_stays_within_the_escalation_bound() {
+    let (p, _, ctx) = coding().await;
+    let stop = blocked_with(&p, "long-block", worker(), |m| {
+        m.body["text"] = json!(format!("Waiting for input {}", "x".repeat(2048)));
+    });
+    play(&ctx, &stop).await;
+    check_follow_up(&p, &ctx, "Waiting for input").await;
+    let limit = 1024;
+    assert_eq!(reason(&told(&p)[0]).len(), limit);
+    assert_eq!(reason(&reminders(&p)[0]).len(), limit);
+}
+
+#[tokio::test]
 async fn a_round_end_alone_keeps_the_follow_up() {
     let (p, _, ctx) = coding().await;
     play(&ctx, &idle(&p, "idle-stop", |_| ())).await;

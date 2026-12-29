@@ -1127,6 +1127,11 @@ async fn a_busy_turns_try_that_the_rules_take_back_is_told_and_not_sent() {
                 reason(&said[0])
             );
         }
+        p.clock.advance(chrono::Duration::days(1));
+        play(&ctx, &follow_up_tick(&p, "busy-no-tries")).await;
+        let reminders = reminders(&p);
+        assert_eq!(reminders.len(), 1, "{review}");
+        assert!(reason(&reminders[0]).contains("no try is left"));
     }
 }
 
