@@ -334,25 +334,60 @@ pub(super) async fn serve_replays(bus: Bus) -> Result<()> {
     }
 }
 
-async fn replay(bus: &Bus, record: &Document, seat: &str, id: &str) -> Result<()> {
-    let (draft, sender) = {
+/// A live Ready gets one immediate recovery before the turn ends. After
+/// restart the same lookup precedes replay, even if the seat has moved.
+pub(super) async fn replay(
+    bus: &Bus,
+    record: &Document,
+    seat: &str,
+    id: &str,
+    turn: Option<&str>,
+) -> Result<Option<Value>> {
+    let (draft, sender, ready) = {
         let doc = bus.record(record).await?;
         let Some(ask) = doc.value["asks"]
             .as_array()
             .into_iter()
             .flatten()
-            .find(|a| a["id"] == id && a.get("request").is_some())
+            .find(|a| a["id"] == id)
         else {
-            // A cancellation won before the replay started.
-            return Ok(());
+            // A cancellation can win before background replay. A live turn
+            // must not hide an uncertain initial save with no durable wait.
+            ensure!(turn.is_none(), Unknown(id.into()));
+            return Ok(None);
         };
+        if let Some(turn) = turn {
+            ensure!(
+                doc.value["turn"]["id"] == turn && ask["turn"] == turn,
+                "turn ended"
+            );
+        }
+        // Even the write that cleared the draft can lose its acknowledgement.
+        if ask.get("request").is_none() {
+            return Ok(None);
+        }
+        let ready = (ask["kind"] == "build"
+            && ask["purpose"] == "ready"
+            && doc.value["seat"]["kind"] == "worker")
+            .then(|| (json!({"seat":doc.value["seat"]}), ask.clone()));
         let sender = ask["request"]["sender"]
             .as_str()
             .context("missing sender")?;
-        (draft_for(bus, seat, ask)?, sender.to_owned())
+        (draft_for(bus, seat, ask)?, sender.to_owned(), ready)
     };
+    if let Some((value, ask)) = ready
+        && replies::ready_recorded(bus, &value, &ask).await?
+    {
+        resolve(bus, record, id, false).await?;
+        return Ok(None);
+    }
     if sender == bus.hub.identity() {
-        submit(bus, record, draft, true).await?;
+        match submit(bus, record, draft, true).await {
+            // The durable wait owns further retries. A second lost reply
+            // must not turn a successful role run into a crash.
+            Err(e) if turn.is_some() && e.is::<Unknown>() => Ok(None),
+            sent => sent.map(Some),
+        }
     } else {
         let reply = exchange(bus, &sender, seat, json!({"id":id}))
             .await
@@ -366,9 +401,9 @@ async fn replay(bus: &Bus, record: &Document, seat: &str, id: &str) -> Result<()
             true,
             Ok(kit::Answer::Reply(Box::new(message))),
         )
-        .await?;
+        .await
+        .map(Some)
     }
-    Ok(())
 }
 
 impl SeatRt {
@@ -434,14 +469,14 @@ pub(super) async fn resume(
         let id = ask["id"].as_str().context("missing request id")?.to_owned();
         let (bus, record, seat) = (bus.direct(), record.clone(), seat.to_owned());
         replays.spawn(async move {
-            match replay(&bus, &record, &seat, &id).await {
+            match replay(&bus, &record, &seat, &id, None).await {
                 // A bind can move a worker while its draft is sent again. An
                 // outage leaves the draft, and a beat sends it again.
                 Err(e) if e.is::<Unknown>() || outage::away(&e) || seat::is_bound(&seat) => {
                     tracing::warn!("{e}");
                     Ok(())
                 }
-                other => other,
+                other => other.map(|_| ()),
             }
         });
     }

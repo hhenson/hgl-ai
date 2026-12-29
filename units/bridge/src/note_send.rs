@@ -614,6 +614,32 @@ impl Handler {
         sent
     }
 
+    /// Recover a deferred Ready before ending the turn. Relay callers still
+    /// receive the original answer or request id.
+    pub async fn send_result(&self, message: &Value, stable: Option<String>) -> Result<()> {
+        let Err(error) = self.send_as(message, stable).await else {
+            return Ok(());
+        };
+        if message["kind"] == "req.builder.run"
+            && message["body"]["purpose"] == "ready"
+            && self.cfg.role == "implementor"
+            && let Some(requests::Unknown(id)) = error.downcast_ref()
+        {
+            self.current().await?;
+            let reply =
+                requests::replay(&self.bus, &self.doc, &self.cfg.name, id, Some(&self.turn))
+                    .await?;
+            if let Some(reply) = reply {
+                self.said
+                    .lock()
+                    .unwrap()
+                    .note("req.builder.run", &Ok(reply));
+            }
+            return Ok(());
+        }
+        Err(error)
+    }
+
     async fn send_checked(&self, message: &Value, stable: Option<String>) -> Result<Value> {
         self.current().await?;
         let kind = message["kind"].as_str().context("no kind")?;
@@ -1449,6 +1475,126 @@ mod relay_tests {
             .about(about);
         let ready = handler.stamp(ready).unwrap();
         (p, handler, ready)
+    }
+
+    fn deferred_ready() -> Value {
+        let head = "a".repeat(40);
+        json!({"kind":"req.builder.run","about":{"repo":"demo","issue":12,"head":head},
+            "body":{"id":"20261219-085000-4c2a19","repo":"demo","issue":12,
+                "head":head,"purpose":"ready","unit":"demo","test":{"release":true}}})
+    }
+
+    async fn assert_ready_wait(handler: &Handler, request: &Message) {
+        let doc = handler.bus.record(&handler.doc).await.unwrap();
+        let asks = bindings::list(&doc.value, "asks");
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0]["id"], request.env.id);
+        assert_eq!(asks[0]["ref"], request.body["id"]);
+        assert_eq!(asks[0]["head"], request.body["head"]);
+        assert_eq!(asks[0]["expected"], "release");
+        assert!(asks[0].get("request").is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_recorded_ready_needs_no_resend_after_a_lost_reply() {
+        let (p, handler, _) = ready_relay().await;
+        let ask = deferred_ready();
+        let send = handler.send_result(&ask, None);
+        tokio::pin!(send);
+        assert!(futures::poll!(&mut send).is_pending());
+        let request = p.hub.stored()[0].decode().unwrap();
+        let mut build: Value = serde_json::from_str(include_str!(
+            "../../../contracts/builder/doc.builder.build.v2.examples/ok/v2-protocol-summary.json"
+        ))
+        .unwrap();
+        for key in ["id", "repo", "head", "purpose", "unit"] {
+            build[key] = request.body[key].clone();
+        }
+        build.as_object_mut().unwrap().remove("notify");
+        build["notify_parts"] = handler.cfg.seat();
+        build["asked"]["request"] = request.to_json();
+        handler.bus.check("doc.builder.build.v2", &build).unwrap();
+        let key = format!("doc.builder.build.{}", build["id"].as_str().unwrap());
+        p.connect(&p.identity("builder"))
+            .doc_create(&key, build)
+            .await
+            .unwrap();
+        let seat = handler.doc.lock().await.value.clone();
+        let mut other = seat["asks"][0].clone();
+        other["id"] = json!("another-request");
+        assert!(
+            !replies::ready_recorded(&handler.bus, &seat, &other)
+                .await
+                .unwrap()
+        );
+        other = seat["asks"][0].clone();
+        other["request"]["body"]["head"] = json!("b".repeat(40));
+        assert!(
+            !replies::ready_recorded(&handler.bus, &seat, &other)
+                .await
+                .unwrap()
+        );
+        p.clock.advance(chrono::Duration::seconds(61));
+        send.now_or_never().expect("unexpected retry").unwrap();
+        assert_eq!(p.hub.sent_calls().len(), 1);
+        assert_ready_wait(&handler, &request).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_lost_before_delivery_reuses_the_saved_request() {
+        let (p, handler, _) = ready_relay().await;
+        let ask = deferred_ready();
+        let key = seat::document(&handler.cfg.name);
+        let saved = p.hub.gate(&format!("wrote:{key}"));
+        tokio::select! {
+            sent = handler.send_result(&ask, None) => panic!("missed draft: {sent:?}"),
+            () = saved.reached() => {}
+        }
+        saved.open();
+        assert!(p.hub.sent_calls().is_empty());
+        let doc = handler.bus.hub.doc_get(&key).await.unwrap().unwrap();
+        let row = &doc.value["asks"][0];
+        let id = row["id"].as_str().unwrap();
+        let builder = p.connect(&p.identity("builder"));
+        let mut inbox = builder.requests("builder").await.unwrap();
+        let accept = async {
+            let request = inbox.next().await.unwrap().unwrap().message.unwrap();
+            assert_eq!(request.env.id, id);
+            assert_eq!(request.body, row["request"]["body"]);
+            let reply = json!({"id":id,"state":"accepted","value":{"id":request.body["id"]}});
+            builder.answer(&request, reply).await.unwrap();
+            request
+        };
+        let replay = requests::replay(&handler.bus, &handler.doc, &handler.cfg.name, id, None);
+        tokio::pin!(replay);
+        assert!(futures::poll!(&mut replay).is_pending());
+        let request = accept.await;
+        assert_eq!(replay.await.unwrap().unwrap()["state"], "accepted");
+        assert_ready_wait(&handler, &request).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_first_ready_answers_the_retry_with_one_build_request() {
+        let (p, handler, _) = ready_relay().await;
+        let builder = p.connect(&p.identity("builder"));
+        let mut inbox = builder.requests("builder").await.unwrap();
+        let ask = deferred_ready();
+        let send = handler.send_result(&ask, None);
+        tokio::pin!(send);
+        assert!(futures::poll!(&mut send).is_pending());
+        let first = inbox.next().await.unwrap().unwrap();
+        let request = first.message.as_ref().unwrap();
+        p.clock.advance(chrono::Duration::seconds(61));
+        assert!(futures::poll!(&mut send).is_pending());
+        let calls = p.hub.sent_calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], calls[1]);
+        assert_eq!(p.hub.stored().len(), 1);
+        let reply =
+            json!({"id":request.env.id,"state":"accepted","value":{"id":request.body["id"]}});
+        builder.answer(request, reply).await.unwrap();
+        send.await.unwrap();
+        assert_ready_wait(&handler, request).await;
     }
 
     fn successor(p: &Player, handler: &Handler) -> Bus {
