@@ -13,6 +13,8 @@ pub(super) const NO_PAIR: &str = "no eligible Ready builder and tester";
 
 enum Target<'a> {
     Request(Option<&'a str>),
+    // Admission at the delivery address, with the original envelope.
+    Admission(&'a str, &'a Value),
     // A build that moves, as a request, with what its former attempt chose from main.
     Moved(Option<&'a str>, &'a Value),
     // A Ready on this host alone, by the recipe that is installed there.
@@ -350,9 +352,10 @@ impl Worker {
                     .is_none_or(|a| Some(a) == r.arch.as_deref())
         });
         let addressed = |row: &BuilderRecord| match target {
-            Target::Request(Some(host)) | Target::Moved(Some(host), _) | Target::Pair(host, ..) => {
-                row.label == host
-            }
+            Target::Request(Some(host))
+            | Target::Admission(host, _)
+            | Target::Moved(Some(host), _)
+            | Target::Pair(host, ..) => row.label == host,
             _ => true,
         };
         let live = |row: &BuilderRecord| row.reachable;
@@ -411,7 +414,20 @@ impl Worker {
                 .as_ref()
                 .is_none_or(|recipe| sdk::can_serve(recipe, &plan, row))
         };
+        // A peer may have ruled out the worker's sibling using a recipe we
+        // lack. Keep its choice only for a copy the kit passed here.
+        let defer = match target {
+            Target::Admission(here, request)
+                if recipe.is_none()
+                    && own.is_some_and(|own| own != here)
+                    && request["env"]["host"] == here =>
+            {
+                !ready::pinned(h, request).await?
+            }
+            _ => false,
+        };
         if let Some(own) = own
+            && !defer
             && rows.iter().any(|r| r.label == own && can_serve(r))
         {
             rows.retain(|r| r.label == own);
@@ -810,7 +826,7 @@ impl Worker {
                 h,
                 &m.body,
                 Some(&m.env.sender),
-                Target::Request(Some(here)),
+                Target::Admission(here, &r["asked"]["request"]),
                 None,
                 None,
             )
