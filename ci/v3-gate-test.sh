@@ -21,7 +21,7 @@ case "$*" in
     esac
     exec "$REAL_CARGO" "$@" ;;
   *'--bin v3-recipe') exec "$REAL_CARGO" "$@" ;;
-  'check --all-targets --all-features --locked')
+  'clippy --test integration* --all-features --locked -- -D warnings')
     echo "${PWD##*/}: cargo $*" >>"$LOG"
     [ -z "${REAL_CHECKS:-}" ] || exec "$REAL_CARGO" "$@" ;;
   'test '*)
@@ -90,7 +90,7 @@ recipe=units/first/recipe.toml
 gate first
 diff - "$LOG" <<'EXPECTED'
 first
-first: cargo check --all-targets --all-features --locked
+first: cargo clippy --test integration* --all-features --locked -- -D warnings
 first: cargo test --locked
 EXPECTED
 # An identical manifest keeps its inode. A stale one must be replaced.
@@ -163,7 +163,7 @@ diff - "$LOG" <<'EXPECTED'
 first
 unique
 after
-first: cargo check --all-targets --all-features --locked
+first: cargo clippy --test integration* --all-features --locked -- -D warnings
 first: cargo test --locked
 EXPECTED
 # The integration tier runs the separate recipe and judges no change (#3362).
@@ -232,9 +232,9 @@ unit = "first"
 [pack]
 targets = ["integration_one", "integration_two"]
 EOF_RECIPE
-gate --integration first
+gate --integration first >"$work/out"
+grep -x 'v3-gate: units/first: clippy: left to the gate of a change' "$work/out"
 diff - "$LOG" <<'EXPECTED'
-first: cargo clippy --test integration* --all-features --locked -- -D warnings
 first: cargo test --locked --features integration --no-run --message-format=json --test integration_one --test integration_two
 first: cargo test --locked --features integration --no-fail-fast --test integration_one --test integration_two
 EXPECTED
@@ -299,7 +299,7 @@ test ! -s "$LOG"
 gate --hub rules
 diff - "$LOG" <<'EXPECTED'
 rules
-rules: cargo check --all-targets --all-features --locked
+rules: cargo clippy --test integration* --all-features --locked -- -D warnings
 rules: cargo test --locked
 EXPECTED
 
@@ -525,6 +525,42 @@ skipped units/first
 ran other
 rm units/other/stray
 
+# In a tier that judges no change a second attempt states the failed tests that the first one
+# named, with what they printed, and runs none of that target again (#6719).
+git restore --source="$good" --staged --worktree .
+cat >>units/first/integration.toml <<'TOML'
+[[step]]
+name = "red"
+run = '''
+echo 'running red' >>"$LOG"
+test ! -f "$LOG.broken" || exit 1
+printf -- '---- deep::red stdout ----\nwhy it failed\ntest deep::red ... FAILED\ntest result: FAILED.\n'
+exit 1
+'''
+TOML
+echo '# fixture' >>ci/v3-hub-units.txt
+commit
+touch "$LOG.broken"
+attempt b4 reject 'FAIL units/first: ' --integration
+if grep -F ': test deep::red' "$work/out"; then exit 1; fi
+# No test was named: it runs again, and what passed does not.
+rm "$LOG.broken"
+attempt b4 reject 'FAIL units/first: test deep::red' --integration
+skipped units/other
+ran 'running red'
+for again in 1 2; do
+  attempt b4 reject 'FAIL units/first: test deep::red' --integration
+  grep -F 'units/first: its tests failed in an earlier attempt of build b4' "$work/out"
+  said
+  grep -x '    why it failed' "$work/said"
+  test ! -s "$LOG"
+done
+# Another build runs it, and so does a run of the one target.
+attempt b5 reject 'FAIL units/first: test deep::red' --integration
+ran 'running red'
+attempt b5 reject 'FAIL units/first: test deep::red' --integration first
+ran 'running red'
+
 # Two units run side by side: each waits for the other, so one by one they never end.
 git restore --source="$good" --staged --worktree .
 mkfifo "$work/one" "$work/two"
@@ -725,7 +761,7 @@ done
 unset REAL_TESTS
 git restore --source="$good" --staged --worktree .
 
-# A feature-gated integration target is checked, and its test body never runs.
+# A feature-gated integration target is linted, and its test body never runs (#6719).
 commit
 mkdir -p units/first/src units/first/tests
 touch units/first/src/lib.rs
@@ -744,7 +780,6 @@ TOML
 cat >units/first/tests/integration_case.rs <<'RUST'
 #[test]
 fn integration_case() {
-    let unused = 1;
     panic!("the ordinary gate must not run this test");
 }
 RUST
@@ -753,13 +788,18 @@ commit
 (HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD^) REAL_CHECKS=1 REAL_TESTS=1
 export HGL_AI_STRUCTURE_BASE REAL_CHECKS REAL_TESTS
 gate) >"$work/out" 2>&1 || { cat "$work/out"; exit 1; }
-grep -F 'warning: unused variable' "$work/out"
+sed 's/^    panic/    let unused = 1;\n&/' units/first/tests/integration_case.rs >"$work/case"
+cp "$work/case" units/first/tests/integration_case.rs
+commit
+(HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD^) REAL_CHECKS=1 REAL_TESTS=1
+export HGL_AI_STRUCTURE_BASE REAL_CHECKS REAL_TESTS
+reject 'error: unused variable')
 echo 'compile_error!("broken integration target");' >>units/first/tests/integration_case.rs
 commit
 (HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD^) REAL_CHECKS=1 REAL_TESTS=1
 export HGL_AI_STRUCTURE_BASE REAL_CHECKS REAL_TESTS
 reject 'error: broken integration target')
-grep -F 'FAIL units/first: cargo check --all-targets --all-features --locked' "$work/out"
+grep -F 'FAIL units/first: cargo clippy --test integration* --all-features --locked -- -D warnings' "$work/out"
 git restore --source="$good" --staged --worktree .
 
 for bad in x 05 100000; do
@@ -815,6 +855,27 @@ if grep 'its failed tests printed' "$work/out"; then exit 1; fi
 (HGL_AI_V3_FAILED_BYTES=x && export HGL_AI_V3_FAILED_BYTES &&
   reject 'v3-gate: FAIL units/first: test reads' --pack first)
 grep -F 'HGL_AI_V3_FAILED_BYTES=x is not a number from 0 to 9999999: the default, 16384, is used' "$work/out"
+# A second attempt of the packs keeps each unit's result too (#6719).
+for unit in other rules; do
+  mkdir -p "units/$unit/src" "units/$unit/tests"
+  sed "s/\"packed\"/\"packed-$unit\"/" units/first/Cargo.toml >"units/$unit/Cargo.toml"
+  cp units/first/src/main.rs "units/$unit/src/"
+  echo '#[test] fn passes() {}' >"units/$unit/tests/reads.rs"
+  for file in recipe.toml tests.toml; do sed "s/\"first\"/\"$unit\"/" "units/first/$file" >"units/$unit/$file"; done
+  (cd "units/$unit" && "$REAL_CARGO" generate-lockfile --offline)
+done
+git rm -q --cached units/checks
+echo /units/checks >>.gitignore
+commit
+attempt b6 reject 'v3-gate: FAIL units/first: test reads' --pack
+grep -x 'v3-gate: units/other: pack' "$work/out"
+attempt b6 reject 'v3-gate: FAIL units/first: test reads' --pack
+skipped units/other
+skipped units/rules
+grep -F 'units/first: its tests failed in an earlier attempt of build b6' "$work/out"
+if grep -E '^v3-gate: units/[a-z]*: pack$' "$work/out"; then exit 1; fi
+said
+grep -x '    v3-gate: FAIL a test' "$work/said"
 packed "$embedded" tests/unit
 reject 'v3-gate: FAIL units/first: tests.toml: reads: exit status: 127' --pack first
 packed "$embedded" 'tests/reads --format=json'

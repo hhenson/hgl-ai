@@ -2169,6 +2169,19 @@ fn hgl_ai_recipe_reuses_compatible_outputs_and_keeps_fixture_layouts() {
             .as_deref()
             .unwrap_or("default")
     };
+    // The night steps of v3 reuse one compile: one group, or else one profile (hgl-ai#6719).
+    for (name, wanted) in [
+        ("v3-integration", "v3"),
+        ("v3-hub-integration", "v3"),
+        ("v3-landing-integration", "v3"),
+        ("v3-pack", "v3-pack"),
+    ] {
+        assert_eq!(group(name), wanted, "{name}");
+        for key in ["CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG"] {
+            let value = step_of(&recipe, name).env.get(key).map(String::as_str);
+            assert_eq!(value, Some("false"), "{name}: {key}");
+        }
+    }
     // Reuse the workspace step's Git comparison for both fixture filters.
     let workspace = step_of(&recipe, "test");
     for name in ["git-fixtures-integration", "process-fixtures-integration"] {

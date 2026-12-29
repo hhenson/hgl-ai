@@ -12,7 +12,7 @@ nightly_repos = ["hgl-compiler"]
 # Install on the scheduler host alongside the five-minute fleet-health tick.
 [[scheduler.schedules]]
 name = "nightly-build"
-cron = "0 2 * * *"
+cron = "0 22 * * *"
 tz = "UTC"
 grace = "12h"
 not_after = "12h"

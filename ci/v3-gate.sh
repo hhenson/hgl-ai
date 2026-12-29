@@ -1,8 +1,8 @@
 #!/bin/sh
 # The gate of a v3 change (hgl-ai#2382; hgl-ai#2379, section 3) until v3's own
 # builder and tester gate it. The `v3` and `v3-hub` steps of recipes/hgl-ai.toml
-# run it, for pull requests only: format, clippy, an all-feature compile check for
-# units, and the unit tier. The nightly and the
+# run it, for pull requests only: format, clippy, also of the integration tests, and the
+# unit tier. The nightly and the
 # release run the integration tier, by the steps `v3-integration`, `v3-hub-integration`
 # and `v3-landing-integration` (hgl-ai#3362). units/README.md states the rules it holds.
 #
@@ -30,7 +30,9 @@
 # (crates/ci/src/v3.rs). HGL_AI_CI names a built hgl-ai-ci to run in place of
 # `cargo run -p hgl-ai-ci` (its tests set it).
 # In a build (HGL_AI_BUILD_ID and HGL_AI_BUILD_DIR), a second attempt runs only the
-# targets that have not passed (hgl-ai#3322); the file checks run every time.
+# targets that have not passed (hgl-ai#3322); the file checks run every time. In the
+# integration tier and in --pack it does not run a target again whose failed tests the first
+# attempt named: it states them again and fails (hgl-ai#6719).
 # Targets run side by side, HGL_AI_V3_AT_ONCE of them (default 4; 1 is one by one). Each has
 # its own CARGO_TARGET_DIR, v3-targets/<target> in the caller's, since two units may build a
 # program of one name (hgl-ai#3504). They share one CARGO_BUILD_BUILD_DIR, so nothing is
@@ -156,6 +158,7 @@ in_run() {
 }
 tier=
 [ "$integration" = 0 ] || tier=-integration
+[ "$pack" = 0 ] || tier=-pack
 step_of() { if listed "$1"; then echo "v3-hub$tier"; else echo "v3$tier"; fi; }
 # A run that judges a change: its base. This comes before the index is read, since with no
 # commit nothing in the checkout is part of the change, a staged path included.
@@ -503,18 +506,47 @@ if [ -z "$name" ] && [ -n "${HGL_AI_BUILD_ID:-}" ] && [ -d "${HGL_AI_BUILD_DIR:-
     say "cannot keep passes in $HGL_AI_BUILD_DIR: every target runs"
   fi
 fi
-# Runs a target's command, unless the target passed in an earlier attempt.
+passed_before() {
+  [ -n "$passes" ] && [ -f "$passes/$1" ] && [ "$(cat "$passes/$1")" = "$pass_key" ] || return 1
+  say "$1: passed in an earlier attempt of build $HGL_AI_BUILD_ID at this tree; not run again"
+}
+keep_pass() {
+  if [ -n "$passes" ] && unchanged; then
+    printf '%s\n' "$pass_key" >"$passes/$1" || say "$1: cannot keep its pass"
+  fi
+}
+# `keep_red TARGET FAILURES OUTPUT`: in a tier that judges no change, a failed test that is
+# named is the target's result. A failure that names no test, such as a build that broke
+# off, is not kept, and the target runs again.
+keep_red() {
+  [ "$integration$pack" != 00 ] && [ -n "$passes" ] && [ -f "$2" ] && [ -f "$3" ] || return 0
+  matches -q '^ *[^ ]*: test ' "$2" && unchanged || return 0
+  { LC_ALL=C awk '/^---- .* (stdout|stderr) ----$/ { on = 1 } on; /^test result: / { on = 0 }' \
+    "$3" >"$passes/$1.out" &&
+    { printf '%s\n' "$pass_key" && sed 's/^ *//' "$2"; } >"$passes/$1.red"; } || {
+    rm -f "$passes/$1.red"
+    say "$1: cannot keep its failures"
+  }
+}
+# States again what an earlier attempt kept of a target's failed tests.
+red_before() {
+  [ -n "$passes" ] && [ -f "$passes/$1.red" ] &&
+    [ "$(head -n 1 "$passes/$1.red")" = "$pass_key" ] || return 1
+  say "$1: its tests failed in an earlier attempt of build $HGL_AI_BUILD_ID at this tree; not run again"
+  cat "$passes/$1.out" || die "$1: cannot read its earlier output"
+  { read -r _ && while IFS= read -r red; do fail "$red"; done; } <"$passes/$1.red"
+}
+# Runs a target's command, unless an earlier attempt has its result.
 target() {
   goal=$1
   shift
-  if [ -n "$passes" ] && [ -f "$passes/$goal" ] &&
-    [ "$(cat "$passes/$goal")" = "$pass_key" ]; then
-    say "$goal: passed in an earlier attempt of build $HGL_AI_BUILD_ID at this tree; not run again"
-    return
-  fi
+  ! passed_before "$goal" || return 0
+  ! red_before "$goal" || return 0
   "$@"
-  if [ -n "$passes" ] && [ -z "$failed" ] && unchanged; then
-    printf '%s\n' "$pass_key" >"$passes/$goal" || say "$goal: cannot keep its pass"
+  if [ -z "$failed" ]; then
+    keep_pass "$goal"
+  else
+    keep_red "$goal" "$fail_file" "$scratch/output-$key"
   fi
 }
 
@@ -546,10 +578,14 @@ silent_tests() {
   while IFS= read -r red; do fail "$1: $red"; done <"$scratch/silent-$key"
   rm "$scratch/silent-$key" || die "cannot remove the list of silent tests"
 }
-# The unit tier. A unit runs its lint in recipe.toml.
+# The unit tier. A unit runs the lint of its other targets in recipe.toml. The integration
+# tests are linted here and not at night, where a lint would keep them from running
+# (hgl-ai#6719). Not with --all-targets: the feature leaves helpers of the unit tests unused.
 tests() {
   if [ "$1" = kit ]; then
     run "$1" cargo clippy --all-targets --all-features --locked -- -D warnings
+  elif [ -f "$1/integration.toml" ]; then
+    run "$1" cargo clippy --test 'integration*' --all-features --locked -- -D warnings
   else
     run "$1" cargo check --all-targets --all-features --locked
   fi
@@ -890,11 +926,33 @@ fi
 if [ "$pack" = 1 ]; then
   say "release builds at optimisation level $release_opt (HGL_AI_V3_RELEASE_OPT)"
   say "tests $at_once units at once (HGL_AI_V3_AT_ONCE)$threads"
-  # No file check has run, which would have fetched the runner's packages.
-  # shellcheck disable=SC2086 # The names of units hold no spaces.
-  cargo fetch --quiet --locked --manifest-path units/checks/Cargo.toml &&
-    cargo run --quiet --offline --locked --manifest-path "$runner/Cargo.toml" --bin v3-recipe -- \
-      --pack "$programs/pack" "$scratch/pack" "$at_once" $gated || fail "the packs"
+  left=
+  for unit in $gated; do
+    if passed_before "units/$unit"; then
+      :
+    elif red_before "units/$unit"; then
+      cp "$passes/units/$unit.out" "$scratch/pack.$unit" || die "units/$unit: cannot copy its earlier output"
+    else
+      left="$left $unit"
+    fi
+  done
+  if [ -n "$left" ]; then
+    # No file check has run, which would have fetched the runner's packages.
+    # shellcheck disable=SC2086 # The names of units hold no spaces.
+    if cargo fetch --quiet --locked --manifest-path units/checks/Cargo.toml &&
+      cargo run --quiet --offline --locked --manifest-path "$runner/Cargo.toml" --bin v3-recipe -- \
+        --pack "$programs/pack" "$scratch/pack" "$at_once" $left; then
+      for unit in $left; do
+        if matches "^units/$unit: " "$scratch/pack" >"$scratch/pack-failed"; then
+          keep_red "units/$unit" "$scratch/pack-failed" "$scratch/pack.$unit"
+        else
+          keep_pass "units/$unit"
+        fi
+      done
+    else
+      fail "the packs"
+    fi
+  fi
   for unit in $gated; do show_failed "units/$unit" "$scratch/pack.$unit"; done
   [ ! -f "$scratch/pack" ] || while IFS= read -r red; do fail "$red"; done <"$scratch/pack"
   stop_on_failure

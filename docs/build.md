@@ -399,7 +399,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     (`ci/v3-gate-test.sh`, hgl-ai#3591). No other step names v3's paths.
     The gate keeps each target's pass under `HGL_AI_BUILD_DIR`. A retry in the same
     build, at the same tree and base, runs only the targets without one, and the file
-    checks. The step passes only when every target has passed (hgl-ai#3322).
+    checks. The step passes only when every target has passed (hgl-ai#3322). In the
+    integration steps and `v3-pack` a target whose failed tests the first attempt named is
+    not run again: the retry states them again and fails (hgl-ai#6719).
     `HGL_AI_V3_AT_ONCE` (default 4) is how many targets run side by side. The targets of
     a step share its Cargo outputs, so their builds take turns and their tests overlap,
     each with `HGL_AI_V3_TEST_SHARE` percent (default 50) of the step's test threads.
@@ -2067,9 +2069,9 @@ record has a fence at both.
 Install the `nightly-build` entry from `examples/hgl-fleet.toml` on the scheduler
 alongside `fleet-health`. Upgrade builders and the coordinator, refresh hub
 permissions and provision the tick durable before enabling the schedule.
-The example runs daily at 02:00 UTC. On the coordinator, set
-`fleet.nightly_repos` as in that example to include the compiler. Only
-watched repositories participate. The farm itself stays enabled by default.
+The example runs daily at 22:00 UTC, so that it ends before the morning's
+landing gates. On the coordinator, set `fleet.nightly_repos` as in that example
+to include the compiler. Only watched repositories participate. The farm itself stays enabled by default.
 
 For each due slot the coordinator pins each repository's live forge `main`
 and checks its active recipe byte for byte against `recipes/<repo>.toml`

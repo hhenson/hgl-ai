@@ -131,13 +131,17 @@ it.
   has a name and a version, and one with a `source` must be in the root lock with
   that name, version and source.
 - **A unit:** in `units/<unit>/`, `cargo fmt --check`,
-  `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`.
+  `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. The
+  gate also lints the integration tests, and runs none:
+  `cargo clippy --test 'integration*' --all-features --locked -- -D warnings`.
   The normal pack builds without the integration feature, including release programs.
 - **The integration tier** runs only by explicit recipe selection (#5807).
   `sh ci/v3-gate.sh --integration [--hub] [NAME]` runs each selected unit's
   `integration.toml`. Its `[pack]` table lists the named Cargo test programs
   under `integration/` in `targets`. The checker and runner both expand that
-  list into the lint, pack and run steps in `units/checks/src/recipe.rs`.
+  list into the lint, pack and run steps in `units/checks/src/recipe.rs`. The gate's
+  runner leaves the lint out: a lint error is found at the change, and never keeps the
+  tests from running (hgl-ai#6719).
   Install sets `prepare = true` to stage the pack its tests use and names
   the extra tools in `needs`.
   Each requires the `integration` feature. A private harness includes the source
