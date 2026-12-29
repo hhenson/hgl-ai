@@ -193,13 +193,21 @@ fn check_body(
                 continue;
             }
             check_commands(report, path, line_number, line, groups);
-        } else if !indented {
-            if let Some(open) = fence_open(line) {
-                fence = Some(open);
-                continue;
+        } else {
+            if indented {
+                let snippet = line.trim_start();
+                if re!(r"^(?:\$\s+)?hgl-ai[ \t]").is_match(snippet) {
+                    check_commands(report, path, line_number, snippet, groups);
+                }
+            } else {
+                if let Some(open) = fence_open(line) {
+                    fence = Some(open);
+                    continue;
+                }
+                let heading = parse_heading(contents).map(|(_, title)| title);
+                keeper |= heading
+                    .is_some_and(|title| title.trim_end_matches('#').trim_end() == "Kept true by");
             }
-            keeper |= parse_heading(contents)
-                .is_some_and(|(_, title)| title.trim_end_matches('#').trim_end() == "Kept true by");
             spans = code_spans(line);
             for span in &spans {
                 check_commands(report, path, line_number, &line[span.clone()], groups);
@@ -207,7 +215,7 @@ fn check_body(
         }
 
         let mut links = Vec::new();
-        if fence.is_none() && !indented {
+        if fence.is_none() {
             for captures in
                 re!(r"(?:\[[^\]\n]*\]\(\s*|^ {0,3}\[[^\]\n]+\]:\s*)(?:<([^>]+)>|([^\s)]+)|\))")
                     .captures_iter(line)
@@ -297,7 +305,7 @@ fn check_commands(
 
 fn is_script(target: &str) -> bool {
     let name = target.rsplit('/').next().unwrap_or_default();
-    re!(r"\.(?:sh|bash|zsh|fish|py|rb|pl|ps1|bat|cmd|js|mjs|ts)$").is_match(name)
+    re!(r"[^.]\.(?:sh|bash|zsh|fish|py|rb|pl|ps1|bat|cmd|js|mjs|ts)$").is_match(name)
         || (!name.is_empty()
             && target
                 .rsplit_once('/')
@@ -465,6 +473,7 @@ Run \x60hgl-ai checks skills\x60 and \x60./scripts/verify.sh\x60.
             "\
 hgl-ai repository and hgl-ai \x60docs/roles.md\x60.
 Show \x60\x60[label](missing.md)\x60\x60 and run scripts/verify.
+Use .sh or .py files, and mention \x60.ts\x60.
 See https://user@example.com:8080/docs/scripts/setup.
 ",
         );
@@ -494,6 +503,26 @@ See [file as directory](../../../docs/guide.md/).
                 "skill-links",
                 "skill-links",
                 "skill-keeper"
+            ]
+        );
+    }
+
+    #[test]
+    fn indented_commands_and_nested_list_references_are_checked() {
+        let mut skill = VALID.to_owned();
+        skill.push_str("\n    hgl-ai missing\n\thgl-ai unavailable\n\n- Nested examples\n");
+        let nested = "    - Run \x60hgl-ai absent\x60 and see [doc](../../../docs/absent.md).\n";
+        skill.push_str(nested);
+        let tree = fixture(&skill, "../../.agents/skills/example", "");
+        let report = check(&tree).unwrap();
+        let rules: Vec<_> = report.findings().iter().map(|f| f.rule).collect();
+        assert_eq!(
+            rules,
+            [
+                "skill-commands",
+                "skill-commands",
+                "skill-commands",
+                "skill-links"
             ]
         );
     }
