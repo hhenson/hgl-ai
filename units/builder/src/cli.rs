@@ -2460,6 +2460,36 @@ mod tests {
         assert!(why.contains("host-x has given no sign of life"), "{why}");
     }
 
+    /// The one sign that is old is the one that this program read before the others.
+    #[tokio::test(start_paused = true)]
+    async fn a_windows_builder_that_signs_during_a_slow_read_is_not_absent() {
+        let (hub, clock) = windows_fleet().await;
+        let op = hub.connect("operator");
+        sign(&hub, "host-b").await;
+        let keys = hub.gate("keys:doc.builder.alive.");
+        let args = [WINDOWS_BUILD.to_owned()];
+        let asking = client(&op, "log", &args, None);
+        tokio::pin!(asking);
+        tokio::select! {
+            biased;
+            end = &mut asking => panic!("ended before the listing: {:?}", end.err()),
+            () = keys.reached() => {}
+        }
+        for _ in [60, 120, 180, 240] {
+            clock.advance(chrono::Duration::seconds(60));
+            sign(&hub, "host-b").await;
+        }
+        keys.open();
+        tokio::select! {
+            biased;
+            end = &mut asking => panic!("refused: {:?}", end.err()),
+            () = hub.until(|h| !h.stored().is_empty()) => {}
+        }
+        let request = hub.stored().last().unwrap().decode().unwrap();
+        assert_eq!(request.env.kind, "req.builder.log");
+        assert_eq!(request.env.host.as_deref(), Some("host-b"));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn operator_requests_are_addressed_before_publication() {
         use futures::FutureExt;

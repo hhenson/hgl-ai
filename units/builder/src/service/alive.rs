@@ -57,15 +57,17 @@ fn holds(unit: &str, sign: &Doc, now: Time) -> Result<bool> {
 /// [`stand_in`]. `None`: it lives, or no other builder's sign shows that it does not.
 pub(crate) async fn windows_away(h: &dyn Hub, host: &str) -> Result<Option<String>> {
     let name = Alive::name("builder", host).map_err(anyhow::Error::msg)?;
-    let Some(sign) = h.doc_get(&name).await? else {
-        return Ok(Some(format!("the builder of {host} has given no sign of life")));
-    };
-    let mut now = sign.created;
+    let mut now = None;
     for other in h.doc_keys("doc.builder.alive.").await? {
-        if let Some(other) = h.doc_get(&other).await? {
-            now = now.max(other.created);
-        }
+        now = now.max(h.doc_get(&other).await?.map(|sign| sign.created));
     }
+    // Read last: a sign that it gave during the reads above is no older than they are.
+    let Some(sign) = h.doc_get(&name).await? else {
+        return Ok(Some(format!(
+            "the builder of {host} has given no sign of life"
+        )));
+    };
+    let now = now.unwrap_or(sign.created);
     Ok((!holds("builder", &sign, now)?).then(|| {
         let seen = hgl_ai_kit::clock::utc_stamp(sign.created);
         format!("the builder of {host} is away: last seen {seen}")
