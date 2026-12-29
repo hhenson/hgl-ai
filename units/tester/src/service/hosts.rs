@@ -161,10 +161,7 @@ impl Worker {
             }
             "req.tester.again" => {
                 let old = get(h, id).await?.value;
-                if old["ready_rebuild"] == true {
-                    return Ok(None);
-                }
-                if let Some(build) = self.placed_build(h, &old).await? {
+                if let Some(build) = self.repeat_build(h, &old).await? {
                     return Ok(installed(&build));
                 }
                 match installed(&old) {
