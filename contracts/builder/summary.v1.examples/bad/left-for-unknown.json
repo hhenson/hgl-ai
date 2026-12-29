@@ -11,9 +11,9 @@
   "steps": [
     {
       "name": "slow",
-      "status": "pass",
+      "status": "skipped",
       "trigger_skip": "trigger-mismatch",
-      "left_for": "train"
+      "left_for": "nightly"
     }
   ]
 }

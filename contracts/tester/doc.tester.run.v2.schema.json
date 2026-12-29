@@ -324,6 +324,7 @@
       "properties": {
         "kind": {"const": "release"},
         "purpose": {"const": "ready"},
+        "steps": {"items": {"$ref": "../builder/ready-row.v1.schema.json"}},
         "worktree_trigger": {"enum": ["full", null]},
         "asked": {"properties": {"event": {"properties": {"purpose": {"const": "ready"}}}}, "required": ["event"]}
       },

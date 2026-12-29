@@ -118,12 +118,13 @@
     {
       "description": "Ready: the pushed head, with no merge (no `base_sha`). Only a role asks for it, so exactly one address names its seat. Built, it hands on the unit's `tests.toml` whole.",
       "$ref": "packing.v1.schema.json",
-      "properties": {"purpose": {"const": "ready"}, "base_sha": {"type": "null"}, "worktree": {"const": false}, "steps": {"items": {"properties": {"changed_paths": {"type": "null"}}}}, "without": {"type": "null"}},
+      "properties": {"purpose": {"const": "ready"}, "base_sha": {"type": "null"}, "worktree": {"const": false}, "steps": {"items": {"properties": {"changed_paths": {"type": "null"}}}}, "test_plan": {"items": {"$ref": "ready-row.v1.schema.json"}}, "without": {"type": "null"}},
       "oneOf": [
-        {"properties": {"status": {"const": "fail"}}, "oneOf": [{"required": ["notify"]}, {"required": ["notify_parts"]}]},
+        {"properties": {"status": {"const": "fail"}, "steps": {"items": {"$ref": "ready-row.v1.schema.json"}}}, "oneOf": [{"required": ["notify"]}, {"required": ["notify_parts"]}]},
         {
           "properties": {
             "status": {"const": "pass"},
+            "steps": {"items": {"$ref": "ready-row.v1.schema.json"}},
             "test": {"properties": {"release": {"const": true}, "steps": {"type": "null"}, "times": {"type": "null"}}, "required": ["release"]}
           },
           "required": ["test"],

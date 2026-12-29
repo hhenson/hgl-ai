@@ -1,0 +1,48 @@
+{
+  "env": {
+    "id": "verdict-ready-step-left-for-train-passed",
+    "kind": "evt.tester.verdict",
+    "v": 1,
+    "time": "20261229T090330Z",
+    "sender": "tester",
+    "about": {
+      "repo": "demo",
+      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+      "issue": 7,
+      "ask": "ask-ready-slow"
+    }
+  },
+  "body": {
+    "v": 1,
+    "id": "20261229-090300-6210ef",
+    "repo": "demo",
+    "host": "test-a",
+    "platform": "linux",
+    "executor": "local",
+    "status": "pass",
+    "started_at": "20261229T090300Z",
+    "log_dir": "",
+    "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+    "arch": "x86_64",
+    "recipe_rev": 7,
+    "purpose": "ready",
+    "unit": "repository",
+    "kind": "release",
+    "build": "20261229-090000-6210aa",
+    "steps": [
+      {
+        "name": "slow",
+        "status": "pass",
+        "trigger_skip": "trigger-mismatch",
+        "left_for": "train"
+      }
+    ],
+    "word": "pass",
+    "notify_parts": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 7
+    }
+  }
+}
