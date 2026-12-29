@@ -38,14 +38,17 @@ case $1 in
   /*) dir=$1 ;;
   *) dir=$PWD/$1 ;;
 esac
-# Only a run that ended with 1 wrote the result that is there. systemd gives the status to the
-# service that it starts on a failure; by hand there is none.
+# Only a run that ended with 1 wrote the result that is there. Of a run that systemd watched it
+# says how that ended, and a run that did not start has no exit status: the result is an older
+# one. By hand neither is set, and the result that is there is told.
 if [ -n "$tell" ]; then
   [ -n "${HGL_AI_NIGHTLY_TELL:-}" ] || usage "set HGL_AI_NIGHTLY_TELL"
   {
     echo "The nightly run of v3 failed on $(uname -n)."
     echo
-    if [ -s "$dir/result" ] && [ "${MONITOR_EXIT_STATUS:-1}" = 1 ]; then
+    ended=${MONITOR_EXIT_STATUS:-}
+    [ -n "${MONITOR_SERVICE_RESULT:-}$ended" ] || ended=1
+    if [ -s "$dir/result" ] && [ "$ended" = 1 ]; then
       sed 's/^/    /' "$dir/result"
     else
       echo "It came to no result (${MONITOR_SERVICE_RESULT:-unknown}, status ${MONITOR_EXIT_STATUS:-unknown})."

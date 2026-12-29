@@ -98,6 +98,17 @@ grep -Fx '    integration: units/a: test deep::red' "$TOLD"
 MONITOR_SERVICE_RESULT=exit-code MONITOR_EXIT_STATUS=2 sh "$root/ci/v3-nightly.sh" --tell "$work/dir"
 grep -Fx 'It came to no result (exit-code, status 2).' "$TOLD"
 if grep deep::red "$TOLD"; then exit 1; fi
+MONITOR_SERVICE_RESULT=exit-code MONITOR_EXIT_STATUS=1 sh "$root/ci/v3-nightly.sh" --tell "$work/dir"
+grep -Fx '    integration: units/a: test deep::red' "$TOLD"
+# A run that systemd could not start has no exit status. Nothing of the older result is told.
+MONITOR_SERVICE_RESULT=resources sh "$root/ci/v3-nightly.sh" --tell "$work/dir"
+cat >"$work/wanted" <<SAID
+The nightly run of v3 failed on $(uname -n).
+
+It came to no result (resources, status unknown).
+See: journalctl --user -u v3-nightly.service
+SAID
+cmp "$work/wanted" "$TOLD"
 # A command that fails is no success.
 if HGL_AI_NIGHTLY_TELL='cat >/dev/null; exit 3' sh "$root/ci/v3-nightly.sh" --tell "$work/dir"; then exit 1; fi
 if grep -e printed_by_a_test -e v3-recipe "$work/dir/result"; then exit 1; fi
