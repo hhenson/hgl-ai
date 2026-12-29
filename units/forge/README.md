@@ -972,9 +972,10 @@ interval. A later arrival follows this decision. Refusal leaves both
 refs unchanged. For a readable scoped nonce look for `hgl-refused-v2 `
 and the first blocking event. A gap or unreadable place has no hub row.
 
-Deploy lander and log readers for both refusal prefixes first. Deploy
-this receiver, the install access window reader and all recovery readers
-before enabling scoped writes (#6850). Disable writes first on rollback
+Deploy lander and log readers for both refusal prefixes (#6917) before
+this receiver emits v2. Deploy this receiver (#6845), the install access
+window reader (#6909) and all recovery readers before enabling scoped
+writes (#6850). Disable writes first on rollback
 and keep readers while reachable marks or saved attempts use them.
 Leave waiver writes off. The receiver lacks access to waiver documents
 and refuses that mode until it can verify the decision and residual proof.

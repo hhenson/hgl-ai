@@ -368,8 +368,15 @@ fn scoped_marks_need_full_evidence_and_unambiguous_members() {
                     named = Some((nonce.to_owned(), scoped))
                 });
                 assert_eq!(named, body["nonce"].as_str().map(|n| (n.to_owned(), true)));
-                // The receiver has no grant for waiver documents.
-                let pass = kind == "ok" && name != "waive-gate.json";
+                if kind == "ok" && name == "waive-gate.json" {
+                    let Err(err) = mark else {
+                        panic!("unverified waiver accepted");
+                    };
+                    assert_eq!(err.to_string(), "waiver verification is unavailable");
+                    assert!(Refusal::of(&err).hub.is_none());
+                    continue;
+                }
+                let pass = kind == "ok";
                 assert_eq!(mark.is_ok(), pass, "{id}/{name}: {:?}", mark.as_ref().err());
                 if pass {
                     let mark = mark.unwrap();

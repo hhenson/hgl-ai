@@ -69,6 +69,11 @@ impl Mark {
     pub fn read(message: &str, named: impl FnOnce(&str, bool)) -> Result<Self> {
         let mut body = attempt::stated(message, named)?;
         let version = body["v"].as_u64();
+        // A v7 waiver needs the v3 verifier and a receiver grant for the
+        // decision document. Neither is available, even for a valid mark.
+        if version == Some(7) && body["land"]["mode"] == "waiver" {
+            anyhow::bail!("waiver verification is unavailable");
+        }
         let (schema, mut minimum) = match version {
             Some(6) => ("landing-attempt.v6", 1),
             Some(7) => ("landing-attempt.v7", 1),
@@ -120,7 +125,7 @@ impl Mark {
                     );
                     minimum = 2;
                 }
-                _ => anyhow::bail!("waiver verification is unavailable"),
+                _ => anyhow::bail!("unknown train mode"),
             }
             tasks = Some(scope);
         }
