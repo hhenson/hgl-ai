@@ -176,6 +176,8 @@ pub async fn send_in_turn(
     let text = if sent["note"]["env"]["kind"] == "note.report" && sent["deferred"] == true {
         "Report deferred to the round end: it goes to the seat that asked, after the push."
             .to_owned()
+    } else if sent["deferred"] == true && sent["build"].is_null() {
+        "Ready deferred to the round end, after the push.".to_owned()
     } else if sent["deferred"] == true {
         let part = |key: &str| sent["build"][key].as_str().unwrap_or("any");
         format!(
@@ -377,7 +379,7 @@ pub struct Outbox {
     pub messages: Vec<Value>,
     /// Each command of `hgl-ai act` that was taken.
     pub acts: Vec<crate::act::Taken>,
-    /// The build to ask for, and what the author says with it.
+    /// The Ready request's build choice, when needed, and the author's words.
     pub ready: Option<(Choice, Said)>,
     /// How a test writer's turn ends.
     pub tests: Option<crate::test_writer::End>,
@@ -465,15 +467,19 @@ impl TurnHandler<'_> {
         sent.map_err(|e| e.to_string())
     }
 
-    /// The Ready that `d` asks for, and its build as the checkout is now.
+    /// The Ready that `d` asks for, and any build as the checkout is now.
     fn ready(&self, d: &Draft) -> Result<((Choice, Said), Value)> {
         let out = self.out.borrow();
         let waiting = crate::ask::waiting(self.job, &out, self.kept);
         ensure!(waiting.is_empty(), crate::ask::refusal(&waiting));
-        ensure!(out.ready.is_none(), "already requested a Ready build");
+        ensure!(out.ready.is_none(), "already requested Ready");
         let headline = headline(d.headline.as_deref())?;
         let choice = Choice::new(d.unit.clone(), d.platform.clone())?;
-        let build = choice.check(self.trees)?;
+        let build = if self.job.ready_on_push() {
+            Value::Null
+        } else {
+            choice.check(self.trees)?
+        };
         let text = redact(&d.body);
         Ok(((choice, Said { headline, text }), build))
     }
@@ -600,6 +606,8 @@ pub fn ready_build(job: &Job, head: &str, build: Value, format_warnings: Option<
 
 /// Why a Ready goes out.
 pub enum Cause<'a> {
+    /// The turn's rule allows Ready at the pushed head.
+    Pushed(Option<u64>),
     /// The note of the tester's matched release pass.
     Pass(&'a Value),
     /// The request of an override, which set the pass aside, and the task's pull request.
@@ -620,6 +628,7 @@ pub fn stamp_ready(
     let mut about = job.task();
     about["head"] = json!(head);
     let (pr, tests) = match cause {
+        Cause::Pushed(pr) => (*pr, String::new()),
         Cause::Pass(note) => {
             let build = note["body"]["build"].as_str().unwrap();
             let pr = note["env"]["about"]["pr"].as_u64().filter(|n| *n > 0);
@@ -629,6 +638,21 @@ pub fn stamp_ready(
             let text = "The operator set the release tests aside with override";
             (*pr, format!("{text} {request}: no pass is stated."))
         }
+    };
+    let tests = if job.ready_on_push() {
+        let rule = job.flow.as_ref().unwrap();
+        let by_rule = format!(
+            "By rule {} (revision {}), Ready does not wait for standalone release tests. No test pass is stated.",
+            rule["id"].as_str().unwrap(),
+            rule["rev"]
+        );
+        if matches!(cause, Cause::Override(..)) {
+            format!("{tests} {by_rule}")
+        } else {
+            by_rule
+        }
+    } else {
+        tests
     };
     if let Some(pr) = pr {
         about["pr"] = json!(pr);
@@ -651,6 +675,9 @@ pub fn stamp_ready(
     let mut body = json!({"text":text,"branch":branch});
     if let Some(headline) = headline {
         body["headline"] = json!(headline);
+    }
+    if let Some(rule) = &job.flow {
+        body["rule"] = rule.clone();
     }
     if let Cause::Override(request, _) = cause {
         body["override"] = json!(request);

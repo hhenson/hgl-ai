@@ -13,7 +13,7 @@ use crate::{
     review::Kind,
     run_lock::{Idle, RunLock},
     soft_limit::Control,
-    target::Ask,
+    target::{Ask, Choice},
     way,
     work::{
         self, Checkpoint, Hits, MergeFor, Merged, Refused, Rules, Stamp, Successor, Unsent, Until,
@@ -273,7 +273,7 @@ impl Checkout {
         })
     }
 
-    /// The round end of a turn that asks for a Ready build: the work's commit, then main
+    /// The round end of a turn that asks for Ready: the work's commit, then main
     /// where it moved and merges cleanly, then one push. The build, the Ready and the
     /// review are all at that head.
     async fn ready_end(&self, env: &Env, start: &str) -> (Value, bool) {
@@ -292,7 +292,7 @@ impl Checkout {
             Ok(Some(why)) => why,
             Err(e) => e.to_string(),
         };
-        tracing::warn!("the Ready build goes on without the newest main: {why}");
+        tracing::warn!("Ready goes on without the newest main: {why}");
         // A merge without its commit is nobody's work. One with it in the journal stays, and
         // the step below finishes it.
         if let Err(e) = self.trees.drop_merge(&self.dir) {
@@ -445,9 +445,9 @@ impl Checkout {
         })?;
         Ok(None)
     }
-    /// The Ready that an earlier turn asked for and could not send, with its build at `head`:
+    /// The Ready that an earlier turn asked for and could not send:
     /// only where this turn brings that turn's order again and the forge has all of its work.
-    async fn unsent(&self, j: &Job, head: &str) -> Option<(Unsent, Value)> {
+    async fn unsent(&self, j: &Job, head: &str) -> Option<(Unsent, ReadyAtHead)> {
         let kept = work::read_work(&self.dir).ok()?;
         // The turn that kept it can have withdrawn a question, and the word not gone out.
         let waits = !ask::waiting(j, &Outbox::default(), &kept).is_empty();
@@ -455,36 +455,44 @@ impl Checkout {
         if waits || j.items().len() != 1 || j.order()? != unsent.order {
             return None;
         }
-        let checked = self.check_ready_build(head, &unsent.said.text).await;
-        let build = checked.and_then(|()| {
-            let build = unsent.build.at(&self.trees, head);
-            build.map_err(|e| e.to_string())
-        });
-        match build {
-            Ok(build) => Some((unsent, build)),
+        match self
+            .check_ready(j, head, &unsent.build, &unsent.said.text)
+            .await
+        {
+            Ok(ready) => Some((unsent, ready)),
             Err(why) => {
                 tracing::warn!("the Ready of an earlier turn is not sent: {why}");
                 None
             }
         }
     }
-    async fn check_ready_build(&self, head: &str, author: &str) -> Result<(), String> {
+    async fn check_ready(
+        &self,
+        j: &Job,
+        head: &str,
+        choice: &Choice,
+        author: &str,
+    ) -> Result<ReadyAtHead, String> {
         self.trees.check_ready(&self.dir, &self.file, head).await?;
         let remarks = self
             .trees
             .check_merge_loss(head, &self.file.start, author)
             .await
             .map_err(|e| e.to_string())?;
-        for remark in remarks {
+        for remark in &remarks {
             tracing::warn!("Merge loss check: {remark}");
         }
-        Ok(())
+        ReadyAtHead::plan(j, remarks, || choice.at(&self.trees, head)).map_err(|e| e.to_string())
     }
 
-    /// The request for the Ready `build` at `head`. The Ready comes in a later turn, which
-    /// runs no model.
-    fn ask_build(&self, j: &Job, head: &str, build: Value, said: note_send::Said) -> Result<Value> {
-        let warnings = self.journal(|rec| {
+    fn send_ready(
+        &self,
+        j: &Job,
+        head: &str,
+        ready: ReadyAtHead,
+        said: note_send::Said,
+    ) -> Result<Value> {
+        let (warnings, text, pr) = self.journal(|rec| {
             rec.unsent = None;
             let mut text = said.text;
             let warnings = rec.format_errors(head).map(str::to_owned);
@@ -492,11 +500,31 @@ impl Checkout {
                 text.push_str("\n\nTurn-end formatter diagnostics\n");
                 text.push_str(errors);
             }
-            rec.ready = Some((head.to_owned(), text));
-            rec.headline = Some((head.to_owned(), said.headline));
-            warnings
+            rec.ready = Some((head.to_owned(), text.clone()));
+            rec.headline = Some((head.to_owned(), said.headline.clone()));
+            (warnings, text, rec.pr)
         })?;
-        Ok(note_send::ready_build(j, head, build, warnings.as_deref()))
+        match ready {
+            ReadyAtHead::Build(build) => {
+                Ok(note_send::ready_build(j, head, build, warnings.as_deref()))
+            }
+            ReadyAtHead::Pushed(remarks) => {
+                let branch = self
+                    .file
+                    .branch
+                    .as_deref()
+                    .context("the task has no branch")?;
+                let ready = note_send::stamp_ready(
+                    j,
+                    &Cause::Pushed(pr),
+                    branch,
+                    head,
+                    Some(&text),
+                    Some(&said.headline),
+                );
+                Ok(with_merge_remarks(ready, &remarks))
+            }
+        }
     }
     /// The Ready of a pin updater at `head`, its round end. None: main has all of the branch,
     /// so the pins are there and a pull request would be empty (hgl-ai#3081).
@@ -569,6 +597,81 @@ impl Checkout {
             );
         }
         json!({"role":role})
+    }
+}
+
+enum ReadyAtHead {
+    Build(Value),
+    Pushed(Vec<String>),
+}
+
+impl ReadyAtHead {
+    fn plan(j: &Job, remarks: Vec<String>, build: impl FnOnce() -> Result<Value>) -> Result<Self> {
+        if j.ready_on_push() {
+            Ok(Self::Pushed(remarks))
+        } else {
+            build().map(Self::Build)
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn a_ready_rule_selects_what_goes_out_after_push() {
+    let mut request = crate::job::example("assign");
+    let build = || Ok(json!({"unit":"repository"}));
+    for flow in [
+        None,
+        Some(json!({"id":"default","rev":7,"needs":["tested-alone"]})),
+    ] {
+        if let Some(flow) = flow {
+            request["flow"] = flow;
+        }
+        let job = Job::parse(&request).unwrap();
+        let ReadyAtHead::Build(body) = ReadyAtHead::plan(&job, vec![], build).unwrap() else {
+            panic!("Ready must wait for the release tests");
+        };
+        let head = "a".repeat(40);
+        let ask = note_send::ready_build(&job, &head, body, None);
+        assert_eq!(ask["kind"], "req.builder.run");
+        assert_eq!(ask["body"]["test"], json!({"release":true}));
+
+        let pass = json!({"body":{"build":"build-1"}});
+        let cause = Cause::Pass(&pass);
+        let ready = note_send::stamp_ready(&job, &cause, "task", &head, None, None);
+        assert_eq!(ready["body"].get("rule"), request.get("flow"));
+        assert!(
+            ready["body"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Release tests passed")
+        );
+    }
+    request["flow"] = json!({"id":"stack","rev":8,"needs":[]});
+    let job = Job::parse(&request).unwrap();
+    let planned = ReadyAtHead::plan(&job, vec![], || panic!("no build should be selected"));
+    assert!(matches!(planned.unwrap(), ReadyAtHead::Pushed(_)));
+    let head = "b".repeat(40);
+    let ready = note_send::stamp_ready(
+        &job,
+        &Cause::Pushed(Some(19)),
+        "topic",
+        &head,
+        Some("Checked the feature."),
+        Some("Use the feature."),
+    );
+    assert_eq!(ready["kind"], "evt.roles.ready");
+    assert_eq!(ready["about"]["head"], head);
+    assert_eq!(ready["about"]["pr"], 19);
+    assert_eq!(ready["body"]["branch"], "topic");
+    assert_eq!(ready["body"]["rule"], request["flow"]);
+    let text = ready["body"]["text"].as_str().unwrap();
+    for part in [
+        "rule stack (revision 8)",
+        "No test pass is stated.",
+        "Checked the feature.",
+    ] {
+        assert!(text.contains(part), "{text}");
     }
 }
 
@@ -1024,6 +1127,7 @@ async fn run_held(
         let waiting = ask::waiting(j, &Outbox::default(), &kept);
         let fits = match cause {
             Cause::Pass(pass) => check_pass(j, pass, &start),
+            Cause::Pushed(..) => unreachable!("only a pass or override starts a Ready turn"),
             // Its head is checked, and an open question holds it as it does a pass. The
             // operator asked, so the turn says that no Ready went out.
             Cause::Override(..) if waiting.is_empty() => Ok(()),
@@ -1116,7 +1220,11 @@ async fn run_held(
             record::reset_audit(&ck.dir);
             ck.forget_given(j)?;
             let main = work::read_work(&ck.dir)?.main;
-            let ready = Ask::of(&ck.trees, main.as_deref())?;
+            let ready = if j.ready_on_push() {
+                Ask::Plain
+            } else {
+                Ask::of(&ck.trees, main.as_deref())?
+            };
             let task = prompt::build(prompt::Context {
                 job: j,
                 file: &ck.meta,
@@ -1208,7 +1316,7 @@ async fn run_held(
     if let Some(Unmade::Refused(hits)) = &unmade {
         events.messages.push(hits.event(&j.turn_id));
     }
-    // The Ready build needs a round end that is paid and a run without a fault.
+    // Ready needs a round end that is paid and a run without a fault.
     let ready = match events.ready {
         Some(_) if run.error.is_some() || run.quota || control.ended().is_some() => None,
         Some((build, said)) if stands => {
@@ -1222,12 +1330,11 @@ async fn run_held(
             None
         }
         Some((choice, said)) if end["refusal"].is_null() => {
-            let check = ck.check_ready_build(head, &said.text);
+            let check = ck.check_ready(j, head, &choice, &said.text);
             let checked = control.step(check).await;
-            Some(checked.and_then(|()| {
-                let build = choice.at(&ck.trees, head);
-                let asked = build.and_then(|build| ck.ask_build(j, head, build, said));
-                asked.map_err(|e| e.to_string())
+            Some(checked.and_then(|ready| {
+                ck.send_ready(j, head, ready, said)
+                    .map_err(|e| e.to_string())
             }))
         }
         _ => None,
@@ -1248,7 +1355,7 @@ async fn run_held(
     } else {
         match ready {
             Some(Err(why)) => fail(j, &mut result, &why, None),
-            Some(Ok(build)) => events.messages.push(build),
+            Some(Ok(message)) => events.messages.push(message),
             None => {}
         }
     }
@@ -1270,13 +1377,13 @@ async fn run_held(
 }
 
 /// The turn that brings again the order of a turn whose Ready could not go out (hgl-ai#4258).
-/// The work is on the forge by now, so it asks for that build and runs no model. `at` is the
+/// The work is on the forge by now, so it can send the message with no model. `at` is the
 /// start, with the checkpoint of an owed round end.
 async fn unsent_turn(
     j: &Job,
     ck: &Checkout,
     (start, checkpoint): (String, Option<Value>),
-    (unsent, build): (Unsent, Value),
+    (unsent, ready): (Unsent, ReadyAtHead),
     (mut result, mut draft): (Value, record::Draft),
     control: &mut Control<'_>,
 ) -> Result<Value> {
@@ -1292,8 +1399,8 @@ async fn unsent_turn(
     }
     let end = json!({"head":start,"branch":"task","pushed":true,"commits":[]});
     draft.round_end(&end, true);
-    match ck.ask_build(j, &start, build, unsent.said) {
-        Ok(ask) => result["messages"] = json!([ask]),
+    match ck.send_ready(j, &start, ready, unsent.said) {
+        Ok(message) => result["messages"] = json!([message]),
         Err(e) => fail(j, &mut result, &e.to_string(), None),
     }
     result["handoff"] = ck.handoff(j, &end, json!(j.waits()));
