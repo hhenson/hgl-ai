@@ -274,3 +274,101 @@ when it is empty. In order:
    the documents and the history.
 5. Start the new instances. An old and a new reader never overlap. After an
    interruption, check again from step 2.
+
+## Scoped landing marks
+
+These rules are part of `landing-attempt.v6` and `landing-attempt.v7`
+(#6844). Version 5 is left for the rules and waiver proposal (#6891).
+Dispatch by `v` alone. Refuse unknown versions. For v1 through v4 every
+later matching message still refuses the push, even with extra scope fields.
+
+| Mark | Decision and checks retained |
+| --- | --- |
+| v6 | v1 single by rules |
+| v7 `repository` | v2 repository gate, at least two members |
+| v7 `waiver` | v3 gate waiver, including the waiver document and remaining proof |
+| v7 `units` | v4 unit gate, including trains of one |
+
+Check eligibility against protected settings. Refuse a downgrade, a mixed
+mode or a missing proof. Keep v1 fences and individual overrides.
+Each mark binds the destination `land.repo`. For v6 take `issue` and `pr`
+from `land`, for v7 from **each** ordered member. The writer copies the
+task used for judgement, including the PR fallback when no task was named.
+The receiver checks the repository against the destination and the members
+against the locked PRs and merge chain. Require complete, unambiguous
+scopes consistent with all available evidence. Refuse duplicate PRs.
+The Forge facts list `issues` cannot supply a missing task.
+
+### Evidence
+
+Bind the union of all member and gate dependencies. Use the earliest read
+per subject. A later common turn bound is valid only after checking every
+intervening place against all members by the rule below. Leave the other
+bounds unchanged. Require exact EVT subjects, including all of these.
+
+- `evt.roles.ready`, `evt.roles.receipt`, `evt.roles.signoff`, `evt.bridge.turn`.
+  Add `evt.roles.blocked` for an architect's bar. For a designer's read
+  add that subject, `evt.roles.done` and `evt.coordinator.decision`.
+- `evt.forge.pr`, `evt.forge.issue`, `evt.forge.comment`, `evt.forge.review`.
+  Risk can depend on issues in other repositories.
+- `evt.builder.built`, `evt.builder.not_run`, `evt.tester.verdict`,
+  `evt.tester.not_run`. Work IDs include originals behind reuse.
+
+Keep the settings digest, source visits and Forge facts. Keep exact
+revisions for rules including freezes, each member's risk and all
+supporting build and test records including originals. Bind the whole
+owner thread set so a new thread counts. Apply strict checks to every
+document and set, including absences. Keep the receiver stream allowlist
+and exclude filters matching receiver events or documents. Bridge seat
+documents cannot fill a gap in the receiver's interval.
+
+### Last check before the atomic update
+
+While Git holds both refs, hold the database and all source locks through
+commit or abort. Recheck the receiver, base, sources, visits, facts,
+merges and applicable gate or waiver. Check the combined hub evidence
+last. Any failure refuses both refs.
+
+1. Check stream identity including `created` and coverage. Fix one EVT tail
+   T for the whole decision. Refuse inconsistent identities, missing bounds
+   or any `after` beyond its stream tail.
+2. Read **every** EVT sequence in (minimum EVT `after`, T] in order, even
+   where no bound matches. Verify stream, sequence, subject and envelope.
+   Refuse a gap, wrong place, unreadable message or subject/kind mismatch.
+   For each matching bound apply only sequences strictly above its own
+   `after`. Refuse unknown versions of bound events and any later match
+   except the exact `evt.bridge.turn` case below.
+3. For that exception require a bridge sender and a valid v2 or v3 turn
+   body and envelope. Resolve a worker or topic task. Check every name
+   in the envelope and body, including `about`, the stamped sender seat,
+   body seat, task and checkout target. Repository and task names must
+   agree wherever given. Include every explicit PR as well. Refuse
+   conflicting, incomplete or uncertain scope. Role, phase and head alone
+   prove nothing. Pass only if every named (repository, number) differs
+   from **both** the task and PR of **every** member in that repository.
+   A relevant reviewer turn alone refuses, even before a withdrawal receipt.
+4. Recheck stream identity and coverage after reading, including an empty
+   interval. Refuse truncation, recreation or regression. T is the EVT
+   decision point. Arrivals after T have the existing race with commit.
+
+For example, in v7 `ok/units.json`, a receipt at 4105 refuses even though
+turns were read through 4110. With unchanged evidence, 200 valid turns
+at 4111–4310 for unrelated tasks allow both refs to advance. Replacing
+one with a review turn for demo issue 13, a turn naming PR 12, conflicting
+names or an unreadable place leaves both refs unchanged.
+
+### Rollout and recovery
+
+Deploy Forge receivers (#6845), the install access window reader and
+all recovery readers before enabling
+writers (#6850). Include restart, renewal, set-aside and recognition of
+earlier landings. Keep those readers through rollback while saved attempts
+or reachable marks can name these versions. Disable writers first.
+
+Under the lease save the exact final mark and reviews before pushing,
+including any advanced turn bound. A failed read, save or lease check
+stops the push. On uncertainty verify the primary, fence late attempts
+and settle from Git against the entire saved mark and exact merge chain.
+Never infer success from the nonce or tip alone. Never push a prefix or
+replay an uncertain push. Only after confirmed success resume landed
+events in order with the original IDs, once per member.
