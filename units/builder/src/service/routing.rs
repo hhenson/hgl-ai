@@ -13,7 +13,7 @@ pub(super) const NO_PAIR: &str = "no eligible Ready builder and tester";
 
 enum Target<'a> {
     Request(Option<&'a str>),
-    // Local admission or retry, with the original request.
+    // Local admission or retry, with the request that elected this host.
     Delivery(&'a str, &'a Value),
     // A build that moves, as a request, with what its former attempt chose from main.
     Moved(Option<&'a str>, &'a Value),
@@ -916,15 +916,18 @@ impl Worker {
         h: &dyn Hub,
         asked: &Value,
         without: Option<&str>,
+        retry: Option<&Message>,
     ) -> Result<()> {
         if let Some(here) = h.host() {
             self.refresh_inputs(h, asked_body(asked)).await?;
+            let delivery = retry.map(Message::to_json);
+            let request = delivery.as_ref().unwrap_or(&asked["request"]);
             let selected = self
                 .select_plan(
                     h,
                     asked_body(asked),
                     asked["request"]["env"]["sender"].as_str(),
-                    Target::Delivery(here, &asked["request"]),
+                    Target::Delivery(here, request),
                     without,
                     None,
                 )

@@ -2636,9 +2636,9 @@ impl Worker {
             Some(d) if work(old) == old["id"] => d.clone(),
             _ => get(h.as_ref(), work(old)).await?,
         };
+        let anew = way == "again" && self.placed_anew(h.as_ref(), old).await?;
         ensure!(
-            leader.value["host"] == self.lane.cfg.host
-                || way == "again" && self.placed_anew(h.as_ref(), old).await?,
+            leader.value["host"] == self.lane.cfg.host || anew,
             "the builder of {} has this work; if it will not come back, ask for a new build",
             field(&leader.value, "host")?
         );
@@ -2671,7 +2671,10 @@ impl Worker {
                 .await?;
             r["ready_placement"] = "fresh build on the original artifact host".into();
         } else {
-            self.validate_local(h.as_ref(), &r["asked"], r["without"].as_str())
+            // Only a new placement elects a host. A pass to the saved host
+            // says nothing about which builders can serve the original ask.
+            let retry = (anew && m.env.kind == "req.builder.again").then_some(m);
+            self.validate_local(h.as_ref(), &r["asked"], r["without"].as_str(), retry)
                 .await?;
         }
         match way {
