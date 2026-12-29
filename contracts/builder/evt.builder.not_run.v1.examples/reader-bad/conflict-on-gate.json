@@ -1,15 +1,14 @@
 {
   "env": {
-    "id": "ready-merge-conflict",
+    "id": "gate-merge-conflict",
     "kind": "evt.builder.not_run",
     "v": 1,
     "time": "20261220T100120Z",
     "sender": "builder",
     "about": {
       "repo": "demo",
-      "issue": 7,
-      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
-      "ask": "ask-ended-ready"
+      "pr": 12,
+      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
     }
   },
   "body": {
@@ -22,18 +21,13 @@
     "log_dir": "",
     "status": "not-run",
     "steps": [],
-    "reason": "Ready merge has conflicts",
+    "reason": "Merge has conflicts",
     "unit": "demo",
     "id": "20261220-100100-ab0008",
     "host": "build-a",
     "started_at": "20261220T100100Z",
     "purpose": "gate",
-    "notify_parts": {
-      "kind": "worker",
-      "role": "impl",
-      "repo": "demo",
-      "issue": 7
-    },
+    "requester": "lander",
     "conflict": {
       "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
       "base_sha": "1111111111111111111111111111111111111111",

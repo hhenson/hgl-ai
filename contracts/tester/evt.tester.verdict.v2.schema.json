@@ -56,10 +56,7 @@
           "$ref": "evt.tester.verdict.v1.schema.json#/properties/replaces"
         },
         "worktree_trigger": {
-          "enum": [
-            "full",
-            null
-          ]
+          "const": "full"
         },
         "status": {
           "$ref": "evt.tester.verdict.v1.schema.json#/properties/status"
