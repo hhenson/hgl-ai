@@ -1335,7 +1335,8 @@ impl Worker {
             }
         }
         let r = &d.value;
-        let mut turn = self.enter_run(id, crate::lane::landing(r));
+        let repo = r["repo"].as_str().unwrap_or_default();
+        let mut turn = self.enter_run(id, repo, crate::lane::landing(r));
         let follow = admission::follow_gate(self, h.as_ref(), id, r);
         line::beside(
             async {
