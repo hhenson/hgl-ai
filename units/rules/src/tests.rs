@@ -128,9 +128,23 @@ async fn roles_figures_are_edited_per_host() {
             let whole = json!({(figure):{(host):value}});
             refuse(&ctx, &set(&format!("{figure}-{i}-section"), "roles", whole)).await;
         }
-        let key = format!("roles.{figure}.bad_host");
-        refuse(&ctx, &set(&format!("{figure}-clear"), &key, Value::Null)).await;
     }
+}
+
+#[tokio::test]
+async fn a_stored_bad_roles_host_can_be_removed_and_blocks_no_other_edit() {
+    let (_, ctx) = fixture();
+    let stored = json!({"roles":{"cargo_build_jobs":{"bad_host":2,"host-a":3}}});
+    ctx.hub.doc_create(RULES, stored.clone()).await.unwrap();
+
+    let kept = ok(&ctx, &set("other", "tasks_in_hand", json!(2))).await;
+    assert_eq!(current(&ctx).await["roles"], stored["roles"]);
+    let key = "roles.cargo_build_jobs.bad_host";
+    refuse(&ctx, &set("change", key, json!(4))).await;
+    ok(&ctx, &set("clear", key, Value::Null)).await;
+    let expected = json!({"cargo_build_jobs":{"host-a":3}});
+    assert_eq!(current(&ctx).await["roles"], expected);
+    refuse(&ctx, &revert("restore", &kept["revision"])).await;
 }
 
 #[tokio::test]

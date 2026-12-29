@@ -98,7 +98,8 @@ Set `roles.cargo_build_jobs.HOST` for Cargo jobs or
 `roles.rust_test_threads.HOST` for Rust test threads in an implementor's turn.
 Both take integers from 1 through 256 and use the same host names as builder
 figures. Set an entry to `null` to remove only that host's override. A replacement
-of the `roles` section follows the same host and value rules.
+of the `roles` section follows the same host and value rules. A stored invalid
+host key can be removed individually and does not block edits to other entries.
 
 A pin's key is a unit name, a freeze's a repository name. Their reasons are
 one line of 1 to 200 bytes. Their authors, and a schedule's, are one line of 1

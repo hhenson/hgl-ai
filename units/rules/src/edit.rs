@@ -326,9 +326,6 @@ fn write(
         );
         (Some(f), k)
     };
-    if section == "roles" {
-        crate::validate::roles_host(k)?;
-    }
     if value.is_null()
         && (doc.get(section).is_none() || field.is_some_and(|f| doc[section].get(f).is_none()))
     {
