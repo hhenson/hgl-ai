@@ -2,6 +2,30 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt as _;
 
+/// Whether the rehearsal can use the login's launchd domain.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Access {
+    Usable,
+    /// The sandbox around this process withholds the domain. This says nothing about the pair.
+    Withheld,
+}
+
+/// Read the answer to `launchctl print DOMAIN`. Only a denial inside a sandbox is a missing
+/// prerequisite. Every other failure is an error, also a denial without a sandbox.
+pub(super) fn access(domain: &str, confined: bool, probe: &Output) -> Result<Access> {
+    if probe.ok() {
+        return Ok(Access::Usable);
+    }
+    if confined && probe.code == Some(1) && probe.stderr.contains("Operation not permitted") {
+        return Ok(Access::Withheld);
+    }
+    bail!(
+        "no usable launchd domain {domain}: {:?} {}",
+        probe.code,
+        probe.stderr
+    )
+}
+
 pub(super) fn write(path: &Path, bytes: impl AsRef<[u8]>, mode: u32) -> Result<()> {
     fs::write(path, bytes)?;
     Ok(fs::set_permissions(path, fs::Permissions::from_mode(mode))?)
