@@ -297,9 +297,8 @@ async fn without_a_known_push_a_review_counts_only_after_the_first_observation()
     let receipt = super::stated(&hub, "evt.roles.receipt").pop().unwrap();
     assert!(receipt.place.seq <= after);
     let status = super::stated(&hub, STATUS).pop().unwrap();
-    let reason = format!(
-        "which counts after EVT {after} (first receiver observation, no recognized push)"
-    );
+    let reason =
+        format!("which counts after EVT {after} (first receiver observation, no recognized push)");
     assert!(row(&status, 2).1.contains(&reason), "{status:?}");
     fleet.publish(&[reviewed_again(&facts)]).await?;
     past_errors(&fleet, &hub, &idle, &lander, landed).await;
