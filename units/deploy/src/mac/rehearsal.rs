@@ -67,19 +67,9 @@ struct Service {
 }
 
 impl Service {
-    fn new(first: &Path, hands_over: bool) -> Result<Self> {
-        // SAFETY: neither call has a precondition.
-        let (uid, effective) = unsafe { (libc::getuid(), libc::geteuid()) };
-        ensure!(uid != 0 && uid == effective, "run as an ordinary login");
+    fn new(uid: u32, first: &Path, hands_over: bool) -> Result<Self> {
         let mac = Mac(Instant::now());
-        let domain = format!("user/{uid}");
-        let probe = mac.run(CTL, &["print", &domain], REQUEST)?;
-        ensure!(
-            probe.ok(),
-            "no usable launchd domain {domain}: {:?} {}",
-            probe.code,
-            probe.stderr
-        );
+        let domain = domain_of(uid);
         let id = mac.run("/usr/bin/id", &["-un"], REQUEST)?;
         ensure!(id.ok(), "cannot name the login");
         let user = account(id.stdout.trim())?;
@@ -208,10 +198,55 @@ fn ticket(version: u8) -> String {
     format!("{version:040x}.20261218-161000-{version:06x}")
 }
 
-pub fn rolls() -> Result<()> {
+fn domain_of(uid: u32) -> String {
+    format!("user/{uid}")
+}
+
+/// Whether a sandbox confines this process.
+fn confined() -> Result<bool> {
+    #[link(name = "sandbox")]
+    unsafe extern "C" {
+        fn sandbox_check(
+            pid: libc::pid_t,
+            operation: *const libc::c_char,
+            kind: libc::c_int,
+            ...
+        ) -> libc::c_int;
+    }
+    // SAFETY: a null operation asks only whether our own process is in a sandbox.
+    match unsafe { sandbox_check(libc::getpid(), std::ptr::null(), 0) } {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => bail!("cannot tell whether a sandbox confines this process"),
+    }
+}
+
+/// How the rehearsal ended, where no check failed.
+#[derive(Debug)]
+pub enum Outcome {
+    /// Every check ran and passed, in this launchd domain.
+    Passed(String),
+    /// Nothing ran: the sandbox withholds this launchd domain.
+    NotRun(String),
+}
+
+pub fn rolls() -> Result<Outcome> {
+    // SAFETY: neither call has a precondition.
+    let (uid, effective) = unsafe { (libc::getuid(), libc::geteuid()) };
+    ensure!(uid != 0 && uid == effective, "run as an ordinary login");
+    let domain = domain_of(uid);
+    let probe = Mac(Instant::now()).run(CTL, &["print", &domain], REQUEST);
+    if fixture::access(&domain, confined()?, probe)? == fixture::Access::Withheld {
+        return Ok(Outcome::NotRun(domain));
+    }
+    lifecycle(uid)?;
+    Ok(Outcome::Passed(domain))
+}
+
+fn lifecycle(uid: u32) -> Result<()> {
     let worker = std::env::current_exe()?;
     {
-        let service = Service::new(Path::new(SLEEP), false)?;
+        let service = Service::new(uid, Path::new(SLEEP), false)?;
         service.install(&worker, 2)?;
         service.call(Verb::Start(B))?;
         service.event(&service.pid(B)?.to_be_bytes())?;
@@ -220,7 +255,7 @@ pub fn rolls() -> Result<()> {
         service.finish()?;
     }
 
-    let service = Service::new(&worker, true)?;
+    let service = Service::new(uid, &worker, true)?;
     let old = service.pid(A)?;
     service.event(&old.to_be_bytes())?;
     service.install(Path::new("/usr/bin/false"), 2)?;

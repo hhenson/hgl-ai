@@ -754,12 +754,36 @@ fn rust_text(source: &str) -> (String, Vec<(usize, usize)>, Vec<Span>) {
     (text, lines, strings)
 }
 
+/// Whether `path` is `units/<unit>/integration.toml`.
+fn is_integration_manifest(path: &str) -> bool {
+    path.strip_prefix("units/")
+        .and_then(|rest| rest.strip_suffix("/integration.toml"))
+        .is_some_and(|unit| !unit.is_empty() && !unit.contains('/'))
+}
+
+/// The line of the top-level `repo = "hgl-ai"` of a TOML document. In any other spelling the
+/// assignment is no hit itself, and the first hit on its line would be one in a comment.
+fn top_level_repo_line(text: &str) -> Option<usize> {
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        repo: toml::Spanned<String>,
+    }
+    let start = toml::from_str::<Manifest>(text).ok()?.repo.span().start;
+    let line = text[..start].matches('\n').count();
+    re!(r#"^\s*repo\s*=\s*["'](?i:hgl-ai)["']"#)
+        .is_match(text.lines().nth(line)?)
+        .then_some(line + 1)
+}
+
 /// The findings of one file's text; a Rust file's test code is masked first.
 fn file_findings(path: &str, text: &str, protocol: &BTreeSet<String>) -> Vec<Hit> {
     if text.contains('\0') {
         return Vec::new();
     }
     let rust = path.ends_with(".rs");
+    let manifest_repo = is_integration_manifest(path)
+        .then(|| top_level_repo_line(text))
+        .flatten();
     let (text, lines, strings) = if rust {
         rust_text(text)
     } else {
@@ -772,12 +796,19 @@ fn file_findings(path: &str, text: &str, protocol: &BTreeSet<String>) -> Vec<Hit
         (text, lines, Vec::new())
     };
     let mut hits = findings(&text, protocol, &lines, &strings, !rust);
-    // The `repo` of a recipe.toml, an integration.toml and a tests.toml is this repository's name
-    // (file.builder.recipe.v1 requires it): in those two files alone.
-    if matches!(
-        path.rsplit('/').next(),
-        Some("recipe.toml" | "integration.toml" | "tests.toml")
-    ) {
+    // The `repo` of a recipe.toml and a tests.toml is this repository's name
+    // (file.builder.recipe.v1 requires it). So is the top-level `repo` of a unit's own
+    // integration.toml, and no other field there. It is the first hit on its line.
+    if let Some(line) = manifest_repo
+        && let Some(at) = hits.iter().position(|hit| {
+            hit.line == line
+                && hit.category == "repository"
+                && hit.literal.eq_ignore_ascii_case("hgl-ai")
+        })
+    {
+        hits.remove(at);
+    }
+    if matches!(path.rsplit('/').next(), Some("recipe.toml" | "tests.toml")) {
         hits.retain(|hit| {
             !(hit.category == "repository" && hit.literal.eq_ignore_ascii_case("hgl-ai"))
         });
@@ -1159,6 +1190,45 @@ const URL: &str = "nats://\
         );
         // A GraphQL alias of v2 is a seat here, as any role id is.
         assert!(has(&found_one("let seat = \"r1\";\n"), "r1"));
+    }
+
+    #[test]
+    fn only_the_top_level_repo_of_a_units_integration_manifest_is_exempt() {
+        let manifest = r#"repo = "hgl-ai" # repo = "hgl-ai"
+source_repo = "hgl-ai"
+wrapper = "hgl-ai"
+note = """
+repo = "hgl-ai"
+"""
+[child]
+repo = "hgl-ai"
+"#;
+        let at = |path: &str, lines: &[usize]| -> Vec<String> {
+            lines
+                .iter()
+                .map(|line| format!("{path}:{line} repository hgl-ai"))
+                .collect()
+        };
+        let unit = "units/demo/integration.toml";
+        assert_eq!(found(&[(unit, manifest)]), at(unit, &[1, 2, 3, 5, 8]));
+        assert!(found(&[(unit, "unit = \"demo\"\nrepo = \"hgl-ai\"\n")]).is_empty());
+        // An assignment that is no hit itself hands its exemption to no comment.
+        for text in [
+            "repo = \"other\" # source_repo = \"hgl-ai\"\n",
+            "\"repo\" = \"hgl-ai\" # source_repo = \"hgl-ai\"\n",
+            "repo = \"\"\"hgl-ai\"\"\" # wrapper = \"hgl-ai\"\n",
+        ] {
+            assert_eq!(found(&[(unit, text)]), at(unit, &[1]), "{text}");
+        }
+        let other = "repo = \"hgraph\" # wrapper = \"hgl-ai\"\n";
+        assert_eq!(found(&[(unit, other)]).len(), 2);
+        for path in ["kit/integration.toml", "units/demo/src/integration.toml"] {
+            assert_eq!(found(&[(path, "repo = \"hgl-ai\"\n")]), at(path, &[1]));
+        }
+        // A recipe.toml and a tests.toml keep what they had.
+        for path in ["units/demo/recipe.toml", "units/demo/tests.toml"] {
+            assert!(found(&[(path, manifest)]).is_empty(), "{path}");
+        }
     }
 
     /// hgl-ai#4348: in the release list alone, and a repository's name alone.

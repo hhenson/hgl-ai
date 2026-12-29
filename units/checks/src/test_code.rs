@@ -256,7 +256,8 @@ pub(crate) mod imports {
                 | "time::Instant" | "time::Sleep" | "time::Interval",
             )
             | ("reqwest", "blocking" | "Client" | "blocking::Client")
-            | ("ureq", "Agent") => Some(Namespace::Type),
+            | ("ureq", "Agent")
+            | ("async_nats", "ConnectOptions") => Some(Namespace::Type),
             ("tokio", "test") => Some(Namespace::Macro),
             (
                 "std",
@@ -435,6 +436,8 @@ pub(crate) mod imports {
                 let globs: &[&str] = match (first_namespace, first) {
                     (Namespace::Type, "Instant") => &["std::time", "tokio::time"],
                     (Namespace::Type, "Command") => &["std::process", "tokio::process"],
+                    (Namespace::Type, "ConnectOptions")
+                    | (Namespace::Value, "connect" | "connect_with_options") => &["async_nats"],
                     _ => &[],
                 };
                 for &glob in globs {

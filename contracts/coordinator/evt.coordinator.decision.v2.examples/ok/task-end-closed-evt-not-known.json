@@ -1,0 +1,22 @@
+{
+  "env": {
+    "id": "end-50-9d3e70b1c8a2f465-74599fa14f19f843",
+    "kind": "evt.coordinator.decision",
+    "v": 2,
+    "time": "20261220T120000Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    }
+  },
+  "body": {
+    "trigger": 50,
+    "candidates": [],
+    "state": "applied",
+    "to": null,
+    "rule": "task-end",
+    "action": "closed",
+    "reason": "Closed demo#12: the issue was closed with no landing."
+  }
+}
