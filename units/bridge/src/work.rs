@@ -496,6 +496,16 @@ impl Order<'_> {
 }
 
 impl Job {
+    fn set_flow(&mut self, rule: Option<&Value>) {
+        for value in [&mut self.request, &mut self.turn] {
+            let fields = value.as_object_mut().unwrap();
+            match rule {
+                Some(rule) => fields.insert("flow".into(), rule.clone()),
+                None => fields.remove("flow"),
+            };
+        }
+    }
+
     /// Tell the turn which asks are outstanding as it starts, by the seat's document
     /// `value`: its asks, less those `given_up`, with the one that the note answers.
     /// The stored handoff can still list a wait that is over.
@@ -618,7 +628,14 @@ pub(super) async fn begin(
         let Some(reply) = replies::admit(bus, (&doc.name, &doc.value), parent, msg).await? else {
             return Ok(Begun::Not);
         };
-        if job.ready && !replies::makes_ready(msg, reply.as_ref()) {
+        if replies::makes_ready(msg, reply.as_ref()) {
+            // Older waits without a snapshot also complete without a flow row.
+            let rule = reply
+                .as_ref()
+                .and_then(|found| found.ask.get("ready_flow"))
+                .filter(|rule| !rule.is_null());
+            job.set_flow(rule);
+        } else if job.ready {
             return Ok(Begun::Not);
         }
         found = reply;
@@ -1049,10 +1066,7 @@ pub(super) async fn first(
         tracing::warn!("the run alone of {} waits for its inputs", cfg.name);
         return Ok(None);
     };
-    if let Some(rule) = turn.get("flow") {
-        job.request["flow"] = rule.clone();
-        job.turn["flow"] = rule.clone();
-    }
+    job.set_flow(turn.get("flow"));
     let id = turn["id"].as_str().context("missing turn id")?.to_owned();
     let mut record = doc.lock().await;
     let host = bus.host()?;
@@ -2353,23 +2367,7 @@ mod tests {
 
     /// The bridge's bus, and the state unit that writes threads.
     fn bus() -> (Bus, Arc<dyn Hub>) {
-        let (bus, state, _) = bus_with_hub();
-        (bus, state)
-    }
-
-    fn bus_with_hub() -> (Bus, Arc<dyn Hub>, kit::hub::memory::MemoryHub) {
-        let contracts = std::path::PathBuf::from("../../contracts");
-        let p = kit::testing::player::Player::new(std::slice::from_ref(&contracts)).unwrap();
-        let state = p.connect(&p.identity("state"));
-        let bus = Bus {
-            hub: p.connect(&p.identity("bridge")),
-            contracts: Arc::new(Mutex::new(p.contracts)),
-            publications: Default::default(),
-            bound: Default::default(),
-            senders: Default::default(),
-            link: None,
-        };
-        (bus, state, p.hub)
+        Bus::test_with_state()
     }
 
     #[tokio::test(start_paused = true)]
@@ -2377,7 +2375,7 @@ mod tests {
         use tokio::io::AsyncWriteExt;
 
         for conflict in [false, true] {
-            let (bus, _, hub) = bus_with_hub();
+            let (bus, _, hub) = Bus::test_hub();
             let name = "worker.impl.demo.12";
             let seat = json!(seat::parts(name).unwrap());
             let host = bus.host().unwrap();

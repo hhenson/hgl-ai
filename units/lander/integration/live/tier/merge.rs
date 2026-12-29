@@ -1,5 +1,24 @@
 use super::*;
 
+async fn scoped_attempt(
+    r: &Rig,
+    journal: &mut Journal,
+    peers: &Peers,
+    scope: &[&str],
+) -> Result<()> {
+    let mut gate = peers.gate();
+    gate.scope = scope;
+    journal
+        .attempt(
+            &r.remote,
+            r.staged.clone(),
+            r.mark.clone(),
+            &gate,
+            async || Ok(peers.events.len() as u64),
+        )
+        .await
+}
+
 async fn leaf(ws: &GitWorkspace, file: &str, content: &str) -> Result<String> {
     let blob = ws
         .run_checked(
@@ -384,22 +403,11 @@ async fn dispatch_checks_each_original_against_the_main_it_reviewed() -> Result<
         m.body["receipt_checkout"]["main"] = json!(main);
     };
     reviewed(&mut peers.events[5], &base);
-    let dispatch = async |journal: &mut Journal, peers: &Peers| {
-        let mut gate = peers.gate();
-        gate.scope = &["units/"];
-        journal
-            .attempt(
-                &r.remote,
-                r.staged.clone(),
-                r.mark.clone(),
-                &gate,
-                async || Ok(peers.events.len() as u64),
-            )
-            .await
-    };
 
     // Dec 14 asks for current main even when the changes are disjoint.
-    let err = dispatch(&mut journal, &peers).await.unwrap_err();
+    let err = scoped_attempt(&r, &mut journal, &peers, &["units/"])
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("needs current"), "{err}");
     let revision = rules
         .doc_update("doc.rules.rules", serde_json::from_str(DEC19)?, revision)
@@ -418,7 +426,7 @@ async fn dispatch_checks_each_original_against_the_main_it_reviewed() -> Result<
     // Disjointness for one answer cannot establish it for the other.
     for (index, stage) in [(5, "first"), (9, "final")] {
         reviewed(&mut peers.events[index], &outside);
-        let err = dispatch(&mut journal, &peers)
+        let err = scoped_attempt(&r, &mut journal, &peers, &["units/"])
             .await
             .unwrap_err()
             .to_string();
@@ -437,7 +445,9 @@ async fn dispatch_checks_each_original_against_the_main_it_reviewed() -> Result<
             "tier3_paths=[]\nglobal_paths=['contracts/']",
         ),
     )?;
-    let err = dispatch(&mut journal, &peers).await.unwrap_err();
+    let err = scoped_attempt(&r, &mut journal, &peers, &["units/"])
+        .await
+        .unwrap_err();
     assert!(
         err.to_string().contains("main changed contracts/other.rs"),
         "{err}"
@@ -483,7 +493,7 @@ async fn dispatch_checks_each_original_against_the_main_it_reviewed() -> Result<
         peers.events.push(invalid);
     }
     fs::write(path, initial)?;
-    dispatch(&mut journal, &peers).await?;
+    scoped_attempt(&r, &mut journal, &peers, &["units/"]).await?;
     let id = journal.record().unwrap().landed_id();
     journal.finish(&r.remote).await?;
     let landed = h.fetch(&id).await?.unwrap();
@@ -515,20 +525,7 @@ async fn a_finding_reads_the_base_of_a_later_writer_family_delta_only_to_wait() 
     journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
     peers.events[2].body["files"] = json!(["units/base.rs"]);
     // The writer starts at the staged main, so nothing else proves `base`.
-    let dispatch = async |journal: &mut Journal, peers: &Peers| {
-        let mut gate = peers.gate();
-        gate.scope = &["units/"];
-        let through = peers.events.len() as u64;
-        journal
-            .attempt(
-                &r.remote,
-                r.staged.clone(),
-                r.mark.clone(),
-                &gate,
-                async || Ok(through),
-            )
-            .await
-    };
+
     let clean = peers.events[5].clone();
     let own = |seq, role: &str, review_base: &str| -> Result<Message> {
         let mut m = second_review(&clean, "own", 22, "clean")?;
@@ -546,7 +543,9 @@ async fn a_finding_reads_the_base_of_a_later_writer_family_delta_only_to_wait() 
 
     // Without a finding the base is not read, and the refusal does not call it wrong.
     peers.events[5] = own(6, "review", &base)?;
-    let err = dispatch(&mut journal, &peers).await.unwrap_err();
+    let err = scoped_attempt(&r, &mut journal, &peers, &["units/"])
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("review base not checked"), "{err}");
 
     peers.events[5] = clean.clone();
@@ -561,7 +560,9 @@ async fn a_finding_reads_the_base_of_a_later_writer_family_delta_only_to_wait() 
     ] {
         peers.events.truncate(10);
         peers.events.push(own(11, role, review_base)?);
-        let err = dispatch(&mut journal, &peers).await.unwrap_err();
+        let err = scoped_attempt(&r, &mut journal, &peers, &["units/"])
+            .await
+            .unwrap_err();
         // An ask that waits first states the review that it waits for (#3551).
         let why = if waits {
             "missing: a clean review of the current main after the findings at EVT 10"
@@ -573,6 +574,299 @@ async fn a_finding_reads_the_base_of_a_later_writer_family_delta_only_to_wait() 
         let ends = err.downcast_ref::<hgl_ai_lander::standing::Unmet>();
         assert_eq!(ends.is_none(), waits, "{role} {review_base}");
         assert!(journal.record().is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_merges_need_the_same_diff_at_every_push_and_a_new_gate() -> Result<()> {
+    fn insert_review(peers: &mut Peers, seq: u64, mut review: Message) {
+        review.place.seq = seq;
+        peers.events.insert(seq as usize - 1, review);
+        for event in &mut peers.events[seq as usize..] {
+            event.place.seq += 1;
+        }
+        let work = peers.work.values_mut().next().unwrap();
+        work.build += 1;
+        work.verdict += 1;
+        peers.asked.trail[2].1 += 1;
+        peers.asked.after += 1;
+        peers.asked.began += 1;
+    }
+
+    enum Case {
+        BothOnSource,
+        MiddleAnswers,
+        CurrentAnswers,
+        ChangedDiff,
+    }
+    use Case::*;
+    for case in [BothOnSource, MiddleAnswers, CurrentAnswers, ChangedDiff] {
+        let rename = matches!(case, ChangedDiff);
+        let middle = matches!(case, MiddleAnswers | CurrentAnswers);
+        let exact_final = matches!(case, CurrentAnswers);
+        let mut r = Rig::new().await?;
+        let old = sibling(&r, rename).await?;
+        let ws = &r.primary;
+        let base = ws.parents_of(&old.head).await?.remove(0);
+        let author = CommitIdentity {
+            name: "test".into(),
+            email: "test@example.invalid".into(),
+        };
+        let mut head = old.head.clone();
+        // The branch is based on M0, the reviewer saw M1 and the first
+        // push coalesced two landings into a merge of M2.
+        let mut main = ws
+            .commit_tree(
+                &ws.tree_of(&old.main).await?,
+                &[&old.main],
+                "coalesced main",
+                &author,
+                Time::UNIX_EPOCH,
+            )
+            .await?;
+        let mut pushed = Vec::new();
+        for step in 0..2 {
+            if step == 1 {
+                // A second landing, with no intervening writer turn.
+                main = ws
+                    .commit_tree(
+                        &ws.tree_of(&main).await?,
+                        &[&main],
+                        "next main",
+                        &author,
+                        Time::UNIX_EPOCH,
+                    )
+                    .await?;
+            }
+            let tree = ws.merge_tree(&head, &main).await?.unwrap();
+            head = ws
+                .commit_tree(&tree, &[&head, &main], "follow", &author, Time::UNIX_EPOCH)
+                .await?;
+            pushed.push(head.clone());
+        }
+        for (name, sha) in [(MAIN, &main), (SOURCE, &head), ("refs/pull/34/head", &head)] {
+            ws.run_checked(&["update-ref", name, sha], None, None)
+                .await?;
+        }
+        r.staged = r.remote.stage(34, &main, &head, Time::UNIX_EPOCH).await?;
+        let (hub, _) = MemoryHub::scripted();
+        let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
+        let mut policy: Value = serde_json::from_str(DEC14)?;
+        let stage = &mut policy["review"]["rule"][0]["path"][0]["stage"][0];
+        stage["main"] = json!("disjoint");
+        let rules = hub.connect("rules");
+        let revision = rules.doc_create("doc.rules.rules", policy.clone()).await?;
+        let h = Arc::new(hub.connect("lander"));
+        let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+        journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+
+        let mut gates = peers.events.split_off(6);
+        for i in [1, 2, 3, 5] {
+            peers.events[i].env.about.as_mut().unwrap().head = Some(old.head.clone());
+        }
+        peers.events[2].body["files"] = json!(["units/base.rs"]);
+        peers.events[4].body["start_head"] = json!(base);
+        peers.events[4].body["end_head"] = json!(old.head);
+        peers.events[5].body["head"] = json!(old.head);
+        peers.events[5].body["main"] = json!(old.main);
+        peers.events[5].body["receipt_checkout"]["main"] = json!(old.main);
+        let file = if rename {
+            "contracts/base.rs"
+        } else {
+            "units/base.rs"
+        };
+        for (i, sha) in pushed.iter().enumerate() {
+            let mut ready = Message::decode(
+                include_bytes!(
+                    "../../../../../contracts/roles/evt.roles.ready.v1.examples/ok/v3-no-authors.json"
+                ),
+                Place::new("EVT", 7),
+            ).unwrap();
+            ready.env.id = format!("ready-{i}");
+            ready.env.about = msg.env.about.clone();
+            let mut sync = peers.events[2].clone();
+            sync.env.id = format!("sync-{i}");
+            sync.body["kind"] = json!("pull-request-synchronized");
+            sync.body["push"] = json!(71 + i);
+            sync.body["files"] = json!([file]);
+            let mut read = peers.events[3].clone();
+            read.env.id = format!("read-{i}");
+            for mut event in [ready, sync, read] {
+                event.env.about.as_mut().unwrap().head = Some(sha.clone());
+                event.place.seq = peers.events.len() as u64 + 1;
+                peers.events.push(event);
+            }
+        }
+        for event in &mut gates {
+            event.place.seq += 6;
+        }
+        peers.events.extend(gates);
+        let work = peers.work.values_mut().next().unwrap();
+        work.build = 13;
+        work.verdict = 14;
+        let scope = &["units/", "contracts/"];
+        peers.asked.trail = vec![
+            (old.head.clone(), 4),
+            (pushed[0].clone(), 8),
+            (head.clone(), 11),
+        ];
+        peers.asked.after = 11;
+        peers.asked.began = 12;
+        // Even an identical diff needs explicit policy permission.
+        let err = scoped_attempt(&r, &mut journal, &peers, scope)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("first missing"), "{err}");
+        assert!(journal.record().is_none());
+        policy["review"]["rule"][0]["path"][0]["stage"][0]["carry"] = json!(["merge"]);
+        let revision = rules
+            .doc_update("doc.rules.rules", policy.clone(), revision)
+            .await?;
+        if rename {
+            let err = scoped_attempt(&r, &mut journal, &peers, scope)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("first missing"), "{err}");
+            assert!(journal.record().is_none());
+        } else {
+            // A receiver-only return either cuts off the original receipt
+            // or loses the path to this destination.
+            let trail = peers.asked.trail.clone();
+            for visits in [
+                vec![(old.head.clone(), 6), (head.clone(), 11)],
+                vec![(head.clone(), 11)],
+            ] {
+                peers.asked.trail = visits;
+                let err = scoped_attempt(&r, &mut journal, &peers, scope)
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("first missing"), "{err}");
+            }
+            peers.asked.trail = trail;
+            let mut revoked = peers.gate();
+            revoked.scope = &["units/", "contracts/"];
+            revoked.revoked = &|_, seq| seq == 6;
+            let err = journal
+                .attempt(
+                    &r.remote,
+                    r.staged.clone(),
+                    r.mark.clone(),
+                    &revoked,
+                    async || Ok(15),
+                )
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("first missing"), "{err}");
+            assert!(journal.record().is_none());
+            let tree = peers.events[12].body["tree"].take();
+            peers.events[12].body["tree"] = json!(ws.tree_of(&old.head).await?);
+            assert!(
+                scoped_attempt(&r, &mut journal, &peers, scope)
+                    .await
+                    .is_err()
+            );
+            assert!(journal.record().is_none());
+            peers.events[12].body["tree"] = tree;
+            if middle {
+                // B can supply the review for C, but a finding on A
+                // received while C waits still needs a later answer.
+                let mut clean = second_review(&peers.events[5], "middle", 25, "clean")?;
+                clean.env.about.as_mut().unwrap().head = Some(pushed[0].clone());
+                clean.body["head"] = json!(pushed[0]);
+                let base = ws.parents_of(&pushed[0]).await?[1].clone();
+                clean.body["main"] = json!(base);
+                clean.body["receipt_checkout"]["main"] = json!(base);
+                insert_review(&mut peers, 10, clean);
+            }
+            // A disputed source cannot contribute even if the finding
+            // only arrives after both pushes.
+            let mut delayed = second_review(&peers.events[5], "delayed", 23, "findings")?;
+            delayed.place.seq = peers.events.len() as u64 + 1;
+            peers.events.push(delayed);
+            let err = scoped_attempt(&r, &mut journal, &peers, scope)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("first missing"), "{err}");
+            assert!(journal.record().is_none());
+            if !exact_final {
+                let mut finding = peers.events.pop().unwrap();
+                if middle {
+                    // The same finding before B's clean review is answered.
+                    finding.place.seq = 6;
+                    peers.events[5] = finding;
+                }
+            }
+        }
+        if rename || exact_final {
+            // In the mixed case C's exact final review answers A's delayed
+            // finding after B supplied the first stage from a different seat.
+            let mut fresh = peers.events[5].clone();
+            fresh.env.id = "fresh".into();
+            fresh.place.seq = peers.events.len() as u64 + 1;
+            fresh.env.about = msg.env.about.clone();
+            fresh.body["head"] = json!(head);
+            fresh.body["main"] = json!(main);
+            fresh.body["receipt_checkout"] = json!({"main":main,"base":"main","request":21});
+            peers.events.push(fresh);
+        }
+        if matches!(case, BothOnSource) {
+            // The receiver saw the move before Forge reported it.
+            peers.asked.trail[1].1 = 6;
+            let finding = second_review(&peers.events[5], "finding", 22, "findings")?;
+            insert_review(&mut peers, 7, finding);
+            let err = scoped_attempt(&r, &mut journal, &peers, scope)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("first missing"), "{err}");
+            // On a visit long enough for a clean answer, the first stage
+            // may keep its earlier review only when its own rule allows it.
+            let answer = second_review(&peers.events[5], "answer", 24, "clean")?;
+            insert_review(&mut peers, 8, answer);
+            peers.asked.trail[1].1 = 10;
+        }
+        if matches!(case, BothOnSource | CurrentAnswers) {
+            let stages = &mut policy["review"]["rule"][0]["path"][0]["stage"];
+            let mut last = stages[0].clone();
+            last["id"] = json!("final");
+            last["after"] = json!(["first"]);
+            last["seat_not_in"] = json!(["contributors", "stage:first"]);
+            stages.as_array_mut().unwrap().push(last);
+            let revision = rules
+                .doc_update("doc.rules.rules", policy.clone(), revision)
+                .await?;
+            let err = scoped_attempt(&r, &mut journal, &peers, scope)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("missing"), "{err}");
+            policy["review"]["rule"][0]["path"][0]["stage"][0]["after_findings"] = json!(false);
+            rules
+                .doc_update("doc.rules.rules", policy, revision)
+                .await?;
+        }
+        scoped_attempt(&r, &mut journal, &peers, scope).await?;
+        let id = journal.record().unwrap().landed_id();
+        journal.finish(&r.remote).await?;
+        let landed = h.fetch(&id).await?.unwrap();
+        let receipt = &landed.body["review"]["stages"][0];
+        assert_eq!(receipt["carry"], if rename { "exact" } else { "merge" });
+        assert_eq!(
+            receipt["seq"],
+            if rename {
+                16
+            } else if middle {
+                10
+            } else {
+                6
+            }
+        );
+        if exact_final {
+            let last = &landed.body["review"]["stages"][1];
+            assert_eq!(last["seq"], 18);
+            assert_eq!(last["carry"], "exact");
+        } else if matches!(case, BothOnSource) {
+            assert_eq!(landed.body["review"]["stages"][1]["seq"], 8);
+        }
     }
     Ok(())
 }

@@ -110,6 +110,20 @@ struct PendingReady {
     task: Task,
     place: u64,
     numbered: bool,
+    seat: Option<String>,
+    legacy: Option<String>,
+}
+
+impl PendingReady {
+    fn from_event(task: Task, e: &Event) -> Self {
+        Self {
+            task,
+            place: e.msg.place.seq,
+            numbered: e.pr().is_some(),
+            seat: e.seat_parts().map(|parts| fleet::address(&parts)),
+            legacy: e.msg.env.seat.clone(),
+        }
+    }
 }
 
 struct Event<'a> {

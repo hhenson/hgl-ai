@@ -174,6 +174,8 @@ impl Request {
                     "landing-attempt.v1",
                     "landing-attempt.v2",
                     "landing-attempt.v4",
+                    "landing-attempt.v6",
+                    "landing-attempt.v7",
                 ];
                 known.iter().any(|id| crate::reader::accepts(id, s))
             })
@@ -534,6 +536,38 @@ mod tests {
             forge.mark.borrow_mut()["v"] = json!(4.0);
             assert!(step(&forge, &r).unwrap().mark.unwrap().lands);
             forge.mark.borrow_mut()["land"]["gate"][0]["verdict"] = Value::Null;
+            assert!(step(&forge, &r).unwrap_err().contains("states no attempt"));
+        }
+    }
+
+    #[test]
+    fn scoped_marks_are_landings() {
+        let (_dir, forge, r) = setup();
+        for text in [
+            include_str!("../../../../contracts/lander/landing-attempt.v6.examples/ok/rules.json"),
+            include_str!("../../../../contracts/lander/landing-attempt.v7.examples/ok/train.json"),
+            include_str!("../../../../contracts/lander/landing-attempt.v7.examples/ok/units.json"),
+            include_str!(
+                "../../../../contracts/lander/landing-attempt.v7.examples/ok/one-member.json"
+            ),
+            include_str!(
+                "../../../../contracts/lander/landing-attempt.v7.examples/ok/waive-gate.json"
+            ),
+        ] {
+            let attempt: Value = serde_json::from_str(text).unwrap();
+            forge.mark.replace(attempt.clone());
+            let mark = step(&forge, &r).unwrap().mark.unwrap();
+            assert_eq!(mark.at, sha('e'));
+            assert_eq!(mark.receiver, attempt["receiver"].as_str().unwrap());
+            assert!(mark.lands);
+
+            forge.mark.borrow_mut()["v"] = json!(8);
+            assert!(step(&forge, &r).unwrap_err().contains("states no attempt"));
+            forge.mark.replace(attempt);
+            forge.mark.borrow_mut()["land"]
+                .as_object_mut()
+                .unwrap()
+                .remove("repo");
             assert!(step(&forge, &r).unwrap_err().contains("states no attempt"));
         }
     }

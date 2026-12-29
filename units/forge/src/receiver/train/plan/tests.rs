@@ -26,7 +26,7 @@ pub(in crate::receiver::train) fn demo() -> Plans {
 
 use serde_json::json;
 
-const RELEASE: &str = r#"
+pub(in crate::receiver::train) const RELEASE: &str = r#"
 repo = "demo"
 unit = "repository"
 [release]

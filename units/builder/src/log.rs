@@ -324,7 +324,7 @@ fn read_status(dir: &std::fs::File) -> io::Result<Option<Summary>> {
     crate::pieces::read_status(&mut file)
 }
 
-fn open_dir(dir: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_dir(dir: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .read(true)
@@ -334,7 +334,7 @@ fn open_dir(dir: &Path) -> std::io::Result<std::fs::File> {
 
 // Resolve each component under a held directory descriptor; never follow a symlink,
 // even if a build replaces one while a request is being served.
-fn open_file(dir: &std::fs::File, path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_file(dir: &std::fs::File, path: &Path) -> std::io::Result<std::fs::File> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
@@ -379,9 +379,15 @@ pub fn artifact(
     use std::os::unix::fs::MetadataExt;
     anyhow::ensure!(
         s.status == crate::build::BuildStatus::Pass
-            && s.steps
+            && (s
+                .steps
                 .iter()
-                .any(|row| row.artifacts.iter().any(|a| a == step)),
+                .any(|row| row.artifacts.iter().any(|a| a == step))
+                || s.resources.iter().any(|row| match &row.result {
+                    crate::build::ResourceResult::Made { artifact, .. }
+                    | crate::build::ResourceResult::Taken { artifact, .. } => artifact == step,
+                    crate::build::ResourceResult::Missing => false,
+                })),
         "no such artifact"
     );
     let path = step
@@ -454,6 +460,52 @@ mod tests {
             "executor": "local", "status": "pass", "started_at": "now", "log_dir": "", "steps": []
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_resource_is_served_only_from_the_build_that_lists_it() {
+        use crate::build::{ResourceResult, ResourceRow};
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = summary();
+        s.id = "20261201-090000-abcdef".into();
+        let name = "artifacts/@resource/lib/plain.tar";
+        let path = dir
+            .path()
+            .join("artifacts")
+            .join(&s.id)
+            .join("@resource/lib");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("plain.tar"), b"abc").unwrap();
+        let get = |s: &Summary| artifact(dir.path(), s, name, None, false, false);
+        let mut row = ResourceRow {
+            name: "lib".into(),
+            mode: "plain".into(),
+            key: "a".repeat(64),
+            result: ResourceResult::Missing,
+        };
+        s.resources.push(row.clone());
+        assert!(get(&s).is_err());
+        for result in [
+            ResourceResult::Made {
+                artifact: name.into(),
+                digest: "b".repeat(64),
+            },
+            ResourceResult::Taken {
+                artifact: name.into(),
+                digest: "b".repeat(64),
+            },
+        ] {
+            row.result = result;
+            s.resources[0] = row.clone();
+            let json = serde_json::to_value(&s).unwrap();
+            assert_eq!(json["resources"][0]["artifact"], name);
+            assert_eq!(
+                get(&serde_json::from_value(json).unwrap()).unwrap()["data"],
+                "YWJj"
+            );
+        }
+        s.id = "20261201-090000-000000".into();
+        assert!(get(&s).is_err());
     }
 
     #[test]

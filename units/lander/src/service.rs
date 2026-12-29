@@ -45,9 +45,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{Mutex, MutexGuard, Notify, mpsc, watch};
 
+mod batch;
 mod cancel;
 mod merge;
 mod train;
+use batch::Batch;
 
 /// The two Git ends of a repository. The test tier plays the forge. On any
 /// forge a landing needs the receiver's answer (#2962).
@@ -158,6 +160,7 @@ struct Lane {
     stack: Stack,
     /// Per-look train state. Rebuild from the journal on every look.
     train: Option<train::Train>,
+    batch: Batch,
     merges: BTreeMap<String, train::Merges>,
     /// Conflicts that cannot be decided on this look's view of main.
     main_wait: BTreeMap<String, (String, String)>,
@@ -203,6 +206,7 @@ impl Lane {
             changes: BTreeMap::new(),
             stack: Stack::default(),
             train: None,
+            batch: Batch::Unavailable,
             merges: BTreeMap::new(),
             main_wait: BTreeMap::new(),
             train_recheck_at: None,
@@ -277,13 +281,14 @@ const UNFENCED: &str = "the forge holds no unused mark, so no attempt can start.
                         end, the way past it is the receiver's renew (units/forge/README.md)";
 /// Line 5 while `wide.at_once` is 0.
 const WIDE_HELD: &str = "no build yet: kit/ and contracts/ landings are held (wide.at_once is 0)";
-const BATCH_HELD: &str = "no build yet: new repository gates are held (figures.batch is 0)";
 
 #[derive(Default)]
 struct Judged {
+    batch: Option<Batch>,
     standing: Standing,
     /// EVT boundary of this member's gate, including the current visit.
     after: u64,
+    moved: Option<(Time, u64)>,
     main: Option<String>,
     /// The change was judged against `main`, and both are in the workspace.
     fetched: bool,
@@ -427,7 +432,10 @@ impl Judged {
 
     fn status(&self, ask: &LandAsk, place: (usize, usize)) -> Result<Value> {
         let main = self.main.as_deref();
-        let body = self.standing.status(ask, main, &self.targets, place);
+        let mut body = self.standing.status(ask, main, &self.targets, place);
+        if let Some(batch) = self.batch {
+            batch.show(&mut body);
+        }
         ensure!(
             schema::accepts("evt.lander.status.v1", &body),
             "invalid land status"
@@ -1637,6 +1645,7 @@ impl Lander {
             follow::end(self.hub.as_ref(), &lane.repo).await?;
             lane.served = true;
         }
+        lane.batch = Batch::read(self.hub.as_ref(), &lane.repo, s.figures.batch).await;
         let mut trouble = None;
         lane.stuck = None;
         lane.unread = false;
@@ -1694,7 +1703,7 @@ impl Lander {
                     let e = said.unwrap_or(e);
                     let is_over = |a: &mut (LandAsk, _)| Some(&a.0) == refusing.as_ref();
                     let over: Vec<_> = asks.extract_if(.., is_over).collect();
-                    let told = self.tell_all(&mut lane.told, &lane.words, &over, &e);
+                    let told = self.tell_all(&mut lane.told, &lane.words, lane.batch, &over, &e);
                     if let Err(untold) = told.await {
                         let why = redact(&untold.to_string());
                         tracing::warn!(repo = lane.repo, %why, "status not sent");
@@ -1708,7 +1717,8 @@ impl Lander {
                         if let Ok(now) = remotes.identity().await {
                             e = journal.stuck(&e, &now).into();
                         }
-                        let told = self.tell_all(&mut lane.told, &lane.words, &asks, &e);
+                        let told =
+                            self.tell_all(&mut lane.told, &lane.words, lane.batch, &asks, &e);
                         if let Err(untold) = told.await {
                             let why = redact(&untold.to_string());
                             tracing::warn!(repo = lane.repo, %why, "status not sent");
@@ -1812,9 +1822,10 @@ impl Lander {
         lane.asked.retain(|_, (request, _)| open(request));
         // As soon as a head is known: evidence counts only from here on.
         let selected = s.train_repositories.contains(&lane.repo);
+        let enabled = selected && lane.batch.allows_train(pinned_gate.is_some());
         let prioritize = match &lane.train {
             Some(train) => train.dispatches(),
-            None => selected && s.figures.batch > 0,
+            None => enabled,
         };
         let pinned_gate = pinned_gate.as_ref().filter(|_| prioritize);
         let pinned_pulls = pinned_gate.map(|gate| {
@@ -1832,7 +1843,7 @@ impl Lander {
             }
         };
         let mut conflicts = BTreeSet::new();
-        if (lane.train.is_some() || (selected && s.figures.batch > 0))
+        if (lane.train.is_some() || enabled)
             && trouble.is_none()
             && unrecorded.is_none()
             && file.is_ok()
@@ -1868,13 +1879,19 @@ impl Lander {
             unseen = Err(anyhow::anyhow!("the visit of #{pr} is not known: {why}"));
         }
         let live = lane.train.is_none() && (selected || lane.train_tip.is_some());
-        if live && (s.figures.batch == 0 || !selected) {
-            let mut slot = r.slot.lock().await;
-            let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
-            let finished = self.drain_train(journal, &lane.repo).await?;
-            drop(slot);
+        if live && !enabled {
+            let finished =
+                if selected && lane.batch == Batch::Unavailable && lane.train_tip.is_some() {
+                    // A failed read cannot revoke a saved gate or its reservation.
+                    trouble.get_or_insert_with(|| lane.batch.held().into());
+                    false
+                } else {
+                    let mut slot = r.slot.lock().await;
+                    let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
+                    self.drain_train(journal, &lane.repo).await?
+                };
             if selected {
-                self.hold_train(lane, &asks, BATCH_HELD).await?;
+                self.hold_train(lane, &asks, lane.batch.held()).await?;
             }
             return Ok(self.finish_round(lane, finished, more, trouble, unseen, behind, unrecorded));
         }
@@ -1925,7 +1942,7 @@ impl Lander {
             // Set the deletion fence before a train can reuse a staged ref.
             self.bases(lane, &r, 1).await?;
             if live {
-                lane.train = Some(train::Train::live());
+                lane.train = Some(train::Train::live(lane.batch));
             }
             let formation = pinned_gate.map_or(train::Formation::All, train::Formation::Pinned);
             let form = self.form_train(lane, &r, &s, &asks, &refused_visits, formation);
@@ -2268,31 +2285,55 @@ impl Lander {
                 head: &ask.head,
                 main,
             };
-            let (view, made) = {
+            let (mut view, made) = {
                 let mut history = self.history.lock().await;
                 history.configure(&s.figures);
                 let view = history.view_past(target, Default::default(), None).await?;
                 (view, history.made())
             };
+            let seen = self.visits(&mut lane.visits, &lane.repo).await?;
+            let moved = seen.move_bound(ask.pr, made);
+            let visit = seen.timed_visit(ask.pr, made).map(str::to_owned);
+            let observed = seen.after(ask.pr, made).unwrap_or(0);
+            if moved.is_some() {
+                view.restore_visit_times(self.hub.as_ref(), made).await?;
+            }
             let Ok(originals) = complete_originals(&view.events, &view.passed) else {
                 continue;
             };
             let Ok(tier) = crate::tier::from_originals(target, &originals) else {
                 continue;
             };
-            let seen = self.visits(&mut lane.visits, &lane.repo).await?;
-            let visit_after = tier.after.max(seen.after(ask.pr, made).unwrap_or(0));
+            let cutoff =
+                crate::evidence::VisitCutoff::for_visit(tier.after, observed, false, moved);
+            let visit_after = cutoff.request_after(&originals);
             let mut started = false;
             let hub = self.hub.as_ref();
             let recorded_ids = self.recorded_for_ask(lane, ask).await?;
             let known = (originals.as_slice(), &recorded_ids);
             let life = lane.lives.get(&ask.request).copied();
-            let visit = (visit_after, life);
+            let key = plan::request_visit(visit_after, visit.as_deref());
             for (unit, platform) in &targets {
                 let pair = (unit.as_str(), platform.as_str());
-                if plan::started_on(hub, known, ask, main, pair, visit_after, life).await?
-                    || plan::begun_in_another_life(hub, &recorded_ids, ask, main, pair, visit)
-                        .await?
+                if plan::started_on(
+                    hub,
+                    known,
+                    ask,
+                    main,
+                    pair,
+                    (visit_after, cutoff.timed_bound(), visit.as_deref()),
+                    life,
+                )
+                .await?
+                    || plan::begun_in_another_life(
+                        hub,
+                        &recorded_ids,
+                        ask,
+                        main,
+                        pair,
+                        (&key, life),
+                    )
+                    .await?
                 {
                     started = true;
                     break;
@@ -2589,7 +2630,10 @@ impl Lander {
                 )
                 .await?;
         }
-        let after = match known.note(about.0, &source.visit, told).await {
+        let after = match known
+            .note_head(about.0, &source.visit, told, &source.head, source.moved)
+            .await
+        {
             Ok(after) => after,
             Err(e) => {
                 *seen = None;
@@ -2597,13 +2641,16 @@ impl Lander {
             }
         };
         let began = known.began(about.0).context("missing visit")?;
+        let moved = known.move_bound(about.0, known.evt().await?.created);
         let asked = Asked {
             receiver: answer.receiver,
+            trail: known.trail(about.0).to_vec(),
             visit: source.visit,
             facts: source.facts,
             issues: about.1.to_vec(),
             after,
             began,
+            moved,
         };
         Ok((source.head, asked))
     }
@@ -2640,9 +2687,11 @@ impl Lander {
             Ok((head, _)) => Err(format!("the source branch is at {head}")),
             Err(e) => Err(format!("{e:#}")),
         };
-        let (view, task) = self.read_change(lane, s, ask, issues).await?;
+        let timed = asked.as_ref().is_ok_and(|a| a.moved.is_some());
+        let (view, task) = self.read_change(lane, s, ask, issues, timed).await?;
         let said = asked.as_ref().map_err(String::as_str);
-        let judged = self.judge(lane, s, ask, said, &view, task).await?;
+        let mut judged = self.judge(lane, s, ask, said, &view, task).await?;
+        judged.batch = Some(lane.batch);
         Ok((asked, view, judged))
     }
 
@@ -2652,6 +2701,7 @@ impl Lander {
         s: &Settings,
         ask: &LandAsk,
         issues: risk::Issues,
+        timed: bool,
     ) -> Result<(View, Option<u64>)> {
         let target = Target {
             repo: &ask.repo,
@@ -2668,12 +2718,19 @@ impl Lander {
             }
             None => None,
         };
-        let (view, task) = {
+        let (mut view, task, made) = {
             let mut history = self.history.lock().await;
             history.configure(&s.figures);
             let view = history.view_past(target, issues, turns.as_ref()).await?;
-            (view, history.task_of(&ask.repo, ask.pr).await?)
+            (
+                view,
+                history.task_of(&ask.repo, ask.pr).await?,
+                history.made(),
+            )
         };
+        if timed {
+            view.restore_visit_times(self.hub.as_ref(), made).await?;
+        }
         let read = lane.mains.read(self.hub.as_ref(), &lane.repo, &self.mended);
         Box::pin(read).await?;
         lane.unread |= !lane.mains.whole();
@@ -2770,6 +2827,7 @@ impl Lander {
         let (asked, mut view, mut judged) = self.look(lane, s, ask).await?;
         if let Some(why) = self.unsure(lane, ask, &judged).await? {
             judged = Judged {
+                batch: judged.batch,
                 main: judged.main.take(),
                 ..Default::default()
             };
@@ -2794,9 +2852,9 @@ impl Lander {
         if fresh_repository
             && judged.standing.end().is_none()
             && judged.gating
-            && self.settings.current().figures.batch == 0
+            && lane.batch.limit() == 0
         {
-            judged.standing.replace(5, on(5, BATCH_HELD));
+            judged.standing.replace(5, on(5, lane.batch.held()));
             judged.unplanned();
             judged.stands = false;
         }
@@ -3038,11 +3096,15 @@ impl Lander {
         &self,
         told: &mut BTreeMap<String, Value>,
         words: &BTreeMap<String, String>,
+        batch: Batch,
         asks: &[(LandAsk, (usize, usize))],
         why: &anyhow::Error,
     ) -> Result<()> {
         for (ask, place) in asks {
-            let mut judged = Judged::default();
+            let mut judged = Judged {
+                batch: Some(batch),
+                ..Judged::default()
+            };
             judged.standing.gone = true;
             judged.standing.word = words.get(&ask.request).cloned();
             let body = judged.unproven(ask, *place, &format!("{why:#}"))?;
@@ -3539,7 +3601,8 @@ impl Lander {
         let originals =
             complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
         let after = crate::tier::from_originals(target, &originals)?.after;
-        let after = after.max(asked.map_or(0, |a| a.after));
+        let cutoff = Asked::cutoff(asked.ok(), after);
+        let after = cutoff.request_after(&originals);
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
         // Area plans are trusted only on published main, never on a
         // preceding member's unlanded change of the builder.
@@ -3565,6 +3628,7 @@ impl Lander {
                 required(&target.unit, recipe)?;
             }
             j.after = after;
+            j.moved = cutoff.timed_bound();
             j.stands = true;
             return Ok(());
         }
@@ -3588,6 +3652,11 @@ impl Lander {
                 change: change.as_ref(),
                 originals: &originals,
                 after,
+                visit: asked
+                    .ok()
+                    .filter(|a| a.moved.is_some())
+                    .map(|a| a.visit.as_str()),
+                moved: cutoff.timed_bound(),
                 asked: &lane.asked,
                 past: Some(past),
                 recorded: Some(&recorded_ids),
@@ -3779,12 +3848,16 @@ impl Lander {
     }
 
     /// `batch = 0` holds fresh gates while allowing work of begun gates to finish.
-    fn filter_paused_batches(&self, open: &mut Vec<Asking>) -> bool {
+    async fn filter_paused_batches(&self, repo: &str, open: &mut Vec<Asking>) -> bool {
         let s = self.settings.current();
+        let held = open.iter().any(|a| a.fresh_repository)
+            && Batch::read(self.hub.as_ref(), repo, s.figures.batch)
+                .await
+                .limit()
+                == 0;
         let before = open.len();
         open.retain(|asking| {
-            !s.train_repositories.contains(&asking.ask.repo)
-                && (!asking.fresh_repository || s.figures.batch != 0)
+            !s.train_repositories.contains(&asking.ask.repo) && (!asking.fresh_repository || !held)
         });
         before != open.len()
     }
@@ -3805,7 +3878,7 @@ impl Lander {
     ) -> Result<bool> {
         let mut unkept = self.keep_bases(lane, &mut open).await;
         let mut dropped = self.filter_fresh_wide(lane, &mut open, wide_begun);
-        dropped |= self.filter_paused_batches(&mut open);
+        dropped |= self.filter_paused_batches(&lane.repo, &mut open).await;
         if open.is_empty() {
             return unkept.map_or(Ok(dropped), Err);
         }
@@ -3836,7 +3909,7 @@ impl Lander {
             }
             // The fresh asks have no journal rows yet, so dropping them takes no further write.
             dropped |= self.filter_fresh_wide(lane, &mut batch, wide_begun);
-            dropped |= self.filter_paused_batches(&mut batch);
+            dropped |= self.filter_paused_batches(&lane.repo, &mut batch).await;
             if batch.is_empty() {
                 continue;
             }
@@ -4541,6 +4614,7 @@ impl Unit for Front {
         let tail = lander.tail.load(Ordering::Relaxed);
         checks.push(caught_up(lander.hub.as_ref(), history, tail).await);
         let figures = lander.settings.current().figures;
+        checks.push(Batch::health(lander.hub.as_ref(), figures.batch).await);
         let (first, most) = (figures.attempts_counted, figures.attempts_hub_percent);
         let counted = lander.counted.lock().expect("attempts").clone();
         let lines: Vec<_> = counted

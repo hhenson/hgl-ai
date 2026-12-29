@@ -184,7 +184,7 @@ async fn forget(env: &Env, j: &Job, stop: &Stop) -> Result<()> {
 
 /// The host's shared clone of `repo`, which tree makes and keeps: `clones/<repo>` under the
 /// `work_root` of `[tree]`.
-fn shared_clone(env: &Env, repo: &str) -> Result<PathBuf> {
+pub(crate) fn shared_clone(env: &Env, repo: &str) -> Result<PathBuf> {
     let table = host_table(env, "tree").map_err(anyhow::Error::msg)?;
     let root = table
         .get("work_root")

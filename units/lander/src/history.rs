@@ -594,7 +594,11 @@ pub struct History {
 }
 
 fn row(m: &Message) -> Value {
-    json!({"seq": m.place.seq, "message": m.to_json()})
+    let mut row = json!({"seq": m.place.seq, "message": m.to_json()});
+    if let Some(at) = m.accepted_at() {
+        row["accepted_at"] = json!(at);
+    }
+    row
 }
 
 fn place(row: &Value) -> Result<u64> {
@@ -604,8 +608,11 @@ fn place(row: &Value) -> Result<u64> {
 fn fact(row: &Value) -> Result<Message> {
     let seq = place(row)?;
     let bytes = serde_json::to_vec(&row["message"])?;
-    Message::decode(&bytes, Place::new(hub::EVENTS, seq))
-        .map_err(|_| anyhow::anyhow!("invalid evidence at EVT {seq}"))
+    let mut place = Place::new(hub::EVENTS, seq);
+    if let Some(at) = row.get("accepted_at") {
+        place = place.with_accepted_at(serde_json::from_value(at.clone())?);
+    }
+    Message::decode(&bytes, place).map_err(|_| anyhow::anyhow!("invalid evidence at EVT {seq}"))
 }
 
 /// A page of the copy of the EVT made at `made`. A repair tells by that time whose places
@@ -1154,6 +1161,26 @@ pub struct View {
     pub through: u64,
     /// Why something that is lost can be about the change: nothing lands then.
     pub unproved: Option<String>,
+}
+
+impl View {
+    /// Old evidence pages omit storage times. Recover them from the original
+    /// EVT record where it is still retained, and verify its stream and body.
+    pub(crate) async fn restore_visit_times(&mut self, hub: &dyn Hub, made: Time) -> Result<()> {
+        let missing = |m: &Message| m.accepted_at().is_none() && crate::evidence::visit_evidence(m);
+        if !self.events.iter().any(missing) {
+            return Ok(());
+        }
+        same_evt(hub, made).await?;
+        for m in self.events.iter_mut().filter(|m| missing(m)) {
+            if let Some(live) = hub.read_at(&m.place).await?
+                && live == *m
+            {
+                m.place = live.place;
+            }
+        }
+        same_evt(hub, made).await
+    }
 }
 
 fn names_one(m: &Message, issues: &Issues) -> bool {

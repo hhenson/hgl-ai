@@ -738,6 +738,7 @@ mod train {
     mod live;
     mod red;
     mod replay;
+    mod solo;
     mod trial;
     mod units;
 
@@ -804,7 +805,7 @@ mod train {
             assert_eq!(row(&status, 5), ("missing", "waiting for the train gate"));
             let tip = &members.last().unwrap().merge;
             let line = format!(
-                "train member {} of {} on {}, tip {tip}, refused attempts: 0",
+                "train member {} of {} on {}, tip {tip}",
                 i + 1,
                 members.len(),
                 m.main
@@ -844,6 +845,16 @@ mod train {
     ) -> Result<(Run, Vec<Draft>)> {
         let paths = std::iter::once(files[0]).chain(shared).collect::<Vec<_>>();
         let rig = super::super::repository::change_with(tests, "", None, &paths).await?;
+        repository_rig(rig, files, first, work, shared).await
+    }
+
+    async fn repository_rig(
+        rig: Rig,
+        files: &[&str],
+        first: usize,
+        work: Work,
+        shared: Option<&str>,
+    ) -> Result<(Run, Vec<Draft>)> {
         let set = set_up(rig, work, 6).await?;
         let rows = "tiers.2.review_receipt=false\n[github.gate.demo.units.repository]\nverdicts=['linux-x86_64','macos-arm64']\n";
         Fleet::rows(set.0.dir.path(), rows)?;
@@ -948,7 +959,7 @@ mod train {
     }
 
     async fn answer_at(run: &Run, tip: &Staged, work: Work, jobs: usize) -> Result<Vec<Message>> {
-        let requests: Vec<_> = stated(&run.hub, GATE)
+        let requests: Vec<_> = trial::requests(run)
             .into_iter()
             .filter(|m| m.body["head"] == tip.merge)
             .collect();
@@ -3319,16 +3330,32 @@ mod train {
     async fn a_drop_during_judgement_invalidates_the_whole_preview() -> Result<()> {
         let run = asked(Work::Pass, THREE, 6).await?;
         caught_up(&run).await?;
-        let judging = run.hub.gate("get:doc.rules.rules");
-        let drop = async {
-            judging.reached().await;
+        let questions = run.fleet.rig.primary.path().join("hooks/questions");
+        std::fs::write(&questions, "")?;
+        {
+            let mut round = std::pin::pin!(run.lander.preview_train("demo"));
+            let judging = super::super::queue_renew::held_at(
+                &run.hub,
+                round.as_mut(),
+                "get:doc.rules.rules",
+                |_| {
+                    std::fs::read_to_string(&questions)
+                        .unwrap()
+                        .lines()
+                        .any(|pr| pr == "34")
+                },
+            )
+            .await;
             stack::leaves(&run, 34).await?;
             judging.open();
-            Ok::<_, anyhow::Error>(())
-        };
-        let (dropped, result) = tokio::join!(drop, run.lander.preview_train("demo"));
-        dropped?;
-        assert!(result.unwrap_err().to_string().contains("queue changed"));
+            assert!(
+                round
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("queue changed")
+            );
+        }
         assert!(stated(&run.hub, STATUS).is_empty());
         preview(&run, &[35, 36]).await?;
         run.running.stop().await?;

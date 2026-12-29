@@ -1,5 +1,5 @@
 //! Select trains through the normal service loop and live host settings.
-use super::super::super::queue_renew::held_at;
+use super::super::super::queue_renew::{held_at, owed::tail_barrier};
 use super::*;
 use std::pin::pin;
 
@@ -39,6 +39,16 @@ async fn recheck_after_landing(expires: bool) -> Result<()> {
     idle(&run).await;
     let tip = saved_tip(&run).await?;
     assert_eq!(tip.pr, 35);
+    let public = run
+        .fleet
+        .hub("lander")
+        .doc_get("doc.lander.queue.demo")
+        .await?
+        .unwrap();
+    let asks = hgl_ai_lander::queue::read_document("demo", &public.value)?;
+    let active: Vec<_> = asks.iter().filter(|a| a.under_way).map(|a| a.pr).collect();
+    assert_eq!(active, [34, 35]);
+    assert!(asks.iter().filter(|a| a.under_way).all(|a| a.revision > 1));
 
     let ws = &run.fleet.rig.primary;
     let first = "refs/pull/36/head";
@@ -145,7 +155,11 @@ async fn an_ask_appended_during_judgement_does_not_delay_a_passed_train() -> Res
     let questions = run.fleet.rig.primary.path().join("hooks/questions");
     let before = std::fs::read_to_string(&questions)?.len();
     let mut round = pin!(run.lander.exercise_train("demo"));
-    let judging = held_at(&run.hub, round.as_mut(), "get:doc.rules.rules", |_| true).await;
+    let judging = held_at(&run.hub, round.as_mut(), "get:doc.rules.rules", |_| {
+        let asked = std::fs::read_to_string(&questions).unwrap();
+        asked[before..].lines().any(|pr| pr == "34")
+    })
+    .await;
     let reply = run.fleet.ask("coordinator", joining).await;
     judging.open();
     assert_eq!(reply?.state, Said::Accepted);
@@ -200,10 +214,248 @@ async fn a_verdict_during_later_judgement_lands_in_the_next_round() -> Result<()
     Ok(())
 }
 
+async fn batch_rules(run: &Run, rows: Value) -> Result<()> {
+    let rules = run.fleet.hub("rules");
+    let key = "doc.rules.rules";
+    let mut doc = rules.doc_get(key).await?.unwrap();
+    doc.value["lander"] = json!({"batch": rows});
+    rules.doc_update(key, doc.value, doc.revision).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_withdrawal_reforms_an_oversized_train_under_the_new_limit() -> Result<()> {
+    let (run, _) = repository(&["src/a", "src/b", "src/c"], 3).await?;
+    enable(&run, 0, 4)?;
+    batch_rules(&run, json!({"demo":3})).await?;
+    idle(&run).await;
+    let tip = saved_tip(&run).await?;
+    assert_eq!(tip.pr, 36);
+    assert_eq!(gates(&run.hub).len(), 2);
+
+    batch_rules(&run, json!({"demo":1})).await?;
+    stack::leaves(&run, 36).await?;
+    pass_tip(&run, &tip).await?;
+    idle(&run).await;
+    assert_eq!(saved_tip(&run).await?.pr, 34);
+    assert_eq!(gates(&run.hub).len(), 4);
+    assert!(landings(&run.hub).is_empty());
+    assert!(run.hub.writes().iter().filter(|w| w.name == KEY).all(|w| {
+        w.value["train_gate"]["members"]
+            .as_array()
+            .is_none_or(|m| m.len() != 2)
+    }));
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_withdrawal_during_a_pause_drains_the_gate_without_replacing_it() -> Result<()> {
+    let (run, _) = repository(&["src/a", "src/b"], 2).await?;
+    enable(&run, 2, 1)?;
+    idle(&run).await;
+    let jobs = stated(&run.hub, GATE);
+    assert_eq!(jobs.len(), 2);
+    batch_rules(&run, json!({"demo":0})).await?;
+    stack::leaves(&run, 35).await?;
+    idle(&run).await;
+    let lander = run.fleet.hub("lander");
+    for job in &jobs {
+        let id = job.body["id"].as_str().unwrap();
+        assert!(
+            lander
+                .doc_get(&format!("doc.lander.cancel.{id}"))
+                .await?
+                .is_some()
+        );
+        ends(&run, job).await?;
+    }
+    idle(&run).await;
+    assert!(saved_gate(&run).await?.is_null());
+    assert_eq!(lander.doc_get(ROSTER).await?.unwrap().value, json!([]));
+    assert_eq!(gates(&run.hub).len(), 2);
+    assert_eq!(run.fleet.asks().await?[0]["pr"], 34);
+    assert!(landings(&run.hub).is_empty());
+
+    batch_rules(&run, json!({"demo":1})).await?;
+    idle(&run).await;
+    assert_eq!(saved_tip(&run).await?.pr, 34);
+    assert_eq!(gates(&run.hub).len(), 4);
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pause_during_isolation_holds_a_restart_with_stale_evidence() -> Result<()> {
+    pause_during_isolation(true).await
+}
+
+#[tokio::test]
+async fn a_pause_during_isolation_holds_a_new_probe() -> Result<()> {
+    pause_during_isolation(false).await
+}
+
+async fn pause_during_isolation(stale: bool) -> Result<()> {
+    let (mut run, _) = repository(&["src/a", "src/b"], 2).await?;
+    let arm = tail_barrier(&mut run.fleet);
+    let run = run.restarted().await?;
+    enable(&run, 2, 1)?;
+    idle(&run).await;
+    let original = saved_gate(&run).await?;
+    let tip = saved_tip(&run).await?;
+    let jobs = answer_tip(&run, &tip, Work::BuildFails).await?;
+    {
+        let mut round = pin!(idle(&run));
+        let drain = held_at(
+            &run.hub,
+            round.as_mut(),
+            "newest:doc.builder.build.",
+            |_| true,
+        )
+        .await;
+        if stale {
+            let builder = run.fleet.hub("builder");
+            for job in &jobs {
+                let key = build_of(job);
+                let doc = builder.doc_get(&key).await?.unwrap();
+                builder.doc_update(&key, doc.value, doc.revision).await?;
+            }
+            batch_rules(&run, json!({"demo":0})).await?;
+            drain.open();
+        } else {
+            let reading = arm();
+            drain.open();
+            let resume = tokio::select! {
+                () = round.as_mut() => panic!("isolation ended before reading the event tail"),
+                resume = reading => resume?,
+            };
+            batch_rules(&run, json!({"demo":0})).await?;
+            resume.notify_one();
+        }
+        round.await;
+    }
+    assert_eq!(saved_gate(&run).await?, original);
+    assert_eq!(gates(&run.hub).len(), 2);
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    assert!(
+        row(&told(&run.hub, 34).pop().unwrap(), 5)
+            .1
+            .contains("lander.batch is 0")
+    );
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pause_preserves_the_gate_when_its_platforms_change() -> Result<()> {
+    let (run, _) = repository(&["src/a"], 1).await?;
+    enable(&run, 2, 1)?;
+    idle(&run).await;
+    let original = saved_gate(&run).await?;
+    let jobs = stated(&run.hub, GATE);
+    assert_eq!(jobs.len(), 2);
+    batch_rules(&run, json!({"demo":0})).await?;
+    let rows = "tiers.2.review_receipt=false\n[github.gate.demo.units.repository]\nverdicts=['linux-x86_64']\n";
+    Fleet::rows(run.fleet.dir.path(), rows)?;
+    for job in &jobs {
+        ends(&run, job).await?;
+    }
+    idle(&run).await;
+    assert_eq!(saved_gate(&run).await?, original);
+    assert_eq!(gates(&run.hub).len(), 2);
+    let status = told(&run.hub, 34).pop().unwrap();
+    assert!(row(&status, 5).1.contains("lander.batch is 0"));
+
+    batch_rules(&run, json!({"demo":1})).await?;
+    idle(&run).await;
+    assert_eq!(
+        saved_gate(&run).await?["platforms"],
+        json!(["linux-x86_64"])
+    );
+    assert_eq!(gates(&run.hub).len(), 3);
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unreadable_rules_after_reservation_free_the_place_before_retry() -> Result<()> {
+    let (run, _) = repository(&["src/a"], 1).await?;
+    enable(&run, 2, 1)?;
+    let lander = run.fleet.hub("lander");
+    lander.doc_create(ROSTER, json!([])).await?;
+    {
+        let mut round = pin!(idle(&run));
+        let reserved = held_at(&run.hub, round.as_mut(), &format!("wrote:{ROSTER}"), |_| {
+            true
+        })
+        .await;
+        assert_eq!(
+            lander.doc_get(ROSTER).await?.unwrap().value,
+            json!(["demo"])
+        );
+        batch_rules(&run, json!({"demo":65})).await?;
+        reserved.open();
+        round.await;
+    }
+    assert_eq!(lander.doc_get(ROSTER).await?.unwrap().value, json!([]));
+    assert!(saved_gate(&run).await?.is_null());
+    assert!(gates(&run.hub).is_empty());
+
+    idle(&run).await;
+    assert_eq!(lander.doc_get(ROSTER).await?.unwrap().value, json!([]));
+    assert!(gates(&run.hub).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unreadable_rules_preserve_the_saved_gate_until_the_next_look() -> Result<()> {
+    let (run, _) = repository(&["src/a", "src/b"], 2).await?;
+    enable(&run, 2, 4)?;
+    idle(&run).await;
+    let gate = saved_gate(&run).await?;
+    let tip = saved_tip(&run).await?;
+    batch_rules(&run, json!({"demo":65})).await?;
+    pass_tip(&run, &tip).await?;
+    idle(&run).await;
+    assert_eq!(saved_gate(&run).await?, gate);
+    let lander = run.fleet.hub("lander");
+    assert_eq!(
+        lander.doc_get(ROSTER).await?.unwrap().value,
+        json!(["demo"])
+    );
+    assert!(landings(&run.hub).is_empty());
+    assert!(
+        told(&run.hub, 34).last().unwrap().body["summary"]
+            .as_str()
+            .unwrap()
+            .contains("lander.batch unavailable")
+    );
+
+    batch_rules(&run, json!({"demo":0})).await?;
+    idle(&run).await;
+    assert_eq!(landings(&run.hub), [34, 35]);
+    assert_eq!(gates(&run.hub).len(), 2);
+    run.running.stop().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn normal_loop_limits_the_batch_and_waits_for_a_place() -> Result<()> {
     let work = Work::Planned(TESTS, &[("unit", false)]);
     let (run, _) = repository_play(TESTS, &["src/a", "src/b", "src/c"], 3, work).await?;
+    batch_rules(&run, json!({"other": 1})).await?;
+    enable(&run, 0, 4)?;
+    idle(&run).await;
+    assert!(gates(&run.hub).is_empty());
+    let status = told(&run.hub, 34).pop().unwrap();
+    assert!(
+        status.body["summary"]
+            .as_str()
+            .unwrap()
+            .contains("figures.batch 0 (host)")
+    );
+
     enable(&run, 2, 0)?;
     run.until(|h| {
         told(h, 36)

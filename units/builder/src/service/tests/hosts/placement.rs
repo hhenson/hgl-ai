@@ -53,16 +53,39 @@ fn linux_recipe(site: &Site) {
     fs::write(dir.join("demo"), format!("{RECIPE}platforms=['linux']\n")).unwrap();
 }
 
+async fn pass_to_linux(mac: &Site, linux: &Site, ask: &Message) -> Message {
+    let chosen = mac.worker.route(mac.h.as_ref(), ask).await.unwrap();
+    assert_eq!(chosen.as_deref(), Some(LINUX));
+    let mut deliveries = linux.h.addressed_requests("builder").await.unwrap();
+    mac.h.pass(ask, LINUX).await.unwrap();
+    deliveries
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .message
+        .clone()
+        .unwrap()
+}
+
 #[tokio::test(start_paused = true)]
 async fn only_a_recorded_pass_overrides_affinity_without_a_local_recipe() {
+    for with_reply in [true, false] {
+        check_passed_iterate(with_reply).await;
+    }
+}
+
+async fn check_passed_iterate(with_reply: bool) {
     let (memory, _) = fleet();
     let linux = Site::new(&memory, LINUX).await;
     let mac = Site::new(&memory, MAC).await;
     linux_recipe(&mac);
     let mut ask = mac_iterate();
-    let chosen = mac.worker.route(mac.h.as_ref(), &ask).await.unwrap();
-    assert_eq!(chosen.as_deref(), Some(LINUX));
-    ask.env.host = chosen;
+    if !with_reply {
+        ask.env.reply = None;
+    }
+    let passed = pass_to_linux(&mac, &linux, &ask).await;
+    ask.env.host = Some(LINUX.into());
     let h = linux.h.as_ref();
     let route = format!("doc.builder.request-host.{}.{}", ask.env.kind, ask.env.id);
     let asked = json!({"request":ask.to_json()});
@@ -75,13 +98,29 @@ async fn only_a_recorded_pass_overrides_affinity_without_a_local_recipe() {
             owner::replace(h, &route, record).await.unwrap();
         }
         let mut row = linux.worker.initial(h, FIRST, asked.clone());
-        assert!(linux.worker.admit_request(h, &ask, &mut row).await.is_err());
+        assert!(
+            linux
+                .worker
+                .admit_request(h, &passed, &mut row)
+                .await
+                .is_err()
+        );
     }
     owner::replace(h, &route, json!({"host":LINUX,"passed":true}))
         .await
         .unwrap();
     let mut row = linux.worker.initial(h, FIRST, asked.clone());
-    linux.worker.admit_request(h, &ask, &mut row).await.unwrap();
+    let error = linux
+        .worker
+        .admit_request(h, &ask, &mut row)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("no longer eligible"), "{error}");
+    linux
+        .worker
+        .admit_request(h, &passed, &mut row)
+        .await
+        .unwrap();
     assert_eq!(row["status"], "queued");
     linux
         .worker
@@ -94,7 +133,13 @@ async fn only_a_recorded_pass_overrides_affinity_without_a_local_recipe() {
     owner::replace(h, &snapshot, json!({"recipe":RECIPE}))
         .await
         .unwrap();
-    assert!(linux.worker.admit_request(h, &ask, &mut row).await.is_err());
+    assert!(
+        linux
+            .worker
+            .admit_request(h, &passed, &mut row)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -117,9 +162,7 @@ async fn a_pass_on_again_counts_only_when_the_retry_elects_a_builder() {
             h.doc_create(&key(FIRST), old).await.unwrap();
         }
         linux.control("draining").await;
-        let mut retry = away::again(FIRST);
-        retry.env.host = mac.worker.route(mac.h.as_ref(), &retry).await.unwrap();
-        assert_eq!(retry.env.host.as_deref(), Some(LINUX));
+        let retry = pass_to_linux(&mac, &linux, &away::again(FIRST)).await;
         let route = format!(
             "doc.builder.request-host.{}.{}",
             retry.env.kind, retry.env.id

@@ -74,7 +74,14 @@ fn evidence_from_before_the_visit_is_named_and_earns_nothing() {
     let originals = originals(&events).unwrap();
     let judged = |after: u64, revoked: bool| {
         let writers = Writers::from_originals(&target(), &originals, |s| s == BASE).unwrap();
-        let reviews = reviews(target(), &originals, &writers, after, |_, _| revoked).unwrap();
+        let reviews = reviews(
+            target(),
+            &originals,
+            &writers,
+            VisitCutoff::ForgePush(after),
+            |_, _| revoked,
+        )
+        .unwrap();
         Checked::from_originals(
             target(),
             &[],

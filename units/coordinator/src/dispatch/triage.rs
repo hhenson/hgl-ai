@@ -16,7 +16,7 @@ use hgl_ai_kit::{
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-const DOCS: &str = "doc.coordinator.triage.";
+pub(super) const DOCS: &str = "doc.coordinator.triage.";
 /// When the coordinator began to count for each repository. It is the unit's own
 /// record, so no contract names it (units/README.md, rule 8).
 const COUNTING: &str = "doc.coordinator.counting";
@@ -206,8 +206,8 @@ fn made(m: &Message) -> Option<String> {
     Some(utc_stamp(at.to_utc()))
 }
 
-/// The notes whose wait is over by this event, and how they ended.
-fn ended(m: &Message) -> Option<(Vec<&str>, &'static str)> {
+/// The notes with this prefix whose wait is over by this event, and how they ended.
+pub(super) fn ended<'m>(m: &'m Message, prefix: &str) -> Option<(Vec<&'m str>, &'static str)> {
     let b = &m.body;
     let (ids, how) = match (m.env.kind.as_str(), b["phase"].as_str()) {
         ("evt.bridge.turn", Some(phase @ ("ended" | "failed"))) => {
@@ -222,7 +222,10 @@ fn ended(m: &Message) -> Option<(Vec<&str>, &'static str)> {
         }
         _ => return None,
     };
-    let own: Vec<_> = ids.into_iter().filter(|id| id.starts_with(NOTE)).collect();
+    let own: Vec<_> = ids
+        .into_iter()
+        .filter(|id| id.starts_with(prefix))
+        .collect();
     (!own.is_empty()).then_some((own, how))
 }
 
@@ -270,6 +273,13 @@ impl Passes {
     fn covers(&self, place: u64) -> bool {
         self.pass.as_ref().is_some_and(|p| p.place >= place)
     }
+}
+
+/// Whether a pass of the repository is under way or is to be tried again.
+pub(super) async fn running(hub: &dyn Hub, repo: &str) -> Result<bool> {
+    let passes = Passes::read(hub, repo).await?.0;
+    let retry = passes.pass.as_ref().is_some_and(|p| p.retry_at.is_some());
+    Ok(retry || passes.running())
 }
 
 /// Whether the last pass is the automatic one that this place starts.
@@ -341,7 +351,7 @@ impl Handling<'_> {
                     .await
             }
             _ => {
-                let Some((notes, how)) = ended(m) else {
+                let Some((notes, how)) = ended(m, NOTE) else {
                     return Ok(());
                 };
                 self.send_owed(hub, m).await?;

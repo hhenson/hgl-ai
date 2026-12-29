@@ -13,8 +13,9 @@ pub(super) const NO_PAIR: &str = "no eligible Ready builder and tester";
 
 enum Target<'a> {
     Request(Option<&'a str>),
-    // Local admission or retry, with the request that elected this host.
-    Delivery(&'a str, &'a Value),
+    // Local admission or retry, with the request that elected this host
+    // and its live envelope when the election is new.
+    Delivery(&'a str, &'a Value, Option<&'a Message>),
     // A build that moves, as a request, with what its former attempt chose from main.
     Moved(Option<&'a str>, &'a Value),
     // A Ready on this host alone, by the recipe that is installed there.
@@ -27,6 +28,19 @@ enum Target<'a> {
     Later,
     // The builder of this host alone, as if the operator had resumed it and it were up.
     Resumed(&'a str),
+}
+
+/// The kit keeps its pass marker private and off the wire. Only a passed
+/// copy keeps the shared request's reply binding when it names a host
+/// (kit/src/hub.rs, `saved_reply_target_keeps_the_original_binding_after_a_pass`).
+fn passed_copy(request: &Message) -> Result<bool> {
+    let mut copy = request.clone();
+    // reply_target requires a subject, but Envelope::fixed omits it from
+    // the binding. The placeholder stays on this local copy.
+    copy.env.reply.get_or_insert_with(String::new);
+    let addressed = copy.reply_target()?;
+    copy.env.host = None;
+    Ok(addressed == copy.reply_target()?)
 }
 
 // A request may have a perfectly good destination even when the
@@ -353,7 +367,7 @@ impl Worker {
         });
         let addressed = |row: &BuilderRecord| match target {
             Target::Request(Some(host))
-            | Target::Delivery(host, _)
+            | Target::Delivery(host, ..)
             | Target::Moved(Some(host), _)
             | Target::Pair(host, ..) => row.label == host,
             _ => true,
@@ -405,12 +419,15 @@ impl Worker {
         };
         // The passer may have ruled out the sibling using its own snapshot.
         // Defer to checkout only for a recorded pass to this host.
-        let defer_affinity = if let Target::Delivery(here, request) = target
+        let defer_affinity = if let Target::Delivery(here, request, delivery) = target
             && recipe.is_none()
             && own.is_some_and(|host| host != here)
             && request["env"]["host"] == here
         {
-            !ready::pinned(h, request).await?
+            // A retry on the saved host has only the original request on
+            // disk. For a new election check the live envelope as well.
+            delivery.map(passed_copy).transpose()?.unwrap_or(true)
+                && !ready::pinned(h, request).await?
         } else {
             false
         };
@@ -820,7 +837,7 @@ impl Worker {
                 h,
                 &m.body,
                 Some(&m.env.sender),
-                Target::Delivery(here, &r["asked"]["request"]),
+                Target::Delivery(here, &r["asked"]["request"], Some(m)),
                 None,
                 None,
             )
@@ -927,7 +944,7 @@ impl Worker {
                     h,
                     asked_body(asked),
                     asked["request"]["env"]["sender"].as_str(),
-                    Target::Delivery(here, request),
+                    Target::Delivery(here, request, retry),
                     without,
                     None,
                 )
