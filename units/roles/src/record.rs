@@ -7,7 +7,6 @@ use crate::{
     utc_now_stamp,
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{io::Read as _, os::unix::fs::OpenOptionsExt, path::Path};
 use tokio::time::Instant;
 
@@ -174,16 +173,17 @@ fn bound(j: &Job, record: &mut Value) {
     }
 }
 
+/// The run's `evt.roles.run`, without its `account`: the bridge writes the fingerprint of the
+/// vendor account, which roles does not know (hgl-ai#2566).
 pub fn usage(j: &Job, run: &Run) -> Value {
     let b = &j.binding;
-    let fingerprint = format!("{:x}", Sha256::digest(b.account.as_bytes()));
     let provider = match b.runtime.as_str() {
         "codex" => "gpt",
         "agy" => "gemini",
         other => other,
     };
     let mut body = json!({
-        "kind":"provider_turn","runtime":b.runtime,"account":&fingerprint[..12],"host":b.host,
+        "kind":"provider_turn","runtime":b.runtime,"host":b.host,
         "seat":j.seat,"provider":provider,"family":b.family,
         "model":b.model,"at":utc_now_stamp(),"input_tokens":run.usage["input_tokens"],"output_tokens":run.usage["output_tokens"]});
     bound(j, &mut body);
@@ -392,6 +392,14 @@ mod tests {
             model("a", &json!({"handoff":{"turn":"b","done":"work"}})).unwrap(),
             json!({"turn":"a","done":"work"})
         );
+    }
+    #[test]
+    fn usage_leaves_the_vendor_account_to_the_bridge() {
+        let j = Job::parse(&crate::job::example("assign")).unwrap();
+        let usage = usage(&j, &Run::default());
+        assert_eq!(usage["kind"], "evt.roles.run");
+        assert!(usage["body"].get("account").is_none(), "{usage}");
+        assert!(!usage.to_string().contains(&j.binding.account), "{usage}");
     }
     #[test]
     fn redaction_must_still_fit_the_handoff() {

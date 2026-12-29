@@ -56,7 +56,7 @@ exec run/program "$@""#
 }
 
 fn first() -> Value {
-    let path = "roles/cmd.roles.turn.v2.examples/ok/debug-first-turn.json";
+    let path = "roles/cmd.roles.turn.v3.examples/ok/debug-first-turn.json";
     let mut v = contract(path)["request"].take();
     v["seat"]["role"] = json!("test");
     v["role"] = json!("test-writer");

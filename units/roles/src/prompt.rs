@@ -699,15 +699,38 @@ fn woken(j: &Job, relay: bool, s: &mut String) {
     };
     let how = "`, the body on stdin. It goes out when this turn ends.";
     let subject = crate::deputy::subject(j).filter(|_| relay);
-    let _ = match (crate::deputy::thread(j), subject) {
+    let own = crate::deputy::fallback(j);
+    let there = match (own, &j.owner_thread) {
+        (Some(_), Some(_)) => " Its record is below.",
+        _ => " If that thread is not there yet, your message opens it.",
+    };
+    let _ = match (
+        crate::deputy::thread(j).or(own.filter(|_| subject.is_none())),
+        subject,
+    ) {
+        (Some(id), _) if own.is_some() => writeln!(
+            s,
+            "The note names the thread {id} for it. Write there: `hgl-ai ask reply {id} --link TO=TEXT --body-file -{how}{there}"
+        ),
         (Some(id), _) => writeln!(
             s,
             "It is of the thread {id}. Write there: `hgl-ai ask reply {id} --link TO=TEXT --body-file -{how} `hgl-ai thread show {id}` shows what was said there."
         ),
-        (None, Some(subject)) => writeln!(
-            s,
-            "Its link names no thread. Its subject is {subject}: find a thread of that with `hgl-ai thread find {subject}`, and write there: `hgl-ai ask reply ID --link TO=TEXT --body-file -{how} A reply is refused in a thread that no search of this turn found, or that does not have {subject} as a word of its own. One that has the word can still be of something else: read it first. If no thread is of that subject, write in none: no command of this turn opens one. Then say in your last sentence what matters."
-        ),
+        (None, Some(subject)) => {
+            let none = match own {
+                Some(id) => format!(
+                    "write in the thread {id}, which the note names for this event: `hgl-ai ask reply {id}` with the same arguments.{there}"
+                ),
+                None => "write in none: no command of this turn opens one. Then say in your last sentence what matters.".into(),
+            };
+            let but = own
+                .map(|id| format!(" other than {id}"))
+                .unwrap_or_default();
+            writeln!(
+                s,
+                "Its link names no thread. Its subject is {subject}: find a thread of that with `hgl-ai thread find {subject}`, and write there: `hgl-ai ask reply ID --link TO=TEXT --body-file -{how} A reply is refused in a thread{but} that no search of this turn found, or that does not have {subject} as a word of its own. One that has the word can still be of something else: read it first. If no thread is of that subject, {none}"
+            )
+        }
         (None, None) => writeln!(
             s,
             "Its link names no thread, and this turn cannot look for one, or the title names no subject. So write in none, and say in your last sentence what matters."
@@ -720,7 +743,8 @@ fn woken(j: &Job, relay: bool, s: &mut String) {
 /// woke it. What others wrote is in JSON, so no text of it passes for the role's.
 pub fn deputy(j: &Job, read: &deputy::Read, limits: &Limits, relay: bool) -> String {
     let b = &j.binding;
-    let thread = crate::deputy::thread(j).unwrap_or_default();
+    let thread = crate::deputy::thread(j).or(crate::deputy::fallback(j));
+    let thread = thread.unwrap_or_default();
     let mut s = start(&read.base);
     owner_ways::told(j, &mut s);
     let _ = writeln!(

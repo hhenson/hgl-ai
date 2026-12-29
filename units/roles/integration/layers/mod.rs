@@ -97,7 +97,7 @@ const WAYS: &str = "The owner's ways of working, at revision 42";
 fn starts(f: &Fixture, role: &str, mut req: Value) {
     let [wrapper, project] = f.layered();
     req.as_object_mut().unwrap().remove("layers");
-    let mut given = contract("roles/cmd.roles.turn.v2.examples/ok/ways-first-in-session.json");
+    let mut given = contract("roles/cmd.roles.turn.v3.examples/ok/ways-first-in-session.json");
     req["ways"] = given["request"]["ways"].take();
     let context = places(role);
     let (r, prompt) = if role == "triage" {
