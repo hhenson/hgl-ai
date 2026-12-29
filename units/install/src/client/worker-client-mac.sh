@@ -20,8 +20,7 @@ if [ -x "$pair/$unit" ]; then
         case $selected in
             a|b) slot=$selected ;;
             *)
-                boot_label=$(/usr/libexec/PlistBuddy -c 'Print Label' \
-                    "/Library/LaunchDaemons/org.hgl-ai.v3.$unit-a.pair.plist" 2>/dev/null) || boot_label=
+                boot_label=$(/usr/libexec/PlistBuddy -c 'Print Label' "$boot_plist" 2>/dev/null) || boot_label=
                 case $boot_label in
                     "org.hgl-ai.v3.$unit-a") slot=a ;;
                     "org.hgl-ai.v3.$unit-b") slot=b ;;

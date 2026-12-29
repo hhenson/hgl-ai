@@ -901,10 +901,14 @@ fn worker_client(host: &Host, name: &str, installed: &Path) -> Result<String> {
         script.push_str("bootstrap=\n");
     }
     let (pair, select) = match host.role {
-        Role::Build | Role::Seat => (
-            mac::units(&host.home)?.join(name).join("bin"),
-            MAC_WORKER_CLIENT,
-        ),
+        Role::Build | Role::Seat => {
+            let boot_plist = arg(&mac::at_boot(&format!("{name}-a.pair")))?;
+            script.push_str(&format!("boot_plist={boot_plist}\n"));
+            (
+                mac::units(&host.home)?.join(name).join("bin"),
+                MAC_WORKER_CLIENT,
+            )
+        }
         Role::Hub => (
             Path::new(crate::pair::ROOT).join(name).join("bin"),
             include_str!("worker-client-linux.sh"),

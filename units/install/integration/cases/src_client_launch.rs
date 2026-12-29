@@ -65,6 +65,7 @@ set -eu
 pair={}
 unit=builder
 bootstrap=
+boot_plist="$pair/boot.plist"
 launchctl() {{
     case "$1" in print) shift ;; *) return 1 ;; esac
     case "$1" in
