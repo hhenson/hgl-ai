@@ -4050,19 +4050,24 @@ async fn an_uncertain_push_without_an_offer_only_checks_ancestry() {
         .finish();
     let _trace = tracing::subscriber::set_default(subscriber);
     let running = w.start().await;
+    let retired = |hub: &MemoryHub| {
+        hub.writes()
+            .iter()
+            .any(|row| row.name == key && row.value.is_null())
+    };
     // Wait for the bridge to process the child exit before advancing its retry clock.
-    refused.notified().await;
-    assert!(bridge.doc_get(key).await.unwrap().is_some());
+    tokio::select! {
+        biased;
+        () = w.h.p.hub.until(retired) => panic!("the failed check released the PR before retry"),
+        () = refused.notified() => {}
+    }
+    assert!(
+        bridge.doc_get(key).await.unwrap().is_some(),
+        "the failed check released the PR"
+    );
     assert_eq!(w.roles.runs(), vec![expected.clone()]);
     w.beats(1).await;
-    w.h.p
-        .hub
-        .until(|hub| {
-            hub.writes()
-                .iter()
-                .any(|row| row.name == key && row.value.is_null())
-        })
-        .await;
+    w.h.p.hub.until(retired).await;
     running.stop().await.unwrap();
     assert!(bridge.doc_get(key).await.unwrap().is_none());
     let prefix = format!("{key}.");
