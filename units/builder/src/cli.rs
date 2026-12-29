@@ -2412,7 +2412,11 @@ mod tests {
             ("log", WINDOWS_BUILD.into(), Some("host-b")),
             ("log", LINUX_BUILD.into(), None),
             ("log", "20261218-160000-7a6b5e".into(), None),
-            ("artifact", format!("{WINDOWS_BUILD} {pack}"), Some("host-b")),
+            (
+                "artifact",
+                format!("{WINDOWS_BUILD} {pack}"),
+                Some("host-b"),
+            ),
             ("artifact", format!("{LINUX_BUILD} {pack}"), None),
         ] {
             let args: Vec<_> = args.split_whitespace().map(String::from).collect();
@@ -2434,7 +2438,10 @@ mod tests {
         let cases = [
             ("run", windows_run("windows --host host-b")),
             ("log", WINDOWS_BUILD.into()),
-            ("artifact", format!("{WINDOWS_BUILD} --step artifacts/pack/a")),
+            (
+                "artifact",
+                format!("{WINDOWS_BUILD} --step artifacts/pack/a"),
+            ),
         ];
         let ask = |cmd: &str, args: &str| {
             let args: Vec<_> = args.split_whitespace().map(String::from).collect();
