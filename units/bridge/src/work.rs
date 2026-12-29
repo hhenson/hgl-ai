@@ -1166,20 +1166,31 @@ fn matching_worker_record(turn: &Value, out: &TurnOut) -> bool {
 /// Store the redacted text before the seat write that decides its end. A
 /// partial write leaves unreferenced parts, which an identical retry can use.
 async fn store_last_message(bus: &Bus, seat: &Value, turn: &Value, out: &TurnOut) -> Option<usize> {
+    use std::io::Read;
+
     if !out.model_ran || *seat != turn["start"]["seat"] || !matching_worker_record(turn, out) {
         return None;
     }
     let end = turn["end_id"].as_str().filter(|id| kit::hub::is_id(id))?;
-    let mut text = out.result["last_message"]
-        .as_str()
-        .filter(|s| !s.is_empty())?;
+    let mut source = out.last_message.as_ref()?.reopen().ok()?;
+    let mut bytes = Vec::with_capacity(65_536);
     let mut part = 0;
-    while !text.is_empty() {
-        let mut split = text.len().min(65_536);
-        while !text.is_char_boundary(split) {
-            split -= 1;
+    loop {
+        let available = 65_536 - bytes.len();
+        let read = Read::take(&mut source, available as u64)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.is_empty() {
+            return (part > 0).then_some(part);
         }
-        let (chunk, rest) = text.split_at(split);
+        let chunk = match std::str::from_utf8(&bytes) {
+            Ok(chunk) => chunk,
+            Err(error) if read == available && error.error_len().is_none() => {
+                std::str::from_utf8(&bytes[..error.valid_up_to()]).ok()?
+            }
+            Err(_) => return None,
+        };
+        let split = chunk.len();
         let key = format!("doc.bridge.turn-message.{end}.{part}");
         let value = json!({"end":end,"turn":turn["id"],"part":part,"text":chunk});
         if bus.check("doc.bridge.turn-message.v1", &value).is_err()
@@ -1189,10 +1200,9 @@ async fn store_last_message(bus: &Bus, seat: &Value, turn: &Value, out: &TurnOut
             tracing::warn!(end, part, "could not store worker closing message part");
             return None;
         }
-        text = rest;
+        bytes.drain(..split);
         part += 1;
     }
-    Some(part)
 }
 
 /// A record that no end names. Deleting purges the record's history, so only
@@ -2027,6 +2037,7 @@ mod tests {
             ending: None,
             model_ran: true,
             diagnostics: Default::default(),
+            last_message: None,
             result,
             said: Default::default(),
         }
@@ -2349,6 +2360,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn worker_message_parts_resume_after_an_interrupted_write() {
+        use std::io::Write;
+
         for conflict in [false, true] {
             let (bus, _, hub) = bus_with_hub();
             let name = "worker.impl.demo.12";
@@ -2370,9 +2383,11 @@ mod tests {
             let prefix = "a".repeat(65_535);
             let text = format!("{prefix}é\nsecond line\n");
             let mut result = out(json!({
-                "record":{"id":T1,"seat":seat,"summary_truncated":true},
-                "last_message":text
+                "record":{"id":T1,"seat":seat,"summary_truncated":true}
             }));
+            let mut spool = tempfile::NamedTempFile::new().unwrap();
+            spool.write_all(text.as_bytes()).unwrap();
+            result.last_message = Some(spool);
             result.outcome = "clean".into();
             result
                 .diagnostics
@@ -2738,11 +2753,11 @@ mod tests {
         };
         assert_eq!(job.turn["about"], json!(expected));
 
-        let mut clean = out(json!({
-            "record":{"id":job.id,"seat":seat},
-            "last_message":"Review complete.\n"
-        }));
+        let mut clean = out(json!({"record":{"id":job.id,"seat":seat}}));
         clean.outcome = "clean".into();
+        clean
+            .diagnostics
+            .insert("summary".into(), json!("Review complete."));
         let end_body = end_body(&job.turn, &clean, bus.hub.clock().now()).unwrap();
         let end = row(&job.turn, end_body, true);
         assert_eq!(end["about"], json!(expected));
@@ -2763,17 +2778,9 @@ mod tests {
         let end_id = job.turn["end_id"].as_str().unwrap();
         let ended = bus.hub.fetch(end_id).await.unwrap().unwrap();
         assert_eq!(ended.env.about.as_ref(), Some(&expected));
-        assert_eq!(ended.body["last_message_parts"], 1);
-        let part = bus
-            .hub
-            .doc_get(&format!("doc.bridge.turn-message.{end_id}.0"))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            part.value,
-            json!({"end":end_id,"turn":job.id,"part":0,"text":"Review complete.\n"})
-        );
+        assert_eq!(ended.body["summary"], "Review complete.");
+        assert!(ended.body.get("summary_truncated").is_none());
+        assert!(ended.body.get("last_message_parts").is_none());
 
         // Idempotent replay accepts the same about and refuses a different PR.
         completion::publish_start(&bus, &job.turn).await.unwrap();

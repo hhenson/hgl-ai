@@ -1,10 +1,12 @@
 //! v2 RoleService::turn at the roles command boundary.
+mod output;
+
 use super::*;
 use crate::note_send::{ENDPOINT_ENV, Endpoint, Handler, TOKEN_ENV};
 use sha2::{Digest, Sha256};
 use std::process::Stdio;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncWriteExt, BufReader},
     process::Command,
     sync::watch,
 };
@@ -44,7 +46,8 @@ pub(super) struct TurnOut {
     pub ending: Option<Value>,
     pub model_ran: bool,
     pub diagnostics: serde_json::Map<String, Value>,
-    /// The command's result, whole. Null where it gave none.
+    pub(super) last_message: Option<tempfile::NamedTempFile>,
+    /// The command result, with display text kept separately. Null where it gave none.
     pub result: Value,
     pub said: note_send::Said,
 }
@@ -57,6 +60,7 @@ impl TurnOut {
             model_ran: false,
             diagnostics: Default::default(),
             result: Value::Null,
+            last_message: None,
             said: Default::default(),
         }
     }
@@ -144,8 +148,10 @@ pub(super) async fn turn(
         result
     };
     let (result, ()) = tokio::join!(run, endpoint.serve(stopped, &handler));
-    let result = result?;
-    finish_result(&job, &handler, result).await
+    let (result, last_message) = result?;
+    let mut out = finish_result(&job, &handler, result).await?;
+    out.last_message = last_message;
+    Ok(out)
 }
 
 /// Apply the command's result and deliver its messages through `handler`.
@@ -302,6 +308,7 @@ impl Job {
                 .into(),
             model_ran: result.get("run").is_some(),
             result: result.clone(),
+            last_message: None,
             said: Default::default(),
             ending: result.get("failure").map(|f| f["ending"].clone()),
         };
@@ -340,34 +347,13 @@ async fn write_control(
     }
 }
 
-const ROLES_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
-
-fn decode_output(line: &[u8], remaining: &mut usize) -> Result<Value> {
-    let mut value: Value = serde_json::from_slice(line)?;
-    let size = if line.len() > *remaining
-        && value.get("warning").is_none()
-        && value["last_message"].is_string()
-    {
-        // Only the complete display text is exempt from the stdout budget.
-        let fields = value.as_object_mut().context("invalid roles result")?;
-        let message = fields.remove("last_message").context("missing message")?;
-        let size = serde_json::to_vec(fields)?.len() + 1;
-        fields.insert("last_message".into(), message);
-        size
-    } else {
-        line.len()
-    };
-    *remaining = remaining.checked_sub(size).context("roles output limit")?;
-    Ok(value)
-}
-
 async fn run_command(
     program: PathBuf,
     job: &Job,
     endpoint: &Endpoint,
     handler: &Handler,
     mut control: mpsc::Receiver<Value>,
-) -> Result<Value> {
+) -> Result<(Value, Option<tempfile::NamedTempFile>)> {
     // An older roles refuses a flag it does not know, and so cannot run a
     // bound turn that it would not prepare.
     let flags: &[&str] = if job.turn["binding"].is_u64() {
@@ -392,53 +378,37 @@ async fn run_command(
         .map_err(|e| NotStarted::new("spawn", e))?;
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap());
-    let mut remaining = ROLES_OUTPUT_LIMIT;
-    let mut line = Vec::new();
+    let mut decoder = output::Output::default();
     let mut result = None;
     loop {
         tokio::select! {
             Some(reply)=control.recv() => {
                 write_control(&mut input, &reply).await?;
             }
-            read=output.read_until(b'\n',&mut line) => {
-                if read?==0 {break}
-                ensure!(result.is_none(),"output after result");
-                let value=decode_output(&line,&mut remaining)?;
-                line.clear();
-                if let Some(warning)=value.get("warning") {
+            read = decoder.read(&mut output, result.is_some()) => {
+                let Some((value, last_message)) = read? else { break };
+                if let Some(warning) = value.get("warning") {
                     handler.warning(warning).await?;
-                } else {result=Some(value);}
+                } else {
+                    result = Some((value, last_message));
+                }
             }
         }
     }
     drop(input);
     ensure!(child.wait().await?.success(), "roles turn failed");
-    let result = result.context("no result")?;
+    let (result, last_message) = result.context("no result")?;
     let args = [&["--request", "turn.json"], flags].concat();
     handler.bus.check(
         "cmd.roles.turn.v3",
         &json!({"args":args,"request":job.request,"exit":0,"result":result}),
     )?;
-    Ok(result)
+    Ok((result, last_message))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn large_closing_text_does_not_spend_the_roles_output_budget() {
-        let text = "\n".repeat(ROLES_OUTPUT_LIMIT);
-        let result = json!({"outcome":"clean","messages":[],"last_message":text});
-        let line = serde_json::to_vec(&result).unwrap();
-        let mut remaining = ROLES_OUTPUT_LIMIT;
-        assert_eq!(decode_output(&line, &mut remaining).unwrap(), result);
-        assert!(remaining > 0);
-
-        let result = json!({"outcome":"clean","messages":[text],"last_message":"preview"});
-        let line = serde_json::to_vec(&result).unwrap();
-        assert!(decode_output(&line, &mut remaining).is_err());
-    }
 
     #[test]
     fn a_command_failure_requires_its_own_turn_and_a_valid_ending() {
