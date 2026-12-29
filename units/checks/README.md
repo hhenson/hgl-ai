@@ -1,7 +1,7 @@
 # checks
 
 The repository's own rules, by tool (`design/v3/3-contracts.md`, **checks**). A command
-on the kit's command part: `hgl-ai checks change|contracts|units|literals|layers|health`. It
+on the kit's command part: `hgl-ai checks change|contracts|units|literals|layers|skills|health`. It
 builds no unit and runs in seconds. Its contracts are `contracts/checks/cmd.checks.*.v1`:
 a run reads a checkout (`--root DIR`, `--base REV`) or the trees that a request gives,
 and prints findings, each of which names the rule and the file; exit 0 passes, 3 is a
@@ -24,6 +24,7 @@ exit 2, and with `--request` the option is refused, as `--root` and `--base` are
 | `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag`, `unit-read`, `release-workflow` |
 | `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` |
 | `layers` | `layer-head`, `layer-form`, `layer-record`, `layer-line`, `layer-glossary`, `layer-cap`, `layer-near-cap` |
+| `skills` | `skill-head`, `skill-size`, `skill-links`, `skill-commands`, `skill-plain`, `skill-keeper`, `skill-mirror` |
 | `health` | `git`, `one-area`, `schemas` (`health.v1` diagnostics; `--json` or plain text) |
 
 `hgl-ai checks health [--json]` (and `hgl-ai-checks health [--json]`) reports local unit

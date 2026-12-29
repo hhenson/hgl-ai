@@ -182,45 +182,43 @@ fn check_body(
     let mut fence = None;
     let mut keeper = false;
 
-    for (index, line) in text.lines().enumerate() {
+    for (index, line) in text.lines().enumerate().skip(header_lines) {
         let line_number = index + 1;
-        for command in re!(r"\bhgl-ai[ \t]+\x60?([a-zA-Z0-9_-]+)").captures_iter(line) {
-            let group = &command[1];
-            if !group.starts_with('-') && !groups.contains(group) {
-                report.push(
-                    Finding::new(
-                        "skill-commands",
-                        path,
-                        format!("unknown command group {group}"),
-                    )
-                    .at(line_number),
-                );
+        let contents = line.trim_start_matches(' ');
+        let indented = line.len() - contents.len() >= 4 || contents.starts_with('\t');
+        let mut spans = Vec::new();
+        if let Some((marker, width)) = fence {
+            if fence_close(line, marker, width) {
+                fence = None;
+                continue;
             }
-        }
-
-        if line_number > header_lines {
-            if let Some((marker, width)) = fence {
-                if fence_close(line, marker, width) {
-                    fence = None;
-                    continue;
-                }
-            } else if let Some(open) = fence_open(line) {
+            check_commands(report, path, line_number, line, groups);
+        } else if !indented {
+            if let Some(open) = fence_open(line) {
                 fence = Some(open);
                 continue;
-            } else {
-                keeper |= parse_heading(line.trim_start()).is_some_and(|(_, title)| {
-                    title.trim_end_matches('#').trim_end() == "Kept true by"
-                });
+            }
+            keeper |= parse_heading(contents).is_some_and(|(_, title)| {
+                title.trim_end_matches('#').trim_end() == "Kept true by"
+            });
+            spans = code_spans(line);
+            for span in &spans {
+                check_commands(report, path, line_number, &line[span.clone()], groups);
             }
         }
 
         let mut links = Vec::new();
-        if fence.is_none() {
+        if fence.is_none() && !indented {
             for captures in
                 re!(r"(?:\[[^\]\n]*\]\(\s*|^ {0,3}\[[^\]\n]+\]:\s*)(?:<([^>]+)>|([^\s)]+)|\))")
                     .captures_iter(line)
             {
-                links.push(captures.get(0).unwrap().range());
+                let link = captures.get(0).unwrap().range();
+                let in_code = spans.iter().any(|span| span.contains(&link.start));
+                links.push(link);
+                if in_code {
+                    continue;
+                }
                 if let Some(target) = captures.get(1).or_else(|| captures.get(2)) {
                     let target = target.as_str();
                     if !external(target)
@@ -232,13 +230,11 @@ fn check_body(
                 }
             }
         }
-        for script in re!(
-            r"(?:[A-Za-z0-9_./~%+@:-]+\.(?:sh|bash|zsh|fish|py|rb|pl|ps1|bat|cmd|js|mjs|ts)\b|(?:[A-Za-z0-9_./-]*/)?scripts/[A-Za-z0-9_./-]+)"
-        )
-        .find_iter(line)
-        {
-            let target = script.as_str();
-            if links.iter().any(|link| link.contains(&script.start())) || external(target) {
+        let tokens = re!(r#"(?i)(?:[a-z][a-z0-9+.-]*:)?//[^\s<>\x60"']+|[a-z0-9_./~%+@-]+"#);
+        for token in tokens.find_iter(line) {
+            let target = token.as_str().trim_end_matches('.');
+            let in_link = links.iter().any(|link| link.contains(&token.start()));
+            if in_link || external(target) || !is_script(target) {
                 continue;
             }
             let relative = target.starts_with("./") || target.starts_with("../");
@@ -257,6 +253,56 @@ fn check_body(
         ));
     }
     Ok(())
+}
+
+/// Find code spans by pairing backtick runs of the same length.
+fn code_spans(line: &str) -> Vec<std::ops::Range<usize>> {
+    let runs: Vec<_> = re!(r"`+").find_iter(line).collect();
+    let mut spans = Vec::new();
+    let mut next = 0;
+    while let Some(open) = runs.get(next) {
+        next += 1;
+        if let Some(offset) = runs[next..]
+            .iter()
+            .position(|close| close.as_str().len() == open.as_str().len())
+        {
+            next += offset;
+            spans.push(open.end()..runs[next].start());
+            next += 1;
+        }
+    }
+    spans
+}
+
+fn check_commands(
+    report: &mut Report,
+    path: &str,
+    line: usize,
+    code: &str,
+    groups: &BTreeSet<String>,
+) {
+    for command in re!(r"\bhgl-ai[ \t]+([a-zA-Z0-9_-]+)").captures_iter(code) {
+        let group = &command[1];
+        if !group.starts_with('-') && !groups.contains(group) {
+            report.push(
+                Finding::new(
+                    "skill-commands",
+                    path,
+                    format!("unknown command group {group}"),
+                )
+                .at(line),
+            );
+        }
+    }
+}
+
+fn is_script(target: &str) -> bool {
+    let name = target.rsplit('/').next().unwrap_or_default();
+    re!(r"\.(?:sh|bash|zsh|fish|py|rb|pl|ps1|bat|cmd|js|mjs|ts)$").is_match(name)
+        || (!name.is_empty()
+            && target
+                .rsplit_once('/')
+                .is_some_and(|(parent, _)| parent.rsplit('/').any(|part| part == "scripts")))
 }
 
 fn external(target: &str) -> bool {
@@ -303,7 +349,11 @@ fn resolve(directory: &str, target: &str) -> Option<String> {
             _ => parts.push(part),
         }
     }
-    Some(parts.join("/"))
+    let mut path = parts.join("/");
+    if !path.is_empty() && target.ends_with('/') {
+        path.push('/');
+    }
+    Some(path)
 }
 
 #[cfg(test)]
@@ -336,6 +386,7 @@ Run \x60hgl-ai checks skills\x60 and \x60./scripts/verify.sh\x60.
             ("skills.toml", settings),
             ("units/checks/unit.toml", "commands = [\"checks\"]"),
             ("docs/guide.md", "# Start"),
+            (".agents/skills/example/scripts/verify", ""),
             (".agents/skills/example/scripts/verify.sh", ""),
         ])
     }
@@ -403,5 +454,43 @@ Run \x60hgl-ai checks skills\x60 and \x60./scripts/verify.sh\x60.
         let report = check(&tree).unwrap();
         assert_eq!(report.findings().len(), 1);
         assert_eq!(report.findings()[0].rule, "skill-keeper");
+    }
+
+    #[test]
+    fn prose_front_matter_and_inline_link_syntax_are_ignored() {
+        let mut skill = VALID.replace(
+            "A skill for checking a tree.",
+            "hgl-ai skills with [link](absent.md).",
+        );
+        skill.push_str(
+            "\
+hgl-ai repository and hgl-ai \x60docs/roles.md\x60.
+Show \x60\x60[label](missing.md)\x60\x60 and run scripts/verify.
+See https://user@example.com:8080/docs/scripts/setup.
+",
+        );
+        let tree = fixture(&skill, "../../.agents/skills/example", "");
+        assert!(check(&tree).unwrap().findings().is_empty());
+    }
+
+    #[test]
+    fn snippets_and_directory_destinations_report_real_errors() {
+        let mut skill = VALID.replace("## Kept true by", "    ## Kept true by\n\t## Kept true by");
+        skill.push_str(
+            "\
+~~~sh
+hgl-ai absent
+~~~
+Try script:./scripts/absent.sh.
+See [file as directory](../../../docs/guide.md/).
+",
+        );
+        let tree = fixture(&skill, "../../.agents/skills/example", "");
+        let report = check(&tree).unwrap();
+        let rules: Vec<_> = report.findings().iter().map(|f| f.rule).collect();
+        assert_eq!(
+            rules,
+            ["skill-commands", "skill-links", "skill-links", "skill-keeper"]
+        );
     }
 }
