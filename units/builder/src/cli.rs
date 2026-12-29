@@ -1003,8 +1003,8 @@ async fn is_replaced(h: &dyn Hub, row: &Value) -> Result<bool> {
 fn in_turn(h: &dyn Hub) -> bool {
     h.identity() == hgl_ai_kit::hub::relay::IDENTITY
 }
-/// The command that gets past the state of the build `row`, whose builder has the state
-/// `control`, and the one to use instead if that builder is gone, where that is not known.
+/// Guidance for the build `row`, whose builder has the state `control`, and an alternative
+/// to use if that builder is gone.
 async fn way_out(
     h: &dyn Hub,
     row: &Value,
@@ -1016,6 +1016,13 @@ async fn way_out(
     let over = "hgl-ai build override";
     let way = match status {
         "queued" | "running" => {
+            if row["platform"] == "windows" {
+                // Windows builders do not handle overrides.
+                return Ok(row["host"]
+                    .as_str()
+                    .filter(|host| !host.is_empty())
+                    .map(|host| (format!("contact the Windows builder on {host}"), None)));
+            }
             let end = format!("{over} end {id} --reason TEXT");
             let host = row["host"].as_str().unwrap_or_default();
             // A builder that gives no sign of life would not get the request.
@@ -1267,6 +1274,7 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                     // Only a queued build's way out depends on it, and a turn's relay
                     // refuses it: the row's reason names a drain there.
                     if d.value["status"] == "queued"
+                        && d.value["platform"] != "windows"
                         && !is_unplaced(&d.value)
                         && !in_turn(h)
                         && let Some(host) = d.value["host"].as_str()
@@ -2865,6 +2873,37 @@ mod tests {
             shown["way_out"],
             format!("hgl-ai build again {}", id(7)).as_str()
         );
+    }
+
+    #[tokio::test]
+    async fn status_directs_active_windows_builds_to_their_owner() {
+        let (hub, _) = windows_fleet().await;
+        sign(&hub, "host-b").await;
+        let unix = hub.connect("builder.host-a");
+        unix.doc_create(
+            "doc.builder.sign.host-a",
+            json!({"host":"host-a","owner":0,"holds_secs":60,"runs":true}),
+        )
+        .await
+        .unwrap();
+
+        let windows = hub.connect("builder.host-b");
+        let op = hub.connect("operator");
+        let name = format!("doc.builder.build.{WINDOWS_BUILD}");
+        for status in ["queued", "running"] {
+            let row = json!({"id":WINDOWS_BUILD,"host":"host-b","platform":"windows","status":status});
+            crate::service::replace(&windows, &name, row)
+                .await
+                .unwrap();
+            let shown = client(&op, "status", &[WINDOWS_BUILD.into()], None)
+                .await
+                .unwrap();
+            let guidance = "contact the Windows builder on host-b";
+            assert_eq!(shown.value["way_out"], guidance);
+            assert!(shown.value.get("way_out_if_builder_gone").is_none());
+            assert!(shown.text.contains(guidance));
+            assert!(!shown.text.contains("override"));
+        }
     }
 
     /// hgl-ai#4518
