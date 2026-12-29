@@ -407,8 +407,8 @@ async fn a_review_that_is_refused_or_hits_the_same_limit_twice_stops() {
         assert!(answering.findings().is_empty());
     }
 
-    // Limit endings compare by limit kind: `time` then `memory` retries; a second `time` stops.
-    {
+    // A different limit retries. The second occurrence of either limit stops.
+    for last in ["time", "memory"] {
         let (p, unit, ctx, first) = under_review().await;
         let answering = p.answer_requests(&unit).await;
         let limit = |id: &str, ask: &Message, kind: &str| {
@@ -422,7 +422,7 @@ async fn a_review_that_is_refused_or_hits_the_same_limit_twice_stops() {
         play(&ctx, &limit("lim-2", &second, "memory")).await;
         assert_eq!((asks(&p).len(), told(&p).len()), (3, 0));
         let third = asks(&p).pop().unwrap();
-        play(&ctx, &limit("lim-3", &third, "time")).await;
+        play(&ctx, &limit("lim-3", &third, last)).await;
         assert_eq!((asks(&p).len(), told(&p).len()), (3, 1));
         let said = told(&p).remove(0);
         assert!(
@@ -431,6 +431,7 @@ async fn a_review_that_is_refused_or_hits_the_same_limit_twice_stops() {
             reason(&said)
         );
         assert!(answering.findings().is_empty());
+        check_follow_up(&p, &ctx, "it is not run again").await;
     }
 
     // A structured limit ending and a free-text error `"limit:time"` do not collide.
@@ -1126,6 +1127,11 @@ async fn a_busy_turns_try_that_the_rules_take_back_is_told_and_not_sent() {
                 reason(&said[0])
             );
         }
+        p.clock.advance(chrono::Duration::days(1));
+        play(&ctx, &follow_up_tick(&p, "busy-no-tries")).await;
+        let reminders = reminders(&p);
+        assert_eq!(reminders.len(), 1, "{review}");
+        assert!(reason(&reminders[0]).contains("no try is left"));
     }
 }
 
@@ -1341,7 +1347,12 @@ async fn mended() -> (Player, UnitToml, Ctx, Message, Answering) {
 /// The one report of a turn that sent no Ready.
 fn no_ready_told(p: &Player, end: &Message, head: &str, parts: &[&str]) {
     let said = told(p).pop().unwrap();
-    assert_eq!(said.body["rule"], "turn-failed");
+    let rule = if parts.contains(&"gets its last request again") {
+        "turn-failed-retrying"
+    } else {
+        "turn-failed"
+    };
+    assert_eq!(said.body["rule"], rule);
     assert_eq!(said.body["to"], "controller");
     assert_eq!(said.body["trigger"], end.place.seq);
     let about = said.env.about.as_ref().unwrap();
