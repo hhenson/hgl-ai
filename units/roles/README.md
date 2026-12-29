@@ -1100,8 +1100,20 @@ result's `layers`.
 | the request has no `layers` at all, as until #5109 | nothing: what it has is not known. The result has no `layers` either |
 
 After the layers comes a skill index from the tip of each source's `main`, even
-when the request pins a layer. Set `context.skills` in `doc.rules` as in
-[the example](../../contracts/rules/doc.rules.v2.examples/ok/context-skills.json).
+when the request pins a layer. To configure it, add `skills` to the existing
+`context` section of `doc.rules`. Write the whole section, preserving its
+other fields. For example, the new field alone looks like this
+
+```json
+{
+  "skills": {
+    "all": ["hgl-project"],
+    "workers": ["{task}"],
+    "control": ["hgl-ai"]
+  }
+}
+```
+
 Roles visits `all`, then `workers` or `control`, then the turn role (such as
 `reviewer`), in list order, once per repository. `{task}` expands to the turn's
 repository. Include the wrapper and tooling repositories in `record_repos`.

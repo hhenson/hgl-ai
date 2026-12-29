@@ -1,9 +1,0 @@
-{
-  "context": {
-    "skills": {
-      "all": ["hgl-project"],
-      "workers": ["{task}"],
-      "control": ["hgl-ai"]
-    }
-  }
-}
