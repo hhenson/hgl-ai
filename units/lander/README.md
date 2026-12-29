@@ -874,8 +874,21 @@ For a single repository target the gate keeps the tip under
 `refs/landing/ahead/`. It checks that the comparison from published main
 covers every member path, then asks once per platform. Members that need
 different triggers (pull request or nightly) use separate gates. A change
-to `recipe.toml` or `tests.toml` lands alone. Later arrivals wait in the
-next train. The journal saves each request before sending and the reply
+to the root `recipe.toml` or `tests.toml` lands alone. The builder selects
+steps and triggers from the tip. An edit can change which checks cover
+the other members, and Forge requires a separate gate for each such edit,
+even for two edits in a row.
+
+When the first ready change needs that gate, the lander first tries to
+form a train of other ready changes on published main. Saved predecessors,
+stacked heads and shared paths keep dependent changes behind the edit.
+The edit goes first when fewer than `figures.recipe_min_others` can pass
+it or `figures.recipe_max_trains` trains have landed ahead of it. Line 5
+shows both limits and the count. The dispatch journal counts each landing
+once, including after a restart. The choice applies at formation, before
+the gate is pinned.
+
+Later arrivals wait in the next train. The journal saves each request before sending and the reply
 separately. A second copy of the gate and job IDs (`train_sent`) protects
 the tip ref during queue repair. A main move waits for the old builds and
 release tests, including automatic retries. A build under one of its IDs
@@ -1393,6 +1406,8 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `train_repositories` | [] | explicit repository names for [shared trains](#shared-trains-6010) |
 | `figures.batch` | 16 | maximum members in a new train. 0 holds new repository-only gates and drains shared trains. Individual gates under way can finish |
 | `figures.trains` | 4 | concurrent shared gates across selected repositories. 0 holds fresh trains |
+| `figures.recipe_min_others` | 4 | minimum other ready changes that can pass a root recipe edit. Set `recipe_wait.<repo>.min_others` for one repository |
+| `figures.recipe_max_trains` | 2 | maximum trains that can land ahead of a root recipe edit. Set `recipe_wait.<repo>.max_trains` for one repository. 0 gives the edit its turn immediately |
 | `figures.red_builds` | 24 | extra builds that [a red train](#a-red-train) may cost on one `main`. What does not fit is not sent, and the train waits for a person. 0 sends no change back |
 | `figures.train_recheck_seconds` | 180 | wait after a train lands for its remaining members to qualify on the new main. 0 forms the next gate immediately |
 | `figures.stack_ahead` | 0 | on how many changes ahead of it a gate [may stand](#a-gate-on-top-of-those-ahead). With 0 on none |
@@ -1509,6 +1524,30 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   copy of the fixed envelope (apart from its ID) and body keeps the first
   place too. Revocation excludes that original before Git checks. A missing
   stage or sign-off reports the excluded sender and place.
+  Before dispatching train work, publish `under_way` for every member of the
+  pinned gate in `doc.lander.queue.v1`. Waiting entries outside the gate stay
+  free to follow main. Admission and release advance each affected entry's
+  revision so an earlier drop cannot match. The private queue still records
+  one push owner.
+  An idle merge of main has a projected Ready and no author turn (#6816).
+  For each such gap, check both parents, reachability of the second on
+  published main and equality with Git's clean merge tree. Keep the original
+  writers. A review can follow successive pushes only where the stage accepts
+  `merge`. Check every step for disjoint changes and compare the complete PR
+  diff by path, mode and object ID. Match the receiver's saved visits to
+  the observed heads, including labels and thread counts, and apply both
+  visit cutoffs to clean receipts. Keep at most 32 consecutive visits per
+  pull request, shortening those histories to fit the shared document.
+  A missing source visit rules out carry. A delayed finding on any earlier
+  head still requires a later eligible answer, even when an intermediate
+  head supplies the clean review. A proven carried review or an exact
+  review on the current head can answer that earlier finding. A finding
+  on the current head requires an exact review there.
+  Each stage applies its own `after_findings`
+  rule. Apply the designer's read cutoff before deciding whether exact
+  reviews suffice. Prove each reviewed main against that head.
+  A changed or unproved diff needs a new review. No
+  signoff, delta review or gate pass follows the receipt to the new head.
   For a review of this head against an earlier main, prove disjointness
   separately for every distinct reviewed main. As in v2, the repository's
   `global_paths` extend `.github/`, `Cargo.toml` and `Cargo.lock`.

@@ -452,6 +452,12 @@ impl History {
         open.next().map(|p| p.number)
     }
 
+    /// The same with the paths that it changes, where they are known whole.
+    pub fn open_files(&self) -> Option<(u64, Option<&[String]>)> {
+        let mut open = self.pulls().filter(|p| p.merged.is_none() && !p.gone());
+        open.next().map(|p| (p.number, p.compared()))
+    }
+
     /// The PRs of this lifetime that merged. While the task goes on, the lander
     /// has no landing on record for them.
     pub fn unrecorded(&self) -> Vec<u64> {

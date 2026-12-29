@@ -27,7 +27,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct Kept {
     rows: Arc<Mutex<Rows>>,
     /// The documents of the other units.
-    sets: Arc<Sets>,
+    pub(super) sets: Arc<Sets>,
     /// The EVT that the row of each task is known to have on record,
     /// if there is a row.
     noted: Arc<Mutex<BTreeMap<Task, Origin>>>,

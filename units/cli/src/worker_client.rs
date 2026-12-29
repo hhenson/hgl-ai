@@ -84,7 +84,7 @@ fn resolve(home: &Path, unit: &str) -> Selection {
                 home,
                 unit,
                 &pair.join(unit),
-                |name| command_output(systemd_show(Command::new("/usr/bin/systemctl"), name)),
+                |name| command_output(systemd_show(name)),
                 |path| fs::read_link(path).ok(),
             )
         }
@@ -92,7 +92,10 @@ fn resolve(home: &Path, unit: &str) -> Selection {
     }
 }
 
-fn systemd_show(mut command: Command, name: &str) -> Command {
+fn systemd_show(name: &str) -> Command {
+    // A non-login invocation can inherit a different account's bus or no bus at all.
+    let runtime = format!("/run/user/{}", unsafe { libc::geteuid() });
+    let mut command = Command::new("/usr/bin/systemctl");
     command
         .args([
             "--user",
@@ -100,18 +103,12 @@ fn systemd_show(mut command: Command, name: &str) -> Command {
             "--property=LoadState,ActiveState,MainPID",
             name,
         ])
-        .envs(systemd_user_env());
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={runtime}/bus"),
+        );
     command
-}
-
-fn systemd_user_env() -> [(&'static str, String); 2] {
-    // A non-login invocation can inherit a different account's bus or no bus at all.
-    let runtime = format!("/run/user/{}", unsafe { libc::geteuid() });
-    let bus = format!("unix:path={runtime}/bus");
-    [
-        ("XDG_RUNTIME_DIR", runtime),
-        ("DBUS_SESSION_BUS_ADDRESS", bus),
-    ]
 }
 
 fn output(program: &str, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Option<String> {
@@ -420,54 +417,6 @@ mod tests {
     }
 
     #[test]
-    fn linux_show_sets_the_effective_users_bus_during_a_roll() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
-        let executable = home.join("builder");
-        fs::write(&executable, "").unwrap();
-        let config = home.join(".config/systemd/user");
-        fs::create_dir_all(&config).unwrap();
-        let a = "hgl-v3-builder-a.service";
-        fs::write(config.join(a), "").unwrap();
-        fs::write(config.join("hgl-v3-builder-b.service"), "").unwrap();
-
-        let uid = unsafe { libc::geteuid() };
-        let runtime = format!("/run/user/{uid}");
-        let bus = format!("unix:path={runtime}/bus");
-        let other_uid = u32::from(uid == 0);
-        let other_runtime = format!("/run/user/{other_uid}");
-        let other_bus = format!("unix:path={other_runtime}/bus");
-        let proc_exe = Path::new("/proc").join("41").join("exe");
-        let mut old_image = executable.as_os_str().to_owned();
-        old_image.push(" (deleted)");
-
-        let foreign = [
-            ("XDG_RUNTIME_DIR", other_runtime),
-            ("DBUS_SESSION_BUS_ADDRESS", other_bus),
-        ];
-        for inherited in [Vec::new(), Vec::from(foreign)] {
-            let mut env: std::collections::BTreeMap<_, _> = inherited.into_iter().collect();
-            env.extend(systemd_user_env());
-            assert_eq!(env["XDG_RUNTIME_DIR"], runtime);
-            assert_eq!(env["DBUS_SESSION_BUS_ADDRESS"], bus);
-
-            let show = |name: &str| {
-                Some(if name == a {
-                    "LoadState=loaded\nActiveState=active\nMainPID=41\n".into()
-                } else {
-                    "LoadState=loaded\nActiveState=activating\nMainPID=42\n".into()
-                })
-            };
-            let selection = linux(home, "builder", &executable, show, |path| {
-                assert_eq!(path, proc_exe.as_path());
-                Some(PathBuf::from(old_image.clone()))
-            });
-            assert_eq!(selection.serving, [Some(proc_exe.clone()), None]);
-            assert!(!selection.warn);
-        }
-    }
-
-    #[test]
     fn linux_uses_live_slot_images_and_ignores_the_pair_after_move_back() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
@@ -502,6 +451,54 @@ mod tests {
             Some(executable.as_path())
         );
         assert!(!selection.warn);
+
+        let uid = unsafe { libc::geteuid() };
+        let runtime = format!("/run/user/{uid}");
+        let bus = format!("unix:path={runtime}/bus");
+        let foreign_runtime = format!("/run/user/{}", u32::from(uid == 0));
+        let foreign_bus = format!("unix:path={foreign_runtime}/bus");
+        let foreign = [
+            (OsStr::new("XDG_RUNTIME_DIR"), OsStr::new(&foreign_runtime)),
+            (
+                OsStr::new("DBUS_SESSION_BUS_ADDRESS"),
+                OsStr::new(&foreign_bus),
+            ),
+        ];
+        let mut deleted = executable.as_os_str().to_owned();
+        deleted.push(" (deleted)");
+        for inherited in [&foreign[..0], &foreign[..]] {
+            let during_roll = |name: &str| {
+                let command = systemd_show(name);
+                let mut env: std::collections::BTreeMap<_, _> = inherited.iter().copied().collect();
+                // Apply the real child command's overrides to the simulated parent environment.
+                for (key, value) in command.get_envs() {
+                    if let Some(value) = value {
+                        env.insert(key, value);
+                    } else {
+                        env.remove(key);
+                    }
+                }
+                assert_eq!(
+                    env.get(OsStr::new("XDG_RUNTIME_DIR")),
+                    Some(&OsStr::new(&runtime))
+                );
+                assert_eq!(
+                    env.get(OsStr::new("DBUS_SESSION_BUS_ADDRESS")),
+                    Some(&OsStr::new(&bus))
+                );
+                if name == b {
+                    Some("LoadState=loaded\nActiveState=activating\nMainPID=42\n".into())
+                } else {
+                    show(name)
+                }
+            };
+            let selection = linux(home, "builder", &executable, during_roll, |path| {
+                assert_eq!(Some(path), image("41").as_deref());
+                Some(PathBuf::from(deleted.clone()))
+            });
+            assert_eq!(selection.serving, [None, image("41")]);
+            assert!(!selection.warn);
+        }
 
         for name in [a, b] {
             fs::remove_file(config.join(name)).unwrap();
