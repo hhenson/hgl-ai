@@ -832,6 +832,30 @@ Local quick checks and a train override accepting an external pass or
 waiver remain separate work. Never substitute
 individual `override merge` pushes for one verified train.
 
+Before asking the receiver about queued heads, the lander checks each against
+published `main`. If it cannot establish the base for one head, that ask
+waits on line 1 while independent asks can proceed. Incomplete merge
+history still holds the whole train. The lander states a separate refusal
+for each confirmed conflict and forms the train from the remaining asks
+in the same look. A pinned gate still gets
+its decision before the waiting group. A skipped visit stays unknown until
+a later look can ask about the open pull request.
+
+Within one workspace the lander keeps the fetched history and merge tree
+for an unchanged head and published base, and the staged commit for the
+same first parent. It checks the live refs again. It asks the receiver again
+before reading evidence for admission because the branch can leave and
+return to the same head, or the task or closing issues can change without
+a new commit. It reads current evidence and settings again for each decision.
+
+The health check `landing_to_gate` shows each repository's last interval
+in milliseconds from first observing a successful landing to sending the next
+gate request. Settlement retries count toward the wait. The sample uses
+the send time once the hub confirms dispatch, even if no builder replies.
+A hub error leaves the wait open. The check also shows the current wait,
+including time with an empty queue. A later landing starts a new interval. Samples start
+over when the service restarts.
+
 The dispatch journal records
 the first parent, visit and overlapping PRs for each member in `train`.
 Each look judges them again, then tries new asks in queue order.

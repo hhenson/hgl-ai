@@ -313,6 +313,12 @@ fn turn(b: &Value, v: u32) -> Result<()> {
             "invalid refused Ready"
         );
     }
+    if let Some(parts) = b.get("last_message_parts") {
+        ensure!(
+            parts.as_u64().is_some_and(|count| count > 0),
+            "invalid last message part count"
+        );
+    }
     if b["phase"] == "round-end-done" {
         ensure!(
             b["forge_has"] == true

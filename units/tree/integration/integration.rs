@@ -456,6 +456,21 @@ fn a_copy_drops_read_only_cmake_output_and_leaves_the_primary_intact() {
     );
 }
 
+#[test]
+fn a_copy_with_a_root_marker_starts_without_output_or_its_roots_record() {
+    let f = Fixture::new();
+    let worker = dir(&f.ok(&["make"], make()));
+    fs::write(worker.join("build/CMakeCache.txt"), "paths").unwrap();
+    fs::write(worker.join("build/out"), "original").unwrap();
+    fs::write(worker.join("tmp/build-generation"), "roots").unwrap();
+
+    let test = dir(&f.ok(&["copy"], copy("test", &f.head)));
+    assert!(fs::read_dir(test.join("build")).unwrap().next().is_none());
+    assert!(!test.join("tmp/build-generation").try_exists().unwrap());
+    assert!(worker.join("build/CMakeCache.txt").is_file());
+    assert!(worker.join("tmp/build-generation").is_file());
+}
+
 /// The builder starts cold without a record, so a missing one stops no copy. A record
 /// without its output is not copied.
 #[test]

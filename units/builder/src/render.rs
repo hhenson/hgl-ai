@@ -1242,6 +1242,22 @@ fn status_warnings(out: &mut String, row: &Value) {
 }
 
 fn status_extras(out: &mut String, row: &Value) {
+    for resource in row
+        .get("resources")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let field = |key| clean(opt_str(resource, key).unwrap_or_default(), 64);
+        let _ = writeln!(
+            out,
+            "resource {}/{} {} {}",
+            field("name"),
+            field("mode"),
+            field("status"),
+            field("key")
+        );
+    }
     if let Some(why) = opt_str(row, "cxx_cache_unsaved") {
         let _ = writeln!(out, "C++ cache not saved: {}", clean(why, 240));
     }

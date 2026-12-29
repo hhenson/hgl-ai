@@ -1,6 +1,6 @@
 //! Commands read the public document and its archive. All edits go through
 //! req.rules.set with the caller's hub identity.
-use crate::{hold, store, view, ways};
+use crate::{flow, hold, store, view, ways};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, builder::NonEmptyStringValueParser};
 use hgl_ai_kit::{
@@ -108,6 +108,7 @@ impl LogFilter {
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum Section {
     Ways,
+    Flow,
     Schedules,
     #[value(alias = "screen_rules")]
     Screen,
@@ -193,6 +194,15 @@ async fn load_revision(h: &dyn Hub, revision: Option<u64>) -> Result<(u64, Value
 
 fn show_section(section: Section, revision: u64, document: &Value) -> Result<Done> {
     let (key, kept, text) = match section {
+        Section::Flow => {
+            let kept = document.get("flow").cloned().unwrap_or_else(|| json!([]));
+            let mut value = json!({"revision":revision,"flow":kept});
+            let warnings = flow::warnings(&value["flow"]);
+            if !warnings.is_empty() {
+                value["warnings"] = json!(warnings);
+            }
+            return output(value);
+        }
         Section::Ways => {
             let kept = document.get("ways").cloned().unwrap_or_else(|| json!({}));
             let text = ways::lines(&kept);
@@ -268,7 +278,12 @@ pub async fn run(h: &dyn Hub, args: &[String], request: Option<&Value>) -> Resul
             if let Some(section) = section {
                 return show_section(section, revision, &document);
             }
-            return output(json!({"revision":revision,"document":document}));
+            let mut value = json!({"revision":revision,"document":document});
+            let warnings = flow::warnings(&value["document"]["flow"]);
+            if !warnings.is_empty() {
+                value["warnings"] = json!(warnings);
+            }
+            return output(value);
         }
         Group::Rules(Cmd::Diff { from, to }) => {
             let (from_rev, from_doc) = load_revision(h, Some(from)).await?;
