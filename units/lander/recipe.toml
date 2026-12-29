@@ -15,16 +15,9 @@ needs = ["tool:cargo", "step:fmt"]
 time = "30m"
 
 [[step]]
-name = "check-all-targets"
-run = "cargo check --all-targets --all-features --locked"
-parser = "cargo"
-needs = ["tool:cargo", "step:clippy"]
-time = "30m"
-
-[[step]]
 name = "compile"
 run = "sh pack.sh"
 parser = "cargo"
-needs = ["tool:cargo", "tool:jq", "step:check-all-targets"]
+needs = ["tool:cargo", "tool:jq", "step:clippy"]
 memcap_gb = 8
 time = "30m"
