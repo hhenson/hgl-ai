@@ -107,7 +107,11 @@ fn check(source: &dyn Source) -> Result<Report> {
             !link.starts_with('/') && parts.eq(expected.split('/'))
         }) && source.exists(&format!("{target}/SKILL.md"))?;
         if !is_mirror {
-            report.push(Finding::new("skill-mirror", path, format!("link to {target}")));
+            report.push(Finding::new(
+                "skill-mirror",
+                path,
+                format!("link to {target}"),
+            ));
         }
     }
     Ok(report)
@@ -212,10 +216,9 @@ fn check_body(
 
         let mut links = Vec::new();
         if fence.is_none() {
-            for captures in re!(
-                r"(?:\[[^\]\n]*\]\(\s*|^ {0,3}\[[^\]\n]+\]:\s*)(?:<([^>]+)>|([^\s)]+)|\))"
-            )
-            .captures_iter(line)
+            for captures in
+                re!(r"(?:\[[^\]\n]*\]\(\s*|^ {0,3}\[[^\]\n]+\]:\s*)(?:<([^>]+)>|([^\s)]+)|\))")
+                    .captures_iter(line)
             {
                 links.push(captures.get(0).unwrap().range());
                 if let Some(target) = captures.get(1).or_else(|| captures.get(2)) {
@@ -286,7 +289,10 @@ fn resolve(directory: &str, target: &str) -> Option<String> {
     let mut parts: Vec<_> = if target.starts_with('/') {
         Vec::new()
     } else {
-        directory.split('/').filter(|part| !part.is_empty()).collect()
+        directory
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .collect()
     };
     for part in target.split('/') {
         match part {
