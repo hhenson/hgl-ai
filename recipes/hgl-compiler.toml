@@ -26,8 +26,8 @@ env = { HGL_HGRAPH_REPO = "hgraph", HGL_HGRAPH_TAG_FILE = "HGRAPH_TAG", HGL_HGRA
 # Caps marked #2975 are about 1.3 times the highest peak in the hub's records
 # of 117 Linux builds (2026-12-03 to 12-22, GiB; none hit a cap):
 #   sdk-plain 13.2, runtime-sanitize 10.4, runtime-plain 10.3, core-cases 7.9.
-#   sdk-sanitize 21.8: a checkout with no gate list runs the full suite, so
-#   this is sdk-sanitize-full's peak. The gate list alone peaked at 16.0.
+#   sdk-sanitize-full 21.8: from checkouts with no gate list, whose sample
+#   ran the full suite. Its cap keeps more room.
 #   sdk-full 12.5: two runs at 12 jobs or fewer, so its cap keeps more room.
 # Linux admission reserves the larger of jobs x memory_per_job_mib and the
 # recent peak plus margin, the latter clamped to the cap. The SDK, core-cases
@@ -39,7 +39,10 @@ env = { HGL_HGRAPH_REPO = "hgraph", HGL_HGRAPH_TAG_FILE = "HGRAPH_TAG", HGL_HGRA
 # on each platform. Other pull requests keep the reduced gate.
 [release]
 paths = ["docs/releases"]
-steps = ["test-full", "sdk-full", "sdk-sanitize-full", "macos-sdk-full", "macos-sdk-sanitize-full"]
+steps = [
+    "test-full", "sdk-full", "sdk-sanitize-full",
+    "macos-sdk-full", "macos-sdk-sanitize-full", "macos-core-cases-sanitize",
+]
 
 # The only authorized installer and its helper scripts.
 # The builder fetches this pin only on a cache miss. HGRAPH_TAG comes from the job.
@@ -227,6 +230,7 @@ exec cargo test --workspace "$@"
 run.macos = '''
 set -e
 set -- --no-fail-fast --locked --config profile.dev.opt-level=1 --config "profile.dev.package.'*'.opt-level=3" --message-format=json
+if [ -x scripts/test-workspace.sh ]; then exec scripts/test-workspace.sh "$@"; fi
 if [ -f scripts/run-test-programs ]; then exec python3 scripts/run-test-programs "$@"; fi
 exec cargo test --workspace "$@"
 '''
@@ -369,7 +373,7 @@ time = "20m"
 parser = "ctest"
 needs = ["step:runtime-sanitize", "sdk:hgraph-deps"]
 
-# Both PR SDK modes sample the gate list. Nightly and release run all ignored cases.
+# The plain SDK step samples the gate list. Nightly and release run all ignored cases.
 # The SDK script divides the step budget by up to eight cases and exports
 # the quotient as CMAKE_BUILD_PARALLEL_LEVEL (hgl-ai#2035).
 [[step]]
@@ -425,73 +429,10 @@ time = "90m"
 parser = "cargo"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "tool:g++-15"]
 
-# The SDK script ignores the gate list when sanitizer flags are set.
-# Pass exact names to libtest on PRs. Older checkouts have no list and
-# still run all ignored cases. Keep the script's per-case job split.
-# Libtest succeeds on unmatched names. Check the actual passing names
-# in both samples and require at least one pass even without a list.
-[[step]]
-cxx_cache = { source = "ccache-linux", mode = "sanitize", direct = true }
-name = "sdk-sanitize"
-on = ["pull-request"]
-paths = [
-    "runtime/**", "native/**", "HGRAPH_TAG", "scripts/**", "Cargo.*", ".cargo/**",
-    "crates/hgl_hgraph*/**", "crates/hgl_cpp*/**", "crates/hgl_targets/**",
-    "crates/hgl_driver/**", "crates/hgl_cli/src/**", "crates/hgl_cli/tests/hgraph*",
-    "crates/hgl_cli/tests/hgraph/**", "crates/hgl_cli/tests/cpp*",
-    "crates/hgl_cli/tests/cpp/**",
-]
-address_limit = false
-run = '''
-set -e
-export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TAG:-$(cat HGRAPH_TAG)}"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "missing SDK manifest $HGL_HGRAPH_SDK/hgl-sdk.txt" >&2; exit 1; }
-export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
-jobs=$CMAKE_BUILD_PARALLEL_LEVEL
-cases=$((jobs < 8 ? jobs : 8))
-export CMAKE_BUILD_PARALLEL_LEVEL=$((jobs / cases))
-target=hgraph
-[ -f crates/hgl_cli/tests/$target.rs ] || target=cpp
-gate=crates/hgl_cli/tests/$target/gate.txt
-results=$(mktemp -d "${TMPDIR:?}/sdk.XXXXXXXX")
-trap 'rm -rf "$results"' EXIT
-set --
-if [ -f "$gate" ]; then
-    [ -s "$gate" ] || { echo "empty SDK gate list" >&2; exit 1; }
-    LC_ALL=C sort "$gate" > "$results/expected"
-    set -- --exact --
-    while IFS= read -r name || [ -n "$name" ]; do
-        set -- "$@" "$name"
-    done < "$gate"
-fi
-# POSIX sh reports only tee's status. Preserve Cargo's, including 137.
-tee_status=0
-{
-    status=0
-    cargo test --locked -p hgl_cli --test "$target" --message-format=json -- --ignored --test-threads="$cases" --format=pretty --color=never "$@" || status=$?
-    echo "$status" > "$results/status"
-} | tee "$results/log" || tee_status=$?
-read -r status < "$results/status"
-[ "$status" -eq 0 ] || exit "$status"
-[ "$tee_status" -eq 0 ] || exit "$tee_status"
-sed -n 's/^test \(.*\) \.\.\. ok$/\1/p' "$results/log" > "$results/passed"
-[ -s "$results/passed" ] || { echo "no SDK cases passed" >&2; exit 1; }
-if [ -f "$results/expected" ]; then
-    LC_ALL=C sort "$results/passed" > "$results/actual"
-    diff -u "$results/expected" "$results/actual"
-fi
-'''
-platforms = ["linux"]
-env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib", HGL_CPP_FLAGS = "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-sanitize" }
-cargo_group = "sdk-sanitize"
-parallel_safe = true
-memory_per_job_mib = 1024
-job_budget_mib = 20480
-min_jobs = 12
-memcap_gb = 29 # #2975
-time = "120m"
-parser = "cargo"
-needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "tool:g++-15"]
-
+# The SDK and Core sanitizers run on nightly and release only (the compiler's
+# issue 3783). As a PR step the Linux SDK sample took 52 minutes of a train and
+# in 35 runs found nothing that sdk-plain had not. The runtime's own sanitizer
+# steps stay on PRs. Revisit this if the full runs catch what the plain gate misses.
 [[step]]
 name = "sdk-sanitize-full"
 on = ["nightly", "release"]
@@ -583,7 +524,7 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "tool:g++-15"]
 #   Run the C++ runtime tests                       -> macos-runtime-plain, macos-runtime-plain-test
 #   Run the C++ runtime tests with sanitizers       -> macos-runtime-sanitize, macos-runtime-sanitize-test
 #   Run the SDK and pinned core checks              -> macos-sdk-plain, macos-core-cases
-#   Run the SDK and pinned core checks with sanitizers -> macos-sdk-sanitize, macos-core-cases-sanitize
+#   Run the SDK and pinned core checks with sanitizers -> macos-sdk-sanitize-full, macos-core-cases-sanitize
 # Deliberate differences from the job:
 # - No Actions caches: the SDK and its dependency prefix come from the
 #   builder's [builder.sdk] (needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"], as on
@@ -770,68 +711,6 @@ parser = "lines"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
 
 [[step]]
-cxx_cache = { source = "ccache-macos", mode = "sanitize", direct = true }
-name = "macos-sdk-sanitize"
-on = ["pull-request"]
-paths = [
-    "runtime/**", "native/**", "HGRAPH_TAG", "scripts/**", "Cargo.*", ".cargo/**",
-    "crates/hgl_hgraph*/**", "crates/hgl_cpp*/**", "crates/hgl_targets/**",
-    "crates/hgl_driver/**", "crates/hgl_cli/src/**", "crates/hgl_cli/tests/hgraph*",
-    "crates/hgl_cli/tests/hgraph/**", "crates/hgl_cli/tests/cpp*",
-    "crates/hgl_cli/tests/cpp/**",
-]
-address_limit = false
-run = '''
-set -e
-export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TAG:-$(cat HGRAPH_TAG)}"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "missing SDK manifest $HGL_HGRAPH_SDK/hgl-sdk.txt" >&2; exit 1; }
-export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
-jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-1}
-cases=$jobs
-export CMAKE_BUILD_PARALLEL_LEVEL=$((jobs / cases))
-target=hgraph
-[ -f crates/hgl_cli/tests/$target.rs ] || target=cpp
-gate=crates/hgl_cli/tests/$target/gate.txt
-results=$(mktemp -d "${TMPDIR:?}/sdk.XXXXXXXX")
-trap 'rm -rf "$results"' EXIT
-set --
-if [ -f "$gate" ]; then
-    [ -s "$gate" ] || { echo "empty SDK gate list" >&2; exit 1; }
-    LC_ALL=C sort "$gate" > "$results/expected"
-    set -- --exact --
-    while IFS= read -r name || [ -n "$name" ]; do
-        set -- "$@" "$name"
-    done < "$gate"
-fi
-# POSIX sh reports only tee's status. Preserve Cargo's, including 137.
-tee_status=0
-{
-    status=0
-    cargo test --locked -p hgl_cli --test "$target" --config "profile.dev.package.'*'.opt-level=3" --message-format=json -- --ignored --test-threads="$cases" --format=pretty --color=never "$@" || status=$?
-    echo "$status" > "$results/status"
-} | tee "$results/log" || tee_status=$?
-read -r status < "$results/status"
-[ "$status" -eq 0 ] || exit "$status"
-[ "$tee_status" -eq 0 ] || exit "$tee_status"
-sed -n 's/^test \(.*\) \.\.\. ok$/\1/p' "$results/log" > "$results/passed"
-[ -s "$results/passed" ] || { echo "no SDK cases passed" >&2; exit 1; }
-if [ -f "$results/expected" ]; then
-    LC_ALL=C sort "$results/passed" > "$results/actual"
-    diff -u "$results/expected" "$results/actual"
-fi
-'''
-platforms = ["macos"]
-env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", HGL_CPP_FLAGS = "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-sanitize" }
-cargo_group = "sdk-sanitize"
-parallel_safe = true
-memory_per_job_mib = 2816
-job_budget_mib = 28160
-min_jobs = 10
-memcap_gb = 36
-time = "120m"
-parser = "cargo"
-needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
-
-[[step]]
 name = "macos-sdk-sanitize-full"
 on = ["nightly", "release"]
 address_limit = false
@@ -864,20 +743,7 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
 [[step]]
 cxx_cache = { source = "ccache-macos", mode = "sanitize", direct = true }
 name = "macos-core-cases-sanitize"
-# Native emission, its inputs and the pinned Core suites. SDK test edits
-# alone exercise the SDK sanitizer without rebuilding all of Core.
-paths = [
-    "runtime/**", "native/**", "HGRAPH_TAG", "scripts/provision-*.sh",
-    "scripts/hgraph-dependencies.sh", "spec/**", "Cargo.*", ".cargo/**",
-    "rust-toolchain*", "crates/*/Cargo.toml", "crates/*/build.rs",
-    "crates/hgl_hgraph*/src/**", "crates/hgl_cpp*/src/**", "crates/hgl_targets/src/**",
-    "crates/hgl_hgraph/ci/**", "crates/hgl_cpp/ci/**",
-    "crates/hgl_driver/src/**", "crates/hgl_cli/src/**", "crates/hgl_diagnostics/src/lib.rs",
-    "crates/hgl_source/src/**", "crates/hgl_lexer/src/**", "crates/hgl_parser/src/**",
-    "crates/hgl_analyser/src/**", "crates/hgl_lower/src/**", "crates/hgl_runner/src/**",
-    "crates/hgl_build_tool/src/main.rs", "crates/hgl_build_tool/src/core_gate*",
-    "crates/hgl_build_tool/src/core_gate/**",
-]
+on = ["nightly", "release"]
 run = '''
 set -e
 export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TAG:-$(cat HGRAPH_TAG)}"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "missing SDK manifest $HGL_HGRAPH_SDK/hgl-sdk.txt" >&2; exit 1; }
