@@ -1,0 +1,16 @@
+{
+  "repo": "sample",
+  "unit": "sample",
+  "step": [
+    {
+      "name": "check",
+      "run": "sh run-check.sh",
+      "needs": [
+        "resource:support_lib/"
+      ],
+      "env": {
+        "SUPPORT_DIR": "${HGL_AI_RESOURCE_SUPPORT_LIB}"
+      }
+    }
+  ]
+}

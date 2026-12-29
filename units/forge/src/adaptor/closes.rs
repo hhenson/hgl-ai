@@ -34,6 +34,21 @@ impl Claim {
     }
 }
 
+/// A saved send can predate the key's latest claim if a retry stopped
+/// between saving that claim and saving the send, or was refused.
+#[derive(Default)]
+pub(super) struct Bounds {
+    claim: Option<Claim>,
+    next: Option<Claim>,
+}
+
+impl Bounds {
+    pub(super) fn contains(&self, row: &Value) -> bool {
+        self.claim.as_ref().is_none_or(|claim| !claim.follows(row))
+            && self.next.as_ref().is_none_or(|next| next.follows(row))
+    }
+}
+
 /// One operation at a time looks at an issue, claims it and closes it.
 #[derive(Default)]
 pub(super) struct Closes(Turns);
@@ -110,6 +125,19 @@ impl Turn<'_> {
             last.free = self.began + self.settle;
             let _ = self.save(&claims, revision).await;
         }
+    }
+
+    /// A write reads its own timeline in spans. Only rows before the next claim
+    /// can confirm it. A write from before claims began precedes the first claim.
+    pub(super) async fn bounds(&self, by: &str) -> Result<Bounds, String> {
+        let (claims, _) = self.claims().await?;
+        let index = claims.iter().position(|c| c.by == by);
+        let mut claims = claims.into_iter();
+        let claim = index.and_then(|i| claims.nth(i));
+        Ok(Bounds {
+            claim,
+            next: claims.next(),
+        })
     }
 
     /// Claims this open issue for `by`, before it sends the close. False: `by` has
