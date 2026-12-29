@@ -1738,6 +1738,15 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
         if !succeeds(bus, BUILDS, &first, &build).await? || !on_target(&build, request) {
             return Ok(None);
         }
+        // The source of a reused pass can be fenced whatever this build and its request say.
+        if let Some(id) = run.as_ref().and_then(|r| r["reused"]["from"].as_str()) {
+            let Some(source) = record(bus, RUNS, id).await? else {
+                return Ok(None);
+            };
+            if fenced(bus, &source).await? {
+                return Ok(None);
+            }
+        }
         let placed = build["ready_placement"].is_string();
         if (placed || request.get("ready_alternatives").is_some())
             && ["platform", "arch"]
@@ -1764,10 +1773,7 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
                 let away = row.is_some_and(|row| row["reused"]["host"] != build["host"])
                     || source["host"] != build["host"]
                     || source["reused"].is_object();
-                if (placed && away)
-                    || ["platform", "arch"].iter().any(|k| source[k] != build[k])
-                    || (of == RUNS && fenced(bus, &source).await?)
-                {
+                if (placed && away) || ["platform", "arch"].iter().any(|k| source[k] != build[k]) {
                     return Ok(None);
                 }
             }
@@ -3142,36 +3148,47 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_placed_ready_takes_no_result_beside_a_fence_of_its_source() {
-        let rig = Rig::new();
-        let (made, mut good) = placed(FIRST, LATER, "build-a");
-        good["reused"] = json!({"from":STRAY,"host":"build-a","how":"pass"});
-        // The source is of another ask, and its retry was fenced.
-        let source = changed(&good, |r| {
-            r["id"] = STRAY.into();
-            r["build"] = "20261217-040000-eeeeee".into();
-            r["asked"]["event"]["build"] = r["build"].clone();
-            r["asked"]["event"]["ask"] = "other".into();
-            r.as_object_mut().unwrap().remove("reused");
-        });
-        rig.put(BUILDS, &made).await;
-        rig.put(RUNS, &good).await;
-        rig.put(RUNS, &source).await;
-        let wait = placed_wait();
-        let found = prove(&rig.bus, &desk(), &wait, &of(&good)).await;
-        let matched = found.unwrap().unwrap();
-        let mut sibling = changed(&source, |r| {
-            r["id"] = "20261217-030000-dddddd".into();
-            r["status"] = "not-run".into();
-            r["steps"] = json!([]);
-            r.as_object_mut().unwrap().remove("tests");
-        });
-        rig.put(RUNS, &sibling).await;
-        assert!(rig.proves(&wait, &of(&good)).await.is_some());
-        sibling["ready_rebuild"] = true.into();
-        rig.put(RUNS, &sibling).await;
-        for wait in [wait, matched] {
-            assert!(rig.proves(&wait, &of(&good)).await.is_none());
+    async fn a_ready_takes_no_result_beside_a_fence_of_its_source() {
+        const OTHER: &str = "20261217-040000-eeeeee";
+        // The source is of a placed build in both. The borrower need not be.
+        for borrower_placed in [true, false] {
+            let rig = Rig::new();
+            let (mut made, mut good) = placed(FIRST, LATER, "build-a");
+            if !borrower_placed {
+                made.as_object_mut().unwrap().remove("ready_placement");
+            }
+            good["reused"] = json!({"from":STRAY,"host":"build-a","how":"pass"});
+            // The source is of another ask, and its retry was fenced.
+            let (mut lent, mut source) = placed(OTHER, STRAY, "build-a");
+            lent["asked"]["request"]["env"]["id"] = "other".into();
+            source["asked"]["event"]["ask"] = "other".into();
+            for row in [&made, &lent] {
+                rig.put(BUILDS, row).await;
+            }
+            for row in [&good, &source] {
+                rig.put(RUNS, row).await;
+            }
+            let wait = placed_wait();
+            let found = prove(&rig.bus, &desk(), &wait, &of(&good)).await;
+            let matched = found.unwrap().unwrap();
+            let mut sibling = changed(&source, |r| {
+                r["id"] = "20261217-030000-dddddd".into();
+                r["status"] = "not-run".into();
+                r["steps"] = json!([]);
+                r.as_object_mut().unwrap().remove("tests");
+            });
+            rig.put(RUNS, &sibling).await;
+            for wait in [&wait, &matched] {
+                let found = rig.proves(wait, &of(&good)).await;
+                assert!(found.is_some(), "placed: {borrower_placed}");
+            }
+            // No replacement of the lent build exists yet.
+            sibling["ready_rebuild"] = true.into();
+            rig.put(RUNS, &sibling).await;
+            for wait in [&wait, &matched] {
+                let found = rig.proves(wait, &of(&good)).await;
+                assert!(found.is_none(), "placed: {borrower_placed}");
+            }
         }
     }
 

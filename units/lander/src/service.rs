@@ -1788,7 +1788,8 @@ impl Lander {
             if live {
                 lane.train = Some(train::Train::live());
             }
-            let form = self.form_train(lane, &r, &s, &asks, &refused_visits, pinned_gate);
+            let formation = pinned_gate.map_or(train::Formation::All, train::Formation::Pinned);
+            let form = self.form_train(lane, &r, &s, &asks, &refused_visits, formation);
             let mut result = Box::pin(form).await;
             // Once the pinned gate has had its decision, waiting work can
             // receive its usual visit checks and train statuses.
@@ -1818,7 +1819,14 @@ impl Lander {
                     .await;
                 if result.is_ok() && asks.iter().any(|(ask, _)| !pinned.contains(&ask.pr)) {
                     lane.train.as_mut().expect("train").start_formation();
-                    let form = self.form_train(lane, &r, &s, &asks, &refused_visits, None);
+                    let form = self.form_train(
+                        lane,
+                        &r,
+                        &s,
+                        &asks,
+                        &refused_visits,
+                        train::Formation::Later,
+                    );
                     result = Box::pin(form).await;
                 }
             }

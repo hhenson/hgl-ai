@@ -67,6 +67,39 @@ async fn an_ask_appended_during_judgement_does_not_delay_a_passed_train() -> Res
 }
 
 #[tokio::test]
+async fn a_verdict_during_later_judgement_lands_in_the_next_round() -> Result<()> {
+    let (run, later) = repository(&["src/a", "src/b"], 1).await?;
+    assert!(!run.lander.exercise_train("demo").await?);
+    let tip = saved_tip(&run).await?;
+    for ask in later {
+        let reply = run.fleet.ask("coordinator", ask).await?;
+        assert_eq!(reply.state, Said::Accepted);
+    }
+    caught_up(&run).await?;
+
+    let questions = run.fleet.rig.primary.path().join("hooks/questions");
+    let before = std::fs::read_to_string(&questions)?.len();
+    let mut round = pin!(run.lander.exercise_train("demo"));
+    let judging = held_at(&run.hub, round.as_mut(), "get:doc.rules.rules", |_| {
+        let asked = std::fs::read_to_string(&questions).unwrap();
+        asked[before..].lines().any(|pr| pr == "35")
+    })
+    .await;
+    let passed = pass_tip(&run, &tip).await;
+    judging.open();
+    passed?;
+    assert!(!round.await?);
+    assert!(landings(&run.hub).is_empty());
+    let status = told(&run.hub, 35).pop().unwrap();
+    assert!(row(&status, 9).1.starts_with("next train member"));
+
+    assert!(run.lander.exercise_train("demo").await?);
+    assert_eq!(landings(&run.hub), [34]);
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn normal_loop_limits_the_batch_and_waits_for_a_place() -> Result<()> {
     let work = Work::Planned(TESTS, &[("unit", false)]);
     let (run, _) = repository_play(TESTS, &["src/a", "src/b", "src/c"], 3, work).await?;
