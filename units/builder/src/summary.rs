@@ -218,6 +218,7 @@ pub(crate) mod tests {
             ended_at: None,
             wall_ms: 75_000,
             log_dir: "/w/build-logs/20261127-083000-3fa9c1".into(),
+            resources: Vec::new(),
             steps: vec![],
             total_steps: None,
             errors: vec![],

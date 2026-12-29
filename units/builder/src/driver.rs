@@ -261,6 +261,7 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
         ended_at: None,
         wall_ms: 0,
         log_dir: log_dir.display().to_string(),
+        resources: Vec::new(),
         steps: Vec::new(),
         total_steps: None,
         errors: Vec::new(),

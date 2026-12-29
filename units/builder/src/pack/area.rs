@@ -42,7 +42,7 @@ pub(super) fn check_suites(
     (platform, arch): (Platform, &str),
     packed: &BTreeSet<String>,
 ) -> Result<()> {
-    let recipe = Recipe::parse(tests)?;
+    let recipe = Recipe::test_plan(tests)?;
     let run: BTreeSet<String> = recipe
         .steps
         .iter()
