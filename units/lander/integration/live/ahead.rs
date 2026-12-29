@@ -738,6 +738,7 @@ mod train {
     mod live;
     mod red;
     mod replay;
+    mod solo;
     mod trial;
     mod units;
 
