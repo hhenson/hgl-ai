@@ -137,13 +137,13 @@ async fn load(hub: &dyn Hub, head: &Head, reading: &Reading) -> Result<Option<Pi
         .flat_map(|section| section.parts.iter().map(String::as_str))
         .collect();
     let total = parts.len();
-    let reads = stream::iter(
+    let mut reads = stream::iter(
         parts
             .into_iter()
             .map(|part| read_named_doc(hub, format!("{PARTS}{part}"), part)),
     )
-    .buffer_unordered(INDEX_READS);
-    futures::pin_mut!(reads);
+    .buffer_unordered(INDEX_READS)
+    .boxed();
     let mut texts = BTreeMap::new();
     while let Some(read) = reads.next().await {
         reading

@@ -1237,10 +1237,12 @@ fn read_named_doc<'a, T: Send + 'a>(
 fn index_reads<'a>(
     hub: &'a dyn Hub,
     places: &'a [u64],
-) -> impl futures::Stream<Item = Result<Entry>> + 'a {
+) -> futures::stream::BoxStream<'a, Result<Entry>> {
     use futures::{StreamExt, stream};
 
-    stream::iter(places.iter().map(move |&seq| Entry::read(hub, seq))).buffered(INDEX_READS)
+    stream::iter(places.iter().map(move |&seq| Entry::read(hub, seq)))
+        .buffered(INDEX_READS)
+        .boxed()
 }
 
 async fn read_entries(
@@ -1251,8 +1253,7 @@ async fn read_entries(
 ) -> Result<Vec<Entry>> {
     use futures::StreamExt;
 
-    let reads = index_reads(hub, places);
-    futures::pin_mut!(reads);
+    let mut reads = index_reads(hub, places);
     let mut entries = Vec::with_capacity(places.len());
     reading.step(what, 0, places.len()).await;
     while let Some(entry) = reads.next().await {
@@ -1302,8 +1303,7 @@ async fn replay(
     let mut decisions = BTreeMap::new();
     let mut excluded = BTreeMap::new();
     let mut pending_tail = None;
-    let reads = index_reads(hub, &places);
-    futures::pin_mut!(reads);
+    let mut reads = index_reads(hub, &places);
     reading.step("events read", 0, total).await;
     while let Some(entry) = reads.next().await {
         let entry = entry?;
@@ -1477,9 +1477,8 @@ async fn repair_partial(
         } else {
             1
         };
-        let reads = stream::iter(keys.into_iter().map(|(n, key)| read_named_doc(hub, key, n)))
-            .buffered(parallel);
-        futures::pin_mut!(reads);
+        let requests = keys.into_iter().map(|(n, key)| read_named_doc(hub, key, n));
+        let mut reads = stream::iter(requests).buffered(parallel).boxed();
         while let Some(row) = reads.next().await {
             let (n, key, old) = row?;
             reading.step(&what, n, total).await;
