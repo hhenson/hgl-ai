@@ -715,7 +715,10 @@ async fn a_ready_rule_selects_what_goes_out_after_push() {
                     {"name":"docs","status":"skipped","selection":"unrelated"}]},
             "test":{"id":"run-1","host":"tester-a","platform":"macos","arch":"aarch64",
                 "status":"pass","steps":[{"name":"unit","status":"pass"},
-                    {"name":"gate","status":"skipped","left_for":"train"}]}
+                    {"name":"gate","status":"skipped","left_for":"train",
+                        "trigger_skip":"trigger-mismatch"},
+                    {"name":"release","status":"skipped","reason":"",
+                        "trigger_skip":"release-only"}]}
         }})),
     };
     let ready = note_send::stamp_ready(
@@ -735,6 +738,7 @@ async fn a_ready_rule_selects_what_goes_out_after_push() {
     assert!(text.contains("- unit pass"));
     assert!(text.contains("- docs skipped (unrelated to the change)"));
     assert!(text.contains("- gate skipped (left to the landing group)"));
+    assert!(text.contains("- release skipped (release-only)"));
     assert!(text.contains(
         "Release tests pending.\n\nThe bridge added this result after the author's text above."
     ));

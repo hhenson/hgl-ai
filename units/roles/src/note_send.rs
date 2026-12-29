@@ -649,10 +649,10 @@ fn result_line(text: &mut String, label: &str, id: &Value, result: &Value) {
                     ("skipped", _, selection) if selection == "unrelated" => {
                         "unrelated to the change"
                     }
-                    ("skipped" | "not-run", _, _) => step["reason"]
-                        .as_str()
-                        .or_else(|| step["trigger_skip"].as_str())
-                        .or_else(|| step["selection"].as_str())
+                    ("skipped" | "not-run", _, _) => ["reason", "trigger_skip", "selection"]
+                        .into_iter()
+                        .filter_map(|key| step[key].as_str())
+                        .find(|reason| !reason.trim().is_empty())
                         .unwrap_or("reason unknown"),
                     _ => "",
                 };
@@ -698,9 +698,14 @@ pub(crate) fn work_result(item: &Item) -> String {
     );
     let build_id = &body[if test { "build" } else { "id" }];
     if !result.is_object() {
+        let unknown = if test {
+            "The platform, host, test run and steps are unknown to the bridge."
+        } else {
+            "The platform, host and steps are unknown to the bridge."
+        };
         let _ = write!(
             text,
-            "Build {}. The platform, host, test run and steps are unknown to the bridge.",
+            "Build {}. {unknown}",
             single_line(stated(build_id), 160)
         );
         return text;
