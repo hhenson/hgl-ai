@@ -54,8 +54,13 @@ fn probe(program: impl AsRef<std::ffi::OsStr>) -> Command {
 
 /// The probe changes only its own namespace and exits before exec. It has
 /// no writable executor roots or descendants to record (BUILD-19).
+///
+/// # Safety
+/// The caller must ensure `trial` is safe to run after fork in a multithreaded
+/// process. It must use only async-signal-safe operations, without allocation,
+/// locking or unwinding.
 #[cfg(target_os = "linux")]
-pub(super) fn trial_mounts(
+pub(super) unsafe fn trial_mounts(
     mut trial: impl FnMut() -> i32 + Send + Sync + 'static,
 ) -> io::Result<Option<i32>> {
     use std::os::unix::process::CommandExt;
@@ -65,7 +70,8 @@ pub(super) fn trial_mounts(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // SAFETY: the mount trial uses only raw syscalls and errno handling.
+    // SAFETY: the caller guarantees the callback is safe here. _exit is
+    // async-signal-safe and prevents the child from executing a program.
     unsafe {
         command.pre_exec(move || libc::_exit(trial()));
     }

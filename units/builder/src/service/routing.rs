@@ -14,7 +14,7 @@ pub(super) const NO_PAIR: &str = "no eligible Ready builder and tester";
 enum Target<'a> {
     Request(Option<&'a str>),
     // Admission at the delivery address, with the original envelope.
-    Admission(&'a str, &'a Value),
+    Admission(&'a str, &'a Message),
     // A build that moves, as a request, with what its former attempt chose from main.
     Moved(Option<&'a str>, &'a Value),
     // A Ready on this host alone, by the recipe that is installed there.
@@ -27,6 +27,15 @@ enum Target<'a> {
     Later,
     // The builder of this host alone, as if the operator had resumed it and it were up.
     Resumed(&'a str),
+}
+
+/// The kit keeps its pass marker private and off the wire. Only a passed
+/// copy keeps the shared request's reply binding when it names a host
+/// (kit/src/hub.rs, `saved_reply_target_keeps_the_original_binding_after_a_pass`).
+fn passed_copy(request: &Message) -> Result<bool> {
+    let mut shared = request.clone();
+    shared.env.host = None;
+    Ok(request.reply_target()? == shared.reply_target()?)
 }
 
 // A request may have a perfectly good destination even when the
@@ -420,9 +429,9 @@ impl Worker {
             Target::Admission(here, request)
                 if recipe.is_none()
                     && own.is_some_and(|own| own != here)
-                    && request["env"]["host"] == here =>
+                    && request.env.host.as_deref() == Some(here) =>
             {
-                !ready::pinned(h, request).await?
+                passed_copy(request)? && !ready::pinned(h, &request.to_json()).await?
             }
             _ => false,
         };
@@ -826,7 +835,7 @@ impl Worker {
                 h,
                 &m.body,
                 Some(&m.env.sender),
-                Target::Admission(here, &r["asked"]["request"]),
+                Target::Admission(here, m),
                 None,
                 None,
             )

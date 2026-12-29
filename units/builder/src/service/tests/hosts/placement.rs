@@ -35,15 +35,10 @@ pub(super) async fn pair(site: &Site, arch: &str) -> Worker {
     Worker::new(lane)
 }
 
-#[tokio::test(start_paused = true)]
-async fn passed_iterate_reaches_a_peer_without_the_exact_recipe() {
+async fn worker_iterate() -> (Site, Site, Message) {
     let (memory, _) = fleet();
     let linux = Site::new(&memory, LINUX).await;
     let mac = Site::new(&memory, MAC).await;
-    let head = "a".repeat(40);
-    let exact = mac.worker.lane.cfg.root.join("placement").join(&head);
-    fs::create_dir_all(&exact).unwrap();
-    fs::write(exact.join("demo"), format!("{RECIPE}platforms=['linux']\n")).unwrap();
     let mut ask = role_request(FIRST);
     ask.env.sender = format!("bridge.{MAC}");
     ask.body["purpose"] = "iterate".into();
@@ -51,6 +46,17 @@ async fn passed_iterate_reaches_a_peer_without_the_exact_recipe() {
     for key in ["platform", "arch"] {
         ask.body.as_object_mut().unwrap().remove(key);
     }
+    (linux, mac, ask)
+}
+
+#[tokio::test(start_paused = true)]
+async fn passed_iterate_reaches_a_peer_without_the_exact_recipe() {
+    let (linux, mac, ask) = worker_iterate().await;
+    let h = linux.h.as_ref();
+    let head = "a".repeat(40);
+    let exact = mac.worker.lane.cfg.root.join("placement").join(&head);
+    fs::create_dir_all(&exact).unwrap();
+    fs::write(exact.join("demo"), format!("{RECIPE}platforms=['linux']\n")).unwrap();
     assert_eq!(
         mac.worker
             .route(mac.h.as_ref(), &ask)
@@ -59,19 +65,29 @@ async fn passed_iterate_reaches_a_peer_without_the_exact_recipe() {
             .as_deref(),
         Some(LINUX)
     );
-    ask.env.host = Some(LINUX.into());
-    let h = linux.h.as_ref();
     linux.control("draining").await;
-    // A direct request cannot override sibling affinity.
-    assert!(linux.worker.request(linux.h.clone(), &ask).await.is_err());
     ready_placement::give(h, &ask, LINUX, true, 0).await;
+    // The same kind, id and address on a direct request prove no pass.
+    let mut direct = ask.clone();
+    direct.env.host = Some(LINUX.into());
+    assert!(
+        linux
+            .worker
+            .request(linux.h.clone(), &direct)
+            .await
+            .is_err()
+    );
+    let mut deliveries = h.addressed_requests("builder").await.unwrap();
+    mac.h.pass(&ask, LINUX).await.unwrap();
+    let delivery = deliveries.next().await.unwrap().unwrap();
+    let ask = delivery.message.as_ref().unwrap();
     // A known recipe still takes precedence over the pass.
     let local = linux.worker.lane.cfg.root.join("placement").join(&head);
     fs::create_dir_all(&local).unwrap();
     fs::write(local.join("demo"), RECIPE).unwrap();
-    assert!(linux.worker.request(linux.h.clone(), &ask).await.is_err());
+    assert!(linux.worker.request(linux.h.clone(), ask).await.is_err());
     fs::remove_file(local.join("demo")).unwrap();
-    linux.worker.request(linux.h.clone(), &ask).await.unwrap();
+    linux.worker.request(linux.h.clone(), ask).await.unwrap();
     assert_eq!(get(h, FIRST).await.unwrap().value["host"], LINUX);
     linux.worker.quiesce();
     linux.worker.drained().await;
@@ -79,17 +95,8 @@ async fn passed_iterate_reaches_a_peer_without_the_exact_recipe() {
 
 #[tokio::test(start_paused = true)]
 async fn worker_affinity_requires_a_builder_that_can_serve_the_recipe() {
-    let (memory, _) = fleet();
-    let linux = Site::new(&memory, LINUX).await;
-    let mac = Site::new(&memory, MAC).await;
+    let (linux, mac, mut ask) = worker_iterate().await;
     let h = linux.h.as_ref();
-    let mut ask = role_request(FIRST);
-    ask.env.sender = format!("bridge.{MAC}");
-    ask.body["purpose"] = "iterate".into();
-    ask.body["worktree_trigger"] = "manual".into();
-    for key in ["platform", "arch"] {
-        ask.body.as_object_mut().unwrap().remove(key);
-    }
     let snapshot = format!("doc.builder.placement.{}.demo", "a".repeat(40));
     for (suffix, expected) in [
         ("platforms=['linux']\n", Some(LINUX)),

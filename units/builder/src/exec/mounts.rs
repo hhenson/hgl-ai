@@ -221,7 +221,9 @@ fn trial() -> io::Result<Option<i32>> {
     let mut mounts = Mounts(Vec::new());
     mounts.add("/usr", "trial")?;
     let mut setup = mounts.setup("/")?;
-    super::launch::trial_mounts(move || trial_status(setup()))
+    // SAFETY: setup prepares all storage before fork. The child uses only
+    // raw syscalls and errno handling, then maps the result to an exit code.
+    unsafe { super::launch::trial_mounts(move || trial_status(setup())) }
 }
 
 fn trial_status(result: Result<(), SetupError>) -> i32 {
