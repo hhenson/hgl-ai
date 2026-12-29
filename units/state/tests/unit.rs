@@ -8974,55 +8974,6 @@ async fn a_blocked_turn_waits_for_the_owner_despite_a_park_for_room() {
 }
 
 #[tokio::test]
-async fn status_prefers_worker_stops_to_automatic_waits() {
-    for (stop, expected) in [
-        ("build", "owner blocked"),
-        ("question", "owner blocked"),
-        ("memory", "operator"),
-        ("idle", "operator"),
-    ] {
-        let (_, c) = context();
-        let p = Projector::default();
-        let prior = if stop == "idle" {
-            example("evt.roles.ready.v1", "with-headline")
-        } else {
-            park_for("allowance")
-        };
-        apply(&p, &c, prior, 1).await;
-        let before = get(&c, "task.demo.12").await;
-        let waiting_on = if stop == "idle" { "review" } else { "allowance" };
-        assert_eq!(before["state"]["for"], waiting_on);
-
-        if matches!(stop, "build" | "question") {
-            let mut blocked = example("evt.roles.blocked.v1", "blocked");
-            if stop == "question" {
-                blocked["env"]["about"]["ask"] = json!("q-0123abcd");
-            }
-            apply(&p, &c, blocked, 2).await;
-        } else {
-            let mut decision = escalation("the worker needs help")[0].clone();
-            decision["body"]["rule"] = json!(if stop == "idle" {
-                "worker-stalled"
-            } else {
-                "turn-failed"
-            });
-            decision["body"]["trigger"] = json!(2);
-            apply(&p, &c, decision, 3).await;
-        }
-        apply(&p, &c, park_for("allowance"), 4).await;
-        let shown = status(&c, &[]).await.unwrap().text;
-        let line = shown
-            .lines()
-            .find(|line| line.starts_with("demo#12 "))
-            .unwrap();
-        assert!(
-            line.contains(" WAITING ") && line.contains(expected),
-            "{stop}: {line}"
-        );
-    }
-}
-
-#[tokio::test]
 async fn a_task_shows_the_headline_of_its_newest_ready_that_states_one() {
     let (_, c) = context();
     let p = Projector::default();

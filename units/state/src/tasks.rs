@@ -17,12 +17,6 @@ const NOT_RUN: &str = "not-run";
 /// ask (hgl-ai#4213). `state.detail` keeps the reason. No reason can read the
 /// same: `single_line` puts a backslash before each quote of one.
 pub(super) const HELD_ASSIGN: &str = r#"an "assign" waits behind an unanswered ask"#;
-pub(super) const BLOCKED_DETAIL: &str = "blocked: ";
-pub(super) const OPERATOR_DETAIL: &str = "operator: ";
-
-pub(super) fn says_blocked(detail: &str) -> bool {
-    detail == "blocked" || detail.starts_with(BLOCKED_DETAIL)
-}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct LastNote {
@@ -259,9 +253,6 @@ enum Wait {
         place: u64,
         turn: String,
     },
-    Operator {
-        place: u64,
-    },
     Landing,
 }
 
@@ -287,8 +278,6 @@ pub(super) struct Work {
     not_run: BTreeMap<u64, Wait>,
     // The question of each evt.roles.blocked that named one, by its place.
     blocked_asks: BTreeMap<u64, String>,
-    #[serde(default)]
-    halt_from: u64,
     // The places of the events that told of a refused commit.
     refused_commits: BTreeSet<u64>,
     // The ends of turns that a restart cut short before any commit.
@@ -599,14 +588,7 @@ impl Work {
         } else {
             None
         };
-        self.waiting.retain(|key, (previous_on, previous_detail)| match key {
-            Wait::Owner { .. }
-                if e.b["action"] == "park"
-                    && previous_on == "owner"
-                    && says_blocked(previous_detail) =>
-            {
-                true
-            }
+        self.waiting.retain(|key, _| match key {
             Wait::Owner {
                 question_trigger: previous,
                 ..
@@ -651,12 +633,10 @@ impl Work {
         }
     }
     fn unblock(&mut self, origin: u64) {
-        self.halt_from = self.halt_from.max(origin);
         self.waiting.retain(|key, _| match key {
             Wait::Owner { place, .. }
             | Wait::Admission { place, .. }
-            | Wait::Refused { place, .. }
-            | Wait::Operator { place } => *place >= origin,
+            | Wait::Refused { place, .. } => *place >= origin,
             _ => true,
         });
     }
@@ -722,28 +702,6 @@ impl Work {
                     .retain(|key, _| !matches!(key, Wait::Admission { .. }));
             }
         }
-        if b["action"] == "escalate" {
-            match text(&b["rule"]) {
-                "turn-failed-retrying" => return,
-                "worker-stalled" | "turn-failed" => {
-                    if current
-                        && let Some(place) = b["trigger"].as_u64()
-                        && place >= self.halt_from
-                    {
-                        self.halt_from = place;
-                        self.waiting
-                            .retain(|key, _| !matches!(key, Wait::Operator { .. }));
-                        self.wait(
-                            Wait::Operator { place },
-                            "owner",
-                            &format!("{OPERATOR_DETAIL}{}", text(&b["reason"])),
-                        );
-                    }
-                    return;
-                }
-                _ => (),
-            }
-        }
         if b["state"] != "applied" {
             return;
         }
@@ -798,12 +756,7 @@ impl Work {
             "block" | "park" | "escalate" => {
                 // The contract has `for` on a park alone.
                 let on = b["for"].as_str().unwrap_or("owner");
-                let reason = text(&b["reason"]);
-                if b["rule"] == "worker-blocked" {
-                    self.block(e, on, &format!("{BLOCKED_DETAIL}{reason}"), fleet);
-                } else {
-                    self.block(e, on, reason, fleet);
-                }
+                self.block(e, on, text(&b["reason"]), fleet)
             }
             "unblock" => self.unblock(place),
             action if directed(action) => {
@@ -937,11 +890,6 @@ impl Work {
         }
         match text(&b["phase"]) {
             "started" => {
-                if b["seat"]["kind"] == "worker" && !state.is_empty() {
-                    self.halt_from = self.halt_from.max(e.msg.place.seq);
-                    self.waiting
-                        .retain(|key, _| !matches!(key, Wait::Operator { .. }));
-                }
                 self.holds.remove(&seat);
                 self.waiting.remove(&Wait::Bound(note_address(&b["seat"])));
                 self.waiting.remove(&Wait::Allowance(seat.clone()));
@@ -1383,19 +1331,6 @@ impl Work {
         }
         if !self.tests.is_empty() || !self.progress.is_empty() {
             return ("TESTING", "", "", false);
-        }
-        if let Some((_, detail)) = self.waiting.iter().find_map(|(key, wait)| {
-            (matches!(key, Wait::Owner { .. }) && wait.0 == "owner" && says_blocked(&wait.1))
-                .then_some(wait)
-        }) {
-            return ("WAITING", "owner", detail, false);
-        }
-        if let Some((_, detail)) = self
-            .waiting
-            .iter()
-            .find_map(|(key, wait)| matches!(key, Wait::Operator { .. }).then_some(wait))
-        {
-            return ("WAITING", "owner", detail, false);
         }
         if !self.holds.is_empty() {
             return ("WAITING", "hold", "", false);

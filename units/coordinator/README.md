@@ -1181,7 +1181,8 @@ the event, and the task's end takes back what is not out. Where the rules name
 one controller seat, each sends one `note.escalate`. One whose note was held
 back before #3677 goes out at the task's next visit unless the task has ended
 or the worker's next turn has started. A stop that still stands gets one
-follow-up on the first scheduler tick at least a day after the note went out.
+follow-up at least a day after the note went out. Scheduler ticks check for
+due follow-ups even when the task has no new events.
 A failed turn whose request goes out again after a release pass uses
 `turn-failed-retrying`.
 

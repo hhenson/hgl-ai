@@ -2,7 +2,7 @@
 //! views read the published documents, so they agree with other readers.
 use super::*;
 use crate::redact::{escape_json, single_line};
-use crate::tasks::{HELD_ASSIGN, OPERATOR_DETAIL, says_blocked};
+use crate::tasks::HELD_ASSIGN;
 use anyhow::bail;
 use hgl_ai_kit::{
     Answer, Draft, Reply, State,
@@ -1230,12 +1230,6 @@ fn wait_name(task: &Value) -> &str {
     let state = &task["state"];
     if state["paused"] == true {
         "paused"
-    } else if state["for"] == "owner" {
-        match text(&state["detail"]) {
-            detail if says_blocked(detail) => "owner blocked",
-            detail if detail.starts_with(OPERATOR_DETAIL) => "operator",
-            _ => "owner",
-        }
     } else {
         text(&state["for"])
     }

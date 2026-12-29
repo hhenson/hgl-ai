@@ -31,6 +31,15 @@ fn failed(p: &Player, id: &str, edit: impl FnOnce(&mut Message)) -> Message {
 }
 
 pub(super) fn blocked(p: &Player, id: &str, seat: Option<Value>) -> Message {
+    blocked_with(p, id, seat, |_| ())
+}
+
+fn blocked_with(
+    p: &Player,
+    id: &str,
+    seat: Option<Value>,
+    edit: impl FnOnce(&mut Message),
+) -> Message {
     let mut m = event("roles/evt.roles.blocked.v1.examples/ok/blocked", 0);
     m.env.id = id.into();
     if let Some(seat) = seat {
@@ -38,6 +47,7 @@ pub(super) fn blocked(p: &Player, id: &str, seat: Option<Value>) -> Message {
         m.env.seat_parts = Some(serde_json::from_value::<Seat>(seat).unwrap().into());
     }
     m.body["text"] = json!("[claude] Blocked: demo#12 waits on demo#41.\ntoken=sekrit-0123456789");
+    edit(&mut m);
     inject(p, &mut m);
     m
 }
@@ -71,14 +81,7 @@ pub(super) async fn check_follow_up(p: &Player, ctx: &Ctx, first_line: &str) {
         ("later", 86_400, 2),
     ] {
         p.clock.advance(chrono::Duration::seconds(seconds));
-        let mut tick = event("scheduler/evt.scheduler.tick.v1.examples/ok/manual", 0);
-        tick.env.id = format!("follow-up-{id}");
-        tick.env.time = p.clock.now();
-        tick.body["due"] = json!(hgl_ai_kit::clock::utc_stamp(tick.env.time));
-        tick.body["not_after"] = json!(hgl_ai_kit::clock::utc_stamp(
-            tick.env.time + chrono::Duration::minutes(2),
-        ));
-        inject(p, &mut tick);
+        let tick = follow_up_tick(p, id);
         for _ in 0..2 {
             play(ctx, &tick).await;
             assert_eq!(all(p, "note.escalate").len(), count, "{id}");
@@ -93,6 +96,18 @@ pub(super) async fn check_follow_up(p: &Player, ctx: &Ctx, first_line: &str) {
     assert_eq!(notes[1].env.about, original.env.about);
 }
 
+fn follow_up_tick(p: &Player, id: &str) -> Message {
+    let mut tick = event("scheduler/evt.scheduler.tick.v1.examples/ok/manual", 0);
+    tick.env.id = format!("follow-up-{id}");
+    tick.env.time = p.clock.now();
+    tick.body["due"] = json!(hgl_ai_kit::clock::utc_stamp(tick.env.time));
+    tick.body["not_after"] = json!(hgl_ai_kit::clock::utc_stamp(
+        tick.env.time + chrono::Duration::minutes(2),
+    ));
+    inject(p, &mut tick);
+    tick
+}
+
 #[tokio::test]
 async fn worker_blocks_and_idle_ends_are_reported_again_after_a_day() {
     for (kind, first_line) in [
@@ -104,19 +119,36 @@ async fn worker_blocks_and_idle_ends_are_reported_again_after_a_day() {
         let stop = if kind == "idle" {
             idle(&p, "idle-stop", |_| ())
         } else {
-            let mut m = blocked(&p, "blocked-fixture", worker());
-            m.env.id = "blocked-stop".into();
-            m.body["text"] = json!(format!("{first_line}\nextra detail"));
-            if kind == "question" {
-                m.env.about.as_mut().unwrap().ask = Some("q-0123abcd".into());
-            }
-            inject(&p, &mut m);
-            m
+            blocked_with(&p, "blocked-stop", worker(), |m| {
+                m.body["text"] = json!(format!("{first_line}\nextra detail"));
+                if kind == "question" {
+                    m.env.about.as_mut().unwrap().ask = Some("q-0123abcd".into());
+                }
+            })
         };
         for _ in 0..2 {
             play(&ctx, &stop).await;
         }
         check_follow_up(&p, &ctx, first_line).await;
+    }
+}
+
+#[tokio::test]
+async fn a_new_turn_or_task_closure_cancels_the_follow_up() {
+    for closed in [false, true] {
+        let (p, _, ctx) = coding().await;
+        play(&ctx, &idle(&p, "idle-stop", |_| ())).await;
+        assert_eq!(all(&p, "note.escalate").len(), 1);
+        p.clock.advance(chrono::Duration::hours(23));
+        if closed {
+            close(&p, &ctx).await;
+        } else {
+            play(&ctx, &turn(&p, "started", "resumed", |_| ())).await;
+        }
+        p.clock.advance(chrono::Duration::hours(1));
+        play(&ctx, &follow_up_tick(&p, "recovered")).await;
+        assert_eq!(all(&p, "note.escalate").len(), 1);
+        assert_eq!(told(&p).len(), 1);
     }
 }
 
@@ -748,6 +780,9 @@ async fn a_kept_note_goes_out_once_or_ends_with_the_next_turn() {
         assert_eq!(said.len(), 1, "seats {seats}");
         assert_eq!(said[0].body["to"], Value::Null, "seats {seats}");
         assert_eq!(said[0].body["state"], "not-acted", "seats {seats}");
+        p.clock.advance(chrono::Duration::days(1));
+        play(&ctx, &follow_up_tick(&p, "no-controller")).await;
+        assert_eq!(told(&p).len(), 1, "seats {seats}");
         assert!(all(&p, "note.escalate").is_empty(), "seats {seats}");
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
