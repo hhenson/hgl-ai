@@ -1237,6 +1237,20 @@ the count). Records from before this have none, and the builder does not add it 
 
 ## Compiler cache
 
+Linux builder jobs use a private user and mount namespace for each recipe
+step. The checkout appears at `/mnt/hgl/src`, the output at `/mnt/hgl/build`
+and each installed SDK directory at `/mnt/hgl/HGL_SDK_<NAME>`. Later steps
+see the same names, including in CMake files. The lane needs a non-root
+account, unprivileged user namespaces and an existing `/mnt` directory.
+Keep job and SDK roots outside `/mnt`, which the child covers with a private
+tmpfs. Setup failure stops the step before the recipe runs.
+
+The supervisor keeps the real paths for grants, collection and cleanup.
+It translates the names in logs and parsed failures back to those paths.
+The cache key includes the selected SDK tag and commit on Linux. Precompiled
+headers retain their existing bypass. Foreground checkouts and macOS keep
+their host paths.
+
 Rust steps have no compiler cache. The builder ignores a former `sccache`
 setting and passes no `RUSTC_WRAPPER` or `SCCACHE_*` of its own environment to
 a step.

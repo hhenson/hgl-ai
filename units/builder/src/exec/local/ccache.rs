@@ -175,6 +175,14 @@ pub(crate) fn configure(
     }
 }
 
+/// A replacement at the same mounted prefix must miss even if the
+/// translation unit observes identical preprocessed bytes.
+pub(crate) fn key_sdk(env: &mut [(String, String)], tag: &str, commit: &str) {
+    if let Some((_, namespace)) = env.iter_mut().find(|(k, _)| k == "CCACHE_NAMESPACE") {
+        namespace.push_str(&format!(":{tag}:{commit}"));
+    }
+}
+
 /// The scratch file is step-controlled. Use the artifact reader's directory
 /// walk, reject links and special files, and bound reads even if it grows.
 pub(crate) fn stats(ws: &Workspace, scratch: &str) -> Option<CxxStats> {
@@ -355,6 +363,16 @@ fn parse_records(
 #[cfg(test)]
 mod attribution {
     use super::*;
+
+    #[test]
+    fn replacing_the_selected_sdk_under_the_same_tag_changes_the_key() {
+        let key = |commit: &str| {
+            let mut env = [("CCACHE_NAMESPACE".into(), "demo:plain".into())];
+            key_sdk(&mut env, "1.2.3", commit);
+            env
+        };
+        assert_ne!(key(&"a".repeat(40)), key(&"b".repeat(40)));
+    }
 
     #[test]
     fn filename_continuations_are_not_launcher_calls() {

@@ -1,0 +1,282 @@
+//! Private names for a Linux job, installed before cap applies Landlock.
+//! Grants, cleanup records and artifact walks keep their host paths.
+use super::{Executor, Workspace};
+use std::cmp::Reverse;
+use std::ffi::{CStr, CString};
+use std::io::{self, Write};
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::Command;
+use std::ptr;
+
+#[derive(Clone)]
+struct Bind {
+    host: CString,
+    guest: CString,
+}
+
+#[derive(Clone)]
+pub(crate) struct Mounts(Vec<Bind>);
+
+impl Mounts {
+    pub fn for_job(ws: &Workspace, exec: &dyn Executor) -> io::Result<Self> {
+        let sdks = exec
+            .sdk_names()
+            .into_iter()
+            .filter_map(|name| exec.sdk(&name).map(|path| (name, path)));
+        Self::new(ws, sdks)
+    }
+
+    pub fn new(ws: &Workspace, sdks: impl Iterator<Item = (String, String)>) -> io::Result<Self> {
+        let mut mounts = Self(Vec::new());
+        mounts.add(&ws.src, "src")?;
+        mounts.add(&ws.build, "build")?;
+        for (name, path) in sdks {
+            if Path::new(&path).is_dir() {
+                let key = crate::recipe::sdk_var(&name);
+                if !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    return Err(io::Error::other("invalid SDK mount name"));
+                }
+                mounts.add(&path, &key)?;
+            }
+        }
+        // SDK prefixes may nest. Match the longest first.
+        mounts.longest_first();
+        Ok(mounts)
+    }
+
+    fn longest_first(&mut self) {
+        self.0.sort_by_key(|b| Reverse(b.host.as_bytes().len()));
+    }
+
+    // Keep offsets into the original XML intact. Only the parsed diagnostic
+    // fields and the supervisor's error message are intended for display.
+    pub fn restore(&self, value: &mut String) {
+        if value.contains("/mnt/hgl/") {
+            let mut log = Log::new(Vec::new(), self.clone());
+            log.write_all(value.as_bytes()).unwrap();
+            log.flush().unwrap();
+            *value = String::from_utf8(log.file).unwrap();
+        }
+    }
+
+    fn add(&mut self, host: &str, name: &str) -> io::Result<()> {
+        let path = Path::new(host);
+        if !path.is_absolute() || path.parent().is_none() || path.starts_with("/mnt") {
+            return Err(io::Error::other("invalid job mount source"));
+        }
+        self.0.push(Bind {
+            host: CString::new(host.trim_end_matches('/'))?,
+            guest: CString::new(format!("/mnt/hgl/{name}"))?,
+        });
+        Ok(())
+    }
+
+    pub fn translate(&self, value: &str) -> String {
+        let mut out = String::new();
+        let mut rest = value;
+        while let Some(offset) = rest.find('/') {
+            out.push_str(&rest[..offset]);
+            rest = &rest[offset..];
+            if let Some((bind, tail)) = self.0.iter().find_map(|bind| {
+                let tail = rest.strip_prefix(bind.host.to_str().unwrap())?;
+                let boundary = tail.is_empty() || tail.starts_with(['/', ':', ' ', '"', '\'']);
+                boundary.then_some((bind, tail))
+            }) {
+                out.push_str(bind.guest.to_str().unwrap());
+                rest = tail;
+            } else {
+                out.push('/');
+                rest = &rest[1..];
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    pub fn install(&self, command: &mut Command) -> io::Result<()> {
+        let cwd = command.get_current_dir().unwrap_or(Path::new("/"));
+        let cwd = CString::new(self.translate(&cwd.to_string_lossy()))?;
+        let mounts = self.clone();
+        // SAFETY: no preconditions. Preserve numeric IDs. A non-root exec
+        // loses the capabilities used to set up the namespace.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        if uid == 0 {
+            return Err(io::Error::other("job mounts require a non-root builder"));
+        }
+        let users = format!("{uid} {uid} 1\n");
+        let groups = format!("{gid} {gid} 1\n");
+        // SAFETY: prepare all storage before fork. Only raw syscalls and
+        // errno handling in the child, no allocation, locks or shell.
+        unsafe {
+            command.pre_exec(move || {
+                check(libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS))?;
+                mapping(c"/proc/self/uid_map", users.as_bytes())?;
+                mapping(c"/proc/self/setgroups", b"deny")?;
+                mapping(c"/proc/self/gid_map", groups.as_bytes())?;
+                check(libc::mount(
+                    ptr::null(),
+                    c"/".as_ptr(),
+                    ptr::null(),
+                    libc::MS_REC | libc::MS_PRIVATE,
+                    ptr::null(),
+                ))?;
+                check(libc::mount(
+                    c"tmpfs".as_ptr(),
+                    c"/mnt".as_ptr(),
+                    c"tmpfs".as_ptr(),
+                    libc::MS_NOSUID | libc::MS_NODEV,
+                    c"mode=755,size=1m".as_ptr().cast(),
+                ))?;
+                check(libc::mkdir(c"/mnt/hgl".as_ptr(), 0o755))?;
+                for bind in &mounts.0 {
+                    check(libc::mkdir(bind.guest.as_ptr(), 0o755))?;
+                    check(libc::mount(
+                        bind.host.as_ptr(),
+                        bind.guest.as_ptr(),
+                        ptr::null(),
+                        libc::MS_BIND | libc::MS_REC,
+                        ptr::null(),
+                    ))?;
+                }
+                check(libc::chdir(cwd.as_ptr()))?;
+                check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
+            });
+        }
+        Ok(())
+    }
+}
+
+fn check(result: i32) -> io::Result<()> {
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn mapping(path: &CStr, bytes: &[u8]) -> io::Result<()> {
+    // SAFETY: path is terminated and bytes are live for the single write.
+    unsafe {
+        let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+        check(fd)?;
+        let n = libc::write(fd, bytes.as_ptr().cast(), bytes.len());
+        let result = check(n as i32);
+        libc::close(fd);
+        result?;
+        if n as usize != bytes.len() {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+    }
+    Ok(())
+}
+
+/// Translate before parsers read the log. Retain only a possible partial
+/// prefix across reads, including when the diagnostic is not UTF-8.
+pub(super) struct Log<W> {
+    file: W,
+    mounts: Mounts,
+    pending: Vec<u8>,
+}
+
+impl<W: Write> Log<W> {
+    pub fn new(file: W, mounts: Mounts) -> Self {
+        Self {
+            file,
+            mounts,
+            pending: Vec::new(),
+        }
+    }
+
+    fn drain(&mut self, end: bool) -> io::Result<()> {
+        let bytes = &self.pending;
+        let mut start = 0;
+        let mut pos = 0;
+        while let Some(offset) = bytes[pos..].iter().position(|&b| b == b'/') {
+            pos += offset;
+            let tail = &bytes[pos..];
+            let mut partial = false;
+            let found = self.mounts.0.iter().find(|bind| {
+                let guest = bind.guest.as_bytes();
+                partial |= guest.starts_with(tail);
+                tail.strip_prefix(guest).is_some_and(|suffix| {
+                    suffix
+                        .first()
+                        .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+                })
+            });
+            if partial && !end {
+                self.file.write_all(&bytes[start..pos])?;
+                self.pending.drain(..pos);
+                return Ok(());
+            }
+            if let Some(bind) = found {
+                self.file.write_all(&bytes[start..pos])?;
+                self.file.write_all(bind.host.as_bytes())?;
+                pos += bind.guest.as_bytes().len();
+                start = pos;
+            } else {
+                pos += 1;
+            }
+        }
+        self.file.write_all(&bytes[start..])?;
+        self.pending.clear();
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for Log<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.pending.extend_from_slice(bytes);
+        self.drain(false)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.drain(true)?;
+        self.file.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job() -> Mounts {
+        let mut mounts = Mounts(Vec::new());
+        mounts.add("/work/job 1/src", "src").unwrap();
+        mounts.add("/work/job 1/build", "build").unwrap();
+        mounts.add("/sdk", "HGL_SDK_MAIN").unwrap();
+        mounts.add("/sdk/deps", "HGL_SDK_DEPS").unwrap();
+        mounts
+    }
+
+    #[test]
+    fn expanded_paths_and_nested_sdk_prefixes() {
+        let mut mounts = job();
+        mounts.longest_first();
+        assert_eq!(
+            mounts.translate("-I/work/job 1/src/lib -L/sdk/deps/lib:/sdk/bin:/sdk2"),
+            "-I/mnt/hgl/src/lib -L/mnt/hgl/HGL_SDK_DEPS/lib:/mnt/hgl/HGL_SDK_MAIN/bin:/sdk2"
+        );
+        assert_eq!(
+            mounts.translate("/work/job 1/build/ccache"),
+            "/mnt/hgl/build/ccache"
+        );
+    }
+
+    #[test]
+    fn failure_paths_survive_every_pipe_boundary() {
+        let input = b"\xff/mnt/hgl/src/x.cc:3: /mnt/hgl/build/a\n/mnt/hgl/HGL_SDK_DEPS";
+        for i in 0..=input.len() {
+            let mut result = Vec::new();
+            let mut log = Log::new(&mut result, job());
+            log.write_all(&input[..i]).unwrap();
+            log.write_all(&input[i..]).unwrap();
+            log.flush().unwrap();
+            assert_eq!(
+                result,
+                b"\xff/work/job 1/src/x.cc:3: /work/job 1/build/a\n/sdk/deps"
+            );
+        }
+    }
+}

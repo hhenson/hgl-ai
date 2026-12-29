@@ -705,7 +705,7 @@ impl Local {
         launch.step_temp(Path::new(&ws.tmp))?;
         launch.admitted(step.slice.clone());
         let cmd = cmd(&mut launch)?;
-        let run = if self.platform == Platform::Macos {
+        let run = if self.platform == Platform::Macos || ws.job.is_some() {
             launch.run_whole(&cmd, spec, log, cancel)
         } else {
             launch.run(&cmd, spec, log, cancel)
@@ -1952,6 +1952,18 @@ cargo fetch --offline --locked --target "$host""#;
         let rustup = self.toolchain_dir();
         let direct = |launch: &mut super::launch::Launch| {
             if ws.job.is_some() {
+                #[cfg(target_os = "linux")]
+                let mapped = {
+                    let mounts = super::mounts::Mounts::for_job(ws, self)?;
+                    let mut mapped = step.clone();
+                    for (_, value) in &mut mapped.env {
+                        *value = mounts.translate(value);
+                    }
+                    launch.mounts = Some(mounts);
+                    mapped
+                };
+                #[cfg(target_os = "linux")]
+                let step = &mapped;
                 return inherited_step(
                     step,
                     &Path::new(&ws.src).join(&step.cwd),
