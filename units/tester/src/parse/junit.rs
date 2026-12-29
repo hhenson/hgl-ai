@@ -1031,13 +1031,14 @@ fn printed_object(rest: &[u8]) -> Option<usize> {
     // The name ends where a tag's name ends: at any white space (see parse_tag).
     let object = std::str::from_utf8(&rest[1..end]).ok()?;
     let (name, value) = object.split_once(char::is_whitespace)?;
-    let is_name = |name: &str| {
+    let name_fragment = |name: &str| {
         !name.is_empty()
             && name
                 .chars()
                 .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':'))
-            && !report_element(name.trim_end_matches(':').as_bytes())
     };
+    let is_report = |name: &str| report_element(name.trim_end_matches(':').as_bytes());
+    let is_name = |name: &str| name_fragment(name) && !is_report(name);
     fn address_prefix(text: &str) -> Option<&str> {
         let (before, address) = text.rsplit_once(" at 0x")?;
         (!address.is_empty() && address.bytes().all(|b| b.is_ascii_hexdigit())).then_some(before)
@@ -1053,7 +1054,8 @@ fn printed_object(rest: &[u8]) -> Option<usize> {
     };
     if receiver {
         let (method, instance) = object.strip_prefix("bound method ")?.split_once(" of <")?;
-        let qualified = |name: &str| name.split(".<locals>.").all(is_name);
+        let qualified =
+            |name: &str| !is_report(name) && name.split(".<locals>.").all(name_fragment);
         let valid_receiver = if let Some(class) = instance.strip_prefix("class ") {
             is_quoted(class, false) && qualified(&class[1..class.len() - 1])
         } else {
@@ -1122,6 +1124,14 @@ fn text_that_is_no_printed_object_keeps_an_earlier_failure() {
         ),
         (
             "<bound method make.<locals>.Graph.distribute of <tests.make.<locals>.Graph object at 0x7f00>>",
+            true,
+        ),
+        (
+            "<bound method error.<locals>.Graph.run of <tests.error.<locals>.Graph object at 0x7f00>>",
+            true,
+        ),
+        (
+            "<bound method Graph.run of <testcase.<locals>.Graph object at 0x7f00>>",
             true,
         ),
     ] {
