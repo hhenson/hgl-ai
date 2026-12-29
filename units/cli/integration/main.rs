@@ -57,6 +57,28 @@ fn copy(from: &Path, path: &Path) {
 }
 
 #[test]
+fn managed_worker_dispatch_preserves_the_seat_wrapper() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("seat");
+    let root = home.join(".local/bin/v3");
+    fs::create_dir_all(home.join("queue-bridge")).unwrap();
+    let owner = install(&root, "builder", &["build"]);
+    script(
+        &owner,
+        r#"echo 'Only status and log are available on this seat' >&2; exit 2"#,
+    );
+    let pair = dir.path().join("units/builder/bin");
+    fs::create_dir_all(&pair).unwrap();
+    script(&pair.join("builder"), "exit 0");
+    let output = cli(&root).args(["build", "run"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        output.stderr,
+        b"Only status and log are available on this seat\n"
+    );
+}
+
+#[test]
 fn installed_programs_answer_from_the_examples() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
