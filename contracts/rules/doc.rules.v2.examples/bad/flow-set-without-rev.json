@@ -1,0 +1,17 @@
+{
+  "flow": [
+    {
+      "id": "compiler",
+      "steps": {
+        "ready": {
+          "needs": []
+        }
+      },
+      "set": {
+        "at": "20261229T050000Z",
+        "by": "operator",
+        "reason": "the stack is tested once (hgl-ai#6689)"
+      }
+    }
+  ]
+}

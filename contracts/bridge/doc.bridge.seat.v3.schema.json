@@ -115,6 +115,10 @@
           "type": "string",
           "pattern": "^[A-Za-z0-9_-]{1,160}$",
           "description": "Added (card): the envelope id of the `ready` override request that started the turn, where it has no note."
+        },
+        "flow": {
+          "$ref": "../roles/evt.roles.ready.v1.schema.json#/properties/rule",
+          "description": "Added (hgl-ai#6694): `flow` of the turn's request. The bridge takes only a Ready whose `rule` is the same."
         }
       },
       "required": [

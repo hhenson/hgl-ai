@@ -1,0 +1,9 @@
+{
+  "flow": {
+    "hgl-compiler": {
+      "ready": {
+        "needs": []
+      }
+    }
+  }
+}

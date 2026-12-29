@@ -1,0 +1,14 @@
+{
+  "flow": [
+    {
+      "id": "compiler",
+      "steps": {
+        "ready": {
+          "needs": [
+            "tested alone"
+          ]
+        }
+      }
+    }
+  ]
+}
