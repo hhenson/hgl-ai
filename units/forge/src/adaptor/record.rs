@@ -1007,7 +1007,7 @@ pub(super) async fn resume(
         .map(Some)
 }
 
-async fn recorded(hub: &dyn Hub, keys: &[&str], request: &str) -> Outcome<bool> {
+pub(super) async fn recorded(hub: &dyn Hub, keys: &[&str], request: &str) -> Outcome<bool> {
     match hub
         .doc_get(&read_key(request))
         .await

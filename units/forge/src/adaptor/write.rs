@@ -464,6 +464,17 @@ async fn attempt(
             "the adaptor's token is not of the writer_id in [[forge.ready]]: correct one of them",
         ));
     }
+    // Before it looks at the issue: a landing can be closing it now.
+    let turn = match asked.op {
+        Op::Close { number, .. } => Some(
+            ingress
+                .landings
+                .closes
+                .turn(hub, repo, number, ingress.writes.settle_s())
+                .await,
+        ),
+        _ => None,
+    };
     let clock = hub.clock();
     loop {
         let read_at = clock.now();
@@ -543,6 +554,13 @@ async fn attempt(
             .max(ingress.writes.figures.now().0.skew_s);
         saved.record.skew_s = Some(effective_skew);
         target.skew = chrono::Duration::seconds(effective_skew.into());
+        // Its comment comes first, and needs no claim.
+        let turn = turn.as_ref().filter(|_| saved.record.commented);
+        if let Some(turn) = turn {
+            let seen = Some((plan.after, target.before(target.begun)));
+            let claimed = turn.claim(target.writer, &saved.name, seen).await;
+            claimed.map_err(Stop::Again)?;
+        }
         let earlier = saved.record.sent.take();
         *dispatched = None;
         saved.record.sent = Some(Sent {
@@ -557,8 +575,15 @@ async fn attempt(
         });
         saved.save().await?;
         let sent_at = clock.now();
-        let answer = match target.send(&plan).await {
+        let sending = target.send(&plan).await;
+        if let Some(turn) = turn {
+            // An error says that nothing was written.
+            let done = !matches!(sending, Ok(Sending::Lost | Sending::Accepted));
+            turn.ended(&saved.name, done).await;
+        }
+        let answer = match sending {
             Ok(Sending::Made(answer)) => answer,
+            Ok(Sending::Accepted) => Value::Null,
             Ok(Sending::Declined) => {
                 return saved.settle(asked, json!({"outcome":"declined"})).await;
             }

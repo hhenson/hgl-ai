@@ -438,3 +438,21 @@ impl<'a> Pages<'a> {
         Ok(())
     }
 }
+
+/// Whether this answer to a write proves that nothing was written. A gateway or an internal
+/// failure can follow a write that was done.
+pub(crate) fn unwritten(status: u16) -> bool {
+    matches!(
+        status,
+        400..=407
+            | 409..=415
+            | 417
+            | 421..=426
+            | 428
+            | 429
+            | 431
+            | 451
+            | 501
+            | 505
+    )
+}
