@@ -193,7 +193,9 @@ async fn roles_figures_need_the_operator_or_the_owners_tap() {
         revert("back", &before["revision"]),
     ] {
         needs_tap(&ctx, &untapped(m.clone())).await;
-        refused(&ctx, &controller(m), why).await;
+        let mut denied = controller(m);
+        denied.env.id.push_str("-controller");
+        refused(&ctx, &denied, why).await;
     }
 }
 
