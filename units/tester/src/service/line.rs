@@ -126,6 +126,8 @@ impl Line {
         }
     }
 
+    // Builder's Held::order uses the same repository gate policy.
+    // hgl-ai#6952 brings both implementations together.
     fn running_gates(&self) -> HashMap<&str, usize> {
         let mut running = HashMap::new();
         for entry in self.entries.iter().filter(|e| e.gate && e.at != At::Place) {
