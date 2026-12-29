@@ -27,16 +27,13 @@
       ],
       "properties": {
         "repo": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"
+          "$ref": "./cmd.roles.follow.v1.schema.json#/properties/request/properties/repo"
         },
         "issue": {
-          "type": "integer",
-          "minimum": 1
+          "$ref": "./cmd.roles.follow.v1.schema.json#/properties/request/properties/issue"
         },
         "pr": {
-          "type": "integer",
-          "minimum": 1
+          "$ref": "./cmd.roles.follow.v1.schema.json#/properties/request/properties/pr"
         },
         "head": {
           "type": "string",
@@ -97,23 +94,7 @@
       }
     },
     {
-      "properties": {
-        "exit": {
-          "const": 1
-        },
-        "result": {
-          "type": "object",
-          "required": [
-            "error"
-          ],
-          "properties": {
-            "error": {
-              "type": "string",
-              "minLength": 1
-            }
-          }
-        }
-      }
+      "$ref": "./cmd.roles.follow.v1.schema.json#/oneOf/1"
     }
   ]
 }
