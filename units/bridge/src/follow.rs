@@ -282,7 +282,10 @@ impl Input {
             && (row["head"] == self.head
                 || row["notify_parts"]["issue"] == self.issue
                 || row["pr"] == self.pr)
-            && matches!(row["status"].as_str(), Some("queued" | "paused" | "running"))
+            && matches!(
+                row["status"].as_str(),
+                Some("queued" | "paused" | "running")
+            )
     }
 
     fn saved(doc: &Doc) -> Option<Self> {
