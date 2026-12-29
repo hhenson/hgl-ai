@@ -523,6 +523,82 @@ tracked separately in #5587). `--request`, duplicate global flags (`--json`,
 `--host-file`), duplicate or invalid `--repo`, and unknown arguments fail with a
 usage error before reading files, standard input, or the hub.
 
+### Asking triage for more work: the plan
+
+Nothing of this is built yet (#6826). The number of tasks in work is to follow the
+places and the allowance, with no person.
+
+**When.** A watcher looks when the rules, a reading, a binding or the pool change, and
+when time alone changes the answer, as the one of `doc.coordinator.accounts` does. It
+publishes one decision, which the coordinator takes in EVT order. Work is wanted if
+
+- a preferred account is behind: the used percentage of its window is below the target
+  times the part of the window that has passed. With a target of 60 % that is 30 % in
+  the middle of the week. An account with no reading, one that is too old, or a window
+  whose reset has passed is not taken for behind; and
+- the picker could place at least the least number of further tasks now, with the
+  implementor on such an account and room for the reviews. It is tried with imagined
+  tasks of each class, so there is no second count of places. Tasks that wait in the
+  queue are placed first.
+
+**One request.** At most one is out in the whole fleet. It is a `note.triage` with the
+cause `refill`, for one repository, since a pass writes to one alone. The order is
+`queue_priority`, without a repository that is frozen, only followed or at its cap of
+open pull requests. The note has the number of tasks, the most for each class, the
+labels that may be set, and the repository's tasks in hand with the files of their pull
+requests. If the answer leaves places free, the next repository is asked.
+`doc.coordinator.refill` keeps the request, and is written before the note goes out. The
+request is no daily pass for `expected_work` and leaves the count of new issues alone,
+so it is not in `doc.coordinator.triage.<repo>`. It waits while another pass of its
+repository runs.
+
+**The answer.** Triage sets the start labels and takes `blocked` off, then sends one
+event with three lists: the issues released, with class and risk; those unblocked, with
+the blockers that ended; and those that need the owner or the operator, with the reason.
+Triage judges the text, open questions, open changes, clashes of files and holds. The
+bridge refuses a label that the note does not allow, and more releases than it asks for.
+The coordinator starts nothing by the lists: a released task comes by its label event
+and the usual admission. The event ends the request and gives the figures. A turn that
+fails is tried once more after `triage_retry_seconds`.
+
+**Too little.** If every repository was asked and places are still free, the operator
+gets one message with the figures, an `escalate` decision as for `seat-failures`. The
+next one comes only after the places were filled in between. The repositories are asked
+again after `every_seconds`.
+
+**A stall.** `doc.coordinator.refill` says since when places are free while an account
+is behind. The watcher reports a stall once that is longer than the limit, whatever
+became of the request. So a triage seat that does not answer is reported too.
+
+**Settings.** A section `refill` of `doc.rules`, read at each look. Without it, or with
+`enabled` false, no request starts and no stall counts. A request that is out is
+finished.
+
+| Key | What it sets |
+| --- | --- |
+| `enabled` | The switch |
+| `repos` | The repositories that may be asked |
+| `accounts` | The preferred accounts |
+| `window`, `target_pct` | The usage window, such as `week`, and the target at its end |
+| `least_free` | The least number of free places that starts a request |
+| `most_tasks` | The largest number of tasks that one request may release |
+| `every_seconds` | The time before the repositories are asked again |
+| `labels` | The labels that triage may set |
+| `unblock` | Whether triage may take `blocked` off |
+| `stall_limits.places_empty` | How long places may stay empty |
+
+**Order.** Each step is one or more changes of its own, by unit:
+
+1. The contracts (#6833): the section and the limit in `doc.rules.v2`, the
+   request in `note.triage.v1`, the answer `evt.roles.refilled.v1`,
+   `doc.coordinator.refill.v1`, and `evt.watcher.stall.v3`, since the list of stall kinds
+   is closed.
+2. `rules` checks the names in the section. `roles` gets the prompt and the answer, and
+   `bridge` the check of the labels. `state` and `notifier` read the new stall.
+3. `watcher` reports the stall, and the coordinator asks.
+4. The operator writes the section last: an older role would take the request for an
+   ordinary pass and give no answer.
+
 ## The state of each account
 
 `doc.coordinator.accounts` says for each account of the rules, and each model
