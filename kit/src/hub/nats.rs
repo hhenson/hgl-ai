@@ -31,7 +31,7 @@
 //! gives a unit the stream, and this client refuses the subjects that the hub's marks on
 //! the key ([`READ_MARK`]) do not name.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -895,47 +895,46 @@ impl NatsHub {
         entry.await
     }
 
-    /// Read the reader `reader` of `stream` to the end it had when it was made, until
-    /// `visit` says it has what it wants: a read that writers keep adding to still ends,
-    /// and each batch is bounded in time, so a hub that stops answering does not hold it
-    /// (`kv_read::read`).
+    /// Read the reader `reader` of `stream` until the last message says that none is left,
+    /// or `visit` says it has what it wants. False where the read is not known to be whole
+    /// ([`Batches`]): the caller asks a new reader, or fails. Each batch is bounded in
+    /// time, so a hub that stops answering does not hold it (`kv_read::read`).
     async fn read_to_end(
         &self,
         reader: &PullConsumer,
         stream: &str,
         what: &str,
         mut visit: impl FnMut(&jetstream::Message) -> bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let info = reader.cached_info();
-        let mut remaining = info.num_pending;
+        let mut batches = Batches::new(info.num_pending);
         let subject = format!("{API_PREFIX}.CONSUMER.MSG.NEXT.{stream}.{}", info.name);
         let conn = &self.conn;
         let read = async {
-            while remaining > 0 {
-                let count = remaining.min(READ_BATCH as u64);
+            while let Some(count) = batches.next() {
                 let batch = async {
-                    let batch = reader.fetch().max_messages(count as usize).messages();
+                    let batch = reader.fetch().max_messages(count).messages();
                     let mut batch = batch.await.map_err(|e| conn.failed(what, e))?;
-                    let mut received = 0;
                     while let Some(m) = batch.next().await {
-                        received += 1;
-                        if visit(&m.map_err(|e| conn.failed(what, e))?) {
-                            return Ok(None);
+                        let m = m.map_err(|e| conn.failed(what, e))?;
+                        let info = m.info().map_err(|e| HubError::Invalid(e.to_string()))?;
+                        if !batches.given(info.consumer_sequence, info.pending) {
+                            return Err(conn.away(format!("{what}: a message was lost")));
+                        }
+                        if visit(&m) {
+                            return Ok(true);
                         }
                     }
-                    Ok(Some(received))
+                    Ok(false)
                 };
                 let late = |_| conn.away(format!("{what}: no answer in {CONNECT_TIMEOUT:?}"));
                 let batch = tokio::time::timeout(CONNECT_TIMEOUT, batch).await;
-                let Some(received) = batch.map_err(late)?? else {
-                    return Ok(());
-                };
-                if received < count {
-                    break;
+                if batch.map_err(late)?? {
+                    return Ok(true);
                 }
-                remaining -= received;
+                batches.pulled();
             }
-            Ok(())
+            Ok(batches.whole())
         };
         conn.guarded(&subject, read).await
     }
@@ -1848,6 +1847,55 @@ fn msg_id(headers: &async_nats::HeaderMap) -> Option<&str> {
     Some(id.as_str())
 }
 
+/// How far a read of a reader is. The hub ends a pull before it is full where a message
+/// that it was to give is gone, as when a key is written again, or where the connection is
+/// made again. So neither a short pull nor the count is the end: only a message that says
+/// that none is left after it.
+struct Batches {
+    due: u64,
+    seen: u64,
+    /// How many the hub had left after the last message that came.
+    left: u64,
+    /// What had come before this pull.
+    before: u64,
+    /// The pulls in a row that gave none, and those after `due` had come.
+    empty: u32,
+    beyond: u32,
+}
+impl Batches {
+    fn new(due: u64) -> Self {
+        Self {
+            due,
+            seen: 0,
+            left: due,
+            before: 0,
+            empty: 0,
+            beyond: 0,
+        }
+    }
+    /// The size of the next pull, or none where the read is whole or given up.
+    fn next(&self) -> Option<usize> {
+        let goes_on = self.left > 0 && self.empty <= REOPENS && self.beyond <= REOPENS;
+        goes_on.then(|| self.left.min(READ_BATCH as u64) as usize)
+    }
+    /// The delivery numbered `sequence` came, with `left` after it. False where one before
+    /// it did not come.
+    fn given(&mut self, sequence: u64, left: u64) -> bool {
+        self.seen += 1;
+        self.left = left;
+        self.seen == sequence
+    }
+    fn pulled(&mut self) {
+        let gave = self.seen > self.before;
+        self.empty = if gave { 0 } else { self.empty + 1 };
+        self.beyond += u32::from(self.seen >= self.due);
+        self.before = self.seen;
+    }
+    fn whole(&self) -> bool {
+        self.left == 0
+    }
+}
+
 /// A KV message that holds a value, not a delete or a purge (`kv_read::is_put`).
 fn is_put(headers: Option<&async_nats::HeaderMap>) -> bool {
     let Some(headers) = headers else { return true };
@@ -2221,19 +2269,24 @@ impl Hub for NatsHub {
                 filter_subject: format!("$KV.{bucket}.{key}"),
                 ..Default::default()
             };
-            let reader = conn.open(&stream, config).await?;
-            let mut found = None;
-            self.read_to_end(&reader, &stream, &what, |m| {
-                let at = m.info().ok().filter(|i| i.stream_sequence == revision.0);
-                if let Some(i) = at
-                    && is_put(m.headers.as_ref())
-                {
-                    found = Some(doc_of(name, &m.payload, revision.0, i.published));
+            for _ in 0..=REOPENS {
+                let reader = conn.open(&stream, config.clone()).await?;
+                let mut found = None;
+                // The first that comes is the revision, or a later one where it is gone.
+                let whole = self.read_to_end(&reader, &stream, &what, |m| {
+                    let at = m.info().ok().filter(|i| i.stream_sequence == revision.0);
+                    if let Some(i) = at
+                        && is_put(m.headers.as_ref())
+                    {
+                        found = Some(doc_of(name, &m.payload, revision.0, i.published));
+                    }
+                    true
+                });
+                if whole.await? {
+                    return found.transpose();
                 }
-                true
-            })
-            .await?;
-            return found.transpose();
+            }
+            return Err(conn.away(format!("{what}: no read of it was whole")));
         }
         // Not the store's own get by revision, which prints where the subject differs.
         let subject = format!("{API_PREFIX}.DIRECT.GET.{stream}");
@@ -2342,20 +2395,28 @@ impl Hub for NatsHub {
             ..Default::default()
         };
         let stream = format!("KV_{bucket}");
-        let reader = self.conn.open(&stream, config).await?;
-        let mut out = Vec::new();
         let stem = format!("$KV.{bucket}.");
-        self.read_to_end(&reader, &stream, &format!("listing {prefix}"), |m| {
-            let key = m.subject.as_str().strip_prefix(&stem).unwrap_or_default();
-            if key.starts_with(keys) && is_put(m.headers.as_ref()) {
-                out.push(format!("doc.{unit}.{key}"));
+        let what = format!("listing {prefix}");
+        for _ in 0..=REOPENS {
+            let reader = self.conn.open(&stream, config.clone()).await?;
+            // A key can come again, as what was done to it since.
+            let mut out = BTreeSet::new();
+            let whole = self.read_to_end(&reader, &stream, &what, |m| {
+                let key = m.subject.as_str().strip_prefix(&stem).unwrap_or_default();
+                if key.starts_with(keys) {
+                    let name = format!("doc.{unit}.{key}");
+                    match is_put(m.headers.as_ref()) {
+                        true => out.insert(name),
+                        false => out.remove(&name),
+                    };
+                }
+                false
+            });
+            if whole.await? {
+                return Ok(out.into_iter().collect());
             }
-            false
-        })
-        .await?;
-        out.sort();
-        out.dedup();
-        Ok(out)
+        }
+        Err(self.conn.away(format!("{what}: no read of it was whole")))
     }
 }
 
@@ -2363,6 +2424,57 @@ impl Hub for NatsHub {
 mod tests {
     use super::*;
     use futures::FutureExt;
+
+    /// Read `due` where the hub gives in turn `pulls`, each so many messages and how many
+    /// are left then, and nothing after them: what came, whether it is whole, and in how
+    /// many pulls.
+    fn read(due: u64, pulls: &[(u64, u64)]) -> (u64, bool, usize) {
+        let (mut read, mut hub, mut asked) = (Batches::new(due), pulls.iter(), 0);
+        while let Some(count) = read.next() {
+            asked += 1;
+            let (gives, left) = hub.next().copied().unwrap_or((0, 0));
+            assert!(gives <= count as u64);
+            for n in (0..gives).rev() {
+                assert!(read.given(read.seen + 1, left + n));
+            }
+            read.pulled();
+        }
+        (read.seen, read.whole(), asked)
+    }
+
+    #[test]
+    fn a_pull_that_ends_early_is_not_the_end_of_the_read() {
+        assert_eq!(read(0, &[]), (0, true, 0));
+        assert_eq!(read(600, &[(256, 344), (256, 88), (88, 0)]), (600, true, 3));
+        assert_eq!(
+            read(600, &[(256, 344), (3, 341), (256, 85), (85, 0)]),
+            (600, true, 4)
+        );
+        // Two keys were written again before the one that stays.
+        assert_eq!(read(3, &[(0, 0), (0, 0), (1, 0)]), (1, true, 3));
+    }
+
+    #[test]
+    fn a_read_goes_on_past_what_was_due_until_none_is_left() {
+        // The first came twice, and the second is still to come.
+        assert_eq!(read(2, &[(2, 1), (1, 0)]), (3, true, 2));
+        // It is written as fast as it is read.
+        let (_, whole, asked) = read(2, &[(2, 2); 9]);
+        assert_eq!((whole, asked), (false, 4));
+    }
+
+    #[test]
+    fn a_read_whose_last_message_did_not_come_is_not_whole() {
+        assert_eq!(read(2, &[(1, 1)]), (1, false, 5));
+        assert_eq!(read(600, &[]), (0, false, 4));
+    }
+
+    #[test]
+    fn a_message_that_did_not_come_shows_in_the_next_number() {
+        let mut read = Batches::new(3);
+        assert!(read.given(1, 2));
+        assert!(!read.given(3, 0));
+    }
 
     #[test]
     fn an_id_is_kept_while_the_stream_may_have_a_message_of_it() {
