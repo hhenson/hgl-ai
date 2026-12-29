@@ -811,6 +811,11 @@ fn public(ask: &Value) -> Value {
             row[key] = value.clone();
         }
     }
+    if matches!(ask["kind"].as_str(), Some("build" | "test"))
+        && let Some(result) = ask.get("result")
+    {
+        row["result"] = result.clone();
+    }
     row
 }
 
@@ -1675,6 +1680,40 @@ pub(super) async fn ready_recorded(bus: &Bus, seat: &Value, ask: &Value) -> Resu
         && targets(&build, seat))
 }
 
+/// The display fields of a verified build or test record.
+fn result_fields(record: &Value) -> Value {
+    let mut fields = json!({});
+    for key in ["id", "head", "platform", "arch", "host", "status"] {
+        if let Some(value) = record.get(key) {
+            fields[key] = value.clone();
+        }
+    }
+    if let Some(steps) = record["steps"].as_array() {
+        let rows = steps
+            .iter()
+            .map(|step| {
+                let mut row = json!({});
+                for key in ["name", "status", "selection", "trigger_skip", "left_for"] {
+                    if let Some(value) = step.get(key) {
+                        row[key] = value.clone();
+                    }
+                }
+                // Reasons can contain command diagnostics. Omit path-like or sensitive text.
+                if let Some(reason) = step["reason"].as_str()
+                    && !reason.contains(['/', '\\'])
+                    && kit::redact::is_plain(reason)
+                    && kit::redact::redact(reason) == reason
+                {
+                    row["reason"] = json!(reason);
+                }
+                row
+            })
+            .collect::<Vec<_>>();
+        fields["steps"] = Value::Array(rows);
+    }
+    fields
+}
+
 /// The builder's or the tester's reply against the records of the work: the
 /// row as verified, with the work that is in force. None: not proven.
 async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<Option<Value>> {
@@ -1896,6 +1935,10 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
         plan(&mut row, ask["kind"].as_str().unwrap_or_default(), &request);
     }
     row["ref"] = json!(work);
+    row["result"] = json!({"build":result_fields(&build)});
+    if let Some(run) = &run {
+        row["result"]["test"] = result_fields(run);
+    }
     Ok(candidate(&bus.senders, value, &row, msg).then_some(row))
 }
 
@@ -2752,6 +2795,12 @@ mod tests {
         let matched = &job.request["notes"][0]["matched"];
         assert_eq!(matched["id"], "ask-a");
         assert_eq!(matched["ref"], id);
+        assert_eq!(matched["result"]["build"]["steps"][0]["name"], "compile");
+        if kind == "test" {
+            assert_eq!(matched["result"]["test"]["steps"][0]["name"], "unit");
+        } else {
+            assert!(matched["result"].get("test").is_none());
+        }
         assert_eq!(
             &admitted.value["turn"]["matched"]["current-result"],
             matched
@@ -3330,6 +3379,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn result_rows_keep_public_reasons_and_omit_private_diagnostics() {
+        let path = ["", "tmp", "work", "config"].join("/");
+        let record = json!({"steps":[
+            {"name":"compile","status":"fail","reason":format!("could not open {path}"),
+                "log_path":path},
+            {"name":"check","status":"fail","reason":"token=private-value"},
+            {"name":"slow","status":"skipped","reason":"scheduled for the train",
+                "trigger_skip":"trigger-mismatch","left_for":"train"}
+        ]});
+        assert_eq!(
+            result_fields(&record)["steps"],
+            json!([
+                {"name":"compile","status":"fail"},
+                {"name":"check","status":"fail"},
+                {"name":"slow","status":"skipped","reason":"scheduled for the train",
+                    "trigger_skip":"trigger-mismatch","left_for":"train"}
+            ])
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_release_pass_agrees_with_its_run_and_its_build() {
         let rig = Rig::new();
@@ -3339,6 +3409,27 @@ mod tests {
         rig.put(BUILDS, &made).await;
         rig.put(RUNS, &good).await;
         assert_eq!(rig.proves(&ask, &of(&good)).await, Some(json!(FIRST)));
+        let matched = prove(&rig.bus, &desk(), &ask, &of(&good))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            matched["result"]["build"],
+            json!({"id":FIRST,"head":H1,"host":"build-a","platform":"linux","arch":"x86_64",
+                "status":"pass","steps":[{"name":"compile","status":"pass"}]})
+        );
+        assert_eq!(
+            matched["result"]["test"],
+            json!({"id":LATER,"head":H1,"host":"tester-a","platform":"linux","arch":"x86_64",
+                "status":"pass","steps":[{"name":"unit","status":"pass"}]})
+        );
+        for steps in [
+            json!([]),
+            json!([{"name":"other","status":"pass","exit":0}]),
+        ] {
+            let said = changed(&good, |r| r["steps"] = steps);
+            assert_eq!(rig.proves(&ask, &of(&said)).await, None);
+        }
         for (key, other) in [
             ("builder", json!("build-b")),
             ("notify", json!("other")),
