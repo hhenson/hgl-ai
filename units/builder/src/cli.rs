@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{Stream, StreamExt, stream};
 use hgl_ai_kit::{
-    Answer, Draft, Hub, HubError, Reply, Running, State, UtcClock,
+    Answer, Draft, HeldDocs, Hub, HubError, Reply, Running, State, UtcClock,
     command::{Command, Ctx, Done, Usage},
     hub::nats::NatsHub,
     settings::{self, HubSettings},
@@ -651,14 +651,82 @@ fn untaken(id: &str, claim: &Value) -> Value {
     }
     row
 }
-/// The landed artifacts that no builder has taken yet: those that are not in `known`.
-async fn all_untaken(h: &dyn Hub, known: &BTreeSet<String>) -> Result<Vec<Value>> {
+/// How many claims are looked up at once.
+const LOOKUPS: usize = 16;
+/// The IDs of the builds and of the claims by a listing of their names. A claim stays when its
+/// build has ended, and a listing can lack a build that the hub has. So who meets a claim
+/// without a listed build looks that build up, and where there is one goes by [`whole`]
+/// (hgl-ai#6659). A listing that lacks claims, or only builds with no claim, is not seen: the
+/// kit gives no sign of it (hgl-ai#6663).
+struct Listed {
+    builds: BTreeSet<String>,
+    claims: BTreeSet<String>,
+}
+async fn listed(h: &dyn Hub) -> Result<Listed> {
+    let ids = |names: Vec<String>, of: &str| -> BTreeSet<String> {
+        let ids = names.iter().filter_map(|name| name.strip_prefix(of));
+        ids.map(str::to_owned).collect()
+    };
+    let claims = ids(h.doc_keys(CLAIMS).await?, CLAIMS);
+    // Second, so that a claim that was just taken has its build here.
+    let builds = ids(h.doc_keys(PREFIX).await?, PREFIX);
+    Ok(Listed { builds, claims })
+}
+/// The landed artifacts that no builder has taken yet. No listed build is read.
+async fn all_untaken(h: &dyn Hub) -> Result<Vec<Value>> {
+    let Listed { builds, claims } = listed(h).await?;
+    let mut lookups = stream::iter(claims.difference(&builds))
+        .map(|id| async move {
+            if h.doc_get(&format!("{PREFIX}{id}")).await?.is_some() {
+                return anyhow::Ok((true, None));
+            }
+            let claim = h.doc_get(&claim_doc(id)).await?;
+            Ok((false, claim.map(|claim| untaken(id, &claim.value))))
+        })
+        .buffered(LOOKUPS);
+    let (mut rows, mut ask) = (Vec::new(), true);
+    while let Some(looked) = lookups.next().await {
+        let (built, row) = looked?;
+        if built && ask {
+            if let Some((_, untaken)) = whole(h).await? {
+                return Ok(untaken);
+            }
+            ask = false;
+        }
+        rows.extend(row);
+    }
+    Ok(rows)
+}
+/// Every build, and the landed artifacts that no builder has taken yet, each from one read
+/// that is whole or an error (hgl-ai#6659). It brings every document, so only what needs
+/// them all, or cannot go by a listing, uses it. `None`: the relay of a turn has no such read.
+async fn whole(h: &dyn Hub) -> Result<Option<(HeldDocs, Vec<Value>)>> {
+    let claims = match h.doc_hold(CLAIMS).await {
+        Ok(held) => held.newest().await?,
+        Err(HubError::Invalid(_)) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    // Second, so that a claim that was just taken has its build here.
+    let builds = h.doc_hold(PREFIX).await?.newest().await?;
+    let untaken = claims.iter().filter_map(|(name, claim)| {
+        let id = name.strip_prefix(CLAIMS)?;
+        let taken = builds.contains_key(&format!("{PREFIX}{id}"));
+        (!taken).then(|| untaken(id, &claim.value))
+    });
+    let untaken = untaken.collect();
+    Ok(Some((builds, untaken)))
+}
+/// In a turn: the landed artifacts that are not in `known`, the builds that a listing gave,
+/// each as its build where it has one all the same.
+async fn unlisted(h: &dyn Hub, known: &BTreeSet<String>) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
     for name in h.doc_keys(CLAIMS).await? {
-        if let Some(id) = name.strip_prefix(CLAIMS)
-            && !known.contains(id)
-            && let Some(claim) = h.doc_get(&name).await?
-        {
+        let Some(id) = name.strip_prefix(CLAIMS).filter(|id| !known.contains(*id)) else {
+            continue;
+        };
+        if let Some(build) = h.doc_get(&format!("{PREFIX}{id}")).await? {
+            rows.push(build.value);
+        } else if let Some(claim) = h.doc_get(&name).await? {
             rows.push(untaken(id, &claim.value));
         }
     }
@@ -752,31 +820,40 @@ impl Filter {
             .all(|(key, want)| want.is_none_or(|want| row[*key] == want))
     }
 
-    async fn newest(&self, h: &dyn Hub, limit: usize) -> Result<Vec<Value>> {
-        let builds = h.doc_keys(PREFIX).await?;
-        let claims = h.doc_keys(CLAIMS).await?;
-        let mut names = BTreeMap::new();
-        for name in &claims {
-            if let Some(id) = name.strip_prefix(CLAIMS) {
-                names.entry(id).or_insert((None, None)).1 = Some(name);
-            }
+    /// Those of `rows` that match, without `limit` in the order given.
+    fn pick<'a>(&self, rows: impl Iterator<Item = &'a Value>) -> Vec<Value> {
+        let mut rows: Vec<_> = rows.filter(|row| self.matches(row)).collect();
+        if let Some(limit) = self.limit {
+            // An ID starts with the time it was made.
+            rows.sort_by(|a, b| b["id"].as_str().cmp(&a["id"].as_str()));
+            rows.truncate(limit);
         }
-        for name in &builds {
-            if let Some(id) = name.strip_prefix(PREFIX) {
-                names.entry(id).or_insert((None, None)).0 = Some(name);
-            }
-        }
+        rows.into_iter().cloned().collect()
+    }
 
+    /// The newest that match: no more documents are read than `limit` needs.
+    async fn newest(&self, h: &dyn Hub, limit: usize) -> Result<Vec<Value>> {
+        let Listed { builds, claims } = listed(h).await?;
+        let ids: BTreeSet<_> = builds.union(&claims).collect();
+        let mut ask = true;
         let mut rows = Vec::new();
         // The ID starts with the time of the request and is the suffix of both keys.
-        for (id, (build, claim)) in names.into_iter().rev() {
-            let mut row = match build {
-                Some(name) => h.doc_get(name).await?.map(|doc| doc.value),
-                None => None,
-            };
-            if let (None, Some(name)) = (&row, claim) {
-                row = h.doc_get(name).await?.map(|doc| untaken(id, &doc.value));
+        for id in ids.into_iter().rev() {
+            let build = h.doc_get(&format!("{PREFIX}{id}")).await?;
+            if ask && build.is_some() && !builds.contains(id) {
+                if let Some((builds, untaken)) = whole(h).await? {
+                    let builds = builds.values().map(|doc| &doc.value);
+                    return Ok(self.pick(builds.chain(&untaken)));
+                }
+                ask = false;
             }
+            let row = match build {
+                Some(doc) => Some(doc.value),
+                None => {
+                    let claim = h.doc_get(&claim_doc(id)).await?;
+                    claim.map(|doc| untaken(id, &doc.value))
+                }
+            };
             if let Some(row) = row.filter(|r| self.matches(r)) {
                 rows.push(row);
                 if rows.len() == limit {
@@ -1090,13 +1167,16 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
             let filter = Filter::parse(args)?;
             let mut rows = if let Some(limit) = filter.limit {
                 filter.newest(h, limit).await?
+            } else if let Some((builds, untaken)) = whole(h).await? {
+                let builds = builds.values().map(|doc| &doc.value);
+                filter.pick(builds.chain(&untaken))
             } else {
                 let mut rows = records(h).await?;
                 let known: BTreeSet<_> = rows
                     .iter()
                     .filter_map(|r| r["id"].as_str().map(str::to_owned))
                     .collect();
-                rows.extend(all_untaken(h, &known).await?);
+                rows.extend(unlisted(h, &known).await?);
                 rows.retain(|row| filter.matches(row));
                 rows
             };
@@ -1148,9 +1228,7 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                 _ => return Err(Usage("builder resources [HOST]".into()).into()),
             };
             names.sort();
-            let builds = h.doc_keys(PREFIX).await?;
-            let known = builds.iter().filter_map(|name| name.strip_prefix(PREFIX));
-            let untaken = all_untaken(h, &known.map(str::to_owned).collect()).await?;
+            let untaken = all_untaken(h).await?;
             let mut rows = Vec::new();
             for name in names {
                 let doc = h.doc_get(&name).await?;
@@ -1552,6 +1630,198 @@ mod tests {
             biased;
             () = old.reached() => panic!("the limited list read an older build"),
             shown = list("--status fail --limit 1") => assert_eq!(shown, vec![id(3)]),
+        }
+    }
+
+    /// What each build has as its status. No builder has taken the last.
+    const STATES: [&str; 4] = ["pass", "fail", "pass", "queued"];
+
+    /// The hub with a claim for each of [`STATES`], and what writes the builds.
+    async fn claimed() -> (
+        hgl_ai_kit::hub::memory::MemoryHub,
+        Arc<dyn Hub>,
+        impl Future<Output = ()>,
+    ) {
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        hub.rights(&crate::rights(false));
+        let builder = hub.connect("builder");
+        let op: Arc<dyn Hub> = Arc::new(hub.connect("operator"));
+        let name = format!("{IN_FORCE}host-a");
+        let figures = json!({"host":"host-a","waiting":0});
+        builder.doc_create(&name, figures).await.unwrap();
+        for n in 0..STATES.len() {
+            let claim = json!({"host":"host-a","asked":{"event":{"body":{
+                "repo":"demo","unit":"kit","platform":"linux"}}}});
+            let name = claim_doc(&nth(n));
+            builder.doc_create(&name, claim).await.unwrap();
+        }
+        let history = async move {
+            for (n, status) in STATES.into_iter().enumerate().take(3) {
+                let row = json!({"id":nth(n),"repo":"demo","unit":"kit","platform":"linux",
+                    "status":status,"host":"host-a","purpose":"artifact"});
+                let name = format!("{PREFIX}{}", nth(n));
+                builder.doc_create(&name, row).await.unwrap();
+            }
+        };
+        (hub, op, history)
+    }
+    fn nth(n: usize) -> String {
+        format!("20261218-16000{n}-7a6b5c")
+    }
+    /// `cmd` shows each build as the hub has it.
+    fn shows_history(cmd: &str, shown: &Value) {
+        if cmd == "resources" {
+            assert_eq!(shown[0]["waiting"], 1);
+            return;
+        }
+        let text = |v: &Value| v.as_str().unwrap().to_owned();
+        let rows = shown.as_array().unwrap().iter();
+        let shown: BTreeMap<_, _> = rows.map(|r| (text(&r["id"]), text(&r["status"]))).collect();
+        let want = STATES.into_iter().enumerate();
+        let want: BTreeMap<_, _> = want.map(|(n, s)| (nth(n), s.to_owned())).collect();
+        assert_eq!(shown, want);
+    }
+
+    /// Let `cmd` come to the held copy of the builds, do `late` there, and give its answer.
+    async fn at_the_look(
+        hub: &hgl_ai_kit::hub::memory::MemoryHub,
+        h: &dyn Hub,
+        (cmd, line): (&str, &str),
+        late: impl Future<Output = ()>,
+    ) -> Value {
+        let args: Vec<_> = line.split_whitespace().map(str::to_owned).collect();
+        let look = hub.gate(&format!("newest:{PREFIX}"));
+        let asked = client(h, cmd, &args, None);
+        tokio::pin!(asked);
+        tokio::select! {
+            biased;
+            () = look.reached() => {}
+            early = &mut asked => {
+                panic!("{cmd} {line}: no look at the builds: {:?}", early.map(|done| done.value))
+            }
+        }
+        late.await;
+        look.open();
+        asked.await.unwrap().value
+    }
+
+    /// hgl-ai#6659: the claims are there, and the builds come while the command reads them.
+    #[tokio::test]
+    async fn a_history_that_comes_late_is_waited_for() {
+        let (hub, op, history) = claimed().await;
+        let shown = at_the_look(&hub, op.as_ref(), ("list", ""), history).await;
+        shows_history("list", &shown);
+        // A read that is not whole gives no state at all.
+        hub.cut(&format!("newest:{PREFIX}"), 0);
+        assert!(client(op.as_ref(), "list", &[], None).await.is_err());
+        for (n, want) in STATES.into_iter().enumerate() {
+            let shown = client(op.as_ref(), "status", &[nth(n)], None).await;
+            assert_eq!(shown.unwrap().value["status"], want);
+        }
+    }
+
+    /// hgl-ai#6659: the claims show that the listing lacks builds, and the whole is read.
+    #[tokio::test]
+    async fn a_listing_that_lacks_builds_gives_way_to_the_whole_history() {
+        use crate::service::{Fault, Faulty};
+        let (hub, op, history) = claimed().await;
+        history.await;
+        let first = format!("{PREFIX}{}", nth(0));
+        let short = Faulty::picked(&op, move |call, name, _| match call {
+            "keys" if name == PREFIX => Fault::Short,
+            // The one that is listed.
+            "get" if name == first => Fault::Invalid,
+            _ => Fault::No,
+        });
+        for asked in [("list", "--limit 4"), ("resources", "")] {
+            let shown = at_the_look(&hub, short.as_ref(), asked, async {}).await;
+            shows_history(asked.0, &shown);
+            hub.cut(&format!("newest:{PREFIX}"), 0);
+            let args: Vec<_> = asked.1.split_whitespace().map(str::to_owned).collect();
+            assert!(client(short.as_ref(), asked.0, &args, None).await.is_err());
+        }
+    }
+
+    /// The hub as in [`claimed`] with its history, and older claims that wait for host-b.
+    async fn backlog() -> (hgl_ai_kit::hub::memory::MemoryHub, Arc<dyn Hub>) {
+        let (hub, op, history) = claimed().await;
+        history.await;
+        let builder = hub.connect("builder");
+        for n in 0..100 {
+            let name = claim_doc(&format!("20261217-160000-{n:06x}"));
+            let claim = json!({"host":"host-b"});
+            builder.doc_create(&name, claim).await.unwrap();
+        }
+        // The held copy is not to be asked.
+        hub.cut(&format!("newest:{PREFIX}"), 0);
+        (hub, op)
+    }
+
+    /// hgl-ai#6659: older artifacts that wait cost a short list nothing.
+    #[tokio::test]
+    async fn a_short_list_reads_the_newest_alone_however_many_artifacts_wait() {
+        use crate::service::{Fault, Faulty};
+        let (_hub, op) = backlog().await;
+        let h = Faulty::picked(&op, |call, name, _| {
+            match call == "get" && !name.ends_with(&nth(3)) && !name.ends_with(&nth(2)) {
+                true => Fault::Invalid,
+                false => Fault::No,
+            }
+        });
+        let args = ["--limit", "2"].map(str::to_owned);
+        let shown = client(h.as_ref(), "list", &args, None).await.unwrap().value;
+        let ids: Vec<_> = shown.as_array().unwrap().iter().map(|r| &r["id"]).collect();
+        assert_eq!(ids, [&json!(nth(3)), &json!(nth(2))]);
+    }
+
+    /// hgl-ai#6659: the artifacts that wait are looked up some at once, and no listed build.
+    #[tokio::test]
+    async fn the_resources_look_up_a_bounded_number_of_claims_at_once() {
+        use crate::service::{Fault, Faulty};
+        use std::sync::atomic::AtomicUsize;
+        let (hub, op) = backlog().await;
+        let begun = Arc::new(AtomicUsize::new(0));
+        let count = begun.clone();
+        let h = Faulty::picked(&op, move |call, name, _| {
+            let Some(id) = name.strip_prefix(PREFIX).filter(|_| call == "get") else {
+                return Fault::No;
+            };
+            count.fetch_add(1, Ordering::SeqCst);
+            match (0..3).any(|n| id == nth(n)) {
+                true => Fault::Invalid,
+                false => Fault::No,
+            }
+        });
+        let first = hub.gate(&format!("get:{PREFIX}20261217-160000-000000"));
+        let asked = client(h.as_ref(), "resources", &[], None);
+        tokio::pin!(asked);
+        tokio::select! {
+            biased;
+            () = first.reached() => {}
+            early = &mut asked => panic!("no lookup: {:?}", early.map(|done| done.value)),
+        }
+        assert_eq!(begun.load(Ordering::SeqCst), LOOKUPS);
+        first.open();
+        shows_history("resources", &asked.await.unwrap().value);
+        assert_eq!(begun.load(Ordering::SeqCst), 101);
+    }
+
+    /// hgl-ai#6659: a turn's relay has the names alone, and they can lack some.
+    #[tokio::test]
+    async fn an_ended_build_that_a_listing_lacks_is_not_shown_as_queued_in_a_turn() {
+        use crate::service::{Fault, Faulty};
+        let (_hub, op, history) = claimed().await;
+        history.await;
+        for fault in [Fault::Short, Fault::No] {
+            let relay = Faulty::unheld(&op, move |call, name, _| match (call, name) {
+                ("keys", PREFIX) => fault,
+                _ => Fault::No,
+            });
+            for (cmd, line) in [("list", ""), ("list", "--limit 9"), ("resources", "")] {
+                let args: Vec<_> = line.split_whitespace().map(str::to_owned).collect();
+                let shown = client(relay.as_ref(), cmd, &args, None).await.unwrap();
+                shows_history(cmd, &shown.value);
+            }
         }
     }
 

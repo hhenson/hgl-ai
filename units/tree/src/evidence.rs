@@ -22,8 +22,9 @@ const TREE_RECORDS: [&str; 8] = [
     "work.json",
     "work.lock",
 ];
-/// Those beside the trees. The second is of a removal that stopped.
-const PLACE_RECORDS: [&str; 2] = ["life.json", ".removal.json"];
+/// Those beside the trees. `opening.json` is one only where tree wrote it.
+/// The last is of a removal that stopped.
+const PLACE_RECORDS: [&str; 3] = ["life.json", crate::reopen::OPENING, ".removal.json"];
 
 impl Trees {
     /// The files directly in the place and in its `trees` that a removal copies. None where
@@ -43,7 +44,9 @@ impl Trees {
                 let entry = entry.map_err(|e| TreeError::io(dir, e))?;
                 let path = entry.path();
                 let kind = entry.file_type().map_err(|e| TreeError::io(&path, e))?;
-                let own = records.iter().any(|name| entry.file_name() == *name);
+                let name = entry.file_name();
+                let theirs = *dir == p.root && name == crate::reopen::OPENING && !p.owns_opening();
+                let own = !theirs && records.iter().any(|own| name == *own);
                 if !kind.is_dir() && !(own && kind.is_file()) {
                     found.push(path);
                 }

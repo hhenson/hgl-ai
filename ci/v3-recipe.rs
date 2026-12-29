@@ -1,9 +1,11 @@
 //! Temporary full-PR plan for one already selected unit (#2653). The enclosing
 //! offline v3 step owns scheduling and limits. No fetch, artifact tester or upload.
 //! `--pack` is the release tests of units instead, from their packs (v3-pack.rs).
+//! `--program NAME MANIFEST` prints where Cargo put a program, from its messages on stdin.
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
+    io::{BufRead, stdin},
     path::Path,
     process::Command,
 };
@@ -12,9 +14,48 @@ use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_checks::recipe::{Arch, Need, Platform, Recipe, Run, Step, StepTrigger};
 use hgl_ai_checks::test_time::paused;
 use regex::{Captures, Regex};
+use serde_json::Value;
 
 #[path = "v3-pack.rs"]
 mod pack;
+
+/// The file that says that an integration recipe has run to its end: it holds the unit.
+const DONE: &str = "HGL_AI_V3_RECIPE_DONE";
+
+/// The program `name` of the package at `manifest`, from the whole message stream of one
+/// successful `cargo build`.
+fn program(messages: impl BufRead, name: &str, manifest: &Path) -> Result<String> {
+    let manifest = fs::canonicalize(manifest)?;
+    let mut found = Vec::new();
+    let mut finished = false;
+    for line in messages.lines() {
+        let message: Value = serde_json::from_str(&line?).context("unreadable Cargo message")?;
+        ensure!(!finished, "a Cargo message after the build's end");
+        match message["reason"].as_str() {
+            Some("build-finished") => {
+                ensure!(message["success"] == true, "the build failed");
+                finished = true;
+            }
+            Some("compiler-artifact") => {
+                let target = &message["target"];
+                let bin = target["kind"].as_array().is_some_and(|kinds| {
+                    kinds.iter().any(|kind| kind == "bin") && target["name"] == name
+                });
+                let own = |path: &str| fs::canonicalize(path).is_ok_and(|path| path == manifest);
+                if bin && message["manifest_path"].as_str().is_some_and(own) {
+                    let path = message["executable"].as_str();
+                    found.push(path.context("a program without a path")?.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    ensure!(finished, "Cargo's messages end before the build does");
+    match <[String; 1]>::try_from(found) {
+        Ok([path]) => Ok(path),
+        Err(found) => bail!("{} programs {name}, not one", found.len()),
+    }
+}
 
 fn run_for(step: &Step, platform: Platform, arch: Arch) -> Option<&str> {
     if step
@@ -120,6 +161,7 @@ fn command(
             command.env_remove(key);
         }
     }
+    command.env_remove(DONE);
     command.envs(environment(recipe, step, own)?);
     Ok(command)
 }
@@ -159,6 +201,12 @@ fn main() -> Result<()> {
     let unit = env::args().nth(1).context("expected unit")?;
     if unit == "--pack" {
         return pack::main(env::args().skip(2));
+    }
+    if unit == "--program" {
+        let name = env::args().nth(2).context("expected a program")?;
+        let manifest = env::args_os().nth(3).context("expected a manifest")?;
+        println!("{}", program(stdin().lock(), &name, Path::new(&manifest))?);
+        return Ok(());
     }
     let snapshot = env::args_os().nth(2).context("missing recipe snapshot")?;
     let integration = snapshot == "integration.toml";
@@ -211,5 +259,8 @@ fn main() -> Result<()> {
         );
     }
     ensure!(!passed.is_empty(), "no applicable steps");
+    if let (true, Some(done)) = (integration, env::var_os(DONE)) {
+        fs::write(done, &unit).context("cannot say that the recipe has run")?;
+    }
     Ok(())
 }

@@ -157,6 +157,31 @@ in_run() {
 tier=
 [ "$integration" = 0 ] || tier=-integration
 step_of() { if listed "$1"; then echo "v3-hub$tier"; else echo "v3$tier"; fi; }
+# A run that judges a change: its base. This comes before the index is read, since with no
+# commit nothing in the checkout is part of the change, a staged path included.
+base=
+if [ -z "$name" ] && [ "$integration$pack" = 00 ]; then
+  # The base is the merge base with HGL_AI_STRUCTURE_BASE if set, else with origin/main,
+  # read as a commit. Unlike the `structure` step, it never falls back to main: an
+  # older main could grant the bootstrap or a skip, and git gives no proof that a ref
+  # is absent rather than unreadable (a dangling symref, a directory it cannot list).
+  # A builder job's prepared base reaches a step through HGL_AI_STRUCTURE_BASE only
+  # (hgl-ai#2439): HEAD's commits are the change's own.
+  if [ -n "${HGL_AI_STRUCTURE_BASE:-}" ]; then
+    ref=$HGL_AI_STRUCTURE_BASE
+  else
+    ref=$(git rev-parse --verify -q 'refs/remotes/origin/main^{commit}') ||
+      die "cannot read origin/main; set HGL_AI_STRUCTURE_BASE (main, for a checkout without a remote) or name a target"
+  fi
+  base=$(git merge-base HEAD "$ref") && [ -n "$base" ] ||
+    die "cannot find the merge base of HEAD and $ref; name a target"
+  head=$(git rev-parse --verify 'HEAD^{commit}') || die "cannot read HEAD"
+  if [ "$head" = "$base" ]; then
+    # No commit is no change. `checks change` would judge the working copy in its place.
+    say "nothing changed against $base"
+    exit 0
+  fi
+fi
 # The units of the tree, by their tracked files, into $scratch/units.
 git ls-files -z units >"$scratch/files.z" || die "cannot list the tracked files of units/"
 lines_of "$scratch/files.z" "$scratch/files"
@@ -199,9 +224,40 @@ checks() {
     fail "units/checks: $1"
 }
 
+# The commits of $1 that the base lacks, along the first parents: each with its subject.
+chain_of() {
+  git rev-list --first-parent --no-commit-header --format='%H %s' "$base..$1" >"$scratch/chain" ||
+    die "cannot read the commits of $1"
+}
+claims_batch() { matches -Eq '^[0-9a-f]+ Batch( .*)?: merge #\+?[0-9]+( at .*)?$' "$scratch/chain"; }
+# Adds what each member of a batch changes to $scratch/changed.z: a later member may restore
+# what an earlier one edits, and the sum then shows neither (hgl-ai#3210). A batch is read as
+# units/checks/src/batch.rs reads it. `checks change` proves the claim before anything is
+# built, so a false one is refused, and only adds targets until then. Each diff counts a
+# submodule as units/checks does, also one that .gitmodules has git ignore.
+add_member_paths() {
+  chain_of HEAD
+  if ! claims_batch; then
+    # A gate build's own merge of the change onto the base is over the batch's tip.
+    parents=$(git rev-list --no-walk --no-commit-header --format=%P HEAD) ||
+      die "cannot read the parents of HEAD"
+    case $parents in
+      "$base "*' '*) return ;;
+      "$base "*) chain_of "${parents#* }" ;;
+      *) return ;;
+    esac
+    claims_batch || return 0
+  fi
+  while read -r commit _; do
+    git diff --ignore-submodules=dirty --name-only -z --no-renames "$commit^1" "$commit" \
+      >>"$scratch/changed.z" ||
+      die "cannot compare $commit with its first parent"
+  done <"$scratch/chain"
+  say "a batch: the paths of each member count, also where a later one restores them"
+}
+
 contracts=0
 kit=0
-base=
 : >"$scratch/selected"
 # Once units/checks exists, it holds the change and lock rules, for every run.
 checked=
@@ -244,25 +300,13 @@ elif [ "$integration" = 1 ]; then
   [ "$hub" = 1 ] || kit=1
   tree_units >"$scratch/selected" || die "cannot read the units"
 else
-  # The base is the merge base with HGL_AI_STRUCTURE_BASE if set, else with origin/main,
-  # read as a commit. Unlike the `structure` step, it never falls back to main: an
-  # older main could grant the bootstrap or a skip, and git gives no proof that a ref
-  # is absent rather than unreadable (a dangling symref, a directory it cannot list).
-  # A builder job's prepared base reaches a step through HGL_AI_STRUCTURE_BASE only
-  # (hgl-ai#2439): HEAD's commits are the change's own.
-  if [ -n "${HGL_AI_STRUCTURE_BASE:-}" ]; then
-    ref=$HGL_AI_STRUCTURE_BASE
-  else
-    ref=$(git rev-parse --verify -q 'refs/remotes/origin/main^{commit}') ||
-      die "cannot read origin/main; set HGL_AI_STRUCTURE_BASE (main, for a checkout without a remote) or name a target"
-  fi
-  base=$(git merge-base HEAD "$ref") && [ -n "$base" ] ||
-    die "cannot find the merge base of HEAD and $ref; name a target"
-  git diff --name-only -z --no-renames "$base" HEAD >"$scratch/changed.z" ||
+  git diff --ignore-submodules=dirty --name-only -z --no-renames "$base" HEAD >"$scratch/changed.z" ||
     die "cannot compare HEAD with $base"
+  # Without units/checks no batch is proved, and the script's own rule takes one area.
+  [ -z "$checked" ] || add_member_paths
   lines_of "$scratch/changed.z" "$scratch/changed"
   if [ ! -s "$scratch/changed" ]; then
-    # The members of a batch may cancel out, and each must still keep the change rule.
+    # Commits that cancel out must still keep the change rule.
     [ -z "$checked" ] || checks change --base "$base"
     stop_on_failure
     say "nothing changed against $base"
@@ -545,7 +589,16 @@ integrate_unit() {
     integrate_target "$1"
     return
   fi
-  integrate "$1" "$1" "$runner" "${1#units/}" integration.toml
+  integrate_recipe "$1" "$1" "${1#units/}"
+}
+# An integration recipe by its runner: `integrate_recipe NAME DIRECTORY UNIT`. An empty or
+# wrong program can exit 0 too, so the runner says by a file that it has run the recipe.
+integrate_recipe() {
+  HGL_AI_V3_RECIPE_DONE=$scratch/done-$key
+  export HGL_AI_V3_RECIPE_DONE
+  integrate "$1" "$2" "$runner" "$3" integration.toml
+  [ -n "$failed" ] || [ "$(cat "$HGL_AI_V3_RECIPE_DONE" 2>/dev/null)" = "$3" ] ||
+    fail "$1: the runner did not finish the recipe"
 }
 integrate_target() { integrate "$1" "$1" cargo test --locked --no-fail-fast --features integration; }
 gate_landing() {
@@ -731,7 +784,7 @@ run_target() {
       if [ -n "$runner" ]; then
         HGL_AI_BUILD_DIR=$scratch/build-landing
         export HGL_AI_BUILD_DIR
-        target landing integrate integration/landing . "$runner" repository integration.toml
+        target landing integrate_recipe integration/landing . repository
       else
         [ -n "${HGL_AI_CI:-}" ] && stub_manifest integration/landing ||
           die "missing integration recipe runner"
@@ -820,9 +873,18 @@ programs=$programs/v3-targets
 runner=
 if [ "$integration" = 1 ] && [ -n "$gated${landing#0}" ] && [ -f ci/v3-recipe.rs ]; then
   prepare_runner
-  CARGO_TARGET_DIR=${programs%/v3-targets} cargo build --quiet --locked --manifest-path "$runner/Cargo.toml" --bin v3-recipe ||
-    die "cannot build the integration recipe runner"
-  runner=${programs%/v3-targets}/debug/v3-recipe
+  # Cargo says where the program is: with a configured target it is in no `debug/` of the
+  # target directory, where an older one may be left (hgl-ai#3554).
+  runner=$(
+    CARGO_TARGET_DIR=${programs%/v3-targets}
+    export CARGO_TARGET_DIR
+    cargo build --quiet --locked --manifest-path "$runner/Cargo.toml" \
+      --message-format=json-render-diagnostics --bin v3-recipe >"$scratch/runner.json" &&
+      cargo run --quiet --offline --locked --manifest-path "$runner/Cargo.toml" --bin v3-recipe -- \
+        --program v3-recipe "$runner/Cargo.toml" <"$scratch/runner.json"
+  ) || die "cannot build the integration recipe runner"
+  [ -f "$runner" ] && [ -x "$runner" ] ||
+    die "Cargo named no integration recipe runner"
 fi
 [ -z "$recipes" ] && [ "$pack" = 0 ] || prepare_runner
 if [ "$pack" = 1 ]; then
