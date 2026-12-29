@@ -116,6 +116,8 @@ Where cap counts a kill for memory that was not the run's own limit, and
 that kill ended the adaptor or the vendor CLI, the turn fails as `crashed`
 with "host out of memory". Another process of the run that was killed that
 way, such as a build, does not change how the turn ended.
+A turn that the provider refused fails as `refused`, with the provider's message in
+`why`, redacted and cut (#4657). A spent allowance is no refusal.
 A commit that hygiene refuses is no crash (#4242): the turn ends `blocked`,
 and one `evt.roles.blocked` has each rule by name, with its file and line,
 in `commit_refused`. It never has the text found. A round end that runs again
@@ -540,7 +542,8 @@ hgl-ai issue new --title T (--body TEXT | --body-file FILE) [--unit NAME] [--jso
 ```
 
 It is one `req.forge.write` with `create_issue` through the relay, in the
-repository of the task. `--unit` gives the one label `unit:NAME`. The bridge
+repository of the task. `--unit` gives the one label `unit:NAME`, and takes a name as
+`file.unit.v1` has it (`^[a-z][a-z0-9-]{0,31}$`). The bridge
 checks it again and names the proposer in the text. Secrets are masked first.
 
 The `key` is a digest of the turn, the repository, the title, the body and the
@@ -1053,12 +1056,12 @@ is the event's kind and ID.
 | The event's link | Where the run writes |
 | --- | --- |
 | a thread of the console (`/t/ID`) | there alone |
-| anything else | in a thread that a search of the run returned, and that names the event's subject as a word of its own. The role looks in the answer of the search, and else in the thread's record, which has its issue, question and context too. A reply elsewhere is refused. Where there is none it writes nothing: unit owner takes no message to a thread that is not there |
+| anything else | in a thread that a search of the run returned, and that names the event's subject as a word of its own. The role looks in the answer of the search, and else in the thread's record, which has its issue, question and context too. A reply elsewhere is refused. Where there is none: in the thread that the note names (`env.about.ask`, #5249), which unit owner opens with that message (#5138). A note that names none leaves nothing to write in |
 
 One message goes out for a wake, and a second is refused. The subject is
 the unit of a roll-back, else the task or the repository, read from the beginning that the
 notifier gives the event's title, as the note has no field for it (#5138). With no subject
-there the run writes nothing. A unit's name can be a common word, such as `owner`, so whether
+there the run writes in the thread that the note names, or nothing. A unit's name can be a common word, such as `owner`, so whether
 a thread that has it is of the unit is the run's to judge.
 
 A run that writes nothing is `clean`, and the role says nothing in its place: the event goes
@@ -1288,8 +1291,8 @@ The v3 binding, request and result conversion, two-part handoff, and
 Ready on a tester pass are new. Roles reads the summary in the adaptor's
 optional `capture` file under the binding's `captures` directory (#2501).
 It also accepts inline `handoff` or `summary`. On failure or missing text
-it omits the model part. Usage fingerprints the binding account because
-the run result gives no vendor account identifier (#2566).
+it omits the model part. Usage goes to the bridge without `account`: the bridge writes the
+fingerprint of the vendor account there (#2566), and one from before #5247 refuses the event.
 
 For #2654 the review cases come from v2 at
 `564092aba6cbcb1e934fbae7079941e4eb86914e`. The review checkout, launch,
@@ -1327,7 +1330,7 @@ cursors, the hub tree registry and the host report. `service.rs` and
 For #2666 the clean and pushed checks stay as moved for #2487. Matched
 replies and the envelope IDs of the handoff have no v2 source at
 `564092aba6cbcb1e934fbae7079941e4eb86914e`, so no v2 test was moved or left
-out. The cases are the matched and refused examples of `cmd.roles.turn.v2`.
+out. The cases are the matched and refused examples of `cmd.roles.turn.v3`.
 
 For #2676 the platform names come from `Target::from_str` and
 `RunArgs.platform` in `crates/hgl-ai/src/cmd/build.rs` at the same commit.
