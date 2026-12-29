@@ -193,8 +193,8 @@ fn a_followup_names_the_unit_and_only_the_built_processor_makes_ready() {
     let text = prompt();
     assert!(
         text.contains("Your branch changes the unit `coordinator`")
-            && text.contains("--unit coordinator --platform linux --body-file -")
-            && text.contains("on linux-x86_64"),
+            && text.contains("--unit coordinator --body-file -")
+            && text.contains("The default is linux-x86_64"),
         "{text}"
     );
 }
