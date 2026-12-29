@@ -644,6 +644,9 @@ struct Picture {
     // The place of the first such entry.
     #[serde(skip)]
     unsettled: Option<u64>,
+    // A pending last entry left outside the saved prefix.
+    #[serde(skip)]
+    pending_tail: Option<u64>,
     #[serde(skip)]
     writer: u64,
     #[serde(skip)]
@@ -1187,6 +1190,13 @@ struct Entry {
     retried: Option<u64>,
 }
 impl Entry {
+    fn can_defer(&self) -> bool {
+        self.pending
+            && self.retried.is_none()
+            && disposition(&self.msg).is_none()
+            && Event::new(&self.msg, self.at.clone()).valid()
+    }
+
     async fn read(hub: &dyn Hub, seq: u64) -> Result<Self> {
         let doc = hub.doc_get(&entry_key(seq)).await?;
         let doc = doc.context("missing event")?;
@@ -1238,8 +1248,12 @@ fn entry_key(seq: u64) -> String {
 }
 // The places of the index in order. The hub lists names without values.
 async fn places(hub: &dyn Hub) -> Result<Vec<u64>> {
+    let keys = match hub.doc_keys("doc.state.event.").await {
+        Err(HubError::Unreachable { .. }) => hub.doc_keys("doc.state.event.").await?,
+        result => result?,
+    };
     let mut places = Vec::new();
-    for key in hub.doc_keys("doc.state.event.").await? {
+    for key in keys {
         if key != WRITER {
             places.push(key.rsplit('.').next().unwrap().parse()?);
         }
@@ -1268,16 +1282,27 @@ async fn replay(
     let mut history = Vec::with_capacity(total);
     let mut decisions = BTreeMap::new();
     let mut excluded = BTreeMap::new();
+    let mut pending_tail = None;
     let reads = index_reads(hub, &places);
     futures::pin_mut!(reads);
     reading.step("events read", 0, total).await;
     while let Some(entry) = reads.next().await {
+        let entry = entry?;
+        if delivering.is_none()
+            && before.is_none()
+            && places.last() == Some(&entry.msg.place.seq)
+            && entry.can_defer()
+            && !decisions.contains_key(&entry.msg.env.id)
+        {
+            pending_tail = Some(entry.msg.place.seq);
+            break;
+        }
         let Entry {
             at,
             msg,
             pending,
             retried,
-        } = entry?;
+        } = entry;
         let seq = msg.place.seq;
         let applied = !pending || Some(seq) == delivering;
         if applied && let Some((id, outcome)) = disposition(&msg) {
@@ -1299,6 +1324,7 @@ async fn replay(
         history.push((at, msg, applied, retried));
         reading.step("events read", history.len(), total).await;
     }
+    let total = history.len();
     picture.whole = true;
     // Resolve skips before discovering links. An unskip puts the original
     // event at its place, even if its first attempt never committed.
@@ -1384,6 +1410,7 @@ async fn replay(
         };
     }
     picture.unsettled = picture.unsettled.or(provisional);
+    picture.pending_tail = pending_tail;
     picture.last_excluded = excluded
         .values()
         .max_by_key(|v| v["place"].as_u64())
@@ -1575,6 +1602,7 @@ impl Projector {
         let reading = &self.0.reading;
         let mut picture = restore(hub, None, None, reading).await?;
         publish(hub, &mut picture, reading).await?;
+        picture.resave |= picture.through > picture.saved_through;
         self.save(hub, &mut picture).await;
         *slot = Some(picture);
         Ok(())
@@ -1602,6 +1630,7 @@ impl Projector {
         slot.is_some_and(|p| {
             let event = Event::new(msg, String::new());
             msg.place.seq > p.through
+                && p.pending_tail.is_none_or(|seq| seq == msg.place.seq)
                 && disposition(msg).is_none()
                 && p.fleet.requests.late_source(&event).is_none()
                 && !p.table.needs_discovery(&event)
@@ -1730,8 +1759,13 @@ impl Projector {
         {
             *slot = None;
         }
+        let appends = |p: &Picture| match p.pending_tail {
+            Some(seq) => seq == msg.place.seq && saved.value["pending"] == true,
+            None => created,
+        };
         let next = match slot.take() {
-            Some(mut p) if created && Self::follows(Some(&p), msg) => {
+            Some(mut p) if appends(&p) && Self::follows(Some(&p), msg) => {
+                p.pending_tail = None;
                 ensure!(
                     p.fold(hub, &mut e).await?,
                     "NOTE evidence changed after validation"
@@ -1740,7 +1774,9 @@ impl Projector {
                 p.publish_summaries()?;
                 Some(p)
             }
-            Some(p) if created && msg.place.seq > p.through && disposition(msg).is_none() => {
+            Some(p)
+                if appends(&p) && msg.place.seq > p.through && disposition(msg).is_none() =>
+            {
                 late::relink(hub, p, msg, reading).await?
             }
             _ => None,

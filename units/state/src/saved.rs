@@ -85,17 +85,26 @@ pub(super) async fn resume(
         head.through
     ));
     let mut entries = read_entries(hub, tail, "later events read", reading).await?;
+    let pending_tail = if delivering.is_none()
+        && before.is_none()
+        && entries.last().is_some_and(Entry::can_defer)
+    {
+        entries.pop().map(|entry| entry.msg.place.seq)
+    } else {
+        None
+    };
     if let Some(at) = late::rewind(&picture, &entries, delivering) {
+        let count = picture.entries + entries.len() as u64;
         let from = picture.points[at].place;
         let start = later.partition_point(|&seq| seq < from);
         let mut suffix =
             read_entries(hub, &later[start..covered], "later events read", reading).await?;
         suffix.append(&mut entries);
-        let count = picture.entries + total as u64;
-        if let Some(relinked) =
+        if let Some(mut relinked) =
             late::refold(hub, picture, at, &suffix, delivering, count, reading).await?
             && !relinked.table.moved
         {
+            relinked.pending_tail = pending_tail;
             return Ok(Ok(relinked));
         }
         reading.began(String::new());
@@ -109,6 +118,7 @@ pub(super) async fn resume(
     if why.is_none() && picture.table.moved {
         why = Some("a later link moves an event from one task to another".into());
     }
+    picture.pending_tail = pending_tail;
     Ok(match why {
         Some(why) => {
             reading.began(String::new());

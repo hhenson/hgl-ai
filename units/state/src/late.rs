@@ -187,9 +187,7 @@ pub(super) async fn refold(
     new.last_excluded = old.last_excluded;
     // A copy made while a retry was folded has the mark of that delivery.
     new.retry_after = None;
-    let why = new
-        .fold_later(hub, later, delivering, reading)
-        .await?;
+    let why = new.fold_later(hub, later, delivering, reading).await?;
     if why.is_some() {
         return Ok(None);
     }

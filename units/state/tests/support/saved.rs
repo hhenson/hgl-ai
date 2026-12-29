@@ -101,6 +101,48 @@ async fn a_start_reads_only_the_events_after_the_saved_picture() {
 }
 
 #[tokio::test]
+async fn a_start_saves_the_prefix_before_finishing_the_pending_tail() {
+    let (bus, c) = context();
+    let mut service = start_with(c.hub.clone(), Projector::default())
+        .await
+        .unwrap();
+    let event = || example("evt.forge.issue.v1", "opened-with-text");
+    let prefix = give(&bus, &mut service, event(), 0).await;
+    service.stop().await.unwrap();
+
+    let mut pending = event();
+    pending["env"]["id"] = json!("pending-tail");
+    pending["body"]["number"] = json!(50);
+    let place = bus.inject("evt.forge.issue", serde_json::to_vec(&pending).unwrap());
+    let message = Message::decode(&serde_json::to_vec(&pending).unwrap(), place.clone()).unwrap();
+    let key = format!("doc.state.event.{:020}", place.seq);
+    c.hub
+        .doc_create(&key, json!({"message": message.to_json(), "pending": true}))
+        .await
+        .unwrap();
+
+    let counted = rejection::RejectOnce::new(c.hub.clone());
+    counted.arm("listing timeout:doc.state.event.");
+    let mut service = start_with(counted.clone(), Projector::default())
+        .await
+        .unwrap();
+    let done = service
+        .wait(|s| s.handled.iter().any(|(p, _, _)| p == &place))
+        .await;
+    let handled = done.handled.iter().find(|(p, _, _)| p == &place).unwrap();
+    assert_eq!(handled.2, Handled::Done);
+    assert!(counted.fired());
+    assert_eq!(get(&c, HEAD).await["through"], prefix);
+    let timeline = get(&c, "timeline.demo.50").await;
+    assert_eq!(timeline["folded"]["place"], place.seq);
+    let read = entries(&counted);
+    assert_eq!(read.iter().filter(|&&seq| seq == prefix).count(), 1);
+    let committed = c.hub.doc_get(&key).await.unwrap().unwrap();
+    assert!(committed.value["pending"].is_null());
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn each_event_from_a_saved_picture_folds_as_in_one_run() {
     let (_, warm) = context();
     let (_, cold) = context();
