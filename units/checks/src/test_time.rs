@@ -356,6 +356,12 @@ fn split_top_level_offsets(text: &str, sep: u8) -> Vec<(usize, &str)> {
     parts
 }
 
+/// The type that `ty` borrows, or `ty` itself.
+fn referent(ty: &str) -> &str {
+    let borrow = re!(r"^\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)*");
+    ty[borrow.find(ty).map_or(0, |m| m.end())..].trim_end()
+}
+
 /// If `block_open` is a closure body that binds `var` as a parameter, returns `Some(true)`
 /// when that parameter has an explicit type that `is_type` accepts, else `Some(false)`.
 fn closure_param_is(
@@ -375,7 +381,7 @@ fn closure_param_is(
             continue;
         }
         let is_wanted = ty.is_some_and(|(ty_rel, ty_str)| {
-            let trimmed = ty_str.trim();
+            let trimmed = referent(ty_str);
             let ty_pos = params_start + rel + ty_rel;
             !trimmed.is_empty() && is_type(&imports.resolve_type_name(ty_pos, trimmed))
         });
@@ -414,7 +420,9 @@ fn fn_param_is(
         return false;
     };
     let params = &code[open + 1..close];
-    let pat = re!(r"\b(?:mut\s+)?([A-Za-z_]\w*)\s*:\s*([A-Za-z_:][\w:\s]*)");
+    let pat = re!(
+        r"\b(?:mut\s+)?([A-Za-z_]\w*)\s*:\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)*([A-Za-z_:][\w:\s]*)"
+    );
     for cap in pat.captures_iter(params) {
         if &cap[1] == var
             && let Some(m) = cap.get(2)
@@ -524,7 +532,7 @@ fn var_is(
                 None => (rest, None),
             };
             if let Some(colon) = ann.find(':') {
-                let ty = ann[colon + 1..].trim();
+                let ty = referent(&ann[colon + 1..]);
                 let ty_pos = after_name + colon + 1;
                 if !ty.is_empty() && is_type(&imports.resolve_type_name(ty_pos, ty)) {
                     return true;
@@ -818,9 +826,7 @@ fn scan(files: &Tree, manifests: &Tree, boundary: bool) -> Sites {
                     }
                 }
                 nats_sites(&code, imports, hub_offsets);
-                if view.active_full.contains("reqwest") || view.active_full.contains("ureq") {
-                    http_sites(&code, imports, hub_offsets);
-                }
+                http_sites(&code, imports, hub_offsets);
                 for m in re!(r"\b(?:nats_server|axum\s*::\s*serve)\s*\(").find_iter(&code) {
                     hub_offsets.insert(m.start());
                 }
@@ -1276,6 +1282,27 @@ mod other {
                 true,
             ),
             (options, "ConnectOptions::connect(o, url).await;", true),
+            (
+                options,
+                "let o: &ConnectOptions = shared(); o.connect(url).await;",
+                true,
+            ),
+            (
+                options,
+                "async fn dial(o: &ConnectOptions) { o.connect(url).await; }",
+                true,
+            ),
+            (
+                options,
+                "async fn dial<'a>(o: &'a mut ConnectOptions) { o.connect(url).await; }",
+                true,
+            ),
+            (
+                options,
+                "let dial = |o: &ConnectOptions| { o.connect(url); };",
+                true,
+            ),
+            (fake, "fn dial(o: &Fake) { o.connect(); }", false),
             ("use async_nats::connect;", "connect(url).await;", true),
             (
                 "use async_nats::{connect as dial};",
@@ -1318,9 +1345,14 @@ mod other {
     }
 
     #[test]
-    fn a_test_file_sees_the_nats_function_that_its_parent_renames() {
+    fn a_test_file_sees_the_network_function_that_its_parent_renames() {
         let child = "units/demo/src/tests.rs";
-        for (import, connects) in [("async_nats::connect", true), ("fake::connect", false)] {
+        for (import, connects) in [
+            ("async_nats::connect", true),
+            ("reqwest::get", true),
+            ("ureq::get", true),
+            ("fake::connect", false),
+        ] {
             let parent = format!("use {import} as dial;\n#[cfg(test)] mod tests;");
             let (files, manifests) = tree(&[
                 ("units/demo/src/lib.rs", &parent),

@@ -761,14 +761,18 @@ fn is_integration_manifest(path: &str) -> bool {
         .is_some_and(|unit| !unit.is_empty() && !unit.contains('/'))
 }
 
-/// The line of the top-level `repo` of a TOML document.
+/// The line of the top-level `repo = "hgl-ai"` of a TOML document. In any other spelling the
+/// assignment is no hit itself, and the first hit on its line would be one in a comment.
 fn top_level_repo_line(text: &str) -> Option<usize> {
     #[derive(serde::Deserialize)]
     struct Manifest {
         repo: toml::Spanned<String>,
     }
     let start = toml::from_str::<Manifest>(text).ok()?.repo.span().start;
-    Some(1 + text[..start].matches('\n').count())
+    let line = text[..start].matches('\n').count();
+    re!(r#"^\s*repo\s*=\s*["'](?i:hgl-ai)["']"#)
+        .is_match(text.lines().nth(line)?)
+        .then_some(line + 1)
 }
 
 /// The findings of one file's text; a Rust file's test code is masked first.
@@ -1208,6 +1212,16 @@ repo = "hgl-ai"
         let unit = "units/demo/integration.toml";
         assert_eq!(found(&[(unit, manifest)]), at(unit, &[1, 2, 3, 5, 8]));
         assert!(found(&[(unit, "unit = \"demo\"\nrepo = \"hgl-ai\"\n")]).is_empty());
+        // An assignment that is no hit itself hands its exemption to no comment.
+        for text in [
+            "repo = \"other\" # source_repo = \"hgl-ai\"\n",
+            "\"repo\" = \"hgl-ai\" # source_repo = \"hgl-ai\"\n",
+            "repo = \"\"\"hgl-ai\"\"\" # wrapper = \"hgl-ai\"\n",
+        ] {
+            assert_eq!(found(&[(unit, text)]), at(unit, &[1]), "{text}");
+        }
+        let other = "repo = \"hgraph\" # wrapper = \"hgl-ai\"\n";
+        assert_eq!(found(&[(unit, other)]).len(), 2);
         for path in ["kit/integration.toml", "units/demo/src/integration.toml"] {
             assert_eq!(found(&[(path, "repo = \"hgl-ai\"\n")]), at(path, &[1]));
         }
