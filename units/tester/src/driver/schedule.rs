@@ -196,6 +196,7 @@ impl<'a> Schedule<'a> {
             st.reason = Some("stopped before it started".into());
         } else if slot.plan.is_skipped() {
             st.status = StepStatus::Skipped;
+            st.left_for = slot.plan.left_for;
             if slot.plan.omitted {
                 st.reason = Some(
                     if ctx.opts.without.as_ref() == Some(&step.name) {

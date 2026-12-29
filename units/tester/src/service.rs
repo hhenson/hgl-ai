@@ -21,7 +21,14 @@ const RUN_LIMIT: usize = hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES - (64 << 10);
 
 /// What a row keeps in a result that is too large: the outcome, and the word
 /// of the build's plan, which readers compare with it.
-const KEPT: [&str; 5] = ["name", "status", "flaky", "selection", "trigger_skip"];
+const KEPT: [&str; 6] = [
+    "name",
+    "status",
+    "flaky",
+    "selection",
+    "trigger_skip",
+    "left_for",
+];
 /// What a row keeps beside it while there is room: a restart reserves by these.
 const MEASURED: [&str; 3] = ["jobs", "peak_bytes", "reserved_bytes"];
 

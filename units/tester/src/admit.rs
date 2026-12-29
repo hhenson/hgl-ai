@@ -15,11 +15,13 @@ pub fn identity(r: &Value, b: &Value) -> anyhow::Result<String> {
         json!(crate::plan::times(&r["times"])?),
     ];
     // Builds of the same work can leave out other steps, and a result answers for its own.
-    // Without a plan the key stays the one of older testers.
     if let Some(plan) = crate::plan::test_plan(r, b) {
         let mut rows = plan.as_array().cloned().unwrap_or_default();
         rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
         key.push(json!(rows));
+    } else if matches!(r["purpose"].as_str(), Some("ready" | "gate")) {
+        // Whole recipes can have different scopes, even for identical artifacts.
+        key.push(json!({"whole_for":r["purpose"]}));
     }
     if !crate::plan::full(r, b) {
         key.push(json!({"full":false}));

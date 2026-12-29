@@ -229,7 +229,7 @@ async fn a_record_with_a_wrong_target_publishes_nothing_on_restart() {
 }
 
 /// A Ready build in v2, for `seat`, that reuses the packed build of `server`.
-async fn ready(p: &Player, seat: Value, id: &str, ask: &str, server: &Value) -> Value {
+pub(super) async fn ready(p: &Player, seat: Value, id: &str, ask: &str, server: &Value) -> Value {
     let mut built = fixture(p, BUILT, "ready-worker.json");
     built["env"]["id"] = format!("built-{ask}").into();
     built["env"]["about"]["ask"] = ask.into();

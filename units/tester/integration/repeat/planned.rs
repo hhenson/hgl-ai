@@ -56,7 +56,7 @@ fn by_path() -> Value {
 fn rows(result: &Value) -> Value {
     let rows = result["steps"].as_array().unwrap().iter().map(|row| {
         let mut own = json!({"name":row["name"]});
-        for k in ["selection", "trigger_skip"] {
+        for k in ["selection", "trigger_skip", "left_for"] {
             if !row[k].is_null() {
                 assert_eq!(row["status"], "skipped");
                 own[k] = row[k].clone();
@@ -322,4 +322,90 @@ async fn a_result_is_reused_only_for_the_same_plan() {
     server.abort();
     let errors = p.check_published(&manifest);
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[tokio::test]
+async fn a_ready_pass_leaves_the_slow_test_for_the_gate_of_the_same_pack() {
+    let e = Examples::new();
+    let manifest = UnitToml::load(&e.manifest()).unwrap();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let recipe = b"repo='demo'
+unit='repository'
+[[step]]
+name='check'
+run='tests/check'
+parser='cargo'
+on=['pull-request']
+paths=['src/**']
+[[step]]
+name='slow'
+run='tests/slow'
+on=['train']
+paths=['src/**']
+";
+    let own = BTreeMap::from([
+        ("artifacts/pack/tests.toml".into(), recipe.to_vec()),
+        (
+            "artifacts/pack/tests/slow".into(),
+            b"#!/bin/sh\nexit 1\n".to_vec(),
+        ),
+    ]);
+    let (mut gate, server) = pack_with(&p, own).await;
+    gate["env"]["v"] = 2.into();
+    gate["body"]["unit"] = "repository".into();
+    gate["body"]["compared"] = gate["body"]["base_sha"].clone();
+    gate["body"]["steps"][0]["artifacts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("artifacts/pack/tests/slow"));
+    let gate_plan = json!([{"name":"check"}, {"name":"slow"}]);
+    gate["body"]["test_plan"] = gate_plan.clone();
+    record(&p, &gate, |_| {}).await;
+
+    let mut ready = super::askers::ready(
+        &p,
+        json!({"kind":"worker","role":"impl","repo":"demo","issue":7}),
+        "20261219-090501-ab12cd",
+        "ask-train",
+        &gate,
+    )
+    .await;
+    let ready_plan = json!([
+        {"name":"check"},
+        {"name":"slow","trigger_skip":"trigger-mismatch","left_for":"train"},
+    ]);
+    ready["body"]["test_plan"] = ready_plan.clone();
+    ready["body"]["compared"] = gate["body"]["compared"].clone();
+    record(&p, &ready, |doc| {
+        doc["reused"] = json!({"from":gate["body"]["id"],"host":gate["body"]["host"],"how":"pass"});
+    })
+    .await;
+
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    deliver(&mut p, &mut service, BUILT, &ready).await;
+    w.drained().await;
+    let notes = events(&p, "note.test");
+    assert_eq!(notes.len(), 1, "{:?}", events(&p, "evt.tester.not_run"));
+    assert_eq!(notes[0].body["status"], "pass");
+    assert_eq!(rows(&notes[0].body), ready_plan);
+    assert_eq!(notes[0].body["tests"]["passed"], 1);
+
+    deliver(&mut p, &mut service, BUILT, &gate).await;
+    w.drained().await;
+    let verdicts = events(&p, "evt.tester.verdict");
+    let gate = verdicts
+        .iter()
+        .find(|v| v.body["purpose"] == "gate")
+        .unwrap();
+    assert_eq!(gate.body["word"], "fail");
+    assert!(gate.body["reused"].is_null());
+    assert_eq!(rows(&gate.body), gate_plan);
+    assert_eq!(gate.body["steps"][0]["status"], "pass");
+    assert_eq!(gate.body["steps"][1]["status"], "fail");
+    let errors = p.check_published(&manifest);
+    assert!(errors.is_empty(), "{errors:?}");
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
 }
