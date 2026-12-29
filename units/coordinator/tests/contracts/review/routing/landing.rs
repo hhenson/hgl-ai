@@ -1175,7 +1175,10 @@ async fn a_legacy_row_with_a_cleared_review_backfills_the_order() {
 
 #[tokio::test]
 async fn a_late_receipt_stops_recovery_of_a_legacy_controller_repeat() {
-    use super::{ask_again, one_more, quota, report::reviewer_idle};
+    use super::{
+        ask_again,
+        report::{one_more, quota, reviewer_idle},
+    };
     use crate::step::{CutNote, over, refusal};
 
     let (p, unit, ctx, first) = quota::reviewing(false).await;

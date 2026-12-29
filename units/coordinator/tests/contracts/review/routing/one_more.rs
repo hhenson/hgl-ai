@@ -7,7 +7,7 @@ use hgl_ai_kit::State;
 
 const WHY: &str = "the builder is back";
 
-pub(super) fn again(id: &str, escalation: &str) -> Message {
+pub(in crate::review::routing) fn again(id: &str, escalation: &str) -> Message {
     let e = json!({
         "env":{"id":id,"kind":"req.coordinator.again","v":1,"time":"20261223T170000Z",
             "sender":"bridge.host-a","about":{"repo":"demo","issue":12},
