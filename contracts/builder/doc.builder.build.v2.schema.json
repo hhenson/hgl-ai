@@ -97,7 +97,7 @@
             "$ref": "summary.v1.schema.json#/properties/steps/items/properties/trigger_skip"
           },
           "left_for": {
-            "description": "Added (hgl-ai#6210): left out by its `on` for the train to run. Beside `trigger_skip`, and no pass. The run has it in its row. Only a Ready build has it, in `steps` or here: `evt.builder.built` refuses it on a gate, a release and an artifact, and holds a Ready row to `ready-row.v1`. This schema has no choice by purpose and gains none in v2. A reader that admits a record as evidence therefore must check it against `build-proof.v1` too, which holds each row of `steps` and of `test_plan` to these rules, and refuses one that fails.",
+            "description": "Added (hgl-ai#6210): left out by its `on` for the train to run. Beside `trigger_skip`, and no pass. The run has it in its row. Only a Ready build has it, in `steps` or here: `evt.builder.built` refuses it on a gate, a release and an artifact, and holds a Ready row to `ready-row.v1`. This schema has no choice by purpose and gains none in v2. A reader that admits a record as evidence for a gate or a landing therefore must check it against `build-proof.v1` too, which holds each row of `steps` and of `test_plan` to these rules, and refuses one that fails.",
             "$ref": "summary.v1.schema.json#/properties/steps/items/properties/left_for"
           }
         },
