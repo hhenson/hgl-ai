@@ -582,6 +582,27 @@
       },
       "description": "Added (coordinator card): with `carried`, the families that v2 recorded for that head."
     },
+    "ready_refused": {
+      "type": "object",
+      "description": "Added (hgl-ai#6597), only on `phase` `failed` with `outcome` `failed` of an implementor's turn: the turn asked for a Ready build, or it brought an order again to send the Ready that an earlier turn of the same order asked for and that did not go out (such a turn runs no model and cannot write). The work is pushed, and roles then refused the Ready at the turn's end (its check of the pushed head, or the choice of the build), or could not make the request. No build was asked for, so none is to be waited for. Stated by roles, never by the model, and handed on by the bridge unchanged. `ending` is `crashed` as before, with the same reason: this field alone tells such an end from a crash of the run. Reader check, which the schema does not make: on any other phase, outcome or role it is refused, and so it is where `head` is not the turn's `end_head` or, where the turn could not write (`can_write` false) and states no `end_head`, not its `start_head`. Not stated: a run that failed itself, a commit or push that was refused or is owed, a build request that was sent and then refused (`idle.refused`), a turn that took in a release pass. Where it is absent, nothing is known (an older roles or bridge).",
+      "properties": {
+        "head": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "The pushed head that the Ready was asked for."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Why the Ready was refused, for the worker to put right: redacted, on one line. `error` and `ending.why` can hold less of it."
+        }
+      },
+      "required": [
+        "head",
+        "reason"
+      ]
+    },
     "idle": {
       "type": "object",
       "description": "Added (#3634), only on `phase` `ended` with `outcome` `clean` of a worker's turn, and stated by the bridge, never by roles or the model: the worker has nothing open. The turn ran for a note (`notes` is not empty: neither a round end alone nor a probe turn states it), it sent no evt.roles message but `run` and `limit`, the worker's document (doc.bridge.seat) lists no ask, no note for the worker waits at the bridge, and the turn did not end the task. Reader check, which the schema does not make: `idle` on any other phase, outcome or seat, or with empty `notes`, is refused. It is a fact and no judgement: a worker whose change is under review can be idle too. Where it is absent, nothing is known (an older bridge).",
@@ -637,7 +658,7 @@
     "host",
     "seat"
   ],
-  "description": "evt.bridge.turn: a turn started, ended or failed, with its note and its ending, and that an owed round end was done. From v2 TurnRecord (crates/proto/src/turns.rs) and the `failed` Event: ending, note, progress, retry (crates/proto/src/events.rs). Left out of TurnRecord: v (the envelope's). Added: phase, notes and override (card); ending, note, progress and retry (v2 Event); for workers bound to a task (#2445): task, binding, account, can_write, start_head, end_head, forge_has, owed_host, from_turn, and `seat` as its parts (seat-parts.v1); idle (#3634), with its reader check. An end has one order: it is decided in doc.bridge.seat.<seat>, then published here under the id that the turn's start named, then marked published there; it is published once and never changed, and two bridges that publish it publish one id and one content. A turn whose push the forge refused ends with `forge_has` false and its round end owed; that it is done later is `round-end-done`, under an id of its own, so a recovery never takes an earlier writer's work into its own span. The lander reads the chain of turns that wrote a change from these ends (`can_write`, `start_head`, `end_head`, `family`), and `hgl-ai bridge override turns TASK` publishes them again under their first ids. Seat references of the v2 records (trigger from and to, actions to, note and notes from) are seat-ref.v1: a seat's parts, or v2's written name, which is legacy only (hgl-ai#2465). v3 (hgl-ai#4656): `ending.kind` gains `refused`; the list is closed, so the event takes the next major number. Nothing else differs from evt.bridge.turn.v2, which stays while a unit.toml names it.",
+  "description": "evt.bridge.turn: a turn started, ended or failed, with its note and its ending, and that an owed round end was done. From v2 TurnRecord (crates/proto/src/turns.rs) and the `failed` Event: ending, note, progress, retry (crates/proto/src/events.rs). Left out of TurnRecord: v (the envelope's). Added: phase, notes and override (card); ending, note, progress and retry (v2 Event); for workers bound to a task (#2445): task, binding, account, can_write, start_head, end_head, forge_has, owed_host, from_turn, and `seat` as its parts (seat-parts.v1); idle (#3634) and ready_refused (hgl-ai#6597), each with its reader check. An end has one order: it is decided in doc.bridge.seat.<seat>, then published here under the id that the turn's start named, then marked published there; it is published once and never changed, and two bridges that publish it publish one id and one content. A turn whose push the forge refused ends with `forge_has` false and its round end owed; that it is done later is `round-end-done`, under an id of its own, so a recovery never takes an earlier writer's work into its own span. The lander reads the chain of turns that wrote a change from these ends (`can_write`, `start_head`, `end_head`, `family`), and `hgl-ai bridge override turns TASK` publishes them again under their first ids. Seat references of the v2 records (trigger from and to, actions to, note and notes from) are seat-ref.v1: a seat's parts, or v2's written name, which is legacy only (hgl-ai#2465). v3 (hgl-ai#4656): `ending.kind` gains `refused`; the list is closed, so the event takes the next major number. `ready_refused` (hgl-ai#6597) is added in v3 alone. Nothing else differs from evt.bridge.turn.v2, which stays while a unit.toml names it.",
   "oneOf": [
     {
       "properties": {
