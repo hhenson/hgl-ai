@@ -159,6 +159,8 @@ struct Lane {
     /// Per-look train state. Rebuild from the journal on every look.
     train: Option<train::Train>,
     merges: BTreeMap<String, train::Merges>,
+    /// Conflicts that cannot be decided on this look's view of main.
+    main_wait: BTreeMap<String, (String, String)>,
     train_recheck_at: Option<Time>,
     /// Synthetic gate heads must never be treated as old PR heads.
     train_tip: Option<String>,
@@ -201,6 +203,7 @@ impl Lane {
             stack: Stack::default(),
             train: None,
             merges: BTreeMap::new(),
+            main_wait: BTreeMap::new(),
             train_recheck_at: None,
             train_tip: None,
             kept: None,
@@ -516,14 +519,29 @@ enum Next {
 
 #[derive(Default)]
 struct GateDelay {
-    since: Option<Time>,
+    landing: Option<(String, Time)>,
+    waiting: bool,
     last_ms: Option<i64>,
 }
 
 impl GateDelay {
-    fn requested(&mut self, now: Time) {
-        if let Some(start) = self.since.take() {
-            self.last_ms = Some((now - start).num_milliseconds().max(0));
+    fn observed(&mut self, nonce: &str, now: Time) {
+        if self.landing.as_ref().is_none_or(|(id, _)| id != nonce) {
+            self.landing = Some((nonce.to_owned(), now));
+            self.waiting = true;
+        }
+    }
+
+    fn requested(&mut self, nonce: &str, sent: Time) {
+        if let Some((id, start)) = &self.landing
+            && id == nonce
+        {
+            // Concurrent platform requests may be confirmed in reverse order.
+            let ms = (sent - *start).num_milliseconds().max(0);
+            if self.waiting || self.last_ms.is_none_or(|last| ms < last) {
+                self.last_ms = Some(ms);
+                self.waiting = false;
+            }
         }
     }
 
@@ -532,12 +550,38 @@ impl GateDelay {
             Some(ms) => format!("{repo}: {ms} ms"),
             None => format!("{repo}: no sample"),
         };
-        if let Some(start) = self.since {
-            let ms = (now - start).num_milliseconds().max(0);
+        if self.waiting
+            && let Some((_, start)) = &self.landing
+        {
+            let ms = (now - *start).num_milliseconds().max(0);
             line += &format!(", waiting {ms} ms");
         }
         line
     }
+}
+
+type GateDelays = std::sync::Mutex<BTreeMap<String, GateDelay>>;
+
+async fn request_gate(
+    hub: &dyn Hub,
+    delays: &GateDelays,
+    request: Draft,
+    until: Time,
+) -> hub::Result<Answer> {
+    let timing = request.body["repo"].as_str().and_then(|repo| {
+        let delays = delays.lock().expect("gate delays");
+        let delay = delays.get(repo).filter(|d| d.waiting)?;
+        let (nonce, _) = delay.landing.as_ref()?;
+        Some((repo.to_owned(), nonce.clone(), hub.clock().now()))
+    });
+    let answer = hub.request(request, until).await?;
+    // Both a reply and NoAnswer confirm dispatch. A hub error does not.
+    if let Some((repo, nonce, sent)) = timing
+        && let Some(delay) = delays.lock().expect("gate delays").get_mut(&repo)
+    {
+        delay.requested(&nonce, sent);
+    }
+    Ok(answer)
 }
 
 pub struct Lander {
@@ -562,7 +606,7 @@ pub struct Lander {
     waiting: std::sync::Mutex<BTreeSet<String>>,
     /// The first landing attempts of each repository.
     counted: std::sync::Mutex<BTreeMap<String, Counted>>,
-    gate_delays: std::sync::Mutex<BTreeMap<String, GateDelay>>,
+    gate_delays: GateDelays,
     started: Time,
     /// Each `merge` and `skip-merge` from the front to [Self::merges], which holds the other end.
     jobs: mpsc::UnboundedSender<merge::Job>,
@@ -760,8 +804,12 @@ impl Lander {
     ) -> Result<()> {
         if journal.recover(remotes).await?.is_some() {
             let record = journal.record().expect("landed");
-            let landed = self.now();
-            let repo = record.ask.repo.clone();
+            self.gate_delays
+                .lock()
+                .expect("gate delays")
+                .entry(record.ask.repo.clone())
+                .or_default()
+                .observed(&record.nonce, self.now());
             let prefix = record.stack_prefix();
             if !prefix.is_empty() {
                 let wait = seconds(self.settings.current().figures.ask_seconds);
@@ -774,14 +822,6 @@ impl Lander {
                 }
             }
             let finished = journal.finish(remotes).await;
-            if finished.is_ok() {
-                self.gate_delays
-                    .lock()
-                    .expect("gate delays")
-                    .entry(repo)
-                    .or_default()
-                    .since = Some(landed);
-            }
             show(journal);
             journal.unstage(remotes).await;
             finished?;
@@ -1535,6 +1575,7 @@ impl Lander {
     /// it that are not independent of it ([Stack::held_up]). Those that lack their gate alone get one, in the order of landing
     /// ([Ahead], [stack::order]).
     async fn round(&self, lane: &mut Lane) -> Result<(bool, Option<String>)> {
+        lane.main_wait.clear();
         lane.train_recheck_at = None;
         let s = self.settings.current();
         let r = self.repo(&lane.repo);
@@ -4027,12 +4068,7 @@ impl Lander {
 
     async fn send(&self, s: &Settings, request: Draft, until: Time) -> Result<(String, Told)> {
         let id = request.id.clone().context("missing gate id")?;
-        if let Some(repo) = request.body["repo"].as_str()
-            && let Some(delay) = self.gate_delays.lock().expect("gate delays").get_mut(repo)
-        {
-            delay.requested(self.now());
-        }
-        let answer = self.hub.request(request, until).await?;
+        let answer = request_gate(self.hub.as_ref(), &self.gate_delays, request, until).await?;
         let Answer::Reply(m) = answer else {
             anyhow::bail!("no builder answered gate request {id}");
         };

@@ -211,15 +211,50 @@ fn receiver_identity_error_in_renewal_diagnostic_honors_receiver_error_chars() {
 fn only_the_first_request_after_a_landing_measures_the_delay() {
     let start = Time::UNIX_EPOCH;
     let mut delay = GateDelay::default();
-    delay.requested(start);
+    delay.requested("a", start);
     assert_eq!(delay.last_ms, None);
-    delay.since = Some(start);
-    delay.requested(start + seconds(7));
-    delay.requested(start + seconds(15));
+    delay.observed("a", start);
+    delay.observed("a", start + seconds(5));
+    assert_eq!(
+        delay.line("demo", start + seconds(6)),
+        "demo: no sample, waiting 6000 ms"
+    );
+    delay.requested("a", start + seconds(9));
+    delay.requested("a", start + seconds(7));
+    delay.requested("a", start + seconds(15));
+    delay.observed("a", start + seconds(16));
     assert_eq!(delay.line("demo", start + seconds(20)), "demo: 7000 ms");
-    delay.since = Some(start + seconds(18));
+    delay.observed("b", start + seconds(18));
+    delay.requested("a", start + seconds(17));
     assert_eq!(
         delay.line("demo", start + seconds(20)),
         "demo: 7000 ms, waiting 2000 ms"
     );
+}
+
+#[tokio::test]
+async fn a_failed_send_keeps_the_wait_and_a_sent_request_without_a_reply_ends_it() -> Result<()> {
+    let (hub, clock) = MemoryHub::scripted();
+    hub.only("req.builder.run", &["lander"]);
+    let own = hub.connect("lander");
+    let delays = GateDelays::default();
+    let start = own.clock().now();
+    delays
+        .lock()
+        .unwrap()
+        .entry("demo".into())
+        .or_default()
+        .observed("a", start);
+    let request = || Draft::new("req.builder.run", json!({"repo":"demo"})).id("gate");
+    hub.answered_by(&["other".to_owned()]);
+    clock.advance(seconds(2));
+    let failed = request_gate(&own, &delays, request(), own.clock().now()).await;
+    assert!(matches!(failed, Err(HubError::NoRoute(_))));
+    assert!(delays.lock().unwrap()["demo"].waiting);
+    hub.answered_by(&["builder".to_owned()]);
+    clock.advance(seconds(3));
+    let sent = request_gate(&own, &delays, request(), own.clock().now()).await?;
+    assert!(matches!(sent, Answer::NoAnswer { .. }));
+    assert_eq!(delays.lock().unwrap()["demo"].last_ms, Some(5000));
+    Ok(())
 }

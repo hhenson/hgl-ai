@@ -1221,6 +1221,59 @@ mod train {
     }
 
     #[tokio::test]
+    async fn a_conflicting_head_that_holds_a_newer_main_only_waits_itself() -> Result<()> {
+        let (run, _) = repository(&["src/a", "src/b"], 2).await?;
+        let rig = &run.fleet.rig;
+        let ws = &rig.primary;
+        let main = with_text(ws, &rig.staged.main, "src/a", "on main\n").await?;
+        ws.run_checked(&["update-ref", MAIN, &main], None, None)
+            .await?;
+        // The saved record knows a main that this read of the forge lacks.
+        let own = run.fleet.hub("lander");
+        let made = own.stream_state("evt.>").await?.created;
+        own.doc_create(
+            "doc.lander.byhand.demo",
+            json!({"made": made, "through": 0, "mains": [rig.staged.head]}),
+        )
+        .await?;
+        let questions = ws.path().join("hooks/questions");
+        std::fs::write(&questions, "")?;
+        let (members, _) = run.lander.preview_train_gate("demo").await?;
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].pr, 35);
+        assert_eq!(stated(&run.hub, GATE).len(), 2);
+        assert!(stated(&run.hub, REFUSED).is_empty());
+        let status = told(&run.hub, 34).pop().unwrap();
+        let (state, why) = row(&status, 1);
+        assert_eq!(state, "missing");
+        assert!(why.contains("which a merge left as main"), "{why}");
+        assert_eq!(std::fs::read_to_string(questions)?, "35\n");
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_queued_tree_id_does_not_hide_a_moved_pull_head() -> Result<()> {
+        let (run, _) = repository(&["src/a"], 0).await?;
+        let rig = &run.fleet.rig;
+        // Fetching main puts this object in the workspace, but it is no commit.
+        let tree = rig.primary.tree_of(&rig.staged.main).await?;
+        let ask = run.fleet.landing_of("land-tree", 34, &tree);
+        assert_eq!(
+            run.fleet.ask("coordinator", ask).await?.state,
+            Said::Accepted
+        );
+        caught_up(&run).await?;
+        assert!(!run.lander.exercise_train("demo").await?);
+        let refusals = stated(&run.hub, REFUSED);
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(refusals[0].body["kind"], "BLOCKED");
+        assert_eq!(run.fleet.asks().await?, json!([]));
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn standalone_head_move_and_main_conflict_end_the_entry() -> Result<()> {
         for (name, kind) in [("refs/pull/34/head", "BLOCKED"), (MAIN, "CONFLICT")] {
             let (run, _) = repository(&["src/a"], 1).await?;
