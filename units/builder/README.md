@@ -1442,6 +1442,9 @@ Only the operator's `tree-remove` override passes `--salvage`. It records
 the path tree returns for saved work and finishes pending cleanup, keeping
 any artifacts still used by a successful build of main.
 
+The builder asks `tree list --no-size`: the walk for the sizes takes minutes on a
+host with many checkouts (#6569). A tree from before that option is asked without it.
+
 Tree refuses a removed place to a build of the life that ended. After the issue
 is opened again, the asker names the new life in `life` of `req.builder.run`,
 and the builder gives it to each `tree make` and `tree copy` for the task.
