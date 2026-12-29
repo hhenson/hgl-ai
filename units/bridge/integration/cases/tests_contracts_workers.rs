@@ -3819,3 +3819,253 @@ async fn releasing_a_gate_fails_when_the_command_does_not_start() {
     admit.open();
     releasing.await;
 }
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn an_idle_offer_pushes_once_and_projects_ready_without_a_turn() {
+    let mut w = W::new().await;
+    w.roles.answers(json!({"outcome":"pushed","head":H3}));
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    let state = w.h.p.connect("state");
+    let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
+    let body = json!({"branch":"topic","headline":"Keep the fix","text":"Release passed"});
+    let mut about = demo();
+    about.head = Some(H1.into());
+    let ready = Draft::new("evt.roles.ready", body.clone())
+        .from_parts(worker("impl"), "implementor")
+        .binding("login", "model-a")
+        .about(about);
+    let sent = bridge.publish(ready).await.unwrap();
+    let task = json!({"repo":"demo","issue":12});
+    let mut pr = json!({"repo":"demo","number":44,"head":H1,"task":task});
+    pr["folded"] = json!({"place":sent.place.seq,"id":sent.id});
+    let mut row = task.clone();
+    row["pr"] = json!({"number":44,"head":H1});
+    row["folded"] = pr["folded"].clone();
+    let mut timeline = task;
+    timeline["folded"] = pr["folded"].clone();
+    let stamp = kit::clock::utc_stamp(w.h.p.clock.now());
+    timeline["rows"] = json!([{"kind":"evt.roles.ready","id":sent.id,"place":sent.place.seq,
+        "at":stamp,"state":"WAITING"}]);
+    for (key, value) in [
+        ("doc.state.task.demo.12", row),
+        ("doc.state.pr.demo.44", pr),
+        ("doc.state.timeline.demo.12", timeline),
+    ] {
+        state.doc_create(key, value).await.unwrap();
+    }
+    let coord = w.h.p.connect("coordinator");
+    let offer = json!({"repo":"demo","enabled":true,"serial":1,"scanned":1,
+        "through":{"seq":1,"origin":{}},
+        "landings":[{"main":H2,"members":[43],"landed":1,"elapsed_seconds":null}],
+        "branches":{"44":{"issue":12,"head":H1,"behind":1,"last_push":null,"reason":"offer"}}});
+    let key = "doc.coordinator.follow.demo";
+    // The flight update only arms the call. A withdrawal during that
+    // write must be seen before the command is launched.
+    let flight = "doc.bridge.following.demo.44";
+    let arm = w.h.p.hub.gate(&format!("put:{flight}"));
+    let first = coord.doc_create(key, offer.clone()).await.unwrap();
+    arm.reached().await;
+    let mut withdrawn = offer.clone();
+    withdrawn["branches"]["44"]["reason"] = json!("train");
+    let train = coord.doc_update(key, withdrawn, first).await.unwrap();
+    arm.open();
+    w.h.p
+        .hub
+        .until(|hub| {
+            hub.writes()
+                .iter()
+                .any(|row| row.name == flight && row.value.is_null())
+        })
+        .await;
+    assert!(w.roles.runs().is_empty());
+    running.stop().await.unwrap();
+
+    // Even with the identical offer still live, an armed attempt must
+    // be checked first. A negative result permits fresh admission.
+    let at = coord.doc_update(key, offer.clone(), train).await.unwrap();
+    let request = json!({"repo":"demo","issue":12,"pr":44,"head":H1,"main":H2});
+    let mut armed = request.clone();
+    armed["host"] = json!(PLAYED_HOST);
+    armed["offer_revision"] = json!(at.0);
+    bridge.doc_create(flight, armed).await.unwrap();
+    w.roles.answer(1, json!({"outcome":"not_pushed","head":H1}));
+    let running = w.start().await;
+    let journal = "doc.bridge.follow.demo.44";
+    let saved = tokio::select! {
+        row = w.until(journal, |row| row["sent"].is_string()) => row,
+        () = w.beats(120) => panic!("no fresh attempt after a negative check"),
+    };
+    assert_eq!(saved["result"], H3);
+    let ready = w.h.events("evt.roles.ready");
+    assert_eq!(ready.len(), 2);
+    assert_eq!(ready[1].body, body);
+    assert_eq!(ready[1].env.about.as_ref().unwrap().head.as_deref(), Some(H3));
+    coord.doc_update(key, offer, at).await.unwrap();
+    running.stop().await.unwrap();
+
+    let running = w.start().await;
+    // A different target establishes that the restarted watcher is serving.
+    let live = coord.doc_get(key).await.unwrap().unwrap();
+    let mut newer = live.value;
+    newer["landings"][0]["main"] = json!(H0);
+    w.roles.answers(json!({"outcome":"current","head":H1}));
+    coord.doc_update(key, newer, live.revision).await.unwrap();
+    let next = w.until(journal, |row| row["main"] == H0).await;
+    assert_eq!(next["last_push"], saved["last_push"]);
+    running.stop().await.unwrap();
+    let runs = w.roles.runs();
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[0], request);
+    assert_eq!(runs[1]["offer_revision"], at.0);
+    assert_eq!(runs[1]["main"], H2);
+    assert_eq!(runs[2]["main"], H0);
+    assert!(w.h.events("evt.bridge.turn").is_empty());
+    assert_eq!(w.h.events("evt.roles.ready").len(), 2);
+    w.check();
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_push_during_a_negative_check_is_rechecked_even_without_prior_state() {
+    use tokio::io::AsyncWriteExt;
+
+    for known in [true, false] {
+        let mut w = W::new().await;
+        let running = w.start().await;
+        w.bind("impl", 1).await;
+        running.stop().await.unwrap();
+
+        let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
+        let state = w.h.p.connect("state");
+        let pr = "doc.state.pr.demo.44";
+        let mut row = json!({"repo":"demo","number":44,"head":H1});
+        let before = if known {
+            Some(state.doc_create(pr, row.clone()).await.unwrap())
+        } else {
+            None
+        };
+        let key = "doc.bridge.following.demo.44";
+        let body = json!({"branch":"topic","text":"Checked"});
+        let flight = json!({"repo":"demo","issue":12,"pr":44,"head":H1,"main":H2,
+            "offer_revision":31,"host":PLAYED_HOST,
+            "ready":{"seat":worker("impl"),"role":"implementor","source":"original-ready",
+                "body":body,"account":"login","model":"model-a"}});
+        bridge.doc_create(key, flight).await.unwrap();
+        w.roles.answer(1, json!({"outcome":"not_pushed","head":H1}));
+        w.roles.answers(json!({"outcome":"pushed","head":H3}));
+        w.roles.gate(1);
+        let running = w.start().await;
+        // The checker has read its negative answer but cannot return it yet.
+        let mut gate = w.roles.at_gate(&w.h.p.hub, 1).await;
+        row["head"] = json!(H3);
+        if let Some(at) = before {
+            state.doc_update(pr, row, at).await.unwrap();
+        } else {
+            state.doc_create(pr, row).await.unwrap();
+        }
+        gate.write_all(b"\n").await.unwrap();
+
+        let journal = "doc.bridge.follow.demo.44";
+        let saved = tokio::select! {
+            row = w.until(journal, |row| row["sent"].is_string()) => row,
+            () = w.beats(120) => panic!("lost delayed push with known state {known}"),
+        };
+        running.stop().await.unwrap();
+        assert_eq!(saved["result"], H3);
+        let calls = std::fs::read_to_string(w.roles.0.join("recovery")).unwrap();
+        assert_eq!(calls.lines().count(), 2);
+        let ready = w.h.events("evt.roles.ready");
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].body, body);
+        assert_eq!(ready[0].env.about.as_ref().unwrap().head.as_deref(), Some(H3));
+        w.check();
+    }
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn an_uncertain_push_without_an_offer_only_checks_ancestry() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    running.stop().await.unwrap();
+
+    let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
+    let key = "doc.bridge.following.demo.44";
+    let example = |name: &str| -> Value {
+        let path = format!("roles/cmd.roles.follow-check.v1.examples/ok/{name}.json");
+        serde_json::from_slice(&std::fs::read(contracts().join(path)).unwrap()).unwrap()
+    };
+    let unchanged = example("unchanged-head");
+    let pushed = example("pushed");
+    let mut expected = unchanged["request"].clone();
+    expected["issue"] = json!(12);
+    expected["pr"] = json!(44);
+    let body = json!({"branch":"topic","text":"Checked"});
+    let mut flight = expected.clone();
+    flight["offer_revision"] = json!(31);
+    flight["host"] = json!(PLAYED_HOST);
+    flight["ready"] = json!({"seat":worker("impl"),"role":"implementor",
+        "source":"original-ready","body":body,"account":"login","model":"model-a"});
+    bridge.doc_create(key, flight).await.unwrap();
+    let state = w.h.p.connect("state");
+    let pr = "doc.state.pr.demo.44";
+    let mut row = json!({"repo":"demo","number":44,"head":expected["head"]});
+    let at = state.doc_create(pr, row.clone()).await.unwrap();
+    w.roles.answer(1, example("cannot-tell")["result"].clone());
+    w.roles.answers(unchanged["result"].clone());
+    let running = w.start().await;
+    // The first check exits 1. Only a later beat retries it.
+    let retired = w.h.p.hub.until(|hub| {
+        hub.writes()
+            .iter()
+            .any(|row| row.name == key && row.value.is_null())
+    });
+    tokio::select! {
+        () = retired => {}
+        () = w.beats(120) => panic!("the negative check did not release the PR"),
+    }
+    running.stop().await.unwrap();
+    assert!(bridge.doc_get(key).await.unwrap().is_none());
+    let prefix = format!("{key}.");
+    let pairs = bridge.doc_keys(&prefix).await.unwrap();
+    assert_eq!(pairs.len(), 1);
+    let pair = bridge.doc_get(&pairs[0]).await.unwrap().unwrap();
+    assert_eq!(pair.value["ready"]["body"], body);
+    assert_eq!(pair.value["observed"], expected["head"]);
+    assert_eq!(w.roles.runs().len(), 2);
+    assert!(w.h.events("evt.roles.ready").is_empty());
+
+    // Another target settled while the first push appeared absent.
+    let journal = "doc.bridge.follow.demo.44";
+    let prior = json!({"issue":12,"head":expected["head"],"main":H2,
+        "last_push":null,"result":expected["head"],"conflict":false});
+    bridge.doc_create(journal, prior).await.unwrap();
+    // The proved merge can be behind the tip at the time of the check.
+    row["head"] = example("moved-head")["result"]["head"].clone();
+    state.doc_update(pr, row, at).await.unwrap();
+    w.roles.answers(pushed["result"].clone());
+    let running = w.start().await;
+    let saved = w.until(journal, |row| row["sent"].is_string()).await;
+    running.stop().await.unwrap();
+    let archived = bridge.doc_keys("doc.bridge.followed.").await.unwrap();
+    assert_eq!(archived.len(), 1);
+    let displaced = bridge.doc_get(&archived[0]).await.unwrap().unwrap();
+    assert_eq!(displaced.value["main"], H2);
+    let merge = &pushed["result"]["head"];
+    assert_eq!(&saved["result"], merge);
+    assert!(bridge.doc_get(key).await.unwrap().is_none());
+    assert!(bridge.doc_keys(&prefix).await.unwrap().is_empty());
+    let calls = std::fs::read_to_string(w.roles.0.join("recovery")).unwrap();
+    assert_eq!(calls.lines().count(), 3);
+    assert_eq!(w.roles.runs(), vec![expected; 3]);
+    let ready = w.h.events("evt.roles.ready");
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].body, body);
+    let about = ready[0].env.about.as_ref().unwrap();
+    assert_eq!(about.head.as_deref(), merge.as_str());
+    assert!(w.h.events("evt.bridge.turn").is_empty());
+    w.check();
+}
