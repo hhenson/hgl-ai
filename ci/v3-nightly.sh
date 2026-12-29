@@ -122,8 +122,12 @@ judge() {
         if (goal == "integration/landing") goal = "landing"
         if (goal in known) red[goal] = 1
         else whole = 0
-        print step ": " line[i] >>failures
+        by[i] = goal
+        if (index(line[i], ": test ")) named[goal] = 1
       }
+      # Where tests are named, the command that ran them says nothing more.
+      for (i = 1; i <= n; i++)
+        if (!(by[i] in named) || index(line[i], ": test ")) print step ": " line[i] >>failures
       if (!count) print step ": the gate named no target (status " status "): " said_last >>failures
       else if (!whole) print step ": the gate did not judge every target (status " status ")" >>failures
       for (i = 1; i <= count; i++)

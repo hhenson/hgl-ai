@@ -75,7 +75,7 @@ has 'FAIL  units/a  (integration)'
 has 'pass  units/b'
 has 'FAIL  landing  (landing)'
 has 'integration: units/a: test deep::red'
-if grep printed_by_a_test "$work/dir/result"; then exit 1; fi
+if grep -e printed_by_a_test -e v3-recipe "$work/dir/result"; then exit 1; fi
 test "$(wc -l <"$GATE_LOG")" -eq 4
 test ! -e "$work/dir/src/left"
 
