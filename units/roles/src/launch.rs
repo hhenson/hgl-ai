@@ -107,6 +107,15 @@ pub async fn trees(env: &Env, stop: &Stop) -> Result<Value> {
     answered(cmd, "hgl-ai", &words, stop).await
 }
 
+pub async fn task_trees(env: &Env, repo: &str, stop: &Stop) -> Result<Value> {
+    let words = ["tree", "list"];
+    let mut cmd = command(env, "hgl-ai")?;
+    cmd.args(words)
+        .args(["--kind", "task", "--no-size", "--json"])
+        .arg(format!("--repo={repo}"));
+    answered(cmd, "hgl-ai", &words, stop).await
+}
+
 async fn answered(mut cmd: Command, program: &str, words: &[&str], stop: &Stop) -> Result<Value> {
     let out = crate::child::output(&mut cmd, stop, None)
         .await

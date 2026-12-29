@@ -68,7 +68,7 @@ impl Release {
     }
 }
 
-fn changes_recipe(paths: &BTreeSet<String>) -> bool {
+pub(crate) fn changes_recipe(paths: &BTreeSet<String>) -> bool {
     paths.contains("recipe.toml") || paths.contains("tests.toml")
 }
 

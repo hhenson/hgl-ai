@@ -12,11 +12,9 @@ feature, each one ends with the objectives it serves.
 2. **Real-time tests are integration tests.** A test that needs real time, a real
    process, a real hub or a real network goes in the integration tier. Each integration
    step covers one area and names the paths of the code it tests. (O3, O8)
-3. **An integration test runs when its code is touched.** The
-   [builder](components/builder.md) runs an integration step only when a change touches the
-   paths that step names. A change elsewhere does not run it. A release is the exception:
-   before the forge releases to GitHub, every integration step runs on the commit being
-   released. (O1, O2, O3)
+3. **Integration tests run outside the merge gate.** In hgl-ai they run nightly, for
+   releases and on request (hgl-ai#1942, hgl-ai#5807). Changed paths select no integration
+   steps for a pull request. Every step must pass on the exact release commit. (O1, O2, O3)
 4. **A flaky test is fixed, not waited out.** A test that passes and fails on the same code
    has its race fixed, or moves to the integration tier. It is not given a longer timeout
    or a retry. (O2, O3)
@@ -50,7 +48,7 @@ feature, each one ends with the objectives it serves.
 ## Never
 
 - A unit test that sleeps or reads the wall clock.
-- An integration test run for a change that does not touch its code, except for a release.
+- An integration test in the merge gate.
 - A release to GitHub whose integration steps did not all pass.
 - A timeout widened to make a test pass.
 - A change landed without a pass from a platform its release publishes for, unless the
@@ -64,8 +62,8 @@ feature, each one ends with the objectives it serves.
 A change to the hub's reconnect logic needs a test that a client reconnects after the hub
 restarts. The behaviour (back off, then resubscribe) is a unit test on virtual time, which
 runs in milliseconds. The real restart of a real hub is an integration step,
-`hub-integration`, that names the hub's reconnect code. It runs for this change, and not for
-a change to the console.
+`hub-integration`, that names the hub's reconnect code. It runs nightly, for a release
+or on request, regardless of which paths changed.
 
 A change to a C++ library has its Python module call functions that the core library does
 not export. Linux and macOS export every symbol, so their builds pass; on Windows the module

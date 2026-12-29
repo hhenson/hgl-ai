@@ -360,3 +360,53 @@ fn an_edit_that_can_have_moved_the_base_tells_of_it_anew() {
     assert_eq!(told("pull-request-closed", unsaid.clone()), Some(None));
     assert_eq!(told("pull-request-labelled", unsaid), None);
 }
+
+#[tokio::test(start_paused = true)]
+async fn receiver_only_returns_cut_the_review_history_across_restart() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+    let mut visits = Visits::load(lander.clone(), "demo").await?;
+    visits.note_head(12, "first", 0, "a").await?;
+    event(&hub, 12, "pull-request-labelled").await?;
+    visits.note_head(12, "elsewhere", 0, "x").await?;
+    visits.note_head(12, "back", 0, "a").await?;
+    let mut visits = Visits::load(lander, "demo").await?;
+    visits.note_head(12, "follow", 1, "b").await?;
+    assert_eq!(
+        visits.trail(12),
+        &[("a".to_owned(), 1), ("b".to_owned(), 1)]
+    );
+    visits.note_head(12, "returned", 1, "b").await?;
+    assert_eq!(visits.trail(12), &[("b".to_owned(), 1)]);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn saved_visits_keep_only_the_suffix_that_fits() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+    let mut visits = Visits::load(lander.clone(), "demo").await?;
+    for i in 0..=MAX_TRAIL {
+        event(&hub, 12, "pull-request-synchronized").await?;
+        visits
+            .note_head(12, &i.to_string(), 0, &format!("{i:040x}"))
+            .await?;
+    }
+    let visits = Visits::load(lander, "demo").await?;
+    let trail = visits.trail(12);
+    assert_eq!(trail.len(), MAX_TRAIL);
+    assert_eq!(trail[0].1, 2);
+    assert_eq!(trail.last().unwrap().1, MAX_TRAIL as u64 + 1);
+
+    let mut seen = visits.seen.clone();
+    seen.insert(13, seen[&12].clone());
+    let mut required = seen.clone();
+    for row in required.values_mut() {
+        row.trail.clear();
+    }
+    let minimum = json!({"seen": required});
+    let limit = minimum.to_string().len();
+    assert_eq!(visits.document(&mut seen, limit), minimum);
+    assert_eq!(seen, required);
+    Ok(())
+}
