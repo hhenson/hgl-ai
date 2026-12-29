@@ -9,6 +9,7 @@ use tokio::sync::OnceCell;
 const SUFFIX: u64 = 64;
 const OFFERS: &str = "doc.coordinator.follow.";
 const JOURNAL: &str = "doc.bridge.follow.";
+const CHECK: &str = "cmd.roles.follow-check.v1";
 const FLIGHT: &str = "doc.bridge.following.";
 
 async fn closed() -> kit::hub::Result<Doc> {
@@ -23,7 +24,10 @@ pub(super) async fn health(bus: &Bus) -> Result<Option<kit::Check>> {
         let Some(doc) = bus.hub.doc_get(&key).await? else {
             continue;
         };
-        if doc.value["host"] == bus.host()? && doc.value["uncertain"] == true {
+        if doc.value["host"] == bus.host()?
+            && doc.value["prepared"] != true
+            && doc.value.get("observed").is_none()
+        {
             let input = Input::saved(&doc).context("invalid follow attempt")?;
             waiting.push(format!("{}#{}", input.repo, input.pr));
         }
@@ -376,6 +380,7 @@ impl Input {
             .strip_prefix(JOURNAL)
             .or_else(|| name.strip_prefix(FLIGHT))?;
         let (token, number) = key.split_once('.')?;
+        let number = number.split('.').next()?;
         Some(Self {
             repo: kit::hub::read_key_token(token).ok()?,
             issue: doc.value["issue"].as_u64()?,
@@ -657,32 +662,19 @@ impl Input {
         Some(source)
     }
 
-    async fn invoke(
-        &self,
-        bus: &Bus,
-        roles: PathBuf,
-        revision: Revision,
-        recover: bool,
-    ) -> Result<Value> {
+    async fn invoke(&self, bus: &Bus, roles: PathBuf, offer: Option<Revision>) -> Result<Value> {
         let mut request = json!(self);
-        request["offer_revision"] = json!(revision.0);
-        let command = match recover {
-            true => "follow-check",
-            false => "follow",
+        let (command, contract) = if let Some(revision) = offer {
+            request["offer_revision"] = json!(revision.0);
+            ("follow", "cmd.roles.follow.v1")
+        } else {
+            ("follow-check", CHECK)
         };
         let args = [command];
         let failure = format!("roles {command} failed");
         let result = chores::request_json(roles, &args, &request, &failure).await?;
-        if recover {
-            match result["outcome"].as_str() {
-                Some("not_pushed") => return Ok(result),
-                Some("pushed") => {}
-                _ => anyhow::bail!("follow-check could not establish the push outcome"),
-            }
-        }
-        // A recovered push needs the same head evidence as an ordinary push.
         bus.check(
-            "cmd.roles.follow.v1",
+            contract,
             &json!({"args":args,"request":request,"exit":0,"result":result}),
         )?;
         Ok(result)
@@ -741,6 +733,62 @@ impl Input {
         Ok(turns)
     }
 
+    // A negative proof ends the attempt. Keep its evidence under a
+    // separate key so a fresh offer can compete for the vacant PR slot.
+    async fn remember(&self, bus: &Bus, flight: &str, doc: &Doc, head: &Value) -> Result<()> {
+        let key = format!("{flight}.{}", self.id(false));
+        let mut row = doc.value.clone();
+        row["observed"] = head.clone();
+        if row.get("turns").is_none() {
+            row["turns"] = self.turns(bus).await?;
+        }
+        let old = bus.hub.doc_get(&key).await?;
+        bus.put(&key, row, old.map(|d| d.revision)).await?;
+        Ok(())
+    }
+
+    async fn forget_pair(&self, bus: &Bus, flight: &str) -> Result<()> {
+        let key = format!("{flight}.{}", self.id(false));
+        if let Some(pair) = bus.hub.doc_get(&key).await? {
+            bus.hub.doc_delete(&key, pair.revision).await?;
+        }
+        Ok(())
+    }
+
+    // Reserve the same PR slot for a late check before any fresh offer
+    // for the changed head. A crash after reservation repeats only a check.
+    async fn late(&self, bus: &Bus, flight: &str, pr: &Value) -> Result<bool> {
+        let prefix = format!("{flight}.");
+        for key in bus.hub.doc_keys(&prefix).await? {
+            let Some(doc) = bus.hub.doc_get(&key).await? else {
+                continue;
+            };
+            let input = Self::saved(&doc).context("invalid retained follow pair")?;
+            let closed = pr["closed"] == true || !pr["landed"].is_null();
+            if closed || doc.value["turns"] != input.turns(bus).await? {
+                bus.hub.doc_delete(&key, doc.revision).await?;
+                continue;
+            }
+            if !pr["head"].is_string() || pr["head"] == doc.value["observed"] {
+                continue;
+            }
+            // State may still show the input head when the checker has
+            // already observed a different remote tip.
+            if pr["head"] == input.head && doc.value["observed"] != input.head {
+                continue;
+            }
+            if doc.value["host"] == bus.host()? && input == *self {
+                let mut row = doc.value;
+                row.as_object_mut().unwrap().remove("observed");
+                row["recheck"] = json!(true);
+                bus.hub.doc_create(flight, row).await?;
+                bus.hub.doc_delete(&key, doc.revision).await?;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     async fn apply(
         &self,
         bus: &Bus,
@@ -774,59 +822,52 @@ impl Input {
                 return Ok(());
             }
             if input == *self {
+                self.forget_pair(bus, &flight).await?;
+                return Ok(());
+            }
+        }
+        let pr_key = format!("doc.state.pr.{token}.{}", self.pr);
+        let pr = bus.hub.doc_get(&pr_key).await?;
+        let pr = pr.as_ref().map_or(&Value::Null, |doc| &doc.value);
+        let ours = pr["repo"] == self.repo && pr["number"] == self.pr;
+        let closed = ours && (pr["closed"] == true || !pr["landed"].is_null());
+        if started.is_none() && ours && self.late(bus, &flight, pr).await? {
+            // The watch can run while this same reservation is still held.
+            // Handle a promoted pair here before releasing the reservation.
+            started = bus.hub.doc_get(&flight).await?;
+            if started.is_none() {
                 return Ok(());
             }
         }
         if let Some(doc) = &started {
             // Before the compare-and-set to armed, no command may start.
-            // Deleting this exact revision also prevents a late arm.
-            if doc.value["prepared"] == true {
-                bus.hub.doc_delete(&flight, doc.revision).await?;
-                return Ok(());
-            }
-            let pr_key = format!("doc.state.pr.{token}.{}", self.pr);
-            let pr = bus.hub.doc_get(&pr_key).await?;
-            let pr = pr.as_ref().map_or(&Value::Null, |doc| &doc.value);
-            let ours = pr["repo"] == self.repo && pr["number"] == self.pr;
-            if ours && (pr["closed"] == true || !pr["landed"].is_null()) {
+            if doc.value["prepared"] == true || closed {
                 bus.hub.doc_delete(&flight, doc.revision).await?;
                 return Ok(());
             }
             let input = Self::saved(doc).context("invalid follow attempt")?;
-            if doc.value["not_pushed"] == true && doc.value["uncertain"] != true {
-                if !ours || !pr["head"].is_string() {
-                    return Ok(());
-                }
-                let turns = input.turns(bus).await?;
-                if doc.value["turns"] != turns {
-                    bus.hub.doc_delete(&flight, doc.revision).await?;
-                    return Ok(());
-                }
-                if pr["head"] == input.head {
-                    return Ok(());
-                }
-            }
             if input != *self || doc.value["host"] != bus.host()? {
                 return Ok(());
             }
-        }
-        let attempt = format!("doc.bridge.followed.{}", self.id(false));
-        if bus.hub.doc_get(&attempt).await?.is_some() {
-            if let Some(saved) = started {
-                bus.hub.doc_delete(&flight, saved.revision).await?;
+            if doc.value["recheck"] == true {
+                self.forget_pair(bus, &flight).await?;
             }
+        } else if closed {
             return Ok(());
         }
-        let (saved, at, ready, last, recover) = if let Some(doc) = &started {
+        let attempt = format!("doc.bridge.followed.{}", self.id(false));
+        if started.is_none() && bus.hub.doc_get(&attempt).await?.is_some() {
+            return Ok(());
+        }
+        let (saved, offer, ready, last) = if let Some(doc) = &started {
             // A remote push can precede both the PR update and our journal
             // write. Neither today's head nor today's offer proves its fate.
             let row = &doc.value;
-            let at = row["offer_revision"].as_u64().context("no revision")?;
             let ready = row.get("ready").filter(|r| !r.is_null()).cloned();
             let last = row["last_push"].as_u64();
             // Even a still-live offer cannot authorize a retry until the
             // read-only check has accounted for this armed attempt.
-            (doc.revision, Revision(at), ready, last, true)
+            (doc.revision, None, ready, last)
         } else {
             let Some(author) = &author else {
                 return Ok(());
@@ -866,40 +907,24 @@ impl Input {
                 bus.hub.doc_delete(&flight, armed).await?;
                 return live.map(|_| ());
             }
-            (armed, at, ready, last, false)
+            (armed, Some(at), ready, last)
         };
-        let result = match self.invoke(bus, roles, at, recover).await {
-            Err(error) if !recover && error.is::<chores::NotStarted>() => {
+        let result = match self.invoke(bus, roles, offer).await {
+            Err(error) if offer.is_some() && error.is::<chores::NotStarted>() => {
                 bus.hub.doc_delete(&flight, saved).await?;
                 return Err(error);
             }
-            Err(error) => {
-                let doc = bus.hub.doc_get(&flight).await?;
-                if let Some(doc) = doc
-                    && doc.revision == saved
-                    && doc.value["uncertain"] != true
-                {
-                    let mut row = doc.value;
-                    row["uncertain"] = json!(true);
-                    bus.hub.doc_update(&flight, row, saved).await?;
-                }
-                return Err(error);
-            }
-            Ok(result) => result,
+            // A refusal or an unreadable reply leaves the exact armed
+            // revision intact for health and the next read-only check.
+            result => result?,
         };
-        if recover && result["outcome"] == "not_pushed" {
-            let mut row = started.context("missing checked attempt")?.value;
-            if row["not_pushed"] == true {
-                // The second check ruled out the late push too.
-                bus.hub.doc_delete(&flight, saved).await?;
-            } else {
-                if row.get("turns").is_none() {
-                    row["turns"] = self.turns(bus).await?;
-                }
-                row["not_pushed"] = json!(true);
-                row["uncertain"] = json!(false);
-                bus.hub.doc_update(&flight, row, saved).await?;
+        if let Some(doc) = &started
+            && result["outcome"] == "not_pushed"
+        {
+            if doc.value["recheck"] != true {
+                self.remember(bus, &flight, doc, &result["head"]).await?;
             }
+            bus.hub.doc_delete(&flight, saved).await?;
             return Ok(());
         }
         let now = bus.hub.clock().now();
@@ -914,6 +939,7 @@ impl Input {
         }
         bus.check("doc.bridge.follow.v1", &row)?;
         let at = bus.put(&key, row.clone(), old.map(|d| d.revision)).await?;
+        self.forget_pair(bus, &flight).await?;
         bus.hub.doc_delete(&flight, saved).await?;
         if pending(&row)
             && let Some(author) = author
@@ -1014,6 +1040,20 @@ mod tests {
     }
 
     #[test]
+    fn follow_check_examples_require_a_complete_pair_and_proof() -> Result<()> {
+        let bus = Bus::test_bus();
+        let dir = "../../contracts/roles/cmd.roles.follow-check.v1.examples";
+        for (group, accepted) in [("ok", true), ("bad", false)] {
+            for file in std::fs::read_dir(format!("{dir}/{group}"))? {
+                let path = file?.path();
+                let value = serde_json::from_slice(&std::fs::read(&path)?)?;
+                assert_eq!(bus.check(CHECK, &value).is_ok(), accepted, "{path:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn follow_and_turn_admission_exclude_each_other_in_both_orders() -> Result<()> {
         let data = tempfile::tempdir()?;
         let locks = lock::SeatLocks::default();
@@ -1085,9 +1125,12 @@ mod tests {
         let late = bus.hub.doc_update(flight, row.clone(), saved).await;
         assert!(late.is_err());
         bus.hub.doc_create(flight, row).await?;
+        let armed = bus.hub.doc_get(flight).await?.unwrap();
         let failed = input.apply(&bus, None, PathBuf::new(), &activity, None);
         assert!(failed.await.unwrap_err().is::<chores::NotStarted>());
-        assert!(bus.hub.doc_get(flight).await?.is_some());
+        let held = bus.hub.doc_get(flight).await?.unwrap();
+        assert_eq!(held.revision, armed.revision);
+        assert_eq!(held.value, armed.value);
         let warning = health(&bus).await?.unwrap();
         assert!(warning.detail.contains("demo#40"));
         let pr = json!({"repo":"demo","number":40,"head":input.head,"closed":true});

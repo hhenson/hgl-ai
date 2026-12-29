@@ -649,15 +649,7 @@ impl<'a> Reader<'a> {
             _ => &mut self.ends.backtick,
         };
         if *end <= self.pos {
-            *end = self.pos + 1;
-            let mut escaped = false;
-            while let Some(&byte) = self.b.get(*end) {
-                if matches!(byte, b'\r' | b'\n') || (!escaped && byte == quote) {
-                    break;
-                }
-                escaped = !escaped && byte == b'\\';
-                *end += 1;
-            }
+            *end = self.pos + 1 + log_quote_end(&self.b[self.pos + 1..], quote);
         }
         let closed = self.b.get(*end) == Some(&quote);
         self.pos = *end + usize::from(closed);
@@ -998,15 +990,33 @@ fn element_start(rest: &[u8]) -> bool {
     )
 }
 
-/// The length of an object as Python prints it: `<function f at 0x7f00>`, `<class 'int'>`,
-/// `<module 'm' from 'm.py'>` or `<Color.RED: 1>`. None of these is a tag. It is on one line
-/// and holds no `=` and no other `<`, except the names of local functions, so it cannot hide
-/// a part of a report.
+/// Stop at the first unescaped delimiter or the end of the line.
+fn log_quote_end(body: &[u8], quote: u8) -> usize {
+    let mut escaped = false;
+    for (i, &byte) in body.iter().enumerate() {
+        if matches!(byte, b'\r' | b'\n') || (!escaped && byte == quote) {
+            return i;
+        }
+        escaped = !escaped && byte == b'\\';
+    }
+    body.len()
+}
+
+/// A backtick is text only inside a complete Python string. The only nested
+/// brackets are local names and a bound method's receiver.
 fn printed_object(rest: &[u8]) -> Option<usize> {
     let mut end = 1;
+    let mut receiver = false;
     loop {
         match *rest.get(end)? {
             b'>' => break,
+            b'<' if !receiver
+                && rest.starts_with(b"<bound method ")
+                && rest[..end].ends_with(b" of ") =>
+            {
+                receiver = true;
+                end += 1;
+            }
             b'<' => {
                 let local: [&[u8]; 2] = [b"<locals>", b"<lambda>"];
                 end += local
@@ -1021,36 +1031,62 @@ fn printed_object(rest: &[u8]) -> Option<usize> {
     // The name ends where a tag's name ends: at any white space (see parse_tag).
     let object = std::str::from_utf8(&rest[1..end]).ok()?;
     let (name, value) = object.split_once(char::is_whitespace)?;
-    let is_name = name
-        .chars()
-        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':'));
-    if name.is_empty() || !is_name || report_element(name.trim_end_matches(':').as_bytes()) {
-        return None;
+    let name_fragment = |name: &str| {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':'))
+    };
+    let is_report = |name: &str| report_element(name.trim_end_matches(':').as_bytes());
+    let is_name = |name: &str| name_fragment(name) && !is_report(name);
+    fn address_prefix(text: &str) -> Option<&str> {
+        let (before, address) = text.rsplit_once(" at 0x")?;
+        (!address.is_empty() && address.bytes().all(|b| b.is_ascii_hexdigit())).then_some(before)
     }
     let quote = |c| matches!(c, '"' | '\'');
-    let is_quoted = |text: &str| {
+    let is_quoted = |text: &str, allow_opposite: bool| {
         ['"', '\''].iter().any(|&q| {
-            text.strip_prefix(q)
-                .and_then(|text| text.strip_suffix(q))
-                .is_some_and(|text| !text.contains(quote))
+            text.strip_prefix(q).is_some_and(|body| {
+                let end = log_quote_end(body.as_bytes(), q as u8);
+                end + 1 == body.len() && (allow_opposite || !body[..end].contains(quote))
+            })
         })
     };
+    if receiver {
+        let (method, instance) = object.strip_prefix("bound method ")?.split_once(" of <")?;
+        let qualified =
+            |name: &str| !is_report(name) && name.split(".<locals>.").all(name_fragment);
+        let valid_receiver = if let Some(class) = instance.strip_prefix("class ") {
+            is_quoted(class, false) && qualified(&class[1..class.len() - 1])
+        } else {
+            qualified(address_prefix(instance)?.strip_suffix(" object")?)
+        };
+        return (qualified(method) && valid_receiver && rest.get(end + 1) == Some(&b'>'))
+            .then_some(end + 2);
+    }
+    if name == "built-in" {
+        return is_name(value.strip_prefix("function ")?).then_some(end + 1);
+    }
+    if !name.split('|').all(is_name) || (name.contains('|') && !name.ends_with(':')) {
+        return None;
+    }
     let printed = match name {
-        "class" | "enum" => is_quoted(value),
-        "module" => value
-            .split_once(" from ")
-            .is_some_and(|(module, file)| is_quoted(module) && is_quoted(file)),
+        "class" | "enum" => is_quoted(value, false),
+        "module" => {
+            value
+                .strip_suffix(" (built-in)")
+                .is_some_and(|module| is_quoted(module, false))
+                || value.split_once(" from ").is_some_and(|(module, file)| {
+                    is_quoted(module, false) && is_quoted(file, false)
+                })
+        }
         _ if name.ends_with(':') => {
             let digits = value.strip_prefix('-').unwrap_or(value);
-            is_quoted(value) || !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            value == "None"
+                || is_quoted(value, true)
+                || !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
         }
-        _ => object
-            .rsplit_once(" at 0x")
-            .is_some_and(|(before, address)| {
-                !before.contains(quote)
-                    && !address.is_empty()
-                    && address.bytes().all(|b| b.is_ascii_hexdigit())
-            }),
+        _ => address_prefix(object).is_some_and(|before| !before.contains(['"', '\'', '`'])),
     };
     printed.then_some(end + 1)
 }
@@ -1072,6 +1108,7 @@ fn text_that_is_no_printed_object_keeps_an_earlier_failure() {
         ("<wrapper 1>", false),
         ("<wrapper 'text'>", false),
         ("<wrapper \"unfinished at 0x7f00>", false),
+        ("<wrapper `unfinished at 0x7f00>", false),
         ("<wrapper at 0x7f00oops>", false),
         ("<wrapper: 1oops>", false),
         ("<class 'int' \"unfinished>", false),
@@ -1079,6 +1116,24 @@ fn text_that_is_no_printed_object_keeps_an_earlier_failure() {
         ("<\u{a0}testcase at 0x7f00>", false),
         ("<class<lambda>\"unfinished 'int'>", false),
         ("<function t.<locals>.<lambda> at 0x7f00>", true),
+        ("<Token.TICK: '`'>", true),
+        (r#"<Token.QUOTE: "'\\">"#, true),
+        (
+            "<bound method Graph.distribute of <class 'tests.Graph'>>",
+            true,
+        ),
+        (
+            "<bound method make.<locals>.Graph.distribute of <tests.make.<locals>.Graph object at 0x7f00>>",
+            true,
+        ),
+        (
+            "<bound method error.<locals>.Graph.run of <tests.error.<locals>.Graph object at 0x7f00>>",
+            true,
+        ),
+        (
+            "<bound method Graph.run of <testcase.<locals>.Graph object at 0x7f00>>",
+            true,
+        ),
     ] {
         for space in ["", "\n"] {
             let log = format!("{prefix}{space}{passed}");
@@ -1086,6 +1141,21 @@ fn text_that_is_no_printed_object_keeps_an_earlier_failure() {
             assert_eq!(!retry.incomplete_xml, complete, "{log}");
             assert_eq!(failed.xml_failures_covered_by(&retry), complete, "{log}");
         }
+    }
+}
+
+#[test]
+fn quotes_between_objects_hide_the_retry_report() {
+    let failed = parse(
+        br#"<testsuite><testcase name="x"><failure/></testcase></testsuite>"#,
+        None,
+    );
+    for log in [
+        br#"<a ` at 0x0><testsuite><testcase name="x"/></testsuite>` `<b ` at 0x1>"#.as_slice(),
+        br#"<Token.QUOTE: "'\"><testsuite><testcase name="x"/></testsuite><Token.QUOTE: "ok">"#,
+    ] {
+        let retry = parse(log, None);
+        assert!(!failed.xml_failures_covered_by(&retry));
     }
 }
 

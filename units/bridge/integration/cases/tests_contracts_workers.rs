@@ -3880,9 +3880,23 @@ async fn an_idle_offer_pushes_once_and_projects_ready_without_a_turn() {
         })
         .await;
     assert!(w.roles.runs().is_empty());
+    running.stop().await.unwrap();
+
+    // Even with the identical offer still live, an armed attempt must
+    // be checked first. A negative result permits fresh admission.
     let at = coord.doc_update(key, offer.clone(), train).await.unwrap();
+    let request = json!({"repo":"demo","issue":12,"pr":44,"head":H1,"main":H2});
+    let mut armed = request.clone();
+    armed["host"] = json!(PLAYED_HOST);
+    armed["offer_revision"] = json!(at.0);
+    bridge.doc_create(flight, armed).await.unwrap();
+    w.roles.answer(1, json!({"outcome":"not_pushed","head":H1}));
+    let running = w.start().await;
     let journal = "doc.bridge.follow.demo.44";
-    let saved = w.until(journal, |row| row["sent"].is_string()).await;
+    let saved = tokio::select! {
+        row = w.until(journal, |row| row["sent"].is_string()) => row,
+        () = w.beats(120) => panic!("no fresh attempt after a negative check"),
+    };
     assert_eq!(saved["result"], H3);
     let ready = w.h.events("evt.roles.ready");
     assert_eq!(ready.len(), 2);
@@ -3902,10 +3916,11 @@ async fn an_idle_offer_pushes_once_and_projects_ready_without_a_turn() {
     assert_eq!(next["last_push"], saved["last_push"]);
     running.stop().await.unwrap();
     let runs = w.roles.runs();
-    assert_eq!(runs.len(), 2);
-    assert_eq!(runs[0]["offer_revision"], at.0);
-    assert_eq!(runs[0]["main"], H2);
-    assert_eq!(runs[1]["main"], H0);
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[0], request);
+    assert_eq!(runs[1]["offer_revision"], at.0);
+    assert_eq!(runs[1]["main"], H2);
+    assert_eq!(runs[2]["main"], H0);
     assert!(w.h.events("evt.bridge.turn").is_empty());
     assert_eq!(w.h.events("evt.roles.ready").len(), 2);
     w.check();
@@ -3921,46 +3936,70 @@ async fn an_uncertain_push_without_an_offer_only_checks_ancestry() {
 
     let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
     let key = "doc.bridge.following.demo.44";
+    let example = |name: &str| -> Value {
+        let path = format!("roles/cmd.roles.follow-check.v1.examples/ok/{name}.json");
+        serde_json::from_slice(&std::fs::read(contracts().join(path)).unwrap()).unwrap()
+    };
+    let unchanged = example("unchanged-head");
+    let pushed = example("pushed");
+    let mut expected = unchanged["request"].clone();
+    expected["issue"] = json!(12);
+    expected["pr"] = json!(44);
     let body = json!({"branch":"topic","text":"Checked"});
-    let flight = json!({"repo":"demo","issue":12,"pr":44,"head":H1,"main":H2,
-        "offer_revision":31,"host":PLAYED_HOST,"ready":{"seat":worker("impl"),
-            "role":"implementor","source":"original-ready","body":body,
-            "account":"login","model":"model-a"}});
+    let mut flight = expected.clone();
+    flight["offer_revision"] = json!(31);
+    flight["host"] = json!(PLAYED_HOST);
+    flight["ready"] = json!({"seat":worker("impl"),"role":"implementor",
+        "source":"original-ready","body":body,"account":"login","model":"model-a"});
     bridge.doc_create(key, flight).await.unwrap();
     let state = w.h.p.connect("state");
     let pr = "doc.state.pr.demo.44";
-    let mut row = json!({"repo":"demo","number":44,"head":H1});
+    let mut row = json!({"repo":"demo","number":44,"head":expected["head"]});
     let at = state.doc_create(pr, row.clone()).await.unwrap();
-    w.roles.answers(json!({"outcome":"not_pushed"}));
+    w.roles.answer(1, example("cannot-tell")["result"].clone());
+    w.roles.answers(unchanged["result"].clone());
     let running = w.start().await;
-    let saved = w.until(key, |row| row["not_pushed"] == true).await;
-    assert_eq!(saved["ready"]["body"], body);
+    // The first check exits 1. Only a later beat retries it.
+    let retired = w.h.p.hub.until(|hub| {
+        hub.writes()
+            .iter()
+            .any(|row| row.name == key && row.value.is_null())
+    });
+    tokio::select! {
+        () = retired => {}
+        () = w.beats(120) => panic!("the negative check did not release the PR"),
+    }
     running.stop().await.unwrap();
-    assert_eq!(w.roles.runs().len(), 1);
+    assert!(bridge.doc_get(key).await.unwrap().is_none());
+    let prefix = format!("{key}.");
+    let pairs = bridge.doc_keys(&prefix).await.unwrap();
+    assert_eq!(pairs.len(), 1);
+    let pair = bridge.doc_get(&pairs[0]).await.unwrap().unwrap();
+    assert_eq!(pair.value["ready"]["body"], body);
+    assert_eq!(pair.value["observed"], expected["head"]);
+    assert_eq!(w.roles.runs().len(), 2);
     assert!(w.h.events("evt.roles.ready").is_empty());
 
-    // A late push changes the head with no intervening author turn.
-    row["head"] = json!(H3);
+    // The proved merge can be behind the tip at the time of the check.
+    row["head"] = example("moved-head")["result"]["head"].clone();
     state.doc_update(pr, row, at).await.unwrap();
-    w.roles.answers(json!({"outcome":"pushed","head":H3}));
+    w.roles.answers(pushed["result"].clone());
     let running = w.start().await;
     let journal = "doc.bridge.follow.demo.44";
     let saved = w.until(journal, |row| row["sent"].is_string()).await;
     running.stop().await.unwrap();
-    assert_eq!(saved["result"], H3);
+    let merge = &pushed["result"]["head"];
+    assert_eq!(&saved["result"], merge);
     assert!(bridge.doc_get(key).await.unwrap().is_none());
+    assert!(bridge.doc_keys(&prefix).await.unwrap().is_empty());
     let calls = std::fs::read_to_string(w.roles.0.join("recovery")).unwrap();
-    assert_eq!(calls.lines().count(), 2);
-    let runs = w.roles.runs();
-    assert_eq!(runs.len(), 2);
-    assert_eq!(runs[0], runs[1]);
-    assert_eq!(runs[0]["offer_revision"], 31);
-    assert_eq!(runs[0]["head"], H1);
-    assert_eq!(runs[0]["main"], H2);
+    assert_eq!(calls.lines().count(), 3);
+    assert_eq!(w.roles.runs(), vec![expected; 3]);
     let ready = w.h.events("evt.roles.ready");
     assert_eq!(ready.len(), 1);
     assert_eq!(ready[0].body, body);
-    assert_eq!(ready[0].env.about.as_ref().unwrap().head.as_deref(), Some(H3));
+    let about = ready[0].env.about.as_ref().unwrap();
+    assert_eq!(about.head.as_deref(), merge.as_str());
     assert!(w.h.events("evt.bridge.turn").is_empty());
     w.check();
 }

@@ -633,6 +633,7 @@ pub(super) fn displaced(turn: &Value, now: Time) -> Result<Value> {
         ending: None,
         model_ran: false,
         diagnostics: Default::default(),
+        last_message: None,
         result: Value::Null,
         said: Default::default(),
     };

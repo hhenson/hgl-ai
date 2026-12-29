@@ -533,9 +533,12 @@ before removing its attempt.
 An armed attempt always goes to `roles follow-check` first, even if the
 offer still stands. A failed or inconclusive check keeps the attempt and
 shows the PR in live health. A closed or landed PR retires its attempt.
-A negative check preserves both pinned commits and the original Ready.
-If the branch moves without another author turn, the bridge checks again
-for a push that reached the forge after the first check.
+A negative check releases the PR. A new attempt requires a live offer
+and fresh checks. A separate record under the attempt key keeps both
+pinned commits, the observed remote head and the original Ready. If the
+branch moves without another author turn, the original host checks once
+more for a delayed push. Only the merge commit proved by the check can
+receive the Ready, even when the branch has advanced beyond that merge.
 
 `doc.bridge.follow.<repo>.<pr>` records the outcome before delivery.
 The previous input is kept under `doc.bridge.followed` before replacement.
@@ -599,6 +602,17 @@ so a reply or a closure passes the notes that wait (#2538).
 `doc.bridge.seat.<key>` of a worker or a topic has its bindings. The last one
 that is not void is in force. Every rule on them is a function of the document
 read, and every write is guarded by its revision.
+
+At the start of an implementor's turn the bridge takes the first `flow` row
+that matches the repository. A missing `when` matches all repositories.
+The bridge skips rows that require class, risk, labels or authors. Matching
+those conditions is for a later piece.
+
+The request and the seat's `turn.flow` carry the row's id, its own revision
+and the Ready needs. An omitted `ready` step means `tested-alone`. A Ready
+must copy that whole value into `rule`, even after a rules change. With no
+matching row the turn uses today's needs and omits both fields. Pin updaters
+always omit them.
 
 Before publishing Ready, a worker saves the current EVT tail in
 `turn.ready_tail` under that revision. Ready can take only the next place.

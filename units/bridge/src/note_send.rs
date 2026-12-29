@@ -1477,6 +1477,48 @@ mod relay_tests {
         (p, handler, ready)
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn ready_must_repeat_the_saved_rule_even_after_the_rules_change() {
+        let (p, handler, _) = ready_relay().await;
+        let mut message = json!({"kind":"evt.roles.ready","body":{"text":"Release passed"},
+            "about":{"repo":"demo","issue":12,"pr":40,"head":"a".repeat(40)}});
+        let rule = json!({"id":"first","rev":17,"needs":["tested-alone"]});
+        message["body"]["rule"] = rule.clone();
+        let error = handler.send(&message).await.unwrap_err();
+        assert!(error.to_string().contains("Omit Ready.rule"));
+        assert!(p.hub.stored().is_empty());
+        {
+            let mut doc = handler.bus.record(&handler.doc).await.unwrap();
+            let mut next = doc.value.clone();
+            next["turn"]["flow"] = rule.clone();
+            doc.save(&handler.bus, next).await.unwrap();
+        }
+        p.hub
+            .connect("rules")
+            .doc_create(RULES, json!({"flow":[]}))
+            .await
+            .unwrap();
+        for wrong in [
+            json!({"id":"other","rev":17,"needs":["tested-alone"]}),
+            json!({"id":"first","rev":18,"needs":["tested-alone"]}),
+            json!({"id":"first","rev":17,"needs":[]}),
+            Value::Null,
+        ] {
+            message["body"]["rule"] = wrong;
+            let error = handler.send(&message).await.unwrap_err();
+            assert!(error.to_string().contains("Copy this turn's flow"));
+        }
+        message["body"].as_object_mut().unwrap().remove("rule");
+        let error = handler.send(&message).await.unwrap_err();
+        assert!(error.to_string().contains("Copy this turn's flow"));
+        assert!(p.hub.stored().is_empty());
+        message["body"]["rule"] = rule.clone();
+        handler.send(&message).await.unwrap();
+        assert_eq!(p.hub.stored().len(), 1);
+        let event = p.hub.stored()[0].decode().unwrap();
+        assert_eq!(event.body["rule"], rule);
+    }
+
     fn deferred_ready() -> Value {
         let head = "a".repeat(40);
         json!({"kind":"req.builder.run","about":{"repo":"demo","issue":12,"head":head},

@@ -122,6 +122,7 @@ struct Scene {
     asked: plan::Asked,
     pairs: Vec<Pair>,
     /// The wait after work that was not run.
+    elapsed: chrono::Duration,
     again: chrono::Duration,
 }
 
@@ -165,6 +166,7 @@ impl Scene {
             jobs,
             asked: plan::Asked::new(),
             pairs,
+            elapsed: chrono::Duration::zero(),
             again: chrono::Duration::zero(),
         })
     }
@@ -181,7 +183,8 @@ impl Scene {
             .map(|m| &*m.targets[0].unit)
             .collect();
         let (tip, _) = Self::tip(&units)?;
-        let (hub, _) = MemoryHub::scripted();
+        let (hub, clock) = MemoryHub::scripted();
+        clock.advance(self.elapsed);
         let mut events = Vec::new();
         for pair in &self.pairs {
             let own = [
@@ -203,7 +206,7 @@ impl Scene {
         let lander = hub.connect("lander");
         let saved = (&self.jobs, &self.asked);
         tip.prove(
-            &lander,
+            (&lander, &cancel::Work::default()),
             &self.gate,
             &self.planned,
             saved,
@@ -564,6 +567,152 @@ async fn only_the_tests_of_the_gate_itself_are_asked_for_again() -> Result<()> {
         own(&mut scene, kind);
         assert_eq!(scene.waits().await.requests.len(), requests, "{kind}");
     }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_exhausted_train_reports_the_hold_without_sending() -> Result<()> {
+    let mut scene = Scene::of(&["bravo"]).await?;
+    let (_, draft) = scene.planned[0].clone();
+    scene.pairs.remove(0);
+    scene.jobs.remove(draft.id.as_ref().unwrap());
+    let waits = scene.waits().await;
+    let mut train = Train::default();
+    let spent = Cost::of(&scene.jobs, &scene.asked, true);
+    let pending = waits.requests;
+    assert_eq!(ids(&pending), ids(from_ref(&draft)));
+    assert!(
+        train
+            .affordable(&scene.gate, &spent, (1, 1), pending, waits.running)
+            .is_empty()
+    );
+    let why = train.alarm.unwrap();
+    assert!(
+        why.contains("1 extra builds on main")
+            && why.contains("next step takes 1 more")
+            && why.contains("figures.red_builds is 1"),
+        "{why}"
+    );
+    Ok(())
+}
+
+fn still_running(waits: Waits) {
+    assert!(waits.running && !waits.stuck, "{:?}", waits.why);
+    assert!(waits.requests.is_empty() && waits.failures.is_empty());
+    assert_eq!(waits.why, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unrelated_release_events_neither_stop_nor_repeat_gate_tests() -> Result<()> {
+    for (status, cause, reason) in [
+        ("not-run", "invalid-request", "invalid request"),
+        ("stopped", "ended", "ended"),
+    ] {
+        for marker in [
+            None,
+            Some(("purpose", json!("nightly"))),
+            Some(("notify", json!("operator"))),
+            Some((
+                "notify_parts",
+                json!({"kind":"worker","role":"impl","repo":"demo","issue":7}),
+            )),
+            Some(("replaces", json!("20261229-010000-000001"))),
+        ] {
+            let mut scene = Scene::new().await?;
+            scene.again = seconds(30);
+            scene.elapsed = seconds(31);
+            let pair = &mut scene.pairs[1];
+            pair.run["status"] = json!("running");
+            pair.run["id"] = json!("20261219-120000-d10001");
+            pair.verdict["env"]["kind"] = json!("evt.tester.not_run");
+            pair.verdict["env"]["time"] = json!("19700101T000000Z");
+            let body = &mut pair.verdict["body"];
+            drop_key(body, "word");
+            drop_key(body, "purpose");
+            body["status"] = json!(status);
+            body["not_run_cause"] = json!(cause);
+            body["reason"] = json!(reason);
+            if let Some((key, value)) = marker {
+                body[key] = value;
+                let mut local = body.clone();
+                local["asked"] = pair.run["asked"].clone();
+                still_running(scene.waits().await);
+                scene.pairs[1].more.push(("tester", local));
+                still_running(scene.waits().await);
+            } else {
+                let waits = scene.waits().await;
+                assert_eq!(waits.stuck, cause == "invalid-request");
+                assert_eq!(waits.requests.len(), usize::from(!waits.stuck));
+                assert_eq!(
+                    Cost::of(&scene.jobs, &scene.asked, false).more(&waits.requests),
+                    waits.requests.len()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn follow_the_automatic_attempt_of_an_unrun_job() -> Result<()> {
+    let mut scene = Scene::new().await?;
+    scene.again = seconds(30);
+    scene.elapsed = seconds(31);
+    let first = &mut scene.pairs[0];
+    first.said = 1;
+    first.built["env"]["kind"] = json!("evt.builder.not_run");
+    first.built["env"]["v"] = json!(1);
+    first.built["env"]["time"] = json!("19700101T000000Z");
+    first.builds("status", json!("not-run"));
+    first.builds("reason", json!("no builder for this platform"));
+    first.run["id"] = json!("20261219-120000-d10001");
+    let original = first.build["id"].clone();
+    let retry = scene.waits().await.requests;
+    assert_eq!(retry.len(), 1);
+    assert_eq!(Cost::of(&scene.jobs, &scene.asked, false).more(&retry), 1);
+
+    let (revision, job) = &scene.planned[0];
+    let mut attempt = Pair::of(&scene.gate.tip().tree, *revision, job);
+    let id = "20261220-080000-ab0009";
+    attempt.builds("id", json!(id));
+    attempt.build["automatic_retry"] = json!(true);
+    attempt.built["env"]["id"] = json!("built-retry");
+    attempt.runs("build", json!(id));
+    attempt.run["asked"]["event"]["build"] = json!(id);
+    attempt.run["asked"]["event"]["id"] = json!("built-retry");
+    attempt.said = 0;
+    attempt.build["status"] = json!("running");
+    attempt.run["status"] = json!("running");
+    scene.pairs.insert(1, attempt);
+    scene.pairs[1].build["asked"]["request"]["env"]["id"] = json!("another-request");
+    assert_eq!(ids(&scene.waits().await.requests), ids(&retry));
+    scene.pairs[1].build["asked"]["request"]["env"]["id"] = json!(job.id);
+    still_running(scene.waits().await);
+    scene.pairs[1].builds("status", json!("fail"));
+    scene.pairs[1].said = 1;
+    let waits = scene.waits().await;
+    assert_eq!(waits.failures[0].failed_id(), id);
+    assert!(waits.requests.is_empty());
+    scene.pairs[1].builds("status", json!("pass"));
+    still_running(scene.waits().await);
+    scene.pairs[1].said = 2;
+    scene.pairs[1].runs("status", json!("fail"));
+    scene.pairs[1].verdict["body"]["word"] = json!("fail");
+    let waits = scene.waits().await;
+    assert_eq!(waits.failures[0].failed_id(), scene.pairs[1].run["id"]);
+    assert_eq!(waits.failures[0].build, id);
+    scene.pairs[1].runs("status", json!("pass"));
+    scene.pairs[1].verdict["body"]["word"] = json!("pass");
+    scene.passes().await;
+
+    scene.pairs[1].build["asked"]["request"]["env"]["id"] = json!("another-request");
+    scene.refused("gate request of another train").await;
+    scene.pairs[1].build["asked"]["request"]["env"]["id"] = json!(job.id);
+    scene.pairs[0].build["replaced"] = json!({"by":id});
+    scene.pairs[1].build["replaces"] = original;
+    drop_key(&mut scene.pairs[1].build, "automatic_retry");
+    assert!(cancel::train_retry(&scene.pairs[1].build, "demo", &scene.gate, &scene.jobs).is_none());
+    scene.refused("gate request of another train").await;
     Ok(())
 }
 

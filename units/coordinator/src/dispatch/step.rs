@@ -666,7 +666,7 @@ impl Handling<'_> {
                 let asked = (asked, waits.into_iter().collect());
                 return Box::pin(self.review_past(hub, j, rev, change, asked)).await;
             }
-            let order = Box::pin(self.again(hub, &j.row, &s, change, asked.clone())).await?;
+            let order = Box::pin(self.again(hub, &mut j.row, &s, change, asked.clone())).await?;
             let order = match order {
                 Ok(order) => order,
                 Err(why) => return refused(why),

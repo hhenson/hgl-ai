@@ -360,10 +360,10 @@ fn first_profile_keeps_credentials_out_of_worker_roots() -> Result<()> {
     assert!(!settings.contains(".cred"));
     let path = paths.unit("bridge");
     let stopped = format!(
-        "Id=hgl-v3-bridge.service\nLoadState=loaded\nFragmentPath={}\nDropInPaths=\nActiveState=inactive\nUnitFileState=disabled\nMainPID=0",
+        "Id=hgl-v3-bridge.service\nLoadState=loaded\nFragmentPath={}\nDropInPaths=\nNeedDaemonReload=no\nActiveState=inactive\nUnitFileState=disabled\nMainPID=0",
         path.display()
     );
-    let state = |text: &str| crate::linux::manager(text, &path, false, true);
+    let state = |text: &str| crate::linux::manager(text, &path, &paths.managed, false, true);
     assert_eq!(state(&stopped)?, (None, false));
     assert_eq!(
         state(&stopped.replace("disabled", "enabled"))?,
@@ -420,6 +420,42 @@ fn first_profile_keeps_credentials_out_of_worker_roots() -> Result<()> {
     fs::remove_dir(base.join("tools"))?;
     symlink(&paths.root, base.join("tools"))?;
     assert!(Plan::build(&p, &paths, &server, &layout).is_err());
+    Ok(())
+}
+
+#[test]
+fn planning_rechecks_the_weight_directory_seen_by_the_manager() -> Result<()> {
+    let (dir, p, paths, server) = setup()?;
+    let layout = hub::contracts()?;
+    Plan::build(&p, &paths, &server, &layout)?.install(&paths, &server, None)?;
+    let unit = paths.unit(HUB);
+    let own = unit.with_extension("service.d");
+    let file = own.join("weight.conf");
+    let weight = || -> Result<()> {
+        fs::create_dir(&own)?;
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o755))?;
+        fs::write(&file, crate::weight::tests::WEIGHT)?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644))?;
+        Ok(())
+    };
+    weight()?;
+    let show = format!(
+        "Id=hgl-v3-nats.service\nLoadState=loaded\nFragmentPath={}\nDropInPaths={}\n\
+         NeedDaemonReload=no\nActiveState=inactive\nUnitFileState=enabled\nMainPID=0",
+        unit.display(),
+        file.display()
+    );
+    // Each walk starts with inspection so planning cannot pin the directory for the next case.
+    let unchanged = Paths::open(&p)?;
+    crate::linux::manager(&show, &unit, &unchanged.managed, true, true)?;
+    Plan::build(&p, &unchanged, &server, &layout)?;
+    crate::linux::manager(&show, &unit, &paths.managed, true, true)?;
+    fs::rename(&own, dir.path().join("before"))?;
+    weight()?;
+    let error = Plan::build(&p, &paths, &server, &layout)
+        .err()
+        .context("accepted a replacement weight directory")?;
+    assert!(format!("{error:#}").contains("directory replaced"));
     Ok(())
 }
 

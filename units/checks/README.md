@@ -1,7 +1,7 @@
 # checks
 
 The repository's own rules, by tool (`design/v3/3-contracts.md`, **checks**). A command
-on the kit's command part: `hgl-ai checks change|contracts|units|literals|layers|health`. It
+on the kit's command part: `hgl-ai checks change|contracts|units|literals|layers|skills|health`. It
 builds no unit and runs in seconds. Its contracts are `contracts/checks/cmd.checks.*.v1`:
 a run reads a checkout (`--root DIR`, `--base REV`) or the trees that a request gives,
 and prints findings, each of which names the rule and the file; exit 0 passes, 3 is a
@@ -24,6 +24,7 @@ exit 2, and with `--request` the option is refused, as `--root` and `--base` are
 | `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag`, `unit-read`, `release-workflow` |
 | `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` |
 | `layers` | `layer-head`, `layer-form`, `layer-record`, `layer-line`, `layer-glossary`, `layer-cap`, `layer-near-cap` |
+| `skills` | `skill-head`, `skill-size`, `skill-links`, `skill-commands`, `skill-plain`, `skill-keeper`, `skill-mirror` |
 | `health` | `git`, `one-area`, `schemas` (`health.v1` diagnostics; `--json` or plain text) |
 
 `hgl-ai checks health [--json]` (and `hgl-ai-checks health [--json]`) reports local unit
@@ -175,6 +176,34 @@ variable is set for its own built-in steps only, not for other repositories). Pa
 `--root .` checks the checkout directly without needing `tool:git`; omit `--root` only
 when `"tool:git"` is also listed in `needs`.
 
+## Skills
+
+Run `hgl-ai checks skills` to check each `.agents/skills/NAME/SKILL.md` and any
+entries in `.claude/skills/`. It accepts `--root DIR`, repeatable `--rule RULE`,
+and a JSON request with a `tree` of file texts. In a request, a mirror entry's
+text is its symbolic link target.
+
+| Rule | Requirement |
+| --- | --- |
+| `skill-head` | YAML front matter with the folder's name and a description of at most 1,024 characters |
+| `skill-size` | At most 120 lines by default, including front matter |
+| `skill-links` | Local Markdown destinations and named scripts resolve in the tree |
+| `skill-commands` | Command groups come from the `commands` arrays of unit manifests |
+| `skill-plain` | Deployment hosts, addresses, home paths and accounts use the deployment-literals scanner and its protocol list |
+| `skill-keeper` | A Markdown heading named “Kept true by” |
+| `skill-mirror` | Each Claude entry is a symbolic link to the corresponding agent skill directory |
+
+Markdown destinations are relative to the skill unless they begin with `/`,
+which means the repository root. Bare script names can also resolve from the
+root. To change the line limit or provide command groups in a repository whose
+commands are defined elsewhere, put either or both keys in its root
+`skills.toml`.
+
+```toml
+max_lines = 120
+commands = ["checks", "build"]
+```
+
 ## Waits in tests
 
 `test-sleeps` (hgl-ai#3250, hgl-ai#1941): the test code of a unit or of the kit, in every
@@ -246,8 +275,8 @@ fixture. `ci/v3-gate.sh` runs the four commands, and `integration/gate.rs` prove
 gate (hgl-ai#2438) that each compatibility rule and the literals rule rejects its case
 and that a clean control passes.
 
-In gate and Ready builds, the checks unit's compile step runs the same four commands
-with its freshly built binary over the whole checkout before packing it. A candidate
+In gate and Ready builds, the checks unit's compile step runs those four commands
+and `checks skills` with its freshly built binary over the checkout before packing it. A candidate
 rule can therefore fail its own gate on a file already in another unit. The change
 and contract comparisons use the prepared base the builder supplies for the proof.
 

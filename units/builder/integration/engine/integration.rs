@@ -749,6 +749,7 @@ async fn tree_free_names_the_build_and_handles_replay_and_refusal() {
     let fixtures = examples::Examples::new();
     let mut contracts = Contracts::open(&fixtures.roots()).unwrap();
     let (examples, _) = contracts.examples("cmd.tree.free.v1").unwrap();
+    let mut in_use = std::collections::BTreeSet::new();
     for ex in examples {
         let mut case = ex.value;
         let request = &mut case["request"];
@@ -773,11 +774,50 @@ async fn tree_free_names_the_build_and_handles_replay_and_refusal() {
         let actual: Value = serde_json::from_slice(&fs::read(root.join("freed")).unwrap()).unwrap();
         fs::remove_file(root.join("freed")).unwrap();
         assert_eq!(actual, case["request"]);
-        if case["exit"] == 0 || case["result"]["code"] == "in-use" {
-            result.unwrap();
+        if case["exit"] == 0 {
+            assert!(result.unwrap(), "{case}");
+        } else if case["result"]["code"] == "in-use" {
+            // Without a holder this build can still have the tree.
+            let named = case["result"]["holder"].is_object();
+            assert_eq!(result.unwrap(), named, "{case}");
+            in_use.insert(named);
         } else {
             assert_eq!(result.unwrap_err().to_string(), case["result"]["error"]);
         }
+    }
+    assert_eq!(in_use.len(), 2, "an example with a holder and one without");
+
+    let (key, id) = ("host-a=demo=12", "20261219-090500-ab12cd");
+    let request = json!({"key":key,"user":{"kind":"build","build":id}});
+    let cfg =
+        json!({"host":"host-a","root":root,"tree":tree,"checks":"unused","toolchain":"example"});
+    let lane = Lane::new(serde_json::from_value(cfg).unwrap())
+        .await
+        .unwrap();
+    let held = |holder: Value| json!({"code":"in-use","error":"held","holder":holder});
+    let seat = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+    let turn = "20261219T090000Z-host-a-impl-demo-12-1-1";
+    let busy = json!({"code":"in-use","error":"another command holds the place lock"});
+    let other = json!({"kind":"build","build":"20261219-085000-4c2a19"});
+    for (exit, reply, freed) in [
+        (1, busy, false),
+        (1, held(json!({"kind":"build","build":id})), false),
+        (1, held(json!({"kind":"build"})), false),
+        // The release was kept, so a retry asks tree again.
+        (0, json!({"key":key,"freed":true}), true),
+        (1, held(other), true),
+        (
+            1,
+            held(json!({"kind":"turn","seat":seat,"turn":turn})),
+            true,
+        ),
+    ] {
+        fs::write(root.join("free.json"), reply.to_string()).unwrap();
+        fs::write(root.join("free.exit"), exit.to_string()).unwrap();
+        assert_eq!(lane.free(key, id).unwrap(), freed, "{reply}");
+        let asked: Value = serde_json::from_slice(&fs::read(root.join("freed")).unwrap()).unwrap();
+        fs::remove_file(root.join("freed")).unwrap();
+        assert_eq!(asked, request);
     }
 }
 

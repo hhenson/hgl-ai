@@ -1233,7 +1233,7 @@ impl Bound {
                 ready,
                 again: false,
                 rules,
-                ways: &state.rules["ways"],
+                document: &state.rules,
             };
             let mut job = order.job(bus).await?.context("no job")?;
             let Some(held) = admission.hold(bus).await else {
@@ -1267,7 +1267,7 @@ impl Bound {
                 ready: None,
                 again: true,
                 rules,
-                ways: &state.rules["ways"],
+                document: &state.rules,
             };
             let Some(mut job) = order.job(bus).await? else {
                 return Ok(());
@@ -1331,7 +1331,7 @@ impl Bound {
                 ready: None,
                 again: false,
                 rules,
-                ways: &state.rules["ways"],
+                document: &state.rules,
             };
             let Some(mut job) = order.job(bus).await? else {
                 tracing::warn!("{} waits for the inputs of its turn", self.name);

@@ -30,6 +30,7 @@ struct Inbox {
     load: load::Load,
     room: host::Room,
     repositories: repositories::Repositories,
+    flow: flow::Shown,
     waiting: passed::Waiting,
     claims: claims::Shown,
     ways: ways::Ways,
@@ -72,6 +73,7 @@ impl Unit for Inbox {
             )),
         }
         checks.extend(self.accounts.checks());
+        checks.extend(self.flow.warning());
         checks.extend(self.rebuilt.as_ref().map(|what| {
             let fix = "nothing for the record itself: it can be read again";
             Check::warn("drains", what, fix)
@@ -353,6 +355,7 @@ pub(super) async fn start(
     reports.set(&bus, &opts, &opts.tuning, &Value::Null);
     let accounts = reports.shown();
     state.logins = accounts.clone();
+    let flow = state.flow.clone();
     let bridge = Bridge {
         opts,
         bus: bus.clone(),
@@ -415,6 +418,7 @@ pub(super) async fn start(
             load,
             room,
             repositories,
+            flow,
             waiting,
             claims: held,
             ways,

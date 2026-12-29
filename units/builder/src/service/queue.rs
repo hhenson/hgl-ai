@@ -67,6 +67,8 @@ pub(super) struct Held {
     /// By how many. A build of another builder can have freed its checkout, and is counted
     /// until it ends.
     trees: BTreeMap<Tree, Users>,
+    /// A saved end can still remove these checkouts, even when no build holds them.
+    retiring: BTreeSet<Tree>,
     /// A dropped async waiter does not end its blocking writer.
     /// True for a recovery, which another recovery can wait for.
     writers: BTreeMap<String, bool>,
@@ -140,7 +142,9 @@ impl Held {
         };
         let can_start = |ask: &Ask| match ask {
             Ask::Build(tree, _, gate, _) => {
-                !self.capped(ask) && self.trees.get(tree).is_none_or(|users| users.accepts(gate))
+                !self.capped(ask)
+                    && !self.retiring.contains(tree)
+                    && self.trees.get(tree).is_none_or(|users| users.accepts(gate))
             }
             Ask::Inputs | Ask::Resume | Ask::Peer(_) => false,
             #[cfg(test)]
@@ -454,6 +458,7 @@ impl Places {
             closed: false,
             first: First::Over,
             trees: Default::default(),
+            retiring: Default::default(),
             writers: Default::default(),
             left: Default::default(),
             last: 0,
@@ -545,6 +550,18 @@ impl Places {
     /// The checkouts are listed, so places can be removed.
     pub(super) fn listed(&self) {
         self.0.send_modify(|held| held.first = First::Landings);
+    }
+
+    /// A cleanup retry takes no slot. Check it in the same step that grants a checkout.
+    pub(super) fn retiring(&self, repo: &str, issue: u64, pending: bool) {
+        let tree = Some((repo.to_owned(), issue));
+        self.0.send_if_modified(|held| {
+            if pending {
+                held.retiring.insert(tree)
+            } else {
+                held.retiring.remove(&tree)
+            }
+        });
     }
 
     /// The first look at the checkouts and the landings is over.

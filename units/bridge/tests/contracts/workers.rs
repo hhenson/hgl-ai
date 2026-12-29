@@ -99,6 +99,10 @@ if [ -f "answer.$n" ]; then from="answer.$n"; fi
 # A turn of the desk can have an answer of its own: a worker's messages are not its to send.
 if [ -f answer.desk ] && [[ $request == *'"role":"designer"'* ]]; then from=answer.desk; fi
 answer=$(cat "$from")
+if [ "$1" = follow-check ] && [[ $answer == *'"error":'* ]]; then
+  echo "$answer"
+  exit 1
+fi
 owed_end=$(of "$answer" '"owed_end":\{([^}]*)\}')
 committed=$(of "$owed_end" '"committed":"([0-9a-f]*)"')
 fill() {

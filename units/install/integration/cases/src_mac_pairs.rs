@@ -174,13 +174,17 @@ fi
             let at = self.root.to_str().unwrap();
             let mut plan = plan("/srv/reviewed/helper", &digest(HELPER.as_bytes()));
             plan.verify_seconds = 1;
-            let mut facts = facts(at, "bridge 1", "deploy 1");
+            // Validate plain login homes, then relocate them like the system tools below.
+            // Keep the real units path in the profiles whose digests render computes.
+            const HOMES: &str = "/played/seat-mac-pairs";
+            let mut facts = facts(HOMES, "bridge 1", "deploy 1");
+            facts.units = format!("{at}/units");
             if self.workers {
                 with_workers(&mut plan, &mut facts);
             }
             change(&mut plan, &mut facts);
             let printed = plan.render(&facts).unwrap();
-            let mut script = printed;
+            let mut script = printed.replace(HOMES, at);
             for (from, to) in [
                 ("PATH=/usr/bin", format!("PATH={at}/bin:/usr/bin")),
                 ("library=/Library", format!("library={at}/Library")),
@@ -345,6 +349,10 @@ fi
 
     #[test]
     fn the_workers_move_one_after_the_other_as_their_own_login() {
+        let case = "the_workers_move_one_after_the_other_as_their_own_login";
+        if !crate::scratch_child(module_path!(), case).unwrap() {
+            return;
+        }
         let mac = Mac::of(true);
         // Before root's step each login can look, and changes nothing.
         for (me, not) in [

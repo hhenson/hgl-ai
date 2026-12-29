@@ -308,6 +308,125 @@ async fn asked_again(run: &Run) -> Result<()> {
     main_is_built(run, &jobs).await
 }
 
+/// Stop after the mark is saved, before the lander's final EVT read.
+/// The played receiver has no hub connection.
+#[tokio::test]
+async fn a_saved_train_checks_every_intervening_turn() -> Result<()> {
+    #[derive(Clone, Copy)]
+    enum Change {
+        Others,
+        Reviewer,
+        Withdrawal,
+        Missing,
+        Malformed,
+        Conflicting,
+    }
+    use Change::*;
+    for change in [
+        Others,
+        Reviewer,
+        Withdrawal,
+        Missing,
+        Malformed,
+        Conflicting,
+    ] {
+        let (run, _) = on_trains(3).await?;
+        let base = run.fleet.on(MAIN).await?;
+        pass(&run, &requests(&run)).await?;
+        let result = {
+            let look = run.lander.exercise_train("demo");
+            tokio::pin!(look);
+            let gate = held_at(&run.hub, look.as_mut(), &format!("wrote:{KEY}"), saved).await;
+            let bridge = run.fleet.hub("bridge.host-a");
+            let example = include_str!(
+                "../../../../../../contracts/bridge/evt.bridge.turn.v2.examples/ok/started.json"
+            );
+            let event: Value = serde_json::from_str(example)?;
+            for n in 0..200 {
+                let middle = n == 100;
+                let member = middle && matches!(change, Reviewer | Withdrawal);
+                let issue = if member { 13 } else { 1000 + n };
+                let mut body = event["body"].clone();
+                for key in ["seat", "task", "target"] {
+                    body[key]["issue"] = json!(issue);
+                }
+                body["id"] = json!(format!("20261219T083000Z-host-a-review-demo-{issue}-1-1"));
+                body["seat"]["role"] = json!("review");
+                body["role"] = json!("reviewer");
+                body["can_write"] = json!(false);
+                body["target"]["review"] = json!(true);
+                body["notes"][0]["kind"] = json!("review");
+                body["note"]["kind"] = json!("review");
+                if middle && matches!(change, Conflicting) {
+                    body["target"]["issue"] = json!(13);
+                }
+                if middle && matches!(change, Malformed) {
+                    body["phase"] = json!("unknown");
+                }
+                let turn = Draft::new("evt.bridge.turn", body).v(2).about(About {
+                    repo: Some("demo".into()),
+                    issue: Some(issue),
+                    ..Default::default()
+                });
+                let place = bridge.publish(turn).await?.place;
+                if middle && matches!(change, Missing) {
+                    run.hub.remove(&place);
+                }
+            }
+            if matches!(change, Withdrawal) {
+                // The turn itself must stop the attempt even before its
+                // findings reach the judge.
+                let mut finding = stated(&run.hub, "evt.roles.receipt")
+                    .into_iter()
+                    .find(|m| m.env.about.as_ref().and_then(|a| a.pr) == Some(35))
+                    .expect("review of the middle member");
+                finding.env.id = "withdraw-review".into();
+                finding.body["receipt_checkout"]["request"] = json!(222);
+                finding.body["verdict"] = json!("findings");
+                finding.body["findings"] = json!([{"rule":"PC-10"}]);
+                run.fleet.publish(&[finding]).await?;
+            }
+            gate.open();
+            look.await
+        };
+        if matches!(change, Others) {
+            assert!(result?);
+            in_order(&run, &base, &[34, 35, 36]).await?;
+            let marks = attempts(&run.fleet.rig.primary);
+            assert_eq!(marks.len(), 1);
+            // Apply the real receiver's strict turn comparison. Merely
+            // accepting the turn in the lander leaves a stale mark.
+            let last = stated(&run.hub, "evt.bridge.turn").pop().unwrap().place.seq;
+            let bounds = marks[0]["land"]["evidence"]["hub"].as_array().unwrap();
+            let turn = bounds
+                .iter()
+                .find(|b| b["subject"] == "evt.bridge.turn")
+                .unwrap();
+            assert_eq!(turn["stream"], "EVT");
+            assert!(turn["after"].as_u64().unwrap() >= last);
+            assert_eq!(
+                last_of(&run.hub, KEY)["attempt"]["train"]["attempt"],
+                marks[0]
+            );
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                format!("{error:#}").contains(match change {
+                    Missing => "unreadable EVT",
+                    Malformed | Conflicting => "unreadable turn",
+                    _ => "news",
+                }),
+                "{error:#}"
+            );
+            nothing_landed(&run, &base).await?;
+            assert!(pushes(&run).is_empty());
+            assert!(last_of(&run.hub, KEY).get("train_refusals").is_none());
+        }
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
 /// The decision is saved, and `main` moves before its push.
 #[tokio::test]
 async fn a_main_that_moves_before_the_push_gets_a_new_gate() -> Result<()> {
@@ -362,9 +481,23 @@ async fn the_lists_switch_trains_on_and_off_in_the_middle_of_a_run() -> Result<(
     // Refused by the forge, whose list is still empty. The gate and the asks stay.
     let whole = (4, vec![34, 35, 36]);
     assert_eq!(pushes(&run), std::slice::from_ref(&whole));
+    let hub = run.fleet.hub("lander");
+    let rows = Journal::train_status(hub.as_ref(), Some("demo")).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].to_string(),
+        "demo train #34 #35 #36, refused attempts: 1"
+    );
+    assert_eq!(rows[0].refused_attempts, 1);
+    for pr in 34..=36 {
+        let status = told(&run.hub, pr).pop().unwrap();
+        assert!(row(&status, 9).1.ends_with("refused attempts: 1"));
+    }
     forge_list(&run, true)?;
     run.until(|hub| landings(hub).len() == 3).await?;
     assert_eq!(pushes(&run), [whole.clone(), whole]);
+    idle(&run).await;
+    assert!(Journal::train_status(hub.as_ref(), None).await?.is_empty());
     in_order(&run, &base, &[34, 35, 36]).await?;
     main_is_built(&run, &train).await?;
     assert_eq!(requests(&run).len(), 6);

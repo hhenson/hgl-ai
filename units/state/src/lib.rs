@@ -1490,7 +1490,10 @@ async fn repair_partial(
             let previous = &old.value["folded"];
             let id = text(&previous["id"]);
             let pending = picture.is_pending_fold(previous);
-            if pending && !picture.whole {
+            // A late link can withdraw a row without changing its fold.
+            // While delivery is pending, check such rows against the prefix too.
+            let withdrawn = old.value["withdrawn"] == true;
+            if !picture.whole && (pending || withdrawn && picture.retires(kind)) {
                 if picture.docs.contains_key(&key) {
                     picture.dirty.insert(key);
                     continue;
@@ -1505,7 +1508,7 @@ async fn repair_partial(
                     .ids
                     .get(id)
                     .is_some_and(|seq| previous["place"] == *seq);
-            if old.value["withdrawn"] != true && (pending || covered) {
+            if !withdrawn && (pending || covered) {
                 picture.withdraw(key, kind, &old.value, excluded.get(id));
             }
         }
