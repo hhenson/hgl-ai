@@ -3861,7 +3861,26 @@ async fn an_idle_offer_pushes_once_and_projects_ready_without_a_turn() {
         "landings":[{"main":H2,"members":[43],"landed":1,"elapsed_seconds":null}],
         "branches":{"44":{"issue":12,"head":H1,"behind":1,"last_push":null,"reason":"offer"}}});
     let key = "doc.coordinator.follow.demo";
-    let at = coord.doc_create(key, offer.clone()).await.unwrap();
+    // The flight update only arms the call. A withdrawal during that
+    // write must be seen before the command is launched.
+    let flight = "doc.bridge.following.demo.44";
+    let arm = w.h.p.hub.gate(&format!("put:{flight}"));
+    let first = coord.doc_create(key, offer.clone()).await.unwrap();
+    arm.reached().await;
+    let mut withdrawn = offer.clone();
+    withdrawn["branches"]["44"]["reason"] = json!("train");
+    let train = coord.doc_update(key, withdrawn, first).await.unwrap();
+    arm.open();
+    w.h.p
+        .hub
+        .until(|hub| {
+            hub.writes()
+                .iter()
+                .any(|row| row.name == flight && row.value.is_null())
+        })
+        .await;
+    assert!(w.roles.runs().is_empty());
+    let at = coord.doc_update(key, offer.clone(), train).await.unwrap();
     let journal = "doc.bridge.follow.demo.44";
     let saved = w.until(journal, |row| row["sent"].is_string()).await;
     assert_eq!(saved["result"], H3);

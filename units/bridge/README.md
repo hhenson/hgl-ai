@@ -524,10 +524,12 @@ Only `offer` for the same input and latest main passes, so a transition to
 `roles follow`, which checks both remote refs under the checkout lock and
 proves ancestry on recovery. Before invocation the bridge saves the input,
 revision, host and Ready in `doc.bridge.following.<repo>.<pr>`. Only a
-successful revision check after reauthorization arms this record for launch.
-A prepared record can be retired by revision, as can a first call that
-failed to spawn. A matching settled journal lets the new host finish
-delivery even if the old host stopped before removing its attempt.
+successful revision check arms this record for launch. After arming, the
+bridge rechecks the offer immediately before launch. A pre-launch refusal
+retires the exact armed revision. A prepared record can also be retired
+by revision, as can a first call that failed to spawn. A matching settled
+journal lets the new host finish delivery even if the old host stopped
+before removing its attempt.
 A normal retry requires fresh authorization for the same offer revision
 and provenance. After withdrawal or a change of offer, recovery requires
 roles support for `follow --recover-only` to check the attempted merge
@@ -550,9 +552,12 @@ and tests, still apply.
 For a push, `pending` keeps the original Ready body and attribution until
 publication at the new head, even across a change of seat. The bridge
 reads the checked task timeline and later Ready events before reserving
-the tree. Each pass advances by up to 4096 places. The bridge checks the
-stream tail again under the reservation and keeps the projected Ready
-and its place in the journal to cover expiry before state catches up.
+the tree. It reads pages of up to 4096 places, then returns to the seat
+loop to recheck local tree users, holds and idle eligibility. Under the
+reservation it checks up to 64 later places for relevant Ready events.
+Unrelated traffic leaves the snapshot valid. Missing places block use of
+older Ready records until the task timeline covers them or a later verified
+Ready supersedes them. A saved projection covers its own expired event.
 Only the latest Ready for the input head and author qualifies. The
 bridge starts no turn, build or test to make it.
 The coordinator applies review policy and the lander proves carry. The

@@ -6,6 +6,7 @@ use kit::hub::{Seat, key_token};
 use sha2::{Digest, Sha256};
 use tokio::sync::OnceCell;
 
+const SUFFIX: u64 = 64;
 const OFFERS: &str = "doc.coordinator.follow.";
 const JOURNAL: &str = "doc.bridge.follow.";
 const FLIGHT: &str = "doc.bridge.following.";
@@ -82,7 +83,8 @@ pub(super) struct Watch {
     failed: bool,
     docs: BTreeMap<String, Doc>,
     due: std::collections::BTreeSet<String>,
-    jobs: tokio::task::JoinSet<()>,
+    scans: tokio::task::JoinSet<Result<Option<Scanned>>>,
+    scanned: Option<Scanned>,
     activity: Arc<ActivityDocs>,
     cursors: BTreeMap<String, Arc<tokio::sync::Mutex<Cursor>>>,
 }
@@ -110,7 +112,17 @@ impl Watch {
             self.stream = Some(Box::pin(futures::stream::select(offers, outcomes)));
         }
         let stream = self.stream.as_mut().unwrap();
-        let doc = stream.next().await.context("follow watch ended")??;
+        let doc = tokio::select! {
+            Some(done) = self.scans.join_next() => {
+                match done {
+                    Ok(Ok(scan)) => self.scanned = scan,
+                    Ok(Err(error)) => tracing::warn!("follow deferred: {error:#}"),
+                    Err(error) => tracing::warn!("follow interrupted: {error}"),
+                }
+                return Ok(());
+            }
+            next = stream.next() => next.context("follow watch ended")??,
+        };
         let key = doc.name.clone();
         if doc.is_deleted() || (key.starts_with(JOURNAL) && !pending(&doc.value)) {
             self.docs.remove(&key);
@@ -130,16 +142,18 @@ impl Watch {
     }
 
     pub async fn dispatch(&mut self, bridge: &mut Bridge) {
-        while let Some(done) = self.jobs.try_join_next() {
-            if let Err(error) = done {
-                tracing::warn!("follow interrupted: {error}");
-            }
-        }
-        if self.due.is_empty() || bridge.state.stopped || bridge.bus.stopping() {
+        let scanned = self.scanned.take();
+        if bridge.state.stopped || bridge.bus.stopping() {
             return;
         }
         let bus = bridge.bus.direct();
         let mut work = Vec::new();
+        if let Some(scan) = scanned
+            && !bridge.state.invalid
+        {
+            let checked = Some((scan.author, scan.snapshot));
+            work.push((scan.input, false, false, checked));
+        }
         for key in std::mem::take(&mut self.due) {
             let Some(doc) = self.docs.get(&key) else {
                 continue;
@@ -147,11 +161,11 @@ impl Watch {
             if key.starts_with(JOURNAL) || key.starts_with(FLIGHT) {
                 if let Some(input) = Input::saved(doc) {
                     let recovery = key.starts_with(FLIGHT) && doc.value["host"] == bridge.opts.host;
-                    work.push((input, true, recovery));
+                    work.push((input, true, recovery, None));
                 }
             } else if !bridge.state.invalid {
                 for input in offers(&bus, doc) {
-                    work.push((input, false, false));
+                    work.push((input, false, false, None));
                 }
             }
         }
@@ -160,7 +174,7 @@ impl Watch {
         }
         let trees = bridge.trees().await;
         let opts = &bridge.opts;
-        for (input, replay, recovery) in work {
+        for (input, replay, recovery, scanned) in work {
             let author = ["impl", "pin"].into_iter().find_map(|role| {
                 let worker = input.worker(role);
                 let name = seat::key(&worker).ok()?;
@@ -188,35 +202,43 @@ impl Watch {
             if trees.others(&tree, &[]) != bound::Tree::Free {
                 continue;
             }
+            // Scans return to this loop for a fresh view of all tree users,
+            // the serving binding, idle checks and holds before reservation.
             let cursor = self.cursors.entry(tree.clone()).or_default().clone();
             let bus = bus.clone();
-            let roles = opts.roles.clone();
-            let data = opts.data_dir.clone();
-            let activity = self.activity.clone();
-            self.jobs.spawn(async move {
-                let run = async {
-                    let snapshot = if replay {
-                        None
-                    } else {
-                        let Ok(mut cursor) = cursor.try_lock() else {
-                            return Ok(());
-                        };
-                        let seat = author.as_ref().context("missing author")?;
-                        let page = input.ready(&bus, seat, &mut cursor).await?;
-                        let Some(snapshot) = page else {
-                            return Ok(());
-                        };
-                        Some(snapshot)
-                    };
-                    // Admission::hold shares this file for the whole turn.
-                    let Some(_lock) = lock::alone(&data, &tree)? else {
-                        return Ok(());
-                    };
-                    input.apply(&bus, author, roles, &activity, snapshot).await
-                };
-                if let Err(error) = run.await {
-                    tracing::warn!("follow of {tree} remains unsettled: {error:#}");
+            let mut snapshot = match scanned {
+                Some((seat, snapshot)) if author.as_ref() == Some(&seat) => Some(snapshot),
+                Some(_) => continue,
+                None if replay => None,
+                None => {
+                    self.scans.spawn(input.scan(bus, author, cursor));
+                    continue;
                 }
+            };
+            // No await between the local eligibility checks and the lock
+            // that Admission::hold shares for the whole turn.
+            let lock = match lock::alone(&opts.data_dir, &tree) {
+                Ok(Some(lock)) => lock,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!("cannot reserve {tree}: {error}");
+                    continue;
+                }
+            };
+            let roles = opts.roles.clone();
+            let activity = self.activity.clone();
+            self.scans.spawn(async move {
+                if let (Some(seat), Some(page)) = (&author, &mut snapshot)
+                    && !input.refresh(&bus, seat, page).await?
+                {
+                    // Resume promptly outside the reservation if the suffix
+                    // grew too large or has a gap requiring timeline evidence.
+                    drop(lock);
+                    return input.scan(bus, author, cursor).await;
+                }
+                input.apply(&bus, author, roles, &activity, snapshot).await?;
+                drop(lock);
+                Ok(None)
             });
         }
     }
@@ -274,6 +296,15 @@ struct Cursor {
     through: u64,
     latest: Option<Message>,
     folded: u64,
+    // Last missing EVT place. Only evidence at or beyond it can rule
+    // out a newer Ready for this task.
+    gap: u64,
+}
+
+struct Scanned {
+    input: Input,
+    author: Seat,
+    snapshot: Snapshot,
 }
 
 struct Snapshot {
@@ -432,9 +463,26 @@ impl Input {
         Ok(offered.then_some((live.revision, last)))
     }
 
+    async fn scan(
+        self,
+        bus: Bus,
+        author: Option<Seat>,
+        cursor: Arc<tokio::sync::Mutex<Cursor>>,
+    ) -> Result<Option<Scanned>> {
+        let Ok(mut cursor) = cursor.try_lock() else {
+            return Ok(None);
+        };
+        let author = author.context("missing author")?;
+        let snapshot = self.ready(&bus, &author, &mut cursor).await?;
+        Ok(snapshot.map(|snapshot| Scanned {
+            input: self,
+            author,
+            snapshot,
+        }))
+    }
+
     // Read outside the reservation. A task can be idle through many EVT
-    // pages. Expired places are covered by the checked task timeline and
-    // our own projection receipt, even if state has yet to fold that Ready.
+    // pages. Remember missing places even after advancing the cursor.
     async fn ready(
         &self,
         bus: &Bus,
@@ -461,31 +509,32 @@ impl Input {
                 }
                 None => None,
             };
+            cursor.gap = 0;
             cursor.folded = folded.map_or(0, |row| row.place);
             cursor.latest = msg;
             cursor.through = line.through;
         }
         cursor.through = cursor.through.max(line.through);
-        let kinds = [ways::MADE.to_owned()];
-        if cursor.through < tail {
-            let end = tail.min(cursor.through.saturating_add(4096));
-            let page = feed::range(bus.hub.as_ref(), &kinds, cursor.through, end).await?;
-            ensure!(page.unread.is_empty(), "unreadable Ready event");
-            for msg in page.events {
-                if let Some(about) = &msg.env.about
-                    && about.repo.as_ref() == Some(&self.repo)
-                    && about.issue == Some(self.issue)
-                {
-                    cursor.latest = Some(msg);
-                }
+        loop {
+            let tail = bus.hub.events_tail().await?.seq;
+            while cursor.through < tail {
+                let end = tail.min(cursor.through.saturating_add(4096));
+                self.advance(bus, cursor, end).await?;
+                tokio::task::yield_now().await;
             }
-            cursor.through = end;
-            if end < tail {
-                return Ok(None);
+            if bus.hub.events_tail().await?.seq <= tail.saturating_add(SUFFIX) {
+                break;
             }
         }
+        let tail = cursor.through;
         let latest = cursor.latest.as_ref();
         let mut ready = latest.and_then(|msg| self.provenance(bus, author, msg));
+        let mut covered = line.through;
+        if let Some(msg) = latest
+            && ready.is_some()
+        {
+            covered = covered.max(msg.place.seq);
+        }
         let token = key_token(&self.repo).map_err(anyhow::Error::msg)?;
         let key = format!("{JOURNAL}{token}.{}", self.pr);
         if let Some(doc) = bus.hub.doc_get(&key).await? {
@@ -501,12 +550,56 @@ impl Input {
                 && latest.is_none_or(|msg| msg.place.seq < place)
             {
                 ready = Some(prior.clone());
+                covered = covered.max(place);
             }
+        }
+        if cursor.gap > covered {
+            return Ok(None);
         }
         Ok(Some(Snapshot {
             through: tail,
             ready,
         }))
+    }
+
+    async fn advance(&self, bus: &Bus, cursor: &mut Cursor, end: u64) -> Result<()> {
+        let kinds = [ways::MADE.to_owned()];
+        let page = feed::range(bus.hub.as_ref(), &kinds, cursor.through, end).await?;
+        if let Some(&(_, last)) = page.gaps.last() {
+            cursor.gap = cursor.gap.max(last);
+        }
+        for msg in page.events {
+            if let Some(about) = &msg.env.about
+                && about.repo.as_ref() == Some(&self.repo)
+                && about.issue == Some(self.issue)
+            {
+                cursor.latest = Some(msg);
+            }
+        }
+        cursor.through = end;
+        Ok(())
+    }
+
+    // The tree is now reserved. Read only the short suffix since paging.
+    // Events for other tasks do not invalidate the earlier snapshot.
+    async fn refresh(&self, bus: &Bus, author: &Seat, snapshot: &mut Snapshot) -> Result<bool> {
+        let tail = bus.hub.events_tail().await?.seq;
+        if tail < snapshot.through || tail - snapshot.through > SUFFIX {
+            return Ok(false);
+        }
+        let mut suffix = Cursor {
+            through: snapshot.through,
+            ..Default::default()
+        };
+        self.advance(bus, &mut suffix, tail).await?;
+        if let Some(msg) = suffix.latest {
+            snapshot.ready = self.provenance(bus, author, &msg);
+            if snapshot.ready.is_some() && msg.place.seq > suffix.gap {
+                suffix.gap = 0;
+            }
+        }
+        snapshot.through = tail;
+        Ok(suffix.gap == 0)
     }
 
     fn provenance(&self, bus: &Bus, author: &Seat, msg: &Message) -> Option<Value> {
@@ -670,7 +763,6 @@ impl Input {
             let at = Revision(at);
             let mut recover = true;
             if let (Some(author), Some(snapshot)) = (&author, snapshot)
-                && snapshot.through == bus.hub.events_tail().await?.seq
                 && snapshot.ready == ready
                 && !blocked(bus, author, None).await?
             {
@@ -695,9 +787,6 @@ impl Input {
                     bus.hub.doc_create(&prior, json!(input)).await?;
                 }
             }
-            if snapshot.through != bus.hub.events_tail().await?.seq {
-                return Ok(());
-            }
             let ready = snapshot.ready;
             let live = self.authorized(bus, author, &token, activity).await?;
             let Some((at, last)) = live else {
@@ -710,14 +799,15 @@ impl Input {
             row["host"] = json!(bus.host()?);
             row["prepared"] = json!(true);
             let saved = bus.hub.doc_create(&flight, row.clone()).await?;
-            // Fence the write itself. No command has started on this path.
-            let live = self.authorized(bus, author, &token, activity).await?;
-            if live != Some((at, last)) {
-                bus.hub.doc_delete(&flight, saved).await?;
-                return Ok(());
-            }
             row["prepared"] = json!(false);
             let armed = bus.hub.doc_update(&flight, row, saved).await?;
+            // Arming fences only this record. The offer can change while
+            // that write is outstanding. No child exists on either refusal.
+            let live = self.authorized(bus, author, &token, activity).await;
+            if !matches!(&live, Ok(Some(pair)) if *pair == (at, last)) {
+                bus.hub.doc_delete(&flight, armed).await?;
+                return live.map(|_| ());
+            }
             (armed, at, ready, last, false)
         };
         let result = match self.invoke(bus, roles, at, recover).await {
@@ -1013,8 +1103,27 @@ mod tests {
         assert_eq!(next["body"], body);
         hub.remove(&event.place);
         let mut restarted = Cursor::default();
-        let snapshot = input.ready(&bus, &pin, &mut restarted).await?.unwrap();
+        let mut snapshot = input.ready(&bus, &pin, &mut restarted).await?.unwrap();
         assert_eq!(snapshot.ready, Some(next));
+        // A receipt covers its own expired place, never a later hole.
+        let newer = Draft::new(ways::MADE, body.clone())
+            .from_parts(pin.clone(), "pin-updater")
+            .about(input.about(&input.head));
+        let other = Draft::new("evt.bridge.seat", json!({}));
+        bus.hub.publish(other).await?;
+        assert!(input.refresh(&bus, &pin, &mut snapshot).await?);
+        let missing = bus.hub.publish(newer.clone()).await?;
+        hub.remove(&missing.place);
+        assert!(!input.refresh(&bus, &pin, &mut snapshot).await?);
+        for _ in 0..2 {
+            let page = input.ready(&bus, &pin, &mut restarted).await?;
+            assert!(page.is_none());
+        }
+        let mut cold = Cursor::default();
+        assert!(input.ready(&bus, &pin, &mut cold).await?.is_none());
+        let last = bus.hub.publish(newer).await?;
+        let page = input.ready(&bus, &pin, &mut restarted).await?.unwrap();
+        assert_eq!(page.ready.unwrap()["source"], last.id);
         Ok(())
     }
 
