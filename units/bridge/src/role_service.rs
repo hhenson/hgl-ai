@@ -46,7 +46,7 @@ pub(super) struct TurnOut {
     pub ending: Option<Value>,
     pub model_ran: bool,
     pub diagnostics: serde_json::Map<String, Value>,
-    pub(super) last_message: Option<tempfile::NamedTempFile>,
+    pub(super) last_message: Option<tokio::sync::Mutex<tokio::fs::File>>,
     /// The command result, with display text kept separately. Null where it gave none.
     pub result: Value,
     pub said: note_send::Said,
@@ -150,7 +150,7 @@ pub(super) async fn turn(
     let (result, ()) = tokio::join!(run, endpoint.serve(stopped, &handler));
     let (result, last_message) = result?;
     let mut out = finish_result(&job, &handler, result).await?;
-    out.last_message = last_message;
+    out.last_message = last_message.map(tokio::sync::Mutex::new);
     Ok(out)
 }
 
@@ -353,7 +353,7 @@ async fn run_command(
     endpoint: &Endpoint,
     handler: &Handler,
     mut control: mpsc::Receiver<Value>,
-) -> Result<(Value, Option<tempfile::NamedTempFile>)> {
+) -> Result<(Value, Option<tokio::fs::File>)> {
     // An older roles refuses a flag it does not know, and so cannot run a
     // bound turn that it would not prepare.
     let flags: &[&str] = if job.turn["binding"].is_u64() {
@@ -381,18 +381,26 @@ async fn run_command(
     let mut decoder = output::Output::default();
     let mut result = None;
     loop {
-        tokio::select! {
-            Some(reply)=control.recv() => {
-                write_control(&mut input, &reply).await?;
-            }
-            read = decoder.read(&mut output, result.is_some()) => {
-                let Some((value, last_message)) = read? else { break };
-                if let Some(warning) = value.get("warning") {
-                    handler.warning(warning).await?;
-                } else {
-                    result = Some((value, last_message));
+        let frame = {
+            // Sending control replies must not cancel a pending spool write.
+            let read = decoder.read(&mut output, result.is_some());
+            tokio::pin!(read);
+            loop {
+                tokio::select! {
+                    Some(reply) = control.recv() => {
+                        write_control(&mut input, &reply).await?;
+                    }
+                    frame = &mut read => break frame?,
                 }
             }
+        };
+        let Some((value, last_message)) = frame else {
+            break;
+        };
+        if let Some(warning) = value.get("warning") {
+            handler.warning(warning).await?;
+        } else {
+            result = Some((value, last_message));
         }
     }
     drop(input);

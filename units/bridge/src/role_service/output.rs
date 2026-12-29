@@ -1,12 +1,13 @@
 //! Read line-delimited Roles output, spooling only the top-level display string.
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use std::io::Write;
-use tempfile::NamedTempFile;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+use tokio::fs::File;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt};
 
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 const TEXT_BLOCK: usize = 64 * 1024;
+// Bound disk use even if the result never finishes or validates.
+const SPOOL_LIMIT: usize = 64 * 1024 * 1024;
 
 pub(super) struct Output {
     remaining: usize,
@@ -43,7 +44,7 @@ impl Output {
         &mut self,
         input: &mut (impl AsyncBufRead + Unpin),
         ended: bool,
-    ) -> Result<Option<(Value, Option<NamedTempFile>)>> {
+    ) -> Result<Option<(Value, Option<File>)>> {
         loop {
             let bytes = input.fill_buf().await?;
             if bytes.is_empty() {
@@ -54,6 +55,7 @@ impl Output {
                 };
             }
             ensure!(!ended, "output after result");
+            let bytes = &bytes[..bytes.len().min(TEXT_BLOCK)];
             let count = bytes
                 .iter()
                 .position(|&byte| byte == b'\n')
@@ -63,6 +65,9 @@ impl Output {
                 self.push(byte)?;
             }
             input.consume(count);
+            if let Some(display) = &mut self.display {
+                display.write_pending().await;
+            }
             if complete {
                 return self.finish().map(Some);
             }
@@ -126,7 +131,7 @@ impl Output {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<(Value, Option<NamedTempFile>)> {
+    fn finish(&mut self) -> Result<(Value, Option<File>)> {
         ensure!(!self.quoted, "unterminated roles output string");
         let mut value: Value = serde_json::from_slice(&self.line)?;
         self.line.clear();
@@ -154,8 +159,11 @@ impl Output {
 }
 
 struct Display {
-    file: Option<NamedTempFile>,
+    file: Option<File>,
     block: Vec<u8>,
+    pending: Vec<u8>,
+    stored: usize,
+    discarded: bool,
     closed: bool,
     wire_bytes: usize,
 }
@@ -163,8 +171,11 @@ struct Display {
 impl Display {
     fn new() -> Self {
         Self {
-            file: NamedTempFile::new().ok(),
+            file: None,
             block: vec![b'"'],
+            pending: Vec::new(),
+            stored: 0,
+            discarded: false,
             closed: false,
             wire_bytes: 0,
         }
@@ -185,10 +196,13 @@ impl Display {
         self.block.pop();
         match decoded {
             Ok(text) => {
-                if let Some(file) = &mut self.file
-                    && file.write_all(text.as_bytes()).is_err()
-                {
-                    self.file = None;
+                if !self.discarded {
+                    if text.len() <= SPOOL_LIMIT - self.stored {
+                        self.pending.extend_from_slice(text.as_bytes());
+                        self.stored += text.len();
+                    } else {
+                        self.discard();
+                    }
                 }
                 self.block.truncate(1);
                 Ok(())
@@ -198,14 +212,37 @@ impl Display {
             Err(error) => Err(error.into()),
         }
     }
+
+    fn discard(&mut self) {
+        self.file = None;
+        self.pending.clear();
+        self.discarded = true;
+    }
+
+    async fn write_pending(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        if self.file.is_none() {
+            let Ok(Ok(file)) = tokio::task::spawn_blocking(tempfile::tempfile).await else {
+                self.discard();
+                return;
+            };
+            self.file = Some(File::from_std(file));
+        }
+        let file = self.file.as_mut().unwrap();
+        if file.write_all(&self.pending).await.is_err() || file.flush().await.is_err() {
+            self.discard();
+        }
+        self.pending.clear();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::io::Read;
-    use tokio::io::BufReader;
+    use tokio::io::{AsyncReadExt, AsyncSeekExt, BufReader, SeekFrom};
 
     #[tokio::test]
     async fn large_display_text_is_spooled_without_changing_the_result() {
@@ -220,11 +257,9 @@ mod tests {
         let (result, file) = output.read(&mut input, false).await.unwrap().unwrap();
         assert_eq!(result, json!({"outcome":"clean","messages":[]}));
         let mut text = String::new();
-        file.unwrap()
-            .reopen()
-            .unwrap()
-            .read_to_string(&mut text)
-            .unwrap();
+        let mut file = file.unwrap();
+        file.seek(SeekFrom::Start(0)).await.unwrap();
+        file.read_to_string(&mut text).await.unwrap();
         assert_eq!(text, format!("{prefix}🙂\"\\\n{padding}"));
         assert!(output.read(&mut input, true).await.unwrap().is_none());
     }
@@ -246,5 +281,19 @@ mod tests {
         let mut output = Output::default();
         assert!(output.read(&mut input, true).await.is_err());
         assert!(output.line.is_empty());
+    }
+
+    #[tokio::test]
+    async fn exhausted_spool_leaves_the_result_and_preview_available() {
+        let mut output = Output::default();
+        for &byte in b"{\"last_message\":\"" {
+            output.push(byte).unwrap();
+        }
+        output.display.as_mut().unwrap().stored = SPOOL_LIMIT;
+        let mut input = &b"x\",\"outcome\":\"clean\",\"record\":{\"summary\":\"preview\"}}\n"[..];
+        let (result, file) = output.read(&mut input, false).await.unwrap().unwrap();
+        assert_eq!(result["outcome"], "clean");
+        assert_eq!(result["record"]["summary"], "preview");
+        assert!(file.is_none());
     }
 }

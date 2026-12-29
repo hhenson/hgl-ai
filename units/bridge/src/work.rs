@@ -1166,19 +1166,22 @@ fn matching_worker_record(turn: &Value, out: &TurnOut) -> bool {
 /// Store the redacted text before the seat write that decides its end. A
 /// partial write leaves unreferenced parts, which an identical retry can use.
 async fn store_last_message(bus: &Bus, seat: &Value, turn: &Value, out: &TurnOut) -> Option<usize> {
-    use std::io::Read;
+    use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 
     if !out.model_ran || *seat != turn["start"]["seat"] || !matching_worker_record(turn, out) {
         return None;
     }
     let end = turn["end_id"].as_str().filter(|id| kit::hub::is_id(id))?;
-    let mut source = out.last_message.as_ref()?.reopen().ok()?;
+    let mut source = out.last_message.as_ref()?.lock().await;
+    source.seek(SeekFrom::Start(0)).await.ok()?;
     let mut bytes = Vec::with_capacity(65_536);
     let mut part = 0;
     loop {
         let available = 65_536 - bytes.len();
-        let read = Read::take(&mut source, available as u64)
+        let read = (&mut *source)
+            .take(available as u64)
             .read_to_end(&mut bytes)
+            .await
             .ok()?;
         if bytes.is_empty() {
             return (part > 0).then_some(part);
@@ -2360,7 +2363,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn worker_message_parts_resume_after_an_interrupted_write() {
-        use std::io::Write;
+        use tokio::io::AsyncWriteExt;
 
         for conflict in [false, true] {
             let (bus, _, hub) = bus_with_hub();
@@ -2385,9 +2388,10 @@ mod tests {
             let mut result = out(json!({
                 "record":{"id":T1,"seat":seat,"summary_truncated":true}
             }));
-            let mut spool = tempfile::NamedTempFile::new().unwrap();
-            spool.write_all(text.as_bytes()).unwrap();
-            result.last_message = Some(spool);
+            let mut spool = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
+            spool.write_all(text.as_bytes()).await.unwrap();
+            spool.flush().await.unwrap();
+            result.last_message = Some(tokio::sync::Mutex::new(spool));
             result.outcome = "clean".into();
             result
                 .diagnostics
