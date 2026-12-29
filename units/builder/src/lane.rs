@@ -2013,7 +2013,7 @@ fn other_user(holder: &Value, owner: &str) -> bool {
     let only = |parts: &[&str]| {
         ["seat", "turn", "build", "run"]
             .iter()
-            .all(|part| parts.contains(part) || holder[*part].is_null())
+            .all(|part| parts.contains(part) || holder.get(*part).is_none())
     };
     let is_build = |id| crate::build::check_build_id(id).is_ok();
     match holder["kind"].as_str() {
@@ -2055,7 +2055,6 @@ mod tests {
         let seat = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
         for holder in [
             json!({"kind":"build","build":OTHER}),
-            json!({"kind":"build","build":OTHER,"run":null}),
             json!({"kind":"run","run":OTHER}),
             json!({"kind":"turn","seat":seat,"turn":TURN}),
         ] {
@@ -2069,6 +2068,7 @@ mod tests {
             json!({"kind":"build","build":OWNER}),
             json!({"kind":"build","build":"x"}),
             json!({"kind":"build","build":OTHER,"run":OTHER}),
+            json!({"kind":"build","build":OTHER,"run":null}),
             json!({"kind":"run","build":OTHER}),
             json!({"kind":"turn","turn":TURN}),
             json!({"kind":"turn","seat":{"kind":"worker"},"turn":TURN}),
