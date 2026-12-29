@@ -1,0 +1,9 @@
+{
+  "repo": "demo",
+  "enabled": false,
+  "through": null,
+  "serial": 0,
+  "scanned": 0,
+  "landings": [],
+  "branches": {}
+}

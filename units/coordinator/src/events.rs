@@ -313,6 +313,19 @@ fn turn(b: &Value, v: u32) -> Result<()> {
             "invalid refused Ready"
         );
     }
+    if v == 3 {
+        for (field, pointer) in [
+            ("summary_truncated", "#/properties/summary_truncated"),
+            ("last_message_parts", "#/properties/last_message_parts"),
+        ] {
+            if let Some(value) = b.get(field) {
+                ensure!(
+                    crate::schema::accepts_at(&schema, pointer, value),
+                    "invalid turn {field}"
+                );
+            }
+        }
+    }
     if b["phase"] == "round-end-done" {
         ensure!(
             b["forge_has"] == true

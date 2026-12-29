@@ -506,6 +506,67 @@ async fn a_close_that_waits_for_a_landings_does_not_take_it_for_its_own() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_later_landing_does_not_confirm_a_lost_close() {
+    enum Case {
+        Reopened,
+        StillClosed,
+        ClosedByKeyFirst,
+        RetryRefused,
+    }
+    use Case::*;
+    for case in [Reopened, StillClosed, ClosedByKeyFirst, RetryRefused] {
+        let own = matches!(case, ClosedByKeyFirst);
+        let reopen = !matches!(case, StillClosed);
+        let rig = Rig::new();
+        let patch = if own { Fault::Done } else { Fault::Lost };
+        rig.board(|b| b.faults.extend([Fault::Fine, patch]));
+        let mut asked = rig.begin(rig.v3("a", &close("k")));
+        assert!(poll(&mut asked).is_none());
+        assert_eq!(rig.writes(), BOTH);
+        if own {
+            assert_eq!(rig.state(), "closed");
+            rig.board(|b| b.record(12, json!({"type":"reopen"})));
+            rig.set_state("open");
+        }
+        assert_eq!(rig.state(), "open");
+        rig.clock.advance(chrono::Duration::seconds(120));
+
+        let hub = rig.ingress.hub.as_ref();
+        let repo = rig.ingress.repos.values().next().unwrap();
+        let landing = rig.ingress.landings.closes.turn(hub, repo, 12, 120).await;
+        assert_eq!(landing.claim(WRITER, "landing", None).await, Ok(true));
+        rig.board(|b| {
+            b.record(12, json!({"type":"close"}));
+            if reopen {
+                b.record(12, json!({"type":"reopen"}));
+            }
+        });
+        if !reopen {
+            rig.set_state("closed");
+        }
+        landing.ended("landing", true).await;
+        drop(landing);
+
+        if matches!(case, RetryRefused) {
+            rig.board(|b| b.faults.push_back(Fault::Status(412)));
+            assert_eq!(rig.end(asked).state, State::Refused);
+            assert!(rig.closed("b", &close("k")));
+            assert_eq!(rig.writes(), [BOTH[0], BOTH[1], BOTH[1], BOTH[1]]);
+            assert_eq!(rig.state(), "closed");
+            continue;
+        }
+        assert_eq!(is_closed(&rig.end(asked)), reopen);
+        assert_eq!(rig.board(|b| b.comments[&12].len()), 1);
+        if reopen && !own {
+            assert_eq!(rig.writes(), [BOTH[0], BOTH[1], BOTH[1]]);
+        } else {
+            assert_eq!(rig.writes(), BOTH);
+        }
+        assert_eq!(rig.state(), if own { "open" } else { "closed" });
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_close_that_was_only_accepted_can_still_arrive() {
     let rig = Rig::new();
     rig.board(|b| b.faults.extend([Fault::Fine, Fault::Status(202)]));

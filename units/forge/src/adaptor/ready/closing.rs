@@ -51,8 +51,11 @@ pub(super) fn lines(text: &str, issue: u64) -> Option<Vec<String>> {
             closes.push(part.clone());
         } else if line.starts_with(ALSO_SETTLES)
             || line.strip_prefix("Closes ").is_some_and(|target| {
-                target.split_whitespace().count() == 1
-                    && (target.contains('#') || target.contains("://"))
+                let reference = |s: &str| s.contains('#') || s.contains("://");
+                (target.split_whitespace().count() == 1 && reference(target))
+                    || target
+                        .split(',')
+                        .all(|part| reference(part) && !part.trim().contains(char::is_whitespace))
             })
         {
             closes.push(line.to_owned());
