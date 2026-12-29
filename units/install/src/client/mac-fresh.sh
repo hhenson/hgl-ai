@@ -541,18 +541,7 @@ as_role @BUILD_UID@ build /bin/sh -efu -c '
 case " $services " in
     *' bridge '*)
         step='seat toolchain (include Rust @RUST_SERIES@ and rustfmt in deploy.tar under toolchain)'
-        as_role @DEPLOY_UID@ deploy /bin/sh -efu -c '
-            for path in toolchain toolchain/bin; do
-                [ -d "$path" ] && [ ! -L "$path" ] || exit 1
-            done
-            for path in toolchain/bin/rustc toolchain/bin/rustfmt; do
-                [ -f "$path" ] && [ ! -L "$path" ] && [ -x "$path" ] || exit 1
-            done
-            release=$(toolchain/bin/rustc --version)
-            set -- $release
-            case "${2-}" in @RUST_SERIES@|@RUST_SERIES@.*) ;; *) exit 1 ;; esac
-            toolchain/bin/rustfmt --version
-        ' >/dev/null
+        as_role @DEPLOY_UID@ deploy "$parent/install" install mac-seat-check >/dev/null
         step='seat programs'
         as_role @DEPLOY_UID@ deploy /bin/sh -efu -c '
             export PATH="$HOME/.local/bin/v3/bin:$PATH:$HOME/.local/bin:$HOME/toolchain/bin:$HOME/.cargo/bin"

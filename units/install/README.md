@@ -178,9 +178,6 @@ the command line.
    retain the bootstrap Git directory before system tools. Private vendor
    programs in the login's `.local/bin` and `.cargo/bin` follow system tools.
    A Mac bridge and its roles also use the seat login's `toolchain/bin`.
-   For an existing seat, unpack the pinned distribution there as that login,
-   restage the bridge and roles launchers, and update the launchd definitions
-   with the reviewed `install mac-pairs` procedure.
 
    On a Mac seat, the build and test wrappers offer status and log, and the
    seat has no builder or tester service credentials, so direct starts are
@@ -701,6 +698,14 @@ The agent's report on the hub outlives this, and the agent halts at a roll from 
 than its report has. So the script lets a unit in again only as the release that it had last, which
 the newest `UNITS.back-N` says, and with the program that is there: stage that one, print the script
 for it, and let deploy roll on from there.
+
+To add the pinned formatter to a seat set up with this procedure, unpack the
+distribution into `toolchain/` as the seat login. If the services are paired,
+drain them and use the original script's `back` before changing definitions.
+Stop the bootstrap bridge, then use the updated installer to restage the
+bridge and roles launchers. Use the releases last recorded by deploy. Print
+and check a new `install mac-pairs` script, then apply it as root to install
+the updated launchd definitions.
 
 A later stage may name another `reboot`, but sudo then refuses it and a planned restart fails.
 The proof of an automatic roll is #2636. The script has

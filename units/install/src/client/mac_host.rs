@@ -55,6 +55,12 @@ pub(crate) fn build_check() -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn seat_check() -> Result<()> {
+    let host = Host::open()?;
+    ensure!(host.role == Role::Seat, "expected a Mac seat home");
+    build_home::seat_formatter(&host.system(), &host)
+}
+
 fn word(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()

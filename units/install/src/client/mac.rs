@@ -190,14 +190,14 @@ impl Role {
     }
 }
 
-/// The offline Rust that the build user staged for the bootstrap.
-pub(super) fn toolchain(host: &Host) -> Result<()> {
+/// The private offline Rust staged for this login.
+pub(super) fn toolchain(host: &Host, tools: &[&str]) -> Result<()> {
     let bin = host.home.join("toolchain/bin");
     host.managed.dir(&bin)?;
     for dir in [bin.parent().unwrap(), &bin] {
         files::directory(dir, false)?;
     }
-    for tool in ["cargo", "rustc"] {
+    for tool in tools {
         let m = bin.join(tool).symlink_metadata();
         let m = m.with_context(|| format!("no {tool} in toolchain/bin"))?;
         ensure!(

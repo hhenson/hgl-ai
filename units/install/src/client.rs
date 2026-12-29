@@ -1264,7 +1264,7 @@ impl Host {
         };
         let builds = self.role == Role::Build || self.role == Role::Single && workers;
         if builds {
-            mac::toolchain(self)?;
+            mac::toolchain(self, &["cargo", "rustc"])?;
             if let Some(given) = &s.contracts {
                 contracts = Some(mac::Contracts::check(self, given)?);
             }
