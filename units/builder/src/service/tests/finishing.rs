@@ -133,10 +133,16 @@ async fn an_end_waits_until_another_process_has_let_the_build_go() {
     }
 }
 
-/// Only what follows the others sees that build go, and the start comes before it.
+/// Neither the start nor a build of another task waits until that build goes.
 #[tokio::test(start_paused = true)]
 async fn a_landing_whose_task_another_process_still_builds_does_not_hold_up_the_start() {
-    let site = Looks::new().await;
+    let mut site = Looks::new().await;
+    site.worker.slots.resize(2, BTreeMap::new());
+    let script = site.worker.lane.cfg.script.clone().unwrap();
+    let (makes, made) = tokio::sync::oneshot::channel();
+    *script.make.lock().unwrap() = Some(Box::new(move || {
+        let _ = makes.send(());
+    }));
     let old = Live::new(&site.worker.lane.cfg.root);
     assert!(old.take(FIRST).unwrap());
     let mut r = record(FIRST, "running");
@@ -147,11 +153,17 @@ async fn a_landing_whose_task_another_process_still_builds_does_not_hold_up_the_
     landed["repo"] = "demo".into();
     landed["issue"] = 12.into();
     site.h.doc_create(Looks::LANDING, landed).await.unwrap();
+    let mut other = record(SECOND, "queued");
+    other["head"] = "1".repeat(40).into();
+    other["issue"] = 13.into();
+    site.h.doc_create(&key(SECOND), other).await.unwrap();
     let ownership = site.worker.start(site.h.clone()).await.unwrap();
+    made.await.unwrap();
     assert!(site.worker.held_beside(FIRST));
 
     let wish = handover::end_doc(FIRST);
     let mut wishes = site.h.doc_watch(&wish).await.unwrap();
+    site.next_look().await;
     while wishes.next().await.unwrap().unwrap().value.is_null() {}
     let landing = site.h.doc_get(Looks::LANDING).await.unwrap().unwrap().value;
     assert!(landing["done"].is_null(), "{landing}");
@@ -167,7 +179,7 @@ async fn a_landing_whose_task_another_process_still_builds_does_not_hold_up_the_
 #[tokio::test(start_paused = true)]
 async fn a_second_stop_ends_a_landing_that_waits_for_another_process() {
     for away in [false, true] {
-        let site = Looks::new().await;
+        let mut site = Looks::new().await;
         let old = Live::new(&site.worker.lane.cfg.root);
         assert!(old.take(FIRST).unwrap());
         let mut r = record(FIRST, "running");
@@ -191,6 +203,7 @@ async fn a_second_stop_ends_a_landing_that_waits_for_another_process() {
             }
         });
         let mut ownership = site.worker.start(h.clone()).await.unwrap();
+        site.next_look().await;
         asks.notified().await;
         let mut handing = Box::pin(site.worker.hand_over(h.as_ref(), &mut ownership));
         assert!(handing.as_mut().now_or_never().is_none());

@@ -87,7 +87,7 @@ pub(super) struct Recovery {
 }
 
 impl Worker {
-    /// The task that follows the others begins: something in it may wait for their builds.
+    /// A landing may wait for a build of the others from now on: no build here waits for it.
     pub(super) fn follows_from_now(&self) {
         self.beside.followed.store(true, SeqCst);
     }
@@ -108,8 +108,8 @@ impl Worker {
         !self.beside.left.load(SeqCst)
     }
 
-    /// Whether a wait for the build `id` would hold up the start, which follows the others
-    /// only once it is done.
+    /// Whether a wait for the build `id` would hold up the first look, for which all builds
+    /// here wait.
     pub(super) fn not_followed_yet(&self, id: &str) -> bool {
         self.held_beside(id) && !self.beside.followed.load(SeqCst)
     }

@@ -935,6 +935,13 @@ later review (#6020). Even with no shared paths, this immutable record
 lets a replacement primary match a late Forge report at the common tip
 to the member's own landing event.
 
+After the last event, `doc.lander.published.<repo>.<tip>` states that every
+member was published. It answers such a report once the event has expired.
+If the lander stopped before that write, `queue-renew` repairs it from the
+mark, the merge chain and all the members' events (#6540), also where the
+lost attempt no longer shows whose ask was under way. That ask is not
+taken as landed by this. A receipt that differs stops the renewal.
+
 #### On and off for hgl-ai alone (#6506)
 
 **Off is the default and stays so until the operator starts the trial.** Two lists switch

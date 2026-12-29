@@ -238,9 +238,10 @@ check replaces that once startup finishes and it takes work. It does not wait fo
 list of the checkouts, which can take minutes: it gives its sign of life and accepts
 requests meanwhile. The accepted builds stay queued until that list has come, the checkouts
 of ended builds are freed, and the saved ends of tasks have been carried out, so that a task
-that was opened again gets no place that its former end still removes (#6569). No landing
-removes a place before that list. A list that fails is asked for again after `look_retry`.
-Another
+that was opened again gets no place that its former end still removes (#6569). A place that
+another process of the host still builds in holds up no build: its removal is tried again
+after `look_retry`. No landing removes a place before that list. A list that fails is asked
+for again after `look_retry`. Another
 `serve` with that `root` is a standby (#4090): it sends its `up` and answers `health`,
 whose `standby` check says so, and touches nothing of the lane. It gives any other
 request back, for the other builder or for itself later, and takes no event. Once the

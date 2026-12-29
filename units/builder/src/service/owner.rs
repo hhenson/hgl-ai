@@ -595,6 +595,9 @@ impl Worker {
             }
             self.lane.first_look_over();
             self.slots.looked();
+            // Until here the removal of a place that another process still builds in was left
+            // to its retry: a wait for that process would have held up every build.
+            self.follows_from_now();
         }
         false
     }
@@ -705,7 +708,6 @@ impl Worker {
         self.settle_runs(h.clone()).await?;
         self.signs.lock().await.owner = epoch;
         self.shows.send_replace(Some(epoch));
-        self.follows_from_now();
         let worker = self.clone();
         Ok(tokio::spawn(async move {
             let fence = async {
