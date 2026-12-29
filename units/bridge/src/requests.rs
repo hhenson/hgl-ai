@@ -334,6 +334,26 @@ pub(super) async fn serve_replays(bus: Bus) -> Result<()> {
     }
 }
 
+async fn recorded_ready(
+    bus: &Bus,
+    record: &Document,
+    id: &str,
+    ready: Option<&(Value, Value)>,
+) -> Result<bool> {
+    let Some((seat, ask)) = ready else {
+        return Ok(false);
+    };
+    if !replies::ready_recorded(bus, seat, ask).await? {
+        return Ok(false);
+    }
+    // Acceptance is proven independently of this cleanup. If the draft
+    // remains, the next replay checks the same record before sending.
+    if let Err(e) = resolve(bus, record, id, false).await {
+        tracing::warn!("could not clear accepted Ready draft {id}: {e}");
+    }
+    Ok(true)
+}
+
 /// A live Ready gets one immediate recovery before the turn ends. After
 /// restart the same lookup precedes replay, even if the seat has moved.
 pub(super) async fn replay(
@@ -375,19 +395,21 @@ pub(super) async fn replay(
             .context("missing sender")?;
         (draft_for(bus, seat, ask)?, sender.to_owned(), ready)
     };
-    if let Some((value, ask)) = ready
-        && replies::ready_recorded(bus, &value, &ask).await?
-    {
-        resolve(bus, record, id, false).await?;
+    if recorded_ready(bus, record, id, ready.as_ref()).await? {
         return Ok(None);
     }
     if sender == bus.hub.identity() {
-        match submit(bus, record, draft, true).await {
-            // The durable wait owns further retries. A second lost reply
-            // must not turn a successful role run into a crash.
-            Err(e) if turn.is_some() && e.is::<Unknown>() => Ok(None),
-            sent => sent.map(Some),
+        let sent = submit(bus, record, draft, true).await;
+        // The retry may have reached the builder without an answer. Only
+        // proven acceptance can end this turn cleanly: a later refusal in
+        // background replay cannot report idle for an already ended turn.
+        if turn.is_some()
+            && sent.as_ref().is_err_and(|e| e.is::<Unknown>())
+            && recorded_ready(bus, record, id, ready.as_ref()).await?
+        {
+            return Ok(None);
         }
+        sent.map(Some)
     } else {
         let reply = exchange(bus, &sender, seat, json!({"id":id}))
             .await

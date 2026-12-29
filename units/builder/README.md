@@ -707,8 +707,9 @@ of the dependency fetch.
   recipe that names `/usr/bin/clang` by its path. The builder looks once, and again if
   the compiler is gone: restart it after another choice. Without one, `builder health`
   has a failed `compiler` check, and a build is not run and says why.
-- A macOS step writes its output into a pipe, and the builder all of it into the log. A
-  step can open `/dev/fd/1`, but not `/dev/stdout`: cap does not grant that link.
+- A macOS step writes its output into a pipe, and the builder all of it into the log.
+  On macOS a step can open `/dev/fd/1`, but cap does not grant the link `/dev/stdout`.
+  Native Linux jobs also use a pipe so the builder can restore host paths in the log.
 - A Git query reads a tree checkout and its clone, and writes neither.
 - The first SDK of an empty folder is installed in two runs. The first, `provision-hgraph-deps.log`,
   has the network and writes the new dependency directory. It needs `micromamba` on the
@@ -1236,6 +1237,21 @@ leaves it out: `build status ID --json` shows it (human-readable `build status I
 the count). Records from before this have none, and the builder does not add it to them.
 
 ## Compiler cache
+
+Native Linux jobs use a private user and mount namespace for each recipe
+step. The checkout appears at `/mnt/hgl/src`, the output at `/mnt/hgl/build`
+and each installed SDK directory at `/mnt/hgl/HGL_SDK_<NAME>`. The checkout's
+Cargo home stays under the build directory at `/mnt/hgl/build/cargo-home`. Later steps
+see the same names, including in CMake files. The lane needs a non-root
+account, unprivileged user namespaces and an existing `/mnt` directory.
+Keep job and SDK roots outside `/mnt`, which the child covers with a private
+tmpfs. Setup failure stops the step before the recipe runs.
+
+The supervisor keeps the real paths for grants, collection and cleanup.
+It translates the names in logs and parsed failures back to those paths.
+The cache key includes the selected SDK tag and commit on Linux. Precompiled
+headers retain their existing bypass. Foreground checkouts and macOS keep
+their host paths.
 
 Rust steps have no compiler cache. The builder ignores a former `sccache`
 setting and passes no `RUSTC_WRAPPER` or `SCCACHE_*` of its own environment to

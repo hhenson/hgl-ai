@@ -506,6 +506,8 @@ fn cross_job_objects_follow_compiler_inputs() {
     let archives = crate::exec::source::archive_dir(&local.sources_dir()).unwrap();
     fs::copy(archive, archives.join(&source.sha256)).unwrap();
     three_builds(&local, &root, source, &config, cxx);
+    #[cfg(target_os = "linux")]
+    mounted_replay(&local, &root, source, &config, cxx);
     for (i, (mode, header, flag, hits)) in [
         ("plain", 1, 1, 0),
         ("plain", 1, 1, 0), // the prior checkout cannot populate this cache
@@ -903,6 +905,109 @@ fn three_builds(local: &Local, root: &Path, source: &Source, config: &CxxCache, 
         }
         assert!(!job.join("ccache").exists());
         history = format!("{} {tree}\n{history}", i.to_string().repeat(40));
+    }
+    super::super::remove_dir(&work.join(".builder")).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn mounted_replay(local: &Local, root: &Path, source: &Source, config: &CxxCache, cxx: &str) {
+    use crate::exec::mounts::Mounts;
+    use std::os::unix::fs::PermissionsExt;
+
+    let work = root.join("mounted");
+    let tree = "d".repeat(40);
+    let history = format!("{} {tree}\n", "a".repeat(40));
+    let mut reference = Vec::new();
+    // Two independent cold compiles prove byte equality even without a hit.
+    // Then read the first job's sealed seed, changing one input at a time.
+    for case in ["seed", "cold", "warm", "header", "flag", "compiler", "sdk"] {
+        let ws = super::store::tests::tree_workspace(&work, case);
+        let build = Path::new(&ws.build);
+        let src = Path::new(&ws.src);
+        let sdk = build.with_file_name("sdk");
+        fs::create_dir(&sdk).unwrap();
+        let header = if case == "header" { 2 } else { 1 };
+        let api = if case == "sdk" { 2 } else { 1 };
+        let flag = if case == "flag" { 2 } else { 1 };
+        fs::write(src.join("v.h"), format!("#define V {header}\n")).unwrap();
+        fs::write(sdk.join("api.h"), format!("#define API {api}\n")).unwrap();
+        let driver = build.join("g++");
+        let version = if case == "compiler" { 2 } else { 1 };
+        fs::write(
+            &driver,
+            format!("#!/bin/sh\n# version {version}\nexec {cxx} \"$@\"\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&driver, fs::Permissions::from_mode(0o755)).unwrap();
+        let count = if matches!(case, "seed" | "cold" | "warm") {
+            198
+        } else {
+            1
+        };
+        for n in 1..=count {
+            fs::write(
+                src.join(format!("unit{n}.cpp")),
+                format!(
+                    "#include \"v.h\"\n#include <api.h>\nint f{n}() {{ return V + API + FLAG; }}\n"
+                ),
+            )
+            .unwrap();
+        }
+        let mut store = local.store_for(&ws, "demo");
+        if !matches!(case, "seed" | "cold") {
+            store.seed = Some(store.select(&history).unwrap().unwrap());
+        }
+        let tools = local
+            .ccache_tools(&ws, source, build, &Cancel::default())
+            .unwrap();
+        let sdk = sdk.display().to_string();
+        let mut env = vec![
+            ("CXX".into(), driver.display().to_string()),
+            ("SDK".into(), sdk.clone()),
+            ("SRC".into(), ws.src.clone()),
+            ("FLAG".into(), flag.to_string()),
+            ("COUNT".into(), count.to_string()),
+        ];
+        configure(
+            config,
+            Some(&tools),
+            store.seed.as_ref(),
+            &ws,
+            "demo",
+            &ws.tmp,
+            &mut env,
+        );
+        let mounts = Mounts::new(&ws, std::iter::once(("demo".into(), sdk))).unwrap();
+        let mut cmd = replay_shell();
+        cmd.current_dir(build)
+            .envs(env.into_iter().map(|(k, v)| (k, mounts.translate(&v))))
+            .args([
+                "-ec",
+                r#"
+                for n in $(seq "$COUNT"); do
+                    "$CXX" -g "-DFLAG=$FLAG" -I"$SDK" -c "$SRC/unit$n.cpp" -o "$PWD/$n.o"
+                done
+                "#,
+            ]);
+        mounts.install(&mut cmd).unwrap();
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{case}: {out:?}");
+        let counts = stats(&ws, &ws.tmp).unwrap();
+        let hits = if case == "warm" { count } else { 0 };
+        assert_eq!((counts.hits, counts.misses), (hits, count - hits), "{case}");
+        if count == 198 {
+            for n in 1..=count {
+                let bytes = fs::read(build.join(format!("{n}.o"))).unwrap();
+                if case == "seed" {
+                    reference.push(bytes);
+                } else {
+                    assert_eq!(bytes, reference[n as usize - 1], "{case}: {n}");
+                }
+            }
+        }
+        if case == "seed" {
+            store.publish(&ws, &tree, false).unwrap();
+        }
     }
     super::super::remove_dir(&work.join(".builder")).unwrap();
 }

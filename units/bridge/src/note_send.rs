@@ -1497,12 +1497,30 @@ mod relay_tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_recorded_ready_needs_no_resend_after_a_lost_reply() {
+        recorded_ready_after_timeout(false, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_cleanup_does_not_undo_ready_acceptance() {
+        recorded_ready_after_timeout(false, true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_record_created_during_retry_proves_acceptance_after_two_lost_replies() {
+        recorded_ready_after_timeout(true, false).await;
+    }
+
+    async fn recorded_ready_after_timeout(retry: bool, cut_cleanup: bool) {
         let (p, handler, _) = ready_relay().await;
         let ask = deferred_ready();
         let send = handler.send_result(&ask, None);
         tokio::pin!(send);
         assert!(futures::poll!(&mut send).is_pending());
         let request = p.hub.stored()[0].decode().unwrap();
+        if retry {
+            p.clock.advance(chrono::Duration::seconds(61));
+            assert!(futures::poll!(&mut send).is_pending());
+        }
         let mut build: Value = serde_json::from_str(include_str!(
             "../../../contracts/builder/doc.builder.build.v2.examples/ok/v2-protocol-summary.json"
         ))
@@ -1534,10 +1552,48 @@ mod relay_tests {
                 .await
                 .unwrap()
         );
+        let key = seat::document(&handler.cfg.name);
+        if cut_cleanup {
+            p.hub.cut(&key, 0);
+        }
         p.clock.advance(chrono::Duration::seconds(61));
         send.now_or_never().expect("unexpected retry").unwrap();
-        assert_eq!(p.hub.sent_calls().len(), 1);
+        if cut_cleanup {
+            let live = handler.bus.hub.doc_get(&key).await.unwrap().unwrap();
+            assert!(live.value["asks"][0]["request"].is_object());
+            let replay = requests::replay(
+                &handler.bus,
+                &handler.doc,
+                &handler.cfg.name,
+                &request.env.id,
+                None,
+            );
+            assert!(replay.await.unwrap().is_none());
+        }
+        assert_eq!(p.hub.sent_calls().len(), if retry { 2 } else { 1 });
         assert_ready_wait(&handler, &request).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_unconfirmed_ready_sends_cannot_end_the_turn_cleanly() {
+        let (p, handler, _) = ready_relay().await;
+        let ask = deferred_ready();
+        let send = handler.send_result(&ask, None);
+        tokio::pin!(send);
+        assert!(futures::poll!(&mut send).is_pending());
+        let request = p.hub.stored()[0].decode().unwrap();
+        p.clock.advance(chrono::Duration::seconds(61));
+        assert!(futures::poll!(&mut send).is_pending());
+        p.clock.advance(chrono::Duration::seconds(61));
+        let error = send
+            .now_or_never()
+            .expect("unexpected third send")
+            .unwrap_err();
+        let unknown = error.downcast_ref::<requests::Unknown>().unwrap();
+        assert_eq!(unknown.0, request.env.id);
+        let doc = handler.bus.record(&handler.doc).await.unwrap();
+        assert_eq!(doc.value["asks"][0]["request"]["body"], request.body);
+        assert_eq!(p.hub.sent_calls().len(), 2);
     }
 
     #[tokio::test(start_paused = true)]
