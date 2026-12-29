@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. req.builder.run, a whole request. Keep v2's BuildJob fields, authorization and accepted reply with the build id. Only the lander can ask for compile_only. Acceptance proves nothing. Read doc.builder.build.v3 and evt.builder.built.v3 for the outcome.",
+  "$ref": "req.builder.run.v2.schema.json",
+  "type": "object",
+  "properties": {
+    "compile_only": {
+      "description": "Compile and pack all programs including every test program at the gate's merged tree. Run only the named quick steps in addition to the work needed to compile and pack. Start no release tests. Omit this object for the usual gate including release tests.",
+      "type": "object",
+      "properties": {
+        "quick_steps": {
+          "description": "Names from the current build recipe. Absent or empty means none. The builder refuses duplicates, unknown steps and steps that start release tests. A failed quick step fails the build.",
+          "type": "array",
+          "items": {"$ref": "req.builder.run.v2.schema.json#/properties/steps/items"}
+        }
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "compile_only": {"type": "null"}
+      }
+    },
+    {
+      "required": [
+        "compile_only"
+      ],
+      "properties": {
+        "purpose": {"const": "gate"},
+        "test": {"enum": []}
+      }
+    }
+  ]
+}

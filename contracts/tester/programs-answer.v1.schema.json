@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "programs-answer.v1 is the value of reply.v1 for req.tester.programs. A part, each example is the value alone. The lander checks that the reply id matches the request envelope id and build matches the requested build. For state done require programs with exactly one result per requested name and no others. A missing program in a kept build is not_run. Even all passed gives no verdict on a tree and emits no evt.tester.verdict. For a build no longer kept require state refused, a human reason in reply.v1 and kind build_not_kept in the value. Other refusals use reply.v1 with a reason alone.",
+  "type": "object",
+  "properties": {
+    "build": {
+      "$ref": "../builder/summary.v1.schema.json#/properties/id"
+    },
+    "verdict": {
+      "enum": []
+    },
+    "tree": {
+      "enum": []
+    },
+    "status": {
+      "enum": []
+    },
+    "passed": {
+      "enum": []
+    }
+  },
+  "required": [
+    "build"
+  ],
+  "oneOf": [
+    {
+      "properties": {
+        "programs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "$ref": "req.tester.programs.v1.schema.json#/properties/programs/items"
+              },
+              "status": {
+                "enum": [
+                  "passed",
+                  "failed",
+                  "not_run"
+                ]
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "name",
+              "status"
+            ]
+          }
+        },
+        "kind": {
+          "enum": []
+        }
+      },
+      "required": [
+        "programs"
+      ]
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "build_not_kept"
+        },
+        "programs": {
+          "enum": []
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    }
+  ]
+}

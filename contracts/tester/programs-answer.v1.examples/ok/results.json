@@ -1,0 +1,18 @@
+{
+  "build": "20261218-164110-a70101",
+  "programs": [
+    {
+      "name": "contract",
+      "status": "passed"
+    },
+    {
+      "name": "crate:lists",
+      "status": "failed"
+    },
+    {
+      "name": "missing",
+      "status": "not_run",
+      "reason": "Program absent from the pack"
+    }
+  ]
+}
