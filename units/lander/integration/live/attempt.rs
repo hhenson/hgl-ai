@@ -134,21 +134,28 @@ async fn an_attempt_states_every_place_that_the_judgement_read() -> Result<()> {
 /// How the first push fails.
 #[derive(Clone, Copy, Debug)]
 enum First {
-    HubChanged,
+    HubChanged(&'static str),
     HungUp,
     FactsChanged,
 }
 
 #[tokio::test]
 async fn a_refused_attempt_is_counted_by_its_reason_and_a_new_one_lands() -> Result<()> {
-    for first in [First::HubChanged, First::HungUp, First::FactsChanged] {
+    for first in [
+        First::HubChanged("hgl-refused"),
+        First::HubChanged("hgl-refused-v2"),
+        First::HungUp,
+        First::FactsChanged,
+    ] {
         let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
         fleet.publish(&fleet.facts().await?).await?;
         let hooks = fleet.rig.primary.path().join("hooks");
-        let hub_changed = "hgl-refused {\"nonce\":\"NONCE\",\"reason\":\"the hub changed\",\
+        let hub_changed = "{\"nonce\":\"NONCE\",\"reason\":\"the hub changed\",\
             \"hub\":{\"stream\":\"EVT\",\"subject\":\"evt.builder.built\",\"after\":9,\"found\":11}}\n";
         match first {
-            First::HubChanged => std::fs::write(hooks.join("refuse"), hub_changed)?,
+            First::HubChanged(prefix) => {
+                std::fs::write(hooks.join("refuse"), format!("{prefix} {hub_changed}"))?;
+            }
             First::HungUp => std::fs::write(hooks.join("hang-up"), "")?,
             First::FactsChanged => {}
         }
@@ -172,7 +179,7 @@ async fn a_refused_attempt_is_counted_by_its_reason_and_a_new_one_lands() -> Res
         assert_eq!(counted[1], "landed");
         let shown = health(&fleet, "attempts").await?.to_string();
         match first {
-            First::HubChanged => {
+            First::HubChanged(_) => {
                 assert_eq!(counted[0]["hub"]["subject"], "evt.builder.built");
                 assert!(shown.contains("1 refused by the hub (evt.builder.built 1)"));
             }

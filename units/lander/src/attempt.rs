@@ -1,7 +1,7 @@
 //! What the lander and the forge's receiver say to each other (#2962):
 //! `landing-attempt.v1`, `landing-attempt.v2`, `landing-attempt.v4`,
-//! `receiver-question.v1`, `receiver-answer.v1` and
-//! `receiver-refusal.v1`. A field that is not known here is ignored.
+//! `receiver-question.v1`, `receiver-answer.v1`, `receiver-refusal.v1` and
+//! `receiver-refusal.v2`. A field that is not known here is ignored.
 use crate::schema;
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::Time;
@@ -17,6 +17,7 @@ const TITLE: &str = "lander mark";
 const VERSION: u64 = 1;
 const ANSWER: &str = "hgl-receiver ";
 const REFUSED: &str = "hgl-refused ";
+const REFUSED_V2: &str = "hgl-refused-v2 ";
 
 /// What a mark commit states. Without `land` it only stops older pushes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,20 +210,34 @@ pub struct Passed {
 impl Refusal {
     /// The refusal of the attempt `nonce`, if the push output states one.
     pub fn read(output: &str, nonce: &str) -> Option<Self> {
-        stated(output, REFUSED)
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .filter(|line| schema::accepts("receiver-refusal.v1", line))
-            .filter_map(|line| serde_json::from_value::<Self>(line).ok())
+        remote_lines(output)
+            .filter_map(|line| {
+                let (contract, body) = line
+                    .strip_prefix(REFUSED)
+                    .map(|body| ("receiver-refusal.v1", body))
+                    .or_else(|| {
+                        line.strip_prefix(REFUSED_V2)
+                            .map(|body| ("receiver-refusal.v2", body))
+                    })?;
+                let value = serde_json::from_str(body.trim()).ok()?;
+                if !schema::accepts(contract, &value) {
+                    return None;
+                }
+                serde_json::from_value::<Self>(value).ok()
+            })
             .find(|r| r.nonce.as_deref() == Some(nonce))
     }
 }
 
 /// What follows `word` in the lines of a remote's error output.
 fn stated<'a>(output: &'a str, word: &'a str) -> impl Iterator<Item = &'a str> {
-    output.lines().filter_map(move |line| {
-        let line = line.strip_prefix("remote: ").unwrap_or(line);
-        Some(line.strip_prefix(word)?.trim())
-    })
+    remote_lines(output).filter_map(move |line| Some(line.strip_prefix(word)?.trim()))
+}
+
+fn remote_lines(output: &str) -> impl Iterator<Item = &str> {
+    output
+        .lines()
+        .map(|line| line.strip_prefix("remote: ").unwrap_or(line))
 }
 
 #[cfg(test)]
