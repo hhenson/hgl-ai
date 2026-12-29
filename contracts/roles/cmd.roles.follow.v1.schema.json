@@ -134,7 +134,7 @@
                     "type": "string",
                     "pattern": "^[^/]"
                   },
-                  "description": "Nonempty list of conflicting paths relative to the repository root."
+                  "description": "Nonempty list of conflicting paths relative to the repository root, as Git reports them."
                 },
                 "causes": {
                   "type": "array",
@@ -144,7 +144,7 @@
                     "maxLength": 40,
                     "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$"
                   },
-                  "description": "Nonempty list of full commits on the offered main's first-parent history since the merge base whose changes against their first parent touch the conflicting paths. Use the pinned head and main to compute it."
+                  "description": "Nonempty list of full commits on the offered main's first-parent history since the merge base of the pinned head and main. Include commits whose changes against their first parent touch a conflicting path under any name it has at the merge base, on the branch or on main. If no commit matches, include every first-parent commit since the merge base."
                 }
               }
             },

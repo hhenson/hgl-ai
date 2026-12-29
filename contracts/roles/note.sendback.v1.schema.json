@@ -39,13 +39,13 @@
         "base": {
           "type": "string",
           "pattern": "^[0-9a-f]{40}$",
-          "description": "A full commit. For a coordinator sendback it is the main that the lander refused the head against (evt.lander.refused main). For a bridge follow-main sendback it is the main recorded in doc.bridge.follow.v1. The role merges exactly this commit, once it has checked that it is on origin's main."
+          "description": "A full commit. For a coordinator sendback it is the main that the lander refused the head against (evt.lander.refused main). For a bridge follow-main sendback it is the main recorded in doc.bridge.follow.v1. The role accepts a conflict from the coordinator or bridge.<host> only when env.about.head equals the checkout's head. It checks that the base is on origin's main and merges exactly that commit."
         }
       },
       "required": [
         "base"
       ],
-      "description": "Added (hgl-ai#3085): the head conflicts with main. Present only for a real conflict; a sendback for anything else leaves it out, and the role then merges nothing. Where main has moved on and the head still conflicts, the next sendback names the newer commit. Absent on older notes."
+      "description": "Added (hgl-ai#3085): the head conflicts with main. Present only for a real conflict; a sendback for anything else leaves it out, and the role then merges nothing. Where main has moved on and the head still conflicts, the next sendback names the newer commit. Absent on older notes. For a follow-main conflict, env.sender is bridge.<host> and env.about gives repo and pr from the doc.bridge.follow.v1 key and issue and input head from its value."
     }
   },
   "required": [
