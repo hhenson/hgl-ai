@@ -16,7 +16,7 @@ use std::{
 };
 
 mod facts;
-pub(crate) use facts::{LabelHistory, Labels, Seen, from_originals};
+pub(crate) use facts::{LabelHistory, Labels, Seen, carry_visit, from_originals};
 #[cfg(test)]
 mod tests;
 

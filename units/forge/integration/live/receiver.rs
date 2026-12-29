@@ -1628,12 +1628,13 @@ impl<'a> Repo<'a> {
         self.bare(&self.source).join("logs").join(TASK)
     }
 
-    /// Give the source branch's only move another time.
+    /// Give the source branch's newest move another time.
     fn moved_at(&self, second: u64) {
         let log = std::fs::read_to_string(self.history()).unwrap();
-        assert_eq!(log.lines().count(), 1, "{log}");
-        let [who, zone] = parts(&log);
-        std::fs::write(self.history(), format!("{who} {second} {zone}")).unwrap();
+        let newest = log.split_inclusive('\n').next_back().unwrap();
+        let older = &log[..log.len() - newest.len()];
+        let [who, zone] = parts(newest);
+        std::fs::write(self.history(), format!("{older}{who} {second} {zone}")).unwrap();
     }
 
     async fn land(&self) -> Land {
@@ -2269,6 +2270,39 @@ async fn a_refused_holder_leaves_no_file() {
     std::fs::write(&file, kept).unwrap();
     r.ok(&mut r.landing(&mark));
     r.assert_landed(&mark);
+}
+
+#[tokio::test]
+async fn a_question_reports_the_newest_move_of_the_source_branch() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "moves", true).await;
+    r.moved_at(1_704_067_200);
+    let first = r.probe(Some("")).source.unwrap();
+    assert_eq!(first.moved.as_deref(), Some("2024-01-01T00:00:00Z"));
+
+    let next = r.commit("writer", &[&r.head]);
+    r.move_source(&next, &r.head);
+    r.moved_at(1_704_067_201);
+    let away = r.probe(Some("")).source.unwrap();
+    assert_eq!(away.head, next);
+    assert_eq!(away.moved.as_deref(), Some("2024-01-01T00:00:01Z"));
+
+    r.move_source(&r.head, &next);
+    r.moved_at(1_704_067_202);
+    let returned = r.probe(Some("")).source.unwrap();
+    assert_eq!(returned.head, first.head);
+    assert_ne!(returned.visit, first.visit);
+    assert_eq!(returned.moved.as_deref(), Some("2024-01-01T00:00:02Z"));
+}
+
+#[tokio::test]
+async fn a_source_without_history_supplies_no_move_boundary() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "no-history", false).await;
+    std::fs::remove_file(r.history()).unwrap();
+    let said = r.question(Some(""));
+    assert!(said.contains("the source branch has no history"), "{said}");
+    assert!(!said.contains("hgl-receiver "), "{said}");
 }
 
 /// A branch made again within the second of its newest move would have the same

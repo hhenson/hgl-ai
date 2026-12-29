@@ -2605,7 +2605,10 @@ impl Lander {
                 )
                 .await?;
         }
-        let after = match known.note(about.0, &source.visit, told).await {
+        let after = match known
+            .note_head(about.0, &source.visit, told, &source.head)
+            .await
+        {
             Ok(after) => after,
             Err(e) => {
                 *seen = None;
@@ -2615,6 +2618,7 @@ impl Lander {
         let began = known.began(about.0).context("missing visit")?;
         let asked = Asked {
             receiver: answer.receiver,
+            trail: known.trail(about.0).to_vec(),
             visit: source.visit,
             facts: source.facts,
             issues: about.1.to_vec(),
