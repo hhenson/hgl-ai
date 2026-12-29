@@ -85,7 +85,7 @@ fn review_ran_out(p: &Player, ask: &Message) -> Message {
 
 /// A change that lands on one clean receipt, under review on codex-b. With
 /// `next`, codex-c has the same model.
-pub(super) async fn reviewing(next: bool) -> (Player, UnitToml, Ctx, Message) {
+pub(in crate::review::routing) async fn reviewing(next: bool) -> (Player, UnitToml, Ctx, Message) {
     reviewing_on(next, Some(MAIN)).await
 }
 
