@@ -12,14 +12,14 @@
 #   READER='exec agy --model gemini-4-carbon-high --sandbox --add-dir "$2" -p="$(cat "$1")"'
 #   TELL='cat'
 # READER is shell code with prompt file and review folder as $1 and $2.
-# Requires ulimit -v and timeout (or gtimeout). TELL reads the answer on stdin.
+# For Linux: macOS has no ulimit -v. Requires timeout. TELL reads the answer on stdin.
 # On delivery failure resend DIR/REPO/answers/COMMIT by hand.
 # DIR/REPO/mark holds the last read first-parent SHA. Seed it to skip old
 # history. Without a mark the root counts as the first change. After a hard
 # kill remove DIR/.lock only once the run and its reader have ended.
 set -eu
 umask 077
-fail() { echo "v3-landed-read: $*" >&2; exit 1; }
+fail() { printf 'v3-landed-read: %s\n' "$*" >&2; exit 1; }
 case "$# ${2-}" in
   '2 status' | '3 next') least=5 ;;
   '4 next') least=1; [ "$4" = rest ] || fail "expected rest, not $4" ;;
@@ -32,7 +32,9 @@ case $1 in
 esac
 mkdir "$dir/.lock" 2>/dev/null || fail "another run has $dir or cannot lock it"
 trap 'rm -f "$dir/.lock/repos" "$dir/.lock/history" "$dir/.lock/unread"; rmdir "$dir/.lock"' EXIT
-trap 'exit 1' HUP INT TERM
+# timeout passes the signal on to the reader; the lock goes once both have ended.
+reader=
+trap 'trap "" HUP INT TERM; [ -z "$reader" ] || { kill "$reader" 2>/dev/null || :; wait "$reader" || :; }; exit 1' HUP INT TERM
 . "$dir/settings.env"
 case $BATCH in 5|6|7|8) ;; *) fail "BATCH must be 5 to 8" ;; esac
 for limit in "$MEMORY_KB" "$TIME_SECONDS"; do
@@ -66,11 +68,12 @@ list_changes() {
 read_batch() {
   # Pin the end so even a partial batch retries unchanged after new landings.
   pending=$state/pending
+  end=
   if [ -f "$pending" ]; then
-    end=$(cat "$pending")
-    awk -v end="$end" '$1 == end { found = 1 } END { exit !found }' "$unread" ||
-      fail "$repo pending commit missing from main"
-  else
+    # Void when the mark has passed it, or when only `rest` may read so few.
+    end=$(awk -v end="$(cat "$pending")" -v least="$least" '$1 == end && NR >= least { print $1 }' "$unread")
+  fi
+  if [ -z "$end" ]; then
     end=$(awk -v n="$BATCH" -v least="$least" 'NR <= n { last = $1 } END { if (NR >= least) print last }' "$unread")
     [ -n "$end" ] || return 0
     echo "$end" >"$pending.new"
@@ -89,15 +92,16 @@ For each finding give rank, file, line, pull request number, a concrete
 example and your confidence. Say explicitly if there are no findings.
 Name everything you did not read.
 EOF
-  timer=timeout
-  command -v timeout >/dev/null || timer=gtimeout
   mkdir -p "$state/answers"
   answer=$state/answers/$end
   (
     cd "$folder"
     ulimit -v "$MEMORY_KB"
-    exec "$timer" -k 30 "$TIME_SECONDS" sh -c "$READER" reader "$folder/prompt" "$folder"
-  ) </dev/null >"$answer.new"
+    exec timeout -k 30 "$TIME_SECONDS" sh -c "$READER" reader "$folder/prompt" "$folder"
+  ) </dev/null >"$answer.new" &
+  reader=$!
+  wait "$reader"
+  reader=
   grep -q '[^[:space:]]' "$answer.new" || fail "$repo reader gave no answer"
   mv "$answer.new" "$answer"
   mv "$pending" "$state/mark"

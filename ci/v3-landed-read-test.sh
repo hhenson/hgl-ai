@@ -80,3 +80,27 @@ run next one rest
 echo "$end" | cmp - "$work/one/mark"
 run next one rest
 printf '%s\n' 60 11 11 11 12 | cmp - "$work/calls"
+
+# A failed rest does not make a later run read fewer than five; a pending
+# commit that the mark has passed is void.
+land 13
+echo fail >"$work/mode"
+if run next one rest; then exit 1; fi
+echo ok >"$work/mode"
+run next one
+echo "$end" | cmp - "$work/one/mark"
+git rev-parse HEAD >"$work/one/mark"
+land 14
+run next one rest
+git rev-parse HEAD | cmp - "$work/one/mark"
+
+# A stop ends the reader and gives the lock back.
+land 15
+mkfifo "$work/started" "$work/never"
+echo 'echo $$ >"$work/started"; exec cat "$work/never"' >"$work/stub"
+sh "$script" "$work" next one rest &
+stub=$(cat "$work/started")
+kill "$!"
+if wait "$!"; then exit 1; fi
+if kill -0 "$stub" 2>/dev/null; then exit 1; fi
+[ ! -e "$work/.lock" ]
