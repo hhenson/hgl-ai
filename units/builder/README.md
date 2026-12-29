@@ -244,10 +244,11 @@ working copies`, it gives any other request back and takes no event, and its `ex
 check replaces that once startup finishes and it takes work. It does not wait for tree's
 list of the checkouts, which can take minutes: it gives its sign of life and accepts
 requests meanwhile. The accepted builds stay queued until that list has come, the checkouts
-of ended builds are freed, and the saved ends of tasks have been carried out, so that a task
-that was opened again gets no place that its former end still removes (#6569). A place that
-another process of the host still builds in holds up no build: its removal is tried again
-after `look_retry`. No landing removes a place before that list. A list that fails is asked
+of ended builds are freed, and the builder has checked the saved ends of tasks (#6569).
+If an end still needs cleanup, only builds that need that checkout stay queued for it.
+This includes a failed read of the saved end and a place where another process of the host
+still builds. The builder retries both after `look_retry`. No landing removes a place
+before that list. A list that fails is asked
 for again after `look_retry`. Another
 `serve` with that `root` is a standby (#4090): it sends its `up` and answers `health`,
 whose `standby` check says so, and touches nothing of the lane. It gives any other
@@ -1428,9 +1429,10 @@ The task's record keeps the event's place, its time and the time at which EVT wa
 - An opening is from before the end if EVT was not at the event's place yet, or was an earlier
   EVT, when the build recorded it.
 - The end stops and clears the builds that were asked for before it, and none since. Each
-  build's record keeps how far EVT was at the ask (`admitted`), as no clock but the hub's can
-  tell. A build of an earlier builder has none: it counts if its record was last written before
-  the end.
+  build's record keeps how far EVT was at the ask (`admitted`). A later request without
+  `life` can proceed by that stamp alone. A later request that names a life before the end
+  in the same EVT still cannot start. A build of an earlier builder has no stamp and counts
+  if its record was last written before the end.
 - A landing and its decision belong together by the landing's place, in either order, also
   where the landing names only its PR and is kept under that number (`landed_as`). The end
   waits for the artifacts of its own landing, and for those of a landing before it that is not

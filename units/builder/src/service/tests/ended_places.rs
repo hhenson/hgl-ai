@@ -226,27 +226,30 @@ async fn an_unsaved_outcome_removes_no_second_checkout() {
 /// issue can be open again by then.
 #[tokio::test(start_paused = true)]
 async fn a_decision_after_the_next_opening_ends_only_what_was_before_the_landing() {
-    let site = Ended::new().await;
-    site.build(FIRST, "pass", None, Some("first")).await;
-    let mut end = site.end("landed", 20).await;
-    site.open("second");
-    pass_place(&site.memory);
-    pass_place(&site.memory);
-    site.build(SECOND, "running", Some(22), Some("second"))
-        .await;
-    end.place = hgl_ai_kit::Place::new("EVT", 24);
-    let part = json!({"builds":[],"landed_seq":20,"landed_evt":site.made().await.created});
-    let landed = site
-        .worker
-        .record_landing(site.h.as_ref(), "demo", 12, part);
-    landed.await.unwrap();
-    site.handle(&end).await;
-    assert_eq!(site.place(), stands("second", 0));
-    assert_eq!(site.row().await["ended_seq"], 20);
-    site.only_first_is_gone().await;
-    let second = site.saved(SECOND).await;
-    let over = site.worker.task_over(site.h.as_ref(), &second).await;
-    assert!(!over.unwrap());
+    for life in [Some(22), None] {
+        let site = Ended::new().await;
+        site.build(FIRST, "pass", None, Some("first")).await;
+        let mut end = site.end("landed", 20).await;
+        site.open("second");
+        pass_place(&site.memory);
+        pass_place(&site.memory);
+        site.build(SECOND, "running", life, Some("second")).await;
+        end.place = hgl_ai_kit::Place::new("EVT", 24);
+        let part = json!({"builds":[],"landed_seq":20,"landed_evt":site.made().await.created});
+        let landed = site
+            .worker
+            .record_landing(site.h.as_ref(), "demo", 12, part);
+        landed.await.unwrap();
+        site.handle(&end).await;
+        assert_eq!(site.place(), stands("second", 0));
+        assert_eq!(site.row().await["ended_seq"], 20);
+        site.only_first_is_gone().await;
+        let mut second = site.saved(SECOND).await;
+        let over = site.worker.task_over(site.h.as_ref(), &second).await;
+        assert!(!over.unwrap());
+        second["asked"]["request"]["body"]["life"] = 19.into();
+        assert!(site.worker.task_over(site.h.as_ref(), &second).await.unwrap());
+    }
 }
 
 /// Nothing but tree can compare the opening with the one that stands at the removal.
