@@ -141,6 +141,7 @@ async fn serve(path: PathBuf) -> Result<()> {
     tokio::select! {
         done = running.join() => done?,
         never = hgl_ai_coordinator::expected::watch(monitor, hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
+        never = hgl_ai_coordinator::watch_follow(hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
         never = hgl_ai_coordinator::watch_accounts(hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
         never = hgl_ai_coordinator::watch_retries(hub.clone()) => match never {},
         watched = hgl_ai_coordinator::watch(hub, Live::at(path), kept) => {

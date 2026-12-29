@@ -266,6 +266,7 @@ impl Tasks {
 pub(super) struct Open {
     pub repo: String,
     pub number: u64,
+    pub head: Option<String>,
     pub task: Option<Task>,
     /// The place that state folded it through, and when it wrote that.
     pub folded: Option<(u64, Time)>,
@@ -290,6 +291,7 @@ impl Shape for Pulls {
         let open = Open {
             repo: pr["repo"].as_str().context("missing repo")?.into(),
             number: pr["number"].as_u64().context("missing PR")?,
+            head: pr["head"].as_str().map(str::to_owned),
             task: pr.get("task").map(Task::deserialize).transpose()?,
             folded: pr["folded"]["place"].as_u64().map(|at| (at, new.created)),
         };

@@ -2013,3 +2013,68 @@ connects through the turn's relay where set, else `[coordinator.hub]` or
 also require bridge relay access; tracked separately in #5569). `--request`,
 duplicate global flags (`--json`, `--host-file`), and unknown arguments fail
 with a usage error before reading files, standard input, or the hub.
+
+## Following main after a landing (#6812)
+
+Plan and rollout order
+
+1. Contracts (#6815) publishes doc.coordinator.follow.v1 and doc.bridge.follow.v1
+   below and cmd.roles.follow.v1 for bridge to invoke roles.
+2. Coordinator (#6812) decides. Fold evt.lander.landed.v1 by
+   merge.resulting_main (common to the train). Every 15 seconds reconcile
+   open task PRs, bridge turns, builds, tests and the lander queue. Give a
+   burst a minute to settle. Only the latest target can be offered. An offer
+   is revocable and sends no note, asks for no build and binds no worker.
+3. Bridge (#6814) watches offers on the author's host. Reserve against turn admission,
+   recheck activity, train, live offer, PR and main immediately before work,
+   and invoke roles without a model. Persist the result across restart. Deliver
+   one conflict per PR and main to the author ahead of fresh work, naming
+   paths and the offending main change. Keep the delivery id across retries.
+4. Roles (#6813) owns the merge and push. Use tree's existing checkout and work lock,
+   merge_main and task identity. Require the expected remote head and main,
+   fast-forward the remote branch only, clean up conflicts and recover an
+   uncertain push by checking ancestry. Leave turn-start merges alone.
+   No tree change is needed.
+5. For a head with a valid Ready, bridge must project its provenance onto a
+   successful merge through the existing evt.roles.ready.v1 path without
+   scheduling work. Preserve passed work. Coordinator asks lander to prove
+   carry under the existing review policy. Lander (#6816) compares against main and
+   refuses changed diffs so they go to review. Never infer equivalence from
+   a clean merge or carry an exact-tree gate. Verify this path before rollout.
+6. Only after #6811 is live and these pieces pass together, the operator
+   enables hgl-compiler first. In the host file set
+   `[coordinator.follow.<repo>]` with `enabled = true` and optionally
+   `interval_seconds = 600`. Reload on delivery. Default off. Turning it off
+   withdraws offers on the next scan. No repository is enabled here.
+
+### Offers and progress
+
+The proposed document keys use key-token.v1 for the repository. Times below
+are Unix seconds. Register the new contracts and their readers and writers
+with #6815 before deployment.
+
+- `doc.coordinator.follow.<repo>` holds `repo`, `enabled`, a cursor
+  `through` (EVT place and origin), landing count `serial`, count at last
+  scan `scanned`, `landings` oldest first and `branches` keyed by PR number.
+  Each landing has `main`, `members` (PR numbers), `landed` and
+  `elapsed_seconds` (null while waiting). Keep the latest 256 measurements.
+  Coalesced landings finish together. Time includes waiting for running work
+  and the interval. A conflict or train membership does not delay this
+  measurement. Check train members again when they leave.
+- A branch has `issue`, `head`, `behind` (observed landings outstanding),
+  `last_push` (nullable) and `reason`. Only `offer` on an enabled document
+  permits an attempt for the last main. Recheck the revision before acting.
+  The other reasons are `off`, `settling`, `turn`, `build`, `test`, `train`,
+  `interval`, `superseded`, `current` and `conflict`. A repeated read or an unrelated
+  revision gives no second attempt for the same PR, head and main.
+- Bridge writes `doc.bridge.follow.<repo>.<pr>` with `issue`, input `head`,
+  `main`, `conflict`, `result` (new head, input if already current, null
+  for conflict) and `last_push` (last successful tool push time, null if
+  none). Keep that time across subsequent checks. Retain the outcome through
+  restart. The command takes repo, issue, PR, expected head, main and offer
+  revision, and returns the outcome and conflict details. Bridge must check
+  ancestry on recovery and deduplicate notifications even if the head moves.
+
+The existing coordinator contract test
+`a_new_head_asks_the_lander_first_only_where_a_merge_may_carry` covers the
+review request after a refused carry and ignores late answers for the old head.

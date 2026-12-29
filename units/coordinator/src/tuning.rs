@@ -411,6 +411,7 @@ pub struct Live {
 
 #[derive(Default)]
 struct InForce {
+    follow: std::collections::BTreeMap<String, crate::Follow>,
     tuning: Tuning,
     bad: Vec<String>,
 }
@@ -429,6 +430,10 @@ impl Live {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(crate) fn follow(&self) -> std::collections::BTreeMap<String, crate::Follow> {
+        self.state().follow.clone()
+    }
+
     pub fn get(&self) -> Tuning {
         self.state().tuning
     }
@@ -440,7 +445,10 @@ impl Live {
         let read = settings::load_from::<Settings>(path, "coordinator");
         let mut state = self.state();
         state.bad = match read {
-            Ok(s) => state.tuning.apply(s.tuning.as_ref()),
+            Ok(s) => {
+                state.follow = s.follow;
+                state.tuning.apply(s.tuning.as_ref())
+            }
             // The parser's error can quote the file, so it is not shown.
             Err(_) => vec!["the host file does not hold valid coordinator settings".into()],
         };

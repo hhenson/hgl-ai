@@ -32,6 +32,8 @@ use std::{
 
 mod closing;
 pub mod expected;
+mod follow;
+pub use follow::{Follow, watch_follow};
 mod held;
 mod helper;
 mod landing;
@@ -103,6 +105,8 @@ pub struct Settings {
     pub bind_seconds: u32,
     /// Read by [`crate::Live`], which judges each value alone.
     pub tuning: Option<toml::Value>,
+    #[serde(default)]
+    pub follow: BTreeMap<String, Follow>,
 }
 
 #[async_trait]
@@ -2878,6 +2882,18 @@ impl Handling<'_> {
             } else {
                 None
             };
+            // Only an accepted train can offer its resulting main. MainWrite
+            // has checked the entire remaining suffix and saved the tip.
+            if landed
+                && let Some(repo) = repo.as_deref()
+                && !self.landing.followed(repo)
+                && self.tuning.follow().get(repo).is_some_and(|f| f.enabled)
+                && routing::newest_main(hub, repo)
+                    .await?
+                    .is_some_and(|(_, tip)| m.body["merge"]["resulting_main"] == tip)
+            {
+                follow::record(hub, repo, m).await?;
+            }
             if let Some(task) = &task
                 && (landed || began)
             {
