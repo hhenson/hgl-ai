@@ -291,17 +291,16 @@ pub fn warnings(doc: &Value, keys: &Value) -> Vec<String> {
     lines
 }
 
-/// A builder reads its figures by its host's name, so no builder uses another key.
-/// A stored one stays until its removal and never blocks another edit. A figure that
-/// this version does not know is left alone.
-fn builder_hosts(doc: &Value, old: &Value) -> Result<()> {
-    for (figure, _) in map(&schema::sections()["builder"]["properties"]) {
-        for (host, v) in map(&doc["builder"][figure]) {
+/// Per-host figures are read by host name. A stored invalid host key can be left
+/// in place or removed. Figures this version does not know are left alone.
+fn figure_hosts(section: &str, doc: &Value, old: &Value) -> Result<()> {
+    for (figure, _) in map(&schema::sections()[section]["properties"]) {
+        for (host, v) in map(&doc[section][figure]) {
             ensure!(
-                hub::is_host(host) || old["builder"][figure].get(host) == Some(v),
-                "builder.{figure} needs a host name: 1 to 32 of a-z, 0-9 and -, not - first"
+                hub::is_host(host) || old[section][figure].get(host) == Some(v),
+                "{section}.{figure} needs a host name: 1 to 32 of a-z, 0-9 and -, not - first"
             );
-            if figure == "test_slots" {
+            if section == "builder" && figure == "test_slots" {
                 for (repo, _) in map(v) {
                     ensure!(hub::is_repo(repo), "invalid test_slots repository");
                 }
@@ -359,7 +358,7 @@ fn known(v: &Value, kept: &Value) -> bool {
 }
 
 /// The checks that earlier versions did not make (hgl-ai#2911). As with
-/// [`builder_hosts`], a stored row that breaks one stays until it is corrected or
+/// [`figure_hosts`], a stored row that breaks one stays until it is corrected or
 /// removed and blocks no other change.
 fn changed_rows(doc: &Value, old: &Value) -> Result<()> {
     fn changed<'a>(
@@ -607,7 +606,8 @@ async fn acting(
 pub async fn document(h: &dyn Hub, doc: &Value, old: &Value, event: &Value) -> Result<()> {
     ways::check(doc, old)?;
     typed(doc)?;
-    builder_hosts(doc, old)?;
+    figure_hosts("builder", doc, old)?;
+    figure_hosts("roles", doc, old)?;
     changed_rows(doc, old)?;
     repositories(doc, old)?;
     deputy(doc, old)?;

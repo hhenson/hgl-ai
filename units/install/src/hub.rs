@@ -61,6 +61,8 @@ pub const APPLICATIONS: &[&str] = &[
     "notifier",
     "console",
     SCHEDULER,
+    "watcher",
+    "owner",
 ];
 
 /// One generator for the fleet, wherever the operator stages it.

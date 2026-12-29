@@ -3375,6 +3375,139 @@
           "description": "The row of `schedules` whose tick starts a pass for each repository of `repos`; how often is that row's own. Absent: `triage`. Where `schedules` has no such row, only the count starts a pass."
         }
       }
+    },
+    "flow": {
+      "type": "array",
+      "description": "Added (hgl-ai#6694): what each step of a change waits for. At most 64 rows, each `id` once. The first row whose `when` matches applies, whole: a step that it does not name waits for what it waits for today, and no later row is looked at. No row matches, or no `flow`: every step as today. Today is: `ready` needs [tested-alone]; `join` needs [pull-request, reviewed, signed, no-finding, merges, no-hold]; `land` needs those of `join` and tested. Each unit reads the step that it does itself, when it does it, and nobody walks from step to step. A reader that finds a condition in `when` that it does not know, or cannot read the row, takes today's needs and says so in its health. The Ready of a pin updater reads no row: it is made with no test run, as before. The rules unit refuses a condition, a step or a proof that no running unit reads yet. Only the owner's channel, after a tap, and the operator set it, as the whole list.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+            "description": "The row's name, on every message that went by it."
+          },
+          "when": {
+            "$ref": "#/properties/review/properties/rule/items/properties/when",
+            "description": "As `when` of `review.rule`, with `labels`: all present conditions must hold, and globs (* and ?) match the whole text. Class and risk come from the task and may list `unknown`. Absent: any change.",
+            "properties": {
+              "labels": {
+                "type": "array",
+                "description": "At least one label of the task's issue matches, by its whole name. The pull request's labels do not count: a first Ready has none.",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+                  "maxLength": 128
+                }
+              }
+            }
+          },
+          "steps": {
+            "type": "object",
+            "description": "By step. One that is absent is as today.",
+            "properties": {
+              "ready": {
+                "type": "object",
+                "description": "The author's Ready, by unit roles at the end of the author's round. Without tested-alone it asks for no build and sends the Ready as soon as the head is pushed. A head that is pushed and an author who has no open question are what a Ready is, and no needs.",
+                "properties": {
+                  "needs": {
+                    "type": "array",
+                    "description": "The step waits for every listed proof and no others. List each proof once. An empty list requires none. `tested-alone` is the tester's release pass at this head. `tested` is the gate's pass on the tree that lands (line 5 of the lander). `pull-request`, `reviewed`, `signed`, `no-finding`, `merges` and `no-hold` correspond to lines 1, 2, 3, 4, 6 and 7 of the lander, respectively.",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]{0,63}$",
+                      "description": "Open list: `tested-alone`, `pull-request`, `reviewed`, `signed`, `no-finding`, `tested`, `merges`, `no-hold`; a reader takes any other as \"other\". Another name is a proof that is missing: it never counts as met. The rules unit refuses one that no running unit gives, so it does not get here by a set."
+                    }
+                  }
+                },
+                "required": [
+                  "needs"
+                ]
+              },
+              "join": {
+                "type": "object",
+                "description": "The change is asked for and takes its place in the stack (coordinator and lander).",
+                "properties": {
+                  "needs": {
+                    "$ref": "#/properties/flow/items/properties/steps/properties/ready/properties/needs"
+                  }
+                },
+                "required": [
+                  "needs"
+                ]
+              },
+              "land": {
+                "type": "object",
+                "description": "The push to main (lander, and forge's receiver).",
+                "properties": {
+                  "needs": {
+                    "$ref": "#/properties/flow/items/properties/steps/properties/ready/properties/needs"
+                  }
+                },
+                "required": [
+                  "needs"
+                ]
+              }
+            }
+          },
+          "set": {
+            "type": "object",
+            "description": "Written by the rules unit, which ignores one that it is sent: the change that gave the row its present content. A row that a set or a revert leaves as it was keeps its own. A set of the list with another order alone keeps all.",
+            "properties": {
+              "rev": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "The row's own revision: the revision of this document that the change was made on. It only rises, no two contents of one row have the same, and a change elsewhere in the document does not move it. The change is the first evt.rules.changed after it that names `flow`."
+              },
+              "at": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "UTC."
+              },
+              "by": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "thread": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "required": [
+              "rev",
+              "at",
+              "by",
+              "reason"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "steps"
+        ]
+      }
+    },
+    "lander": {
+      "type": "object",
+      "description": "Added (hgl-ai#6694): figures of the lander by repository, that replace those of its host's file. One is set by `lander.<figure>.<repo>`. Only the owner's channel, after a tap, and the operator set it.",
+      "properties": {
+        "batch": {
+          "type": "object",
+          "description": "The most members in a new train of the repository, `figures.batch` of the lander's file. It is read when a train is formed; one under way keeps its members. 0 holds the repository's new trains and gates, as in the file. Absent: the file's figure, and 16 without it.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 64
+          }
+        }
+      }
     }
   }
 }

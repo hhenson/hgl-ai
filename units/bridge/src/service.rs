@@ -29,6 +29,7 @@ struct Inbox {
     accounts: accounts::Shown,
     load: load::Load,
     room: host::Room,
+    repositories: repositories::Repositories,
     waiting: passed::Waiting,
     claims: claims::Shown,
     ways: ways::Ways,
@@ -56,6 +57,7 @@ impl Unit for Inbox {
             self.programs.check(),
             self.load.check(),
             self.room.check(),
+            self.repositories.check(),
             self.waiting.check(),
             self.claims.check(),
             self.waiting
@@ -326,6 +328,13 @@ pub(super) async fn start(
     let load = load::Load::start(&bus, &host, opts.file.clone(), &shown);
     let (first, listed) = oneshot::channel();
     let room = host::Room::start(&bus, &host, opts.file.clone(), &shown, first);
+    let repositories = repositories::Repositories::start(
+        hub.clock(),
+        &host,
+        opts.file.clone(),
+        &state.repositories,
+        &shown,
+    );
     let claims = claims::Claims::new(&opts, &shown, listed);
     let held = claims.shown();
     // Before the rules are read: they may name only a login that is reported.
@@ -397,6 +406,7 @@ pub(super) async fn start(
             accounts,
             load,
             room,
+            repositories,
             waiting,
             claims: held,
             ways,

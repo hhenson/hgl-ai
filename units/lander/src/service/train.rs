@@ -16,6 +16,12 @@ enum Progress {
     Narrow(Probe),
     Passed(Box<TrainWork>),
 }
+
+pub(super) enum Formation<'a> {
+    All,
+    Pinned(&'a TrainGate),
+    Later,
+}
 use crate::landing::lander_identity;
 
 #[derive(Default)]
@@ -49,6 +55,23 @@ pub(super) struct Train {
 }
 
 impl Train {
+    pub(super) fn dispatches(&self) -> bool {
+        self.dispatch
+    }
+
+    pub(super) fn can_judge_later(&self) -> bool {
+        !self.passed && !self.again
+    }
+
+    pub(super) fn start_formation(&mut self) {
+        self.members.clear();
+        self.paths.clear();
+        self.member_paths.clear();
+        self.planned.clear();
+        self.targets.clear();
+        self.active = 0;
+    }
+
     pub(super) fn live() -> Self {
         Self {
             live: true,
@@ -381,8 +404,9 @@ impl Lander {
         lane: &mut Lane,
         r: &Repo,
         s: &Settings,
-        mut asks: Vec<(LandAsk, (usize, usize))>,
+        asks: &[(LandAsk, (usize, usize))],
         refused_visits: &BTreeSet<u64>,
+        formation: Formation<'_>,
     ) -> Result<()> {
         let (lease, order, active, jobs, mut answers) = {
             let mut slot = r.slot.lock().await;
@@ -394,6 +418,12 @@ impl Lander {
                 journal.train_jobs().clone(),
                 journal.train_answers().clone(),
             )
+        };
+        let pinned_first = if let Formation::Pinned(first) = formation {
+            ensure!(active.as_ref() == Some(first), "train gate changed");
+            true
+        } else {
+            false
         };
         let mut plans = Vec::new();
         let mut candidates: Vec<Candidate<'_>> = Vec::new();
@@ -411,11 +441,18 @@ impl Lander {
             .map(|m| &m.request)
             .zip(0..)
             .collect();
-        asks.sort_by_key(|(ask, _)| places.get(&ask.request).copied().unwrap_or(usize::MAX));
+        let mut ordered: Vec<_> = asks.iter().collect();
+        ordered.sort_by_key(|(ask, _)| places.get(&ask.request).copied().unwrap_or(usize::MAX));
+        let mut deferred = BTreeSet::new();
         let mut ready = Vec::new();
         let mut statuses = Vec::new();
-        for entry in &asks {
+        for entry in ordered {
             let (ask, place) = entry;
+            // Give the pinned gate its landing decision before judging another train.
+            if pinned_first && !pinned.contains(&ask.request) {
+                deferred.insert(ask.request.as_str());
+                continue;
+            }
             self.keep_lease(&lane.repo, r, s).await?;
             self.same_evt().await?;
             if refused_visits.contains(&ask.pr) {
@@ -536,6 +573,7 @@ impl Lander {
         }
 
         let train = lane.train.as_mut().expect("preview");
+        let later = matches!(formation, Formation::Later);
         let mut gate = plans.last().map(|plan| TrainGate {
             members: ready.iter().take(candidates.len()).cloned().collect(),
             platforms: plan.platforms.clone(),
@@ -552,12 +590,14 @@ impl Lander {
             if let Some(search) = &old.search {
                 if search.current(self.hub.as_ref()).await? {
                     next.search = Some(search.clone());
-                    train.isolating = Some(format!(
-                        "isolating {}: testing the first {} of {} members",
-                        search.failure,
-                        old.width(),
-                        old.members.len()
-                    ));
+                    if !later {
+                        train.isolating = Some(format!(
+                            "isolating {}: testing the first {} of {} members",
+                            search.failure,
+                            old.width(),
+                            old.members.len()
+                        ));
+                    }
                 } else {
                     next.restart();
                 }
@@ -568,6 +608,9 @@ impl Lander {
             next.restart();
         }
         if let Some(old) = active.as_ref().filter(|old| gate.as_ref() != Some(*old)) {
+            train.isolating = None;
+            train.refused = None;
+            train.alarm = None;
             if train.live {
                 self.check_train_enabled(&lane.repo)?;
             }
@@ -594,9 +637,12 @@ impl Lander {
             {
                 train.draining = Some(old.tip().merge.clone());
                 plans.clear();
-            } else if !train.plan_only {
-                // From here on nothing says what the old gate cost.
-                answers = self.mended(s, r, &lane.repo, old).await?;
+            } else {
+                train.draining = None;
+                if !train.plan_only {
+                    // From here on nothing says what the old gate cost.
+                    answers = self.mended(s, r, &lane.repo, old).await?;
+                }
             }
         }
         if let Some(gate) = &gate {
@@ -618,15 +664,14 @@ impl Lander {
                 "main moved during train formation"
             );
         }
-        // A drop, replacement or lease change while judging invalidates
-        // the whole snapshot. Never publish a partial order.
+        // New asks may follow the snapshot. Every original ask must still
+        // occupy its original queue position, regardless of admission order.
         let mut slot = r.slot.lock().await;
         let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
         journal.refresh().await?;
         let queue = journal.queue().asks();
         ensure!(
             journal.lease_token() == lease
-                && queue.len() == asks.len()
                 && asks.iter().all(|(a, (i, _))| queue.get(i - 1) == Some(a))
                 && journal.train() == order
                 && journal.train_gate() == active.as_ref()
@@ -656,7 +701,17 @@ impl Lander {
         if train.live {
             self.check_train_enabled(&lane.repo)?;
         }
-        train.again = active.is_some() && gate.is_none() && train.draining.is_none();
+        train.again = train.draining.is_none()
+            && ((active.is_some() && gate.is_none()) || (later && gate != active));
+        if pinned_first {
+            // Keep the admission order of the deferred asks for the next train.
+            ready.extend(
+                order
+                    .iter()
+                    .filter(|member| deferred.contains(member.request.as_str()))
+                    .cloned(),
+            );
+        }
         let saved = if train.draining.is_some() {
             active
         } else {
@@ -667,7 +722,9 @@ impl Lander {
         let jobs = journal.train_jobs().clone();
         let spent = journal.train_spent();
         drop(slot);
-        if let Some(gate) = gate.filter(|_| !plans.is_empty()) {
+        // Verdicts received since the first decision wake a new round.
+        // This pass only updates admissions and statuses.
+        if let Some(gate) = gate.filter(|_| !later && !plans.is_empty()) {
             let remote = lane.remotes.as_ref().context("no Git remotes")?;
             let index = gate.width() - 1;
             let view = &candidates[index].view;

@@ -53,7 +53,11 @@ async fn reply_of(
     anyhow::bail!("no answer")
 }
 
-async fn answered(fleet: &Fleet, running: &mut Running, at: u64) -> Result<(Reply, usize)> {
+pub(super) async fn answered(
+    fleet: &Fleet,
+    running: &mut Running,
+    at: u64,
+) -> Result<(Reply, usize)> {
     let ask = renewal(fleet, at);
     tokio::pin!(ask);
     reply_of(fleet, running, ask).await

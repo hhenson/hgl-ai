@@ -1,0 +1,26 @@
+{
+  "env": {"id": "built-release-test-plan-left-for-train", "kind": "evt.builder.built", "v": 2, "time": "20261229T120330Z", "sender": "builder", "about": {"repo": "demo", "head": "9b3e5d7f1a2c4e6082b4d6f8a0c2e4f6183a5c7e"}},
+  "body": {
+    "v": 1,
+    "id": "20261229-120300-6210ef",
+    "repo": "demo",
+    "host": "build-b",
+    "platform": "macos",
+    "executor": "local",
+    "status": "pass",
+    "started_at": "20261229T120300Z",
+    "log_dir": "",
+    "head": "9b3e5d7f1a2c4e6082b4d6f8a0c2e4f6183a5c7e",
+    "base_sha": "9b3e5d7f1a2c4e6082b4d6f8a0c2e4f6183a5c7e",
+    "arch": "aarch64",
+    "recipe_rev": 7,
+    "purpose": "release",
+    "unit": "other",
+    "steps": [],
+    "test": {"release": true},
+    "version": "9b3e5d7f1a2c4e6082b4d6f8a0c2e4f6183a5c7e",
+    "test_plan": [
+      {"name": "slow", "trigger_skip": "trigger-mismatch", "left_for": "train"}
+    ]
+  }
+}

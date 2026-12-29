@@ -167,13 +167,28 @@ async fn the_saved_picture_stays_through_a_late_link() {
 
     // Saved between them: it is saved again with the link.
     let (_, c, hub) = counted();
+    let (_, whole) = context();
     let p = Projector::saving_every(4);
     for seq in 1..=3 {
-        apply(&p, &c, filler(100 + seq), seq).await;
+        let event = filler(100 + seq);
+        apply(&p, &c, event.clone(), seq).await;
+        apply(&Projector::default(), &whole, event, seq).await;
     }
     apply(&p, &c, review(), 4).await;
+    apply(&Projector::default(), &whole, review(), 4).await;
     assert_eq!(get(&c, "picture.head").await["through"], 4);
-    apply(&p, &c, opening(), 5).await;
+    drop(p);
+    entries(&hub);
+    apply(&Projector::saving_every(4), &c, opening(), 5).await;
+    let read = entries(&hub);
+    assert_eq!(read.iter().filter(|&&at| at == 4).count(), 1, "{read:?}");
+    assert!(read.iter().all(|&at| at >= 4), "{read:?}");
+    apply(&Projector::default(), &whole, opening(), 5).await;
+    assert_eq!(picture(&c).await, picture(&whole).await);
+    let thread = get(&c, "thread.demo.17").await;
+    let reviews = thread["reviews"].as_array().unwrap();
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0]["id"], 45);
     assert_eq!(get(&c, "picture.head").await["through"], 5);
     entries(&hub);
     let next = forge_pr_at("read", &head());

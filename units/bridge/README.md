@@ -7,8 +7,9 @@ Slices 1 and 2 (#2489) of #2407. Source is v2 at `9176d7662c1a0b140d9fd489eb2748
 `hgl-ai-bridge [serve]` serves this host's seats (`src/program.rs`).
 `hgl-ai bridge override`, `bridge end` and `bridge status` are the operator's commands
 ([ways out](#ways-out)). The program reads the host file, `HGL_AI_HOST_FILE` or the kit's default,
-and of it `[bridge]`, which install writes (#2412), `[tree] work_root`, `[load]` and, on
-the hub's host, `[hub_store]` (see the load of the machine):
+and of it `[bridge]`, which install writes (#2412), `[tree] work_root`, `[load]`, on
+the hub's host `[hub_store]` (see the load of the machine), and for the check
+`repositories` the `clone_url` of `[roles]` and `[tree]` and `[roles] record_repos`:
 
 - `host`, `roles` and `data_dir`, as below;
 - `[bridge.hub]`: `url`, and `credential`, the path of the key file of
@@ -51,10 +52,19 @@ the hub cannot be reached (exit 10).
 
 `hgl-ai-bridge health` checks what a start needs without the hub: `settings`,
 `credential`, `contracts` and `programs`. A running bridge answers
-`req.bridge.health` with `seats`, `settings`, `programs`, `load`, `host`, `notes` (the
-notes that are kept back), `seat-documents` (the seats that their documents hold),
+`req.bridge.health` with `seats`, `settings`, `programs`, `load`, `host`, `repositories`
+(below), `notes` (the notes that are kept back), `seat-documents` (the seats that their documents hold),
 one check for each login and, after a start that wrote the drain record again, `drains`. A missing `roles`
 fails; a missing adaptor is a warning, since only its runtime is out.
+
+`repositories` (`src/repositories.rs`, hgl-ai#6418) warns, here and so in `doctor`, where the
+host file has a `clone_url` in neither `[roles]` nor `[tree]`. It also names each repository
+whose `main` the seats' Git login cannot read, with the seats that need it: those of the
+context layers in the live rules and those of `[roles] record_repos`. It runs
+`git ls-remote` as the bridge's own user, under whom `roles` reads them during a turn, every
+`repositories_every_s`, once the rules name others, and at the next beat after the host file
+does. A forge that is away or has no such repository is reported alike. The check shows no
+address and nothing that Git said.
 
 `tests/integration.rs` runs the built program on a live hub with the contracts'
 rights, with scripts for `roles` and the seat adaptor. `pack.sh` packs the
@@ -315,7 +325,8 @@ its last write), `usage_every_s` (900),
 most `load_history_every_s`), `load_history_every_s` (600), `load_history_s` (86400, at
 most 288 times `load_history_every_s`), `host_every_s` (600), `hub_store_wait_s` (5, in
 force at most `load_every_s`), `hub_store_answer_bytes` (1048576), `volume_wait_s`
-(5, in force at most `load_every_s`), `helper_report_s` (3600), `tree_limit_s` (600), `override_wait_s` (300) and
+(5, in force at most `load_every_s`), `helper_report_s` (3600), `repositories_every_s` (600),
+`repositories_wait_s` (30), `tree_limit_s` (600), `override_wait_s` (300) and
 `wait_receipts` (32, at most 64). The file is
 read again at each beat of 30 s, so a change
 needs no restart. A file that does not parse, or a value that is not valid,

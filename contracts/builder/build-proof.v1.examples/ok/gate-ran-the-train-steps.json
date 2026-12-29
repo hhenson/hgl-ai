@@ -1,0 +1,11 @@
+{
+  "purpose": "gate",
+  "steps": [
+    {"name": "compile", "status": "pass"},
+    {"name": "slow", "status": "pass"}
+  ],
+  "test_plan": [
+    {"name": "test"},
+    {"name": "slow"}
+  ]
+}

@@ -1,0 +1,35 @@
+{
+  "flow": [
+    {
+      "id": "today",
+      "steps": {
+        "ready": {
+          "needs": [
+            "tested-alone"
+          ]
+        },
+        "join": {
+          "needs": [
+            "pull-request",
+            "reviewed",
+            "signed",
+            "no-finding",
+            "merges",
+            "no-hold"
+          ]
+        },
+        "land": {
+          "needs": [
+            "pull-request",
+            "reviewed",
+            "signed",
+            "no-finding",
+            "merges",
+            "no-hold",
+            "tested"
+          ]
+        }
+      }
+    }
+  ]
+}

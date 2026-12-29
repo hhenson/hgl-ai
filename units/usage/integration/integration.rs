@@ -458,6 +458,8 @@ async fn live_model_and_host_records_over_a_restart() {
     let host_key = "doc.usage.host.host-a";
     let mut model_writes = usage.doc_watch(model_key).await.unwrap();
     let mut host_writes = usage.doc_watch(host_key).await.unwrap();
+    // Watched from before the first start, so its creation is not missed.
+    let mut history = usage.doc_watch("doc.usage.record-history").await.unwrap();
 
     let head = "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f";
     let merge = "4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f";
@@ -503,6 +505,12 @@ async fn live_model_and_host_records_over_a_restart() {
     landed["merge"]["resulting_main"] = json!(merge);
 
     let daemon = restart.serve();
+    // The start's recovery counts these events too, and writes the documents before the
+    // service listens for SIGTERM. Its marker, written last, says that it is over. What is
+    // published after it is counted by the running service alone, which listens by then
+    // (hgl-ai#6437).
+    let marker = history.next().await.unwrap().unwrap();
+    assert!(marker.value["through"].is_u64(), "{:?}", marker.value);
     bridge
         .publish(Draft::new("evt.bridge.seat", bound).v(1).id("live-b1"))
         .await
