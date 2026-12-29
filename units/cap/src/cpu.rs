@@ -14,13 +14,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use crate::settings::author_cpu_weight;
+use crate::settings::{CapSettings, author_cpu_weight, author_weight_recheck};
 use crate::{POOLED_ENV, PREFIX, SYSTEMCTL_WAIT, container};
 
 /// Holds the slices of all author runs of a login.
 const AUTHOR_SLICE: &str = "app-hgl_ai_author.slice";
-/// Time between two looks of a running cap at the setting.
-const RECHECK: Duration = Duration::from_secs(30);
 
 /// Whether this cap runs for an author: in no other slice, and for neither the builder nor
 /// the tester, which name each command that they start.
@@ -44,6 +42,7 @@ pub(crate) struct AuthorSlice {
     given: Option<u32>,
     /// When to look again, counted from the start of the command.
     next: Duration,
+    interval: Duration,
     /// The `systemctl` of the last look, which nothing waits for, and its weight.
     helper: Option<(Child, u32)>,
 }
@@ -71,11 +70,14 @@ impl AuthorSlice {
     }
 
     fn new(name: &str, file: Option<PathBuf>) -> Self {
+        let interval = author_weight_recheck(file.as_deref())
+            .unwrap_or_else(|| CapSettings::default().author_weight_recheck);
         Self {
             name: name.to_owned(),
             file,
             given: None,
-            next: RECHECK,
+            next: interval,
+            interval,
             helper: None,
         }
     }
@@ -107,9 +109,12 @@ impl AuthorSlice {
         }
     }
 
-    /// Take the status of a helper that has ended. The supervisor reaps orphans too: where it
-    /// was first, nothing shows that the helper worked.
-    fn settle(&mut self) {
+    pub(crate) fn helper_pid(&self) -> Option<u32> {
+        self.helper.as_ref().map(|(child, _)| child.id())
+    }
+
+    /// Only this owner collects the status, even when the subreaper sees the exit first.
+    pub(crate) fn settle(&mut self) {
         let Some((helper, weight)) = &mut self.helper else {
             return;
         };
@@ -128,11 +133,19 @@ impl AuthorSlice {
         if elapsed < self.next {
             return None;
         }
-        self.next = elapsed + RECHECK;
-        if let Some((mut late, _)) = self.helper.take() {
-            // It runs, or `settle` had taken it: its number is still its own.
+        if let Some((late, _)) = &mut self.helper {
+            // Keep ownership until reaped. Retry on the next supervisor pass without
+            // holding up the command's limits or starting a competing update.
             let _ = late.kill();
+            self.settle();
+            if self.helper.is_some() {
+                return None;
+            }
         }
+        if let Some(interval) = author_weight_recheck(self.file.as_deref()) {
+            self.interval = interval;
+        }
+        self.next = elapsed.saturating_add(self.interval);
         let weight = author_cpu_weight(self.file.as_deref()).ok()?;
         if shared().or(self.given) == Some(weight) {
             return None;
@@ -140,6 +153,15 @@ impl AuthorSlice {
         // Until the helper is known to have worked, the slice may have either.
         self.given = None;
         Some(weight)
+    }
+}
+
+impl Drop for AuthorSlice {
+    fn drop(&mut self) {
+        if let Some((mut child, _)) = self.helper.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -227,6 +249,32 @@ mod tests {
         assert_eq!(at(151, None), Some(60));
         slice.given = Some(60);
         assert_eq!(slice.due(Duration::from_secs(181), || None), None);
+    }
+
+    #[test]
+    fn the_host_selects_a_positive_weight_recheck_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let set = |interval: &str| {
+            let text =
+                format!("[cap]\nauthor_cpu_weight = 60\nauthor_weight_recheck = \"{interval}\"\n");
+            std::fs::write(&file, text).unwrap();
+            crate::settings::inspect(&file)
+        };
+        use crate::settings::SettingsLoad;
+        assert!(
+            matches!(set("10s"), SettingsLoad::Loaded(s) if s.author_weight_recheck == Duration::from_secs(10))
+        );
+        let mut slice = AuthorSlice::new("app-x.slice", Some(file.clone()));
+        let mut at = |s| slice.due(Duration::from_secs(s), || Some(40));
+        assert_eq!(
+            [9, 10, 19, 20].map(&mut at),
+            [None, Some(60), None, Some(60)]
+        );
+        assert!(matches!(set("0s"), SettingsLoad::Invalid(_)));
+        assert_eq!(at(30), Some(60));
+        assert!(matches!(set("5s"), SettingsLoad::Loaded(_)));
+        assert_eq!([39, 40, 45].map(at), [None, Some(60), Some(60)]);
     }
 
     #[test]
