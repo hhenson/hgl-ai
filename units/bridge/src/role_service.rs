@@ -180,6 +180,9 @@ pub(super) async fn finish_result(job: &Job, handler: &Handler, result: Value) -
             failed.model_ran = out.model_ran;
             // The round end and the session stand, whatever became of the message.
             failed.result = std::mem::take(&mut out.result);
+            if let Some(summary) = out.diagnostics.remove("summary") {
+                failed.diagnostics.insert("summary".into(), summary);
+            }
             // A close whose notes did not all go runs again; the task is
             // not over meanwhile.
             if closing.is_some() {

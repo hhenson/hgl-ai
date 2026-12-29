@@ -1101,6 +1101,9 @@ pub(super) async fn finish(
     }
     let key = handoff_doc(seat::name_of(&doc.name));
     let now = bus.hub.clock().now();
+    let turn = finishing_turn(&doc.value);
+    let end_id = turn["end_id"].clone();
+    let parts = store_last_message(bus, &doc.value["seat"], turn, out).await;
     loop {
         let handoff = match out.result.get("handoff") {
             Some(record) => match write_handoff(bus, &mut doc, id, record).await? {
@@ -1122,7 +1125,16 @@ pub(super) async fn finish(
                     stale.store(true, std::sync::atomic::Ordering::Relaxed);
                     return Ok(None);
                 }
-                Ok(Some(ended(value, out, handoff, waits, now)?))
+                let mut next = ended(value, out, handoff, waits, now)?;
+                if let Some(parts) = parts
+                    && finishing_turn(value)["end_id"] == end_id
+                {
+                    let ends = next["turns"].as_array_mut().context("invalid turns")?;
+                    let end = ends.last_mut().context("missing decided end")?;
+                    ensure!(end["id"] == end_id, "wrong decided end");
+                    end["body"]["last_message_parts"] = json!(parts);
+                }
+                Ok(Some(next))
             })
             .await?;
         if decided {
@@ -1138,6 +1150,46 @@ pub(super) async fn finish(
     }
     publish_ends(bus, &mut doc).await?;
     Ok(true)
+}
+
+fn finishing_turn(value: &Value) -> &Value {
+    let turn = &value["turn"];
+    turn.get("first").unwrap_or(turn)
+}
+
+fn matching_worker_record(turn: &Value, out: &TurnOut) -> bool {
+    let record = &out.result["record"];
+    let seat = &turn["start"]["seat"];
+    seat["kind"] == "worker" && record["seat"] == *seat && record["id"] == turn["id"]
+}
+
+/// Store the redacted text before the seat write that decides its end. A
+/// partial write leaves unreferenced parts, which an identical retry can use.
+async fn store_last_message(bus: &Bus, seat: &Value, turn: &Value, out: &TurnOut) -> Option<usize> {
+    if !out.model_ran || *seat != turn["start"]["seat"] || !matching_worker_record(turn, out) {
+        return None;
+    }
+    let end = turn["end_id"].as_str().filter(|id| kit::hub::is_id(id))?;
+    let mut text = out.result["last_message"]
+        .as_str()
+        .filter(|s| !s.is_empty())?;
+    let mut part = 0;
+    while !text.is_empty() {
+        let split = text.floor_char_boundary(65_536);
+        let (chunk, rest) = text.split_at(split);
+        let key = format!("doc.bridge.turn-message.{end}.{part}");
+        let value = json!({"end":end,"turn":turn["id"],"part":part,"text":chunk});
+        if bus.check("doc.bridge.turn-message.v1", &value).is_err()
+            || (bus.hub.doc_create(&key, value.clone()).await.is_err()
+                && !matches!(bus.hub.doc_get(&key).await, Ok(Some(live)) if live.value == value))
+        {
+            tracing::warn!(end, part, "could not store worker closing message part");
+            return None;
+        }
+        text = rest;
+        part += 1;
+    }
+    Some(part)
 }
 
 /// A record that no end names. Deleting purges the record's history, so only
@@ -1239,6 +1291,12 @@ pub(super) async fn write_handoff(
 /// what the start says: the binding, the head and whether it may write.
 fn end_body(turn: &Value, out: &TurnOut, now: Time) -> Result<Value> {
     let mut body = out.end_event(turn, now)?;
+    if matching_worker_record(turn, out)
+        && body["summary"].is_string()
+        && let Some(truncated) = out.result["record"]["summary_truncated"].as_bool()
+    {
+        body["summary_truncated"] = json!(truncated);
+    }
     // A turn that prepared nothing did nothing, and leaves no debt.
     if !accepted(turn) {
         return Ok(body);
@@ -2282,6 +2340,63 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn worker_message_parts_resume_after_an_interrupted_write() {
+        let (bus, _) = bus();
+        let seat = json!(seat::parts("worker.impl.demo.12").unwrap());
+        let mut turn = turn();
+        turn["id"] = json!(T1);
+        turn["start"]["id"] = json!(T1);
+        turn["start"]["seat"] = seat.clone();
+        let prefix = "a".repeat(65_535);
+        let text = format!("{prefix}é\nsecond line\n");
+        let mut result = out(json!({
+            "record":{"id":T1,"seat":seat,"summary_truncated":true},
+            "last_message":text
+        }));
+        result.diagnostics.insert("summary".into(), json!("preview"));
+        let first = json!({"end":"t2-end","turn":T1,"part":0,"text":prefix});
+        let key = "doc.bridge.turn-message.t2-end.0";
+        let revision = bus.hub.doc_create(key, first.clone()).await.unwrap();
+
+        for _ in 0..2 {
+            assert_eq!(
+                store_last_message(&bus, &seat, &turn, &result).await,
+                Some(2)
+            );
+        }
+        let stored = bus.hub.doc_get(key).await.unwrap().unwrap();
+        assert_eq!(stored.revision, revision);
+        assert_eq!(stored.value, first);
+        let last = bus
+            .hub
+            .doc_get("doc.bridge.turn-message.t2-end.1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            last.value,
+            json!({"end":"t2-end","turn":T1,"part":1,"text":"é\nsecond line\n"})
+        );
+
+        result.result["last_message"] = json!(format!("{prefix}é\nchanged"));
+        assert_eq!(store_last_message(&bus, &seat, &turn, &result).await, None);
+        let body = end_body(&turn, &result, now()).unwrap();
+        assert_eq!(body["summary"], "preview");
+        assert_eq!(body["summary_truncated"], true);
+        assert!(body.get("last_message_parts").is_none());
+
+        result.result["record"]
+            .as_object_mut()
+            .unwrap()
+            .remove("summary_truncated");
+        result.result.as_object_mut().unwrap().remove("last_message");
+        assert_eq!(store_last_message(&bus, &seat, &turn, &result).await, None);
+        let legacy = end_body(&turn, &result, now()).unwrap();
+        assert_eq!(legacy["summary"], "preview");
+        assert!(legacy.get("summary_truncated").is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_thread_is_read_under_its_key_token_and_whole_or_not_at_all() {
         let (bus, state) = bus();
         let task = json!({"repo":"hgl.ai","issue":7});
@@ -2598,7 +2713,10 @@ mod tests {
         };
         assert_eq!(job.turn["about"], json!(expected));
 
-        let mut clean = out(json!({}));
+        let mut clean = out(json!({
+            "record":{"id":job.id,"seat":seat},
+            "last_message":"Review complete.\n"
+        }));
         clean.outcome = "clean".into();
         let end_body = end_body(&job.turn, &clean, bus.hub.clock().now()).unwrap();
         let end = row(&job.turn, end_body, true);
@@ -2606,20 +2724,31 @@ mod tests {
         assert_eq!(end["began"]["about"], json!(expected));
 
         let mut stored = value.clone();
-        stored["turns"] = json!([end]);
+        stored["turn"] = job.turn.clone();
         let rev = bus.hub.doc_create(&key, stored.clone()).await.unwrap();
-        let mut doc = Record {
+        let doc = Arc::new(tokio::sync::Mutex::new(Record {
             name: key,
             revision: Some(rev),
             value: stored,
             writing: None,
-        };
-        publish_ends(&bus, &mut doc).await.unwrap();
+        }));
+        assert!(finish(&bus, &doc, &job.id, &clean, false).await.unwrap());
         let started = bus.hub.fetch(&job.id).await.unwrap().unwrap();
         assert_eq!(started.env.about.as_ref(), Some(&expected));
         let end_id = job.turn["end_id"].as_str().unwrap();
         let ended = bus.hub.fetch(end_id).await.unwrap().unwrap();
         assert_eq!(ended.env.about.as_ref(), Some(&expected));
+        assert_eq!(ended.body["last_message_parts"], 1);
+        let part = bus
+            .hub
+            .doc_get(&format!("doc.bridge.turn-message.{end_id}.0"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            part.value,
+            json!({"end":end_id,"turn":job.id,"part":0,"text":"Review complete.\n"})
+        );
 
         // Idempotent replay accepts the same about and refuses a different PR.
         completion::publish_start(&bus, &job.turn).await.unwrap();
@@ -2628,7 +2757,7 @@ mod tests {
         assert!(completion::publish_start(&bus, &other).await.is_err());
 
         // Malformed stored about fails readable() before publication.
-        let mut bad = doc.value.clone();
+        let mut bad = doc.lock().await.value.clone();
         bad["turns"][0]["published"] = json!(false);
         bad["turns"][0]["about"] = json!({"pr":0});
         assert!(!readable(&bus, &bad));
