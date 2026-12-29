@@ -603,6 +603,7 @@ pub struct Worker {
     /// What the last look at the ages of the claims found.
     claims_seen: Arc<tokio::sync::watch::Sender<Option<hgl_ai_kit::Check>>>,
     retry_landing: Arc<tokio::sync::Notify>,
+    end_scan: Arc<tokio::sync::Mutex<Option<landing::EndScan>>>,
     /// A build has met a fault of main to tell.
     faults: Arc<tokio::sync::Notify>,
     cleanup: Arc<tokio::sync::Mutex<()>>,
@@ -677,6 +678,7 @@ impl Worker {
             unsubmitted: Default::default(),
             claims_seen: Default::default(),
             retry_landing: Default::default(),
+            end_scan: Default::default(),
             faults: Default::default(),
             cleanup: Default::default(),
             checkouts: Default::default(),
@@ -3170,14 +3172,11 @@ impl Worker {
                     self.retry_landing.notify_one();
                 }
             }
-        } else if m.env.kind == "evt.coordinator.decision"
-            && b["state"] == "applied"
-            && matches!(b["action"].as_str(), Some("landed" | "closed"))
-        {
+        } else if landing::is_end_decision(m) {
             let task = m.env.about.as_ref().context("no task")?;
             let repo = task.repo.as_deref().context("missing repo")?;
             let issue = task.issue.context("no issue")?;
-            let end = self.end_part(h.as_ref(), m, repo, issue).await?;
+            let (end, _) = self.end_part(h.as_ref(), m, repo, issue).await?;
             self.record_landing(h.as_ref(), repo, issue, end).await?;
         }
         Ok(())
