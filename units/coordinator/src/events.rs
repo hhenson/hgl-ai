@@ -298,6 +298,14 @@ fn turn(b: &Value, v: u32) -> Result<()> {
             "invalid idle"
         );
     }
+    if let Some(refused) = b.get("ready_refused") {
+        ensure!(
+            b["phase"] == "failed"
+                && b["outcome"] == "failed"
+                && crate::schema::accepts_at(&schema, "#/properties/ready_refused", refused),
+            "invalid refused Ready"
+        );
+    }
     if b["phase"] == "round-end-done" {
         ensure!(
             b["forge_has"] == true
