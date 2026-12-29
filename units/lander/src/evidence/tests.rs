@@ -905,6 +905,38 @@ fn only_a_receipt_that_the_rule_lets_count_answers_a_finding() {
     }
 }
 
+#[test]
+fn a_finding_on_the_current_head_needs_an_exact_answer() {
+    let mut finding = sol_or_astra(41, false, "test-first");
+    finding.body["verdict"] = json!("findings");
+    finding.body["findings"] = json!([{"rule":"PC-10"}]);
+    let mut facts = check(
+        &[writer(), finding, sol_or_astra(53, false, "test-first")],
+        false,
+    );
+    let doc = policy(
+        1,
+        r#"
+        [[rule]]
+        id = "r"
+        [[rule.path]]
+        id = "p"
+        [[rule.path.stage]]
+        id = "s"
+        proof = ["bridge"]
+        main = "current"
+        carry = ["merge", "delta"]
+    "#,
+    );
+    for carry in [Carry::Merge, Carry::Delta, Carry::Exact] {
+        facts.receipts[1].carry = carry;
+        let judged = judge(Ok(&doc), &facts.change, &facts.receipts);
+        assert!(judged.holds(), "{judged}");
+        let open = facts.unanswered_finding(Ok(&doc), Some(&judged));
+        assert_eq!(open.map(|o| o.at), (carry != Carry::Exact).then_some(41));
+    }
+}
+
 /// #3526: the rule's whole selector says which later clean receipt answers a finding,
 /// though an earlier one fills the only stage.
 #[test]

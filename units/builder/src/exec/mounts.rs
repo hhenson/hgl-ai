@@ -19,6 +19,17 @@ struct Bind {
 #[derive(Clone)]
 pub(crate) struct Mounts(Vec<Bind>);
 
+enum SetupError {
+    Unshare(io::Error),
+    Mount(io::Error),
+}
+
+impl From<io::Error> for SetupError {
+    fn from(error: io::Error) -> Self {
+        Self::Mount(error)
+    }
+}
+
 impl Mounts {
     pub fn for_job(ws: &Workspace, exec: &dyn Executor) -> io::Result<Self> {
         let sdks = exec
@@ -112,16 +123,23 @@ impl Mounts {
             return Ok(());
         }
         let cwd = command.get_current_dir().unwrap_or(Path::new("/"));
-        let setup = self.setup(&cwd.to_string_lossy())?;
+        let mut setup = self.setup(&cwd.to_string_lossy())?;
         // SAFETY: `setup` keeps to what a child may do before exec.
         unsafe {
-            command.pre_exec(setup);
+            command.pre_exec(move || {
+                setup().map_err(|error| match error {
+                    SetupError::Unshare(e) | SetupError::Mount(e) => e,
+                })
+            });
         }
         Ok(())
     }
 
     /// Makes the mounts in a forked child.
-    fn setup(&self, cwd: &str) -> io::Result<impl FnMut() -> io::Result<()> + Send + Sync + use<>> {
+    fn setup(
+        &self,
+        cwd: &str,
+    ) -> io::Result<impl FnMut() -> Result<(), SetupError> + Send + Sync + use<>> {
         let cwd = CString::new(self.translate(cwd))?;
         let mounts = self.clone();
         // SAFETY: no preconditions. Preserve numeric IDs. A non-root exec
@@ -135,7 +153,8 @@ impl Mounts {
         // SAFETY: prepare all storage before fork. Only raw syscalls and
         // errno handling in the child, no allocation, locks or shell.
         Ok(move || unsafe {
-            check(libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS))?;
+            check(libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS))
+                .map_err(SetupError::Unshare)?;
             mapping(c"/proc/self/uid_map", users.as_bytes())?;
             mapping(c"/proc/self/setgroups", b"deny")?;
             mapping(c"/proc/self/gid_map", groups.as_bytes())?;
@@ -165,7 +184,8 @@ impl Mounts {
                 ))?;
             }
             check(libc::chdir(cwd.as_ptr()))?;
-            check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
+            check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))?;
+            Ok(())
         })
     }
 }
@@ -201,19 +221,27 @@ fn trial() -> io::Result<Option<i32>> {
     let mut mounts = Mounts(Vec::new());
     mounts.add("/usr", "trial")?;
     let mut setup = mounts.setup("/")?;
-    let mut command = Command::new("/");
-    // SAFETY: `setup` keeps to what a child may do before exec, and `_exit` is
-    // async-signal-safe.
-    unsafe {
-        command.pre_exec(move || {
-            libc::_exit(match setup() {
-                Ok(()) => 0,
-                Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EACCES)) => REFUSED,
-                Err(_) => 1,
-            })
-        });
+    // SAFETY: setup prepares all storage before fork. The child uses only
+    // raw syscalls and errno handling, then maps the result to an exit code.
+    unsafe { super::launch::trial_mounts(move || trial_status(setup())) }
+}
+
+fn trial_status(result: Result<(), SetupError>) -> i32 {
+    match result {
+        Ok(()) => 0,
+        // A zero namespace limit or a kernel without user namespaces.
+        Err(SetupError::Unshare(e))
+            if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EINVAL)) =>
+        {
+            REFUSED
+        }
+        Err(SetupError::Unshare(e) | SetupError::Mount(e))
+            if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EACCES)) =>
+        {
+            REFUSED
+        }
+        Err(_) => 1,
     }
-    Ok(command.status()?.code())
 }
 
 fn verdict(exit: Option<i32>) -> io::Result<bool> {
@@ -327,6 +355,17 @@ mod tests {
         mounts.add("/sdk", "HGL_SDK_MAIN").unwrap();
         mounts.add("/sdk/deps", "HGL_SDK_DEPS").unwrap();
         mounts
+    }
+
+    #[test]
+    fn unavailable_namespaces_refuse_private_mounts() {
+        for errno in [libc::ENOSPC, libc::EINVAL] {
+            let error = || io::Error::from_raw_os_error(errno);
+            let status = trial_status(Err(SetupError::Unshare(error())));
+            assert!(!verdict(Some(status)).unwrap());
+            let status = trial_status(Err(SetupError::Mount(error())));
+            assert!(verdict(Some(status)).is_err());
+        }
     }
 
     #[test]
