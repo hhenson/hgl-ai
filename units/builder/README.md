@@ -770,15 +770,15 @@ tree. Include the producer scripts and any generated sources there. The
 producer has private scratch and a fresh `HGL_AI_BUILD_DIR`. Write the
 directory named by `output` beneath it. Links and special files are refused.
 The producer reads the same SDK directories as a build step, including
-verified HGraph tags and their dependencies. The builder sets
+verified SDK installations and their dependencies. The builder sets
 `HGL_SDK_<NAME>` before expanding recipe variables. The producer has no
 access to earlier build outputs or the resource store.
 
 The input key covers the resource declaration, repository and recipe
 directory, selected file names, contents and executable bits, recipe
 environment, host, platform, architecture, toolchain, SDK prefixes,
-read grants and verified HGraph tag commits. Builds with the
-same key wait for one producer. The builder checks the SHA-256 of every
+read grants and the verified commit for each installed SDK tag. Builds
+with the same key wait for one producer. The builder checks the SHA-256 of every
 copy. The private store under `resource-store` keeps up to
 `step_artifacts_mib` of tar data in all, dropping the least recently used
 idle entries first. Zero removes the limit. Each build publishes its own
