@@ -1480,7 +1480,9 @@ impl Worker {
         // Callers hold cleanup. Even the first read can fail, so use the key to identify
         // the checkout. Keep it out of the queue until no automatic removal is owed.
         let result = self.try_remove(h, name).await;
-        let task = name.strip_prefix(&prefix(h)).and_then(|s| s.rsplit_once('.'));
+        let task = name
+            .strip_prefix(&prefix(h))
+            .and_then(|s| s.rsplit_once('.'));
         if let Some((repo, number)) = task
             && let Ok(issue) = number.parse()
         {

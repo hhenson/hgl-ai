@@ -248,7 +248,12 @@ async fn a_decision_after_the_next_opening_ends_only_what_was_before_the_landing
         let over = site.worker.task_over(site.h.as_ref(), &second).await;
         assert!(!over.unwrap());
         second["asked"]["request"]["body"]["life"] = 19.into();
-        assert!(site.worker.task_over(site.h.as_ref(), &second).await.unwrap());
+        assert!(
+            site.worker
+                .task_over(site.h.as_ref(), &second)
+                .await
+                .unwrap()
+        );
     }
 }
 
