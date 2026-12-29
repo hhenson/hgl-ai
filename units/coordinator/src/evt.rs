@@ -50,6 +50,11 @@ impl Origin {
         }
     }
 
+    /// Stream creation time, never the acceptance time of a message.
+    pub fn created(self) -> Option<Time> {
+        self.created
+    }
+
     /// Each origin in this record whose EVT is known.
     pub fn all_in(record: &Value) -> Vec<Self> {
         match record {
@@ -139,6 +144,12 @@ impl Origin {
     /// Whether its EVT was there at this time.
     pub fn since(&self, at: Time) -> bool {
         self.created.is_some_and(|created| at >= created)
+    }
+
+    /// A reply cannot predate the trigger. Older deliveries may only
+    /// establish the lower bound given by the creation of the stream.
+    pub fn can_answer_at(&self, at: Time) -> bool {
+        self.since(at) && self.taken.is_none_or(|taken| at >= taken)
     }
 
     /// Whether its EVT is known to be made after this time.
