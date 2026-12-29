@@ -80,7 +80,7 @@ async fn jetstream_gives_a_file_in_pieces_without_a_document() {
         testing::layout::{LaidOut, Layout},
     };
     const SIZE: usize = 64 << 20;
-    const PIECE: usize = 512 << 10;
+    const PIECE: usize = 756 << 10;
     let layout = Layout::built().unwrap();
     let live = LaidOut::start(&layout, &["builder.host-a", "tester.host-b"]).await;
     let clock = Arc::new(hgl_ai_kit::UtcClock);
@@ -118,8 +118,11 @@ async fn jetstream_gives_a_file_in_pieces_without_a_document() {
                 let Answer::Reply(m) = tester.request(draft, until).await.unwrap() else {
                     panic!("no reply for {from}")
                 };
+                assert!(m.encode().len() <= 1 << 20);
                 let value = Reply::of(&m.body).unwrap().1.value.unwrap();
-                STANDARD.decode(value["data"].as_str().unwrap()).unwrap()
+                let piece = STANDARD.decode(value["data"].as_str().unwrap()).unwrap();
+                assert_eq!(piece.len(), PIECE.min(SIZE - from));
+                piece
             }
         });
         let got: Vec<Vec<u8>> = pieces.buffered(at_once).collect().await;

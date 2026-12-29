@@ -77,6 +77,11 @@ pub struct Tuning {
     /// How long a seat waits for the report of a debugger or a test writer that
     /// it asked for. Then it is told that none came, and goes on.
     pub helper_report_s: u32,
+    /// The forge is asked this often whether the seats' Git login reads the repositories
+    /// of the context layers and the records, and sooner where these change.
+    pub repositories_every_s: u32,
+    /// How long it may take to answer for one of them.
+    pub repositories_wait_s: u32,
     /// How long `hgl-ai tree` may take for an override of the operator's.
     pub tree_limit_s: u32,
     /// How long `hgl-ai bridge override` waits for the answer. The command reads it
@@ -116,6 +121,8 @@ impl Default for Tuning {
             hub_store_answer_bytes: 1 << 20,
             volume_wait_s: 5,
             helper_report_s: HOUR_S,
+            repositories_every_s: 600,
+            repositories_wait_s: 30,
             tree_limit_s: 600,
             override_wait_s: 300,
             wait_receipts: 32,
@@ -124,7 +131,7 @@ impl Default for Tuning {
 }
 
 impl Tuning {
-    fn rows(&self) -> [(&'static str, u32); 23] {
+    fn rows(&self) -> [(&'static str, u32); 25] {
         [
             ("close_again_s", self.close_again_s),
             ("debt_retry_s", self.debt_retry_s),
@@ -146,6 +153,8 @@ impl Tuning {
             ("hub_store_answer_bytes", self.hub_store_answer_bytes),
             ("volume_wait_s", self.volume_wait_s),
             ("helper_report_s", self.helper_report_s),
+            ("repositories_every_s", self.repositories_every_s),
+            ("repositories_wait_s", self.repositories_wait_s),
             ("tree_limit_s", self.tree_limit_s),
             ("override_wait_s", self.override_wait_s),
             ("wait_receipts", self.wait_receipts),

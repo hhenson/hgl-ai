@@ -190,31 +190,53 @@ async fn a_follower_runs_when_its_leader_did_not_judge() {
 
 #[tokio::test(start_paused = true)]
 async fn repeated_ready_checks_step_outcomes_before_reusing_a_result() {
-    for (status, check, reuse) in [
+    for (status, check, legacy_skip, reuse) in [
         (
             "fail",
             json!({"name":"check","status":"fail","limit":"time","exit":1}),
             false,
+            false,
         ),
-        ("fail", json!({"name":"check","status":"stopped"}), false),
+        (
+            "fail",
+            json!({"name":"check","status":"stopped"}),
+            false,
+            false,
+        ),
+        (
+            "fail",
+            json!({"name":"check","status":"stopped"}),
+            true,
+            true,
+        ),
+        (
+            "fail",
+            json!({"name":"check","status":"stopped","reason":"the remote dropped"}),
+            true,
+            false,
+        ),
         (
             "fail",
             json!({"name":"check","status":"stopped","reason":crate::build::FAIL_FAST_STOP}),
+            false,
             true,
         ),
         (
             "not-run",
             json!({"name":"check","status":"stopped","reason":"the remote dropped"}),
             false,
+            false,
         ),
         (
             "fail",
             json!({"name":"check","status":"fail","exit":1}),
+            false,
             true,
         ),
         (
             "pass",
             json!({"name":"check","status":"pass","exit":0}),
+            false,
             true,
         ),
     ] {
@@ -223,11 +245,18 @@ async fn repeated_ready_checks_step_outcomes_before_reusing_a_result() {
         let mut leader = record(FIRST, status);
         leader["steps"] = json!([{"name":"compile","status":"pass"}, check]);
         if status == "fail" && leader["steps"][1]["status"] == "stopped" {
-            // An independent ordinary failure takes precedence over the stopped step.
+            // An ordinary failure can mask a stopped sibling in the overall status.
             leader["steps"]
                 .as_array_mut()
                 .unwrap()
                 .push(json!({"name":"other","status":"fail","exit":1}));
+        }
+        if legacy_skip {
+            leader["purpose"] = "gate".into();
+            leader["steps"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":"pending","status":"skipped","reason":"earlier failure"}));
         }
         h.doc_create(&key(FIRST), leader).await.unwrap();
         let answer = admit_work(
@@ -1713,9 +1742,16 @@ async fn only_the_local_tester_can_opt_in_to_a_file() {
         assert!(v.get("path").is_none());
         assert_eq!(v["data"], STANDARD.encode("report"));
     }
-    std::fs::write(&file, vec![1; 600_000]).unwrap();
-    for (large, size) in [(false, 64 << 10), (true, 512 << 10)] {
+    std::fs::write(&file, vec![1; 800_000]).unwrap();
+    for (large, bytes, size) in [
+        (false, json!("0-999999"), 64 << 10),
+        (true, json!(null), 64 << 10),
+        (true, json!("0-524288"), 512 << 10),
+        (true, json!("0-999999"), 756 << 10),
+        (true, json!("774144-999999"), 800_000 - (756 << 10)),
+    ] {
         ask.body["large"] = large.into();
+        ask.body["bytes"] = bytes;
         let data = read(&ask).await;
         assert_eq!(
             STANDARD

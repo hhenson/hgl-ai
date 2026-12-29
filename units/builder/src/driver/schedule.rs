@@ -111,6 +111,41 @@ impl<'a> Schedule<'a> {
                 }))
     }
 
+    fn retain_passes(&mut self, prior: &[StepSummary]) {
+        if prior.is_empty() {
+            return;
+        }
+        let mut needed = vec![false; self.slots.len()];
+        for (index, slot) in self.slots.iter_mut().enumerate().rev() {
+            if slot.plan.is_skipped() {
+                continue;
+            }
+            // Packing needs fresh artifact files and Cargo logs. An executing
+            // dependent also needs its prerequisites' workspace output.
+            let position = u32::try_from(index + 1).ok();
+            if !needed[index]
+                && slot.step.artifacts.is_empty()
+                && slot.step.parser != crate::ParserKind::Cargo
+                && slot.step.cxx_cache.is_none()
+                && slot.step.name != "pack"
+                && let Some(pass) = prior.iter().find(|pass| {
+                    pass.status == StepStatus::Pass
+                        && pass.name == slot.step.name
+                        && pass.index.is_none_or(|_| pass.index == position)
+                        && pass.selection == slot.plan.selection
+                })
+            {
+                let mut pass = pass.clone();
+                pass.index = position;
+                slot.summary = Some(pass);
+            } else {
+                for &dep in &slot.deps {
+                    needed[dep] = true;
+                }
+            }
+        }
+    }
+
     /// Record an immediate outcome or prepare a command. A missing static
     /// need keeps its original NotRun precedence over a non-passing prerequisite.
     fn prepare(
@@ -503,6 +538,7 @@ pub(super) fn run(
 ) -> Driven {
     assert!(width > 0);
     let mut state = Schedule::new(plan, summary, started);
+    state.retain_passes(&ctx.opts.prior_passes);
     let child = Cancel::default();
     let forward = child.clone();
     let _hook = external.hook(move || forward.cancel());

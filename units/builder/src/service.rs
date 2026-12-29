@@ -3,7 +3,7 @@
 //! enough on the hub to finish publication after a restart.
 use crate::{
     admit,
-    build::{BuildStatus, ReuseKind, Summary},
+    build::{BuildStatus, ReuseKind, StepStatus, StepSummary, Summary},
     exec::Cancel,
     lane::{Lane, Prepared, Removal, field, gates::Outcome, task_issue},
     request::{self, asked_body},
@@ -70,16 +70,60 @@ fn key(id: &str) -> String {
 fn judged(r: &Value) -> bool {
     matches!(r["status"].as_str(), Some("pass" | "fail"))
 }
-fn reusable_result(r: &Value) -> bool {
-    // A failed step can mask a stopped sibling in the overall status.
-    judged(r)
-        && !r["steps"].as_array().is_some_and(|steps| {
-            steps.iter().any(|step| {
-                let interrupted =
-                    step["status"] == "stopped" && step["reason"] != crate::build::FAIL_FAST_STOP;
-                step["limit"] == "time" || interrupted
-            })
+fn retryable_result(r: &Value) -> bool {
+    if r["status"] == "not-run"
+        && (r["not_run_cause"] == "ended" || r["reason"] == "executor lost supervision")
+    {
+        return true;
+    }
+    let Some(steps) = r["steps"].as_array() else {
+        return false;
+    };
+    // Older results identify fail-fast by why the scheduler skipped pending work.
+    let legacy_fail_fast = r["status"] == "fail"
+        && r["reason"].is_null()
+        && steps.iter().any(|failed| {
+            failed["status"] == "fail"
+                && failed["limit"].is_null()
+                && failed["exit"].as_i64().is_some_and(|exit| exit != 0)
+                && failed["name"].as_str().is_some_and(|name| {
+                    let reason = format!("{name} did not pass");
+                    steps.iter().any(|skipped| {
+                        skipped["status"] == "skipped"
+                            && (skipped["reason"] == reason.as_str()
+                                || (r["purpose"] == "gate"
+                                    && skipped["reason"] == "earlier failure"))
+                    })
+                })
+        });
+    steps.iter().any(|step| {
+        step["limit"] == "time"
+            || (step["status"] == "stopped"
+                && step["reason"] != crate::build::FAIL_FAST_STOP
+                && !(legacy_fail_fast && step["reason"].is_null()))
+    })
+}
+
+fn ready_passes(r: &Value) -> Vec<StepSummary> {
+    let Some(id) = r["id"].as_str() else {
+        return Vec::new();
+    };
+    r["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|step| step["status"] == "pass")
+        .filter_map(|step| serde_json::from_value::<StepSummary>(step.clone()).ok())
+        .map(|step| {
+            let mut pass = StepSummary::new(step.name, StepStatus::Pass);
+            pass.index = step.index;
+            pass.exit = step.exit;
+            pass.selection = step.selection;
+            pass.changed_paths = step.changed_paths;
+            pass.reason = step.reason.or_else(|| Some(format!("passed in {id}")));
+            pass
         })
+        .collect()
 }
 fn unstamped(r: &Value) -> Result<bool> {
     Ok(r["status"] == "pass"
@@ -1291,6 +1335,7 @@ impl Worker {
         let mut released = false;
         let mut suspended = None;
         let mut freed = true;
+        let mut passed = Vec::new();
         let answer = if let Some(leader) = self.landed_work(h.as_ref(), r).await? {
             Some((leader, ReuseKind::Pass))
         } else {
@@ -1318,7 +1363,10 @@ impl Worker {
             .await?;
             let r = &d.value;
             match admitted {
-                Admitted::Lead => None,
+                Admitted::Lead(steps) => {
+                    passed = steps;
+                    None
+                }
                 Admitted::Answer(leader, how) => {
                     deadline::resume(h.as_ref(), suspended.take());
                     // The leader packed the same builds, and one can be replaced since.
@@ -1430,6 +1478,7 @@ impl Worker {
                 );
                 tree_key = job.tree_key.clone();
             }
+            job.opts.prior_passes = passed;
             let r = &d.value;
             if let Some(offer) = self.lane.share_gate(r, &job) {
                 self.slots.share(r, offer);
@@ -1966,7 +2015,7 @@ async fn cancelled(cancel: &Cancel) {
 #[derive(Debug)]
 enum Admitted {
     /// It does the work itself.
-    Lead,
+    Lead(Vec<StepSummary>),
     /// Another build's result answers it.
     Answer(Box<Summary>, ReuseKind),
     /// The service stops, and the build it waits for is left to the successor.
@@ -1985,7 +2034,7 @@ async fn admit_work(
 ) -> Result<Option<(Summary, ReuseKind)>> {
     let running = Cancel::default();
     match admit_while(None, h, r, name, cancel, &running, async { Ok(()) }).await? {
-        Admitted::Lead => Ok(None),
+        Admitted::Lead(_) => Ok(None),
         Admitted::Answer(leader, how) => Ok(Some((*leader, how))),
         Admitted::Successor => bail!("left to a successor"),
     }
@@ -2003,7 +2052,7 @@ async fn admit_while(
     let mut release = Some(release);
     let b = asked_body(&r["asked"]);
     if (b["measurement"] == true || b["cold"] == true) && r["replaces"].is_null() {
-        return Ok(Admitted::Lead);
+        return Ok(Admitted::Lead(Vec::new()));
     }
     let id = field(r, "id")?;
     // A build that a peer took over from here does other work now: the host is one of its
@@ -2016,11 +2065,14 @@ async fn admit_while(
     let _hook = cancel.hook(move || wake.notify_one());
     loop {
         ensure!(!cancel.is_cancelled(), "ended");
-        let claim = json!({"id":id});
+        let mut claim = json!({"id":id});
+        let mut passed = Vec::new();
         let write = if let Some(current) = h.doc_get(name).await? {
             let leader = field(&current.value, "id")?;
             if leader == id {
-                return Ok(Admitted::Lead);
+                let passed =
+                    serde_json::from_value(current.value["passed"].clone()).unwrap_or_default();
+                return Ok(Admitted::Lead(passed));
             }
             let mut d = get(h, leader).await?;
             let mut seen = std::collections::BTreeSet::new();
@@ -2081,25 +2133,33 @@ async fn admit_while(
                 }
                 continue;
             }
-            if reusable_result(&d.value)
-                && d.value["fingerprint"] == name
+            if d.value["fingerprint"] == name
                 && d.value["replaced"].is_null()
                 && r["replaces"].is_null()
                 && d.value["removed"] != true
             {
-                let how = if attached.as_ref() == Some(&d.name) {
-                    ReuseKind::Attached
-                } else {
-                    ReuseKind::Pass
-                };
-                return Ok(Admitted::Answer(serde_json::from_value(d.value)?, how));
+                if retryable_result(&d.value) {
+                    if r["purpose"] == "ready" && !pending(&d.value) {
+                        passed = ready_passes(&d.value);
+                        if !passed.is_empty() {
+                            claim["passed"] = json!(passed);
+                        }
+                    }
+                } else if judged(&d.value) {
+                    let how = if attached.as_ref() == Some(&d.name) {
+                        ReuseKind::Attached
+                    } else {
+                        ReuseKind::Pass
+                    };
+                    return Ok(Admitted::Answer(serde_json::from_value(d.value)?, how));
+                }
             }
             h.doc_update(name, claim, current.revision).await
         } else {
             h.doc_create(name, claim).await
         };
         match write {
-            Ok(_) => return Ok(Admitted::Lead),
+            Ok(_) => return Ok(Admitted::Lead(passed)),
             Err(HubError::Conflict { .. }) => continue,
             Err(e) => return Err(e.into()),
         }

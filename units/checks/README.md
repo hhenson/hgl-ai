@@ -93,7 +93,9 @@ direct filesystem calls, anchored path chains, `OpenOptions::new()...open(...)`,
 `Command::new(...)...arg(...)`; ignoring `contracts/`, `kit/`, and comments),
 and refuses any cross-unit read not declared in `units/checks/unit-reads.tsv`. It also
 refuses rows in `unit-reads.tsv` that are malformed, duplicate, name a nonexistent unit, or
-declare a self-read. Keep `units/lander/src/past.rs` in step when changing `unit-reads.tsv`.
+declare a self-read. Update `reads` in `units/lander/src/past.rs` only for a read by the
+unit's own gate build or gate tests. A file embedded at compile time counts if the gate compiles
+that target. A read that only an integration test does at run time needs no row there.
 
 `Recipe::parse_integration` expands each unit's `[pack]` target list for both the judge
 and the checkout runner. The pack and run steps inherit the gate runner and run in

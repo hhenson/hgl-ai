@@ -311,6 +311,52 @@ async fn a_handover_ends_while_a_build_waits_for_a_queued_fresh_build() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn repeated_ready_retains_an_independent_pass_and_runs_the_timed_out_step() {
+    let site = Site::new(
+        "[[step]]
+name='lint'
+run='true'
+[[step]]
+name='compile'
+run='true'
+[[step]]
+name='check'
+run='true'
+needs=['step:compile']
+",
+    )
+    .await;
+    site.run(|_, step, _, _| match step.name.as_str() {
+        "lint" | "compile" => Script::pass(),
+        "check" => StepRun {
+            exit: Some(1),
+            limit: Some("time"),
+            ..Default::default()
+        },
+        name => panic!("unexpected step {name}"),
+    });
+    site.submit(FIRST).await;
+    let first = site.ended(FIRST).await;
+    assert_eq!(first["steps"][0]["status"], "pass", "{first}");
+    assert_eq!(first["steps"][2]["limit"], "time", "{first}");
+    site.worker.drained().await;
+
+    site.run(|_, step, _, _| {
+        assert!(matches!(step.name.as_str(), "compile" | "check"));
+        Script::pass()
+    });
+    site.submit(SECOND).await;
+    let second = site.ended(SECOND).await;
+    assert_eq!(second["status"], "pass", "{second}");
+    assert_eq!(second["steps"][0]["reason"], format!("passed in {FIRST}"));
+    assert_eq!(second["steps"][1]["status"], "pass", "{second}");
+    assert!(second["steps"][1]["reason"].is_null(), "{second}");
+    assert_eq!(second["steps"][2]["status"], "pass", "{second}");
+    assert!(second["steps"][2]["reason"].is_null(), "{second}");
+    site.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn immediate_reuse_keeps_its_pass_when_takeover_pauses_cleanup() {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
     site.submit(FIRST).await;

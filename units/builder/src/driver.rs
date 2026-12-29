@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::build::{BUILD_VERSION, BuildStatus, NotRunCause, Platform, Summary, Tests};
+use crate::build::{BUILD_VERSION, BuildStatus, NotRunCause, Platform, StepSummary, Summary, Tests};
 use crate::utc_now_stamp;
 use sha2::{Digest, Sha256};
 
@@ -105,6 +105,8 @@ pub struct Options {
     /// A Ready build: its pass is proof a gate can reuse when it has a prepared
     /// comparison base (hgl-ai#2913, #5687).
     pub ready: bool,
+    /// Passing step results from an interrupted Ready with identical inputs.
+    pub prior_passes: Vec<StepSummary>,
     /// Environment of every step, before the recipe's (the caller's build variables).
     pub env: Vec<(String, String)>,
     /// Cargo paths selected by the caller, independently of the recipe environment.
