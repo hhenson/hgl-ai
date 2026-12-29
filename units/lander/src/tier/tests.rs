@@ -975,6 +975,7 @@ mod visits {
             issues: vec![],
             after,
             trail: Vec::new(),
+            moved: None,
             began: if first { 0 } else { after + 1 },
         }
     }

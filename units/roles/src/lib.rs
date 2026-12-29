@@ -266,7 +266,7 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
     }
     fn words(&self, id: &str) -> Vec<String> {
         match id {
-            "cmd.roles.follow.v1" => vec!["roles".into()],
+            "cmd.roles.follow.v1" | "cmd.roles.follow-check.v1" => vec!["roles".into()],
             "cmd.roles.turn.v3" => vec!["roles".into(), "turn".into()],
             "cmd.roles.note-send.v1" => vec!["note".into(), "send".into()],
             "cmd.roles.ask.v1" => vec!["ask".into()],
@@ -315,6 +315,11 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
         if args == ["roles", "follow"] || args == ["follow"] {
             let request = ctx.request.as_ref().context("missing request")?;
             let result = rt.block_on(turn::follow::run(&host_env, request))?;
+            return Ok(hgl_ai_kit::command::Done::new(result, ""));
+        }
+        if args == ["roles", "follow-check"] || args == ["follow-check"] {
+            let request = ctx.request.as_ref().context("missing request")?;
+            let result = rt.block_on(turn::follow::check(&host_env, request))?;
             return Ok(hgl_ai_kit::command::Done::new(result, ""));
         }
         if words == ["roles", "turn"] || words == ["turn"] {

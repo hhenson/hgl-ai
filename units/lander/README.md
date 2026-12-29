@@ -1354,12 +1354,14 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
   each work document, the risk document and the set of owner threads. The hub is asked when each
   stream was made before the reads that count. `after` is a document's revision,
   the set's last sequence from that answer, or how far EVT was read.
-- **Visit.** `doc.lander.visits.<repo>` keeps the visit of each open PR and the EVT
-  tail read after the receiver first named it, with the time that EVT was made: in
-  an EVT made again the place is taken anew. Evidence counts only after that place. The record
-  also says whether it is the first visit that the lander saw. So a branch that left a head and came back needs its evidence again, also
-  if no event told of it. Lines 2, 3 and 5 of the status then name the review, sign-off
-  or build that is from before the branch's present visit, and the visit's place.
+- **Visit.** `doc.lander.visits.<repo>` keeps the visit, the receiver's last
+  source move when supplied, and the EVT observation watermark. A review, sign-off
+  or build of this head counts only if the hub stored it after the second of that
+  move was over. An earlier saved visit boundary or a newer recognized Forge push
+  can make the cutoff stricter. With an older receiver that omits the move time,
+  the observation watermark still applies. EVT places are taken anew when EVT is
+  remade. Lines 2, 3 and 5 name evidence that predates its cutoff. The operator's
+  same-head review retry is tracked in hgl-ai#6856 (PR #6871).
 - **No answer.** The receiver refuses a question about a PR that is not open onto `main`,
   that was pushed to `refs/for/`, or whose source branch or its history is gone. The record
   keeps that with the place that told of the head, and the log has what the push said. The
@@ -1709,11 +1711,10 @@ both refs before the next holder reconciles the missed push.
   the risk again: after an event, at a reconciliation or for another asker.
 - A change on the forge that is neither published to the hub nor among the
   receiver's facts, and that came before the question, is not seen.
-- Evidence for a head counts only if it was stored after the receiver first answered the
-  lander about it. What is older has to be made again, the review too: nothing shows how long
-  the branch has been at this visit. That is so for a PR that was open before the lander
-  first ran, and for each head whose evidence came while the lander was stopped or behind,
-  or while the receiver gave no answer.
+- The visit cutoff compares the forge's reflog clock with the hub's storage clock.
+  Clock skew shifts the boundary by that difference. If an old evidence page omitted the
+  storage time and the event has expired from EVT, that event earns no credit on a
+  timed visit. An older receiver still requires fresh evidence after observation.
 - A push that failed before a restart is counted as not known whether pushed, though its
   reason may have been shown. A lander from before #4511 does not read a journal with such
   an attempt in its count.

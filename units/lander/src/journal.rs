@@ -38,6 +38,8 @@ pub(crate) struct Admission {
     pub request: String,
     pub visit: String,
     pub after: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved: Option<(Time, u64)>,
     pub staged: Staged,
     /// Earlier PRs in this train that touched a path of this member.
     pub overlaps: Vec<u64>,
@@ -300,6 +302,20 @@ impl TrainGate {
             .map(|m| m.after)
             .max()
             .expect("nonempty train gate")
+    }
+
+    pub(crate) fn moved(&self) -> Option<(Time, u64)> {
+        let moved = self
+            .members
+            .iter()
+            .filter_map(|m| m.moved.map(|(at, _)| at))
+            .max()?;
+        let floor = self
+            .members
+            .iter()
+            .map(|m| m.moved.map_or(m.after, |(_, floor)| floor))
+            .max()?;
+        Some((moved, floor))
     }
 
     // The stable request includes *all* visits, merges and platforms.
@@ -3302,15 +3318,26 @@ impl Journal {
             }),
             refusal => refusal,
         };
-        let why = refusal.as_ref().map(|r| r.reason.clone());
-        self.sent = Sent::Yes(refusal);
-        let message = match why {
-            Some(why) => format!("the forge refused attempt {}: {why}", record.nonce),
+        let message = match &refusal {
+            Some(refusal) => {
+                let mut message = format!(
+                    "the forge refused attempt {}: {}",
+                    record.nonce, refusal.reason
+                );
+                if let Some(hub) = &refusal.hub {
+                    message.push_str(&format!(
+                        " ({} {} at {}, after {})",
+                        hub.stream, hub.subject, hub.found, hub.after
+                    ));
+                }
+                message
+            }
             None => format!(
                 "the push of attempt {} failed, no reason given",
                 record.nonce
             ),
         };
+        self.sent = Sent::Yes(refusal);
         Err(PushRefused(message).into())
     }
 

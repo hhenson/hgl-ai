@@ -121,8 +121,7 @@ impl Checkout {
         Self::open(launch::task_dir(made)?, file, meta, j.review.is_none())
     }
 
-    /// The checkout of the place at `dir`, with its lock. `writes`: a round end follows.
-    fn open(dir: PathBuf, file: TaskFile, meta: Value, writes: bool) -> Result<Self> {
+    fn paths(dir: PathBuf, create: bool) -> Result<(PathBuf, PathBuf)> {
         let root = dir.canonicalize()?;
         let (src, dir) = if root.join(".git").exists() {
             // Some tree implementations return the checkout itself. Keep
@@ -133,11 +132,16 @@ impl Checkout {
                 .to_owned();
             name.push(".roles");
             let state = root.with_file_name(name);
-            match std::fs::create_dir(&state) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    ensure!(state.symlink_metadata()?.is_dir(), "invalid role directory");
+            if create {
+                match std::fs::create_dir(&state) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e.into()),
                 }
+            }
+            match state.symlink_metadata() {
+                Ok(meta) => ensure!(meta.is_dir(), "invalid role directory"),
+                Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
             (root, state)
@@ -149,7 +153,10 @@ impl Checkout {
             );
             (src, root)
         };
-        let trees = Trees::new(src, Git::default());
+        Ok((src, dir))
+    }
+
+    fn lock(dir: &std::path::Path) -> Result<File> {
         let lock = File::options()
             .read(true)
             .write(true)
@@ -158,6 +165,14 @@ impl Checkout {
             .custom_flags(libc::O_NOFOLLOW)
             .open(dir.join("roles-turn.lock"))?;
         lock.try_lock().map_err(|_| anyhow::anyhow!("in-use"))?;
+        Ok(lock)
+    }
+
+    /// The checkout of the place at `dir`, with its lock. `writes`: a round end follows.
+    fn open(dir: PathBuf, file: TaskFile, meta: Value, writes: bool) -> Result<Self> {
+        let (src, dir) = Self::paths(dir, true)?;
+        let trees = Trees::new(src, Git::default());
+        let lock = Self::lock(&dir)?;
         if writes {
             trees.reclaim_step_locks(&dir)?;
         }
