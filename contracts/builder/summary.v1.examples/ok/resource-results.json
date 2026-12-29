@@ -1,0 +1,41 @@
+{
+  "v": 1,
+  "id": "20261201-090000-abcdef",
+  "repo": "sample",
+  "host": "lab1",
+  "platform": "linux",
+  "executor": "local",
+  "status": "pass",
+  "started_at": "20261201T090000Z",
+  "log_dir": "runs/sample",
+  "steps": [
+    {
+      "name": "check",
+      "status": "pass"
+    }
+  ],
+  "resources": [
+    {
+      "name": "support_lib",
+      "mode": "plain",
+      "key": "1111111111111111111111111111111111111111111111111111111111111111",
+      "status": "made",
+      "artifact": "artifacts/support/plain.tar",
+      "digest": "2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    {
+      "name": "support_lib",
+      "mode": "sanitized",
+      "key": "3333333333333333333333333333333333333333333333333333333333333333",
+      "status": "taken",
+      "artifact": "artifacts/support/sanitized.tar",
+      "digest": "4444444444444444444444444444444444444444444444444444444444444444"
+    },
+    {
+      "name": "support_lib",
+      "mode": "debug",
+      "key": "5555555555555555555555555555555555555555555555555555555555555555",
+      "status": "missing"
+    }
+  ]
+}

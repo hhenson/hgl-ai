@@ -1,0 +1,26 @@
+{
+  "v": 1,
+  "id": "20261201-090000-abcdef",
+  "repo": "sample",
+  "host": "lab1",
+  "platform": "linux",
+  "executor": "local",
+  "status": "pass",
+  "started_at": "20261201T090000Z",
+  "log_dir": "runs/sample",
+  "steps": [
+    {
+      "name": "check",
+      "status": "pass"
+    }
+  ],
+  "resources": [
+    {
+      "name": "support_lib",
+      "mode": "plain",
+      "key": "1111111111111111111111111111111111111111111111111111111111111111",
+      "status": "taken",
+      "artifact": "artifacts/support/plain.tar"
+    }
+  ]
+}

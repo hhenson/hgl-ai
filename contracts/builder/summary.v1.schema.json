@@ -191,6 +191,79 @@
         "required": ["name", "status"]
       }
     },
+    "resources": {
+      "description": "Optional rows from the builder, at most one per (name, mode). Made means built for this run, taken means reused for this key, and missing means unavailable.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_]{0,39}$"
+          },
+          "mode": {
+            "$ref": "step.v1.schema.json#/properties/name"
+          },
+          "key": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Resource input key (file.builder.recipe.v2)."
+          },
+          "artifact": {
+            "description": "Reference for fetching the kept bytes of the output directory.",
+            "type": "string",
+            "minLength": 1
+          },
+          "digest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "SHA-256 of the bytes fetched by the artifact reference."
+          }
+        },
+        "required": [
+          "name",
+          "mode",
+          "key",
+          "status"
+        ],
+        "oneOf": [
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "made",
+                  "taken"
+                ]
+              }
+            },
+            "required": [
+              "artifact",
+              "digest"
+            ]
+          },
+          {
+            "properties": {
+              "status": {
+                "const": "missing"
+              }
+            },
+            "oneOf": [
+              {},
+              {
+                "required": [
+                  "artifact"
+                ]
+              },
+              {
+                "required": [
+                  "digest"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
     "waiting_jobs": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
     "held_jobs": {"description": "Jobs reserved at the last admission check, keyed by run ID/step name.", "type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
     "admission": {

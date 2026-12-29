@@ -8,7 +8,45 @@
     "flakes": {"$ref": "file.builder.recipe.v1.schema.json#/properties/flakes"},
     "env": {"$ref": "file.builder.recipe.v1.schema.json#/properties/env"},
     "inert": {"$ref": "file.builder.recipe.v1.schema.json#/properties/inert"},
-    "step": {"type": "array", "items": {"$ref": "step.v2.schema.json"}},
+    "step": {"type": "array", "items": {"$ref": "step.v2.schema.json", "properties": {"needs": {"$ref": "step.v1.schema.json#/properties/needs"}}}},
+    "resource": {
+      "description": "Repository-built directories. Refuse duplicate (name, mode) pairs, empty paths or platforms, and commands and paths that fail the corresponding step checks. Run each producer from the recipe directory under the same execution limits as a step. Output names its one directory relative to that directory and must resolve inside the checkout.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_]{0,39}$"
+          },
+          "paths": {
+            "$ref": "step.v1.schema.json#/properties/paths",
+            "description": "All checkout-relative source inputs the producer can read. The key covers the producer command, the contents of every source it can read (including scripts and generated inputs), the platform including architecture, the toolchain, all required SDKs, and the mode. Determine the key from the actual inputs. Publish under it only when that complete input set is established so a change awaiting review cannot publish under the key of different inputs."
+          },
+          "run": {
+            "$ref": "step.v1.schema.json#/properties/run"
+          },
+          "platforms": {
+            "$ref": "step.v1.schema.json#/properties/platforms"
+          },
+          "mode": {
+            "$ref": "step.v1.schema.json#/properties/name"
+          },
+          "output": {
+            "type": "string",
+            "pattern": "^([^./\\\\:][^/\\\\:]*|\\.[^./\\\\:][^/\\\\:]*|\\.\\.[^/\\\\:]+)(/([^./\\\\:][^/\\\\:]*|\\.[^./\\\\:][^/\\\\:]*|\\.\\.[^/\\\\:]+))*$"
+          }
+        },
+        "required": [
+          "name",
+          "paths",
+          "run",
+          "platforms",
+          "mode",
+          "output"
+        ]
+      }
+    },
     "source": {"$ref": "file.builder.recipe.v1.schema.json#/properties/source"},
     "git": {"$ref": "file.builder.recipe.v1.schema.json#/properties/git"},
     "generated": {"$ref": "file.builder.recipe.v1.schema.json#/properties/generated"},
