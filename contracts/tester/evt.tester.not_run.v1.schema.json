@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.tester.not_run: a run that could not run, or that `end` or a restart ended (tester card). No verdict and no note. The body is v2's `Summary` (`summary.v1`) as the `not-run` event carries it (`NotRunCause`), filled by the tester: `id` is the run, `host` the tester's, `recipe_rev` the test recipe's (the build's recipe is the build's), `base_sha` the `main` the build tested was merged onto (v2 `VerdictValue.main`), the rows of test steps, and `tests`. `tests.toml` whole, in `kind`, is every line of it but those whose `on` is `nightly` alone. A line whose `on` names `nightly` beside another trigger runs in it and at night, and one with no `on` never at night.",
+  "description": "evt.tester.not_run: a run that could not run, or that `end` or a restart ended (tester card). No verdict and no note. The body is v2's `Summary` (`summary.v1`) as the `not-run` event carries it (`NotRunCause`), filled by the tester: `id` is the run, `host` the tester's, `recipe_rev` the test recipe's (the build's recipe is the build's), `base_sha` the `main` the build tested was merged onto (v2 `VerdictValue.main`), the rows of test steps, and `tests`. `tests.toml` whole, in `kind`, is what `file.tester.tests.v2` says in \"Which steps a run has\".",
   "$ref": "../builder/summary.v1.schema.json",
   "type": "object",
   "properties": {
