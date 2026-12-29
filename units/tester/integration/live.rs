@@ -18,6 +18,12 @@ mod repeat;
 fn message(v: &Value) -> Message {
     Message::decode(&serde_json::to_vec(v).unwrap(), Place::new("examples", 1)).unwrap()
 }
+/// Even with direct delivery to the handler the first publication must be
+/// available to the tester's lookup by event id.
+async fn built_event(p: &mut Player, built: &Value) -> Message {
+    let place = p.give_raw("evt.builder.built.v1", built).unwrap();
+    p.connect("tester").read_at(&place).await.unwrap().unwrap()
+}
 fn events(p: &Player, kind: &str) -> Vec<Message> {
     p.hub
         .stored()
@@ -208,9 +214,9 @@ echo "test $1 ... ok"
     built["body"]["platform"] = std::env::consts::OS.into();
     built["body"]["arch"] = std::env::consts::ARCH.into();
     let serving = builder(&p, files).await;
-    let add = |v: &Value| {
+    let add = |p: &Player, v: &Value| {
         let h = p.connect("builder");
-        let b = build_doc(&p, v);
+        let b = build_doc(p, v);
         async move {
             h.doc_create(
                 &format!("doc.builder.build.{}", b["id"].as_str().unwrap()),
@@ -220,13 +226,14 @@ echo "test $1 ... ok"
             .unwrap();
         }
     };
-    add(&built).await;
+    add(&p, &built).await;
+    let event = built_event(&mut p, &built).await;
     // Both sends in the job fail. Recovery must finish publication
     // without a restart or another delivery of the build event.
     p.hub.cut("evt.tester.verdict", 0);
     p.hub.cut("evt.tester.verdict", 0);
     for _ in 0..2 {
-        assert_eq!(tester.handle(&ctx, &message(&built)).await, Handled::Done);
+        assert_eq!(tester.handle(&ctx, &event).await, Handled::Done);
     }
     w.drained().await;
     assert!(events(&p, "evt.tester.verdict").is_empty());
@@ -260,8 +267,9 @@ echo "test $1 ... ok"
     other["env"]["id"] = "another-build".into();
     other["body"]["id"] = "20261219-090501-ab12cd".into();
     other["body"]["reused"] = json!({"from":pass["build"],"host":"host-a","how":"pass"});
-    add(&other).await;
-    assert_eq!(tester.handle(&ctx, &message(&other)).await, Handled::Done);
+    add(&p, &other).await;
+    let event = built_event(&mut p, &other).await;
+    assert_eq!(tester.handle(&ctx, &event).await, Handled::Done);
     w.drained().await;
     assert_eq!(
         events(&p, "evt.tester.verdict")[1].body["reused"]["from"],
@@ -308,8 +316,9 @@ echo "test $1 ... ok"
     missing["env"]["id"] = "missing".into();
     missing["body"]["id"] = "20261219-090502-ab12cd".into();
     missing["body"]["steps"][0]["artifacts"] = json!(["artifacts/pack/absent"]);
-    add(&missing).await;
-    assert_eq!(tester.handle(&ctx, &message(&missing)).await, Handled::Done);
+    add(&p, &missing).await;
+    let event = built_event(&mut p, &missing).await;
+    assert_eq!(tester.handle(&ctx, &event).await, Handled::Done);
     w.drained().await;
     assert_eq!(events(&p, "evt.tester.not_run").len(), 1);
     assert_eq!(events(&p, "evt.tester.verdict").len(), 3);
@@ -334,7 +343,7 @@ echo "test $1 ... ok"
     artifact["body"]["purpose"] = "artifact".into();
     artifact["body"]["id"] = "20261219-090503-ab12cd".into();
     artifact["body"]["base_sha"] = artifact["body"]["head"].clone();
-    add(&artifact).await;
+    add(&p, &artifact).await;
     let mut tick = fixture(&p, "evt.scheduler.tick.v1", "slot.json");
     tick["body"]["schedule"] = "nightly".into();
     assert_eq!(tester.handle(&ctx, &message(&tick)).await, Handled::Done);
@@ -473,7 +482,8 @@ esac
         )
         .await
         .unwrap();
-    assert_eq!(tester.handle(&ctx, &message(&built)).await, Handled::Done);
+    let event = built_event(&mut p, &built).await;
+    assert_eq!(tester.handle(&ctx, &event).await, Handled::Done);
     w.drained().await;
     let verdicts = events(&p, "evt.tester.verdict");
     assert_eq!(verdicts.len(), 1, "{:?}", events(&p, "evt.tester.not_run"));

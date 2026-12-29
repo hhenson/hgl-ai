@@ -45,19 +45,19 @@ fn cancellation_after_gate_permit_waits_for_cap_before_releasing_the_lane() {
 #[cfg(feature = "integration")]
 #[test]
 fn without_a_slice_a_step_runs_at_the_nice_value_of_the_weight() {
-    use std::os::unix::fs::PermissionsExt;
+    // Run this case inside the packed step to read its own priority. On
+    // macOS ps can fail before reporting a value, and nice needs a command.
+    if std::env::var_os("TESTER_NICE_PROBE").is_some() {
+        let nice = crate::exec::share::own_nice();
+        std::fs::write("nice", nice.to_string()).unwrap();
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let program = root.join("probe");
-    // Without a command GNU's `nice` prints the value that it has.
-    let show = match cfg!(target_os = "macos") {
-        true => "ps -o nice= -p $$",
-        false => "nice",
-    };
-    std::fs::write(&program, format!("#!/bin/sh\nexec {show}\n")).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let env = [("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
-    let cmd = packed::command(root, "./probe", &env.into()).unwrap();
+    std::fs::copy(std::env::current_exe().unwrap(), root.join("probe")).unwrap();
+    let case = "./probe --exact exec::launch::tests::without_a_slice_a_step_runs_at_the_nice_value_of_the_weight";
+    let env = [("TESTER_NICE_PROBE".to_owned(), "1".to_owned())];
+    let cmd = packed::command(root, case, &env.into()).unwrap();
     let own = crate::exec::share::own_nice();
     for (weight, nice) in [(100, 0), (50, 3)] {
         let launcher = Launcher::recorded(root.join("records"), Method::Rlimit)
@@ -67,7 +67,8 @@ fn without_a_slice_a_step_runs_at_the_nice_value_of_the_weight() {
         let log = root.join("log");
         let result = launch.run_piped(&cmd, CapSpec::new(1 << 30), &log, &Cancel::default());
         assert_eq!(result.exit, Some(0), "{result:?}");
-        let shown = std::fs::read_to_string(&log).unwrap();
+        let shown = std::fs::read_to_string(root.join("nice")).unwrap();
+        std::fs::remove_file(root.join("nice")).unwrap();
         // The value itself, not so much more than the tester has.
         assert_eq!(shown.trim(), nice.max(own).to_string(), "{weight}");
     }
