@@ -364,9 +364,11 @@ sequenceDiagram
   author who disputes again after `main` moved; each such round costs a build and a review
   of an empty delta). A final round takes the same route: `review-final-<repo>#N` answers
   a dispute of its own findings. Under the architect bar, an architect's objection
-  (`evt.roles.blocked` at that head) goes back to the author as findings do. The first
-  Ready at the same head after that send-back disputes it and prompts one new sign-off
-  request. A second objection goes back once more. Only a new head then enters review.
+  (`evt.roles.blocked` at that head) goes back to the author as findings do. If the
+  send-back quotes some of the objection's own text, the first Ready at the same head
+  disputes it and prompts one new sign-off request. An empty objection or a send-back
+  with only a heading or truncation notice waits for a new head or the architect's
+  sign-off. A second objection goes back once more. Only a new head then enters review.
 - A reviewer takes its turn in the task's one tree and has no checkout of its own (the
   owner, 2026-12-19). The implementor's round end left the tree clean at the pushed
   head, and a review starts only from the head that its note names. So the reviewer
