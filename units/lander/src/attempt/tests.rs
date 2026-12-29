@@ -255,6 +255,28 @@ fn answers_and_refusals_are_read_as_their_contracts_have_them() -> Result<()> {
 }
 
 #[test]
+fn a_v2_refusal_reports_the_blocking_place() -> Result<()> {
+    let blocked = example!("forge/receiver-refusal.v2.examples/ok/member-turn-after-unrelated-turns");
+    let unreadable = example!("forge/receiver-refusal.v2.examples/ok/unreadable-place");
+    let line = |prefix: &str, body: &Value| format!("remote: {prefix}{body}\n");
+    let refusal = line(REFUSED_V2, &blocked);
+    let read = Refusal::read(&refusal, "scoped-units").unwrap();
+    assert_eq!(serde_json::to_value(read.hub)?, blocked["hub"]);
+    assert!(Refusal::read(&refusal, "another-attempt").is_none());
+    let other = Refusal::read(&line(REFUSED_V2, &unreadable), "scoped-units").unwrap();
+    assert_eq!(Value::from(other.reason), unreadable["reason"]);
+    assert!(other.hub.is_none());
+    assert!(Refusal::read(&line("hgl-refused-v3 ", &blocked), "scoped-units").is_none());
+    for bad in [
+        example!("forge/receiver-refusal.v2.examples/bad/hub-without-found"),
+        example!("forge/receiver-refusal.v2.examples/bad/no-nonce"),
+    ] {
+        assert!(Refusal::read(&line(REFUSED_V2, &bad), "scoped-units").is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn a_missing_repository_needs_a_single_receiver_diagnostic() {
     let missing = "remote: Error: the forge has no repository 7";
     let refusal = NoAnswer(format!("{missing}    \nerror: failed to push\n"));

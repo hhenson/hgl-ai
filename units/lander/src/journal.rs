@@ -3240,15 +3240,26 @@ impl Journal {
             }),
             refusal => refusal,
         };
-        let why = refusal.as_ref().map(|r| r.reason.clone());
-        self.sent = Sent::Yes(refusal);
-        let message = match why {
-            Some(why) => format!("the forge refused attempt {}: {why}", record.nonce),
+        let message = match &refusal {
+            Some(refusal) => {
+                let mut message = format!(
+                    "the forge refused attempt {}: {}",
+                    record.nonce, refusal.reason
+                );
+                if let Some(hub) = &refusal.hub {
+                    message.push_str(&format!(
+                        " ({} {} at {}, after {})",
+                        hub.stream, hub.subject, hub.found, hub.after
+                    ));
+                }
+                message
+            }
             None => format!(
                 "the push of attempt {} failed, no reason given",
                 record.nonce
             ),
         };
+        self.sent = Sent::Yes(refusal);
         Err(PushRefused(message).into())
     }
 
