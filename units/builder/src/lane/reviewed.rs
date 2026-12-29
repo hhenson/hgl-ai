@@ -256,9 +256,13 @@ impl Lane {
                 .get(name)
                 .with_context(|| format!("no {dir}/{name}"))?;
             let text = self.blob(src, object)?;
-            let recipe = Recipe::parse(&text)
-                .map_err(crate::recipe::RecipeError::told)
-                .with_context(|| format!("{dir}/{name}"))?;
+            let recipe = if name == "tests.toml" {
+                Recipe::test_plan(&text)
+            } else {
+                Recipe::parse(&text)
+            }
+            .map_err(crate::recipe::RecipeError::told)
+            .with_context(|| format!("{dir}/{name}"))?;
             ensure!(
                 recipe.repo == repo && recipe.unit.as_deref() == Some(unit),
                 "{dir}/{name} names another unit or repository"
@@ -346,7 +350,7 @@ impl Lane {
                 anyhow::bail!("units/{unit}/{path} is not in its reviewed plan");
             }
         }
-        let tests = Recipe::parse(&plan.tests)?;
+        let tests = Recipe::test_plan(&plan.tests)?;
         for steps in [&plan.recipe.steps, &tests.steps] {
             if let Some((step, path)) = unreviewed(steps, &own, &plan.files) {
                 anyhow::bail!("step {step} names {path}, which is not in its reviewed plan");

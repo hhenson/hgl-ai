@@ -113,7 +113,7 @@ fn plan(
 }
 
 fn tests_of(text: &str) -> Result<Recipe> {
-    Recipe::parse(text).map_err(|e| match e.told() {
+    Recipe::test_plan(text).map_err(|e| match e.told() {
         RecipeError::Parse(place) => anyhow::anyhow!("tests.toml: {place}"),
         e => anyhow::anyhow!("tests.toml: {e}"),
     })
