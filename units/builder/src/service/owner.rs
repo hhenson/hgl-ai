@@ -426,16 +426,20 @@ impl Worker {
                 })
                 .await?)
         });
-        let warnings = match rest.await {
-            Ok(warnings) => warnings,
-            Err(error) => [Some(error.to_string()), None, None],
+        let observed = match rest.await {
+            Ok(warnings) => warnings.map(Some),
+            // A failed attempt did not tell us whether the shell or command errors cleared.
+            Err(error) => [Some(Some(error.to_string())), None, None],
         };
         let mut previous = self.cleanup_warnings.lock().unwrap();
         for (index, (activity, error)) in ["cleanup", "shells", "commands"]
             .into_iter()
-            .zip(warnings)
+            .zip(observed)
             .enumerate()
         {
+            let Some(error) = error else {
+                continue;
+            };
             if !all || previous[index] != error {
                 if let Some(error) = &error {
                     tracing::warn!(activity, %error, "cannot free all that ended");
