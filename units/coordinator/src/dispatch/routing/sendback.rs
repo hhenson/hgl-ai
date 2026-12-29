@@ -535,14 +535,17 @@ impl Row {
     /// whichever came first here. The first Ready of a visit only says that the
     /// change can go on.
     fn elsewhere(&self, gates: &[&Refusal], ready: At) -> bool {
+        let newest = gates.iter().map(|r| r.at()).reduce(At::or_newer);
+        if !newest.is_some_and(|at| ready.newer(&at)) {
+            return false;
+        }
         let Some(now) = self.review.visit() else {
             return false;
         };
         let order = self.routing.sendback.as_ref().filter(|o| self.visits(o));
         let mut before = [self.routing.rests_on(&now), order.map(Order::visit)].into_iter();
-        let again = before.any(|at| at.is_some_and(|at| ready.newer(&at)));
-        let newest = gates.iter().map(|r| r.at()).reduce(At::or_newer);
-        again && newest.is_some_and(|at| ready.newer(&at))
+        before.any(|at| at.is_some_and(|at| ready.newer(&at)))
+            || self.review.repeated_ready(&now.head, ready)
     }
 
     /// The same of the failed gates in force, also where `main` has moved on.
