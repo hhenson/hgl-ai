@@ -2,7 +2,7 @@
 //! the two of a dependency, which v2 only reads, and the close with its reason.
 use super::asked::{Asked, Op};
 use super::{Record, Sent, Stop};
-use crate::adaptor::ForgejoForge;
+use crate::adaptor::{ForgejoForge, closes::Bounds};
 use crate::{
     Error, MAX_JSON, MAX_LIST, PAGE_LIMIT, Result,
     fact::timestamp,
@@ -65,6 +65,8 @@ pub(super) struct Target<'a> {
     pub asked: &'a Asked,
     /// The account of the adaptor's token.
     pub writer: u64,
+    /// Timeline bounds for confirming an earlier close by this key.
+    pub close_bounds: Bounds,
     /// When this attempt began: before it sends anything.
     pub begun: Time,
     /// Clock-skew lookback subtracted from `?since=` timestamps.
@@ -652,7 +654,7 @@ impl Target<'_> {
                 };
                 last = last.max(id);
                 let later = sent.is_some_and(|sent| id > sent.after);
-                if later && self.is_change(row) {
+                if later && self.is_change(row) && self.close_bounds.contains(row) {
                     if row["user"]["id"] == writer
                         || legacy_close && sent.is_some_and(|s| s.answered)
                     {
