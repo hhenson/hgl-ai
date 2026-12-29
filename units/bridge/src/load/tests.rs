@@ -364,6 +364,52 @@ impl T {
     fn advance(&self, seconds: i64) {
         self.p.clock.advance(chrono::Duration::seconds(seconds));
     }
+
+    /// `/work` as a volume, whose looks the test follows. Before the first sample.
+    fn work_root(&self) -> WorkRoot<'_> {
+        self.machine.has("/work", "w", 70);
+        let (asked, answered) = self
+            .machine
+            .with("/work", |disk| (disk.asked.clone(), disk.answered.clone()));
+        WorkRoot {
+            machine: &self.machine,
+            asked,
+            answered,
+        }
+    }
+}
+
+/// The looks at the work root, one of each sample. Each is taken by one call here, so no
+/// event of an earlier sample stands for a later one.
+struct WorkRoot<'a> {
+    machine: &'a Play,
+    asked: Arc<tokio::sync::Notify>,
+    answered: Arc<tokio::sync::Notify>,
+}
+
+impl WorkRoot<'_> {
+    /// The look of this sample has ended.
+    async fn answered(&self) {
+        self.asked.notified().await;
+        self.answered.notified().await;
+    }
+
+    /// The next look gives no answer until the test drops what this returns.
+    fn holds(&self) -> std::sync::mpsc::Sender<()> {
+        let (release, hangs) = std::sync::mpsc::channel();
+        self.machine.with("/work", |disk| {
+            disk.hangs = Some(Arc::new(Mutex::new(hangs)));
+        });
+        release
+    }
+
+    /// Let the look that is held answer, and wait until it has. Later ones are not held.
+    async fn answers(&self, release: std::sync::mpsc::Sender<()>) {
+        self.asked.notified().await;
+        self.machine.with("/work", |disk| disk.hangs = None);
+        drop(release);
+        self.answered.notified().await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -522,6 +568,7 @@ async fn the_hubs_store_goes_by_the_host_file_as_it_is_at_each_sample() {
 async fn a_monitor_port_that_does_not_answer_holds_up_no_document() {
     let t = T::new(&hub_host(60, 85));
     t.port.set(Some(Err("connection refused")));
+    let work = t.work_root();
     let load = t.start();
     let (store, health) = t.store(&load, "20261218T120910Z").await;
     assert_eq!(store, Value::Null);
@@ -530,20 +577,28 @@ async fn a_monitor_port_that_does_not_answer_holds_up_no_document() {
         "{health}"
     );
     t.port.asked.notified().await;
+    work.answered().await;
 
-    // One that takes the question and says nothing.
+    // One that takes the question and says nothing. The work root answers late, and before
+    // the clock passes the wait that both have.
     t.port.set(None);
+    let held = work.holds();
     t.advance(30);
     t.port.asked.notified().await;
+    work.answers(held).await;
     t.advance(5);
     let mut shown = load.shown.0.subscribe();
     let late = |state: &State| {
         let wrong = state.wrong.as_ref();
         wrong.is_some_and(|w| w.contains("no answer in 5 s"))
     };
-    let written = shown.wait_for(late).await.unwrap().written.clone();
+    let state = shown.wait_for(late).await.unwrap();
+    let (written, wrong) = (state.written.clone(), state.wrong.clone().unwrap());
+    drop(state);
+    assert!(!wrong.contains("work root"), "{wrong}");
     let doc = t.written(&written.unwrap()).await;
     assert_eq!(doc["now"]["load_1"], 2.0);
+    assert_eq!(doc["now"]["disk_used_bytes"], 70);
     assert!(doc.get("hub_store").is_none(), "{doc}");
 
     t.port.uses(1);
@@ -558,15 +613,20 @@ async fn a_queued_monitor_reply_past_the_deadline_is_left_out() {
     for delay in [4, 6] {
         let t = T::new(&hub_host(60, 85));
         t.port.uses(70);
+        let work = t.work_root();
         let load = t.start();
         let (store, _) = t.store(&load, "20261218T120910Z").await;
         assert_eq!(store["level"], "warn");
         t.port.asked.notified().await;
+        work.answered().await;
 
         let (release, gate) = tokio::sync::oneshot::channel();
         *t.port.gate.lock().unwrap() = Some(gate);
+        let held = work.holds();
         t.advance(30);
         t.port.asked.notified().await;
+        // The work root has answered in time, whatever becomes of the port.
+        work.answers(held).await;
         // Both the timer and the reply can be ready before the sampler runs.
         t.advance(delay);
         release.send(()).unwrap();
@@ -586,7 +646,9 @@ async fn a_queued_monitor_reply_past_the_deadline_is_left_out() {
             .unwrap();
         let doc = t.written(&second).await;
         assert_eq!(doc["now"]["load_1"], 2.0);
+        assert_eq!(doc["now"]["disk_used_bytes"], 70);
         let health = load.check().line();
+        assert!(!health.contains("the work root"), "{health}");
         if delay == 6 {
             assert!(doc.get("hub_store").is_none(), "{doc}");
             assert!(
