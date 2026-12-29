@@ -15,7 +15,6 @@ Its name on the hub, with its major version:
 | --- | --- | --- |
 | Event | `evt.<unit>.<name>.v<N>` | `evt.builder.built.v1` |
 | Request | `req.<unit>.<name>.v<N>` | `req.rules.set.v1` |
-| Request-specific reply | `reply.<unit>.<name>.v<N>` extending `reply.v1` | `reply.tester.programs.v1` |
 | Document | `doc.<unit>.<name>.v<N>`; a document's key is left out | `doc.tester.run.v1`, `doc.rules.v1` |
 | Note | `note.<kind>.v<N>` | `note.assign.v1` |
 | A unit's ways out | `override.<unit>.v<N>` | `override.lander.v1` |
@@ -170,9 +169,10 @@ compile-only gate carries `proof` set to `compiled` for its `tree` and
 `base_sha`. Omitting `compile_only` keeps the ordinary gate.
 
 The lander can later send `req.tester.programs.v1` for a kept build.
-`reply.tester.programs.v1` reports each requested program or refuses with
-`value.kind` set to `build_not_kept` if the build has gone. Neither compilation
-nor program results count as a verdict on the tree.
+The tester answers with `reply.v1`. Its `value` follows `programs-answer.v1`.
+A `done` reply reports each requested program. If the build has gone, the
+tester replies `refused` with a reason and `value.kind` set to `build_not_kept`.
+Neither compilation nor program results count as a verdict on the tree.
 
 ## Rights follow the names
 

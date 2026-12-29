@@ -31,8 +31,8 @@
       ],
       "properties": {
         "purpose": {"const": "gate"},
-        "notify": {"type": "null"},
-        "notify_parts": {"type": "null"},
+        "notify": {"enum": []},
+        "notify_parts": {"enum": []},
         "worktree": {"const": false},
         "steps": {
           "items": {
@@ -41,7 +41,7 @@
             }
           }
         },
-        "without": {"type": "null"},
+        "without": {"enum": []},
         "unit": {"$ref": "evt.builder.built.v2.schema.json#/properties/unit"},
         "packed": {"$ref": "evt.builder.built.v2.schema.json#/properties/packed"},
         "replaces": {"$ref": "evt.builder.built.v2.schema.json#/properties/replaces"},
