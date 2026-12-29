@@ -405,7 +405,9 @@ async fn a_first_observation_of_an_unannounced_return_needs_a_new_review() -> Re
         &settings,
         rows.replace("tier3_paths=[]", "tier3_paths=[]\nowner_bar=true"),
     )?;
-    let old = crate::independence::architect_signoff(&fleet.rig.staged, facts.last().unwrap());
+    let mut old = crate::independence::architect_signoff(&fleet.rig.staged, facts.last().unwrap());
+    old.env.seat = None;
+    old.env.seat_parts = Some(serde_json::from_value(old.body["reviewer"].clone())?);
     let mut fresh = old.clone();
     fresh.env.id = "fresh-signoff".into();
     fresh.body["evidence"] = json!("Signed after the return.");
