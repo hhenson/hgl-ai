@@ -580,7 +580,21 @@ async fn a_finding_reads_the_base_of_a_later_writer_family_delta_only_to_wait() 
 
 #[tokio::test]
 async fn idle_merges_need_the_same_diff_at_every_push_and_a_new_gate() -> Result<()> {
-    for rename in [false, true] {
+    fn insert_review(peers: &mut Peers, seq: u64, mut review: Message) {
+        review.place.seq = seq;
+        peers.events.insert(seq as usize - 1, review);
+        for event in &mut peers.events[seq as usize..] {
+            event.place.seq += 1;
+        }
+        let work = peers.work.values_mut().next().unwrap();
+        work.build += 1;
+        work.verdict += 1;
+        peers.asked.trail[2].1 += 1;
+        peers.asked.after += 1;
+        peers.asked.began += 1;
+    }
+
+    for (rename, middle) in [(false, false), (false, true), (true, false)] {
         let mut r = Rig::new().await?;
         let old = sibling(&r, rename).await?;
         let ws = &r.primary;
@@ -752,31 +766,36 @@ async fn idle_merges_need_the_same_diff_at_every_push_and_a_new_gate() -> Result
             );
             assert!(journal.record().is_none());
             peers.events[12].body["tree"] = tree;
+            if middle {
+                // B can supply the review for C, but a finding on A
+                // received while C waits still needs a later answer.
+                let mut clean = second_review(&peers.events[5], "middle", 25, "clean")?;
+                clean.env.about.as_mut().unwrap().head = Some(pushed[0].clone());
+                clean.body["head"] = json!(pushed[0]);
+                let base = ws.parents_of(&pushed[0]).await?[1].clone();
+                clean.body["main"] = json!(base);
+                clean.body["receipt_checkout"]["main"] = json!(base);
+                insert_review(&mut peers, 10, clean);
+            }
             // A disputed source cannot contribute even if the finding
             // only arrives after both pushes.
             let mut delayed = second_review(&peers.events[5], "delayed", 23, "findings")?;
-            delayed.place.seq = 16;
+            delayed.place.seq = peers.events.len() as u64 + 1;
             peers.events.push(delayed);
             let err = scoped_attempt(&r, &mut journal, &peers, scope)
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains("first missing"), "{err}");
-            peers.events.pop();
-
+            assert!(journal.record().is_none());
+            let mut finding = peers.events.pop().unwrap();
+            if middle {
+                // The same finding before B's clean review is answered.
+                finding.place.seq = 6;
+                peers.events[5] = finding;
+            }
+        }
+        if !rename && !middle {
             // The receiver saw the move before Forge reported it.
-            let insert_review = |peers: &mut Peers, seq: u64, mut review: Message| {
-                review.place.seq = seq;
-                peers.events.insert(seq as usize - 1, review);
-                for event in &mut peers.events[seq as usize..] {
-                    event.place.seq += 1;
-                }
-                let work = peers.work.values_mut().next().unwrap();
-                work.build += 1;
-                work.verdict += 1;
-                peers.asked.trail[2].1 += 1;
-                peers.asked.after += 1;
-                peers.asked.began += 1;
-            };
             peers.asked.trail[1].1 = 6;
             let finding = second_review(&peers.events[5], "finding", 22, "findings")?;
             insert_review(&mut peers, 7, finding);
@@ -813,8 +832,17 @@ async fn idle_merges_need_the_same_diff_at_every_push_and_a_new_gate() -> Result
         let landed = h.fetch(&id).await?.unwrap();
         let receipt = &landed.body["review"]["stages"][0];
         assert_eq!(receipt["carry"], if rename { "exact" } else { "merge" });
-        assert_eq!(receipt["seq"], if rename { 16 } else { 6 });
-        if !rename {
+        assert_eq!(
+            receipt["seq"],
+            if rename {
+                16
+            } else if middle {
+                10
+            } else {
+                6
+            }
+        );
+        if !rename && !middle {
             assert_eq!(landed.body["review"]["stages"][1]["seq"], 8);
         }
     }

@@ -1,6 +1,6 @@
 //! An idle follow has a projected Ready and no writer turn. A reproducible
 //! merge explains that gap. Only an unchanged PR diff can also carry review.
-use super::{Checked, Target, Writers, carry, ready, reviews, turn};
+use super::{Checked, Review, Target, Writers, carry, ready, reviews, turn};
 use crate::git::{GitWorkspace, MOST_LIST, full_head};
 use crate::{
     journal::Asked,
@@ -144,6 +144,44 @@ async fn unchanged(
     Ok(true)
 }
 
+// The coordinator keeps findings across earlier heads even though only one
+// visit supplies clean credit. Include the whole checkout history of each
+// disputed head so reviews can recognize revoked answers and redeliveries.
+fn other_finding<'a>(
+    t: Target<'_>,
+    source: &str,
+    events: &[&'a Message],
+    writers: &Writers,
+    revoked: impl Fn(&str, u64) -> bool,
+) -> Result<Option<Review<'a>>, String> {
+    let mut groups = BTreeMap::<&str, Vec<&Message>>::new();
+    for &m in events {
+        if m.env.kind == "evt.roles.receipt"
+            && m.body["repo"] == t.repo
+            && m.body["pr"] == t.pr
+            && let Some(head) = m.body["head"].as_str()
+            && head != source
+            && head != t.head
+            && full_head(head)
+        {
+            groups.entry(head).or_default().push(m);
+        }
+    }
+    let mut latest: Option<Review<'a>> = None;
+    for (head, group) in groups {
+        if !group.iter().any(|m| m.body["verdict"] == "findings") {
+            continue;
+        }
+        let prior = reviews(Target { head, ..t }, &group, writers, 0, &revoked)?;
+        latest = latest
+            .into_iter()
+            .chain(prior.eligible)
+            .filter(|r| r.event.body["verdict"] == "findings")
+            .max_by_key(Review::seq);
+    }
+    Ok(latest)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn extend(
     ws: &GitWorkspace,
@@ -189,6 +227,10 @@ pub(crate) async fn extend(
         if prior.eligible.is_empty() {
             continue;
         }
+        let Ok(finding) = other_finding(t, parent, events, writers, &revoked) else {
+            return;
+        };
+        prior.eligible.extend(finding);
 
         // Only the latest reviewed visit can contribute. First judge the
         // strongest possible proof, without reading any receipt-named SHA.
