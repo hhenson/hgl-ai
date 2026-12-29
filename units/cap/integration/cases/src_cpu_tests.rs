@@ -188,7 +188,10 @@ case "$*" in
 esac"#,
             );
             let output = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap()])
+                .args([
+                    "--exact",
+                    "cpu::tests::integration::the_subreaper_leaves_the_weight_helper_to_its_owner",
+                ])
                 .env(CASE, "1")
                 .env("PATH", dir.path())
                 .env("HGL_AI_HOST_FILE", dir.path().join("host.toml"))

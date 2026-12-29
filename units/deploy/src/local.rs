@@ -290,6 +290,15 @@ fn supervised(verb: &str, out: sys::Output) -> Result<String> {
     Ok(out.stdout)
 }
 
+/// The host that keeps the artifacts of a verified build: that of the work it states, where
+/// it did none itself. The builder there reads them with no look for their host first
+/// (hgl-ai#6778).
+fn artifact_host(build: &Value) -> Result<&str> {
+    let reused = build["reused"]["host"].as_str();
+    let host = reused.or_else(|| build["host"].as_str());
+    host.context("missing artifact host")
+}
+
 impl Local {
     async fn helper(&self, verb: &str) -> Result<String> {
         let limits = self.live.get();
@@ -316,10 +325,11 @@ impl Local {
     /// The answer for one range of the program, and the ID of the request that got it. A
     /// refusal is final for its ID and a silence can be a lost answer, so each try is a new
     /// request. `taken` is the request before, whose bytes are in the file: the builder can
-    /// free them. A piece that did not come is never named so.
+    /// free them. A piece that did not come is never named so. Each try goes to `host`.
     async fn piece(
         &self,
         h: &dyn Hub,
+        host: &str,
         build: &str,
         bytes: &str,
         taken: Option<&str>,
@@ -332,7 +342,7 @@ impl Local {
         let mut tries = 0;
         loop {
             let limits = self.live.get();
-            let draft = Draft::new("req.builder.artifact", body.clone());
+            let draft = Draft::new("req.builder.artifact", body.clone()).host(host);
             let e = match ask_with_id(h, limits.ask_wait(), draft).await {
                 Err(e) if e.is::<NoAnswer>() || e.is::<Refusal>() => e,
                 other => return other,
@@ -343,7 +353,7 @@ impl Local {
                 let bytes = bytes.into();
                 return Err(e.context(Unfetched { why, bytes, tries }));
             }
-            tracing::warn!(%build, %bytes, tries, %why, "asking for the piece again");
+            tracing::warn!(%host, %build, %bytes, tries, %why, "asking for the piece again");
             report.while_waiting().await?;
         }
     }
@@ -368,6 +378,7 @@ impl Local {
                         .is_some_and(|a| a.contains(&json!(self.artifact)))),
             "missing program artifact"
         );
+        let host = artifact_host(build)?;
         let mut file = tempfile::NamedTempFile::new_in(&self.stage)?;
         let mut offset = 0;
         let mut size = None;
@@ -376,7 +387,7 @@ impl Local {
         loop {
             let bytes = format!("{offset}-{}", offset + 65536);
             let (id, reply) = self
-                .piece(h, &main.build, &bytes, taken.as_deref(), report)
+                .piece(h, host, &main.build, &bytes, taken.as_deref(), report)
                 .await?;
             let n = reply["size"].as_u64().context("missing artifact size")?;
             ensure!(
@@ -625,13 +636,26 @@ mod tests {
         let data = base64::engine::general_purpose::STANDARD.encode(vec![7; left.min(65536)]);
         Reply::value(json!({"size":SIZE,"mode":mode,"data":data}))
     }
-    /// Fetch a program of `SIZE` bytes. The requests are played in their order, and those
-    /// after the last play get their bytes.
+    /// A passed build with the program, whose record says this of its hosts.
+    fn built(hosts: Value) -> Value {
+        let mut build = json!({"steps":[{"status":"pass","artifacts":["program"]}]});
+        let fields = hosts.as_object().unwrap().clone();
+        build.as_object_mut().unwrap().extend(fields);
+        build
+    }
     async fn fetch(plays: &[Play]) -> Fetched {
+        fetch_of(&built(json!({"host":"host-a"})), plays).await
+    }
+    /// Fetch a program of `SIZE` bytes from the builder on `host-a`. The requests are played
+    /// in their order, and those after the last play get their bytes. A request without an
+    /// address would reach the builder on `host-b`, which gets none.
+    async fn fetch_of(build: &Value, plays: &[Play]) -> Fetched {
         use futures::StreamExt;
         let (hub, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
         hub.only("req.builder.artifact", &["deploy"]);
-        let (deploy, builder) = (hub.connect("deploy"), hub.connect("builder"));
+        hub.unit("builder", "builder", true);
+        let deploy = hub.connect("deploy");
+        let (builder, peer) = (hub.connect("builder.host-a"), hub.connect("builder.host-b"));
         let stage = tempfile::tempdir().unwrap();
         let local = Local {
             helper: "/helper".into(),
@@ -642,13 +666,19 @@ mod tests {
             host_file: PathBuf::new(),
             live: Live::default(),
         };
-        let build = json!({"steps":[{"status":"pass","artifacts":["program"]}]});
-        let mut asks = builder.requests("builder").await.unwrap();
+        let mut asks = builder.addressed_requests("builder").await.unwrap();
+        let mut others = peer.requests("builder").await.unwrap();
         let mut asked = Vec::new();
         let play = async {
             let mut plays = plays.iter().copied();
             loop {
-                let ask = asks.next().await.unwrap().unwrap();
+                let ask = tokio::select! {
+                    ask = asks.next() => ask.unwrap().unwrap(),
+                    other = others.next() => {
+                        let other = other.unwrap().unwrap();
+                        panic!("a request to the peer: {:?}", other.message.unwrap().env);
+                    }
+                };
                 let m = ask.message.as_ref().unwrap();
                 asked.push(m.clone());
                 let body = |reply: Reply| reply.body(&m.env.id);
@@ -668,7 +698,7 @@ mod tests {
         let mut parts = Parts::default();
         let main = Image::parse(A).unwrap();
         let hash = tokio::select! {
-            hash = local.snapshot(&deploy, &build, &main, &mut parts) => hash,
+            hash = local.snapshot(&deploy, build, &main, &mut parts) => hash,
             () = play => unreachable!(),
         };
         Fetched {
@@ -678,13 +708,14 @@ mod tests {
             stage,
         }
     }
-    /// The ranges asked for. Each request has its own ID, and names as taken the last one
-    /// that got its bytes: those in `failed` got none.
+    /// The ranges asked for. Each request has its own ID and names the host that keeps the
+    /// program. It names as taken the last one that got its bytes: those in `failed` got none.
     fn ranges(asked: &[Message], failed: &[usize]) -> Vec<String> {
         let ids: Set<_> = asked.iter().map(|m| &m.env.id).collect();
         assert_eq!(ids.len(), asked.len());
         let mut taken = None;
         for (n, m) in asked.iter().enumerate() {
+            assert_eq!(m.env.host.as_deref(), Some("host-a"), "{n}");
             assert_eq!(m.body.get("taken").and_then(Value::as_str), taken, "{n}");
             if !failed.contains(&n) {
                 taken = Some(m.env.id.as_str());
@@ -714,6 +745,28 @@ mod tests {
         check_whole(&fetched);
         assert_eq!(fetched.parts, 3);
         assert_eq!(ranges(&fetched.asked, &[]), RANGES);
+    }
+    /// hgl-ai#6778: the build that did the work can be another, on this host or not.
+    #[tokio::test(start_paused = true)]
+    async fn a_reused_build_is_fetched_from_the_host_that_did_the_work() {
+        let reused = json!({"from":"20261218-150000-000000","host":"host-a","how":"pass"});
+        for host in ["host-a", "host-b"] {
+            let build = built(json!({"host":host,"reused":reused}));
+            let fetched = fetch_of(&build, &[Play::Bytes, Play::Lost]).await;
+            check_whole(&fetched);
+            let want = [RANGES[0], RANGES[1], RANGES[1], RANGES[2], RANGES[3]];
+            assert_eq!(ranges(&fetched.asked, &[1]), want);
+        }
+    }
+    /// hgl-ai#6778
+    #[tokio::test(start_paused = true)]
+    async fn a_build_that_names_no_host_is_asked_of_nobody() {
+        let fetched = fetch_of(&built(json!({})), &[]).await;
+        let e = fetched.hash.unwrap_err();
+        assert_eq!(e.to_string(), "missing artifact host");
+        assert!(!passing(&e));
+        assert!(fetched.asked.is_empty());
+        assert_eq!(std::fs::read_dir(fetched.stage.path()).unwrap().count(), 0);
     }
     /// hgl-ai#6617
     #[tokio::test(start_paused = true)]
