@@ -49,6 +49,24 @@ pub(super) struct Train {
 }
 
 impl Train {
+    pub(super) fn dispatches(&self) -> bool {
+        self.dispatch
+    }
+
+    pub(super) fn can_judge_later(&self) -> bool {
+        !self.passed && !self.again
+    }
+
+    pub(super) fn start_formation(&mut self) {
+        *self = Self {
+            live: self.live,
+            plan_only: self.plan_only,
+            gate: self.gate,
+            dispatch: self.dispatch,
+            ..Self::default()
+        };
+    }
+
     pub(super) fn live() -> Self {
         Self {
             live: true,
@@ -381,8 +399,9 @@ impl Lander {
         lane: &mut Lane,
         r: &Repo,
         s: &Settings,
-        mut asks: Vec<(LandAsk, (usize, usize))>,
+        asks: &[(LandAsk, (usize, usize))],
         refused_visits: &BTreeSet<u64>,
+        first: Option<&TrainGate>,
     ) -> Result<()> {
         let (lease, order, active, jobs, mut answers) = {
             let mut slot = r.slot.lock().await;
@@ -395,6 +414,10 @@ impl Lander {
                 journal.train_answers().clone(),
             )
         };
+        ensure!(
+            first.is_none() || active.as_ref() == first,
+            "train gate changed"
+        );
         let mut plans = Vec::new();
         let mut candidates: Vec<Candidate<'_>> = Vec::new();
         let pinned = active
@@ -411,16 +434,16 @@ impl Lander {
             .map(|m| &m.request)
             .zip(0..)
             .collect();
-        asks.sort_by_key(|(ask, _)| places.get(&ask.request).copied().unwrap_or(usize::MAX));
-        let dispatch_pinned = active.is_some() && lane.train.as_ref().expect("preview").dispatch;
-        let mut deferred = Vec::new();
+        let mut ordered: Vec<_> = asks.iter().collect();
+        ordered.sort_by_key(|(ask, _)| places.get(&ask.request).copied().unwrap_or(usize::MAX));
+        let mut deferred = BTreeSet::new();
         let mut ready = Vec::new();
         let mut statuses = Vec::new();
-        for entry in &asks {
+        for entry in ordered {
             let (ask, place) = entry;
             // Give the pinned gate its landing decision before judging another train.
-            if dispatch_pinned && !pinned.contains(&ask.request) {
-                deferred.push(entry.clone());
+            if first.is_some() && !pinned.contains(&ask.request) {
+                deferred.insert(ask.request.as_str());
                 continue;
             }
             self.keep_lease(&lane.repo, r, s).await?;
@@ -663,16 +686,12 @@ impl Lander {
             self.check_train_enabled(&lane.repo)?;
         }
         train.again = active.is_some() && gate.is_none() && train.draining.is_none();
-        if dispatch_pinned && gate == active {
+        if first.is_some() {
             // Keep the admission order of the deferred asks for the next train.
             ready.extend(
                 order
                     .iter()
-                    .filter(|member| {
-                        deferred
-                            .iter()
-                            .any(|(ask, _)| ask.request == member.request)
-                    })
+                    .filter(|member| deferred.contains(member.request.as_str()))
                     .cloned(),
             );
         }
@@ -750,10 +769,6 @@ impl Lander {
                 self.tell(ask, &body).await?;
                 lane.told.insert(ask.request.clone(), body);
             }
-        }
-        if !deferred.is_empty() {
-            self.hold_train(lane, &deferred, "waiting for the preceding train to land")
-                .await?;
         }
         Ok(())
     }

@@ -22,27 +22,32 @@ async fn an_ask_appended_during_judgement_does_not_delay_a_passed_train() -> Res
     let (run, later) = repository(&["src/a", "src/b", "src/c"], 1).await?;
     assert!(!run.lander.exercise_train("demo").await?);
     let tip = saved_tip(&run).await?;
-    pass_tip(&run, &tip).await?;
-    let [waiting, joining] = later.try_into().expect("two more asks");
+    let [waiting, joining]: [Draft; 2] = later.try_into().expect("two more asks");
     assert_eq!(
         run.fleet.ask("coordinator", waiting).await?.state,
         Said::Accepted
     );
     caught_up(&run).await?;
+    assert!(!run.lander.exercise_train("demo").await?);
+    let status = told(&run.hub, 35).pop().unwrap();
+    assert!(row(&status, 9).1.starts_with("next train member"));
 
+    pass_tip(&run, &tip).await?;
+    let hub = run.fleet.hub("lander");
+    let mut visits = hub.doc_get(VISITS).await?.unwrap();
+    visits.value["seen"].as_object_mut().unwrap().remove("35");
+    hub.doc_update(VISITS, visits.value, visits.revision).await?;
+    let hooks = run.fleet.rig.primary.path().join("hooks");
+    std::fs::write(hooks.join("moves-35"), "")?;
+    base_edit(&run, 35).await?;
     let questions = run.fleet.rig.primary.path().join("hooks/questions");
     let before = std::fs::read_to_string(&questions)?.len();
-    let judging = run.hub.gate("get:doc.rules.rules");
-    let append = async {
-        judging.reached().await;
-        let reply = run.fleet.ask("coordinator", joining).await;
-        judging.open();
-        assert_eq!(reply?.state, Said::Accepted);
-        Ok::<_, anyhow::Error>(())
-    };
-    let (appended, round) = tokio::join!(append, run.lander.exercise_train("demo"));
-    appended?;
-    assert!(round?);
+    let mut round = pin!(run.lander.exercise_train("demo"));
+    let judging = held_at(&run.hub, round.as_mut(), "get:doc.rules.rules", |_| true).await;
+    let reply = run.fleet.ask("coordinator", joining).await;
+    judging.open();
+    assert_eq!(reply?.state, Said::Accepted);
+    assert!(round.await?);
     assert_eq!(landings(&run.hub), [34]);
     assert_eq!(run.fleet.on(MAIN).await?, tip.merge);
     let queued = run.fleet.asks().await?;
@@ -55,6 +60,7 @@ async fn an_ask_appended_during_judgement_does_not_delay_a_passed_train() -> Res
     assert_eq!(prs, [&json!(35), &json!(36)]);
     let asked = std::fs::read_to_string(questions)?;
     assert!(asked[before..].lines().all(|pr| pr == "34"), "{asked}");
+    assert!(hooks.join("moves-35").exists());
     run.running.stop().await?;
     Ok(())
 }
