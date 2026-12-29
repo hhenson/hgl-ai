@@ -1,11 +1,12 @@
 //! Linux run slice records written by cap before it starts a command.
 
 use std::{
-    ffi::CString,
+    ffi::{CString, OsString},
     fs::File,
     io::{self, Read as _, Seek as _},
     os::{fd::FromRawFd as _, unix::ffi::OsStrExt as _},
     path::{Component, Path, PathBuf},
+    process::Command,
 };
 
 use serde::{Deserialize, Serialize};
@@ -47,6 +48,40 @@ pub fn valid_slice(name: &str) -> bool {
         && name
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b':'))
+}
+
+/// The runtime directory of the current systemd user.
+pub fn user_runtime_dir() -> PathBuf {
+    // SAFETY: getuid has no preconditions.
+    runtime_dir(std::env::var_os("XDG_RUNTIME_DIR"), unsafe {
+        libc::getuid()
+    })
+}
+
+fn runtime_dir(configured: Option<OsString>, uid: libc::uid_t) -> PathBuf {
+    configured
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(|| format!("/run/user/{uid}").into(), PathBuf::from)
+}
+
+/// Prepare a runtime CPU weight update for a validated slice.
+pub fn user_cpu_weight_command(slice: &str, weight: u32) -> io::Result<Command> {
+    cpu_weight_command(slice, weight, user_runtime_dir())
+}
+
+fn cpu_weight_command(slice: &str, weight: u32, runtime: PathBuf) -> io::Result<Command> {
+    if !valid_slice(slice) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid slice name",
+        ));
+    }
+    let mut command = Command::new("systemctl");
+    command
+        .args(["--user", "set-property", "--runtime", slice])
+        .arg(format!("CPUWeight={weight}"))
+        .env("XDG_RUNTIME_DIR", runtime);
+    Ok(command)
 }
 
 /// What the record proves about the processes in the slice.
@@ -240,6 +275,31 @@ mod tests {
 
     fn record() -> SliceRecord {
         SliceRecord::new(NAME.into(), GROUP.into(), "this".into()).unwrap()
+    }
+
+    #[test]
+    fn prepares_the_user_cpu_weight_command() {
+        let slice = "app-hgl_ai_author.slice";
+        for (configured, expected) in [
+            (Some("/run/example"), "/run/example"),
+            (Some(""), "/run/user/1001"),
+            (None, "/run/user/1001"),
+        ] {
+            let runtime = runtime_dir(configured.map(OsString::from), 1001);
+            let command = cpu_weight_command(slice, 25, runtime).unwrap();
+            assert_eq!(command.get_program(), "systemctl");
+            assert!(command.get_args().eq([
+                "--user",
+                "set-property",
+                "--runtime",
+                slice,
+                "CPUWeight=25",
+            ]));
+            assert!(command.get_envs().any(|(key, value)| {
+                key == "XDG_RUNTIME_DIR" && value == Some(std::ffi::OsStr::new(expected))
+            }));
+        }
+        assert!(cpu_weight_command("--bad.slice", 25, PathBuf::new()).is_err());
     }
 
     #[test]

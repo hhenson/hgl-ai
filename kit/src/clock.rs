@@ -11,6 +11,37 @@ use tokio::sync::watch;
 
 pub type Time = DateTime<Utc>;
 
+/// Read the host clock used for cap deadlines, when available.
+pub fn host_monotonic() -> Option<std::time::Duration> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        #[cfg(target_os = "linux")]
+        let clock = libc::CLOCK_MONOTONIC;
+        #[cfg(target_os = "macos")]
+        let clock = libc::CLOCK_UPTIME_RAW;
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: time is writable and the host supports the selected clock.
+        let status = unsafe { libc::clock_gettime(clock, &mut time) };
+        monotonic_duration(status, time.tv_sec.into(), time.tv_nsec.into())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    None
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn monotonic_duration(status: i32, seconds: i128, nanos: i128) -> Option<std::time::Duration> {
+    if status != 0 {
+        return None;
+    }
+    Some(std::time::Duration::new(
+        seconds.try_into().ok()?,
+        nanos.try_into().ok()?,
+    ))
+}
+
 #[async_trait]
 pub trait Clock: Send + Sync {
     fn now(&self) -> Time;
@@ -152,6 +183,17 @@ pub mod compact {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn converts_scripted_host_clock_reads() {
+        assert_eq!(
+            monotonic_duration(0, 5460, 40_000_000),
+            Some(std::time::Duration::new(5460, 40_000_000)),
+        );
+        assert_eq!(monotonic_duration(-1, 5460, 40_000_000), None);
+        assert_eq!(monotonic_duration(0, -1, 0), None);
+        assert_eq!(monotonic_duration(0, 0, -1), None);
+    }
 
     #[test]
     fn compact_stamps() {
