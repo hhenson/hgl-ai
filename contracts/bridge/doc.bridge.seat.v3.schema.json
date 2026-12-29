@@ -179,6 +179,102 @@
           },
           "arch": {
             "$ref": "../builder/req.builder.run.v2.schema.json#/properties/arch"
+          },
+          "result": {
+            "type": "object",
+            "description": "Optional display snapshot on an admitted build or test match. The bridge copies only the named fields present in the verified build record and, for note.test, the verified test run record. Writers omit logs, paths and private request data, including in step reasons. The snapshot leaves the scope and authority of the match unchanged.",
+            "properties": {
+              "build": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "$ref": "../builder/summary.v1.schema.json#/properties/id"
+                  },
+                  "head": {
+                    "$ref": "../builder/summary.v1.schema.json#/properties/head"
+                  },
+                  "platform": {
+                    "$ref": "../builder/summary.v1.schema.json#/properties/platform"
+                  },
+                  "arch": {
+                    "$ref": "../builder/summary.v1.schema.json#/properties/arch"
+                  },
+                  "host": {
+                    "$ref": "../builder/summary.v1.schema.json#/properties/host"
+                  },
+                  "status": {
+                    "$ref": "../builder/summary.v1.schema.json#/properties/status"
+                  },
+                  "steps": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "name": {
+                          "$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/name"
+                        },
+                        "status": {
+                          "$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/status"
+                        },
+                        "reason": {
+                          "$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/reason"
+                        },
+                        "selection": {
+                          "$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/selection"
+                        },
+                        "trigger_skip": {
+                          "$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/trigger_skip"
+                        },
+                        "left_for": {
+                          "$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/left_for"
+                        }
+                      },
+                      "required": [
+                        "name",
+                        "status"
+                      ],
+                      "oneOf": [
+                        {},
+                        {
+                          "required": [
+                            "log"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "artifacts"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "first_attempt"
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                "oneOf": [
+                  {},
+                  {
+                    "required": [
+                      "log_dir"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "asked"
+                    ]
+                  }
+                ]
+              },
+              "test": {
+                "$ref": "#/properties/asks/items/properties/result/properties/build"
+              }
+            },
+            "required": [
+              "build"
+            ]
           }
         },
         "required": [
