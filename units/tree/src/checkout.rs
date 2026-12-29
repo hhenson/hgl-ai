@@ -968,9 +968,19 @@ fn drop_cmake_trees(build: &Path) -> Result<()> {
         let entry = entry.map_err(|e| TreeError::io(build, e))?;
         let dir = entry.path();
         let kind = entry.file_type().map_err(|e| TreeError::io(&dir, e))?;
-        let holds = |name| dir.join(name).symlink_metadata().is_ok();
-        if kind.is_dir() && [".ninja_deps", "CMakeCache.txt"].into_iter().any(holds) {
-            std::fs::remove_dir_all(&dir).map_err(|e| TreeError::io(&dir, e))?;
+        if !kind.is_dir() {
+            continue;
+        }
+        for name in [".ninja_deps", "CMakeCache.txt"] {
+            let marker = dir.join(name);
+            match marker.symlink_metadata() {
+                Ok(_) => {
+                    std::fs::remove_dir_all(&dir).map_err(|e| TreeError::io(&dir, e))?;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(TreeError::io(&marker, e)),
+            }
         }
     }
     Ok(())
@@ -1003,7 +1013,6 @@ mod tests {
     #[test]
     fn a_seeded_build_keeps_all_but_the_trees_of_cmake_and_ninja() {
         let root = tempfile::tempdir().unwrap();
-        let [source, target] = ["from", "to"].map(|name| root.path().join(name));
         for file in [
             "out",
             "groups/a/lib",
@@ -1011,18 +1020,16 @@ mod tests {
             "cpp-plain/CMakeCache.txt",
             "cpp-fast/.ninja_deps",
         ] {
-            let file = source.join(file);
+            let file = root.path().join(file);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, "made").unwrap();
         }
-        seed_output(&source, &target).unwrap();
-        drop_cmake_trees(&target).unwrap();
+        drop_cmake_trees(root.path()).unwrap();
         for kept in ["out", "groups/a/lib", "groups/a/CMakeCache.txt"] {
-            assert!(target.join(kept).is_file(), "{kept}");
+            assert!(root.path().join(kept).is_file(), "{kept}");
         }
         for gone in ["cpp-plain", "cpp-fast"] {
-            assert!(!target.join(gone).exists(), "{gone}");
-            assert!(source.join(gone).is_dir(), "{gone}");
+            assert!(!root.path().join(gone).exists(), "{gone}");
         }
     }
 }

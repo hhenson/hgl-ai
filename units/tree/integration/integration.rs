@@ -443,6 +443,7 @@ fn a_copy_takes_no_roots_record_that_it_cannot_use() {
     assert!(!test.join("tmp/build-generation").exists());
     // It names the sources of the primary tree.
     assert!(!test.join("build/cpp").exists());
+    assert!(worker.join("build/cpp/.ninja_deps").is_file());
     // Not a regular file.
     fs::create_dir(&record).unwrap();
     let debug = dir(&f.ok(&["copy"], copy("debug", &f.head)));
