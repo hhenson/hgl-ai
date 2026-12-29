@@ -1,0 +1,31 @@
+{
+  "env": {
+    "id": "programs-result-1",
+    "kind": "reply.tester.programs",
+    "v": 1,
+    "time": "20261218T165200Z",
+    "sender": "tester.lab1"
+  },
+  "body": {
+    "id": "programs-1",
+    "state": "done",
+    "value": {
+      "build": "20261218-164110-a70101",
+      "programs": [
+        {
+          "name": "contract",
+          "status": "passed"
+        },
+        {
+          "name": "recipe",
+          "status": "failed"
+        },
+        {
+          "name": "missing",
+          "status": "not_run",
+          "reason": "Program absent from the pack"
+        }
+      ]
+    }
+  }
+}

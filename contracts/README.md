@@ -15,6 +15,7 @@ Its name on the hub, with its major version:
 | --- | --- | --- |
 | Event | `evt.<unit>.<name>.v<N>` | `evt.builder.built.v1` |
 | Request | `req.<unit>.<name>.v<N>` | `req.rules.set.v1` |
+| Request-specific reply | `reply.<unit>.<name>.v<N>` extending `reply.v1` | `reply.tester.programs.v1` |
 | Document | `doc.<unit>.<name>.v<N>`; a document's key is left out | `doc.tester.run.v1`, `doc.rules.v1` |
 | Note | `note.<kind>.v<N>` | `note.assign.v1` |
 | A unit's ways out | `override.<unit>.v<N>` | `override.lander.v1` |
@@ -154,6 +155,24 @@ common shapes:
   makes both streams; `common/hub.toml` names neither.
 - `doc.<unit>.<key>` is key `<key>` of the bucket `doc_<unit>`, and its revision is the
   bucket's.
+
+## Compiling a gate and running named programs
+
+Use `req.builder.run.v3` only once the builder and readers understand the new
+record and event. A v2 reader could ignore `compile_only` and start release
+tests. A v2 successful gate event requires that handoff.
+
+The lander sends `compile_only: {}` for compilation and packing alone, or
+names extra build steps in `compile_only.quick_steps`. The initial reply
+acknowledges the build id. The builder records the result in
+`doc.builder.build.v3` and publishes `evt.builder.built.v3`. Only a successful
+compile-only gate carries `proof` set to `compiled` for its `tree` and
+`base_sha`. Omitting `compile_only` keeps the ordinary gate.
+
+The lander can later send `req.tester.programs.v1` for a kept build.
+`reply.tester.programs.v1` reports each requested program or refuses with
+`value.kind` set to `build_not_kept` if the build has gone. Neither compilation
+nor program results count as a verdict on the tree.
 
 ## Rights follow the names
 

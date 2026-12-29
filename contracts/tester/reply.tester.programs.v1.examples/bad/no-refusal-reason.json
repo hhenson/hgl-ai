@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "programs-result-2",
+    "kind": "reply.tester.programs",
+    "v": 1,
+    "time": "20261221T165200Z",
+    "sender": "tester.lab1"
+  },
+  "body": {
+    "id": "programs-2",
+    "state": "refused",
+    "value": {
+      "build": "20261218-164110-a70101",
+      "kind": "build_not_kept"
+    }
+  }
+}

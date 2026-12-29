@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. reply.tester.programs, a whole reply. Specializes reply.v1 for req.tester.programs. The body id matches the request envelope id. The lander checks the exact build and one result per requested name with no others or duplicates. A missing program in a kept build is not_run. Even all passed gives no verdict on a tree and emits no evt.tester.verdict. A build no longer kept gets state refused with a human reason and the distinct kind build_not_kept. Other refusals such as an invalid request use reply.v1 with a reason alone.",
+  "$ref": "../common/reply.v1.schema.json",
+  "type": "object",
+  "properties": {
+    "verdict": {"enum": []},
+    "tree": {"enum": []},
+    "value": {
+      "type": "object",
+      "properties": {
+        "build": {"$ref": "../builder/summary.v1.schema.json#/properties/id"},
+        "verdict": {"enum": []},
+        "tree": {"enum": []},
+        "status": {"enum": []},
+        "passed": {"enum": []}
+      },
+      "required": [
+        "build"
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "state": {"const": "done"},
+        "value": {
+          "properties": {
+            "programs": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": {"$ref": "req.tester.programs.v1.schema.json#/properties/programs/items"},
+                  "status": {
+                    "enum": [
+                      "passed",
+                      "failed",
+                      "not_run"
+                    ]
+                  },
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "name",
+                  "status"
+                ]
+              }
+            },
+            "kind": {"enum": []}
+          },
+          "required": [
+            "programs"
+          ]
+        }
+      },
+      "required": [
+        "value"
+      ]
+    },
+    {
+      "properties": {
+        "state": {"const": "refused"},
+        "value": {
+          "properties": {
+            "kind": {"const": "build_not_kept"},
+            "programs": {"enum": []}
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      }
+    }
+  ]
+}
