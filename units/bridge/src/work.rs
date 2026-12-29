@@ -2353,7 +2353,9 @@ mod tests {
             "record":{"id":T1,"seat":seat,"summary_truncated":true},
             "last_message":text
         }));
-        result.diagnostics.insert("summary".into(), json!("preview"));
+        result
+            .diagnostics
+            .insert("summary".into(), json!("preview"));
         let first = json!({"end":"t2-end","turn":T1,"part":0,"text":prefix});
         let key = "doc.bridge.turn-message.t2-end.0";
         let revision = bus.hub.doc_create(key, first.clone()).await.unwrap();
@@ -2389,7 +2391,11 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("summary_truncated");
-        result.result.as_object_mut().unwrap().remove("last_message");
+        result
+            .result
+            .as_object_mut()
+            .unwrap()
+            .remove("last_message");
         assert_eq!(store_last_message(&bus, &seat, &turn, &result).await, None);
         let legacy = end_body(&turn, &result, now()).unwrap();
         assert_eq!(legacy["summary"], "preview");
