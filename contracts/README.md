@@ -158,6 +158,16 @@ common shapes:
 - `doc.<unit>.<key>` is key `<key>` of the bucket `doc_<unit>`, and its revision is the
   bucket's.
 
+## Receiver answers
+
+Install and lander validate `receiver-answer.v1` against its schema before using
+the answer. Both refuse an invalid `source.moved`.
+
+Forge produces the answer. Its answer deserialization is used to replay examples
+in tests, so the running receiver does not need to reject incoming answers. The
+typed replay drops `moved` and fails the new examples until the receiver change
+in hgl-ai#6881 adds and validates the field.
+
 ## Compiling a gate and running named programs
 
 Use `req.builder.run.v3` only once the builder and readers understand the new
@@ -295,8 +305,10 @@ Each mark binds the destination `land.repo`. For v6 take `issue` and `pr`
 from `land`, for v7 from **each** ordered member. The writer copies the
 task used for judgement, including the PR fallback when no task was named.
 The receiver checks the repository against the destination and the members
-against the locked PRs and merge chain. Require complete, unambiguous
-scopes consistent with all available evidence. Refuse duplicate PRs.
+against the locked PRs and merge chain. Compare repository names without
+regard to ASCII case when checking the destination, reconciling names
+within a turn and comparing the turn with every member. Require complete,
+unambiguous scopes consistent with all available evidence. Refuse duplicate PRs.
 The Forge facts list `issues` cannot supply a missing task.
 
 ### Evidence
@@ -354,8 +366,10 @@ last. Any failure refuses both refs.
 For example, in v7 `ok/units.json`, a receipt at 4105 refuses even though
 turns were read through 4110. With unchanged evidence, 200 valid turns
 at 4111–4310 for unrelated tasks allow both refs to advance. Replacing
-one with a review turn for demo issue 13, a turn naming PR 12, conflicting
-names or an unreadable place leaves both refs unchanged.
+one with a turn naming PR 12, conflicting names or an unreadable place
+leaves both refs unchanged. If the first relevant turn is a review for
+`Demo` issue 13 at 4200, it matches `demo` issue 13. The receiver reports
+`after` 4110 and `found` 4200 in `receiver-refusal.v1`.
 
 ### Rollout and recovery
 

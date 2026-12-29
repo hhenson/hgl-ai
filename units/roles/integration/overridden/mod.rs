@@ -9,7 +9,7 @@ impl Fixture {
     /// for this fixture's task.
     fn overrides(&self) -> Value {
         let mut j =
-            contract("roles/cmd.roles.turn.v2.examples/ok/ready-override.json")["request"].take();
+            contract("roles/cmd.roles.turn.v3.examples/ok/ready-override.json")["request"].take();
         for part in ["seat", "target", "override"] {
             j[part]["issue"] = json!(12);
         }
