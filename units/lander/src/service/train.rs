@@ -1061,7 +1061,11 @@ impl Lander {
             let mut enabled = self.check_train_enabled(&lane.repo, batch);
             if enabled.is_ok() && (replacing || (active.is_none() && recheck.is_some())) {
                 let host = self.settings.current().figures.batch;
-                if Batch::read(self.hub.as_ref(), &lane.repo, host).await != batch {
+                let current = Batch::read(self.hub.as_ref(), &lane.repo, host).await;
+                if current != batch
+                    || (active.is_none()
+                        && self.settings.current().recipe_limits(&lane.repo) != limits)
+                {
                     enabled = Err(anyhow::anyhow!("train admission changed"));
                 }
             }

@@ -31,6 +31,57 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Task>> {
     }
 }
 
+const MESSAGE_USAGE: &str = "usage: hgl-ai coordinator turn-message EVT";
+
+/// The EVT place is the trigger displayed by why for a stopped worker.
+pub fn message_asked(ctx: &command::Ctx) -> Result<Option<u64>> {
+    let args: Vec<&str> = ctx.args.iter().map(String::as_str).collect();
+    let args = args.strip_prefix(&["coordinator"]).unwrap_or(&args);
+    match args {
+        ["turn-message", place] => {
+            ensure!(ctx.request.is_none(), "{MESSAGE_USAGE}");
+            Ok(Some(
+                place
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .context(MESSAGE_USAGE)?,
+            ))
+        }
+        ["turn-message", ..] => bail!(MESSAGE_USAGE),
+        _ => Ok(None),
+    }
+}
+
+/// Read the report or recorded summary directly from shared EVT.
+pub async fn turn_message(hub: &dyn Hub, place: u64) -> Result<Done> {
+    let event = hub
+        .read_at(&Place::new(EVENTS, place))
+        .await?
+        .with_context(|| format!("EVT {place} is no longer available"))?;
+    let message = match event.env.kind.as_str() {
+        "evt.roles.blocked"
+            if matches!(
+                event.env.seat_parts.as_ref().map(|parts| &parts.seat),
+                Some(Seat::Worker { .. })
+            ) =>
+        {
+            event.body["text"].as_str().map(str::to_owned)
+        }
+        "evt.bridge.turn"
+            if event.body["seat"]["kind"] == "worker"
+                && matches!(event.body["phase"].as_str(), Some("ended" | "failed")) =>
+        {
+            crate::redact::turn_summary(&event.body)
+        }
+        _ => None,
+    }
+    .filter(|text| !text.trim().is_empty())
+    .with_context(|| format!("EVT {place} has no worker message"))?;
+    let message = crate::redact::multiline(&message);
+    Ok(Done::new(json!({"place":place,"message":message}), message))
+}
+
 pub(crate) fn named(text: &str) -> Result<Task> {
     text.split_once('#')
         .filter(|(repo, n)| {
@@ -202,7 +253,17 @@ fn describe(out: &mut String, m: &Message) -> std::fmt::Result {
         field("rule"),
         b["trigger"]
     )?;
-    writeln!(out, "  reason: {}", field("reason"))?;
+    let reason = text(&b["reason"]);
+    let reason = if reason.contains('\n') {
+        crate::redact::multiline(reason)
+    } else {
+        field("reason")
+    };
+    let mut lines = reason.lines();
+    writeln!(out, "  reason: {}", lines.next().unwrap_or_default())?;
+    for line in lines {
+        writeln!(out, "    {line}")?;
+    }
     let candidates: Vec<&str> = b["candidates"]
         .as_array()
         .into_iter()

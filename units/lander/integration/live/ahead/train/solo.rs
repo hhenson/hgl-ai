@@ -1,5 +1,6 @@
 //! Real Git and the dispatch journal, with played builder, tester and forge.
-use super::live::{enable, idle, saved_tip};
+use super::super::super::queue_renew::{held_at, last_of};
+use super::live::{ROSTER, enable, idle, saved_tip};
 use super::*;
 use hgl_ai_lander::past::AskedOn;
 
@@ -50,6 +51,31 @@ async fn gate(run: &Run, prs: &[u64]) -> Result<Staged> {
         prs == [34]
     );
     Ok(tip)
+}
+
+#[tokio::test]
+async fn a_recipe_limit_changed_during_the_batch_read_releases_the_place() -> Result<()> {
+    let run = ordinary(4, 2).await?;
+    {
+        let mut round = std::pin::pin!(idle(&run));
+        let reading = held_at(&run.hub, round.as_mut(), "get:doc.rules.rules", |hub| {
+            last_of(hub, ROSTER) == json!(["demo"])
+        })
+        .await;
+        // The edit was going to wait behind two others. Now it goes first.
+        run.fleet.figures(&format!(
+            "batch=2\ntrains=4\nrecipe_min_others=5\nretry_seconds={RETRY}\nlease_seconds={}",
+            3 * RETRY
+        ))?;
+        reading.open();
+        round.await;
+    }
+    assert_eq!(last_of(&run.hub, ROSTER), json!([]));
+    assert!(last_of(&run.hub, KEY)["train_gate"].is_null());
+    assert!(gates(&run.hub).is_empty());
+    gate(&run, &[34]).await?;
+    run.running.stop().await?;
+    Ok(())
 }
 
 #[tokio::test]

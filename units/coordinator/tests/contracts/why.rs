@@ -24,6 +24,11 @@ impl command::Command for Why {
         "test"
     }
     fn run(&self, ctx: &command::Ctx) -> anyhow::Result<command::Done> {
+        if let Some(place) = why::message_asked(ctx)? {
+            return self
+                .runtime
+                .block_on(why::turn_message(self.hub.as_ref(), place));
+        }
         let task = why::asked(ctx)?.expect("a question, not the service");
         // The only example with a host file names a hub that is not there.
         if ctx.host_file.is_some() {
@@ -135,6 +140,63 @@ fn reasons(result: &Value) -> Vec<&str> {
         .iter()
         .map(|d| d["reason"].as_str().unwrap())
         .collect()
+}
+
+#[test]
+fn why_shows_paragraphs_and_turn_message_reads_a_remote_turn_record() {
+    let rig = Rig::new();
+    let reason = "Turn ended.\n\n> First paragraph.\n> \n> Second paragraph.\n";
+    let decision = rig.event(&decision("paragraphs", 12, reason));
+    rig.timeline(12, &[&decision]);
+    let (code, shown, err) = rig.ask(&["why", "hgl-ai#12"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(shown.contains("    > First paragraph.\n    > \n    > Second paragraph."));
+    assert!(!shown.contains("    > Second paragraph.\n    \n"));
+    assert_eq!(reasons(&rig.json("hgl-ai#12")), [reason]);
+
+    let mut ended =
+        example("bridge/evt.bridge.turn.v2.examples/ok/ended-idle-ready-build-refused.json");
+    ended["env"]["id"] = json!("remote-end");
+    ended["env"]["sender"] = json!("bridge.host-b");
+    ended["body"]["host"] = json!("host-b");
+    let words = "First paragraph.\n\nLast paragraph from the other host.";
+    ended["body"]["summary"] = json!(hgl_ai_kit::redact::escape(words));
+    let place = rig
+        .player
+        .hub
+        .inject("evt.bridge.turn", serde_json::to_vec(&ended).unwrap());
+    let (code, out, err) = rig.ask(&["turn-message", &place.seq.to_string(), "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let value: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(value["message"], words);
+}
+
+#[test]
+fn turn_message_rejects_control_reports_and_blank_worker_messages() {
+    let rig = Rig::new();
+    let mut control = example("roles/evt.roles.blocked.v1.examples/ok/blocked.json");
+    control["env"].as_object_mut().unwrap().remove("seat");
+    control["env"]["role"] = json!("controller");
+    control["env"]["seat_parts"] =
+        json!({"kind":"topic","name":"controller","repo":"demo","issue":12});
+    let mut blocked = control.clone();
+    blocked["env"]["id"] = json!("blank-block");
+    blocked["env"]["role"] = json!("implementor");
+    blocked["env"]["seat_parts"] = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+    blocked["body"]["text"] = json!(" \n\t");
+    let mut ended =
+        example("bridge/evt.bridge.turn.v2.examples/ok/ended-idle-ready-build-refused.json");
+    ended["body"]["summary"] = json!(r"\n\t");
+    for event in [control, blocked, ended] {
+        let kind = event["env"]["kind"].as_str().unwrap();
+        let place = rig
+            .player
+            .hub
+            .inject(kind, serde_json::to_vec(&event).unwrap());
+        let (code, _, err) = rig.ask(&["turn-message", &place.seq.to_string()]);
+        assert_ne!(code, 0);
+        assert!(err.contains("has no worker message"), "{err}");
+    }
 }
 
 #[test]
