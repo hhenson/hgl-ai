@@ -52,7 +52,7 @@ pub(super) async fn read(hub: &dyn Hub, filters: &[String]) -> kit::hub::Result<
 }
 
 /// The events after `from`, up to and including `through`.
-async fn stretch(
+pub(super) async fn stretch(
     hub: &dyn Hub,
     filters: &[String],
     from: u64,

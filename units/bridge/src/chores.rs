@@ -120,6 +120,29 @@ impl Bridge {
     }
 }
 
+/// Run a single JSON request. The file remains alive until the child exits.
+pub(super) async fn request_json(
+    program: PathBuf,
+    args: &[&str],
+    request: &Value,
+    failure: &str,
+) -> Result<Value> {
+    let file = tempfile::NamedTempFile::new()?;
+    serde_json::to_writer(file.as_file(), request)?;
+    let out = Command::new(program)
+        .args(args)
+        .arg("--request")
+        .arg(file.path())
+        .arg("--json")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    ensure!(out.status.success(), "{failure}");
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
 /// Have the adaptor of `runtime` forget the session that `request` names.
 pub(super) async fn forget(
     bus: &Bus,
@@ -131,19 +154,8 @@ pub(super) async fn forget(
         .get(runtime)
         .cloned()
         .unwrap_or_else(|| format!("seat-{runtime}").into());
-    let file = tempfile::NamedTempFile::new()?;
-    serde_json::to_writer(file.as_file(), request)?;
-    let out = Command::new(program)
-        .args(["forget", "--request"])
-        .arg(file.path())
-        .arg("--json")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await?;
-    ensure!(out.status.success(), "seat-{runtime} forget failed");
-    let result: Value = serde_json::from_slice(&out.stdout)?;
+    let failure = format!("seat-{runtime} forget failed");
+    let result = request_json(program, &["forget"], request, &failure).await?;
     bus.check(
         "cmd.seat.forget.v1",
         &json!({"args":["--request","request.json","--json"],"exit":0,

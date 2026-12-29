@@ -2267,18 +2267,7 @@ mod tests {
 
     /// The bridge's bus, and the state unit that writes threads.
     fn bus() -> (Bus, Arc<dyn Hub>) {
-        let contracts = std::path::PathBuf::from("../../contracts");
-        let p = kit::testing::player::Player::new(std::slice::from_ref(&contracts)).unwrap();
-        let state = p.connect(&p.identity("state"));
-        let bus = Bus {
-            hub: p.connect(&p.identity("bridge")),
-            contracts: Arc::new(Mutex::new(p.contracts)),
-            publications: Default::default(),
-            bound: Default::default(),
-            senders: Default::default(),
-            link: None,
-        };
-        (bus, state)
+        Bus::test_with_state()
     }
 
     #[tokio::test(start_paused = true)]

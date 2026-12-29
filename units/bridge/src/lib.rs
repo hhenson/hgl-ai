@@ -38,6 +38,7 @@ mod seat;
 mod service;
 mod standby;
 mod status;
+mod timeline;
 mod topics;
 mod tuning;
 mod unreported;
@@ -171,6 +172,27 @@ struct Bus {
 }
 
 impl Bus {
+    #[cfg(test)]
+    fn test_bus() -> Bus {
+        Self::test_with_state().0
+    }
+
+    #[cfg(test)]
+    fn test_with_state() -> (Bus, Arc<dyn Hub>) {
+        let paths = [PathBuf::from("../../contracts")];
+        let p = kit::testing::player::Player::new(&paths).unwrap();
+        let state = p.connect(&p.identity("state"));
+        let bus = Bus {
+            hub: p.connect(&p.identity("bridge")),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        (bus, state)
+    }
+
     fn host(&self) -> Result<&str> {
         self.hub
             .identity()

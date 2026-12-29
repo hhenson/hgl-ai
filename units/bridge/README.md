@@ -522,7 +522,11 @@ PR head, outstanding work and public landing queue. It reads the offer last.
 Only `offer` for the same input and latest main passes, so a transition to
 `train` withdraws permission. The bridge gives that live revision to
 `roles follow`, which checks both remote refs under the checkout lock and
-proves ancestry on recovery. An uncertain result remains unsettled.
+proves ancestry on recovery. Before invocation the bridge saves the input,
+revision, host and Ready in `doc.bridge.following.<repo>.<pr>`. After a
+restart this record survives withdrawal of the offer. Recovery requires
+roles support for `follow --recover-only` to check the attempted merge
+without permission to merge again. If unavailable, the attempt stays open.
 
 `doc.bridge.follow.<repo>.<pr>` records the outcome before delivery.
 The previous input is kept under `doc.bridge.followed` before replacement.
@@ -533,10 +537,15 @@ The bridge watches the outcome documents too. A conflict without `sent`
 still owes the author its saved paths and causing commits. Its note ID
 depends on repository, PR and main, even if the input head changes.
 The worker takes these conflicts before fresh work, in stream order among
-themselves. Holds and outstanding work still apply.
+themselves. Under the turn reservation, admission checks the journal even
+after publication until the note ends or moves. Pin conflicts wait for
+an implementor binding. Holds and outstanding work, including paused builds
+and tests, still apply.
 
 For a push, `pending` keeps the original Ready body and attribution until
-publication at the new head. Only the latest Ready for the input head and
+publication at the new head, even across a change of seat. The bridge
+reads the checked task timeline and any later Ready events up to the
+current stream tail. Only the latest Ready for the input head and
 author qualifies. The bridge starts no turn, build or test to make it.
 The coordinator applies review policy and the lander proves carry. The
 bridge states no review equivalence and transfers no gate.

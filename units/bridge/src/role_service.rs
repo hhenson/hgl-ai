@@ -406,16 +406,7 @@ mod tests {
 
     #[test]
     fn a_command_failure_requires_its_own_turn_and_a_valid_ending() {
-        let paths = [PathBuf::from("../../contracts")];
-        let p = kit::testing::player::Player::new(&paths).unwrap();
-        let bus = Bus {
-            hub: p.connect(&p.identity("bridge")),
-            contracts: Arc::new(Mutex::new(p.contracts)),
-            publications: Default::default(),
-            bound: Default::default(),
-            senders: Default::default(),
-            link: None,
-        };
+        let bus = Bus::test_bus();
         let cfg = SeatConfig {
             name: "desk".into(),
             role: "designer".into(),
@@ -489,16 +480,7 @@ mod tests {
 
     #[test]
     fn a_refused_ending_is_checked_and_carries_its_message() {
-        let paths = [PathBuf::from("../../contracts")];
-        let p = kit::testing::player::Player::new(&paths).unwrap();
-        let bus = Bus {
-            hub: p.connect(&p.identity("bridge")),
-            contracts: Arc::new(Mutex::new(p.contracts)),
-            publications: Default::default(),
-            bound: Default::default(),
-            senders: Default::default(),
-            link: None,
-        };
+        let bus = Bus::test_bus();
         let cfg = SeatConfig {
             name: "desk".into(),
             role: "designer".into(),

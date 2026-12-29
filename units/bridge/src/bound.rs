@@ -23,8 +23,8 @@ pub(super) struct Documents {
     pub locks: lock::SeatLocks,
     /// What the builder's and the tester's records are of, for the replies to asks.
     pub kin: replies::Kin,
-    /// A saved conflict published while this worker's tree was reserved.
-    pub conflicts: Mutex<BTreeMap<String, String>>,
+    /// Refresh under the turn's tree reservation, including after restart.
+    pub conflicts: tokio::sync::OnceCell<kit::Held>,
 }
 
 impl Documents {
@@ -1149,24 +1149,6 @@ impl Bound {
         if self.awaits() {
             return Ok(());
         }
-        // Publication can precede delivery by a pass of this loop. Don't let
-        // fresh work slip into that gap. Replies can still end waits above.
-        let conflict = bus.bound.conflicts.lock().unwrap().get(&self.name).cloned();
-        if let Some(id) = conflict {
-            if !self.waiting_here().any(|m| m.env.id == id) {
-                let doc = bus.hub.doc_get(&dispatch::note_key(&id)).await?;
-                let waiting = doc.is_none_or(|doc| {
-                    doc.value["end"].is_null() && ways::ours(&self.name, &doc.value["seat"])
-                });
-                if waiting && bus.hub.fetch(&id).await?.is_some() {
-                    return Ok(());
-                }
-            }
-            let mut conflicts = bus.bound.conflicts.lock().unwrap();
-            if conflicts.get(&self.name) == Some(&id) {
-                conflicts.remove(&self.name);
-            }
-        }
         // A closure waits for every round end owed here: removing the place
         // would lose that work (roles, close). Its debt is tried each hour.
         let closes = |d: &Delivery| {
@@ -1193,7 +1175,12 @@ impl Bound {
         // end that must run before it.
         self.known.confirm(bus, &self.name).await?;
         // So does the turn of a `ready`, which runs no model.
-        let ready = ways::readies(&self.seen).filter(|_| !cut && tree == Tree::Free);
+        let mut ready = ways::readies(&self.seen).filter(|_| !cut && tree == Tree::Free);
+        // Let the conflict reach the note loop even if an override is queued.
+        // Recheck under the tree reservation after preparing the override.
+        if ready.is_some() && follow::blocked(bus, &self.seat, None).await? {
+            ready = None;
+        }
         let passes = ready.is_some() || self.waiting_here().any(|msg| self.known.delivers(msg));
         let debt = bindings::due(&self.seen, host, now, closing, state.tuning.debt_retry());
         let owes = bindings::owing(&self.seen, host).next().is_some();
@@ -1252,6 +1239,9 @@ impl Bound {
             let Some(held) = admission.hold(bus).await else {
                 return Ok(());
             };
+            if ready.is_some() && follow::blocked(bus, &self.seat, None).await? {
+                return Ok(());
+            }
             job.tree = held.tree.clone();
             if matches!(
                 work::begin(bus, &self.doc, &mut job, None, rules, None, admission).await?,
@@ -1358,6 +1348,9 @@ impl Bound {
             let Some(held) = admission.hold(bus).await else {
                 return Ok(());
             };
+            if !held::reply(msg) && follow::blocked(bus, &self.seat, Some(&msg.env.id)).await? {
+                return Ok(());
+            }
             job.tree = held.tree.clone();
             let begun =
                 work::begin(bus, &self.doc, &mut job, Some(msg), rules, None, admission).await;

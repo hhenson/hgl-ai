@@ -3844,7 +3844,10 @@ async fn an_idle_offer_pushes_once_and_projects_ready_without_a_turn() {
     row["pr"] = json!({"number":44,"head":H1});
     row["folded"] = pr["folded"].clone();
     let mut timeline = task;
-    timeline["rows"] = json!([{"kind":"evt.roles.ready","id":sent.id,"place":sent.place.seq}]);
+    timeline["folded"] = pr["folded"].clone();
+    let stamp = kit::clock::utc_stamp(w.h.p.clock.now());
+    timeline["rows"] = json!([{"kind":"evt.roles.ready","id":sent.id,"place":sent.place.seq,
+        "at":stamp,"state":"WAITING"}]);
     for (key, value) in [
         ("doc.state.task.demo.12", row),
         ("doc.state.pr.demo.44", pr),
@@ -3886,5 +3889,42 @@ async fn an_idle_offer_pushes_once_and_projects_ready_without_a_turn() {
     assert_eq!(runs[1]["main"], H0);
     assert!(w.h.events("evt.bridge.turn").is_empty());
     assert_eq!(w.h.events("evt.roles.ready").len(), 2);
+    w.check();
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn an_uncertain_push_without_an_offer_only_checks_ancestry() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    running.stop().await.unwrap();
+
+    let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
+    let key = "doc.bridge.following.demo.44";
+    let body = json!({"branch":"topic","text":"Checked"});
+    let flight = json!({"repo":"demo","issue":12,"pr":44,"head":H1,"main":H2,
+        "offer_revision":31,"host":PLAYED_HOST,"ready":{"seat":worker("impl"),
+            "role":"implementor","source":"original-ready","body":body,
+            "account":"login","model":"model-a"}});
+    bridge.doc_create(key, flight).await.unwrap();
+    w.roles.answers(json!({"outcome":"pushed","head":H3}));
+    let running = w.start().await;
+    let journal = "doc.bridge.follow.demo.44";
+    let saved = w.until(journal, |row| row["sent"].is_string()).await;
+    running.stop().await.unwrap();
+    assert_eq!(saved["result"], H3);
+    assert!(bridge.doc_get(key).await.unwrap().is_none());
+    assert!(w.roles.0.join("recovery").exists());
+    let runs = w.roles.runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["offer_revision"], 31);
+    assert_eq!(runs[0]["head"], H1);
+    assert_eq!(runs[0]["main"], H2);
+    let ready = w.h.events("evt.roles.ready");
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].body, body);
+    assert_eq!(ready[0].env.about.as_ref().unwrap().head.as_deref(), Some(H3));
+    assert!(w.h.events("evt.bridge.turn").is_empty());
     w.check();
 }
