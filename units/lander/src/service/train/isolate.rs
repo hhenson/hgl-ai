@@ -203,7 +203,17 @@ impl Lander {
             Some(previous) => previous.current(h).await?,
             None => true,
         };
-        if !previous_current || !search.current(h).await? {
+        let restart = !previous_current || !search.current(h).await?;
+        // A restart or a new probe gets a fresh gate ID. A final refusal
+        // can still retire the failed member while new gates are held.
+        if train.live.is_some() && (restart || search.good + 1 != search.bad) {
+            let batch = Batch::read(h, repo, self.settings.current().figures.batch).await;
+            if batch.limit() == 0 {
+                train.isolating = Some(batch.held().into());
+                return Ok(false);
+            }
+        }
+        if restart {
             enabled()?;
             journal.restart_train(gate).await?;
             return Ok(true);

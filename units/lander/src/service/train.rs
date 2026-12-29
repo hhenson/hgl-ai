@@ -665,26 +665,6 @@ impl Lander {
             // their jobs. Only an unchanged, saved gate keeps its ID.
             next.restart();
         }
-        // A changed plan or restarted search needs a fresh gate even with
-        // the same members. Keep the saved gate intact under a rules pause.
-        if train.live.is_some() && lane.batch.limit() == 0 && gate.is_some() && gate != active {
-            return self.hold_train(lane, asks, lane.batch.held()).await;
-        }
-        // The pinned prefix may exceed today's limit only while its membership
-        // survives intact. Drain an oversized replacement and form it afresh
-        // from the saved order on the next look.
-        let new_members = gate.as_ref().is_some_and(|next| {
-            active
-                .as_ref()
-                .is_none_or(|old| old.members != next.members)
-        });
-        if let Some(batch) = train.live
-            && new_members
-            && let Some(next) = &gate
-            && next.members.len() > batch.limit()
-        {
-            gate = None;
-        }
         if let Some(old) = active.as_ref().filter(|old| gate.as_ref() != Some(*old)) {
             train.isolating = None;
             train.refused = None;
@@ -699,6 +679,22 @@ impl Lander {
                         v.began(m.staged.pr).is_some() && !v.same_visit(m.staged.pr, &m.visit)
                     })
             });
+            if let Some(batch) = train.live
+                && let Some(next) = &gate
+            {
+                // Keep a valid gate through a pause. A withdrawal still
+                // retires its jobs, with no replacement until work resumes.
+                if batch.limit() == 0 && !withdrawn {
+                    return self.hold_train(lane, asks, batch.held()).await;
+                }
+                // A changed prefix must fit anew. Preserve its order for
+                // the next look after the old jobs have drained.
+                if batch.limit() == 0
+                    || (next.members != old.members && next.members.len() > batch.limit())
+                {
+                    gate = None;
+                }
+            }
             let replacement = gate
                 .as_ref()
                 .map_or(&old.members[0].staged.main, |g| &g.tip().merge);

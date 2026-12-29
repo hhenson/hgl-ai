@@ -240,6 +240,92 @@ async fn a_withdrawal_reforms_an_oversized_train_under_the_new_limit() -> Result
 }
 
 #[tokio::test]
+async fn a_withdrawal_during_a_pause_drains_the_gate_without_replacing_it() -> Result<()> {
+    let (run, _) = repository(&["src/a", "src/b"], 2).await?;
+    enable(&run, 2, 1)?;
+    idle(&run).await;
+    let jobs = stated(&run.hub, GATE);
+    assert_eq!(jobs.len(), 2);
+    batch_rules(&run, json!({"demo":0})).await?;
+    stack::leaves(&run, 35).await?;
+    idle(&run).await;
+    let lander = run.fleet.hub("lander");
+    for job in &jobs {
+        let id = job.body["id"].as_str().unwrap();
+        assert!(
+            lander
+                .doc_get(&format!("doc.lander.cancel.{id}"))
+                .await?
+                .is_some()
+        );
+        ends(&run, job).await?;
+    }
+    idle(&run).await;
+    assert!(saved_gate(&run).await?.is_null());
+    assert_eq!(lander.doc_get(ROSTER).await?.unwrap().value, json!([]));
+    assert_eq!(gates(&run.hub).len(), 2);
+    assert_eq!(run.fleet.asks().await?[0]["pr"], 34);
+    assert!(landings(&run.hub).is_empty());
+
+    batch_rules(&run, json!({"demo":1})).await?;
+    idle(&run).await;
+    assert_eq!(saved_tip(&run).await?.pr, 34);
+    assert_eq!(gates(&run.hub).len(), 4);
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pause_during_isolation_holds_a_restart_with_stale_evidence() -> Result<()> {
+    pause_during_isolation(true).await
+}
+
+#[tokio::test]
+async fn a_pause_during_isolation_holds_a_new_probe() -> Result<()> {
+    pause_during_isolation(false).await
+}
+
+async fn pause_during_isolation(stale: bool) -> Result<()> {
+    let (run, _) = repository(&["src/a", "src/b"], 2).await?;
+    enable(&run, 2, 1)?;
+    idle(&run).await;
+    let original = saved_gate(&run).await?;
+    let tip = saved_tip(&run).await?;
+    let jobs = answer_tip(&run, &tip, Work::BuildFails).await?;
+    {
+        let mut round = pin!(idle(&run));
+        let drain = held_at(
+            &run.hub,
+            round.as_mut(),
+            "newest:doc.builder.build.",
+            |_| true,
+        )
+        .await;
+        if stale {
+            let builder = run.fleet.hub("builder");
+            for job in &jobs {
+                let key = build_of(job);
+                let doc = builder.doc_get(&key).await?.unwrap();
+                builder.doc_update(&key, doc.value, doc.revision).await?;
+            }
+        }
+        batch_rules(&run, json!({"demo":0})).await?;
+        drain.open();
+        round.await;
+    }
+    assert_eq!(saved_gate(&run).await?, original);
+    assert_eq!(gates(&run.hub).len(), 2);
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    assert!(
+        row(&told(&run.hub, 34).pop().unwrap(), 5)
+            .1
+            .contains("lander.batch is 0")
+    );
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_pause_preserves_the_gate_when_its_platforms_change() -> Result<()> {
     let (run, _) = repository(&["src/a"], 1).await?;
     enable(&run, 2, 1)?;
