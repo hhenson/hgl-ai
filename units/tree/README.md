@@ -44,9 +44,9 @@ that name: removals leave their records under it. Each directory has `src`, `bui
 and `tmp`. The first copy seeds its build directory from the idle build
 output of the primary tree, and takes along the builder's record of the roots
 of that output (`tmp/build-generation`). CMake and Ninja files can name the
-primary tree's sources. The copy drops only direct child directories of `build`
-that contain `CMakeCache.txt` or `.ninja_deps` at their top level. It skips
-symlinks and keeps `build/groups/a/CMakeCache.txt` if `groups` has neither marker.
+primary tree's sources. The copy drops directories at any depth that contain
+`CMakeCache.txt` or `.ninja_deps` and skips symlinks during the walk. If `build`
+itself has either marker, the copy starts with an empty `build` and no roots record.
 Main builds use `.main/<repo>`. One bare clone
 serves the repository. Legacy seat directories still list, rebind and remove.
 
