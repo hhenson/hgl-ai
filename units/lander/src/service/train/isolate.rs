@@ -1,13 +1,14 @@
-//! A diagnostic prefix is never landed. Keep the original order, halve
-//! the unresolved interval and regate the survivors as one group.
+//! The search for the change at fault in a red train, with units or without. A diagnostic
+//! prefix is never landed. Keep the original order, halve the unresolved interval and regate
+//! the survivors as one group.
 //!
-//! In a unit train a member goes back only when the stack that ends with it failed and the one
-//! right below it is known green (#6557). Which unit failed names nobody: the shared checks and
-//! a unit such as `checks` read the whole checkout. A fault that needs two members is so of the
-//! later one. The stack below is green by the failed unit if it holds that, and else by its
-//! whole gate, as if it had landed first.
+//! A member goes back only when the stack that ends with it failed and the one right below it is
+//! known green (#6557), in a repository with units and in one without (#6624). Which unit or step
+//! failed names nobody: the shared checks and a unit such as `checks` read the whole checkout. A
+//! fault that needs two members is so of the later one. The stack below is green by the failed
+//! unit if it holds that, and else by its whole gate, as if it had landed first.
 use super::*;
-use crate::journal::{Search, SetAside};
+use crate::journal::Search;
 
 pub(super) const FAILED: End = End {
     failure: "build_failed",
@@ -17,30 +18,20 @@ pub(super) const FAILED: End = End {
 /// The failure to search with: of the unit that a member touches first, as that can be built
 /// alone at the most tips.
 fn searched(gate: &TrainGate, mut failures: Vec<plan::TrainFailure>) -> Vec<plan::TrainFailure> {
-    let first = |f: &plan::TrainFailure| {
-        let unit = f.unit.as_deref()?;
-        gate.touching(unit, 0, gate.members.len()).first().copied()
-    };
-    failures.sort_by_key(first);
+    let all = gate.members.len();
+    failures.sort_by_key(|f| gate.touching(f.unit(), 0, all).first().copied());
     failures
 }
 
-/// What a member at fault is told: each failure, and the earlier changes with which alone
+/// What the member at fault is told: each failure, and the earlier changes with which alone
 /// the same passes. Nobody built this change without those, so it can be at fault by itself.
-async fn blame(
-    h: &dyn Hub,
-    gate: &TrainGate,
-    search: &Search,
-    index: usize,
-    failed: &[&plan::TrainFailure],
-) -> Result<String> {
+async fn blame(h: &dyn Hub, gate: &TrainGate, search: &Search) -> Result<String> {
     let mut why = Vec::new();
-    for failure in failed {
+    for failure in std::iter::once(&search.failure).chain(&search.siblings) {
         let told = failure.told(&failure.evidence(h).await?);
         why.push(format!("{failure}, {told}"));
     }
-    // Only the last one of a search has a pass right before it.
-    let before = &gate.members[..if search.good == index { index } else { 0 }];
+    let before = &gate.members[..search.good];
     let without = match before {
         [] => String::new(),
         _ => format!(
@@ -63,83 +54,7 @@ fn some_of(members: &[Admission]) -> String {
     }
 }
 
-/// The place of what a member was set aside for. Another visit has another.
-fn aside_key(repo: &str, pr: u64, visit: &str) -> Result<String> {
-    let visit = crate::attempt::digest(visit.as_bytes());
-    let repo = crate::queue::token(repo)?;
-    Ok(format!("doc.lander.aside.{repo}.{pr}.{}", &visit[..24]))
-}
-
-/// Use exact paths or component names only. A test's source field can
-/// point to a report artifact, so never infer ownership from that field.
-fn owner(paths: &[BTreeSet<String>], work: &Value) -> Option<usize> {
-    let failed = work["steps"].as_array()?;
-    let mut owners = BTreeSet::new();
-    for row in failed.iter().filter(|step| step["status"] == "fail") {
-        let name = row["name"].as_str()?;
-        let mut touched = paths.iter().enumerate().filter(|(_, member)| {
-            member.iter().any(|path| {
-                let mut parts = path.split('/');
-                matches!(parts.next(), Some("units" | "crates")) && parts.next() == Some(name)
-            })
-        });
-        if let Some((i, _)) = touched.next()
-            && touched.next().is_none()
-        {
-            owners.insert(i);
-            continue;
-        }
-        // A shared step needs a complete, located list. Summaries can
-        // truncate failures or report cases without a file.
-        let tests = work["tests"]["failures"].as_array()?;
-        if work["tests"]["failed"].as_u64()? != tests.len() as u64
-            || tests.iter().any(|case| {
-                !failed
-                    .iter()
-                    .any(|step| step["status"] == "fail" && step["name"] == case["step"])
-            })
-        {
-            return None;
-        }
-        let mut cases = tests.iter().filter(|t| t["step"] == name).peekable();
-        cases.peek()?;
-        for test in cases {
-            let file = test["name"].as_str()?.split("::").next()?;
-            if !file.contains('/') {
-                return None;
-            }
-            let mut hits = paths.iter().enumerate().filter(|(_, m)| m.contains(file));
-            owners.insert(hits.next()?.0);
-            if hits.next().is_some() {
-                return None;
-            }
-        }
-    }
-    let only = owners.pop_first()?;
-    owners.is_empty().then_some(only)
-}
-
 impl Lander {
-    /// Why a unit train set this visit aside, if one did.
-    pub(super) async fn set_aside_before(
-        &self,
-        ask: &LandAsk,
-        visit: &str,
-    ) -> Result<Option<String>> {
-        let key = aside_key(&ask.repo, ask.pr, visit)?;
-        let Some(doc) = self.hub.doc_get(&key).await? else {
-            return Ok(None);
-        };
-        ensure!(
-            doc.value["head"] == ask.head && doc.value["visit"] == visit,
-            "{key} is of another head"
-        );
-        let why = doc.value["why"].as_str();
-        Ok(Some(
-            why.with_context(|| format!("{key} has no reason"))?.into(),
-        ))
-    }
-
     /// Return true when the queue changed. Do not publish any more status
     /// from that look after recording a refusal or selecting a new probe.
     #[allow(clippy::too_many_arguments)]
@@ -153,11 +68,7 @@ impl Lander {
         candidates: &[Candidate<'_>],
         probe: Probe,
     ) -> Result<bool> {
-        let Probe {
-            failures,
-            unavailable,
-            passes,
-        } = probe;
+        let Probe { failures, passes } = probe;
         let first = candidates.first().context("empty train")?.ask;
         let repo = &first.repo;
         let enabled = || {
@@ -191,10 +102,8 @@ impl Lander {
         }
         let reason = failures
             .first()
-            .map(|f| &f.platform)
-            .or_else(|| unavailable.first().map(|(platform, _)| platform))
             .filter(|_| s.gate.stop_on_failure)
-            .map(|platform| format!("ended: the gate failed on {platform}"));
+            .map(|f| format!("ended: the gate failed on {}", f.platform));
         let stop = reason
             .as_deref()
             .map(|why| (why, seconds(s.figures.ask_seconds)));
@@ -225,6 +134,7 @@ impl Lander {
                 "train visit changed during isolation"
             );
         }
+        let made = self.history.lock().await.made();
         let main = &gate.members[0].staged.main;
         ensure!(
             remote.ws.remote_ref(&remote.forge, MAIN).await?.as_ref() == Some(main),
@@ -251,49 +161,10 @@ impl Lander {
             .map(|c| c.view.through)
             .min()
             .context("missing history")?;
-        if failures.is_empty()
-            && let Some((_, reason)) = unavailable.first()
-        {
-            // The routing ask owns the request. Renew only that entry.
-            let ask = candidates[gate.width() - 1].ask;
-            let end = End {
-                failure: "build_not_run",
-                kind: "BLOCKED",
-            };
-            let mut body = refused(ask, end, &reason.to_string(), Some(main));
-            let ids: Vec<_> = unavailable
-                .iter()
-                .filter_map(|(_, why)| why.missing_id())
-                .collect();
-            if !ids.is_empty() {
-                body["ids"] = json!(ids);
-            }
-            ensure!(
-                schema::accepts("evt.lander.refused.v1", &body),
-                "invalid train refusal"
-            );
-            self.train_tail(candidates, through).await?;
-            enabled()?;
-            journal.narrow_train(gate, Err((ask, body, None))).await?;
-            return Ok(true);
-        }
-
-        let mut named = None;
         let failures = searched(gate, failures);
         let search = if let Some(failure) = failures.first() {
-            let paths = &train.paths[..gate.width()];
-            let good = gate.search.as_ref().map_or(0, |search| search.good);
-            let mut owners = BTreeSet::new();
-            if !gate.unit_train() {
-                for f in &failures {
-                    owners.insert(owner(paths, &f.evidence(h).await?));
-                }
-            }
-            if owners.len() == 1 {
-                named = owners.pop_first().flatten().filter(|i| *i >= good);
-            }
             Search {
-                good,
+                good: gate.search.as_ref().map_or(0, |search| search.good),
                 bad: gate.width(),
                 failure: failure.clone(),
                 siblings: failures[1..].to_vec(),
@@ -329,34 +200,16 @@ impl Lander {
             journal.restart_train(gate).await?;
             return Ok(true);
         }
-        self.train_tail(candidates, through).await?;
-        let alone = (search.good + 1 == search.bad).then_some(search.good);
-        let decision = match named.or(alone) {
-            Some(index) => {
-                let Candidate { ask, answered, .. } = &candidates[index];
-                let failed: Vec<_> = std::iter::once(&search.failure)
-                    .chain(&search.siblings)
-                    .collect();
-                let why = blame(h, gate, &search, index, &failed).await?;
-                // It follows from the decision, which alone is fenced.
-                let aside = match gate.unit_train() {
-                    true => Some(SetAside {
-                        key: aside_key(repo, ask.pr, &answered.visit)?,
-                        row: json!({
-                            "repo":repo, "pr":ask.pr, "head":ask.head,
-                            "visit":answered.visit, "why":crate::standing::line(&why)
-                        }),
-                    }),
-                    false => None,
-                };
-                Err((*ask, refused(ask, FAILED, &why, Some(main)), aside))
-            }
-            None if gate.unit_train() => {
-                // Those of other units say nothing of a lower tip.
-                let siblings = Vec::new();
-                Ok(Search { siblings, ..search })
-            }
-            None => Ok(search),
+        let through = self.train_tail(candidates, through).await?;
+        let decision = if search.good + 1 == search.bad {
+            let Candidate { ask, answered, .. } = &candidates[search.good];
+            let why = blame(h, gate, &search).await?;
+            let aside = aside::set_aside(ask, &answered.visit, (through, made), &why)?;
+            Err((*ask, refused(ask, FAILED, &why, Some(main)), Some(aside)))
+        } else {
+            // Those of other units and platforms say nothing of a lower tip.
+            let siblings = Vec::new();
+            Ok(Search { siblings, ..search })
         };
         enabled()?;
         journal.narrow_train(gate, decision).await?;
@@ -367,7 +220,7 @@ impl Lander {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::train::formation::tests::gated;
+    use crate::service::train::formation::tests::{gated, whole};
 
     fn failure(unit: &str) -> plan::TrainFailure {
         serde_json::from_value(json!({
@@ -426,6 +279,29 @@ mod tests {
         Ok(())
     }
 
+    /// Everybody touches the only unit there.
+    #[test]
+    fn without_units_the_halves_are_of_all_members_on_the_failed_platform() -> Result<()> {
+        let mut gate = whole(6)?;
+        let all = gate.targets()?;
+        assert_eq!(all[0].platforms.len(), 2);
+        for (bounds, width) in [((0, 6), 3), ((0, 3), 1), ((3, 6), 4), ((4, 6), 5)] {
+            let mut found = search("bravo", bounds);
+            found.failure.unit = None;
+            gate.search = Some(found);
+            assert_eq!(gate.width(), width, "{bounds:?}");
+            let [target] = &gate.targets()?[..] else {
+                panic!("{bounds:?}");
+            };
+            assert_eq!(target.unit, plan::REPOSITORY);
+            assert_eq!(target.platforms, ["linux-x86_64"]);
+            assert_eq!(gate.whole()?, all);
+        }
+        gate.search.as_mut().unwrap().failure.platform = "windows-x86_64".into();
+        assert!(gate.targets().is_err());
+        Ok(())
+    }
+
     /// The line of a refusal is cut at the end, and that has the failed work.
     #[test]
     fn of_many_earlier_changes_the_last_ones_are_named() -> Result<()> {
@@ -475,60 +351,5 @@ mod tests {
         record["steps"][1]["reason"] = json!("exit code 101");
         assert_eq!(failed.told(&record), "step test: exit code 101");
         assert_eq!(failed.told(&json!({})), "no step is named");
-    }
-
-    #[test]
-    fn another_visit_of_a_pull_request_has_another_place() -> Result<()> {
-        let of = |repo: &str, pr, visit: &str| aside_key(repo, pr, visit);
-        let first = of("demo", 7, "visit-1")?;
-        assert!(first.starts_with("doc.lander.aside."), "{first}");
-        assert_eq!(first, of("demo", 7, "visit-1")?);
-        for other in [
-            of("demo", 7, "visit-2")?,
-            of("demo", 8, "visit-1")?,
-            of("next", 7, "visit-1")?,
-        ] {
-            assert_ne!(first, other);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn ambiguous_steps_and_shared_paths_do_not_name_a_member() {
-        let paths = [
-            ["crates/check/src/a.rs", "tests/shared.rs"],
-            ["crates/check/src/b.rs", "tests/shared.rs"],
-            ["units/checks/src/a.rs", "tests/other.rs"],
-        ]
-        .map(|pair| BTreeSet::from(pair.map(String::from)));
-        let failed = |name: &str| json!({"name":name,"status":"fail"});
-        let mut run = json!({"steps":[failed("check")]});
-        assert_eq!(owner(&paths, &run), None);
-        run["steps"] = json!([failed("checks")]);
-        assert_eq!(owner(&paths, &run), Some(2));
-        run["steps"] = json!([failed("checks"), failed("other")]);
-        assert_eq!(owner(&paths, &run), None);
-        run["steps"] = json!([failed("test")]);
-        let case = |name: &str| json!({"step":"test","name":name,"source":"tests/other.rs"});
-        for (names, expected) in [
-            (vec![case("tests/shared.rs::first")], None),
-            (vec![case("tests/other.rs::case")], Some(2)),
-            (vec![case("case")], None),
-            (
-                vec![case("tests/other.rs::one"), json!({"name":"two"})],
-                None,
-            ),
-            (vec![case("tests/other.rs::one"), case("mod::two")], None),
-            (vec![case("tests/other.rs"), case("tests/unknown.rs")], None),
-            (
-                vec![case("tests/other.rs"), case("crates/check/src/b.rs")],
-                None,
-            ),
-        ] {
-            run["tests"] = json!({"failed":names.len(),"failures":names});
-            assert_eq!(owner(&paths, &run), expected);
-            run["tests"]["failed"] = json!(names.len() + 1);
-            assert_eq!(owner(&paths, &run), None);
-        }
     }
 }

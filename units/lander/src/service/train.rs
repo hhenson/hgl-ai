@@ -3,6 +3,7 @@
 use super::*;
 use crate::journal::{Admission, Cost, MemberCheck, TrainGate, TrainJobs, TrainWork};
 
+mod aside;
 pub(super) mod capacity;
 mod formation;
 mod isolate;
@@ -20,7 +21,6 @@ use crate::landing::lander_identity;
 #[derive(Default)]
 struct Probe {
     failures: Vec<plan::TrainFailure>,
-    unavailable: Vec<(String, Unmet)>,
     passes: Vec<crate::builds::DispatchPass>,
 }
 
@@ -44,7 +44,7 @@ pub(super) struct Train {
     isolating: Option<String>,
     /// Why the train waits for a person, for the health check.
     pub(super) alarm: Option<String>,
-    /// What a unit train's gate waits for, where that is more than running work.
+    /// What the gate waits for, where that is more than running work.
     refused: Option<String>,
 }
 
@@ -463,23 +463,23 @@ impl Lander {
             ensure!(!lane.unread, "train waits for the remaining merge events");
             if judged.stands && judged.standing.only_gate_open() && judged.standing.end().is_none()
             {
-                let train = lane.train.as_mut().expect("preview");
                 let answered = asked.map_err(anyhow::Error::msg)?;
                 let visit = answered.visit.clone();
                 let units = !plan::whole(&judged.rows);
-                // Only another visit of the branch is taken again, also on a later main.
-                if units
-                    && !train.plan_only
-                    && let Some(why) = self.set_aside_before(ask, &visit).await?
-                {
-                    if train.live {
-                        self.check_train_enabled(&lane.repo)?;
+                let plan_only = lane.train.as_ref().expect("preview").plan_only;
+                // Also on a later main.
+                if !plan_only && let Some(why) = self.set_aside_before(ask, &visit, &view).await? {
+                    if self.fresh_decision(lane, ask, &mut view, &judged).await? {
+                        if lane.train.as_ref().expect("preview").live {
+                            self.check_train_enabled(&lane.repo)?;
+                        }
+                        self.terminal(r, s, ask, &judged, isolate::FAILED, &why)
+                            .await?;
                     }
-                    self.terminal(r, s, ask, &judged, isolate::FAILED, &why)
-                        .await?;
-                    train.again = true;
+                    lane.train.as_mut().expect("preview").again = true;
                     return Ok(());
                 }
+                let train = lane.train.as_mut().expect("preview");
                 if let Some(first) = candidates.first() {
                     ensure!(first.rows == judged.rows, "train gate settings changed");
                 }
@@ -676,14 +676,10 @@ impl Lander {
                 plan.platforms == gate.platforms,
                 "different probe platforms"
             );
-            let progress = if gate.unit_train() {
-                let saved = (&jobs, &answers, spent);
-                self.unit_gate(s, r, remote, &gate, plan, view, saved, train)
-                    .await?
-            } else {
-                self.train_gate(s, r, remote, &gate, plan, view, &answers, train.live)
-                    .await?
-            };
+            let saved = (&jobs, &answers, spent);
+            let progress = self
+                .train_gate(s, r, remote, &gate, plan, view, saved, train)
+                .await?;
             match progress {
                 Progress::Waiting => {}
                 // Replacement can make the proof complete while a
@@ -763,87 +759,10 @@ impl Lander {
         Ok(())
     }
 
+    /// The gate of a train, or a probe of one. `figures.red_builds` bounds what a red one
+    /// costs beyond its first gate. Past it the train waits for a person.
     #[allow(clippy::too_many_arguments)]
     async fn train_gate(
-        &self,
-        s: &Settings,
-        r: &Repo,
-        remote: &Remotes,
-        active: &TrainGate,
-        mut tip: Tip,
-        view: &View,
-        asked: &plan::Asked,
-        live: bool,
-    ) -> Result<Progress> {
-        let originals =
-            complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
-        let after = active.after();
-        tip.ask.request = active.request()?;
-        let (change, recipe) = tip.root.context("missing repository plan")?;
-        let change = change.for_train(plan::ask_tag(&tip.ask, after, None));
-        let recorded = plan::recorded_for(self.hub.as_ref(), &tip.ask).await?;
-        let gate = plan::Gate {
-            ask: &tip.ask,
-            // The members can be of tasks in several lives.
-            life: None,
-            staged: &tip.staged,
-            unit: plan::REPOSITORY,
-            test_recipe: recipe,
-            change: Some(&change),
-            originals: &originals,
-            after,
-            asked,
-            past: None,
-            recorded: Some(&recorded),
-        };
-        let mut requests = Vec::new();
-        let mut probe = Probe::default();
-        ensure!(!active.platforms.is_empty(), "no train platforms");
-        for platform in &active.platforms {
-            let state = match gate.train_state(self.hub.as_ref(), platform).await {
-                Ok(state) => state,
-                Err(e) => {
-                    match e.downcast::<plan::TrainFailure>() {
-                        Ok(failure) => probe.failures.push(failure),
-                        Err(e) if plan::is_end(&e) => probe
-                            .unavailable
-                            .push((platform.clone(), e.downcast::<Unmet>()?)),
-                        Err(e) => return Err(e),
-                    }
-                    continue;
-                }
-            };
-            match state {
-                Ok(pass) => probe.passes.push(pass),
-                Err(State::Open(draft) | State::Unheard(draft)) => requests.push(*draft),
-                Err(State::Held(_) | State::Building(_) | State::Testing(_)) => {}
-                Err(State::Pass(_)) => anyhow::bail!("missing train pass revisions"),
-            }
-        }
-        if !probe.failures.is_empty() || !probe.unavailable.is_empty() {
-            return Ok(Progress::Narrow(probe));
-        }
-        if requests.is_empty() {
-            if probe.passes.len() != active.platforms.len() {
-                return Ok(Progress::Waiting);
-            }
-            if active.search.is_some() {
-                return Ok(Progress::Narrow(probe));
-            }
-            return Ok(Progress::Passed(Box::new(TrainWork {
-                gate: active.clone(),
-                passes: probe.passes,
-            })));
-        }
-        self.send_train(s, r, remote, &tip.ask.repo, active, requests, live)
-            .await?;
-        Ok(Progress::Waiting)
-    }
-
-    /// The gate of a repository with units, or a probe of one. `figures.red_builds` bounds
-    /// what a red one costs beyond its first gate. What does not fit waits for a person.
-    #[allow(clippy::too_many_arguments)]
-    async fn unit_gate(
         &self,
         s: &Settings,
         r: &Repo,
@@ -931,8 +850,11 @@ impl Lander {
             // Their wait is over, so nothing else names them.
             if active.search.is_none() && train.refused.is_none() && !charged {
                 let name = |job: &Draft| {
-                    let unit = job.body["unit"].as_str().unwrap_or_default();
-                    format!("{unit} {}: not run", crate::builds::platform(&job.body))
+                    let platform = crate::builds::platform(&job.body);
+                    match job.body["unit"].as_str().filter(|_| active.unit_train()) {
+                        Some(unit) => format!("{unit} {platform}: not run"),
+                        None => format!("{platform}: not run"),
+                    }
                 };
                 train.refused = Some(fresh.iter().map(name).collect::<Vec<_>>().join("; "));
             }

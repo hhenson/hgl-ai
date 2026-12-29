@@ -192,8 +192,9 @@ of another way, line 8 names none. `drop` stands for
 | A merge by hand or by another lander cannot be recorded, and those after it wait | the health check `landing`, with the command | [`skip-merge`](#a-merge-event-that-holds-up-the-others) |
 | A message cannot be taken | the kit's health check `messages` | `skip`, then `unskip` |
 | A lease of a lander that stopped | none | it ends by itself. One that the running lander could not let go of is taken again at its next use |
-| A unit train set the change aside, and it is asked for again at the same visit | `evt.lander.refused`, with the step | a new push, or `merge` |
-| [A red unit](#a-red-unit) needs more than `figures.red_builds`, or its search stopped | line 5 of each member, and the health check `landing` | `drop` of the member at fault, or a higher figure |
+| [A red train](#a-red-train) sent the change back, and it is asked for again at the same head | `evt.lander.refused`, with the step | a new Ready or push, or `merge` |
+| A request of a shared train is itself at fault, or its evidence disagrees | line 5 of each member, and the health check `landing` | once its cause is gone, `drop` of a member: the rest gets a new gate |
+| [A red train](#a-red-train) needs more than `figures.red_builds` | line 5 of each member, and the health check `landing` | `drop` of the member at fault, or a higher figure |
 | The builder did not take a gate request | the health check `landing` | it is sent again by itself, or `merge` |
 | The forge gives no new mark | line 1, and the health check `landing` | the receiver's `renew` (`units/forge/README.md`) |
 | The forge, its receiver or the second host cannot be reached | the health check `landing` | none here: `merge` needs them too |
@@ -796,20 +797,9 @@ also where the builder's refusal was lost (#6588). A record that does
 not say whose it is does hold it up. A withdrawal can stop the train's own
 work. A fenced miss keeps the same group for revalidation.
 
-Wait for every failed sibling's evidence before attributing a failure.
-A step naming one member's unit or crate, or a complete set of failures
-naming only its changed files, returns that ask with the build or test ID.
-A non-run ends the routing ask with `build_not_run` and the available IDs.
-A conflict on main ends the ask. A conflict only with a predecessor waits.
-
-Shared or unknown ownership starts a search. The journal pins the group,
-the passing and failing prefix lengths and the work revisions behind both.
-The gate tests a prefix halfway between those bounds against published
-main. A probe never lands. Once the bounds differ by one, the lander
-returns that member and gates the survivors together. So of two changes that
-fail only together, the later one goes back, and its refusal names the earlier
-ones, with which alone the gate passes. A changed base,
-visit, membership or bound invalidates the search.
+A failed gate waits for the end of its other jobs, then looks for [the change at
+fault](#a-red-train). A conflict on main ends the ask. A conflict only with a predecessor
+waits. A changed base, visit, membership or piece of evidence discards the search.
 
 The integration-only preview can stop with the pass pinned.
 Dispatch refreshes every
@@ -845,12 +835,13 @@ unit has one build recipe on all its platforms, and no event or record
 proves two pairs. Forge refuses the same at the push. Line 5 says why a
 pass does not count.
 
-##### A red unit
+##### A red train
 
-Which unit failed names nobody (#6557). The builder adds checks of the whole checkout to each
-unit's gate, and a unit such as `checks` reads all others. So a member goes back only when
-the stack that ends with it failed and the one right below it, on the same `main`, passed.
-For the first member that is its own build.
+One search for a repository with units (#6557) and one without (#6624), which is one unit that
+each member touches. Which unit, step or file failed names nobody. The builder adds checks of
+the whole checkout to each unit's gate, and a unit such as `checks` reads all others. So a
+member goes back only when the stack that ends with it failed and the one right below it, on
+the same `main`, passed. For the first member that is its own build.
 
 - **The search** halves what is left. A probe builds the failed unit on the failed platform
   alone, and first at the tips of members that have it as a target. The builder refuses a
@@ -860,18 +851,23 @@ For the first member that is its own build.
   record of the build or test says of it, and the earlier changes, with which alone the same
   passes. If the fault takes two changes together, it is the later one.
 - **Nothing lands from a probe.** What is left always gets a whole gate at its own tip.
-- **Once for each visit.** `doc.lander.aside.<repo>.<pr>.<visit digest>` follows from the
+- **Once for each Ready.** `doc.lander.aside.<repo>.<pr>.<visit digest>` follows from the
   decision in the dispatch document, which the lease fences. It is written before the refusal
-  is stated, and also where that ask is dropped before. A new ask for the same visit is
-  refused again with the same words, on any `main`, without a build. A new push is another
-  visit.
+  is stated, with the place in EVT, also where that ask is dropped before. A later one is
+  never replaced by an earlier one. A new ask at that head is refused again with the same
+  words, on any `main`, without a build. A Ready at that head after that place, of the author
+  or of a topic of the same task, allows one more try. So does the operator's
+  `hgl-ai coordinator override step REPO#N land`, but the coordinator still refuses that
+  after a failed gate (#6651). The same event once more in EVT is no new one. A new push
+  needs neither. `override merge` lands it past the gate.
 - **Not run is no failure.** That pair alone is asked for again after
   `figures.retry_seconds`, at the same tip, and nobody goes back. Tests that a role asked for
   itself on the same build do not count. If the builder's record names a build as the gate's
   own, that counts, whatever the reply said.
-- **In doubt the train stops.** A request that is itself at fault (`invalid-request`) is not
-  repeated, and evidence that disagrees sends nobody back, also where another pair failed.
-  Line 5 and the health check `landing` name it until a member is dropped.
+- **In doubt the train stops.** A request that is itself at fault (`invalid-request`, or
+  refused twice by the builder) is not repeated, and evidence that disagrees sends nobody
+  back, also where another pair failed. Line 5 and the health check `landing` name it until a
+  member is dropped.
 - **`figures.red_builds`** bounds the extra builds on one `main`: probes, repeats from the
   first on, and the gate of what is left after a refusal. `train_red` in the dispatch document
   has the count, over restarts. What does not fit is not sent, not even in part: line 5 and
@@ -1004,7 +1000,7 @@ anything until then, so do not leave it at one step.
 
 While it is on:
 
-- [A red unit](#a-red-unit) sends its change back, and the rest goes on. Past
+- [A red train](#a-red-train) sends its change back, and the rest goes on. Past
   `figures.red_builds` the train waits, and the health check `landing` names it. Then find
   the member, and take it out with `hgl-ai land override drop` and the values of
   `hgl-ai land pending`. The rest gets a new gate.
@@ -1293,7 +1289,7 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `train_repositories` | [] | explicit repository names for [shared trains](#shared-trains-6010) |
 | `figures.batch` | 16 | maximum members in a new train. 0 holds new repository-only gates and drains shared trains. Individual gates under way can finish |
 | `figures.trains` | 4 | concurrent shared gates across selected repositories. 0 holds fresh trains |
-| `figures.red_builds` | 24 | extra builds that [a red unit](#a-red-unit) of a shared train may cost on one `main`. What does not fit is not sent, and the train waits for a person. 0 sends no change back |
+| `figures.red_builds` | 24 | extra builds that [a red train](#a-red-train) may cost on one `main`. What does not fit is not sent, and the train waits for a person. 0 sends no change back |
 | `figures.stack_ahead` | 0 | on how many changes ahead of it a gate [may stand](#a-gate-on-top-of-those-ahead). With 0 on none |
 | `figures.risk_seconds` | 60 | wait for the forge to read the risk again, never past the lease |
 | `figures.git_seconds` | 60 | limit of one Git command |

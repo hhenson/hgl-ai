@@ -65,9 +65,9 @@ const READS: [&str; 3] = ["evt.roles.done", OBJECTION, DECISION];
 /// The word of a designer or an architect against a change.
 const OBJECTION: &str = "evt.roles.blocked";
 const DECISION: &str = "evt.coordinator.decision";
-/// The rule of the request for the designer's read. That and each request for a
-/// review are the decisions that are facts. The others follow what the lander
-/// says, and would wake it for nothing.
+/// The rule of the request for the designer's read. That, each request for a
+/// review and an operator's step to land are the decisions that are facts. The
+/// others follow what the lander says, and would wake it for nothing.
 pub(crate) const READ_RULE: &str = "contract-read";
 
 /// The kinds that a landing rests on, each a subject of EVT. `read`: it
@@ -82,7 +82,10 @@ pub(crate) fn kinds(read: bool, bar: bool) -> impl Iterator<Item = &'static str>
 pub fn is_fact(m: &Message) -> bool {
     let kind = m.env.kind.as_str();
     if kind == DECISION {
-        return m.body["rule"] == READ_RULE || m.body["action"] == "review";
+        let b = &m.body;
+        return b["rule"] == READ_RULE
+            || b["action"] == "review"
+            || (b["action"] == "land" && b["override"].is_object());
     }
     FACTS.contains(&kind) || kind == NOT_RUN || READS.contains(&kind)
 }

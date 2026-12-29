@@ -20,6 +20,16 @@ fn target(unit: &str) -> GateUnit {
     }
 }
 
+/// The same members in a repository without units, on two platforms.
+pub(in crate::service::train) fn whole(members: usize) -> Result<TrainGate> {
+    let (_, _, mut gate) = gated(&vec!["bravo"; members])?;
+    gate.platforms = target("alpha").platforms;
+    for member in &mut gate.members {
+        member.targets.clear();
+    }
+    Ok(gate)
+}
+
 pub(in crate::service::train) fn member(pr: u64, unit: &str) -> (LandAsk, Judged) {
     let ask = LandAsk {
         repo: "demo".into(),

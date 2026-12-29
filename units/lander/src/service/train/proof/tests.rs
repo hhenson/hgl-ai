@@ -1,7 +1,7 @@
 //! Scripted work records of a train of `bravo`, on Linux, then `alpha`, on both platforms.
 use super::*;
 use crate::plan::Told;
-use crate::service::train::formation::tests::{gated, member};
+use crate::service::train::formation::tests::{gated, member, whole};
 use hgl_ai_kit::{Place, hub::memory::MemoryHub};
 use std::slice::from_ref;
 
@@ -956,5 +956,34 @@ async fn the_root_needs_its_whole_plan_against_published_main() -> Result<()> {
     ]);
     pair.builds("steps", steps);
     scene.refused("does not cover the whole gate").await;
+    Ok(())
+}
+
+/// A probe that an earlier lander asked for on both platforms waits for both.
+#[test]
+fn a_probe_without_units_proves_the_failed_platform_and_what_was_asked_for() -> Result<()> {
+    let mut gate = whole(4)?;
+    let failure = json!({
+        "platform":"macos-arm64", "request":"gate-1", "build":"20261220-080000-ab0001",
+        "build_revision":3, "run":null
+    });
+    let search = json!({"good":0,"bad":4,"failure":failure,"siblings":[],"passed":{}});
+    gate.search = Some(serde_json::from_value(search)?);
+    let mut jobs = TrainJobs::new();
+    let of = |platform: &str| (plan::REPOSITORY.to_owned(), platform.to_owned());
+    assert_eq!(pairs(&gate, &jobs)?, [of("macos-arm64")]);
+    for platform in ["macos-arm64", "linux-x86_64"] {
+        let job = crate::journal::TrainJob {
+            unit: None,
+            build: "20261220-090000-ab0002".into(),
+            platform: platform.into(),
+            until: Time::UNIX_EPOCH,
+        };
+        jobs.insert(format!("gate-{platform}"), job);
+    }
+    assert_eq!(
+        pairs(&gate, &jobs)?,
+        [of("linux-x86_64"), of("macos-arm64")]
+    );
     Ok(())
 }

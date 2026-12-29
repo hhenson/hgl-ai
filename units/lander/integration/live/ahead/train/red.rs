@@ -53,6 +53,23 @@ async fn stack_of(files: &[&str], work: Work, builds: u32, red: Rule) -> Result<
     })
 }
 
+/// The same in a repository without units, as hgl-compiler: everybody is a suspect. Each gate
+/// has two platforms, and a probe has the failed one alone.
+async fn whole_stack_of(files: &[&str], work: Work, builds: u32, red: Rule) -> Result<Play> {
+    let (run, _) = repository(files, files.len()).await?;
+    figures(&run, builds)?;
+    idle(&run).await;
+    Ok(Play {
+        base: run.fleet.on(MAIN).await?,
+        run,
+        work,
+        pass: PASS,
+        mark: 2,
+        red,
+        done: BTreeSet::new(),
+    })
+}
+
 impl Play {
     /// The pull requests that this gate has beyond its base.
     async fn members(&self, job: &Message) -> Result<BTreeSet<u64>> {
@@ -175,6 +192,60 @@ impl Play {
         stated(&self.run.hub, REFUSED).into_iter().map(of).collect()
     }
 
+    /// Ask for the landing of this head once more, as the coordinator does.
+    async fn asks_again(&self, pr: u64, id: &str) -> Result<()> {
+        let head = self.run.fleet.on(&format!("refs/pull/{pr}/head")).await?;
+        let mut ask = self.run.fleet.landing_of(id, pr, &head);
+        ask.about.as_mut().unwrap().issue = Some(pr - 22);
+        accepted(&self.run, ask).await
+    }
+
+    /// The same, and it goes back at once with the same words and no build.
+    async fn is_refused_again(&self, pr: u64, id: &str) -> Result<()> {
+        let (asked, before) = (requests(&self.run).len(), self.back());
+        let line = &before.iter().rfind(|(of, _)| *of == pr).unwrap().1;
+        self.asks_again(pr, id).await?;
+        let more = |hub: &MemoryHub| stated(hub, REFUSED).len() > before.len();
+        self.run.until(more).await?;
+        let again = stated(&self.run.hub, REFUSED).pop().unwrap().body;
+        assert_eq!(again["request"], id);
+        assert_eq!(again["main"], self.run.fleet.on(MAIN).await?);
+        assert_eq!(again["line"], *line);
+        idle(&self.run).await;
+        assert_eq!(requests(&self.run).len(), asked);
+        assert_eq!(self.run.fleet.asks().await?, json!([]));
+        Ok(())
+    }
+
+    /// The author's Ready at the head that this pull request has, or the operator's step.
+    async fn is_ready_again(&self, pr: u64, operator: bool) -> Result<()> {
+        let head = self.run.fleet.on(&format!("refs/pull/{pr}/head")).await?;
+        let mut about = self.run.fleet.landing_of("ready", pr, &head).about.unwrap();
+        about.issue = Some(pr - 22);
+        let (who, event) = match operator {
+            true => {
+                let body = json!({"trigger":1,"rule":"ready-review","action":"land","to":null,
+                    "reason":"the operator: main was at fault","candidates":[],
+                    "state":"applied","override":{"request":"ov-1"}});
+                let event = Draft::new("evt.coordinator.decision", body).v(2);
+                ("coordinator", event)
+            }
+            false => {
+                let body = json!({"text":"claude: Ready again"});
+                let author = hgl_ai_kit::Seat::Worker {
+                    repo: "demo".into(),
+                    issue: pr - 22,
+                    role: "impl".into(),
+                };
+                let event = Draft::new("evt.roles.ready", body);
+                let event = event.from_parts(author, "implementor");
+                ("bridge.host-a", event)
+            }
+        };
+        self.run.fleet.hub(who).publish(event.about(about)).await?;
+        Ok(())
+    }
+
     async fn stop(self) -> Result<()> {
         Ok(self.run.running.stop().await?)
     }
@@ -210,7 +281,7 @@ const UNITS: [&str; 3] = [
 ];
 
 /// The stack with it fails, and the one right below it passes by its whole gate. It is not
-/// taken again at this head, also on a later main, and no build is spent on that.
+/// taken again at this head by itself, also on a later main, and no build is spent on that.
 #[tokio::test]
 async fn the_only_member_of_a_red_unit_goes_back_once_and_the_rest_lands() -> Result<()> {
     for work in [Work::BuildFails, Work::TestsFail] {
@@ -239,20 +310,7 @@ async fn the_only_member_of_a_red_unit_goes_back_once_and_the_rest_lands() -> Re
         );
         assert!(line.contains(", step "), "{line}");
 
-        let head = play.run.fleet.on("refs/pull/35/head").await?;
-        let mut ask = play.run.fleet.landing_of("land-35-again", 35, &head);
-        ask.about.as_mut().unwrap().issue = Some(13);
-        accepted(&play.run, ask).await?;
-        play.run
-            .until(|hub| stated(hub, REFUSED).len() == 2)
-            .await?;
-        let again = stated(&play.run.hub, REFUSED).pop().unwrap().body;
-        assert_eq!(again["request"], "land-35-again");
-        assert_eq!(again["main"], play.run.fleet.on(MAIN).await?);
-        assert_eq!(again["line"], *line);
-        idle(&play.run).await;
-        assert_eq!(play.asked().await?.len(), 4);
-        assert_eq!(play.run.fleet.asks().await?, json!([]));
+        play.is_refused_again(35, "land-35-again").await?;
         play.stop().await?;
     }
     Ok(())
@@ -326,29 +384,17 @@ async fn several_members_of_a_red_unit_are_halved_by_builds_of_that_unit_alone()
     Ok(())
 }
 
-/// As hgl-compiler: no units, so everybody is a suspect. From there is also the case of
-/// 2026-12-28 (#4013 and #4032): each of two passes without the other, and a test that neither
-/// has changed fails with both. The later one goes back.
+/// From hgl-compiler is also the case of 2026-12-28 (#4013 and #4032): each of two passes
+/// without the other, and a test that neither has changed fails with both. The later one goes
+/// back.
 async fn later_of_two(red: Rule, culprit: u64, probes: &[&[u64]]) -> Result<()> {
     let files = ["src/a", "src/b", "src/c", "src/d", "src/e", "src/f"];
-    let (run, _) = repository(&files, files.len()).await?;
-    enable(&run, 16, 4)?;
-    idle(&run).await;
-    let play = Play {
-        base: run.fleet.on(MAIN).await?,
-        run,
-        work: Work::TestsFail,
-        pass: PASS,
-        mark: 2,
-        red,
-        done: BTreeSet::new(),
-    };
+    let play = whole_stack_of(&files, Work::TestsFail, 24, red).await?;
     let rest: Vec<_> = (34..40).filter(|pr| *pr != culprit).collect();
     let play = play.lands(&rest).await?;
-    // The two platforms of each gate and probe.
     let both = ["repository"; 2];
     let mut gates = vec![row_of(&both, &[34, 35, 36, 37, 38, 39])];
-    gates.extend(probes.iter().map(|prs| row_of(&both, prs)));
+    gates.extend(probes.iter().map(|prs| row_of(&both[..1], prs)));
     gates.push(row_of(&both, &rest));
     assert_eq!(play.asked().await?, gates);
     let back = play.back();
@@ -631,6 +677,109 @@ async fn work_that_was_not_run_is_asked_for_again_and_nobody_goes_back() -> Resu
     Ok(())
 }
 
+const FILES: [&str; 4] = ["src/a", "src/b", "src/c", "src/d"];
+
+/// `main` is red, so everybody looks at fault. The first went back when the figure ended it.
+#[tokio::test]
+async fn without_units_the_train_waits_past_the_figure_until_that_is_higher() -> Result<()> {
+    // Two probes and the two platforms of the next whole gate are four.
+    let mut play = whole_stack_of(&FILES, Work::BuildFails, 4, |_, _| true).await?;
+    let waits = |hub: &MemoryHub| {
+        let last = told(hub, 37).pop();
+        last.is_some_and(|m| row(&m, 5).1.contains("figures.red_builds is 4"))
+    };
+    while !play.step(waits).await? {
+        play = play.restarted().await?;
+    }
+    let both = ["repository"; 2];
+    let gates = [
+        row_of(&both, &[34, 35, 36, 37]),
+        row_of(&both[..1], &[34, 35]),
+        row_of(&both[..1], &[34]),
+        row_of(&both, &[35, 36, 37]),
+    ];
+    assert_eq!(play.asked().await?, gates);
+    assert_eq!(play.back().len(), 1);
+    let health = health(&play.run.fleet).await?;
+    assert!(health.contains("the train waits for a person"), "{health}");
+    assert!(health.contains("linux-x86_64: build failed"), "{health}");
+
+    let mut play = play.restarted().await?;
+    idle(&play.run).await;
+    assert_eq!(play.asked().await?, gates);
+    assert_eq!(play.back().len(), 1);
+
+    // The gate that failed counts all the same, so the search goes on to its last member.
+    figures(&play.run, 24)?;
+    play.red = |_, _| false;
+    let play = play.lands(&[35, 36]).await?;
+    let back: Vec<_> = play.back().into_iter().map(|(pr, _)| pr).collect();
+    assert_eq!(back, [34, 37]);
+    play.stop().await
+}
+
+#[tokio::test]
+async fn without_units_a_figure_of_zero_leaves_the_drop_to_a_person() -> Result<()> {
+    let red: Rule = |prs, _| prs.contains(&35);
+    let mut play = whole_stack_of(&FILES[..3], Work::BuildFails, 0, red).await?;
+    let waits = |hub: &MemoryHub| {
+        let last = told(hub, 34).pop();
+        last.is_some_and(|m| row(&m, 5).1.contains("figures.red_builds is 0"))
+    };
+    assert!(play.step(waits).await?);
+    assert!(play.back().is_empty());
+    assert_eq!(requests(&play.run).len(), 2);
+    stack::leaves(&play.run, 35).await?;
+    let play = play.restarted().await?.lands(&[34, 36]).await?;
+    assert_eq!(requests(&play.run).len(), 4);
+    play.stop().await
+}
+
+/// Neither platform has a host at first. The last member of the train is not to blame for it.
+#[tokio::test]
+async fn without_units_work_that_was_not_run_is_asked_for_again_within_the_figure() -> Result<()> {
+    // Both are due at the same time. One alone is not sent.
+    let mut play = whole_stack_of(&FILES[..3], Work::NotRun, 1, |_, _| true).await?;
+    let waits = |hub: &MemoryHub| holds(hub, 34, "the next step takes 2 more");
+    assert!(play.step(waits).await?);
+    assert_eq!(requests(&play.run).len(), 2);
+    play.stop().await?;
+
+    for builds in [24, 2] {
+        let mut play = whole_stack_of(&FILES[..3], Work::NotRun, builds, |_, _| true).await?;
+        let tip = requests(&play.run)[0].body["head"].clone();
+        let waits = |hub: &MemoryHub| {
+            let last = told(hub, 34).pop();
+            last.is_some_and(|m| row(&m, 5).1.contains("figures.red_builds is 2"))
+        };
+        play.answer().await?;
+        idle(&play.run).await;
+        // Not before its time.
+        assert_eq!(requests(&play.run).len(), 2);
+        assert!(!play.step(waits).await?);
+        play = play.restarted().await?;
+        let all = requests(&play.run);
+        assert_eq!(all.len(), 4);
+        for (old, again) in all.iter().zip(&all[2..]) {
+            assert_eq!(again.body["head"], tip);
+            assert_eq!(again.body["platform"], old.body["platform"]);
+        }
+        if builds == 2 {
+            assert!(play.step(waits).await?);
+            let health = health(&play.run.fleet).await?;
+            assert!(health.contains("linux-x86_64: not run"), "{health}");
+            assert!(pushes(&play.run).is_empty());
+        } else {
+            play.red = |_, _| false;
+            play = play.lands(&[34, 35, 36]).await?;
+        }
+        assert_eq!(requests(&play.run).len(), 4);
+        assert!(play.back().is_empty());
+        play.stop().await?;
+    }
+    Ok(())
+}
+
 /// Two are due at the same time and one is left: neither is sent. A drop goes on.
 #[tokio::test]
 async fn repeats_that_do_not_fit_the_figure_together_are_not_sent() -> Result<()> {
@@ -702,6 +851,57 @@ async fn a_build_that_a_damaged_reply_denies_counts_when_it_was_not_run() -> Res
     Ok(())
 }
 
+/// One that went back is taken again at the same head only by a new Ready, and then it can go
+/// back once more: that Ready counts once.
+#[tokio::test]
+async fn without_units_a_new_ready_at_the_same_head_is_one_more_try() -> Result<()> {
+    let red: Rule = |prs, _| prs.contains(&35);
+    let play = whole_stack_of(&FILES[..3], Work::TestsFail, 24, red).await?;
+    let mut play = play.lands(&[34, 36]).await?;
+    play.is_refused_again(35, "land-35-b").await?;
+    let asked = requests(&play.run).len();
+
+    play = play.restarted().await?;
+    play.is_ready_again(35, false).await?;
+    play.asks_again(35, "land-35-c").await?;
+    // The builder has a record of both before they are answered. One can be sent twice.
+    let recorded = |hub: &MemoryHub| {
+        let sent: BTreeSet<_> = stated(hub, GATE)
+            .iter()
+            .map(|m| format!("doc.builder.build.{}", m.body["id"].as_str().unwrap()))
+            .collect();
+        let made: BTreeSet<_> = hub.writes().into_iter().map(|w| w.name).collect();
+        sent.len() == asked + 2 && sent.is_subset(&made)
+    };
+    play.run.until(recorded).await?;
+    idle(&play.run).await;
+    let back = play.back().len();
+    assert!(
+        play.step(|hub| stated(hub, REFUSED).len() == back + 1)
+            .await?
+    );
+    let play = play.restarted().await?;
+    play.is_refused_again(35, "land-35-d").await?;
+    assert_eq!(landings(&play.run.hub), [34, 36]);
+    play.stop().await
+}
+
+/// With units too, and the operator's step to land counts as a Ready does.
+#[tokio::test]
+async fn an_operators_step_takes_a_member_that_went_back_again() -> Result<()> {
+    let red: Rule = |prs, unit| unit == "next" && prs.contains(&35);
+    let play = stack_of(&UNITS, Work::BuildFails, 24, red).await?;
+    let mut play = play.lands(&[34, 36]).await?;
+    play.is_refused_again(35, "land-35-b").await?;
+    play.is_ready_again(35, true).await?;
+    play.asks_again(35, "land-35-c").await?;
+    play.red = |_, _| false;
+    while !play.step(|hub| landings(hub).len() == 3).await? {}
+    assert_eq!(landings(&play.run.hub), [34, 36, 35]);
+    assert_eq!(play.back().len(), 2);
+    play.stop().await
+}
+
 /// The figure is set to 0 while a decision is under way, whose look began before that. Nobody
 /// goes back, and the search goes on once it may cost something again.
 #[tokio::test]
@@ -762,20 +962,32 @@ async fn a_probe_does_not_leave_once_the_figure_is_zero() -> Result<()> {
 #[tokio::test]
 async fn a_saved_repeat_is_sent_beside_one_that_does_not_fit() -> Result<()> {
     let red: Rule = |_, unit| unit != "demo";
-    let mut play = stack_of(&UNITS, Work::NotRun, 1, red).await?;
+    let play = stack_of(&UNITS, Work::NotRun, 1, red).await?;
+    one_saved_and_one_due(play, |job| job.body["unit"] == "builder").await
+}
+
+#[tokio::test]
+async fn without_units_a_saved_repeat_is_sent_beside_one_that_does_not_fit() -> Result<()> {
+    let play = whole_stack_of(&FILES[..2], Work::NotRun, 1, |_, _| true).await?;
+    one_saved_and_one_due(play, |job| job.body["platform"] == "macos").await
+}
+
+/// `later`: whose end is told only once the repeat of the other one is saved.
+async fn one_saved_and_one_due(mut play: Play, later: fn(&Message) -> bool) -> Result<()> {
     let first = requests(&play.run);
-    let later = first.iter().find(|m| m.body["unit"] == "builder").unwrap();
+    let count = first.len();
+    let later = first.iter().find(|job| later(job)).unwrap();
     play.done.insert(later.env.id.clone());
     play.answer().await?;
     {
         let look = pin!(play.run.until(|_| false));
         let is_saved = |hub: &MemoryHub| {
             let jobs = &last_of(hub, KEY)["train_jobs"];
-            jobs.as_object().is_some_and(|jobs| jobs.len() == 4)
+            jobs.as_object().is_some_and(|jobs| jobs.len() == count + 1)
         };
         held_at(&play.run.hub, look, &format!("wrote:{KEY}"), is_saved).await;
     }
-    assert_eq!(requests(&play.run).len(), 3);
+    assert_eq!(requests(&play.run).len(), count);
     let saved = last_of(&play.run.hub, KEY)["train_jobs"].clone();
     play.done.remove(&later.env.id);
     play.answer().await?;
@@ -783,9 +995,8 @@ async fn a_saved_repeat_is_sent_beside_one_that_does_not_fit() -> Result<()> {
     let mut play = play.restarted().await?;
     assert!(!play.step(|_| false).await?);
     let sent = requests(&play.run);
-    assert_eq!(sent.len(), 4);
-    assert_eq!(sent[3].body["unit"], "next");
-    assert!(saved.as_object().unwrap().contains_key(&sent[3].env.id));
+    assert_eq!(sent.len(), count + 1);
+    assert!(saved.as_object().unwrap().contains_key(&sent[count].env.id));
     let under_way = |hub: &MemoryHub| holds(hub, 34, "waiting for the work under way: 1 extra");
     play.run.until(under_way).await?;
     let said = health(&play.run.fleet).await?;
@@ -793,7 +1004,35 @@ async fn a_saved_repeat_is_sent_beside_one_that_does_not_fit() -> Result<()> {
 
     let waits = |hub: &MemoryHub| holds(hub, 34, "waits for a person: 1 extra builds");
     assert!(play.step(waits).await?);
-    assert_eq!(requests(&play.run).len(), 4);
+    assert_eq!(requests(&play.run).len(), count + 1);
+    assert!(play.back().is_empty());
+    play.stop().await
+}
+
+/// An earlier lander saved the search and no count, and ended before its first probe. That
+/// probe is extra like any other, so it is the last one here.
+#[tokio::test]
+async fn a_search_that_an_earlier_lander_began_costs_from_its_first_probe() -> Result<()> {
+    let red: Rule = |prs, _| prs.contains(&37);
+    let mut play = whole_stack_of(&FILES[..4], Work::TestsFail, 1, red).await?;
+    play.answer().await?;
+    {
+        let look = pin!(play.run.until(|_| false));
+        let begun = |hub: &MemoryHub| last_of(hub, KEY)["train_gate"]["search"].is_object();
+        held_at(&play.run.hub, look, &format!("wrote:{KEY}"), begun).await;
+    }
+    let count = requests(&play.run).len();
+    edit(&play.run.fleet, |raw| {
+        assert!(raw["train_jobs"].as_object().unwrap().is_empty());
+        raw.as_object_mut().unwrap().remove("train_red").unwrap();
+    })
+    .await?;
+    let mut play = play.restarted().await?;
+    assert!(!play.step(|_| false).await?);
+    assert_eq!(requests(&play.run).len(), count + 1);
+    let waits = |hub: &MemoryHub| holds(hub, 34, "waits for a person: 1 extra builds");
+    assert!(play.step(waits).await?);
+    assert_eq!(requests(&play.run).len(), count + 1);
     assert!(play.back().is_empty());
     play.stop().await
 }

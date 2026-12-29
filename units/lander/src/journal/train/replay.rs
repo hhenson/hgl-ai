@@ -552,3 +552,34 @@ fn the_cost_of_a_request_is_known_before_it_is_sent() -> Result<()> {
     }
     Ok(())
 }
+
+/// A holder that lost its lease comes late with an earlier decision. Read with that place, the
+/// Ready between the two would count once more.
+#[tokio::test]
+async fn an_earlier_decision_does_not_replace_a_later_one() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let hub = hub.connect("lander");
+    let made = |days| Time::UNIX_EPOCH + chrono::Duration::days(days);
+    let aside = |through: u64, days| SetAside {
+        key: "doc.lander.aside.demo.12.0".into(),
+        row: json!({"visit":"visit-12", "through":through, "made":made(days)}),
+    };
+    // One of an earlier lander names no place.
+    let mut unplaced = aside(0, 0);
+    unplaced.row = json!({"visit":"visit-12"});
+    // `through` in an EVT that was made later says nothing about an earlier one.
+    for (write, kept) in [
+        (unplaced.clone(), unplaced.clone()),
+        (aside(40, 1), aside(40, 1)),
+        (aside(60, 1), aside(60, 1)),
+        (aside(40, 1), aside(60, 1)),
+        (unplaced, aside(60, 1)),
+        (aside(3, 2), aside(3, 2)),
+        (aside(70, 1), aside(3, 2)),
+    ] {
+        write.write(&hub).await?;
+        let doc = hub.doc_get(&write.key).await?.context("no row")?;
+        assert_eq!(doc.value, kept.row);
+    }
+    Ok(())
+}

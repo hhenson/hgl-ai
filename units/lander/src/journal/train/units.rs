@@ -65,23 +65,22 @@ impl TrainGate {
         self.platforms.is_empty()
     }
 
-    /// What the gate of now asks for. A probe of a unit train asks for the unit and platform
-    /// that failed. Where no member of its tip touches that unit the builder refuses it, so
-    /// there it is the whole gate of that tip.
+    /// What the gate of now asks for. A probe asks for the unit and platform that failed.
+    /// Where no member of its tip touches that unit the builder refuses it, so there it is
+    /// the whole gate of that tip.
     pub(crate) fn targets(&self) -> Result<Vec<GateUnit>> {
         let whole = self.whole()?;
-        let Some(search) = self.search.as_ref().filter(|_| self.unit_train()) else {
+        let Some(Search { failure, .. }) = &self.search else {
             return Ok(whole);
         };
-        let failure = &search.failure;
-        let unit = failure.unit.as_ref().context("a probe names no unit")?;
-        let known = |t: &GateUnit| t.unit == *unit && t.platforms.contains(&failure.platform);
+        let unit = failure.unit();
+        let known = |t: &GateUnit| t.unit == unit && t.platforms.contains(&failure.platform);
         ensure!(whole.iter().any(known), "a probe of no target");
         if self.touching(unit, 0, self.width()).is_empty() {
             return self.union(self.width());
         }
         Ok(vec![GateUnit {
-            unit: unit.clone(),
+            unit: unit.into(),
             platforms: vec![failure.platform.clone()],
         }])
     }

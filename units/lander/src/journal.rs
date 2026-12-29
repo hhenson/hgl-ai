@@ -178,17 +178,16 @@ impl Search {
         }
         Ok(true)
     }
-
-    pub(crate) fn probe(&self) -> usize {
-        self.good.midpoint(self.bad)
-    }
 }
 
 impl TrainGate {
     /// The members past `good` and within `bad` that touch this unit, by their places. The
-    /// builder gates a unit only at a tip where a member has it as a target.
+    /// builder gates a unit only at a tip where a member has it as a target. Without units
+    /// every member touches the only target.
     pub(crate) fn touching(&self, unit: &str, good: usize, bad: usize) -> Vec<usize> {
-        let touches = |i: &usize| self.members[*i].targets.iter().any(|t| t.unit == unit);
+        let touches = |i: &usize| {
+            !self.unit_train() || self.members[*i].targets.iter().any(|t| t.unit == unit)
+        };
         (good..bad.min(self.members.len()))
             .filter(touches)
             .collect()
@@ -211,11 +210,8 @@ impl TrainGate {
         let Some(search) = &self.search else {
             return self.members.len();
         };
-        let Some(unit) = &search.failure.unit else {
-            return search.probe();
-        };
-        match self.touching(unit, search.good, search.bad)[..] {
-            [] => search.probe(),
+        match self.touching(search.failure.unit(), search.good, search.bad)[..] {
+            [] => (search.good + search.bad) / 2,
             [only] if only + 1 == search.bad => only,
             [only] => only + 1,
             ref some => some[some.len() / 2 - 1] + 1,
@@ -248,12 +244,8 @@ impl TrainGate {
             && gate.search.as_ref().is_none_or(|s| {
                 s.bad <= gate.members.len()
                     && s.good.saturating_add(1) < s.bad
-                    && match &s.failure.unit {
-                        None => gate.platforms.contains(&s.failure.platform),
-                        Some(unit) => {
-                            gate.unit_train() && !gate.touching(unit, 0, s.bad).is_empty()
-                        }
-                    }
+                    && s.failure.unit.is_some() == gate.unit_train()
+                    && !gate.touching(s.failure.unit(), 0, s.bad).is_empty()
             })
             && gate.targets().is_ok()
             && gate.members.iter().all(|m| seen.insert(&m.request))
@@ -913,11 +905,34 @@ pub(crate) struct SetAside {
 }
 
 impl SetAside {
-    /// One that is there says the same or was first.
+    /// The place in EVT that it was decided at, in the EVT made then.
+    fn at(row: &Value) -> Option<(Time, u64)> {
+        let made = serde_json::from_value(row["made"].clone()).ok()?;
+        Some((made, row["through"].as_u64()?))
+    }
+
+    /// The later decision counts. A holder that lost its lease can come late with an earlier
+    /// one, which would let the same Ready count twice.
     async fn write(&self, hub: &dyn Hub) -> Result<()> {
-        match hub.doc_create(&self.key, self.row.clone()).await {
-            Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
-            Err(e) => Err(e.into()),
+        loop {
+            let wrote = match hub.doc_get(&self.key).await? {
+                Some(old)
+                    if old.value == self.row || Self::at(&old.value) >= Self::at(&self.row) =>
+                {
+                    return Ok(());
+                }
+                Some(old) => {
+                    hub.doc_update(&self.key, self.row.clone(), old.revision)
+                        .await
+                }
+                None => hub.doc_create(&self.key, self.row.clone()).await,
+            };
+            match wrote {
+                Ok(_) => return Ok(()),
+                // Somebody else wrote it, so it is another one now.
+                Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
     }
 }
