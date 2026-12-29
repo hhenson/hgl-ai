@@ -246,6 +246,28 @@ async fn publish_the_plan_then_the_first_unit_before_gating_its_followups() -> R
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_new_unit_or_its_plan_must_land_first_in_any_repository() -> Result<()> {
+    let (ask, foo) = member(2, "foo");
+    for (unit, path) in [
+        ("foo", "units/foo/unit.toml"),
+        ("builder", "units/builder/plans/demo/foo/recipe.toml"),
+    ] {
+        let (mut train, _, _) = gated(&[unit])?;
+        train.member_paths[0] = paths(path);
+        let before = async |_: &str| Ok(BTreeSet::from(["builder".into()]));
+        let result = train.compatible_tip(&foo, &ask, before).await;
+        let err = result.err().unwrap();
+        assert!(err.downcast_ref::<Unmet>().is_some_and(|e| e.is_on(5)));
+        train
+            .compatible_tip(&foo, &ask, async |_| {
+                Ok(BTreeSet::from(["builder".into(), "foo".into()]))
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_consumers_of_a_changed_reviewed_plan_wait() -> Result<()> {
     let (mut train, _, _) = gated(&["builder", "bravo"])?;
     let (mut ask, judged) = member(3, "bravo");

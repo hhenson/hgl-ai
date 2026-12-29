@@ -56,12 +56,9 @@ impl Train {
             if plan::is_area(unit) && plan_changed() {
                 return Err(on(5, format!("waiting for the reviewed plan of {unit}")));
             }
-            // As in Builder's planned_by_main, only hgl-ai requires a
-            // reviewed plan for a new concrete unit. Include kit targets.
-            if ask.repo == "hgl-ai"
-                && plan::is_unit(unit)
-                && (changed(format!("units/{unit}/")) || plan_changed())
-            {
+            // Even without a reviewed plan, the build recipe comes from
+            // published main. This also applies to units in a kit gate.
+            if plan::is_unit(unit) && (changed(format!("units/{unit}/")) || plan_changed()) {
                 candidates.push(unit);
             }
         }
