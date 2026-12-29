@@ -1435,8 +1435,13 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   `merge`. Check every step for disjoint changes and compare the complete PR
   diff by path, mode and object ID. Match the receiver's saved visits to
   the observed heads, including labels and thread counts, and apply both
-  visit cutoffs to the original receipt. Prove each reviewed main against
-  that head. A changed or unproved diff needs a new review. No
+  visit cutoffs to clean receipts. Keep at most 32 consecutive visits per
+  pull request, shortening those histories to fit the shared document.
+  A missing source visit rules out carry. A delayed finding still requires
+  a later eligible answer. Each stage applies its own `after_findings`
+  rule. Apply the designer's read cutoff before deciding whether exact
+  reviews suffice. Prove each reviewed main against that head.
+  A changed or unproved diff needs a new review. No
   signoff, delta review or gate pass follows the receipt to the new head.
   For a review of this head against an earlier main, prove disjointness
   separately for every distinct reviewed main. As in v2, the repository's

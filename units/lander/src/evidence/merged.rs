@@ -4,7 +4,7 @@ use super::{Checked, Target, Writers, carry, ready, reviews, turn};
 use crate::git::{GitWorkspace, MOST_LIST, full_head};
 use crate::{
     journal::Asked,
-    review_facts::{Carry, MainFact},
+    review_facts::{Carry, Fact, MainFact},
     review_judge::Judgement,
     review_policy::PolicyDoc,
 };
@@ -179,9 +179,13 @@ pub(crate) async fn extend(
         let Ok(mut prior) = reviews(old, events, writers, after.max(observed), &revoked) else {
             return;
         };
-        prior
-            .eligible
-            .retain(|r| !r.signoff && r.seq() < until && r.seq() <= through);
+        // Leaving the visit ends positive credit. A delayed finding still
+        // disputes the review, even when it arrives after the next push.
+        prior.eligible.retain(|r| {
+            !r.signoff
+                && (r.event.body["verdict"] == "findings"
+                    || (r.seq() < until && r.seq() <= through))
+        });
         if prior.eligible.is_empty() {
             continue;
         }
@@ -202,16 +206,8 @@ pub(crate) async fn extend(
             |_| MainFact::Disjoint,
         );
         candidate.change.signers.clone_from(&current.change.signers);
-        let finding = candidate
-            .change
-            .last_finding
-            .known()
-            .ok()
-            .copied()
-            .flatten()
-            .unwrap_or_default();
         candidate.receipts.retain_mut(|r| {
-            if r.seq <= finding || !mains.contains_key(&r.seq) || r.carry != Carry::Exact {
+            if !mains.contains_key(&r.seq) || r.carry != Carry::Exact {
                 return false;
             }
             r.carry = Carry::Merge;
@@ -238,6 +234,14 @@ pub(crate) async fn extend(
             .receipts
             .retain(|r| proven.contains(mains[&r.seq]));
         if candidate.unanswered_finding(policy, Some(rule)).is_none() {
+            // An answer settles the dispute. Each stage still decides
+            // whether its own review must follow the finding.
+            if let (Fact::Known(here), Fact::Known(prior)) = (
+                &mut current.change.last_finding,
+                candidate.change.last_finding,
+            ) {
+                *here = (*here).max(prior);
+            }
             current.receipts.extend(candidate.receipts);
             current.receipts.sort_by_key(|r| r.seq);
         }

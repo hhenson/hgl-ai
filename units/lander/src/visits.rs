@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+const MAX_TRAIL: usize = 32;
 const PULLS: &str = "evt.forge.pr";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,14 +311,32 @@ impl Visits {
     }
 
     /// An error can hide a write that was stored: load again after one.
-    async fn save(&mut self, seen: BTreeMap<u64, Seen>) -> Result<(), HubError> {
-        let mut value = json!({"seen": seen});
-        if !self.refused.is_empty() {
-            value["refused"] = json!(self.refused);
+    // Keep a contiguous suffix for each PR. Under pressure shorten all
+    // suffixes together, down to just the mandatory visit records. Carry
+    // needs a retained source and destination, so truncation fails closed.
+    fn document(&self, seen: &mut BTreeMap<u64, Seen>, limit: usize) -> Value {
+        let mut keep = MAX_TRAIL;
+        loop {
+            for row in seen.values_mut() {
+                let excess = row.trail.len().saturating_sub(keep);
+                row.trail.drain(..excess);
+            }
+            let mut value = json!({"seen": seen});
+            if !self.refused.is_empty() {
+                value["refused"] = json!(self.refused);
+            }
+            if let Some(at) = self.unsure {
+                value["unsure"] = json!(at);
+            }
+            if keep == 0 || value.to_string().len() <= limit {
+                return value;
+            }
+            keep /= 2;
         }
-        if let Some(at) = self.unsure {
-            value["unsure"] = json!(at);
-        }
+    }
+
+    async fn save(&mut self, mut seen: BTreeMap<u64, Seen>) -> Result<(), HubError> {
+        let value = self.document(&mut seen, hgl_ai_kit::hub::nats::MAX_DOC_BYTES);
         let revision = match self.revision {
             Some(r) => self.hub.doc_update(&self.name, value, r).await?,
             None => self.hub.doc_create(&self.name, value).await?,

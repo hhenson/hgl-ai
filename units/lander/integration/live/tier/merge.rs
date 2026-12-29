@@ -696,8 +696,8 @@ async fn idle_merges_need_the_same_diff_at_every_push_and_a_new_gate() -> Result
         assert!(err.to_string().contains("first missing"), "{err}");
         assert!(journal.record().is_none());
         policy["review"]["rule"][0]["path"][0]["stage"][0]["carry"] = json!(["merge"]);
-        rules
-            .doc_update("doc.rules.rules", policy, revision)
+        let revision = rules
+            .doc_update("doc.rules.rules", policy.clone(), revision)
             .await?;
         if rename {
             let err = scoped_attempt(&r, &mut journal, &peers, scope)
@@ -752,24 +752,60 @@ async fn idle_merges_need_the_same_diff_at_every_push_and_a_new_gate() -> Result
             );
             assert!(journal.record().is_none());
             peers.events[12].body["tree"] = tree;
-            // A finding after the clean blocks it. A later eligible
-            // independent answer on that visit restores carry.
-            let mut finding = second_review(&peers.events[5], "finding", 22, "findings")?;
-            finding.place.seq = 7;
-            peers.events.insert(6, finding);
-            for event in &mut peers.events[7..] {
-                event.place.seq += 1;
-            }
-            let work = peers.work.values_mut().next().unwrap();
-            work.build += 1;
-            work.verdict += 1;
+            // A disputed source cannot contribute even if the finding
+            // only arrives after both pushes.
+            let mut delayed = second_review(&peers.events[5], "delayed", 23, "findings")?;
+            delayed.place.seq = 16;
+            peers.events.push(delayed);
             let err = scoped_attempt(&r, &mut journal, &peers, scope)
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains("first missing"), "{err}");
-            peers.events[5].place.seq = 7;
-            peers.events[6].place.seq = 6;
-            peers.events.swap(5, 6);
+            peers.events.pop();
+
+            // The receiver saw the move before Forge reported it.
+            let insert_review = |peers: &mut Peers, seq: u64, mut review: Message| {
+                review.place.seq = seq;
+                peers.events.insert(seq as usize - 1, review);
+                for event in &mut peers.events[seq as usize..] {
+                    event.place.seq += 1;
+                }
+                let work = peers.work.values_mut().next().unwrap();
+                work.build += 1;
+                work.verdict += 1;
+                peers.asked.trail[2].1 += 1;
+                peers.asked.after += 1;
+                peers.asked.began += 1;
+            };
+            peers.asked.trail[1].1 = 6;
+            let finding = second_review(&peers.events[5], "finding", 22, "findings")?;
+            insert_review(&mut peers, 7, finding);
+            let err = scoped_attempt(&r, &mut journal, &peers, scope)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("first missing"), "{err}");
+            // On a visit long enough for a clean answer, the first stage
+            // may keep its earlier review only when its own rule allows it.
+            let answer = second_review(&peers.events[5], "answer", 24, "clean")?;
+            insert_review(&mut peers, 8, answer);
+            peers.asked.trail[1].1 = 10;
+            let stages = &mut policy["review"]["rule"][0]["path"][0]["stage"];
+            let mut last = stages[0].clone();
+            last["id"] = json!("final");
+            last["after"] = json!(["first"]);
+            last["seat_not_in"] = json!(["contributors", "stage:first"]);
+            stages.as_array_mut().unwrap().push(last);
+            let revision = rules
+                .doc_update("doc.rules.rules", policy.clone(), revision)
+                .await?;
+            let err = scoped_attempt(&r, &mut journal, &peers, scope)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("missing"), "{err}");
+            policy["review"]["rule"][0]["path"][0]["stage"][0]["after_findings"] = json!(false);
+            rules
+                .doc_update("doc.rules.rules", policy, revision)
+                .await?;
         }
         scoped_attempt(&r, &mut journal, &peers, scope).await?;
         let id = journal.record().unwrap().landed_id();
@@ -777,7 +813,10 @@ async fn idle_merges_need_the_same_diff_at_every_push_and_a_new_gate() -> Result
         let landed = h.fetch(&id).await?.unwrap();
         let receipt = &landed.body["review"]["stages"][0];
         assert_eq!(receipt["carry"], if rename { "exact" } else { "merge" });
-        assert_eq!(receipt["seq"], if rename { 16 } else { 7 });
+        assert_eq!(receipt["seq"], if rename { 16 } else { 6 });
+        if !rename {
+            assert_eq!(landed.body["review"]["stages"][1]["seq"], 8);
+        }
     }
     Ok(())
 }
