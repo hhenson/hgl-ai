@@ -2891,10 +2891,9 @@ mod tests {
         let op = hub.connect("operator");
         let name = format!("doc.builder.build.{WINDOWS_BUILD}");
         for status in ["queued", "running"] {
-            let row = json!({"id":WINDOWS_BUILD,"host":"host-b","platform":"windows","status":status});
-            crate::service::replace(&windows, &name, row)
-                .await
-                .unwrap();
+            let row =
+                json!({"id":WINDOWS_BUILD,"host":"host-b","platform":"windows","status":status});
+            crate::service::replace(&windows, &name, row).await.unwrap();
             let shown = client(&op, "status", &[WINDOWS_BUILD.into()], None)
                 .await
                 .unwrap();
