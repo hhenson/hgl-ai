@@ -84,6 +84,9 @@ fn strip_trailing_turbofish(text: &str) -> &str {
     trimmed
 }
 
+/// Judges a resolved type path, as `is_hub_options_type` does.
+type TypeTest = fn(&str) -> bool;
+
 enum Receiver<'a> {
     Type(usize, &'a str),
     Var(usize, &'a str),
@@ -168,6 +171,7 @@ fn statement_semi(code: &str, start: usize) -> Option<usize> {
     None
 }
 
+/// Whether `rhs` ends with the call that uses options up: it is then no longer options.
 fn ends_with_start_call(rhs: &str) -> bool {
     let mut trimmed = rhs.trim_end();
     loop {
@@ -190,7 +194,7 @@ fn ends_with_start_call(rhs: &str) -> bool {
         return false;
     };
     let before = strip_trailing_turbofish(trimmed[..open].trim_end());
-    re!(r"(?:\.|::)\s*(?:start|try_start)$").is_match(before)
+    re!(r"(?:\.|::)\s*(?:start|try_start|connect)$").is_match(before)
 }
 
 fn is_fn_body_header(between: &str) -> bool {
@@ -353,12 +357,13 @@ fn split_top_level_offsets(text: &str, sep: u8) -> Vec<(usize, &str)> {
 }
 
 /// If `block_open` is a closure body that binds `var` as a parameter, returns `Some(true)`
-/// when that parameter is explicitly typed as `HubOptions` and `Some(false)` otherwise.
-fn closure_param_hub_options(
+/// when that parameter has an explicit type that `is_type` accepts, else `Some(false)`.
+fn closure_param_is(
     code: &str,
     block_open: usize,
     var: &str,
     imports: &Imports,
+    is_type: TypeTest,
 ) -> Option<bool> {
     let (params_start, params) = closure_param_span(code, block_open)?;
     for (rel, part) in split_top_level_offsets(params, b',') {
@@ -369,17 +374,23 @@ fn closure_param_hub_options(
         if !binds {
             continue;
         }
-        let is_hub = ty.is_some_and(|(ty_rel, ty_str)| {
+        let is_wanted = ty.is_some_and(|(ty_rel, ty_str)| {
             let trimmed = ty_str.trim();
             let ty_pos = params_start + rel + ty_rel;
-            !trimmed.is_empty() && is_hub_options_type(&imports.resolve_type_name(ty_pos, trimmed))
+            !trimmed.is_empty() && is_type(&imports.resolve_type_name(ty_pos, trimmed))
         });
-        return Some(is_hub);
+        return Some(is_wanted);
     }
     None
 }
 
-fn is_hub_options_param(code: &str, block_open: usize, var: &str, imports: &Imports) -> bool {
+fn fn_param_is(
+    code: &str,
+    block_open: usize,
+    var: &str,
+    imports: &Imports,
+    is_type: TypeTest,
+) -> bool {
     let Some(open) = fn_header_paren_open(code, block_open) else {
         return false;
     };
@@ -407,7 +418,7 @@ fn is_hub_options_param(code: &str, block_open: usize, var: &str, imports: &Impo
     for cap in pat.captures_iter(params) {
         if &cap[1] == var
             && let Some(m) = cap.get(2)
-            && is_hub_options_type(&imports.resolve_type_name(open + 1 + m.start(), m.as_str()))
+            && is_type(&imports.resolve_type_name(open + 1 + m.start(), m.as_str()))
         {
             return true;
         }
@@ -452,7 +463,7 @@ fn binding_let_pos(code: &str, pos: usize, var: &str, imports: &Imports) -> Opti
         if let Some((let_abs, _, _)) = last_let_in_block(code, block_idx, pos, var, imports) {
             return Some(let_abs);
         }
-        if closure_param_hub_options(code, block.open, var, imports).is_some() {
+        if closure_param_is(code, block.open, var, imports, |_| false).is_some() {
             return None;
         }
         if is_fn_body_block(code, block.open) {
@@ -462,12 +473,13 @@ fn binding_let_pos(code: &str, pos: usize, var: &str, imports: &Imports) -> Opti
     None
 }
 
-fn rhs_is_hub_options(
+fn rhs_is(
     code: &str,
     rhs: (usize, usize),
     var: &str,
     before_pos: usize,
     imports: &Imports,
+    is_type: TypeTest,
     depth: usize,
 ) -> bool {
     let (rhs_start, semi) = rhs;
@@ -475,20 +487,21 @@ fn rhs_is_hub_options(
         return false;
     }
     match extract_receiver(code, semi) {
-        Some(Receiver::Type(pos, ty)) => is_hub_options_type(&imports.resolve_type_name(pos, ty)),
+        Some(Receiver::Type(pos, ty)) => is_type(&imports.resolve_type_name(pos, ty)),
         Some(Receiver::Var(pos, other)) => {
             let next_pos = if other == var { before_pos } else { pos };
-            is_hub_options_var(code, next_pos, other, imports, depth + 1)
+            var_is(code, next_pos, other, imports, is_type, depth + 1)
         }
         None => false,
     }
 }
 
-fn is_hub_options_var(
+fn var_is(
     code: &str,
     var_pos: usize,
     var: &str,
     imports: &Imports,
+    is_type: TypeTest,
     depth: usize,
 ) -> bool {
     if depth >= 4 {
@@ -513,12 +526,20 @@ fn is_hub_options_var(
             if let Some(colon) = ann.find(':') {
                 let ty = ann[colon + 1..].trim();
                 let ty_pos = after_name + colon + 1;
-                if !ty.is_empty() && is_hub_options_type(&imports.resolve_type_name(ty_pos, ty)) {
+                if !ty.is_empty() && is_type(&imports.resolve_type_name(ty_pos, ty)) {
                     return true;
                 }
             }
             if let Some(rhs_start) = rhs_rel
-                && rhs_is_hub_options(code, (rhs_start, semi), var, let_abs, imports, depth)
+                && rhs_is(
+                    code,
+                    (rhs_start, semi),
+                    var,
+                    let_abs,
+                    imports,
+                    is_type,
+                    depth,
+                )
             {
                 return true;
             }
@@ -549,16 +570,16 @@ fn is_hub_options_var(
                     continue;
                 }
                 let rhs = (eq_end, assign_semi);
-                if rhs_is_hub_options(code, rhs, var, abs_var, imports, depth) {
+                if rhs_is(code, rhs, var, abs_var, imports, is_type, depth) {
                     return true;
                 }
             }
             return false;
         }
-        if let Some(is_hub) = closure_param_hub_options(code, block.open, var, imports) {
-            return is_hub;
+        if let Some(is_wanted) = closure_param_is(code, block.open, var, imports, is_type) {
+            return is_wanted;
         }
-        if is_hub_options_param(code, block.open, var, imports) {
+        if fn_param_is(code, block.open, var, imports, is_type) {
             return true;
         }
         if is_fn_body_block(code, block.open) {
@@ -591,6 +612,10 @@ fn is_hub_options_type(resolved: &str) -> bool {
     resolved.rsplit("::").next() == Some("HubOptions")
 }
 
+fn is_connect_options_type(resolved: &str) -> bool {
+    resolved == "async_nats::ConnectOptions"
+}
+
 /// Keep receiver and import offsets relative to the file even for a single test body.
 fn hub_starts<'a>(
     code: &'a str,
@@ -608,7 +633,7 @@ fn hub_starts<'a>(
             }
             let is_hub = match extract_receiver(code, at)? {
                 Receiver::Type(pos, ty) => is_hub_options_type(&imports.resolve_type_name(pos, ty)),
-                Receiver::Var(pos, var) => is_hub_options_var(code, pos, var, imports, 0),
+                Receiver::Var(pos, var) => var_is(code, pos, var, imports, is_hub_options_type, 0),
             };
             is_hub.then_some(at)
         })
@@ -678,25 +703,58 @@ fn http_request(code: &str, mut end: usize, imports: &Imports) -> bool {
     }
 }
 
-fn http_sites(code: &str, imports: &Imports, offsets: &mut BTreeSet<usize>) {
-    let mut names = BTreeSet::from(["get"]);
-    for (path, name) in imports.bindings.values().flatten() {
-        if path.ends_with("::get") {
-            names.insert(name);
-        }
+/// The calls of the free functions `paths`, also by an imported or renamed name.
+fn function_calls(code: &str, imports: &Imports, paths: &[&str], offsets: &mut BTreeSet<usize>) {
+    let mut names: BTreeSet<&str> = paths
+        .iter()
+        .filter_map(|path| path.rsplit("::").next())
+        .collect();
+    // `use super::*` also brings in the names that a parent in another file imports.
+    let files = std::iter::successors(Some(imports), |file| {
+        file.parent.as_ref().map(|(parent, _)| parent.as_ref())
+    });
+    for file in files {
+        names.extend(file.bindings.values().flatten().map(|(_, name)| &**name));
     }
     for call in re!(r"\b([a-zA-Z_]\w*)\s*\(").captures_iter(code) {
         if names.contains(&call[1])
             && let Some((start, path)) = extract_path_before(code, call.get(0).unwrap().end() - 1)
             && !code[..start].trim_end().ends_with('.')
-            && matches!(
-                imports.resolve_value(start, path).as_str(),
-                "reqwest::get" | "reqwest::blocking::get" | "ureq::get"
-            )
+            && paths.contains(&imports.resolve_value(start, path).as_str())
         {
             offsets.insert(start);
         }
     }
+}
+
+fn nats_sites(code: &str, imports: &Imports, offsets: &mut BTreeSet<usize>) {
+    let functions = ["async_nats::connect", "async_nats::connect_with_options"];
+    function_calls(code, imports, &functions, offsets);
+    for call in re!(r"(?:::|\.)\s*connect\s*\(").find_iter(code) {
+        let at = call.start();
+        let receiver = if call.as_str().starts_with("::") {
+            extract_path_before(code, at).map(|(pos, ty)| Receiver::Type(pos, ty))
+        } else {
+            extract_receiver(code, at)
+        };
+        let connects = match receiver {
+            Some(Receiver::Type(pos, ty)) => {
+                is_connect_options_type(&imports.resolve_type_name(pos, ty))
+            }
+            Some(Receiver::Var(pos, var)) => {
+                var_is(code, pos, var, imports, is_connect_options_type, 0)
+            }
+            None => false,
+        };
+        if connects {
+            offsets.insert(at);
+        }
+    }
+}
+
+fn http_sites(code: &str, imports: &Imports, offsets: &mut BTreeSet<usize>) {
+    let functions = ["reqwest::get", "reqwest::blocking::get", "ureq::get"];
+    function_calls(code, imports, &functions, offsets);
     for m in re!(r"\.\s*(?:send|execute|call)\s*\(").find_iter(code) {
         if http_request(code, m.start(), imports) {
             offsets.insert(m.start());
@@ -759,6 +817,7 @@ fn scan(files: &Tree, manifests: &Tree, boundary: bool) -> Sites {
                         }
                     }
                 }
+                nats_sites(&code, imports, hub_offsets);
                 if view.active_full.contains("reqwest") || view.active_full.contains("ureq") {
                     http_sites(&code, imports, hub_offsets);
                 }
@@ -1178,6 +1237,102 @@ mod other {
             (endpoint.to_owned(), vec![2]),
         ]);
         assert_eq!(integration_sites(&files, &manifests), expected);
+    }
+
+    #[test]
+    fn nats_connections_are_seen_through_options_and_imported_functions() {
+        let at = "units/demo/src/lib.rs";
+        let options = "use async_nats::ConnectOptions;";
+        let fake = "struct Fake; impl Fake { fn new() -> Self { Fake } fn connect(&self) {} }";
+        for (parent, body, connects) in [
+            (
+                "",
+                "async_nats::ConnectOptions::new().name(n).connect(url).await;",
+                true,
+            ),
+            (
+                "use async_nats as nats;",
+                "nats::ConnectOptions::new().connect(url).await;",
+                true,
+            ),
+            (
+                options,
+                "let o = ConnectOptions::new(); let o = o.name(n); o.connect(url).await;",
+                true,
+            ),
+            (
+                "use async_nats::ConnectOptions as Options;",
+                "let o: Options = Default::default(); o.connect(url).await;",
+                true,
+            ),
+            (
+                options,
+                "let o; o = ConnectOptions::new(); o.connect(url).await;",
+                true,
+            ),
+            (
+                "use async_nats::*;",
+                "ConnectOptions::new().connect(url).await;",
+                true,
+            ),
+            (options, "ConnectOptions::connect(o, url).await;", true),
+            ("use async_nats::connect;", "connect(url).await;", true),
+            (
+                "use async_nats::{connect as dial};",
+                "dial(url).await;",
+                true,
+            ),
+            (
+                "use async_nats::connect_with_options as dial;",
+                "dial(url, o).await;",
+                true,
+            ),
+            ("use async_nats::*;", "connect(url).await;", true),
+            // Building the options alone connects to nothing.
+            (options, "let o = ConnectOptions::new();", false),
+            (fake, "Fake::new().connect();", false),
+            (fake, "let client = Fake::new(); client.connect();", false),
+            (
+                "use async_nats::connect; struct Fake;",
+                "let client = Fake; client.connect(url);",
+                false,
+            ),
+            (
+                "struct ConnectOptions;",
+                "ConnectOptions::new().connect(url);",
+                false,
+            ),
+            ("fn connect(_: &str) {}", "connect(url);", false),
+        ] {
+            let source = format!(
+                "{parent}\n#[cfg(test)] mod tests {{ use super::*;\n#[tokio::test] async fn check() {{ {body} }} }}"
+            );
+            let (files, manifests) = tree(&[(at, &source)]);
+            let expected = connects.then(|| (at.to_owned(), vec![3]));
+            assert_eq!(
+                integration_sites(&files, &manifests),
+                expected.into_iter().collect::<BTreeMap<_, _>>(),
+                "{parent} {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_test_file_sees_the_nats_function_that_its_parent_renames() {
+        let child = "units/demo/src/tests.rs";
+        for (import, connects) in [("async_nats::connect", true), ("fake::connect", false)] {
+            let parent = format!("use {import} as dial;\n#[cfg(test)] mod tests;");
+            let (files, manifests) = tree(&[
+                ("units/demo/src/lib.rs", &parent),
+                (child, "use super::*;\n#[test]\nfn check() { dial(url); }"),
+            ]);
+            let expected = connects.then(|| (child.to_owned(), vec![3]));
+            assert_eq!(
+                integration_sites(&files, &manifests),
+                expected.into_iter().collect::<BTreeMap<_, _>>(),
+                "{import}"
+            );
+        }
     }
 
     #[test]
