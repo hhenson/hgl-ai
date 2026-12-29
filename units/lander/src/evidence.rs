@@ -1,6 +1,7 @@
 //! One fact per original authenticated EVT place (#2630). No routed copies.
 pub(crate) mod carry;
 pub use carry::main_carries;
+pub(crate) mod merged;
 mod writers;
 pub use writers::Writers;
 
@@ -366,6 +367,8 @@ fn identity(m: &Message, t: Target<'_>, signoff: bool) -> Result<Seat, &'static 
 #[derive(Clone)]
 pub(crate) struct Review<'a> {
     event: &'a Message,
+    /// Set only after the complete first-parent comparison.
+    pub(crate) merged: bool,
     signoff: bool,
     seat: Result<String, &'static str>,
 }
@@ -500,6 +503,7 @@ pub(crate) fn reviews<'a>(
         }
         reviews.eligible.push(Review {
             event: m,
+            merged: false,
             signoff,
             seat,
         });
@@ -770,10 +774,15 @@ impl<'a> Checked<'a> {
                     MainFact::NotCarried("invalid review main".into())
                 } else if reviewed == t.main {
                     MainFact::Current
+                } else if review.merged {
+                    // merged::extend proved this against the original head.
+                    MainFact::Disjoint
                 } else {
                     main_fact(&reviewed)
                 },
-                carry: if delta.is_some() {
+                carry: if review.merged {
+                    Carry::Merge
+                } else if delta.is_some() {
                     Carry::Delta
                 } else {
                     Carry::Exact

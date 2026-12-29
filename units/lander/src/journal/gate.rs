@@ -6,7 +6,7 @@ use crate::{
     builds::{Change, DispatchPass, Want},
     contract_read,
     evidence::{
-        Checked, Passed, Review, Target, Writers, complete_originals, main_carries, reviews,
+        Checked, Passed, Review, Target, Writers, complete_originals, main_carries, merged, reviews,
     },
     follow,
     git::full_head,
@@ -754,11 +754,16 @@ impl Gate<'_> {
         stage: Stage<'_>,
     ) -> Result<Checked<'a>> {
         let broken = |at: String| anyhow::Error::new(Broken(at));
-        let chain = Writers::trace(&target, originals).map_err(broken)?;
         ensure!(
             full_head(target.main) && remote.ws.commit_exists(target.main).await?,
             "missing staged main"
         );
+        let published = match stage {
+            Stage::Single => target.main,
+            Stage::Member { base, .. } => base,
+        };
+        let links = merged::links(&remote.ws, target, originals, published).await?;
+        let chain = Writers::trace(&target, originals, &links).map_err(broken)?;
         let mut on_main = BTreeSet::from([target.main]);
         prove_ancestors(
             remote,
@@ -773,10 +778,20 @@ impl Gate<'_> {
         let global = crate::tier::global_paths(file, target.repo)?;
         let listed = revocations(file)?;
         // A writer's own signoff must never cause a Git read.
-        let reviews = reviews(target, originals, &writers, after, |sender, seq| {
-            (self.revoked)(sender, seq) || listed(sender, seq)
-        })
-        .map_err(anyhow::Error::msg)?;
+        let revoked = |sender: &str, seq| (self.revoked)(sender, seq) || listed(sender, seq);
+        let mut reviews =
+            reviews(target, originals, &writers, after, revoked).map_err(anyhow::Error::msg)?;
+        merged::extend(
+            &remote.ws,
+            target,
+            originals,
+            &writers,
+            &links,
+            &global,
+            revoked,
+            &mut reviews,
+        )
+        .await?;
         let mut mains = BTreeMap::new();
         let build = |on_main: &BTreeSet<&str>, mains: &BTreeMap<&str, MainFact>| {
             Checked::from_originals(
@@ -828,7 +843,10 @@ impl Gate<'_> {
         .await?;
         // One proof per distinct reviewed main, scoped to this gate pass.
         // The judge still decides independently for each original and stage.
-        for reviewed in credible().filter_map(|r| r.reviewed_main(|s| on_main.contains(s))) {
+        for reviewed in credible()
+            .filter(|r| !r.merged)
+            .filter_map(|r| r.reviewed_main(|s| on_main.contains(s)))
+        {
             if reviewed != target.main && !mains.contains_key(reviewed) {
                 let fact =
                     main_carries(&remote.ws, target.head, reviewed, target.main, &global).await?;

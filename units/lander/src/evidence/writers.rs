@@ -125,6 +125,7 @@ impl Chain<'_> {
 // events as well, including predecessors supplied on the start only.
 fn predecessors<'a>(
     tips: &BTreeMap<&'a str, &'a str>,
+    merges: &BTreeMap<&'a str, &'a str>,
     prior: &BTreeMap<&'a str, (&'a str, &'a str)>,
 ) -> Result<(), String> {
     let mut checked = BTreeSet::new();
@@ -135,7 +136,13 @@ fn predecessors<'a>(
             if checked.contains(cursor) {
                 break;
             }
-            if !path.insert(cursor) || tips.get(from).copied() != Some(start) {
+            let mut head = start;
+            while tips.get(from).copied() != Some(head)
+                && let Some(&parent) = merges.get(head)
+            {
+                head = parent;
+            }
+            if !path.insert(cursor) || tips.get(from).copied() != Some(head) {
                 return Err(start.into());
             }
             cursor = from;
@@ -232,12 +239,16 @@ impl Writers {
         events: &[&Message],
         on_main: impl Fn(&str) -> bool,
     ) -> Result<Self, String> {
-        Self::trace(t, events)?.prove(t, on_main)
+        Self::trace(t, events, &BTreeMap::new())?.prove(t, on_main)
     }
 
-    pub(crate) fn trace<'a>(t: &Target<'a>, events: &[&'a Message]) -> Result<Chain<'a>, String> {
+    pub(crate) fn trace<'a>(
+        t: &Target<'a>,
+        events: &[&'a Message],
+        merges: &BTreeMap<&'a str, &'a str>,
+    ) -> Result<Chain<'a>, String> {
         let mut writers = Self::default();
-        let mut links = BTreeMap::new();
+        let mut links = merges.clone();
         let mut tips = BTreeMap::new();
         let mut prior = BTreeMap::new();
         let Turns {
@@ -334,8 +345,12 @@ impl Writers {
         if let Some((_, m)) = starts.iter().find(|(id, _)| !completed.contains(*id)) {
             return Err(m.body["start_head"].as_str().unwrap_or(t.head).into());
         }
-        predecessors(&tips, &prior)?;
-        if !tips.values().any(|&h| h == t.head) {
+        predecessors(&tips, merges, &prior)?;
+        let mut written = t.head;
+        while let Some(&parent) = merges.get(written) {
+            written = parent;
+        }
+        if !tips.values().any(|&h| h == written) {
             return Err(t.head.into());
         }
         let mut at = t.head;

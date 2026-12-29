@@ -39,6 +39,15 @@ async fn recheck_after_landing(expires: bool) -> Result<()> {
     idle(&run).await;
     let tip = saved_tip(&run).await?;
     assert_eq!(tip.pr, 35);
+    let public = run
+        .fleet
+        .hub("lander")
+        .doc_get("doc.lander.queue.demo")
+        .await?
+        .unwrap();
+    let asks = hgl_ai_lander::queue::read_document("demo", &public.value)?;
+    let active: Vec<_> = asks.iter().filter(|a| a.under_way).map(|a| a.pr).collect();
+    assert_eq!(active, [34, 35]);
 
     let ws = &run.fleet.rig.primary;
     let first = "refs/pull/36/head";

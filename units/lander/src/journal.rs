@@ -1993,6 +1993,33 @@ impl Journal {
         Ok(())
     }
 
+    // The private queue has one push owner. Publish the entire pinned train
+    // before sending its gate, including members waiting through a probe.
+    // A saved stack also owns its prefix until the push is settled.
+    fn public_queue(&self) -> Value {
+        let pinned = self.kept.train_gate.iter().flat_map(|g| &g.members);
+        let prefix = self
+            .kept
+            .attempt
+            .iter()
+            .filter(|r| r.outstanding())
+            .flat_map(Record::prefix);
+        let members: BTreeSet<_> = pinned
+            .map(|m| m.request.as_str())
+            .chain(prefix.map(|m| m.ask.request.as_str()))
+            .collect();
+        let mut view = self.kept.queue.document();
+        for row in view["asks"].as_array_mut().expect("queue entries") {
+            if row["request"]
+                .as_str()
+                .is_some_and(|id| members.contains(id))
+            {
+                row["under_way"] = json!(true);
+            }
+        }
+        view
+    }
+
     // Read the public revision *before* confirming the private lease. A
     // takeover always replaces that revision, even if the view is unchanged,
     // so a delayed update from the former holder cannot undo it.
@@ -2005,12 +2032,10 @@ impl Journal {
             // Never recreate the journal from a public view.
             ensure!(previous.is_none(), "public queue without dispatch history");
         } else if let Some(doc) = previous {
-            let view = self.kept.queue.document();
+            let view = self.public_queue();
             self.hub.doc_update(&key, view, doc.revision).await?;
         } else {
-            self.hub
-                .doc_create(&key, self.kept.queue.document())
-                .await?;
+            self.hub.doc_create(&key, self.public_queue()).await?;
         }
         self.published = true;
         Ok(())

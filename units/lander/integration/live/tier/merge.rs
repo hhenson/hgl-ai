@@ -576,3 +576,161 @@ async fn a_finding_reads_the_base_of_a_later_writer_family_delta_only_to_wait() 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn idle_merges_need_the_same_diff_at_every_push_and_a_new_gate() -> Result<()> {
+    for rename in [false, true] {
+        let mut r = Rig::new().await?;
+        let old = sibling(&r, rename).await?;
+        let ws = &r.primary;
+        let base = ws.parents_of(&old.head).await?.remove(0);
+        let author = CommitIdentity {
+            name: "test".into(),
+            email: "test@example.invalid".into(),
+        };
+        let mut head = old.head.clone();
+        let mut main = old.main.clone();
+        let mut pushed = Vec::new();
+        for step in 0..2 {
+            if step == 1 {
+                // A second landing, with no intervening writer turn.
+                main = ws
+                    .commit_tree(
+                        &ws.tree_of(&main).await?,
+                        &[&main],
+                        "next main",
+                        &author,
+                        Time::UNIX_EPOCH,
+                    )
+                    .await?;
+            }
+            let tree = ws.merge_tree(&head, &main).await?.unwrap();
+            head = ws
+                .commit_tree(&tree, &[&head, &main], "follow", &author, Time::UNIX_EPOCH)
+                .await?;
+            pushed.push(head.clone());
+        }
+        for (name, sha) in [(MAIN, &main), (SOURCE, &head), ("refs/pull/34/head", &head)] {
+            ws.run_checked(&["update-ref", name, sha], None, None)
+                .await?;
+        }
+        r.staged = r.remote.stage(34, &main, &head, Time::UNIX_EPOCH).await?;
+        let (hub, _) = MemoryHub::scripted();
+        let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
+        let mut policy: Value = serde_json::from_str(DEC14)?;
+        let stage = &mut policy["review"]["rule"][0]["path"][0]["stage"][0];
+        stage["main"] = json!("disjoint");
+        let rules = hub.connect("rules");
+        let revision = rules.doc_create("doc.rules.rules", policy.clone()).await?;
+        let h = Arc::new(hub.connect("lander"));
+        let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+        journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+
+        let mut gates = peers.events.split_off(6);
+        for i in [1, 2, 3, 5] {
+            peers.events[i].env.about.as_mut().unwrap().head = Some(old.head.clone());
+        }
+        peers.events[2].body["files"] = json!(["units/base.rs"]);
+        peers.events[4].body["start_head"] = json!(base);
+        peers.events[4].body["end_head"] = json!(old.head);
+        peers.events[5].body["head"] = json!(old.head);
+        peers.events[5].body["main"] = json!(base);
+        peers.events[5].body["receipt_checkout"]["main"] = json!(base);
+        let file = if rename {
+            "contracts/base.rs"
+        } else {
+            "units/base.rs"
+        };
+        for (i, sha) in pushed.iter().enumerate() {
+            let mut ready = Message::decode(
+                include_bytes!(
+                    "../../../../../contracts/roles/evt.roles.ready.v1.examples/ok/v3-no-authors.json"
+                ),
+                Place::new("EVT", 7),
+            ).unwrap();
+            ready.env.id = format!("ready-{i}");
+            ready.env.about = msg.env.about.clone();
+            let mut sync = peers.events[2].clone();
+            sync.env.id = format!("sync-{i}");
+            sync.body["kind"] = json!("pull-request-synchronized");
+            sync.body["push"] = json!(71 + i);
+            sync.body["files"] = json!([file]);
+            let mut read = peers.events[3].clone();
+            read.env.id = format!("read-{i}");
+            for mut event in [ready, sync, read] {
+                event.env.about.as_mut().unwrap().head = Some(sha.clone());
+                event.place.seq = peers.events.len() as u64 + 1;
+                peers.events.push(event);
+            }
+        }
+        for event in &mut gates {
+            event.place.seq += 6;
+        }
+        peers.events.extend(gates);
+        let work = peers.work.values_mut().next().unwrap();
+        work.build = 13;
+        work.verdict = 14;
+        let attempt = async |j: &mut Journal, p: &Peers| {
+            let mut gate = p.gate();
+            gate.scope = &["units/", "contracts/"];
+            j.attempt(
+                &r.remote,
+                r.staged.clone(),
+                r.mark.clone(),
+                &gate,
+                async || Ok(p.events.len() as u64),
+            )
+            .await
+        };
+        // Even an identical diff needs explicit policy permission.
+        let err = attempt(&mut journal, &peers).await.unwrap_err();
+        assert!(err.to_string().contains("first missing"), "{err}");
+        assert!(journal.record().is_none());
+        policy["review"]["rule"][0]["path"][0]["stage"][0]["carry"] = json!(["merge"]);
+        rules
+            .doc_update("doc.rules.rules", policy, revision)
+            .await?;
+        if rename {
+            let err = attempt(&mut journal, &peers).await.unwrap_err();
+            assert!(err.to_string().contains("first missing"), "{err}");
+            assert!(journal.record().is_none());
+            let mut fresh = peers.events[5].clone();
+            fresh.env.id = "fresh".into();
+            fresh.place.seq = 16;
+            fresh.env.about = msg.env.about.clone();
+            fresh.body["head"] = json!(head);
+            fresh.body["main"] = json!(main);
+            fresh.body["receipt_checkout"] = json!({"main":main,"base":"main","request":21});
+            peers.events.push(fresh);
+        } else {
+            let mut revoked = peers.gate();
+            revoked.scope = &["units/", "contracts/"];
+            revoked.revoked = &|_, seq| seq == 6;
+            let err = journal
+                .attempt(
+                    &r.remote,
+                    r.staged.clone(),
+                    r.mark.clone(),
+                    &revoked,
+                    async || Ok(15),
+                )
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("first missing"), "{err}");
+            assert!(journal.record().is_none());
+            let tree = peers.events[12].body["tree"].take();
+            peers.events[12].body["tree"] = json!(ws.tree_of(&old.head).await?);
+            assert!(attempt(&mut journal, &peers).await.is_err());
+            assert!(journal.record().is_none());
+            peers.events[12].body["tree"] = tree;
+        }
+        attempt(&mut journal, &peers).await?;
+        let id = journal.record().unwrap().landed_id();
+        journal.finish(&r.remote).await?;
+        let landed = h.fetch(&id).await?.unwrap();
+        let receipt = &landed.body["review"]["stages"][0];
+        assert_eq!(receipt["carry"], if rename { "exact" } else { "merge" });
+        assert_eq!(receipt["seq"], if rename { 16 } else { 6 });
+    }
+    Ok(())
+}
