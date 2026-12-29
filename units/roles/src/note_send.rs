@@ -621,7 +621,10 @@ pub enum Cause<'a> {
 }
 
 fn stated(value: &Value) -> &str {
-    value.as_str().filter(|s| !s.is_empty()).unwrap_or("unknown")
+    value
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
 }
 
 fn result_line(text: &mut String, label: &str, id: &Value, result: &Value, note: &Value) {
@@ -723,7 +726,11 @@ pub(crate) async fn work_records(bridge: Option<&crate::prepared::Bridge>, item:
     let build = &body[if test { "build" } else { "id" }];
     if let Some(id) = build.as_str().filter(|id| build_id(id)) {
         let name = format!("doc.builder.build.{id}");
-        let status = if test { Some("pass") } else { body["status"].as_str() };
+        let status = if test {
+            Some("pass")
+        } else {
+            body["status"].as_str()
+        };
         if let Ok(record) = crate::distil::document(bridge, &name).await
             && matches_work(&record, body, id)
             && status.is_some_and(|status| record["status"] == status)
@@ -738,12 +745,17 @@ pub(crate) async fn work_records(bridge: Option<&crate::prepared::Bridge>, item:
         let name = format!("doc.tester.run.{id}");
         if let Ok(record) = crate::distil::document(bridge, &name).await
             && matches_work(&record, body, id)
-            && ["build", "status", "kind", "purpose", "platform", "host", "tests"]
-                .iter()
-                .all(|key| body.get(*key).is_none_or(|stated| record[*key] == *stated))
-            && (body["status"] != "pass" || record["steps"].as_array().is_some_and(|steps| {
-                steps.iter().all(|step| matches!(step["status"].as_str(), Some("pass" | "skipped")))
-            }))
+            && [
+                "build", "status", "kind", "purpose", "platform", "host", "tests",
+            ]
+            .iter()
+            .all(|key| body.get(*key).is_none_or(|stated| record[*key] == *stated))
+            && (body["status"] != "pass"
+                || record["steps"].as_array().is_some_and(|steps| {
+                    steps
+                        .iter()
+                        .all(|step| matches!(step["status"].as_str(), Some("pass" | "skipped")))
+                }))
         {
             result["test"] = record;
         }
@@ -874,7 +886,9 @@ mod tests {
         };
         let result = work_result(&item, &Value::Null);
         assert!(result.contains("Release tests failed at this head (unknown)."));
-        assert!(result.contains("Build build-1 (unknown) on unknown, host unknown.\nSteps unknown."));
+        assert!(
+            result.contains("Build build-1 (unknown) on unknown, host unknown.\nSteps unknown.")
+        );
         assert!(result.contains("Test run run-1 (fail) on linux, host tester-a.\n- unit fail"));
     }
 

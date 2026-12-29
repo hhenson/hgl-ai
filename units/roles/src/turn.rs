@@ -719,7 +719,12 @@ async fn a_ready_rule_selects_what_goes_out_after_push() {
                 {"name":"gate","status":"skipped","left_for":"train"}]}
     });
     let ready = note_send::stamp_ready(
-        &job, &Cause::Pass(&pass, &records), "topic", &head, Some("Release tests pending."), None,
+        &job,
+        &Cause::Pass(&pass, &records),
+        "topic",
+        &head,
+        Some("Release tests pending."),
+        None,
     );
     assert_eq!(ready["body"]["rule"], request["flow"]);
     let text = ready["body"]["text"].as_str().unwrap();
@@ -730,7 +735,9 @@ async fn a_ready_rule_selects_what_goes_out_after_push() {
     assert!(text.contains("- unit pass"));
     assert!(text.contains("- docs skipped (unrelated to the change)"));
     assert!(text.contains("- gate skipped (left to the landing group)"));
-    assert!(text.contains("Release tests pending.\n\nThe bridge added this result after the author's text above."));
+    assert!(text.contains(
+        "Release tests pending.\n\nThe bridge added this result after the author's text above."
+    ));
     assert!(text.contains("completed the original standalone test wait"));
     assert!(text.contains("current turn carries rule stack (revision 8)"));
 }
@@ -1144,7 +1151,11 @@ async fn run_held(
     let pass = j.pass();
     let bridge = control.bridge.clone();
     let records = match pass {
-        Some(item) => control.step(note_send::work_records(bridge.as_ref(), item)).await,
+        Some(item) => {
+            control
+                .step(note_send::work_records(bridge.as_ref(), item))
+                .await
+        }
         None => Value::Null,
     };
     if let Some(cause) = pass.map(|item| Cause::Pass(item, &records)).or(over) {
@@ -1292,17 +1303,22 @@ async fn run_held(
                 Ask::of(&ck.trees, main.as_deref())?
             };
             let bridge = control.bridge.clone();
-            let results = control.step(async {
-                let mut results = Vec::new();
-                for item in j.items().iter().filter(|item| {
-                    item.matched.is_some()
-                        && matches!(item.note["env"]["kind"].as_str(), Some("note.build" | "note.test"))
-                }) {
-                    let records = note_send::work_records(bridge.as_ref(), item).await;
-                    results.push(note_send::work_result(item, &records));
-                }
-                results
-            }).await;
+            let results = control
+                .step(async {
+                    let mut results = Vec::new();
+                    for item in j.items().iter().filter(|item| {
+                        item.matched.is_some()
+                            && matches!(
+                                item.note["env"]["kind"].as_str(),
+                                Some("note.build" | "note.test")
+                            )
+                    }) {
+                        let records = note_send::work_records(bridge.as_ref(), item).await;
+                        results.push(note_send::work_result(item, &records));
+                    }
+                    results
+                })
+                .await;
             ensure!(control.ended().is_none(), "ended before the run");
             let task = prompt::build(prompt::Context {
                 job: j,
