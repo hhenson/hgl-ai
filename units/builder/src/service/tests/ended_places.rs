@@ -1,0 +1,950 @@
+//! The place of a finished task goes once, however often its end is carried out, and a
+//! checkout that was opened since stays (hgl-ai#6654).
+use super::*;
+use crate::lane::scripted::{Place, Script};
+use faulty::{Fault, Faulty};
+use hgl_ai_kit::clock::ScriptedClock;
+
+const TASK: &str = "host-a=demo=12";
+const ROW: &str = "doc.builder.landing.demo.12";
+const EVENT: &str = "evt.coordinator.decision";
+
+struct Ended {
+    _root: tempfile::TempDir,
+    memory: MemoryHub,
+    clock: ScriptedClock,
+    h: Bus,
+    worker: Worker,
+    script: Arc<Script>,
+}
+
+impl Ended {
+    /// The task has a place, in the opening `first`.
+    async fn new() -> Self {
+        let (memory, clock) = MemoryHub::scripted();
+        let (memory, h) = on(memory);
+        let root = tempfile::tempdir().unwrap();
+        let worker = worker(root.path()).await;
+        let script = worker.lane.cfg.script.clone().unwrap();
+        script.tree.lock().unwrap().place = Some(Place::default());
+        let site = Self {
+            _root: root,
+            memory,
+            clock,
+            h,
+            worker,
+            script,
+        };
+        site.open("first");
+        site
+    }
+
+    /// [`Self::new`], for a task that ended before in this EVT, so that its closure counts.
+    async fn again() -> Self {
+        let site = Self::new().await;
+        ended_once((&site.memory, site.h.as_ref()), ("demo", 12)).await;
+        site.clock.advance(chrono::Duration::seconds(2));
+        site
+    }
+
+    fn open(&self, opening: &str) {
+        let mut tree = self.script.tree.lock().unwrap();
+        tree.place.as_mut().unwrap().opening = Some(opening.into());
+    }
+
+    /// The opening that stands, and how many removals tree has carried out.
+    fn place(&self) -> (Option<String>, usize) {
+        let tree = self.script.tree.lock().unwrap();
+        let removed = &tree.removed;
+        assert!(removed.iter().all(|place| place == TASK), "{removed:?}");
+        let opening = tree.place.as_ref().unwrap().opening.clone();
+        (opening, removed.len())
+    }
+
+    async fn made(&self) -> hgl_ai_kit::StreamState {
+        self.h.stream_state(EVENT).await.unwrap()
+    }
+
+    /// A build that is asked for now, and has the place in `opening` at once.
+    async fn build(&self, id: &str, status: &str, life: Option<u64>, opening: Option<&str>) {
+        let mut r = record(id, status);
+        r["issue"] = 12.into();
+        r["started_at"] = utc_stamp(self.h.clock().now()).into();
+        r["asked"] = json!({"request":{"body":{"life":life}}});
+        let evt = self.made().await;
+        r["admitted"] = json!({"evt":evt.created,"seen":evt.last});
+        if let Some(opening) = opening {
+            r["openings"]["host-a"] = json!({"id":opening,"evt":evt.created,"seen":evt.last});
+        }
+        self.h.doc_create(&key(id), r).await.unwrap();
+        self.clock.advance(chrono::Duration::seconds(2));
+    }
+
+    /// The decision on the end by the event at `seq`.
+    async fn end(&self, action: &str, seq: u64) -> Message {
+        let at = (&self.memory, self.h.as_ref());
+        let end = decided(at, action, ("demo", 12), seq).await;
+        self.clock.advance(chrono::Duration::seconds(2));
+        end
+    }
+
+    /// Store `event` at the place `seq` of EVT.
+    async fn event(&self, seq: u64, kind: &str, about: Value, body: Value) {
+        for _ in self.made().await.last + 1..seq {
+            pass_place(&self.memory);
+        }
+        let event = json!({"env":{"id":format!("event-{seq}"),"kind":kind,"v":1,
+            "time":"20261218T000000Z","sender":"forge","about":about},"body":body});
+        let place = self.memory.inject(kind, event.to_string().into_bytes());
+        assert_eq!(place.seq, seq);
+    }
+
+    /// Change the record of the build `id`.
+    async fn change(&self, id: &str, change: impl FnOnce(&mut Value)) {
+        let mut d = get(self.h.as_ref(), id).await.unwrap();
+        change(&mut d.value);
+        let update = self.h.doc_update(&d.name, d.value, d.revision);
+        update.await.unwrap();
+    }
+
+    /// An artifact build of the landing that is kept under `number`.
+    async fn artifact(&self, number: u64) {
+        let mut r = record(THIRD, "running");
+        r["purpose"] = "artifact".into();
+        r["landing"] = number.into();
+        self.h.doc_create(&key(THIRD), r).await.unwrap();
+    }
+
+    /// The landing at the place `seq`, kept under `number`, with these artifact builds.
+    async fn land(&self, number: u64, seq: u64, builds: Value) {
+        let evt = self.made().await.created;
+        let part = json!({"builds":builds,"landed_seq":seq,"landed_evt":evt});
+        let h = self.h.as_ref();
+        let landed = self.worker.record_landing(h, "demo", number, part);
+        landed.await.unwrap();
+    }
+
+    async fn handle(&self, m: &Message) {
+        self.worker.handle(self.h.clone(), m).await.unwrap();
+    }
+
+    async fn look(&self) {
+        self.worker.resume_landings(self.h.as_ref()).await.unwrap();
+    }
+
+    async fn row(&self) -> Value {
+        self.h.doc_get(ROW).await.unwrap().unwrap().value
+    }
+
+    async fn saved(&self, id: &str) -> Value {
+        get(self.h.as_ref(), id).await.unwrap().value
+    }
+
+    /// The end took the first build's outputs, and left the second build alone.
+    async fn only_first_is_gone(&self) {
+        let (first, second) = (self.saved(FIRST).await, self.saved(SECOND).await);
+        assert_eq!(first["gone"], true, "{first}");
+        assert_eq!(second["status"], "running", "{second}");
+        assert!(second["gone"].is_null(), "{second}");
+    }
+}
+
+fn stands(opening: &str, removals: usize) -> (Option<String>, usize) {
+    (Some(opening.into()), removals)
+}
+
+/// Case 1: the row is written and the answer lost, so the event comes again. Case 2: the row
+/// is not written, and a look at all rows comes between.
+#[tokio::test(start_paused = true)]
+async fn an_end_that_comes_again_leaves_the_checkout_that_was_opened_since() {
+    for (fault, looks) in [
+        (Fault::Lost, false),
+        (Fault::Lost, true),
+        (Fault::Away, true),
+    ] {
+        // Opened again by a later life, or by hand in the same one.
+        for life in [Some(52), None] {
+            let site = Ended::again().await;
+            site.build(FIRST, "pass", None, Some("first")).await;
+            let end = site.end("closed", 50).await;
+            let away = Faulty::at(&site.h, "put", ROW, fault, 1);
+            site.worker.handle(away, &end).await.unwrap_err();
+            assert_eq!(site.place(), stands("first", 0));
+
+            site.open("second");
+            site.build(SECOND, "running", life, Some("second")).await;
+            if looks {
+                site.look().await;
+            }
+            site.handle(&end).await;
+            assert_eq!(site.place(), stands("second", 0));
+            assert_eq!(site.row().await["done"], true);
+            site.only_first_is_gone().await;
+        }
+    }
+}
+
+/// Case 3: the place is removed, by this builder or by another service before it, and the
+/// row does not say so. By then the place was opened again.
+#[tokio::test(start_paused = true)]
+async fn an_unsaved_outcome_removes_no_second_checkout() {
+    for (gone, life) in [
+        (false, Some(52)),
+        (false, None),
+        (true, Some(52)),
+        (true, None),
+    ] {
+        let site = Ended::again().await;
+        site.build(FIRST, "pass", None, Some("first")).await;
+        if gone {
+            let mut tree = site.script.tree.lock().unwrap();
+            tree.place.as_mut().unwrap().opening = None;
+        }
+        let end = site.end("closed", 50).await;
+        let away = Faulty::picked(&site.h, |call, name, value| {
+            match (call, name) == ("put", ROW) && value["done"] == true {
+                true => Fault::Away,
+                false => Fault::No,
+            }
+        });
+        site.worker.handle(away, &end).await.unwrap();
+        let removals = usize::from(!gone);
+        assert_eq!(site.place(), (None, removals));
+        assert!(site.row().await["done"].is_null());
+
+        site.open("second");
+        site.build(SECOND, "running", life, Some("second")).await;
+        site.look().await;
+        site.handle(&end).await;
+        assert_eq!(site.place(), stands("second", removals));
+        assert_eq!(site.row().await["done"], true);
+        site.only_first_is_gone().await;
+    }
+}
+
+/// The coordinator tells of a landing only once the forge has said which head merged. The
+/// issue can be open again by then.
+#[tokio::test(start_paused = true)]
+async fn a_decision_after_the_next_opening_ends_only_what_was_before_the_landing() {
+    let site = Ended::new().await;
+    site.build(FIRST, "pass", None, Some("first")).await;
+    let mut end = site.end("landed", 20).await;
+    site.open("second");
+    pass_place(&site.memory);
+    pass_place(&site.memory);
+    site.build(SECOND, "running", Some(22), Some("second"))
+        .await;
+    end.place = hgl_ai_kit::Place::new("EVT", 24);
+    let part = json!({"builds":[],"landed_seq":20,"landed_evt":site.made().await.created});
+    let landed = site
+        .worker
+        .record_landing(site.h.as_ref(), "demo", 12, part);
+    landed.await.unwrap();
+    site.handle(&end).await;
+    assert_eq!(site.place(), stands("second", 0));
+    assert_eq!(site.row().await["ended_seq"], 20);
+    site.only_first_is_gone().await;
+    let second = site.saved(SECOND).await;
+    let over = site.worker.task_over(site.h.as_ref(), &second).await;
+    assert!(!over.unwrap());
+}
+
+/// Nothing but tree can compare the opening with the one that stands at the removal.
+#[tokio::test(start_paused = true)]
+async fn a_checkout_that_is_opened_during_the_cleanup_stays() {
+    let site = Ended::again().await;
+    site.build(FIRST, "pass", None, Some("first")).await;
+    let end = site.end("closed", 50).await;
+    let script = Arc::downgrade(&site.script);
+    *site.script.remove.lock().unwrap() = Some(Box::new(move || {
+        let script = script.upgrade().unwrap();
+        let mut tree = script.tree.lock().unwrap();
+        tree.place.as_mut().unwrap().opening = Some("second".into());
+    }));
+    site.handle(&end).await;
+    assert_eq!(site.place(), stands("second", 0));
+    assert_eq!(site.row().await["done"], true);
+}
+
+/// The places of an EVT that was made again start anew, so an opening at 20 is later than an
+/// end at 60, and an opening of life 100 is earlier than an end at 40.
+#[tokio::test(start_paused = true)]
+async fn an_end_and_an_opening_of_two_evts_are_not_compared_by_place() {
+    let site = Ended::again().await;
+    site.build(FIRST, "pass", None, Some("first")).await;
+    let end = site.end("closed", 60).await;
+    site.handle(&end).await;
+    assert_eq!(site.place(), (None, 1));
+    site.memory.remake_stream("EVT");
+    site.open("second");
+    site.build(SECOND, "running", Some(20), Some("second"))
+        .await;
+    let over = async |id| {
+        let r = site.saved(id).await;
+        site.worker.task_over(site.h.as_ref(), &r).await.unwrap()
+    };
+    assert!(over(FIRST).await);
+    assert!(!over(SECOND).await);
+    site.look().await;
+    site.handle(&end).await;
+    assert_eq!(site.place(), stands("second", 1));
+    site.only_first_is_gone().await;
+
+    let site = Ended::new().await;
+    site.build(FIRST, "pass", Some(100), Some("first")).await;
+    site.memory.remake_stream("EVT");
+    let end = site.end("landed", 40).await;
+    site.handle(&end).await;
+    site.land(12, 40, json!([])).await;
+    assert_eq!(site.place(), (None, 1));
+    assert_eq!(site.row().await["done"], true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_owed_removal_is_dropped_once_evt_is_another_one() {
+    let site = Ended::again().await;
+    site.build(FIRST, "pass", None, Some("first")).await;
+    let end = site.end("closed", 60).await;
+    let away = Faulty::at(&site.h, "put", ROW, Fault::Lost, 1);
+    site.worker.handle(away, &end).await.unwrap_err();
+    site.memory.remake_stream("EVT");
+    for _ in 0..2 {
+        site.look().await;
+        let row = site.row().await;
+        assert!(row["left"].is_string() && row["done"].is_null(), "{row}");
+        assert_eq!(site.place(), stands("first", 0));
+    }
+    // An end in today's EVT is another matter, also at a lower place.
+    let end = site.end("landed", 40).await;
+    site.handle(&end).await;
+    site.land(12, 40, json!([])).await;
+    assert_eq!(site.place(), (None, 1));
+    let row = site.row().await;
+    assert!(row["left"].is_null() && row["done"] == true, "{row}");
+}
+
+/// The decision and the landing of the second life come in either order, after the cleanup of
+/// the first, and also at a lower place of an EVT that was made again.
+#[tokio::test(start_paused = true)]
+async fn a_second_end_waits_for_the_artifacts_of_its_own_landing() {
+    for remade in [false, true] {
+        for landing_first in [false, true] {
+            let site = Ended::again().await;
+            let h = site.h.as_ref();
+            site.build(FIRST, "pass", None, Some("first")).await;
+            let first = site.end("closed", 50).await;
+            site.handle(&first).await;
+            assert_eq!(site.place(), (None, 1));
+            if remade {
+                site.memory.remake_stream("EVT");
+            }
+            site.open("second");
+            site.build(SECOND, "pass", Some(9), Some("second")).await;
+            let at = if remade { 30 } else { 80 };
+            let second = site.end("landed", at).await;
+            let mut artifact = record(THIRD, "running");
+            artifact["purpose"] = "artifact".into();
+            artifact["landing"] = 12.into();
+            let made = h.doc_create(&key(THIRD), artifact.clone()).await.unwrap();
+            let evt = site.made().await.created;
+            let part = json!({"builds":[THIRD],"landed_seq":at,"landed_evt":evt});
+            let land = async || {
+                let part = part.clone();
+                let landed = site.worker.record_landing(h, "demo", 12, part);
+                landed.await.unwrap();
+            };
+            if landing_first {
+                land().await;
+                site.handle(&second).await;
+            } else {
+                site.handle(&second).await;
+                land().await;
+            }
+            site.look().await;
+            assert_eq!(site.place(), stands("second", 1), "{remade}");
+            assert_eq!(site.row().await["builds"], json!([THIRD]));
+
+            artifact["status"] = "pass".into();
+            h.doc_update(&key(THIRD), artifact, made).await.unwrap();
+            site.look().await;
+            assert_eq!(site.place(), (None, 2), "{remade} {landing_first}");
+            // Neither half of an end that is carried out says anything new.
+            let row = site.row().await;
+            assert_eq!(row["done"], true);
+            site.open("third");
+            land().await;
+            site.handle(&second).await;
+            assert_eq!(site.row().await, row);
+            assert_eq!(site.place(), stands("third", 2));
+        }
+    }
+}
+
+/// The operator's override took the place, and the outputs were not all cleared. The retry
+/// comes in the next life.
+#[tokio::test(start_paused = true)]
+async fn a_salvage_that_is_finished_late_clears_no_later_build() {
+    let site = Ended::again().await;
+    site.build(FIRST, "pass", None, Some("first")).await;
+    let tree = |unpushed: bool| {
+        let mut tree = site.script.tree.lock().unwrap();
+        tree.place.as_mut().unwrap().unpushed = unpushed;
+    };
+    tree(true);
+    let end = site.end("closed", 50).await;
+    site.handle(&end).await;
+    assert_eq!(site.place(), stands("first", 0));
+    assert_eq!(site.row().await["waiting_for_salvage"], true);
+    assert!(site.saved(FIRST).await["gone"].is_null());
+
+    let away = Faulty::at(&site.h, "put", &key(FIRST), Fault::Away, 1);
+    let salvaged = site.worker.finish_salvage(away.as_ref(), "demo", 12);
+    salvaged.await.unwrap_err();
+    assert!(site.row().await["done"].is_null());
+    tree(false);
+    site.open("second");
+    site.build(SECOND, "running", Some(52), Some("second"))
+        .await;
+    site.look().await;
+    assert_eq!(site.row().await["done"], true);
+    assert_eq!(site.place(), stands("second", 0));
+    site.only_first_is_gone().await;
+}
+
+/// Without a proof the place and the builds stay, and the row says that they do.
+#[tokio::test(start_paused = true)]
+async fn an_end_that_nothing_proves_is_left_to_the_operator() {
+    // The operator's word names no event. Others name one of another task, or one that comes
+    // after them, as after EVT was made again.
+    for trigger in [0, 49, 90] {
+        let site = Ended::again().await;
+        site.build(FIRST, "running", None, Some("first")).await;
+        let mut end = site.end("closed", 50).await;
+        end.body["trigger"] = trigger.into();
+        for _ in 0..2 {
+            site.handle(&end).await;
+            site.look().await;
+        }
+        assert_eq!(site.place(), stands("first", 0));
+        assert_eq!(site.saved(FIRST).await["status"], "running");
+        let row = site.row().await;
+        assert!(row["left"].is_string() && row["done"].is_null(), "{row}");
+        // It hides no end that is proven.
+        end.body["trigger"] = 50.into();
+        end.env.id = "proven".into();
+        let mut first = get(site.h.as_ref(), FIRST).await.unwrap();
+        first.value["status"] = "pass".into();
+        let update = site.h.doc_update(&first.name, first.value, first.revision);
+        update.await.unwrap();
+        site.handle(&end).await;
+        assert_eq!(site.place(), (None, 1));
+        assert_eq!(site.row().await["done"], true);
+    }
+}
+
+/// A build from before tree told openings has none on record, and one that was given the
+/// place after the event of the end proves nothing.
+#[tokio::test(start_paused = true)]
+async fn a_place_without_a_proven_opening_is_left_until_the_operator_has_it_removed() {
+    for late in [false, true] {
+        let site = Ended::again().await;
+        site.build(FIRST, "pass", None, None).await;
+        let end = site.end("closed", 50).await;
+        if late {
+            let mut first = get(site.h.as_ref(), FIRST).await.unwrap();
+            let evt = site.made().await;
+            first.value["openings"]["host-a"] =
+                json!({"id":"first","evt":evt.created,"seen":evt.last});
+            let update = site.h.doc_update(&first.name, first.value, first.revision);
+            update.await.unwrap();
+        }
+        site.handle(&end).await;
+        assert_eq!(site.place(), stands("first", 0));
+        let row = site.row().await;
+        assert!(row["left"].is_string() && row["done"].is_null(), "{row}");
+        assert!(site.saved(FIRST).await["gone"].is_null());
+
+        let h = site.h.as_ref();
+        assert!(site.worker.finish_salvage(h, "demo", 12).await.unwrap());
+        let row = site.row().await;
+        assert!(row["left"].is_null() && row["done"] == true, "{row}");
+        assert_eq!(site.saved(FIRST).await["gone"], true);
+    }
+}
+
+/// Its record goes with it, and the place stays behind.
+#[tokio::test(start_paused = true)]
+async fn the_place_of_a_build_that_moved_to_another_host_goes_too() {
+    let site = Ended::again().await;
+    site.build(FIRST, "pass", None, Some("first")).await;
+    let mut first = get(site.h.as_ref(), FIRST).await.unwrap();
+    first.value["host"] = "host-b".into();
+    let update = site.h.doc_update(&first.name, first.value, first.revision);
+    update.await.unwrap();
+    let end = site.end("closed", 50).await;
+    site.handle(&end).await;
+    assert_eq!(site.place(), (None, 1));
+    assert!(site.saved(FIRST).await["gone"].is_null());
+}
+
+/// EVT is made again after the first look at it, and a task of the same life number has taken
+/// the place, so tree would find the old opening (hgl-ai#6658).
+#[tokio::test(start_paused = true)]
+async fn each_removal_looks_at_evt_again_and_keeps_new_builds_off_the_place() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    for remade in [false, true] {
+        let site = Ended::again().await;
+        site.build(FIRST, "pass", None, Some("first")).await;
+        let end = site.end("closed", 50).await;
+        let fenced = Arc::new(AtomicBool::new(false));
+        let (lane, seen) = (site.worker.lane.clone(), fenced.clone());
+        *site.script.remove.lock().unwrap() = Some(Box::new(move || {
+            seen.store(lane.is_fenced("host-a=demo=12=gate"), SeqCst);
+        }));
+        let (memory, looks) = (site.memory.clone(), AtomicUsize::new(0));
+        let h = Faulty::picked(&site.h, move |call, name, _| {
+            // The decision's, the cleanup's, and the one just before tree is asked.
+            if (call, name) == ("stream", EVENT) && looks.fetch_add(1, SeqCst) == 2 && remade {
+                memory.remake_stream("EVT");
+            }
+            Fault::No
+        });
+        site.worker.handle(h, &end).await.unwrap();
+        assert!(!site.worker.lane.is_fenced(TASK));
+        assert_eq!(fenced.load(SeqCst), !remade);
+        let row = site.row().await;
+        if remade {
+            assert_eq!(site.place(), stands("first", 0));
+            assert!(row["left"].is_string() && row["done"].is_null(), "{row}");
+            assert!(site.saved(FIRST).await["gone"].is_null());
+        } else {
+            assert_eq!(site.place(), (None, 1));
+            assert_eq!(row["done"], true);
+        }
+    }
+}
+
+/// A decision that was cut short can come in the next EVT, where another event has the place.
+#[tokio::test(start_paused = true)]
+async fn an_event_that_only_has_the_place_of_the_end_ends_nothing() {
+    let pull = |head: &str| json!({"repo":"demo","pr":40,"head":head.repeat(40)});
+    for (kind, action, about, body) in [
+        // An open PR.
+        (
+            "evt.forge.pr",
+            "closed",
+            pull("a"),
+            json!({"kind":"pull-request-read"}),
+        ),
+        (
+            "evt.lander.landed",
+            "landed",
+            pull("b"),
+            json!({"units":[]}),
+        ),
+    ] {
+        let site = Ended::again().await;
+        site.build(FIRST, "running", None, Some("first")).await;
+        site.change(FIRST, |r| {
+            r["asked"]["request"]["env"]["about"]["pr"] = 40.into()
+        })
+        .await;
+        site.event(50, kind, about, body).await;
+        let mut end = site.end(action, 50).await;
+        if action == "landed" {
+            end.env.about.as_mut().unwrap().head = Some("a".repeat(40));
+        }
+        site.handle(&end).await;
+        assert_eq!(site.place(), stands("first", 0));
+        assert_eq!(site.saved(FIRST).await["status"], "running");
+        assert!(site.row().await["left"].is_string());
+    }
+}
+
+/// The decision on a closure in the EVT before was cut short. The issue is closed again at the
+/// very place in this one, with its PR still open. The builder's bucket can be made again too,
+/// so its age proves nothing. Builds name no life after a reopening by hand.
+#[tokio::test(start_paused = true)]
+async fn a_closure_counts_only_after_another_end_in_the_same_evt() {
+    let cases: [&[&str]; 4] = [
+        &[],
+        &["EVT"],
+        &["KV_doc_builder"],
+        &["EVT", "KV_doc_builder"],
+    ];
+    for life in [None, Some(20)] {
+        for remade in cases {
+            for before in [false, true] {
+                let site = Ended::new().await;
+                for stream in remade {
+                    // Else the new EVT is dated after the events that it takes now.
+                    site.clock.advance(chrono::Duration::seconds(2));
+                    site.memory.remake_stream(stream);
+                }
+                if before {
+                    let landed = site.end("landed", 10).await;
+                    site.handle(&landed).await;
+                    site.land(12, 10, json!([])).await;
+                    assert_eq!(site.row().await["done"], true);
+                }
+                site.event(40, "evt.demo.other", Value::Null, json!({}))
+                    .await;
+                site.build(FIRST, "pass", life, Some("first")).await;
+                let end = site.end("closed", 50).await;
+                for _ in 0..2 {
+                    site.handle(&end).await;
+                    site.look().await;
+                }
+                let row = site.row().await;
+                if before {
+                    assert_eq!(site.place(), (None, 1), "{life:?} {remade:?}");
+                    assert!(row["left"].is_null() && row["done"] == true, "{row}");
+                } else {
+                    assert_eq!(site.place(), stands("first", 0), "{life:?} {remade:?}");
+                    assert!(row["left"].is_string() && row["done"].is_null(), "{row}");
+                    assert!(site.saved(FIRST).await["gone"].is_null());
+                }
+            }
+        }
+    }
+}
+
+/// A closure was saved in the EVT before and is told in this one, where another closure has its
+/// place. The landing that corrects it is told after it. The builder can get the two in either
+/// order, as a delivery that was set aside comes later.
+#[tokio::test(start_paused = true)]
+async fn a_closure_that_was_told_before_the_end_on_record_ends_nothing() {
+    let cases: [&[&str]; 2] = [&["EVT"], &["EVT", "KV_doc_builder"]];
+    for remade in cases {
+        for (life, late) in [
+            (None, false),
+            (None, true),
+            (Some(20), false),
+            (Some(20), true),
+        ] {
+            let site = Ended::new().await;
+            for stream in remade {
+                site.clock.advance(chrono::Duration::seconds(2));
+                site.memory.remake_stream(stream);
+            }
+            site.build(FIRST, "pass", None, Some("first")).await;
+            let mut landed = site.end("landed", 10).await;
+            site.open("second");
+            site.event(40, "evt.demo.other", Value::Null, json!({}))
+                .await;
+            site.build(SECOND, "running", life, Some("second")).await;
+            let mut closed = site.end("closed", 50).await;
+            closed.place = hgl_ai_kit::Place::new("EVT", 60);
+            landed.place = hgl_ai_kit::Place::new("EVT", 61);
+            if !late {
+                site.handle(&closed).await;
+                assert!(site.row().await["left"].is_string());
+            }
+            site.handle(&landed).await;
+            site.land(12, 10, json!([])).await;
+            assert_eq!(site.row().await["done"], true);
+            if late {
+                for _ in 0..2 {
+                    site.handle(&closed).await;
+                    site.look().await;
+                }
+                assert!(site.row().await["left"].is_string());
+            }
+            assert_eq!(site.place(), stands("second", 0), "{life:?} {remade:?}");
+            site.only_first_is_gone().await;
+        }
+    }
+}
+
+/// The coordinator had not saved that it told of the end, and tells of it again under the same
+/// ID in the next EVT.
+#[tokio::test(start_paused = true)]
+async fn a_closure_that_is_told_again_in_the_next_evt_ends_nothing_there() {
+    for life in [None, Some(20)] {
+        let site = Ended::again().await;
+        site.build(FIRST, "pass", None, Some("first")).await;
+        let end = site.end("closed", 50).await;
+        site.handle(&end).await;
+        assert_eq!(site.place(), (None, 1));
+        site.memory.remake_stream("EVT");
+        site.clock.advance(chrono::Duration::seconds(2));
+        site.open("second");
+        site.build(SECOND, "running", life, Some("second")).await;
+        let again = site.end("closed", 50).await;
+        assert_eq!(again.env.id, end.env.id);
+        site.handle(&again).await;
+        site.look().await;
+        assert_eq!(site.place(), stands("second", 1), "{life:?}");
+        site.only_first_is_gone().await;
+    }
+}
+
+/// The builder's clock can be slow or fast, and has whole seconds.
+#[tokio::test(start_paused = true)]
+async fn the_order_of_evt_tells_which_builds_an_end_covers() {
+    for (first, second) in [
+        ("20991231T000000Z", "20000101T000000Z"),
+        ("20261218T000000Z", "20261218T000000Z"),
+    ] {
+        let site = Ended::again().await;
+        site.build(FIRST, "pass", None, Some("first")).await;
+        site.change(FIRST, |r| r["started_at"] = first.into()).await;
+        let end = site.end("closed", 50).await;
+        site.open("second");
+        site.build(SECOND, "running", Some(50), Some("second"))
+            .await;
+        site.change(SECOND, |r| r["started_at"] = second.into())
+            .await;
+        site.handle(&end).await;
+        assert_eq!(site.place(), stands("second", 0));
+        site.only_first_is_gone().await;
+    }
+    // Each ask is dated so.
+    let site = Ended::new().await;
+    pass_place(&site.memory);
+    let (h, evt) = (site.h.as_ref(), site.made().await);
+    let asked = json!({"request":{"body":{"repo":"demo","unit":"demo","purpose":"ready"}}});
+    let mut r = site.worker.initial(h, FIRST, asked);
+    site.worker.stamp(h, &mut r).await.unwrap();
+    assert_eq!(r["admitted"], json!({"evt":evt.created,"seen":evt.last}));
+}
+
+/// Its builder kept no place in EVT. The hub dates its last write.
+#[tokio::test(start_paused = true)]
+async fn a_build_of_an_earlier_builder_is_ended_only_if_its_record_is_older_than_the_end() {
+    for touched in [false, true] {
+        let site = Ended::again().await;
+        site.build(FIRST, "pass", None, Some("first")).await;
+        let undate = |r: &mut Value| {
+            r.as_object_mut().unwrap().remove("admitted");
+        };
+        site.change(FIRST, undate).await;
+        site.clock.advance(chrono::Duration::seconds(2));
+        let end = site.end("closed", 50).await;
+        if touched {
+            site.change(FIRST, |r| r["published"] = true.into()).await;
+        }
+        site.handle(&end).await;
+        assert_eq!(site.place(), (None, 1));
+        assert_eq!(site.saved(FIRST).await["gone"] == true, !touched);
+    }
+}
+
+/// The coordinator finds the task of a landing that names only its PR.
+#[tokio::test(start_paused = true)]
+async fn a_landing_that_names_only_its_pr_is_joined_to_the_end_of_its_task() {
+    for per_host in [false, true] {
+        for (landing_first, built) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut site = Ended::new().await;
+            let mut name = ROW;
+            if per_host {
+                site.memory.unit("builder", "builder", true);
+                site.h = Arc::new(site.memory.connect("builder.host-a"));
+                name = "doc.builder.retire.host-a.demo.12";
+            }
+            site.build(FIRST, "pass", None, Some("first")).await;
+            let about = json!({"repo":"demo","pr":40,"head":"a".repeat(40)});
+            site.event(20, "evt.lander.landed", about, json!({"units":[]}))
+                .await;
+            let end = site.end("landed", 20).await;
+            let mut builds = json!([]);
+            if built {
+                site.artifact(40).await;
+                builds = json!([THIRD]);
+                let claim = json!({"host":"host-a","asked":null,"landing":40});
+                let id = landing::claim_doc(THIRD);
+                site.h.doc_create(&id, claim).await.unwrap();
+            }
+            if landing_first {
+                site.land(40, 20, builds).await;
+                site.look().await;
+                assert_eq!(site.place(), stands("first", 0));
+                site.handle(&end).await;
+            } else {
+                site.handle(&end).await;
+                site.look().await;
+                assert_eq!(site.place(), stands("first", 0));
+                site.land(40, 20, builds).await;
+            }
+            site.look().await;
+            if built {
+                assert_eq!(site.place(), stands("first", 0));
+                assert!(site.saved(FIRST).await["gone"].is_null());
+                site.change(THIRD, |r| r["status"] = "pass".into()).await;
+                site.look().await;
+            }
+            let case = format!("{per_host} {landing_first} {built}");
+            assert_eq!(site.place(), (None, 1), "{case}");
+            let row = site.h.doc_get(name).await.unwrap().unwrap().value;
+            assert_eq!(row["done"], true, "{case}: {row}");
+        }
+    }
+}
+
+/// The task ended again before the landing of its former life came.
+#[tokio::test(start_paused = true)]
+async fn a_later_end_waits_for_the_artifacts_of_a_landing_that_is_not_known_yet() {
+    let site = Ended::new().await;
+    site.build(FIRST, "pass", None, Some("first")).await;
+    let landed = site.end("landed", 20).await;
+    site.handle(&landed).await;
+    let closed = site.end("closed", 40).await;
+    site.handle(&closed).await;
+    let waits = async || {
+        site.look().await;
+        assert_eq!(site.place(), stands("first", 0));
+        assert!(site.saved(FIRST).await["gone"].is_null());
+        assert!(site.row().await["done"].is_null());
+    };
+    waits().await;
+    site.artifact(12).await;
+    for _ in 0..2 {
+        site.land(12, 20, json!([THIRD])).await;
+        waits().await;
+    }
+    site.change(THIRD, |r| r["status"] = "pass".into()).await;
+    site.look().await;
+    assert_eq!(site.place(), (None, 1));
+    assert_eq!(site.row().await["done"], true);
+}
+
+/// An earlier builder kept the artifacts without the place of their landing.
+#[tokio::test(start_paused = true)]
+async fn artifacts_without_a_place_count_for_the_landing_that_they_were_made_by() {
+    for own in [false, true] {
+        let site = Ended::new().await;
+        site.build(FIRST, "pass", None, Some("first")).await;
+        site.artifact(12).await;
+        let by = if own { "event-20" } else { "event-10" };
+        site.change(THIRD, |r| r["asked"]["event"]["id"] = by.into())
+            .await;
+        let row = json!({"repo":"demo","issue":12,"builds":[THIRD]});
+        site.h.doc_create(ROW, row).await.unwrap();
+        let end = site.end("landed", 20).await;
+        site.handle(&end).await;
+        site.look().await;
+        assert_eq!(site.place(), stands("first", 0));
+        site.change(THIRD, |r| r["status"] = "pass".into()).await;
+        site.look().await;
+        if !own {
+            // Its own artifacts are still to come.
+            assert_eq!(site.place(), stands("first", 0));
+            site.land(12, 20, json!([])).await;
+        }
+        assert_eq!(site.place(), (None, 1), "{own}");
+        assert_eq!(site.row().await["done"], true);
+    }
+}
+
+/// It does not say which place ended, and still which work is over.
+#[tokio::test(start_paused = true)]
+async fn the_row_of_an_earlier_builder_removes_nothing_and_starts_no_old_work() {
+    let site = Ended::new().await;
+    site.build(FIRST, "pass", None, Some("first")).await;
+    site.build(SECOND, "queued", Some(100), None).await;
+    let row = json!({"repo":"demo","issue":12,"builds":[],"ended":true,"ended_seq":50});
+    site.h.doc_create(ROW, row).await.unwrap();
+    for _ in 0..2 {
+        for (id, is_over) in [(FIRST, true), (SECOND, false)] {
+            let r = site.saved(id).await;
+            let over = site.worker.task_over(site.h.as_ref(), &r).await;
+            assert_eq!(over.unwrap(), is_over, "{id}");
+        }
+        site.look().await;
+        assert_eq!(site.place(), stands("first", 0));
+        assert!(site.row().await["left"].is_string());
+    }
+}
+
+/// The opening of a build that was cleared before says nothing of the one that stands.
+#[tokio::test(start_paused = true)]
+async fn an_older_opening_on_record_does_not_hide_a_missing_one() {
+    let site = Ended::again().await;
+    site.build(FIRST, "pass", None, Some("first")).await;
+    site.change(FIRST, |r| r["gone"] = true.into()).await;
+    site.open("second");
+    site.build(SECOND, "pass", None, None).await;
+    let end = site.end("closed", 50).await;
+    site.handle(&end).await;
+    assert_eq!(site.place(), stands("second", 0));
+    let row = site.row().await;
+    assert!(row["left"].is_string() && row["done"].is_null(), "{row}");
+    assert!(site.saved(SECOND).await["gone"].is_null());
+}
+
+/// A builder claims an artifact for another host, which has not submitted it by the end.
+#[tokio::test(start_paused = true)]
+async fn artifacts_without_a_place_are_known_by_their_claim_before_they_are_submitted() {
+    let mut site = Ended::new().await;
+    site.memory.unit("builder", "builder", true);
+    site.h = Arc::new(site.memory.connect("builder.host-a"));
+    let h = site.h.as_ref();
+    site.build(FIRST, "pass", None, Some("first")).await;
+    let asked = json!({"event":{"id":"event-20"}});
+    let claim = json!({"host":"host-b","asked":asked,"landing":12});
+    let id = landing::claim_doc(THIRD);
+    h.doc_create(&id, claim).await.unwrap();
+    let name = "doc.builder.retire.host-a.demo.12";
+    let row = json!({"repo":"demo","issue":12,"builds":[THIRD]});
+    h.doc_create(name, row).await.unwrap();
+    let end = site.end("landed", 20).await;
+    site.handle(&end).await;
+    site.look().await;
+    assert_eq!(site.place(), stands("first", 0));
+    // The landing leaves EVT before the build ends, and what it told is kept.
+    site.memory.remove(&hgl_ai_kit::Place::new("EVT", 20));
+    site.artifact(12).await;
+    site.change(THIRD, |r| r["asked"] = asked.clone()).await;
+    site.look().await;
+    assert_eq!(site.place(), stands("first", 0));
+    site.change(THIRD, |r| r["status"] = "pass".into()).await;
+    site.look().await;
+    assert_eq!(site.place(), (None, 1));
+    assert_eq!(h.doc_get(name).await.unwrap().unwrap().value["done"], true);
+}
+
+/// The place of an end in a former EVT is no measure for the lives of this one, also after this
+/// builder wrote to the row.
+#[tokio::test(start_paused = true)]
+async fn the_row_of_an_earlier_builder_holds_back_no_work_of_an_evt_that_was_made_since() {
+    let site = Ended::new().await;
+    let row = json!({"repo":"demo","issue":12,"builds":[],"ended":true,"ended_seq":60});
+    site.h.doc_create(ROW, row).await.unwrap();
+    site.build(FIRST, "queued", Some(20), None).await;
+    site.memory.remake_stream("EVT");
+    site.clock.advance(chrono::Duration::seconds(2));
+    site.build(SECOND, "queued", Some(20), None).await;
+    for _ in 0..2 {
+        for (id, is_over) in [(FIRST, true), (SECOND, false)] {
+            let r = site.saved(id).await;
+            let over = site.worker.task_over(site.h.as_ref(), &r).await;
+            assert_eq!(over.unwrap(), is_over, "{id}");
+        }
+        site.look().await;
+        assert!(site.row().await["left"].is_string());
+    }
+}
+
+/// Nothing can tell of the artifacts any more, so no look waits for them again.
+#[tokio::test(start_paused = true)]
+async fn an_end_whose_landing_left_evt_with_no_artifacts_on_record_is_left() {
+    for listed in [false, true] {
+        let site = Ended::new().await;
+        site.build(FIRST, "pass", None, Some("first")).await;
+        let end = site.end("landed", 20).await;
+        if listed {
+            // No build or claim says of which landing it is.
+            site.artifact(12).await;
+            let row = json!({"repo":"demo","issue":12,"builds":[THIRD]});
+            site.h.doc_create(ROW, row).await.unwrap();
+        }
+        site.handle(&end).await;
+        site.look().await;
+        assert!(site.row().await["left"].is_null());
+        site.memory.remove(&hgl_ai_kit::Place::new("EVT", 20));
+        site.look().await;
+        assert_eq!(site.place(), stands("first", 0));
+        let row = site.row().await;
+        assert!(row["left"].is_string() && row["done"].is_null(), "{row}");
+    }
+}

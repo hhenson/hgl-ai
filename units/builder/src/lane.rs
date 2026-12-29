@@ -130,9 +130,40 @@ impl Drop for Lane {
         }
     }
 }
+
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(crate) struct NotOnForge(String);
+
+/// What became of an opening that was to be removed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Removal {
+    /// No place stands any more.
+    Gone,
+    /// Another opening has the place, so nothing is left of this one.
+    Other,
+    /// Tree was not asked: the opening may be another one of the same name.
+    Void,
+}
+
+/// `HOST=REPO=ISSUE` of a place, which can be a copy for a purpose.
+fn task_of(place: &str) -> String {
+    let parts: Vec<_> = place.splitn(4, '=').take(3).collect();
+    parts.join("=")
+}
+
+struct Fence<'a> {
+    lane: &'a Lane,
+    task: String,
+}
+
+impl Drop for Fence<'_> {
+    fn drop(&mut self) {
+        let mut fenced = self.lane.fenced.lock().unwrap();
+        fenced.remove(&self.task);
+        self.lane.unfenced.notify_all();
+    }
+}
 
 struct ListedCheckout {
     key: String,
@@ -150,6 +181,12 @@ pub struct Lane {
     /// The builds that asked tree for a checkout and have not given it back. tree can
     /// give one that the build then has no workspace for.
     taking: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// What tree named in its answer to the last make or copy for a build, until its record
+    /// has it.
+    openings: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    /// The tasks for whose places tree works here now. See [`Lane::fence`].
+    fenced: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    unfenced: std::sync::Condvar,
     /// See [`Lane::free_at`].
     releases: releases::Releases,
     gates: gates::Gates,
@@ -453,6 +490,9 @@ impl Lane {
         let mut lane = Self {
             workspaces: Default::default(),
             taking: Default::default(),
+            openings: Default::default(),
+            fenced: Default::default(),
+            unfenced: Default::default(),
             releases: Default::default(),
             gates: Default::default(),
             returned: Default::default(),
@@ -566,17 +606,56 @@ impl Lane {
         ensure!(exit == Some(0), "tree {cmd}: {}", field(&result, "error")?);
         Ok(result)
     }
-    // At task end another service can have removed the place already.
-    pub(crate) fn remove_ended_place(&self, place: &str) -> Result<()> {
+    /// Keep every other make, copy and removal of this process off the task of `place` until
+    /// this goes. Those of other tasks go on.
+    fn fence(&self, place: &str) -> Fence<'_> {
+        let task = task_of(place);
+        let mut fenced = self.fenced.lock().unwrap();
+        while !fenced.insert(task.clone()) {
+            fenced = self.unfenced.wait(fenced).unwrap();
+        }
+        Fence { lane: self, task }
+    }
+
+    /// Whether [`Self::fence`] would wait.
+    #[cfg(test)]
+    pub(crate) fn is_fenced(&self, place: &str) -> bool {
+        self.fenced.lock().unwrap().contains(&task_of(place))
+    }
+
+    /// Remove `place` in the opening `opening`, at the end known by `id`. Tree judges both
+    /// under its lock, so this can run again at any time. `holds` tells whether the opening
+    /// still means what it did: it is asked after every wait, and no build here is given the
+    /// place between its answer and tree's.
+    pub(crate) fn remove_opening(
+        &self,
+        place: &str,
+        opening: &str,
+        id: &str,
+        holds: impl FnOnce() -> Result<bool>,
+    ) -> Result<Removal> {
         self.settle_place(place)?;
-        let (exit, result) = self.tree_command("remove", &[place], None)?;
-        if exit == Some(1) && result["code"] == "not-on-forge" {
-            return Err(NotOnForge(field(&result, "error")?.into()).into());
+        let _fence = self.fence(place);
+        if !holds()? {
+            return Ok(Removal::Void);
         }
-        if exit != Some(0) && !(exit == Some(1) && result["code"] == "gone") {
-            bail!("{}", field(&result, "error")?);
+        let args = [place, "--opening", opening, "--id", id];
+        let (exit, result) = self.tree_command("remove", &args, None)?;
+        let code = result["code"].as_str().filter(|_| exit == Some(1));
+        match (exit, code) {
+            // Another service can have removed it already.
+            (Some(0), _) | (_, Some("gone")) => Ok(Removal::Gone),
+            (_, Some("other-opening")) => {
+                tracing::info!(%place, %opening, "another opening has the place");
+                Ok(Removal::Other)
+            }
+            (_, Some("not-on-forge")) => Err(NotOnForge(field(&result, "error")?.into()).into()),
+            _ => bail!("{}", field(&result, "error")?),
         }
-        Ok(())
+    }
+    /// The opening of its task's place that the build `id` was given here, once.
+    pub(crate) fn opening_of(&self, id: &str) -> Option<String> {
+        self.openings.lock().unwrap().remove(id)
     }
     pub(crate) fn git(&self, src: &str, args: &[&str]) -> Result<String> {
         let out = self
@@ -802,6 +881,7 @@ impl Lane {
 
     fn change_tree(&self, cmd: &str, key: &str, request: Value) -> Result<Value> {
         self.before_change(key, None)?;
+        let _fence = self.fence(key);
         self.tree(cmd, &[], Some(request))
     }
 
@@ -1026,6 +1106,10 @@ impl Lane {
             }
         };
         ensure!(result["key"] == expected, "tree gave another checkout");
+        if let Some(opening) = result["opening"].as_str().filter(|_| !main) {
+            let mut openings = self.openings.lock().unwrap();
+            openings.insert(id.into(), opening.into());
+        }
         let dir = self.checkout_dir(&result)?;
         // tree has named the place of a new checkout only now.
         self.settle(&dir)?;

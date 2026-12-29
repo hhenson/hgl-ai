@@ -645,7 +645,7 @@ impl Journal {
     pub(crate) async fn narrow_train(
         &mut self,
         gate: &TrainGate,
-        decision: Result<Search, (&LandAsk, Value)>,
+        decision: Result<Search, (&LandAsk, Value, Option<SetAside>)>,
     ) -> Result<()> {
         ensure!(
             self.train_gate() == Some(gate)
@@ -658,7 +658,7 @@ impl Journal {
         let mut next = gate.clone();
         match decision {
             Ok(search) => next.search = Some(search),
-            Err((ask, body)) => {
+            Err((ask, body, aside)) => {
                 self.queue().refusable(ask)?;
                 ensure!(
                     gate.members
@@ -669,14 +669,34 @@ impl Journal {
                 kept.refusal = Some(Refusal {
                     ask: ask.clone(),
                     body,
+                    aside,
                 });
                 // Keep the original group pinned while it is restacked.
                 next.search = None;
             }
         }
         kept.replace_gate((kept.refusal.is_none() || next.members.len() > 1).then_some(next));
+        // From here on each build is extra, also those of what a refusal leaves.
+        let back = kept.refusal.as_ref().map(|r| r.ask.request.clone());
+        let red = kept.red(gate);
+        red.charged = true;
+        red.back = back;
         self.save(kept).await?;
         self.state_refusal().await
+    }
+
+    /// The same members again from the start, as the evidence of a search changed.
+    pub(crate) async fn restart_train(&mut self, gate: &TrainGate) -> Result<()> {
+        ensure!(
+            self.train_gate() == Some(gate),
+            "train changed before its restart"
+        );
+        let mut full = gate.clone();
+        full.restart();
+        let mut kept = self.kept.clone();
+        kept.replace_gate(Some(full));
+        kept.red(gate).charged = true;
+        self.save(kept).await
     }
 
     /// Use the same lease, receiver questions and recovery as singles.

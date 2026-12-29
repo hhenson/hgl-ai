@@ -20,7 +20,7 @@ async fn trial(count: usize) -> Result<(Run, Vec<Draft>)> {
 }
 
 /// The forge's `unit_train_repositories`, with this repository or empty.
-fn forge_list(run: &Run, on: bool) -> Result<()> {
+pub(super) fn forge_list(run: &Run, on: bool) -> Result<()> {
     let hooks = run.fleet.rig.primary.path().join("hooks");
     Ok(std::fs::write(
         hooks.join("unit-trains"),
@@ -61,14 +61,14 @@ async fn pass(run: &Run, jobs: &[Message]) -> Result<()> {
 }
 
 /// What the builder was asked for. One sent again under its own ID is the same request.
-fn requests(run: &Run) -> Vec<Message> {
+pub(super) fn requests(run: &Run) -> Vec<Message> {
     let mut seen = BTreeSet::new();
     let mut all = stated(&run.hub, GATE);
     all.retain(|m| seen.insert(m.env.id.clone()));
     all
 }
 
-async fn accepted(run: &Run, ask: Draft) -> Result<()> {
+pub(super) async fn accepted(run: &Run, ask: Draft) -> Result<()> {
     let reply = run.fleet.ask("coordinator", ask).await?;
     assert_eq!(reply.state, Said::Accepted, "{reply:?}");
     Ok(())
@@ -82,7 +82,7 @@ async fn nothing_landed(run: &Run, main: &str) -> Result<()> {
 }
 
 /// From `base` on, `main` has the merges of these alone, in this order.
-async fn in_order(run: &Run, base: &str, prs: &[u64]) -> Result<()> {
+pub(super) async fn in_order(run: &Run, base: &str, prs: &[u64]) -> Result<()> {
     let ws = &run.fleet.rig.primary;
     let mut at = run.fleet.on(MAIN).await?;
     for pr in prs.iter().rev() {
@@ -96,7 +96,7 @@ async fn in_order(run: &Run, base: &str, prs: &[u64]) -> Result<()> {
 }
 
 /// Each unit of this gate was built and tested at the commit and the tree of `main`.
-async fn main_is_built(run: &Run, jobs: &[Message]) -> Result<()> {
+pub(super) async fn main_is_built(run: &Run, jobs: &[Message]) -> Result<()> {
     let main = run.fleet.on(MAIN).await?;
     let tree = run.fleet.rig.primary.tree_of(&main).await?;
     let builds = stated(&run.hub, "evt.builder.built");
@@ -122,7 +122,7 @@ async fn main_is_built(run: &Run, jobs: &[Message]) -> Result<()> {
 }
 
 /// The version and the pull requests of each push that the forge was asked to take.
-fn pushes(run: &Run) -> Vec<(u64, Vec<u64>)> {
+pub(super) fn pushes(run: &Run) -> Vec<(u64, Vec<u64>)> {
     let of = |mark: &Value| {
         let land = &mark["land"];
         let prs = match land["members"].as_array() {

@@ -1428,7 +1428,13 @@ impl Handling<'_> {
         // A Ready that can dispute the send-back is kept until its change is
         // judged below. Any other waits for a new head. Say so once for each,
         // so that none vanishes.
-        let later = j.row.routing.take_repeated();
+        let mut later = j.row.routing.take_repeated();
+        // One after a failed gate alone ends its send-back below (#6624).
+        let kept = later.len();
+        later.retain(|(ready, order)| !j.row.ends_for_gate(*ready, order));
+        if later.len() < kept {
+            rev = j.save(hub, Some(rev)).await?;
+        }
         let (kept, waits): (Vec<_>, Vec<_>) = later
             .into_iter()
             .partition(|(_, order)| j.row.disputable(order));
@@ -1490,6 +1496,12 @@ impl Handling<'_> {
         let mut sendback = self.standing(hub, &j.row).await?;
         // The head merges after all, so the change goes on as it is.
         sendback = sendback.filter(|back| !j.row.withdrawn(back));
+        // The author said that the gate failed for another fault.
+        let elsewhere = j.row.gate_again(ready_at.unwrap_or_default());
+        let for_gate = j.row.routing.sendback.as_ref();
+        if elsewhere && for_gate.is_some_and(|o| j.row.for_gate(o)) {
+            sendback = None;
+        }
         let mut snapshot = Snapshot::default();
         let mut evidence = None;
         // The review that was asked for went out before the designer's read,
@@ -1690,7 +1702,7 @@ impl Handling<'_> {
                 // keep the reviewer from the answer to a dispute. It waits.
                 let alone = objections.len() == 1
                     && raised.edits.is_none()
-                    && j.row.faults(entry).is_empty();
+                    && j.row.found(entry).is_empty();
                 if dispute.is_some() && alone {
                     sendback = sendback.filter(|back| !back.untold);
                 }
@@ -1776,7 +1788,7 @@ impl Handling<'_> {
                             && back.told_findings.as_ref().is_some_and(Vec::is_empty)
                             && back.edits.is_none()
                             && back.conflict.is_none()
-                            && j.row.faults((known, newer)).is_empty()
+                            && j.row.found((known, newer)).is_empty()
                     }
                     None => !j.row.routing.left(Some(order)) && j.row.routing.kept_review(order),
                 }
@@ -2137,6 +2149,15 @@ impl Handling<'_> {
                     j.row.sent_back(&order);
                     if reviewing && order.intent.action == "review" {
                         j.row.routing.retire_review_retry();
+                    }
+                    // A bind that won is finished before what sets it aside.
+                    let sent = j.row.routing.sendback.as_ref();
+                    if slot == Slot::Sendback
+                        && elsewhere
+                        && sent.is_some_and(|o| j.row.for_gate(o))
+                    {
+                        j.save(hub, Some(rev)).await?;
+                        return Ok(ControlFlow::Continue(()));
                     }
                 }
                 Delivery::Pending => continue,

@@ -79,7 +79,7 @@ async fn a_reload_has_each_fact_once_at_its_place_over_several_pages() {
 
 /// A contract needs the order of the read and of each request for a review.
 #[tokio::test]
-async fn only_the_requests_for_a_read_or_a_review_are_facts_of_the_coordinator() {
+async fn only_requests_for_a_read_or_a_review_and_an_operators_step_are_facts() {
     let (hub, _) = MemoryHub::scripted();
     // Only the coordinator may publish one, and this is not about the sender.
     let mut m = event(&hub, "evt.forge.pr", 1).await;
@@ -95,6 +95,8 @@ async fn only_the_requests_for_a_read_or_a_review_are_facts_of_the_coordinator()
         assert_eq!(is_fact(&m), fact, "{rule} {action}");
         assert_eq!(concerns(&m, "demo", 101, 1), fact);
     }
+    m.body = json!({"rule":"ready-review","action":"land","override":{"request":"ov-1"}});
+    assert!(is_fact(&m) && concerns(&m, "demo", 101, 1));
 }
 
 /// A closing issue names neither the task nor the pull request.

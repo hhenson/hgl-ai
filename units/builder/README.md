@@ -1372,9 +1372,72 @@ Both versions of the ways are read, 2 and 3, as `units/deploy` sends 2.
 
 ## At task end
 
-At task end the builder runs `tree remove KEY --json`. If tree reports
-`not-on-forge`, the builder acknowledges the event and saves the pending
-cleanup. The task's logs and artifacts remain available across restarts.
+Tree names the opening of a task's place in each answer to `make` and `copy`. The builder
+keeps it in the build's record under the host (`openings`), with the time at which EVT was
+made and how far EVT was once tree had answered. At task end it runs
+`tree remove KEY --opening OPENING --id ID --json` for each opening on record from before the
+end, the newest first, until one is removed or no place stands. `ID` is the id of the
+coordinator's decision. Tree compares the opening under its lock and leaves another one
+(`other-opening`). So no journal guards the removal: an end that comes again, or whose outcome
+was not saved, finds another opening, or its own id on record (hgl-ai#6654).
+
+The end is the event that the decision names in `trigger`, the landing or the forge's closure.
+The decision itself can come after the task was opened again. The builder reads that event at
+its place in EVT, so it consumes `evt.forge.issue` and `evt.forge.pr`, and does nothing when
+one comes. The decision does not say of which EVT the place is. A landing is the right one if
+its PR and head are the decision's. A closure counts only if the task's record has an end of
+the same EVT whose decision has a lower place (`ended_told`): the coordinator tells of each end
+before the task can have another, so this one is of that EVT too. The order of delivery shows
+nothing, as a decision that was set aside comes later. So the first closure of a task without a
+landing is the operator's to clear, and does not stop its builds, until the decision names the
+EVT (hgl-ai#6678).
+
+The task's record keeps the event's place, its time and the time at which EVT was made
+(`ended_seq`, `ended_at`, `ended_evt`). They bound each retry, that after an override too:
+
+- An opening is from before the end if EVT was not at the event's place yet, or was an earlier
+  EVT, when the build recorded it.
+- The end stops and clears the builds that were asked for before it, and none since. Each
+  build's record keeps how far EVT was at the ask (`admitted`), as no clock but the hub's can
+  tell. A build of an earlier builder has none: it counts if its record was last written before
+  the end.
+- A landing and its decision belong together by the landing's place, in either order, also
+  where the landing names only its PR and is kept under that number (`landed_as`). The end
+  waits for the artifacts of its own landing, and for those of a landing before it that is not
+  worked off (`earlier`), also while the landing itself has not come.
+- An owed removal is dropped once EVT is another one. The builder looks at EVT again right
+  before each removal, after all waits, and until tree has answered makes no checkout for the
+  task.
+
+**Make EVT again only while every builder and every bridge is stopped.** The builder's look at
+EVT and tree's removal are two steps, and tree does not know EVT. If EVT were made again between
+them, a bridge could take the place and let it go at the same life number. Tree would keep the
+opening, and remove a checkout that was opened again. With all of them stopped, a tree command
+that was issued is over before EVT changes, and no bridge can take the place in between.
+
+Where nothing proves which checkout has ended, the builder removes nothing. The task's record says why (`left`),
+the log names the place, and it stays for the `tree-remove` override. That is so where:
+
+- the decision names no event, as after the operator's word, or one that EVT no longer has or
+  that did not end the task;
+- the task was closed, and nothing shows that the closure is of this EVT;
+- the end was recorded by an earlier builder and not carried out;
+- EVT was made again after the end;
+- EVT no longer has the landing, and its artifacts are not on record;
+- the place stands in an opening that is not on record, and a build that had the place before
+  the end has none on record either. The build is from before tree told openings, the builder
+  stopped between tree's answer and the record, or the first build of the place was still being
+  prepared at the end.
+
+A record of an end by an earlier builder removes nothing, and still keeps builds of that life
+from starting again, but none that was asked for in an EVT made since its last write
+(`ended_before`).
+
+A place that only a turn had is the bridge's to clear.
+
+If tree reports `not-on-forge`, the builder acknowledges the event and saves the pending
+cleanup. The task's logs and artifacts remain available across restarts,
+as they do for a place that is left.
 Only the operator's `tree-remove` override passes `--salvage`. It records
 the path tree returns for saved work and finishes pending cleanup, keeping
 any artifacts still used by a successful build of main.

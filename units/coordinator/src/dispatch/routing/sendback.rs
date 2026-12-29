@@ -108,6 +108,13 @@ pub(super) struct Raised<'a> {
     pub edits: Option<&'a Edits>,
 }
 
+impl Raised<'_> {
+    /// Whether nothing was said, so that only the head's own faults count.
+    fn alone(&self) -> bool {
+        self.objections.is_empty() && self.edits.is_none()
+    }
+}
+
 enum Author {
     /// The task's bound implementor, or the topic of the control seat that
     /// works the task itself.
@@ -391,9 +398,13 @@ pub(super) fn starts(
     raised: Raised<'_>,
     entry: (Option<(At, &str)>, Option<&str>),
 ) -> bool {
-    (!raised.objections.is_empty() || raised.edits.is_some() || !row.faults(entry).is_empty())
+    let ready = row.review.ready_place(&row.task, pool.rules, c);
+    (!raised.alone() || !row.faults(raised, ready, entry).is_empty())
         && matches!(author(row, c, pool), Ok(Author::Pin))
 }
+
+/// The rule of a send-back for a failed gate and nothing else.
+const GATE_FAILED: &str = "gate-failed";
 
 /// What to do about this visit's findings, the designer's edits and failed
 /// gates, if it has any.
@@ -407,7 +418,8 @@ pub(super) async fn correct(
     tuning: &Tuning,
 ) -> Result<Option<Intent>> {
     let objections = raised.objections;
-    let faults = row.faults(entry);
+    let ready = row.review.ready_place(&row.task, pool.rules, c);
+    let faults = row.faults(raised, ready, entry);
     let mut why = Vec::new();
     // One rule for both: a Ready at the head disputes either.
     if objections.iter().any(|o| o.role != ARCHITECT) {
@@ -421,7 +433,7 @@ pub(super) async fn correct(
     }
     for (fault, rule, what) in [
         (Fault::Conflict, "merge-conflict", "merge conflict"),
-        (Fault::Gate, "gate-failed", "failed gate"),
+        (Fault::Gate, GATE_FAILED, "failed gate"),
     ] {
         if faults.iter().any(|(_, f)| *f == fault) {
             why.push((rule, what));
@@ -500,8 +512,67 @@ pub(super) async fn correct(
 }
 
 impl Row {
-    /// This visit's faults that still stand. `entry` is as in [`starts`].
+    /// This visit's faults that send it back. `entry` is as in [`starts`]. A
+    /// failed gate with nothing beside it does not, once its author said that the
+    /// fault was elsewhere.
     pub(super) fn faults(
+        &self,
+        raised: Raised<'_>,
+        ready: At,
+        entry: (Option<(At, &str)>, Option<&str>),
+    ) -> Vec<(Refusal, Fault)> {
+        let mut found = self.found(entry);
+        let gates = found.iter().filter(|(_, f)| *f == Fault::Gate);
+        let gates: Vec<_> = gates.map(|(r, _)| r).collect();
+        if raised.alone() && gates.len() == found.len() && self.elsewhere(&gates, ready) {
+            found.clear();
+        }
+        found
+    }
+
+    /// Whether the author said that each of these failed gates was not the fault
+    /// of the change (#6624), by one more Ready of this visit after it,
+    /// whichever came first here. The first Ready of a visit only says that the
+    /// change can go on.
+    fn elsewhere(&self, gates: &[&Refusal], ready: At) -> bool {
+        let Some(now) = self.review.visit() else {
+            return false;
+        };
+        let order = self.routing.sendback.as_ref().filter(|o| self.visits(o));
+        let mut before = [self.routing.rests_on(&now), order.map(Order::visit)].into_iter();
+        let again = before.any(|at| at.is_some_and(|at| ready.newer(&at)));
+        let newest = gates.iter().map(|r| r.at()).reduce(At::or_newer);
+        again && newest.is_some_and(|at| ready.newer(&at))
+    }
+
+    /// The same of the failed gates in force, also where `main` has moved on.
+    pub(super) fn gate_again(&self, ready: At) -> bool {
+        let Some(now) = self.review.visit() else {
+            return false;
+        };
+        let gates = self.refusals.faults(&now, None).into_iter();
+        let gates = gates.filter(|(r, f)| *f == Fault::Gate && !self.routing.replaced(&now, r));
+        let gates: Vec<_> = gates.map(|(r, _)| r).collect();
+        self.elsewhere(&gates, ready)
+    }
+
+    /// Whether a Ready that was kept after this order ends it.
+    pub(super) fn ends_for_gate(&self, ready: At, order: &str) -> bool {
+        let sent = self.routing.sendback.as_ref();
+        sent.is_some_and(|o| o.id == order && self.for_gate(o)) && self.gate_again(ready)
+    }
+
+    /// Whether this order sent a failed gate back and nothing else, and is out.
+    /// A bind that won has to be finished first.
+    pub(super) fn for_gate(&self, order: &Order) -> bool {
+        order.sent
+            && order.intent.action == "sendback"
+            && order.intent.rule.as_deref() == Some(GATE_FAILED)
+            && self.visits(order)
+    }
+
+    /// The same as [`Self::faults`], whatever was said of them since.
+    pub(super) fn found(
         &self,
         (main, newer): (Option<(At, &str)>, Option<&str>),
     ) -> Vec<(Refusal, Fault)> {

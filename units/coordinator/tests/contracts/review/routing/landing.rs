@@ -1202,9 +1202,12 @@ async fn an_authors_fault_and_a_drop_wait_for_a_new_head() {
             status(43, LATER),
             re(&p, refusal(44, "review", "BLOCKED", false)),
             changed(45),
-            ready(46, HEAD, Some(40)),
         ] {
             give(&ctx, &m).await;
+        }
+        // Of a failed gate it can say that the fault was elsewhere (landing_unrun.rs).
+        if end.body["kind"] != "BLOCKED" {
+            give(&ctx, &ready(46, HEAD, Some(40))).await;
         }
         assert_eq!((asked(&p).len(), asks(&p).len()), (1, 1));
         assert!(decisions(&p, "escalate").is_empty());

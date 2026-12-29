@@ -65,9 +65,29 @@ impl TrainGate {
         self.platforms.is_empty()
     }
 
+    /// What the gate of now asks for. A probe asks for the unit and platform that failed.
+    /// Where no member of its tip touches that unit the builder refuses it, so there it is
+    /// the whole gate of that tip.
+    pub(crate) fn targets(&self) -> Result<Vec<GateUnit>> {
+        let whole = self.whole()?;
+        let Some(Search { failure, .. }) = &self.search else {
+            return Ok(whole);
+        };
+        let unit = failure.unit();
+        let known = |t: &GateUnit| t.unit == unit && t.platforms.contains(&failure.platform);
+        ensure!(whole.iter().any(known), "a probe of no target");
+        if self.touching(unit, 0, self.width()).is_empty() {
+            return self.union(self.width());
+        }
+        Ok(vec![GateUnit {
+            unit: unit.into(),
+            platforms: vec![failure.platform.clone()],
+        }])
+    }
+
     /// First occurrence in admission order. The same protected row must
     /// have been read for every occurrence, including the kit inventory.
-    pub(crate) fn targets(&self) -> Result<Vec<GateUnit>> {
+    pub(crate) fn whole(&self) -> Result<Vec<GateUnit>> {
         if !self.unit_train() {
             ensure!(
                 self.members.iter().all(|m| m.targets.is_empty()),
@@ -78,10 +98,14 @@ impl TrainGate {
                 platforms: self.platforms.clone(),
             }]);
         }
-        ensure!(self.search.is_none(), "unexpected repository probe");
+        self.union(self.members.len())
+    }
+
+    /// The targets of the first `width` members of a unit train.
+    fn union(&self, width: usize) -> Result<Vec<GateUnit>> {
         let mut targets = Vec::new();
         let mut by_unit = BTreeMap::new();
-        for member in &self.members {
+        for member in &self.members[..width] {
             let (changed, other) = member
                 .targets
                 .split_first()
