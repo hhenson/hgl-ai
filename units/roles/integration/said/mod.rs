@@ -219,7 +219,7 @@ fn a_question_beside_a_signoff_goes_out_and_is_no_answer_to_it() {
 fn a_session_that_goes_on_is_told_a_changed_line_once() {
     let f = Fixture::control("designer");
     let ways = |name: &str| {
-        let path = format!("roles/cmd.roles.turn.v2.examples/ok/{name}.json");
+        let path = format!("roles/cmd.roles.turn.v3.examples/ok/{name}.json");
         contract(&path)["request"]["ways"].take()
     };
     let mut req = f.in_topic("designer", answer(EARLIER));

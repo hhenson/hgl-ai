@@ -37,12 +37,12 @@
         {
           "proof": "signed",
           "kind": "omitted",
-          "reason": "Emergency fixes may land without sign-off"
+          "reason": "Emergency fixes may land without sign-off",
+          "by": "owner"
         },
         {
           "proof": "reviewed",
           "kind": "waived",
-          "by": "operator",
           "reason": "Restore service while the reviewer is offline"
         }
       ]

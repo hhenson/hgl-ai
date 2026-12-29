@@ -9,13 +9,13 @@
       "properties": {
         "rule": {
           "type": "object",
-          "description": "Matched flow row at landing. Omit only if no row matched and default needs applied.",
+          "description": "The lander records the matched flow row at the push. Omit rule and use today's needs if no row matches, the row is unreadable or a condition is unknown.",
           "properties": {
             "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"},
             "rev": {"type": "integer", "minimum": 0, "description": "The row's set.rev, or zero without set."},
             "needs": {
               "type": "array",
-              "description": "Copy steps.land.needs before waivers. For an absent step use pull-request, reviewed, signed, no-finding, merges, no-hold, tested. An unknown proof remains unmet.",
+              "description": "Copy steps.land.needs before waivers. If the row omits land, use pull-request, reviewed, signed, no-finding, merges, no-hold, tested. An unknown proof remains unmet.",
               "items": {
                 "type": "string",
                 "pattern": "^[a-z][a-z0-9-]{0,63}$",
@@ -27,16 +27,25 @@
         },
         "exceptions": {
           "type": "array",
-          "description": "Once for each default land proof left out by the row or waived despite being required. Copy by and reason from the row's set for an omission and the waiver's set for a waiver.",
+          "description": "Once for each default land proof left out by the row or waived despite being required. For an omission copy both by and reason from the row's set. Omit both only when the row has no set (rev 0). For a waiver always copy both from the waiver's set.",
           "items": {
             "type": "object",
             "properties": {
               "proof": {"type": "string", "enum": ["pull-request", "reviewed", "signed", "no-finding", "merges", "no-hold", "tested"]},
-              "kind": {"type": "string", "enum": ["omitted", "waived"]},
+              "kind": {"type": "string"},
               "by": {"type": "string", "minLength": 1, "maxLength": 64},
               "reason": {"type": "string", "minLength": 1, "maxLength": 200}
             },
-            "required": ["proof", "kind", "by", "reason"]
+            "required": ["proof", "kind"],
+            "oneOf": [
+              {
+                "properties": {"kind": {"const": "omitted"}}
+              },
+              {
+                "properties": {"kind": {"const": "waived"}},
+                "required": ["by", "reason"]
+              }
+            ]
           }
         }
       },

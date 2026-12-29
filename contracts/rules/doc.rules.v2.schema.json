@@ -2784,7 +2784,7 @@
                 "properties": {
                   "labels": {
                     "$ref": "#/properties/flow/items/properties/when/properties/labels",
-                    "description": "As in flow, at least one issue label must match a whole-name glob."
+                    "description": "As in flow, at least one issue label must match a whole-name glob. Deploy readers of labels in rules, coordinator and lander before any write or revert containing this condition."
                   },
                   "repo": {
                     "type": "array",
@@ -3620,12 +3620,16 @@
     },
     "waivers": {
       "type": "object",
-      "description": "By waiver id. The owner after a tap or the operator may waive one proof for one issue at one exact head. It counts in every step only until the head changes or the expiry is reached. For a train, waiving tested requires a waiver for every member.",
+      "description": "By waiver id. The owner after a tap or the operator may waive one proof for one issue at one exact head. It counts in every step only until the head changes or the expiry is reached. The rules unit then removes it. For a train, waiving tested requires a waiver for every member.",
       "additionalProperties": {
         "type": "object",
         "properties": {
           "repo": {"type": "string", "pattern": "^[a-z0-9_-][a-z0-9._-]{0,99}$"},
-          "issue": {"type": "integer", "minimum": 1},
+          "issue": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The task number. When the pull request itself is the task, use its number and omit about.issue in messages."
+          },
           "head": {
             "type": "string",
             "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",

@@ -1,18 +1,18 @@
 {
   "env": {
-    "id": "land-demo-695",
+    "id": "land-demo-710",
     "kind": "req.lander.land",
     "v": 1,
     "time": "20261229T120000Z",
     "sender": "coordinator",
     "about": {
       "repo": "demo",
-      "issue": 694,
-      "pr": 695,
+      "issue": 709,
+      "pr": 710,
       "head": "bfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbf"
     },
     "until": "20261229T120500Z",
-    "reply": "_INBOX.coordinator.land-demo-695"
+    "reply": "_INBOX.coordinator.land-demo-710"
   },
   "body": {
     "rule": {

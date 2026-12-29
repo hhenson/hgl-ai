@@ -804,7 +804,7 @@ mod train {
             assert_eq!(row(&status, 5), ("missing", "waiting for the train gate"));
             let tip = &members.last().unwrap().merge;
             let line = format!(
-                "train member {} of {} on {}, tip {tip}",
+                "train member {} of {} on {}, tip {tip}, refused attempts: 0",
                 i + 1,
                 members.len(),
                 m.main
@@ -3096,6 +3096,7 @@ mod train {
         assert!(journal.queue().asks().iter().all(|a| !a.under_way));
         let doc = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
         assert_eq!(doc["train_gate"]["members"].as_array().unwrap().len(), 3);
+        assert!(doc.get("train_refusals").is_none());
         assert_eq!(doc["train_jobs"].as_object().unwrap().len(), 2);
         assert!(landings(&run.hub).is_empty());
         assert!(attempts(&run.fleet.rig.primary).is_empty());

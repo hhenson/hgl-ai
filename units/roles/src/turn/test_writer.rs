@@ -236,7 +236,7 @@ async fn recover(
     draft.round_end(&end, committed);
     result["handoff"] = handoff;
     let dir = kept.path.parent().context("no state directory")?;
-    result["record"] = draft.finish(j, result, &start, dir, None);
+    draft.finish(j, result, &start, dir, None);
     Ok(false)
 }
 
@@ -380,6 +380,6 @@ async fn held(
     result["handoff"] = handoff;
     result["messages"] = json!(messages);
     let ran = run.can_write().then_some(&run);
-    result["record"] = draft.finish(j, &result, &start, &ck.dir, ran);
+    draft.finish(j, &mut result, &start, &ck.dir, ran);
     Ok(result)
 }
