@@ -1120,14 +1120,16 @@ fn concerns(candidates: &[Candidate<'_>], m: &Message) -> bool {
 }
 
 impl Lander {
-    async fn train_tail(&self, candidates: &[Candidate<'_>], through: u64) -> Result<u64> {
+    async fn train_tail(&self, candidates: &[Candidate<'_>], through: u64) -> Result<(u64, bool)> {
         let place = self.newest().await?;
         ensure!(place >= through, "train event history moved back");
+        let mut turns = false;
         for seq in through + 1..=place {
             let event = self.attempt_event(seq).await?;
             ensure!(!concerns(candidates, &event), "news during train decision");
+            turns |= event.env.kind == "evt.bridge.turn";
         }
-        Ok(place)
+        Ok((place, turns))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1197,9 +1199,9 @@ impl Lander {
         let journal = self.journal(&mut slot, repo, &s.figures).await?;
         let through = Cell::new(last);
         let tail = async || {
-            let place = self.train_tail(candidates, through.get()).await?;
+            let (place, turns) = self.train_tail(candidates, through.get()).await?;
             through.set(place);
-            Ok(place)
+            Ok((place, turns))
         };
         *r.heard.lock().expect("heard") = Some(Vec::new());
         let stack = work.stack;

@@ -2902,7 +2902,7 @@ impl Lander {
         ensure!(m.place == place, "wrong event at EVT {seq}");
         if m.env.kind == "evt.bridge.turn" {
             ensure!(
-                crate::evidence::turn(&m) && crate::evidence::stated(&m),
+                crate::evidence::understood_turn(&m),
                 "unreadable turn at EVT {seq}"
             );
         }
@@ -4099,8 +4099,8 @@ impl Lander {
         let reads = Cell::new(0);
         let tail = async || {
             reads.set(reads.get() + 1);
-            let place = self.hub.events_tail().await?.seq;
-            self.tail.fetch_max(place, Ordering::Relaxed);
+            let place = self.newest().await?;
+            ensure!(place >= last.get(), "event history moved back");
             for seq in last.get() + 1..=place {
                 let m = self.attempt_event(seq).await?;
                 if view.concerns(&m) {

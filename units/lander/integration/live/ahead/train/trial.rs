@@ -319,9 +319,17 @@ async fn a_saved_train_checks_every_intervening_turn() -> Result<()> {
         Withdrawal,
         Missing,
         Malformed,
+        Conflicting,
     }
     use Change::*;
-    for change in [Others, Reviewer, Withdrawal, Missing, Malformed] {
+    for change in [
+        Others,
+        Reviewer,
+        Withdrawal,
+        Missing,
+        Malformed,
+        Conflicting,
+    ] {
         let (run, _) = on_trains(3).await?;
         let base = run.fleet.on(MAIN).await?;
         pass(&run, &requests(&run)).await?;
@@ -349,6 +357,9 @@ async fn a_saved_train_checks_every_intervening_turn() -> Result<()> {
                 body["target"]["review"] = json!(true);
                 body["notes"][0]["kind"] = json!("review");
                 body["note"]["kind"] = json!("review");
+                if middle && matches!(change, Conflicting) {
+                    body["target"]["issue"] = json!(13);
+                }
                 if middle && matches!(change, Malformed) {
                     body["phase"] = json!("unknown");
                 }
@@ -381,13 +392,28 @@ async fn a_saved_train_checks_every_intervening_turn() -> Result<()> {
         if matches!(change, Others) {
             assert!(result?);
             in_order(&run, &base, &[34, 35, 36]).await?;
-            assert_eq!(pushes(&run).len(), 1);
+            let marks = attempts(&run.fleet.rig.primary);
+            assert_eq!(marks.len(), 1);
+            // Apply the real receiver's strict turn comparison. Merely
+            // accepting the turn in the lander leaves a stale mark.
+            let last = stated(&run.hub, "evt.bridge.turn").pop().unwrap().place.seq;
+            let bounds = marks[0]["land"]["evidence"]["hub"].as_array().unwrap();
+            let turn = bounds
+                .iter()
+                .find(|b| b["subject"] == "evt.bridge.turn")
+                .unwrap();
+            assert_eq!(turn["stream"], "EVT");
+            assert!(turn["after"].as_u64().unwrap() >= last);
+            assert_eq!(
+                last_of(&run.hub, KEY)["attempt"]["train"]["attempt"],
+                marks[0]
+            );
         } else {
             let error = result.unwrap_err();
             assert!(
                 format!("{error:#}").contains(match change {
                     Missing => "unreadable EVT",
-                    Malformed => "unreadable turn",
+                    Malformed | Conflicting => "unreadable turn",
                     _ => "news",
                 }),
                 "{error:#}"

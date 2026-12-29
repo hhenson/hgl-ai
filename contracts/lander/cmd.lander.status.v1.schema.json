@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "cmd.lander.status, v1 (hgl-ai#6843, hgl-ai#6853). Level: the task's. An example is one run of `hgl-ai land status`, a read of each repository's running train.",
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^(--host-file|[A-Za-z0-9_][A-Za-z0-9_.-]{0,99})$"
+      },
+      "description": "After `hgl-ai land`: `status [REPO]`. The kit handles --json and --host-file FILE. After the kit options, require the word status followed by at most one repository name (reader check). A bad repository or extra argument gives exit 1."
+    },
+    "request": {
+      "enum": [],
+      "description": "A request file gives exit 1."
+    },
+    "result": {
+      "oneOf": [
+        {
+          "type": "array",
+          "description": "One row per repository with a saved train gate, sorted by repository name. The row appears from when the lander saves the train gate until the train lands or the gate is replaced or given up. It stays visible after its builds pass and through refused landing attempts. Individual landing gates are excluded. With REPO, include only its row. Return [] when no train gate matches.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "repo": {
+                "$ref": "doc.lander.queue.v1.schema.json#/properties/repo"
+              },
+              "members": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "description": "One or more distinct pull request numbers in landing order (reader check)."
+              },
+              "refused_attempts": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Count attempts to land the current train gate that were pushed and did not land, with or without a reason from the forge. Count only attempts known to have been pushed. Resets to zero when that gate is replaced."
+              }
+            },
+            "required": [
+              "repo",
+              "members",
+              "refused_attempts"
+            ]
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "error"
+          ]
+        }
+      ]
+    },
+    "exit": {
+      "enum": [
+        0,
+        1,
+        10
+      ],
+      "description": "0 done, 1 failed, 10 the hub cannot be reached."
+    }
+  },
+  "required": [
+    "args",
+    "exit"
+  ],
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "const": 0
+        },
+        "result": {
+          "type": "array"
+        }
+      },
+      "required": [
+        "result"
+      ]
+    },
+    {
+      "properties": {
+        "exit": {
+          "const": 1
+        },
+        "result": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "properties": {
+        "exit": {
+          "const": 10
+        },
+        "result": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "result"
+      ]
+    }
+  ]
+}

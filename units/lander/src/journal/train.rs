@@ -328,10 +328,15 @@ impl Journal {
                 continue;
             };
             if let Some(gate) = TrainGate::read(&doc.value)? {
-                let members = gate.members[..gate.width()].iter().map(|m| m.staged.pr);
+                let members: Vec<_> = gate.members.iter().map(|m| m.staged.pr).collect();
+                let mut seen = BTreeSet::new();
+                ensure!(
+                    members.iter().all(|&pr| pr > 0 && seen.insert(pr)),
+                    "invalid train members in {key}"
+                );
                 rows.push(TrainStatus {
                     repo,
-                    members: members.collect(),
+                    members,
                     refused_attempts: part(&doc.value, "train_refusals")?.unwrap_or_default(),
                 });
             }
@@ -681,6 +686,20 @@ pub(crate) struct MemberCheck<'a> {
     pub through: u64,
 }
 
+/// Only the interval immediately following the common first read was checked.
+fn bind_turns(bounds: &mut [attempt::Bound], read: u64, through: u64) -> Result<()> {
+    let mut turns = bounds
+        .iter_mut()
+        .filter(|b| b.stream == hub::EVENTS && b.subject == "evt.bridge.turn");
+    let bound = turns.next().context("missing train turn bound")?;
+    ensure!(
+        turns.next().is_none() && bound.after == read && through > read,
+        "turn interval does not follow the train decision"
+    );
+    bound.after = through;
+    Ok(())
+}
+
 /// One set of bounds for the receiver. Keep the earliest observation of a
 /// shared subject. A replacement stream invalidates the entire decision.
 fn combined(evidence: Vec<attempt::Evidence>) -> Result<attempt::Bounds> {
@@ -772,7 +791,7 @@ impl Journal {
         mark: String,
         work: TrainWork,
         checks: &[MemberCheck<'_>],
-        tail: impl AsyncFn() -> Result<u64>,
+        tail: impl AsyncFn() -> Result<(u64, bool)>,
         allowed: impl Fn() -> Result<()>,
     ) -> Result<()> {
         self.sent = Sent::No;
@@ -849,7 +868,7 @@ impl Journal {
             });
             decisions.push(decision);
         }
-        let read = tail().await?;
+        let (read, _) = tail().await?;
         let mut evidence = Vec::new();
         for ((decision, before), check) in decisions.iter().zip(observations).zip(checks) {
             evidence.push(decision.evidence(
@@ -863,7 +882,7 @@ impl Journal {
         // Individual gate repositories use the v2 atomic push. The v4 receiver
         // requires jobs requested for the batch commit itself.
         let gate = (work.gate.unit_train() && !work.stack).then(|| units::mark_rows(&proofs));
-        let (train, message) = if reviewed.is_empty() && gate.is_none() {
+        let (train, single) = if reviewed.is_empty() && gate.is_none() {
             // One member of a repository-only train uses the single-landing contract.
             let entry = entries.pop().context("missing member")?;
             let land = Land {
@@ -874,7 +893,7 @@ impl Journal {
                 by: By::Rules,
                 evidence: evidence.pop(),
             };
-            (None, Attempt::new(&primary, &nonce, Some(land)).message()?)
+            (None, Some(land))
         } else {
             let attempt = attempt::Train {
                 v: if gate.is_some() { 4 } else { 2 },
@@ -890,7 +909,6 @@ impl Journal {
                     evidence: combined(evidence)?,
                 },
             };
-            let message = attempt.message()?;
             let saved = SavedTrain {
                 stack: work.stack,
                 attempt,
@@ -899,9 +917,9 @@ impl Journal {
                 remaining: true,
                 aside: None,
             };
-            (Some(Box::new(saved)), message)
+            (Some(Box::new(saved)), None)
         };
-        let record = Record {
+        let mut record = Record {
             ask: active,
             staged: tip.clone(),
             primary,
@@ -945,9 +963,36 @@ impl Journal {
                     .await?,
             );
         }
-        let next = remote.mark_message(&record.mark, &message).await?;
         self.refresh().await?;
-        tail().await?;
+        // All members have now been judged again. The tail reader checked
+        // every intervening place against every member. Bind that common
+        // read for turns only, leaving the other observations untouched.
+        let (through, turns) = tail().await?;
+        let message = if let Some(mut land) = single {
+            if turns {
+                let evidence = land.evidence.as_mut().context("missing single evidence")?;
+                bind_turns(&mut evidence.hub, read, through)?;
+            }
+            Attempt::new(&record.primary, &record.nonce, Some(land)).message()?
+        } else {
+            let saved = record.train.as_mut().context("missing train")?;
+            if turns {
+                bind_turns(&mut saved.attempt.land.evidence.hub, read, through)?;
+            }
+            let message = saved.attempt.message()?;
+            if turns {
+                // Recovery compares the entire accepted mark. Fence the
+                // exact decision before the only possible push of it.
+                record.validate(&self.repo)?;
+                let mut kept = self.kept.clone();
+                kept.attempt = Some(record.clone());
+                allowed()?;
+                self.save(kept).await?;
+                self.refresh().await?;
+            }
+            message
+        };
+        let next = remote.mark_message(&record.mark, &message).await?;
         for decision in &decisions {
             decision.unchanged(hub.as_ref()).await?;
         }
@@ -983,6 +1028,35 @@ mod tests {
         raw["train_sent"]["train_jobs"]["id"]["platform"] = json!("macos-arm64");
         let err = repair_ownership(&raw).unwrap_err();
         assert!(err.to_string().contains("conflicting train job"), "{err:#}");
+    }
+
+    #[test]
+    fn only_a_contiguous_read_can_extend_the_turn_proof() -> Result<()> {
+        let bound = |subject: &str| attempt::Bound {
+            stream: hub::EVENTS.into(),
+            subject: subject.into(),
+            created: Time::UNIX_EPOCH,
+            after: 17,
+        };
+        let turns = bound("evt.bridge.turn");
+        let receipt = bound("evt.roles.receipt");
+        let mut proof = [turns.clone(), receipt.clone()];
+        assert!(bind_turns(&mut proof, 18, 217).is_err());
+        assert!(bind_turns(&mut proof, 17, 16).is_err());
+        assert!(bind_turns(&mut proof[1..], 17, 217).is_err());
+        assert!(bind_turns(&mut [turns.clone(), turns.clone()], 17, 217).is_err());
+        bind_turns(&mut proof, 17, 217)?;
+        assert_eq!(
+            proof,
+            [
+                attempt::Bound {
+                    after: 217,
+                    ..turns
+                },
+                receipt
+            ]
+        );
+        Ok(())
     }
 
     #[test]

@@ -3,8 +3,9 @@
 The landing service of #2410. `hgl-ai-lander` runs it, `pending` lists
 the open asks and `override` sends an operator's request.
 `hgl-ai land status [REPO]` lists the running trains with their PRs and
-refused attempts. With `--json` (#6853) each row has `repo`, `members` and
-`refused_attempts`.
+refused attempts. With `--json` (`cmd.lander.status.v1`) each row has
+`repo`, `members` in landing order and `refused_attempts`. Rows are sorted
+by repository. Individual gates have no row.
 
 A forge without the receiver of #2962 gets no gate and no push. What can stall, and the way past it, is
 [below](#ways-out). See the limits too before live use.
@@ -31,10 +32,19 @@ Use the union of member dependencies from the earliest place per subject
   new thread can block a member. Bridge seat documents help prove past
   gaps only. Keep the settings digest, Forge facts and source visits.
 
-The lander reads the EVT tail again before sending. Only the receiver can
-cover the interval after that. Published marks require rejection on *any*
-later matching message. First version the mark contract (#6844), then deploy Forge
-readers and recovery (#6845) before enabling a new writer (#6850). Keep old marks strict.
+The lander reads each EVT place again from the saved train decision through
+a fixed tail after rechecking every member. If there were turns, all must
+be understood and unrelated to every member. Only then does the final
+decision bind the turn subject through that common read. All other bounds
+stay at their original places. Save the exact train mark under the lease
+before pushing so recovery can compare it in full. A one-member v1 mark
+uses the same final read. A failed read or save stops the push.
+
+The receiver still refuses any later matching message under its locks,
+including a turn between that final read and the atomic push. To cover
+that interval, first version the mark contract (#6844), then deploy Forge
+readers and recovery (#6845) before enabling a new writer (#6850). Keep
+old marks strict.
 
 For the new mark, under the same source and database locks, make the last
 hub check before the atomic main and mark update against a fixed EVT tail.

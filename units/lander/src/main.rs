@@ -172,13 +172,15 @@ impl command::Command for Land {
                 Action::Override(Box::new(overrides::draft(args, ctx.request.as_ref())?))
             }
             [cmd, args @ ..] if cmd == "status" => {
+                let invalid =
+                    |why: &str| command::WithValue::new(usage(why), serde_json::json!({}));
                 if ctx.request.is_some() {
-                    return Err(usage("status takes no request").into());
+                    return Err(invalid("status takes no request").into());
                 }
                 match args {
                     [] => Action::Status(None),
                     [repo] if is_pending_repo(repo) => Action::Status(Some(repo.clone())),
-                    _ => return Err(usage("expected land status [REPO]").into()),
+                    _ => return Err(invalid("expected land status [REPO]").into()),
                 }
             }
             [cmd, args @ ..] if cmd == "pending" => {
@@ -327,6 +329,31 @@ mod tests {
                 "lander: expected land pending, status, override or serve\n"
             );
         }
+    }
+
+    #[test]
+    fn status_rejects_bad_contract_invocations_before_connecting() -> Result<()> {
+        for example in [
+            include_str!(
+                "../../../contracts/lander/cmd.lander.status.v1.examples/bad/bad-repository.json"
+            ),
+            include_str!(
+                "../../../contracts/lander/cmd.lander.status.v1.examples/bad/extra-option.json"
+            ),
+            include_str!(
+                "../../../contracts/lander/cmd.lander.status.v1.examples/bad/request-file.json"
+            ),
+        ] {
+            let run: serde_json::Value = serde_json::from_str(example)?;
+            let args: Vec<String> = serde_json::from_value(run["args"].clone())?;
+            let mut ctx = command::parse(&args, &mut std::io::empty())?;
+            ctx.request = run.get("request").cloned();
+            let err = command::Command::run(&Land, &ctx).unwrap_err();
+            let wrapped = err.downcast_ref::<command::WithValue>().unwrap();
+            assert!(wrapped.error.is::<command::Usage>());
+            assert_eq!(json!(command::exit_code_for(&err)), run["exit"]);
+        }
+        Ok(())
     }
 
     #[test]

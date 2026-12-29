@@ -2161,6 +2161,11 @@
           "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
           "description": "Added (the watcher card: a host stopped for a reboot and not rebooted). No v2 value."
         },
+        "places_empty": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "How long free places may persist while a preferred account is behind, measured from doc.coordinator.refill since."
+        },
         "not_run_wait": {
           "type": "string",
           "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
@@ -3349,6 +3354,121 @@
           }
         }
       }
+    },
+    "refill": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "repos": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9_-][a-z0-9._-]{0,99}$"
+          },
+          "oneOf": [
+            {
+              "const": []
+            },
+            {
+              "type": "array"
+            }
+          ]
+        },
+        "accounts": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+          },
+          "oneOf": [
+            {
+              "const": []
+            },
+            {
+              "type": "array"
+            }
+          ],
+          "description": "Preferred logins whose usage is compared with the target."
+        },
+        "window": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
+          "description": "The exact window name in doc.usage.account buckets, such as `week`. Compare only the bucket with this window and scope `all` against the target pace. Without a matching reading, a preferred login has unknown usage and does not count as behind."
+        },
+        "target_pct": {
+          "type": "number",
+          "oneOf": [
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            },
+            {
+              "const": 0
+            }
+          ],
+          "description": "Target percent used by the end of the window. Zero matches both branches and is refused."
+        },
+        "least_free": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Minimum free task places before asking."
+        },
+        "most_tasks": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum tasks per request."
+        },
+        "every_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Seconds between refill checks."
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+            "maxLength": 128
+          },
+          "description": "Only these whole forge label names may be set. No patterns. An empty list allows none."
+        },
+        "unblock": {
+          "type": "boolean",
+          "description": "Whether triage may remove the blocked label when all blockers have ended."
+        }
+      },
+      "description": "Automatic requests to triage for more work (hgl-ai#6833). Off if the section or enabled is absent or enabled is false. When enabled, all fields are required. Each repository and login must occur once in its list and have an entry in the top-level repos or accounts (reader check).",
+      "oneOf": [
+        {
+          "properties": {
+            "enabled": {
+              "const": false
+            }
+          }
+        },
+        {
+          "properties": {
+            "enabled": {
+              "const": true
+            }
+          },
+          "required": [
+            "enabled",
+            "repos",
+            "accounts",
+            "window",
+            "target_pct",
+            "least_free",
+            "most_tasks",
+            "every_seconds",
+            "labels",
+            "unblock"
+          ]
+        }
+      ]
     },
     "triage": {
       "type": "object",
