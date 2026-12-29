@@ -3137,7 +3137,7 @@ mod tests {
         assert!(serde_json::from_str::<Value>(&text).is_err(), "{text}");
         assert!(text.starts_with("waits on host-b (owner 42)\n"), "{text}");
         assert!(text.contains("WAIT"), "{text}");
-        assert!(text.contains("DURATION"), "{text}");
+        assert!(text.contains("VALUE"), "{text}");
         assert!(text.contains("fetch_main"), "{text}");
         assert!(text.contains("10m"), "{text}");
         assert!(text.contains("fault_known"), "{text}");

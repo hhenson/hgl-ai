@@ -1814,44 +1814,50 @@ async fn a_lost_job_is_ended_once_and_releases_its_active_entry() {
     );
 }
 
-/// hgl-ai#6392
-#[tokio::test]
-async fn artifact_reads_and_replies_leave_the_builder_responsive() {
-    use hgl_ai_kit::Answer;
+const ARTIFACT_PATH: &str = "artifacts/lint/report";
+const ARTIFACT_DATA: &[u8] = b"artifact bytes\0\xff";
+const ARTIFACT_LOG: &[u8] = b"lint passed\n";
 
-    const PATH: &str = "artifacts/lint/report";
-    const DATA: &[u8] = b"artifact bytes\0\xff";
-    const LOG: &[u8] = b"lint passed\n";
+async fn artifact_site() -> Site {
     let site =
         Site::new("[[step]]\nname='lint'\nartifacts=['$HGL_AI_BUILD_DIR/report']\nrun='true'\n")
             .await;
     site.run(|ws, _, log, _| {
-        fs::write(Path::new(&ws.build).join("report"), DATA).unwrap();
-        fs::write(log, LOG).unwrap();
+        fs::write(Path::new(&ws.build).join("report"), ARTIFACT_DATA).unwrap();
+        fs::write(log, ARTIFACT_LOG).unwrap();
         Script::pass()
     });
     site.submit(FIRST).await;
     assert_eq!(site.ended(FIRST).await["status"], "pass");
     site.worker.drained().await;
 
+    site
+}
+
+/// hgl-ai#6392
+#[tokio::test]
+async fn artifact_reads_and_replies_leave_the_builder_responsive() {
+    use hgl_ai_kit::Answer;
+
+    let site = artifact_site().await;
     let clock = site.h.clock();
     let until = clock.now() + chrono::Duration::minutes(5);
     let operator = site.memory.connect("operator");
     site.memory.only("req.builder.health", &["operator"]);
-    let examples = hosts::examples::Examples::new();
-    let contracts = Contracts::open(&examples.roots()).unwrap();
-    let service = Builder::service(site.h.clone())
-        .start(Builder::new(contracts, site.worker.clone()))
-        .await
-        .unwrap();
-    site.worker.admit();
+    let service = serve_artifact_fixture(&site, site.h.clone()).await;
 
     let hold_piece = |n| {
         let id = format!("piece-{n}");
-        let mut pending = Box::pin(operator.request(
-            Draft::new("req.builder.artifact", json!({"id":FIRST,"step":PATH})).id(id.clone()),
-            until,
-        ));
+        let mut pending = Box::pin(
+            operator.request(
+                Draft::new(
+                    "req.builder.artifact",
+                    json!({"id":FIRST,"step":ARTIFACT_PATH}),
+                )
+                .id(id.clone()),
+                until,
+            ),
+        );
         // The current-thread executor has not polled Builder since this request was stored.
         assert!(pending.as_mut().now_or_never().is_none());
         let subject = site
@@ -1872,12 +1878,12 @@ async fn artifact_reads_and_replies_leave_the_builder_responsive() {
         let reply = crate::cli::client(&operator, "log", &args, None)
             .await
             .unwrap();
-        assert_eq!(reply.text.as_bytes(), LOG);
+        assert_eq!(reply.text.as_bytes(), ARTIFACT_LOG);
         assert_eq!(
             STANDARD
                 .decode(reply.value["data"].as_str().unwrap())
                 .unwrap(),
-            LOG
+            ARTIFACT_LOG
         );
     };
 
@@ -1955,7 +1961,7 @@ async fn artifact_reads_and_replies_leave_the_builder_responsive() {
         };
         assert_eq!(reply.body["state"], "done", "{}", reply.body);
         let data = reply.body["value"]["data"].as_str().unwrap();
-        assert_eq!(STANDARD.decode(data).unwrap(), DATA);
+        assert_eq!(STANDARD.decode(data).unwrap(), ARTIFACT_DATA);
     }
     let row = site.saved(FIRST).await;
     let b = THIRD;
@@ -1972,7 +1978,7 @@ async fn artifact_reads_and_replies_leave_the_builder_responsive() {
             .join(id)
             .join("lint/report");
         fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::write(file, DATA).unwrap();
+        fs::write(file, ARTIFACT_DATA).unwrap();
         site.h.doc_create(&key(id), row).await.unwrap();
     }
     let read = async |h: &dyn Hub, id| {
@@ -1980,7 +1986,7 @@ async fn artifact_reads_and_replies_leave_the_builder_responsive() {
             .local_read(
                 h,
                 "req.builder.artifact",
-                &json!({"id":id,"step":PATH}),
+                &json!({"id":id,"step":ARTIFACT_PATH}),
                 false,
             )
             .await
@@ -2024,7 +2030,7 @@ async fn artifact_reads_and_replies_leave_the_builder_responsive() {
         let value = read(unreadable.as_ref(), id).await.unwrap().value.unwrap();
         assert_eq!(
             STANDARD.decode(value["data"].as_str().unwrap()).unwrap(),
-            DATA
+            ARTIFACT_DATA
         );
     }
     assert!(read(unreadable.as_ref(), b).await.is_err());
@@ -2033,58 +2039,81 @@ async fn artifact_reads_and_replies_leave_the_builder_responsive() {
     site.worker.drained().await;
 }
 
-async fn serve_artifact_fixture(site: &Site, hub: Bus) -> (Worker, hgl_ai_kit::Running) {
-    let worker = log_fixture(site.root.path(), site.h.as_ref(), b"line\n").await;
+async fn serve_artifact_fixture(site: &Site, hub: Bus) -> hgl_ai_kit::Running {
     let examples = hosts::examples::Examples::new();
     let contracts = Contracts::open(&examples.roots()).unwrap();
     let service = Builder::service(hub)
-        .start(Builder::new(contracts, worker.clone()))
+        .start(Builder::new(contracts, site.worker.clone()))
         .await
         .unwrap();
-    (worker, service)
+    site.worker.admit();
+    service
 }
 
-async fn take_artifact_piece(h: &dyn Hub, id: &str, taken: Option<&str>, seconds: i64) {
-    let mut body = json!({"id":FIRST,"step":"artifacts/check/report"});
+async fn take_artifact_piece(
+    service: &mut hgl_ai_kit::Running,
+    memory: &MemoryHub,
+    h: &dyn Hub,
+    id: &str,
+    taken: Option<&str>,
+    seconds: i64,
+) {
+    let mut body = json!({"id":FIRST,"step":ARTIFACT_PATH});
     if let Some(taken) = taken {
         body["taken"] = taken.into();
     }
     let until = h.clock().now() + chrono::Duration::seconds(seconds);
-    let answer = h
-        .request(Draft::new("req.builder.artifact", body).id(id), until)
-        .await
-        .unwrap();
-    let hgl_ai_kit::Answer::Reply(reply) = answer else {
-        panic!("no reply for {id}");
+    let mut pending = Box::pin(h.request(Draft::new("req.builder.artifact", body).id(id), until));
+    if let Some(answer) = pending.as_mut().now_or_never() {
+        panic!("request {id} ended before delivery: {answer:?}");
+    }
+    let place = memory
+        .stored()
+        .into_iter()
+        .find(|entry| entry.decode().is_ok_and(|m| m.env.id == id))
+        .unwrap()
+        .place;
+    let status = service
+        .wait(|status| {
+            status.settled.contains(&place) || status.deferred.iter().any(|deferred| deferred == id)
+        })
+        .await;
+    assert!(
+        status.answered.iter().any(|answered| answered == id),
+        "{status:?}"
+    );
+    let Some(Ok(hgl_ai_kit::Answer::Reply(reply))) = pending.now_or_never() else {
+        panic!("no reply for settled request {id}");
     };
     assert_eq!(reply.body["state"], "done", "{}", reply.body);
     assert_eq!(
         STANDARD
             .decode(reply.body["value"]["data"].as_str().unwrap())
             .unwrap(),
-        b"report"
+        ARTIFACT_DATA
     );
 }
 
 #[tokio::test]
 async fn taking_artifacts_uses_the_current_sweep_floor() {
-    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
-    let (worker, service) = serve_artifact_fixture(&site, site.h.clone()).await;
+    let site = artifact_site().await;
+    let mut service = serve_artifact_fixture(&site, site.h.clone()).await;
+    let worker = &site.worker;
     let operator = site.memory.connect("operator");
-    take_artifact_piece(&operator, "a", None, 1).await;
-    take_artifact_piece(&operator, "b", Some("a"), 10).await;
-    take_artifact_piece(&operator, "c", Some("b"), 20).await;
+    take_artifact_piece(&mut service, &site.memory, &operator, "a", None, 1).await;
+    take_artifact_piece(&mut service, &site.memory, &operator, "b", Some("a"), 10).await;
+    take_artifact_piece(&mut service, &site.memory, &operator, "c", Some("b"), 20).await;
     assert_eq!(worker.replies.tracked_taken("operator"), ["a", "b"]);
     site.clock.advance(chrono::Duration::seconds(2));
     worker.lane.cfg.waits.set(crate::waits::Waits {
         reply_sweep_floor: 2,
         ..Default::default()
     });
-    take_artifact_piece(&operator, "d", Some("c"), 20).await;
+    take_artifact_piece(&mut service, &site.memory, &operator, "d", Some("c"), 20).await;
     assert_eq!(worker.replies.tracked_taken("operator"), ["b", "c"]);
-    take_artifact_piece(&operator, "e", Some("d"), 20).await;
+    take_artifact_piece(&mut service, &site.memory, &operator, "e", Some("d"), 20).await;
     site.clock.advance(chrono::Duration::seconds(9));
-    take_artifact_piece(&operator, "f", Some("e"), 20).await;
+    take_artifact_piece(&mut service, &site.memory, &operator, "f", Some("e"), 20).await;
     assert_eq!(
         worker.replies.tracked_taken("operator"),
         ["b", "c", "d", "e"]
@@ -2093,12 +2122,12 @@ async fn taking_artifacts_uses_the_current_sweep_floor() {
         reply_sweep_floor: 5,
         ..Default::default()
     });
-    take_artifact_piece(&operator, "g", Some("f"), 20).await;
+    take_artifact_piece(&mut service, &site.memory, &operator, "g", Some("f"), 20).await;
     assert_eq!(
         worker.replies.tracked_taken("operator"),
         ["b", "c", "d", "e", "f"]
     );
-    take_artifact_piece(&operator, "h", Some("g"), 20).await;
+    take_artifact_piece(&mut service, &site.memory, &operator, "h", Some("g"), 20).await;
     assert_eq!(
         worker.replies.tracked_taken("operator"),
         ["c", "d", "e", "f", "g"]
@@ -2113,11 +2142,16 @@ async fn taking_artifacts_counts_refusals_and_retries_outages() {
     for (limit, lower_live, attempts, freed) in
         [(2, false, 3, 0), (5, false, 4, 1), (5, true, 4, 0)]
     {
-        let mut site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+        let mut site = artifact_site().await;
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = calls.clone();
         let hub = Faulty::picked(&site.h, move |call, id, value| {
-            if call != "answer" || id != "retry-a" || value["state"] != "refused" {
+            if call != "answer"
+                || id != "retry-a"
+                || !value["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.starts_with("this piece was taken"))
+            {
                 return Fault::No;
             }
             match (lower_live, counter.fetch_add(1, Ordering::SeqCst)) {
@@ -2126,7 +2160,8 @@ async fn taking_artifacts_counts_refusals_and_retries_outages() {
                 _ => Fault::No,
             }
         });
-        let (worker, service) = serve_artifact_fixture(&site, hub).await;
+        let mut service = serve_artifact_fixture(&site, hub).await;
+        let worker = &site.worker;
         let set_limit = |reply_refusals| {
             worker.lane.cfg.waits.set(crate::waits::Waits {
                 reply_refusals,
@@ -2136,8 +2171,17 @@ async fn taking_artifacts_counts_refusals_and_retries_outages() {
         set_limit(limit);
         let mut settled = worker.replies.settled.subscribe();
         let operator = site.memory.connect("operator");
-        take_artifact_piece(&operator, "retry-a", None, 60).await;
-        take_artifact_piece(&operator, "retry-b", Some("retry-a"), 60).await;
+        take_artifact_piece(&mut service, &site.memory, &operator, "retry-a", None, 60).await;
+        take_artifact_piece(
+            &mut service,
+            &site.memory,
+            &operator,
+            "retry-b",
+            Some("retry-a"),
+            60,
+        )
+        .await;
+        assert_eq!(worker.replies.tracked_taken("operator"), ["retry-a"]);
         let retry = chrono::Duration::seconds(15);
         let armed = &mut site.armed;
         let mut next_retry = async || {
