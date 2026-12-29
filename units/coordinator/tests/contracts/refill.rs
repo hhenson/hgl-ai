@@ -1,5 +1,5 @@
 //! More work from triage while places and allowance stand unused (#6826).
-use super::room::{assigned, label, roomy};
+use super::room::{assigned, end, label, roomy};
 use super::*;
 use hgl_ai_coordinator::{Kept, Refiller, Tuning};
 use hgl_ai_kit::{Level, Time, clock::utc_stamp};
@@ -420,6 +420,28 @@ async fn a_task_at_work_takes_its_place_and_is_named() {
         notes[0].body["refill"]["in_hand"],
         json!([{"issue":77,"pr":null,"files":[],"files_complete":false}])
     );
+    assert!(answering.findings().is_empty());
+}
+
+/// Only the pool has its row then, and the bridge has not cleared its worker.
+#[tokio::test]
+async fn after_a_start_a_task_that_ended_holds_no_place() {
+    let r = Rig::new(&["demo"]).await;
+    let answering = r.p.answer_requests(&r.unit).await;
+    let done = dispatch().handle(&r.ctx, &r.label).await;
+    assert_eq!(done, Handled::Done);
+    let bind = r.sent("req.bridge.bind").remove(0).body;
+    let worker = &bind["worker"];
+    let seat = json!({"seat":worker,"repo":worker["repo"],"issue":worker["issue"],
+        "bindings":[bind]});
+    let bridge = r.p.connect("bridge.host-a");
+    bridge.doc_create(IMPL_DOC, seat).await.unwrap();
+    r.look().await;
+    assert_eq!(r.doc().await["free"], json!(1));
+    let ended = end(&r.label, 9, false);
+    assert_eq!(dispatch().handle(&r.ctx, &ended).await, Handled::Done);
+    r.look().await;
+    assert_eq!(r.doc().await["free"], json!(2));
     assert!(answering.findings().is_empty());
 }
 

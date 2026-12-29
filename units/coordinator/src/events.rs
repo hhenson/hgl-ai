@@ -298,6 +298,16 @@ fn turn(b: &Value, v: u32) -> Result<()> {
             "invalid idle"
         );
     }
+    // Of v3 only, as the refused Ready below. Nothing here reads them.
+    for field in ["summary_truncated", "last_message_parts"] {
+        let place = format!("#/properties/{field}");
+        ensure!(
+            v != 3
+                || b.get(field)
+                    .is_none_or(|x| crate::schema::accepts_at(&schema, &place, x)),
+            "invalid {field}"
+        );
+    }
     // Of v3 only: to a v2 turn it is a field that a reader ignores.
     if let Some(refused) = b.get("ready_refused").filter(|_| v == 3) {
         let pushed = match b.get("end_head") {

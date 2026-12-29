@@ -358,6 +358,8 @@ impl Seen {
         landing: &LandingSettings,
         tuning: Tuning,
     ) -> Result<Self> {
+        // First: else a row that only the pool has is not found below, after a start.
+        let rows = reading.rows(hub).await?;
         let mut s = Box::pin(places(hub, reading.clone())).await?;
         // For any task, so also the hosts that one of the listed tasks waits for.
         s.silent = again::silent_hosts(hub, None).await?;
@@ -383,7 +385,7 @@ impl Seen {
             now: hub.clock().now(),
             waiting: BTreeSet::new(),
         };
-        let Some((rows, _)) = reading.rows(hub).await? else {
+        let Some((rows, _)) = rows else {
             return Ok(seen);
         };
         for row in rows {
