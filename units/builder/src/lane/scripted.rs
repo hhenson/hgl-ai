@@ -40,6 +40,9 @@ pub(crate) struct Script {
     pub unit: Option<&'static str>,
     pub ready_base: Option<&'static str>,
     pub main: Mutex<Option<&'static str>>,
+    pub merged_recipe: Mutex<Option<String>>,
+    pub conflict: AtomicBool,
+    pub merged: AtomicBool,
     pub tree: Mutex<Tree>,
     pub list: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub make: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -164,13 +167,31 @@ impl Script {
         let mut tree = self.tree.lock().unwrap();
         let value = match cmd {
             "list" => tree.list.clone().context("tree list failed")?,
-            "make" => {
+            "make" | "copy" => {
                 tree.makes.push(input.unwrap());
                 if tree.busy > 0 {
                     tree.busy -= 1;
                     return Ok((Some(1), json!({"code":"in-use"})));
                 }
-                tree.checkout.clone()
+                let ask = tree.makes.last().unwrap();
+                let mut checkout = tree.checkout.clone();
+                if cmd == "copy" {
+                    ensure!(ask["purpose"] == "gate", "unexpected copy");
+                    checkout["key"] = format!("{}=gate", field(&checkout, "key")?).into();
+                }
+                if let Some(issue) = ask["task"]["issue"]
+                    .as_u64()
+                    .filter(|i| *i >= FIRST_POOL_TREE)
+                    && let Some((prefix, _)) = field(&checkout, "key")?.rsplit_once('=')
+                {
+                    checkout["key"] = format!("{prefix}={issue}").into();
+                }
+                if ask["merge"].is_object() && self.conflict.load(Ordering::Relaxed) {
+                    return Ok((Some(1), json!({"code":"merge-conflict","error":"conflict"})));
+                }
+                self.merged
+                    .store(ask["merge"].is_object(), Ordering::Relaxed);
+                checkout
             }
             "free" => {
                 let request = input.unwrap();
@@ -229,7 +250,9 @@ impl Executor for Script {
         let unit_tree = format!("040000 tree {unit}\t{dir}");
         let change = format!("A\0{}\0", self.changed_path());
         let train = *self.train.lock().unwrap();
-        let tip = if train == Train::Restaged {
+        let merged_recipe = self.merged_recipe.lock().unwrap().clone();
+        let changed = self.merged.load(Ordering::Relaxed) && merged_recipe.is_some();
+        let tip = if train == Train::Restaged || changed {
             RESTAGED_TIP
         } else {
             HEAD
@@ -243,6 +266,22 @@ impl Executor for Script {
         const TWO: &str = "3333333333333333333333333333333333333333";
         let tests;
         let text = match args {
+            [
+                "--no-replace-objects",
+                "merge-tree",
+                "--write-tree",
+                "--no-messages",
+                "--name-only",
+                "-z",
+                _,
+                HEAD,
+            ] => {
+                return Ok(Out {
+                    code: Some(1),
+                    stdout: format!("{TREE}\0z\0a file\0z\0"),
+                    ..Default::default()
+                });
+            }
             ["show", "HEAD:units/release/release.toml"] => {
                 if let Some(wait) = self.release.lock().unwrap().take() {
                     wait();
@@ -361,6 +400,7 @@ impl Executor for Script {
             }
             ["rev-parse", path] if path.ends_with(&recipe_suffix) => RECIPE,
             ["cat-file", "blob", RECIPE] => &self.recipe,
+            ["show", path] if *path == head_recipe && changed => merged_recipe.as_deref().unwrap(),
             ["show", path] if *path == head_recipe => &self.recipe,
             ["show", "HEAD:tests.toml"] => {
                 tests = fs::read_to_string(Path::new(src).join("tests.toml"))

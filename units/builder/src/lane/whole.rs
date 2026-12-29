@@ -120,12 +120,12 @@ fn tests_of(text: &str) -> Result<Recipe> {
 }
 
 impl Lane {
-    /// The plan of the prepared checkout by the `landed` recipe. `main` is the fetched
-    /// one. A gate has a prepared base, and Ready starts from where its branch left main.
+    /// A merged Ready plans both files at the verified checkout. Only a
+    /// head-only Ready compares from where the branch left main.
     pub(super) fn plan_whole(
         &self,
         ws: &Workspace,
-        landed: &Recipe,
+        selected: &Recipe,
         candidate: &Recipe,
         main: &str,
         run: (bool, Purpose),
@@ -134,21 +134,20 @@ impl Lane {
         let text = text.ok().context("no tests.toml at the root")?;
         let tests = tests_of(&text)?;
         ensure!(
-            tests.repo == landed.repo
+            tests.repo == selected.repo
                 && tests
                     .unit
                     .as_ref()
-                    .is_none_or(|u| Some(u) == landed.unit.as_ref()),
+                    .is_none_or(|u| Some(u) == selected.unit.as_ref()),
             "tests.toml names another unit or repository"
         );
-        // The candidate's own recipe.toml counts once it has landed. No later gate
-        // could pass with a name in both.
-        for recipe in [landed, candidate] {
-            distinct(recipe, &tests)?;
+        distinct(selected, &tests)?;
+        if selected != candidate {
+            distinct(candidate, &tests)?;
         }
         let base = self.merge_base(ws, main)?;
         let exec = self.exec.as_ref();
-        Ok(plan(exec, ws, &self.arch, (landed, &tests), base, run))
+        Ok(plan(exec, ws, &self.arch, (selected, &tests), base, run))
     }
 }
 

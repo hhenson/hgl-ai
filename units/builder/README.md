@@ -1133,12 +1133,40 @@ and never from the candidate. Their tests run here as the recipe, driver and
 `stamp` cases. Left out: recipe revisions in the service's store, since a plan is a
 file of main.
 
+## Ready builds on current main
+
+Each repository defaults to `head`. To opt in, set the same live host-file
+setting on all builders that serve the repository once its testers accept
+`evt.builder.built.v4` and its coordinator handles Ready conflicts.
+
+```toml
+[builder.waits.ready_mode]
+hgl-compiler = "merged"
+```
+
+Set the value to `"head"` or remove the entry to return to head-only builds.
+The builder reads the choice when a Ready gets its slot. In `merged` mode
+it fetches main in a detached pool checkout and records the commit before
+asking tree for the same merge as a gate. The branch stays untouched.
+A Batch tip keeps its existing checkout policy. A build that changes hosts
+or waits again keeps its choice. Later landings trigger no new work for
+that Ready.
+
+A merged Ready reads the recipe and test list from the verified checkout.
+The rules for targets with a reviewed plan still apply. A recipe that
+differs from the gate recipe cannot supply a gate pass by head. The v4
+result names the author's `head`, the pinned `base_sha` and the merged
+`tree`. Tests use the packed files of that build. A merge conflict ends
+before any step and publishes `evt.builder.not_run.v1` with `conflict.head`,
+`conflict.base_sha` and the first 20 distinct conflicting paths in UTF-8
+byte order. Coordinator handles notification by head.
+
 ## Comparison base
 
 A step with `HGL_AI_REQUIRES_BASE` in its env receives the job's
 prepared base as `HGL_AI_BASE_SHA`, or `none` without one. The recipe
-and caller cannot set that variable. A gate prepares its requested
-base, and Ready prepares the commit it compares against (the merge base
+and caller cannot set that variable. A gate or merged Ready prepares its pinned
+base, and a head-only Ready prepares the commit it compares against (the merge base
 of its head and `main`, recorded in `base`). Without a comparison base,
 a strict step (any value other than `fallback`) is skipped with that
 reason and the build is not red; a `fallback` step still runs its own
@@ -1156,16 +1184,16 @@ Keys from before this check (`ready.v5` is current) answer no gate.
 ## The steps of a whole repository
 
 A gate or Ready build of the unit `repository` has one plan for the steps of
-both recipe files (#3548): the landed `recipe.toml`, with the checkout's pins
+both recipe files (#3548): the merged Ready's own recipe or the landed `recipe.toml` with the checkout's pins
 (The pins of a build), and the checkout's own `tests.toml`. It follows v2's
 rules for `on`, `paths` and `needs`. `inert` is read from `recipe.toml`,
 `[release]` from `tests.toml`, and each counts for both files. No other build
 has a plan, and no path leaves out a step of one.
 
-- A gate is compared with its base, Ready with the merge base of its head and
+- A gate or merged Ready is compared with its base, head-only Ready with the merge base of its head and
   the fetched main. The record and the event name that commit in `compared`,
   and `test_plan` has a row for each test step of this platform and processor.
-  Reused work has both too. Such a result goes out as `evt.builder.built.v2`.
+  Reused work has both too. These results use `evt.builder.built.v2` except for merged Ready results, which use v4.
 - No path leaves out a step if the change touches `recipe.toml` or
   `tests.toml`, if `full` is asked, or if any part of the comparison gives no
   answer. In the last case `compared` is absent.
@@ -1184,14 +1212,14 @@ has a plan, and no path leaves out a step of one.
 
 ## The pins of a build
 
-A gate or Ready build uses main's `recipe.toml`, with one exception (#4140): the
+A gate or head-only Ready build uses main's `recipe.toml`, with one exception (#4140): the
 `rev` of a `[[git]]` entry is that of the commit that is built. So a change can
 raise a pin together with the cases that need it.
 
 - **Which entry:** one with the same `name` and `repo` on main and in the commit. Any
   other difference waits for the landing: a new or removed entry, another `repo`,
   `cargo`, `[[source]]`, `env` and the steps.
-- **Which commit:** for a gate the head merged onto main, for Ready the head. A gate of a
+- **Which commit:** for a gate or merged Ready the head merged onto main, for head-only Ready the head. A gate of a
   branch from before a raise has main's new pin.
 - **It has landed:** where the `rev` is not main's, the commit must be in the history of
   `main` of the pinned repository, else the build ends as not run and names both. An
