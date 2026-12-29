@@ -3,9 +3,7 @@
 mod worker_client;
 
 use std::io::{self, Write as _};
-use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
-use std::process::Command;
 
 use hgl_ai_kit::command::{EXIT_FAIL, EXIT_OK, raw_stdout};
 
@@ -72,12 +70,7 @@ fn main() {
         let _ = writeln!(io::stderr(), "hgl-ai: {e}");
         std::process::exit(EXIT_FAIL);
     });
-    let reply = match hgl_ai_cli::dispatch(&root, &args, |run| {
-        let installed = root.join(run.program);
-        let mut command = worker_client::command(&root, run.unit, run.group, &installed)
-            .unwrap_or_else(|| Command::new(&installed));
-        Err(command.args(run.argv).exec())
-    }) {
+    let reply = match hgl_ai_cli::dispatch(&root, &args, |run| worker_client::execute(&root, run)) {
         Ok(reply) => reply,
         Err(e) => {
             let code = e.exit_code();
