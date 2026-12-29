@@ -1959,6 +1959,11 @@ cargo fetch --offline --locked --target "$host""#;
                     for (_, value) in &mut mapped.env {
                         *value = mounts.translate(value);
                     }
+                    // task_environment appends the supervisor's Cargo home
+                    // after all recipe variables. Keep the host grant above.
+                    if let Some(CargoPaths::Task { home }) = &mut mapped.cargo {
+                        *home = mounts.translate(&home.to_string_lossy()).into();
+                    }
                     launch.mounts = Some(mounts);
                     mapped
                 };

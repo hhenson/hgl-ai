@@ -97,6 +97,8 @@ fn step_and_parent_use_work_scratch_and_runner_scratch_is_removed() {
     let root = local.prepare_step_dirs(&ws, &[0]).unwrap();
     let scratch = crate::exec::step_tmp(&root, 0);
     let log = work.join("step.log");
+    let home = build.join("cargo-home");
+    std::fs::create_dir(&home).unwrap();
     let mut step = StepSpec {
         name: "scratch".into(),
         scratch: Some(scratch.clone()),
@@ -106,6 +108,8 @@ fn step_and_parent_use_work_scratch_and_runner_scratch_is_removed() {
 test "$(pwd -P)" = /mnt/hgl/src
 test "$HGL_AI_SRC" = /mnt/hgl/src
 test "$HGL_AI_BUILD_DIR" = /mnt/hgl/build
+test "$CARGO_HOME" = "$HGL_AI_BUILD_DIR/cargo-home"
+touch "$CARGO_HOME/proof"
 echo "$HGL_AI_SRC/input.cc:7: error: from $HGL_AI_BUILD_DIR/output" >&2
 printf 'child=%s\n' "$TMPDIR"
 tr '\000' '\n' < "/proc/$PPID/environ" | sed -n 's/^TMPDIR=/parent=/p'
@@ -117,7 +121,7 @@ touch "$TMPDIR/proof"
         address_limit: false,
         pooled: false,
         macos_debug: false,
-        cargo: None,
+        cargo: Some(CargoPaths::Task { home: home.clone() }),
         track_profile: false,
         cxx_seed: None,
         limit_slice: false,
@@ -129,6 +133,7 @@ touch "$TMPDIR/proof"
         let run = local.run_step(&ws, &step, &log, &Cancel::default());
         let output = std::fs::read_to_string(&log).unwrap();
         assert_eq!(run.exit, Some(code), "{run:?}\n{output}");
+        assert!(home.join("proof").is_file());
         assert!(output.contains(&format!(
             "{}/input.cc:7: error: from {}/output",
             ws.src, ws.build

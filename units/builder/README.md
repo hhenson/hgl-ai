@@ -707,8 +707,9 @@ of the dependency fetch.
   recipe that names `/usr/bin/clang` by its path. The builder looks once, and again if
   the compiler is gone: restart it after another choice. Without one, `builder health`
   has a failed `compiler` check, and a build is not run and says why.
-- A macOS step writes its output into a pipe, and the builder all of it into the log. A
-  step can open `/dev/fd/1`, but not `/dev/stdout`: cap does not grant that link.
+- A macOS step writes its output into a pipe, and the builder all of it into the log.
+  On macOS a step can open `/dev/fd/1`, but cap does not grant the link `/dev/stdout`.
+  Native Linux jobs also use a pipe so the builder can restore host paths in the log.
 - A Git query reads a tree checkout and its clone, and writes neither.
 - The first SDK of an empty folder is installed in two runs. The first, `provision-hgraph-deps.log`,
   has the network and writes the new dependency directory. It needs `micromamba` on the
@@ -1237,9 +1238,10 @@ the count). Records from before this have none, and the builder does not add it 
 
 ## Compiler cache
 
-Linux builder jobs use a private user and mount namespace for each recipe
+Native Linux jobs use a private user and mount namespace for each recipe
 step. The checkout appears at `/mnt/hgl/src`, the output at `/mnt/hgl/build`
-and each installed SDK directory at `/mnt/hgl/HGL_SDK_<NAME>`. Later steps
+and each installed SDK directory at `/mnt/hgl/HGL_SDK_<NAME>`. The checkout's
+Cargo home stays under the build directory at `/mnt/hgl/build/cargo-home`. Later steps
 see the same names, including in CMake files. The lane needs a non-root
 account, unprivileged user namespaces and an existing `/mnt` directory.
 Keep job and SDK roots outside `/mnt`, which the child covers with a private
@@ -1455,6 +1457,9 @@ as they do for a place that is left.
 Only the operator's `tree-remove` override passes `--salvage`. It records
 the path tree returns for saved work and finishes pending cleanup, keeping
 any artifacts still used by a successful build of main.
+
+The builder asks `tree list --no-size`: the walk for the sizes takes minutes on a
+host with many checkouts (#6569). A tree from before that option is asked without it.
 
 Tree refuses a removed place to a build of the life that ended. After the issue
 is opened again, the asker names the new life in `life` of `req.builder.run`,
