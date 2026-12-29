@@ -874,8 +874,10 @@ console_url = "https://hub.example:HTTPS"      # for the links to threads
   stopped scheduler. Set `schedules.watch` before its start.
 - Here the key of the owner unit is in the hub's login, as the operator's is: a program there
   could send what it may, such as `req.rules.set` (units/owner, "The limit").
-- Before an installer that does not know them runs again, take both keys away: it refuses a
-  hub that has them.
+- Both keys can read every event, note and document, as each service's can (#2479, hgl-ai#2426).
+- To be without them, stop and disable both services, and leave their keys, files and settings.
+  A downgrade is not supported: an installer that does not know them refuses a hub with their
+  keys, and deleting the files in `credentials/` revokes nothing on the hub.
 
 First check: `watcher check`, which writes nothing, and `thread list`.
 
