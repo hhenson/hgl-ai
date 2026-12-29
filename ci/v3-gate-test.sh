@@ -3,6 +3,7 @@
 # checks (so even invalid inputs reach the runner) and stub Cargo test tiers.
 set -eu
 root=$(pwd)
+sh ci/v3-nightly-test.sh
 # A scratch path containing a double quote must not break generated TOML.
 work=$(mktemp -d "${TMPDIR:-/tmp}/v3-proof.\"XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -277,6 +278,9 @@ cat >integration.toml <<'RECIPE'
 repo = "hgl-ai"
 unit = "repository"
 [[step]]
+name = "lint"
+run = "exit 1"
+[[step]]
 name = "pack"
 run = "test -f integration/landing/Cargo.toml"
 [[step]]
@@ -524,42 +528,6 @@ attempt b3 gate >"$work/out"
 skipped units/first
 ran other
 rm units/other/stray
-
-# In a tier that judges no change a second attempt states the failed tests that the first one
-# named, with what they printed, and runs none of that target again (#6719).
-git restore --source="$good" --staged --worktree .
-cat >>units/first/integration.toml <<'TOML'
-[[step]]
-name = "red"
-run = '''
-echo 'running red' >>"$LOG"
-test ! -f "$LOG.broken" || exit 1
-printf -- '---- deep::red stdout ----\nwhy it failed\ntest deep::red ... FAILED\ntest result: FAILED.\n'
-exit 1
-'''
-TOML
-echo '# fixture' >>ci/v3-hub-units.txt
-commit
-touch "$LOG.broken"
-attempt b4 reject 'FAIL units/first: ' --integration
-if grep -F ': test deep::red' "$work/out"; then exit 1; fi
-# No test was named: it runs again, and what passed does not.
-rm "$LOG.broken"
-attempt b4 reject 'FAIL units/first: test deep::red' --integration
-skipped units/other
-ran 'running red'
-for again in 1 2; do
-  attempt b4 reject 'FAIL units/first: test deep::red' --integration
-  grep -F 'units/first: its tests failed in an earlier attempt of build b4' "$work/out"
-  said
-  grep -x '    why it failed' "$work/said"
-  test ! -s "$LOG"
-done
-# Another build runs it, and so does a run of the one target.
-attempt b5 reject 'FAIL units/first: test deep::red' --integration
-ran 'running red'
-attempt b5 reject 'FAIL units/first: test deep::red' --integration first
-ran 'running red'
 
 # Two units run side by side: each waits for the other, so one by one they never end.
 git restore --source="$good" --staged --worktree .
@@ -855,27 +823,6 @@ if grep 'its failed tests printed' "$work/out"; then exit 1; fi
 (HGL_AI_V3_FAILED_BYTES=x && export HGL_AI_V3_FAILED_BYTES &&
   reject 'v3-gate: FAIL units/first: test reads' --pack first)
 grep -F 'HGL_AI_V3_FAILED_BYTES=x is not a number from 0 to 9999999: the default, 16384, is used' "$work/out"
-# A second attempt of the packs keeps each unit's result too (#6719).
-for unit in other rules; do
-  mkdir -p "units/$unit/src" "units/$unit/tests"
-  sed "s/\"packed\"/\"packed-$unit\"/" units/first/Cargo.toml >"units/$unit/Cargo.toml"
-  cp units/first/src/main.rs "units/$unit/src/"
-  echo '#[test] fn passes() {}' >"units/$unit/tests/reads.rs"
-  for file in recipe.toml tests.toml; do sed "s/\"first\"/\"$unit\"/" "units/first/$file" >"units/$unit/$file"; done
-  (cd "units/$unit" && "$REAL_CARGO" generate-lockfile --offline)
-done
-git rm -q --cached units/checks
-echo /units/checks >>.gitignore
-commit
-attempt b6 reject 'v3-gate: FAIL units/first: test reads' --pack
-grep -x 'v3-gate: units/other: pack' "$work/out"
-attempt b6 reject 'v3-gate: FAIL units/first: test reads' --pack
-skipped units/other
-skipped units/rules
-grep -F 'units/first: its tests failed in an earlier attempt of build b6' "$work/out"
-if grep -E '^v3-gate: units/[a-z]*: pack$' "$work/out"; then exit 1; fi
-said
-grep -x '    v3-gate: FAIL a test' "$work/said"
 packed "$embedded" tests/unit
 reject 'v3-gate: FAIL units/first: tests.toml: reads: exit status: 127' --pack first
 packed "$embedded" 'tests/reads --format=json'

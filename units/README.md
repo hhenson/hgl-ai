@@ -15,6 +15,7 @@ units/README.md         this file
 recipe.toml, tests.toml the unit `repository`: see "The rest of the repository"
 ci/v3-gate.sh           the gate of a v3 change, until v3's own builder and tester gate it
 ci/v3-hub-units.txt     the units that are gated on Linux only
+ci/v3-nightly.sh        the nightly run, with its systemd user service and timer beside it
 ```
 
 The kit and each unit are packages with a `[workspace]` table of their own. The root
@@ -132,7 +133,7 @@ it.
   that name, version and source.
 - **A unit:** in `units/<unit>/`, `cargo fmt --check`,
   `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. The
-  gate also lints the integration tests, and runs none:
+  script also lints the integration tests, and runs none:
   `cargo clippy --test 'integration*' --all-features --locked -- -D warnings`.
   The normal pack builds without the integration feature, including release programs.
 - **The integration tier** runs only by explicit recipe selection (#5807).
@@ -140,8 +141,8 @@ it.
   `integration.toml`. Its `[pack]` table lists the named Cargo test programs
   under `integration/` in `targets`. The checker and runner both expand that
   list into the lint, pack and run steps in `units/checks/src/recipe.rs`. The gate's
-  runner leaves the lint out: a lint error is found at the change, and never keeps the
-  tests from running (hgl-ai#6719).
+  runner leaves the lint out: it belongs to the change, and would keep the tests from
+  running (hgl-ai#6719).
   Install sets `prepare = true` to stage the pack its tests use and names
   the extra tools in `needs`.
   Each requires the `integration` feature. A private harness includes the source
@@ -164,6 +165,11 @@ it.
   A test there embeds the contracts that it reads (`units/state/build.rs`) and starts
   the program in the pack's `bin/`. Run it before a change to a unit's `tests.toml`,
   or to what its tests read.
+- **The nightly run** is `sh ci/v3-nightly.sh DIR` (hgl-ai#6719). In a clean copy of `main` it
+  runs the integration tier of all units, the landing test and the release tests, each once,
+  in one Cargo target directory. `DIR/result` has the commit, each target with pass or FAIL,
+  the failed tests and the minutes. It needs no build service and no hub of the fleet.
+  `ci/v3-nightly.service` says how to install it. `ci/v3-nightly-test.sh` is its proof.
 - **A failed test's output** comes again at the end of the log, for each target
   (hgl-ai#3753): at most `HGL_AI_V3_FAILED_BYTES` bytes, by default 16384, 0 for none.
 - **The kit:** the same in `kit/`, then each unit.

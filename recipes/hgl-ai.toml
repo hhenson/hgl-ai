@@ -297,10 +297,7 @@ needs = ["tool:cargo", "tool:git", "tool:nats-server", "tool:forgejo", "tool:nod
 name = "v3-integration"
 # The kit and every unit that ci/v3-hub-units.txt does not list.
 # HGL_AI_V3_AT_ONCE and HGL_AI_V3_TEST_SHARE are as in `v3`.
-# The three integration steps share one Cargo group and one profile, so each reuses what the
-# one before it built, and they run one after another. The profile is that of the units'
-# pack.sh: no line numbers in a backtrace (hgl-ai#6719).
-env = { HGL_AI_V3_AT_ONCE = "4", HGL_AI_V3_TEST_SHARE = "50", HGL_AI_V3_TEST_SILENCE_SECONDS = "300", CARGO_PROFILE_DEV_DEBUG = "false", CARGO_PROFILE_TEST_DEBUG = "false" }
+env = { HGL_AI_V3_AT_ONCE = "4", HGL_AI_V3_TEST_SHARE = "50", HGL_AI_V3_TEST_SILENCE_SECONDS = "300" }
 on = ["nightly", "release"]
 run = "sh ci/v3-gate.sh --integration"
 platforms = ["linux", "macos"]
@@ -320,12 +317,12 @@ needs = ["tool:cargo", "tool:git", "tool:nats-server"]
 [[step]]
 name = "v3-hub-integration"
 # The units of ci/v3-hub-units.txt, which run on the hub host only.
-env = { HGL_AI_V3_AT_ONCE = "4", HGL_AI_V3_TEST_SHARE = "50", HGL_AI_V3_TEST_SILENCE_SECONDS = "300", CARGO_PROFILE_DEV_DEBUG = "false", CARGO_PROFILE_TEST_DEBUG = "false" }
+env = { HGL_AI_V3_AT_ONCE = "4", HGL_AI_V3_TEST_SHARE = "50", HGL_AI_V3_TEST_SILENCE_SECONDS = "300" }
 on = ["nightly", "release"]
 run = "sh ci/v3-gate.sh --integration --hub"
 platforms = ["linux"]
 paths = ["contracts/**", "kit/**", "units/**", "ci/v3-*"]
-cargo_group = "v3"
+cargo_group = "v3-hub"
 parallel_safe = true
 # As `v3-hub`, which ran this tier too.
 memory_per_job_mib = 512
@@ -339,14 +336,14 @@ needs = ["tool:cargo", "tool:git", "tool:nats-server", "tool:forgejo", "tool:nod
 
 [[step]]
 name = "v3-landing-integration"
-env = { HGL_AI_V3_TEST_SILENCE_SECONDS = "300", CARGO_PROFILE_DEV_DEBUG = "false", CARGO_PROFILE_TEST_DEBUG = "false" }
+env = { HGL_AI_V3_TEST_SILENCE_SECONDS = "300" }
 # The real lander with the real receiver, on a live Forgejo and hub (hgl-ai#3358). It
 # must have passed before the first live landing.
 on = ["nightly", "release"]
 run = "sh ci/v3-gate.sh --integration --hub landing"
 platforms = ["linux"]
 paths = ["contracts/**", "kit/**", "units/**", "integration/landing/**", "tests.toml", "ci/v3-*"]
-cargo_group = "v3"
+cargo_group = "v3-hub"
 parallel_safe = true
 memcap_gb = 16
 time = "30m"
@@ -360,7 +357,7 @@ name = "v3-pack"
 # own build, with no checkout there (ci/v3-pack.rs, hgl-ai#3712). Every other step runs the
 # tests in a checkout. By hand for one unit: `sh ci/v3-gate.sh --pack NAME`.
 # HGL_AI_V3_AT_ONCE, HGL_AI_V3_TEST_SHARE and HGL_AI_V3_RELEASE_OPT are as in `v3`.
-env = { HGL_AI_V3_AT_ONCE = "4", HGL_AI_V3_TEST_SHARE = "50", HGL_AI_V3_RELEASE_OPT = "0", CARGO_PROFILE_DEV_DEBUG = "false", CARGO_PROFILE_TEST_DEBUG = "false" }
+env = { HGL_AI_V3_AT_ONCE = "4", HGL_AI_V3_TEST_SHARE = "50", HGL_AI_V3_RELEASE_OPT = "0" }
 on = ["nightly", "release"]
 run = "sh ci/v3-gate.sh --pack"
 platforms = ["linux"]

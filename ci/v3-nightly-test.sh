@@ -1,0 +1,120 @@
+#!/bin/sh
+# The proof of ci/v3-nightly.sh, with a stub gate in a repository of its own. Run from the
+# repository root: sh ci/v3-nightly-test.sh
+set -eu
+root=$(pwd)
+work=$(mktemp -d "${TMPDIR:-/tmp}/v3-nightly.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+export GATE_LOG="$work/calls" GATE="$work/gate" MEET="$work/meet"
+mkdir -p "$work/repo/ci" "$GATE"
+cd "$work/repo"
+git init -q -b main
+git config user.name fixture
+git config user.email fixture@example.invalid
+# The stub says what the file of its options holds, and ends with that file's last line.
+cat >ci/v3-gate.sh <<'STUB'
+echo "$* debug=$CARGO_PROFILE_TEST_DEBUG target=${CARGO_TARGET_DIR##*/} id=${HGL_AI_BUILD_ID:-none}" >>"$GATE_LOG"
+file=$GATE/$(echo "$*" | tr -d ' ')
+sed '$d' "$file"
+status=$(tail -n 1 "$file")
+[ "$status" != wait ] || { echo ready >"$MEET"; exec cat "$MEET.never"; }
+exit "$status"
+STUB
+git add -A
+git commit -qm fixture
+commit=$(git rev-parse HEAD)
+export HGL_AI_NIGHTLY_REPO="$work/repo" HGL_AI_BUILD_ID=another
+
+passes() {
+  printf 'v3-gate: gates: units/a units/b\nv3-gate: pass: units/a units/b\n0\n' >"$GATE/--integration"
+  printf 'v3-gate: gates: units/hub\nv3-gate: pass: units/hub\n0\n' >"$GATE/--integration--hub"
+  printf 'v3-gate: gates: landing\nv3-gate: pass: landing\n0\n' >"$GATE/--integration--hublanding"
+  printf 'v3-gate: gates: units/a units/b units/hub\nv3-gate: pass: units/a units/b units/hub\n0\n' >"$GATE/--pack"
+}
+# `night STATUS`: one run, which must end so.
+night() {
+  : >"$GATE_LOG"
+  status=0
+  sh "$root/ci/v3-nightly.sh" "$work/dir" >"$work/out" 2>&1 || status=$?
+  [ "$status" = "$1" ] || { echo "status $status, not $1"; cat "$work/out"; exit 1; }
+}
+has() { grep -Fx -- "$1" "$work/dir/result" || { cat "$work/dir/result"; exit 1; }; }
+
+passes
+night 0
+has 'v3 nightly: passed'
+has "commit:  $commit (main)"
+has 'minutes: 0, integration 0, hub 0, landing 0, pack 0'
+for target in units/a units/b units/hub landing; do has "pass  $target"; done
+if grep Failures "$work/dir/result"; then exit 1; fi
+# One target directory for all steps, no debug information, and nothing of another build.
+sed 's/^\(.*\)$/\1 debug=false target=target id=none/' >"$work/wanted" <<'CALLS'
+--integration
+--integration --hub
+--integration --hub landing
+--pack
+CALLS
+cmp "$work/wanted" "$GATE_LOG"
+
+# A failed step runs once and stops no other. Only the gate's own end counts: what a test
+# printed before it does not.
+cat >"$GATE/--integration" <<'SAID'
+v3-gate: gates: units/a units/b
+v3-gate: failed:
+  units/b: test printed_by_a_test
+v3-gate: failed:
+  units/a: /path/v3-recipe a integration.toml
+  units/a: test deep::red
+1
+SAID
+printf 'v3-gate: gates: landing\nv3-gate: failed:\n  integration/landing: test lands\n1\n' >"$GATE/--integration--hublanding"
+echo old >"$work/dir/src/left"
+night 1
+has 'v3 nightly: FAILED'
+has 'FAIL  units/a  (integration)'
+has 'pass  units/b'
+has 'FAIL  landing  (landing)'
+has 'integration: units/a: test deep::red'
+if grep printed_by_a_test "$work/dir/result"; then exit 1; fi
+test "$(wc -l <"$GATE_LOG")" -eq 4
+test ! -e "$work/dir/src/left"
+
+# A gate that breaks off, says no end, or fails before its targets proves none of them.
+passes
+printf 'v3-gate: gates: units/a units/b\nv3-gate: units/a: ends\n0\n' >"$GATE/--integration"
+printf 'v3-gate: gates: units/hub\nv3-gate: failed:\n  missing tool forgejo, which the v3 targets need\n1\n' >"$GATE/--integration--hub"
+printf 'cannot run rustc\n2\n' >"$GATE/--pack"
+night 1
+has 'FAIL  units/a  (integration not run)'
+has 'FAIL  units/hub  (hub not run)'
+has 'hub: missing tool forgejo, which the v3 targets need'
+has 'pack: the gate named no target (status 2): cannot run rustc'
+
+# A stop, as systemd's time limit gives it, still leaves a result.
+passes
+mkfifo "$MEET" "$MEET.never"
+printf 'v3-gate: gates: units/hub\nwait\n' >"$GATE/--integration--hub"
+sh "$root/ci/v3-nightly.sh" "$work/dir" >"$work/out" 2>&1 &
+night=$!
+read -r _ <"$MEET"
+# The directory has one run at a time.
+if sh "$root/ci/v3-nightly.sh" "$work/dir" >"$work/second" 2>&1; then exit 1; fi
+grep -F "another run has $work/dir" "$work/second"
+kill "$night"
+status=0
+wait "$night" || status=$?
+test "$status" -eq 1
+has 'pass  units/a'
+has 'FAIL  units/hub  (hub not run)'
+has 'the run was stopped'
+
+# No copy, no pass. A directory of something else is left alone.
+passes
+(HGL_AI_NIGHTLY_REF=absent && export HGL_AI_NIGHTLY_REF && night 1)
+has 'clone: cannot copy the branch absent'
+mkdir -p "$work/other/src"
+status=0
+sh "$root/ci/v3-nightly.sh" "$work/other" >"$work/out" 2>&1 || status=$?
+test "$status" -eq 2
+test -d "$work/other/src"
+echo "v3 nightly proof passed"

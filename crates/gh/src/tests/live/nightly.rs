@@ -9,7 +9,7 @@ use hgl_ai_config::Fleet;
 use hgl_ai_proto::build::{ReceiptGeneration, StepStatus, StepSummary};
 use hgl_ai_proto::timer::secs_to_stamp;
 
-const DUE: i64 = 20_833 * DAY + 22 * 3600;
+const DUE: i64 = 20_833 * DAY + 2 * 3600;
 const RECIPE: &str = "repo = 'hgl-ai'
 [[step]]
 name = 'integration'
