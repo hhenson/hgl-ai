@@ -418,9 +418,8 @@ impl Worker {
                 if all {
                     let ended = lane.exec.sweep_commands();
                     lane.look_new();
-                    return shells.and(
-                        ended.map_err(|e| anyhow::anyhow!("a command may still run: {e:?}")),
-                    );
+                    return shells
+                        .and(ended.map_err(|e| anyhow::anyhow!("a command may still run: {e:?}")));
                 }
                 shells
             })

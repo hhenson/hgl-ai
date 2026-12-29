@@ -614,10 +614,11 @@ impl Dead {
                 what,
                 owner,
                 roots,
-                container: Container::Session {
-                    sid: Some(sid),
-                    leader: Some(_),
-                },
+                container:
+                    Container::Session {
+                        sid: Some(sid),
+                        leader: Some(_),
+                    },
                 slice: Some(slice),
                 ..
             }),

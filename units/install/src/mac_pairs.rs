@@ -555,7 +555,7 @@ impl Plan {
         if unit == BRIDGE {
             let file = format!("{home}/host.toml");
             let path = format!(
-                "{home}/.local/bin/v3/bin:{git}:{SYSTEM_PATH}:{home}/.local/bin:{home}/.cargo/bin"
+                "{home}/.local/bin/v3/bin:{git}:{SYSTEM_PATH}:{home}/.local/bin:{home}/toolchain/bin:{home}/.cargo/bin"
             );
             let env = [("HGL_AI_HOST_FILE", &*file), ("PATH", &*path)];
             return Ok(plist(role, label, &args, &env, exit));
@@ -791,6 +791,10 @@ mod tests {
         let file = "<key>HGL_AI_HOST_FILE</key><string>/srv/v3/seat/";
         assert!(text("bridge/a.plist").contains(&format!("{file}host.toml<")));
         assert!(text("guard").contains(&format!("{file}services/deploy.toml<")));
+        for slot in ["a", "b"] {
+            let plist = text(&format!("bridge/{slot}.plist"));
+            assert!(plist.contains(":/srv/v3/seat/toolchain/bin:/srv/v3/seat/.cargo/bin<"));
+        }
 
         let rules = text("rules");
         let (restart, grants): (Vec<_>, Vec<_>) = rules

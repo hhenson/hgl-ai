@@ -566,7 +566,7 @@ async fn a_reused_release_run_must_execute_every_test_step() {
             .unwrap();
         assert!(
             DispatchPass::default()
-                .read(&hub.connect("lander"), RUN, id)
+                .read(&hub.connect("lander"), RUN, id, false)
                 .await
                 .is_err()
         );
