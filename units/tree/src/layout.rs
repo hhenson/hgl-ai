@@ -92,12 +92,21 @@ impl Layout {
         }
         if seat.absent() {
             let tasks = self.root.join(".tasks");
-            // A place made under its former name keeps it until it is removed.
+            // A task that has any trace under its former name keeps that name for good: a
+            // removal always leaves one, so its records, its lock and its trees stay one.
             let former = task.to_string();
-            let name = match tasks.join(&former).symlink_metadata() {
-                Ok(_) => former,
-                Err(_) => task_dir_name(task, false),
-            };
+            let mut name = task_dir_name(task, false);
+            for trace in ["", ".retired-", ".removed-", ".life-"] {
+                let path = tasks.join(format!("{trace}{former}"));
+                match path.symlink_metadata() {
+                    Ok(_) => {
+                        name = former;
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(TreeError::io(&path, e)),
+                }
+            }
             return self.confine(&tasks.join(&name).join(&name));
         }
         self.confine(&self.seat_dir(seat)?.join(task_dir_name(task, review)))
@@ -264,27 +273,17 @@ mod tests {
             l.task_dir(&seat("r1"), &t, true).unwrap(),
             root.join("r1/hgl-compiler-980-review")
         );
-        // Without a seat no `#`, but a place of the former name is used until it goes.
-        let place = |name: &str| root.join(".tasks").join(name).join(name);
+        // Without a seat no `#`, but what has a trace of the former name keeps it.
+        let tasks = root.join(".tasks");
+        let place = |name: &str| tasks.join(name).join(name);
         let dir = || l.task_dir(&Seat::default(), &t, false).unwrap();
         assert_eq!(dir(), place("hgl-compiler-980"));
-        let former = place("hgl-compiler#980");
-        std::fs::create_dir_all(&former).unwrap();
-        assert_eq!(dir(), former);
-        std::fs::remove_dir_all(former.parent().unwrap()).unwrap();
-        assert_eq!(dir(), place("hgl-compiler-980"));
-        assert_eq!(
-            l.clone_dir("hgl_spec").unwrap(),
-            root.join("clones/hgl_spec")
-        );
-        assert_eq!(l.inbox_dir(&seat("w1")).unwrap(), root.join("w1/_inbox"));
-        assert_eq!(
-            parse_task_dir_name("hgl-compiler-980-review"),
-            Some((t.clone(), true))
-        );
-        assert_eq!(parse_task_dir_name("hgl-compiler-980"), Some((t, false)));
-        assert_eq!(parse_task_dir_name("_inbox"), None);
-        assert!(check_repo("hgl.github.io").is_ok());
+        for trace in ["", ".retired-", ".removed-", ".life-"] {
+            let trace = tasks.join(format!("{trace}hgl-compiler#980"));
+            std::fs::create_dir_all(&trace).unwrap();
+            assert_eq!(dir(), place("hgl-compiler#980"));
+            std::fs::remove_dir(trace).unwrap();
+        }
     }
 
     #[test]

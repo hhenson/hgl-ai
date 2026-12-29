@@ -220,6 +220,52 @@ fn a_stopped_rebase_and_an_ignored_file() {
     }
 }
 
+/// Every name beside a place of the former name stays the former one: its trees, its marks
+/// and its lives, also in salvage, and also once its folder is gone.
+#[test]
+fn a_place_of_the_former_name() {
+    let f = Fixture::new();
+    let tasks = f.root.join("work/.tasks");
+    fs::create_dir_all(tasks.join("demo#12")).unwrap();
+    let tree = dir(&f.ok(&["make"], of(70)));
+    assert_eq!(tree, tasks.join("demo#12/demo#12"));
+    let gate = f.gate();
+    assert_eq!(
+        dir(&f.ok(&["copy"], gate)),
+        tasks.join("demo#12/demo#12-gate")
+    );
+    let src = tree.join("src");
+    let other = commit(&f.git, &src, "base", "other", "other");
+    f.git.run(&src, ["reset", "--hard", "HEAD~1"]).unwrap();
+    let mine = commit(&f.git, &src, "base", "mine", "mine");
+    assert!(
+        !f.git
+            .output(&src, with_identity(&["rebase", &other]))
+            .unwrap()
+            .ok
+    );
+    f.free(KEY, turn("impl"));
+    f.free(&format!("{KEY}=gate"), build());
+
+    let saved = kept(&f, KEY);
+    assert!(!saved.join("demo#12-gate").exists());
+    let src = saved.join("demo#12/src");
+    f.git
+        .run(&src, with_identity(&["rebase", "--abort"]))
+        .unwrap();
+    assert_eq!(f.head(src.parent().unwrap()), mine);
+    assert!(!tasks.join("demo#12").exists());
+    assert!(tasks.join(".removed-demo#12").exists());
+
+    // The life that ended is refused, and the next one has the former name again.
+    assert_ne!(f.call(&["make"], of(70)).0, 0);
+    let next = dir(&f.ok(&["make"], of(71)));
+    assert_eq!(next, tasks.join("demo#12/demo#12"));
+    f.free(KEY, turn("impl"));
+    f.ok(&["remove", KEY], Value::Null);
+    assert!(!tasks.join("demo-12").exists());
+}
+
 #[test]
 fn a_record_that_cannot_be_read() {
     for name in ["demo-12/task.json", "life.json"] {
