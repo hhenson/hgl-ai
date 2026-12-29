@@ -147,7 +147,28 @@ pub struct Workspace {
     pub tmp: String,
 }
 
+/// `path` as a step gets it. Windows gives a canonical path as `\\?\C:\...`, in which `/` is
+/// no separator, so nothing could be joined to it as recipes and most programs do. A program
+/// that takes long paths takes them in the plain form too, as the tester itself does.
+pub(crate) fn step_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    #[cfg(windows)]
+    if let Some(std::path::Component::Prefix(p)) = path.components().next()
+        && matches!(p.kind(), std::path::Prefix::VerbatimDisk(_))
+    {
+        return text[r"\\?\".len()..].to_owned();
+    }
+    text
+}
+
 impl Workspace {
+    pub(crate) fn of(src: &Path, build: &Path, tmp: &Path) -> Self {
+        Self {
+            src: step_path(src),
+            build: step_path(build),
+            tmp: step_path(tmp),
+        }
+    }
     /// `text` with every path below this workspace moved to the same place in `to`.
     pub(crate) fn rebase(&self, to: &Self, text: &str) -> String {
         let mut out = text.to_owned();

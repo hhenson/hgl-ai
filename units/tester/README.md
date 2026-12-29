@@ -795,7 +795,10 @@ work after recovery and drops the `standby` check.
 
 Use trusted packs. Each step runs in its own copy, with prerequisite
 outputs and no checkout. Use `run.windows` for Windows PowerShell and
-`& ./tests/example.exe` for a packed program. The tester rejects reparse
+`& ./tests/example.exe` for a packed program. A step gets plain paths
+(`C:\...`), so `$HGL_AI_BUILD_DIR/report.xml` works. A path over 260
+characters needs `LongPathsEnabled` on the host and a program that takes
+it. The tester rejects reparse
 points in the pack. It assigns the worker to the kit job with the step
 memory limit before launching PowerShell. The job controls resource use
 and process lifetime. Steps run with the tester account's permissions.
