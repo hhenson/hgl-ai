@@ -3,6 +3,45 @@
   "type": "object",
   "description": "evt.lander.landed: v2's merged event, EventMerge with MergeFact (crates/proto/src/events.rs). v2's Event repo, pr, commit (the head that landed) and task are the envelope's about. The id is v2's: merged- and SHA-256 of repo, pr and merge commit. Added: merge.previous_main, units, mark and override; one branch of oneOf for each mark. The merged head is the envelope's about.head. v2's check_merge_sha (crates/proto/src/events.rs:246) refuses 40 zeros there as for the merge commits, and a reader of this fact refuses such a message the same way: envelope.v1 checks only the 40 hex, and a body schema cannot constrain the envelope, so the check is the reader's and no example can show it.",
   "properties": {
+    "judged": {
+      "type": "object",
+      "description": "This member's saved land decision under the rules. Without a matched row, waivers can still apply. Absence gives no information about the checks.",
+      "properties": {
+        "rule": {
+          "type": "object",
+          "description": "Matched flow row at landing. Omit only if no row matched and default needs applied.",
+          "properties": {
+            "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"},
+            "rev": {"type": "integer", "minimum": 0, "description": "The row's set.rev, or zero without set."},
+            "needs": {
+              "type": "array",
+              "description": "Copy steps.land.needs before waivers. For an absent step use pull-request, reviewed, signed, no-finding, merges, no-hold, tested. An unknown proof remains unmet.",
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]{0,63}$",
+                "description": "Open list: `pull-request`, `reviewed`, `signed`, `no-finding`, `merges`, `no-hold`, `tested`, `tested-alone`; a reader takes any other as \"other\"."
+              }
+            }
+          },
+          "required": ["id", "rev", "needs"]
+        },
+        "exceptions": {
+          "type": "array",
+          "description": "Once for each default land proof left out by the row or waived despite being required. Copy by and reason from the row's set for an omission and the waiver's set for a waiver.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "proof": {"type": "string", "enum": ["pull-request", "reviewed", "signed", "no-finding", "merges", "no-hold", "tested"]},
+              "kind": {"type": "string", "enum": ["omitted", "waived"]},
+              "by": {"type": "string", "minLength": 1, "maxLength": 64},
+              "reason": {"type": "string", "minLength": 1, "maxLength": 200}
+            },
+            "required": ["proof", "kind", "by", "reason"]
+          }
+        }
+      },
+      "required": ["exceptions"]
+    },
     "train_remaining": {
       "type": "object",
       "description": "Added (#6065). Only after proving the whole atomic rules push, publish one event per member in order. Each nonfinal event carries this group from the saved decision. Omit on the final member, singles, brought merges, overrides, owner and followed landings. Absence grants no deferral, even if merge_commit differs from resulting_main. Preserve the repo/PR/merge event IDs. Use the same saved plan on restart, set-aside recovery and renewal. Verify the full chain, task bindings and original EVT bound before publication. Replay identical bodies or stop on conflict. Finish older decisions in their original shape.",
@@ -332,6 +371,7 @@
         "mark": {
           "const": "override"
         },
+        "judged": {"enum": []},
         "train_remaining": {"enum": []},
         "merge": {
           "required": [
@@ -354,6 +394,7 @@
         "mark": {
           "const": "owner"
         },
+        "judged": {"enum": []},
         "train_remaining": {"enum": []},
         "override": {
           "enum": [],
@@ -374,6 +415,7 @@
         "mark": {
           "const": "followed"
         },
+        "judged": {"enum": []},
         "train_remaining": {"enum": []}
       },
       "required": [

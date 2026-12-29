@@ -1,0 +1,27 @@
+{
+  "env": {
+    "id": "land-demo-694",
+    "kind": "req.lander.land",
+    "v": 1,
+    "time": "20261229T120000Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "issue": 693,
+      "pr": 694,
+      "head": "bebebebebebebebebebebebebebebebebebebebe"
+    },
+    "until": "20261229T120500Z",
+    "reply": "_INBOX.coordinator.land-demo-694"
+  },
+  "body": {
+    "rule": {
+      "id": "urgent",
+      "needs": [
+        "pull-request",
+        "merges",
+        "no-hold"
+      ]
+    }
+  }
+}
