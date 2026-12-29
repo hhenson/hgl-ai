@@ -36,6 +36,18 @@ enum Ask {
     Slot,
 }
 
+/// What the first build of a start waits for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum First {
+    /// The checkouts have not been listed, and freed where their build has ended.
+    List,
+    /// The saved ends of tasks have not been carried out. A task that was opened again would
+    /// otherwise get the place that its former end still removes.
+    Landings,
+    /// Nothing, any more.
+    Over,
+}
+
 /// The places of the host, the checkouts in use and the builds that wait.
 pub(super) struct Held {
     /// Below 0 while the builders beside this one run more builds than there are places.
@@ -51,7 +63,7 @@ pub(super) struct Held {
     /// No build may start any more. See [`Places::close`].
     closed: bool,
     /// No build may start yet. See [`Places::await_look`].
-    unlooked: bool,
+    first: First,
     /// By how many. A build of another builder can have freed its checkout, and is counted
     /// until it ends.
     trees: BTreeMap<Tree, Users>,
@@ -343,7 +355,7 @@ impl Asker<'_> {
             if held.free <= 0
                 || held.stopped > 0
                 || held.closed
-                || held.unlooked
+                || held.first != First::Over
                 || held.order().first() != Some(&own)
             {
                 return false;
@@ -440,7 +452,7 @@ impl Places {
             testing: Default::default(),
             stopped: 0,
             closed: false,
-            unlooked: false,
+            first: First::Over,
             trees: Default::default(),
             writers: Default::default(),
             left: Default::default(),
@@ -527,25 +539,39 @@ impl Places {
     /// Start no build until [`Places::looked`]: ended builds may still have checkouts. Unlike
     /// [`Places::pause`] this lets those be freed.
     pub(super) fn await_look(&self) {
-        self.0.send_modify(|held| held.unlooked = true);
+        self.0.send_modify(|held| held.first = First::List);
     }
 
-    /// A look at the checkouts has succeeded.
+    /// The checkouts are listed, so places can be removed.
+    pub(super) fn listed(&self) {
+        self.0.send_modify(|held| held.first = First::Landings);
+    }
+
+    /// The first look at the checkouts and the landings is over.
     pub(super) fn looked(&self) {
-        self.0
-            .send_if_modified(|held| std::mem::take(&mut held.unlooked));
+        self.0.send_if_modified(|held| {
+            std::mem::replace(&mut held.first, First::Over) != First::Over
+        });
     }
 
-    /// Whether the first look is still to come.
+    /// Whether the first list is still to come.
+    pub(super) fn awaits_list(&self) -> bool {
+        self.0.borrow().first == First::List
+    }
+
+    /// Whether the first look is not over.
     pub(super) fn awaits_look(&self) -> bool {
-        self.0.borrow().unlooked
+        self.0.borrow().first != First::Over
     }
 
     /// Wait for [`Places::looked`].
     #[cfg(test)]
     pub(super) async fn first_look(&self) {
         let mut changes = self.0.subscribe();
-        let looked = changes.wait_for(|held| !held.unlooked).await.map(drop);
+        let looked = changes
+            .wait_for(|held| held.first == First::Over)
+            .await
+            .map(drop);
         looked.expect("the sender lives in self");
     }
 

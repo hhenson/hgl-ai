@@ -362,6 +362,17 @@ async fn lossy(
     mark: &str,
     goes: Option<(Stream, u64, &'static str)>,
 ) -> (String, Arc<AtomicBool>) {
+    line(url, mark, goes, false).await
+}
+
+/// The line of [`lossy`]. `ends`: in place of the lost delivery comes the end of its pull,
+/// as where the hub has nothing more to give.
+async fn line(
+    url: &str,
+    mark: &str,
+    goes: Option<(Stream, u64, &'static str)>,
+    ends: bool,
+) -> (String, Arc<AtomicBool>) {
     let to = url.strip_prefix("nats://").unwrap().to_owned();
     let mark = format!("{mark}\r\n").into_bytes();
     let lost = Arc::new(AtomicBool::new(false));
@@ -401,6 +412,14 @@ async fn lossy(
                             assert!(stream.delete_message(seq).await.unwrap());
                         }
                         if has(&mark) && !seen.swap(true, Ordering::SeqCst) {
+                            if ends {
+                                let head = String::from_utf8_lossy(&frame);
+                                let reader = head.split_whitespace().nth(2).unwrap();
+                                let end = "NATS/1.0 404 No Messages\r\n\r\n";
+                                let size = end.len();
+                                let end = format!("HMSG end {reader} {size} {size}\r\n{end}\r\n");
+                                to_client.write_all(end.as_bytes()).await?;
+                            }
                             continue;
                         }
                         to_client.write_all(&frame).await?;
@@ -501,9 +520,10 @@ async fn a_fetch_whose_body_expires_after_its_header_keeps_the_index() {
     assert_eq!(starts(&stream).await, [DeliverPolicy::All]);
 }
 
-/// A listing whose last key did not come fails, and does not leave it out (hgl-ai#6675).
+/// A listing whose pull ended before its last key came reads again, and names no shorter
+/// list (hgl-ai#6675).
 #[tokio::test]
-async fn a_listing_that_lost_its_last_key_is_no_shorter_one() {
+async fn a_listing_whose_pull_ends_early_is_whole() {
     let f = Nats::start().await;
     let direct = f.connect("shelf").await;
     let keys = ["doc.shelf.list.a", "doc.shelf.list.b", "doc.shelf.list.c"];
@@ -513,18 +533,13 @@ async fn a_listing_that_lost_its_last_key_is_no_shorter_one() {
     // A listing has headers only: the size tells the last one.
     let last = json!("c".repeat(1000));
     direct.doc_create(keys[2], last).await.unwrap();
-    let (url, lost) = lossy(f.hub.url(), "Nats-Msg-Size: 1002", None).await;
+    let (url, lost) = line(f.hub.url(), "Nats-Msg-Size: 1002", None, true).await;
     let key = f.hub.credential("shelf");
     let hub = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()))
         .await
         .unwrap();
-    let short = hub.doc_keys("doc.shelf.list.").await;
-    assert!(lost.load(Ordering::SeqCst));
-    assert!(
-        matches!(short, Err(HubError::Unreachable { .. })),
-        "{short:?}"
-    );
     assert_eq!(hub.doc_keys("doc.shelf.list.").await.unwrap(), keys);
+    assert!(lost.load(Ordering::SeqCst));
 }
 
 /// A held set whose read lost the last delivery, a deletion's marker, does not end there.

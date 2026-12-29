@@ -173,7 +173,10 @@ async fn a_start_that_recovers_a_claim_waits_for_no_removal() {
     let name = format!("{}{FIRST}", landing::CLAIMS);
     h.doc_create(&name, claim).await.unwrap();
     let place = format!("doc.builder.retire.{LINUX}.demo.12");
-    let over = json!({"repo":"demo","issue":12,"builds":[FIRST],"ended":true});
+    had_place(h, LINUX, "demo", 12).await;
+    let mut over = ended_with(h, 5, json!([FIRST])).await;
+    over["repo"] = "demo".into();
+    over["issue"] = 12.into();
     h.doc_create(&place, over).await.unwrap();
 
     let (lists, list) = hold(&script.list);
@@ -188,6 +191,80 @@ async fn a_start_that_recovers_a_claim_waits_for_no_removal() {
     remove.send(()).unwrap();
     let mut rows = h.doc_watch(&place).await.unwrap();
     while rows.next().await.unwrap().unwrap().value["done"] != true {}
+    ownership.abort();
+}
+
+/// The end of a task is saved during the first list, and so is a build of its next life. The
+/// place still stands as it was, so tree would give it to that build, and then remove it.
+#[tokio::test(start_paused = true)]
+async fn an_end_during_the_first_list_is_carried_out_before_a_build_of_the_next_life() {
+    let (memory, clock) = fleet();
+    let site = Site::scripted(&memory, LINUX).await;
+    let script = site.worker.lane.cfg.script.clone().unwrap();
+    let h = site.h.as_ref();
+    had_place(h, LINUX, "demo", 12).await;
+    script.tree.lock().unwrap().place = Some(crate::lane::scripted::Place {
+        opening: Some("first".into()),
+        ..Default::default()
+    });
+    clock.advance(chrono::Duration::seconds(2));
+    let (lists, list) = hold(&script.list);
+    let ownership = site.worker.start(site.h.clone()).await.unwrap();
+    lists.await.unwrap();
+
+    let end = decided((&memory, h), "landed", ("demo", 12), 5).await;
+    site.worker.handle(site.h.clone(), &end).await.unwrap();
+    let evt = h.stream_state(landing::EVT).await.unwrap();
+    let part = json!({"builds":[],"landed_seq":5,"landed_evt":evt.created});
+    let landed = site.worker.record_landing(h, "demo", 12, part);
+    landed.await.unwrap();
+    pass_place(&memory);
+    let asked = json!({"request":{"body":{"id":SECOND,"repo":"demo","issue":12,"unit":"demo",
+        "head":"a".repeat(40),"purpose":"ready","platform":"linux","arch":"x86_64","life":6}}});
+    let mut row = site.worker.initial(h, SECOND, asked);
+    site.worker.stamp(h, &mut row).await.unwrap();
+    site.worker.submit(site.h.clone(), row).await.unwrap();
+    site.worker.slots.asked().await;
+    assert!(script.tree.lock().unwrap().removed.is_empty());
+
+    let (removes, remove) = hold(&script.remove);
+    let (makes, make) = hold(&script.make);
+    list.send(()).unwrap();
+    removes.await.unwrap();
+    assert!(site.worker.slots.awaits_look());
+    let row = get(h, SECOND).await.unwrap().value;
+    assert_eq!(row["status"], "queued", "{row}");
+    remove.send(()).unwrap();
+    makes.await.unwrap();
+    let removed = script.tree.lock().unwrap().removed.clone();
+    assert_eq!(removed, [format!("{LINUX}=demo=12")]);
+    let row = get(h, SECOND).await.unwrap().value;
+    assert!(pending(&row) && row["gone"].is_null(), "{row}");
+    make.send(()).unwrap();
+    ownership.abort();
+}
+
+/// The list for the checkouts came, and the one that would clear the former command did not.
+#[tokio::test(start_paused = true)]
+async fn a_host_refuses_once_its_builds_start_and_no_list_has_cleared_a_former_command() {
+    let (memory, _) = fleet();
+    let site = Site::scripted(&memory, LINUX).await;
+    let script = site.worker.lane.cfg.script.clone().unwrap();
+    script
+        .kept
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let (lists, list) = hold(&script.list);
+    let ownership = site.worker.start(site.h.clone()).await.unwrap();
+    lists.await.unwrap();
+    let later = script.clone();
+    *script.list.lock().unwrap() = Some(Box::new(move || {
+        later.tree.lock().unwrap().list = None;
+    }));
+    assert!(!site.worker.lane.refuses());
+    list.send(()).unwrap();
+    site.worker.slots.first_look().await;
+    assert!(script.tree.lock().unwrap().list.is_none());
+    assert!(site.worker.lane.refuses());
     ownership.abort();
 }
 

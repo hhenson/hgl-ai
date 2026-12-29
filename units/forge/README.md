@@ -130,7 +130,7 @@ health check `comparison` shows them.
 
 `writer_id` is the numeric ID of the dedicated forge writer. Its token needs to
 read its own identity, repository data and Git objects, create pull
-requests and set labels. The adaptor makes no Git pushes.
+requests, edit their descriptions and set labels. The adaptor makes no Git pushes.
 
 **Scopes.** A changed path must be allowed by a scope whose label the issue has.
 With several labels, the paths of each are allowed; the lander still refuses a
@@ -161,6 +161,16 @@ since: the settings, or its worker was cleared.
 takes the branch of the task's saved claim. The main branch and a branch that
 another task has claimed are refused.
 
+**Closing lines.** In a Ready, use `Closes #N` or `Also settles #N, #M`
+to name other issues settled in the same repository. The adaptor writes them
+on one `Also settles` line below the generated task line. Use `Part of #TASK`
+or `Refs #TASK` to replace the task's closing line with `Part of #TASK`.
+A Ready without directives leaves the description alone. The worker receives a
+refusal for unknown issues and references to another repository.
+A new pull request is created with these lines. On an existing one the adaptor edits
+the description. Forgejo has no conditional edit, so a change that somebody makes
+between the read just before that write and the write itself is lost.
+
 **A refusal** says its cause and what to do, in the log and in the health check
 `ready`, which shows the newest ones, one for each task. A task's refusal goes once a
 Ready of it is taken, and at a restart. A Ready for a repository with no row is
@@ -170,7 +180,7 @@ as one that cannot be read.
 
 Each refused Ready is published as `evt.forge.refused.v1` before it is settled, from
 the direct path and from the queue. `to` is `worker` for the causes `outside` and
-`moved` and for an empty `comparison`, and `operator` for the rest. The refusal is
+`moved` for an empty `comparison` and for closing-line refusals, and `operator` for the rest. The refusal is
 saved first, in `doc.forge.refused.<id>`: the Ready stays refused after a stop, also
 if what was wrong is right by then, and has one event. So the way on is a new Ready.
 If the hub does not take the event, the Ready is tried again. These are in the log
@@ -500,8 +510,11 @@ On `evt.lander.landed` the adaptor writes one comment on the pull request, with 
 landed commit and the head, and closes it. It closes the task's issue only if the
 pull request says that it closes it: the last thing that the forge recorded on the
 issue about this pull request is a closing reference. The pull request that the
-adaptor makes says `Closes #N`. To keep the issue open, edit that before the landing.
-No other issue is closed.
+adaptor makes says `Closes #N` by default.
+The adaptor also closes the open issues validated by an accepted Ready for the
+landed head. It comments on each with the pull request and merge, and records
+each result so retries can resume. The issue timeline confirms a close when its
+reply was lost. Already closed issues are left alone.
 
 An edit of the title or the text needs no new Ready: `pull-request-edited` then
 states `base_changed` as false, and the comparison stands. After a change of the base
@@ -518,6 +531,14 @@ the task waits for a new Ready.
   A repeat finds the comment by its marker and the author, and closes only what is
   open. Once all is done nothing is closed again, so what a person opens later stays
   open.
+- The forge's record of a close names the writer alone. So each operation that closes an
+  issue, a landing or a `close_issue`, first claims it in `doc.forge.closes.*`, with its
+  place in the issue's timeline. After a stop that shows whose close it was: a landing
+  does not close again what it closed and a person opened since. They take turns at an
+  issue. A close with no answer can still arrive for `settle_s` of `[forge.write]` after
+  its request ended, unless the answer proves that nothing was written. Until then no
+  operation closes the issue, nor sends its own close again, and it goes by a look at the
+  issue that began later. If the end was not saved, the time counts from the next turn.
 - At the start, before the scan of the open items, it reads the landings that EVT got
   since the last one that it saved or the last start, whichever is later
   (`doc.forge.landings` has the place), and closes them. Else the

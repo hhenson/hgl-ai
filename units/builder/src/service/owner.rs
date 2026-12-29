@@ -582,13 +582,21 @@ impl Worker {
     }
 
     /// [`Worker::free_left`], and whether to do it again. No build starts before one of these
-    /// has succeeded: until then a checkout can still be a former build's.
+    /// has succeeded and the landings that were saved until then are looked at: a checkout can
+    /// still be a former build's, and a place can be one that a former end removes.
     async fn look_at_checkouts(&self, h: &dyn Hub) -> bool {
-        let again = self.looked("checkouts", self.free_left(h).await);
-        if !again {
+        if self.looked("checkouts", self.free_left(h).await) {
+            return true;
+        }
+        if self.slots.awaits_look() {
+            self.slots.listed();
+            if self.looked("landings", self.resume_landings(h).await) {
+                return true;
+            }
+            self.lane.first_look_over();
             self.slots.looked();
         }
-        again
+        false
     }
 
     pub(super) async fn kept_pause(&self, h: &dyn Hub) {
@@ -693,6 +701,7 @@ impl Worker {
         // taken meanwhile (hgl-ai#6569). The builds wait until the checkouts that ended ones
         // left are freed (hgl-ai#5257).
         self.slots.await_look();
+        self.lane.await_first_look();
         self.settle_runs(h.clone()).await?;
         self.signs.lock().await.owner = epoch;
         self.shows.send_replace(Some(epoch));
@@ -713,7 +722,6 @@ impl Worker {
                     queue: false,
                     checkouts: worker.look_at_checkouts(h.as_ref()).await,
                 };
-                worker.look_at_landings(h.as_ref()).await;
                 loop {
                     tokio::select! {
                         change = late.next() => { change.context("lost queue watch")??; look = Look::ALL; }

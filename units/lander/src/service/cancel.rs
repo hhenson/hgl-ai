@@ -14,15 +14,6 @@ fn pending(r: &Value) -> bool {
     matches!(r["status"].as_str(), Some("queued" | "running"))
 }
 
-fn automatic_release(r: &Value) -> bool {
-    r["kind"] == "release"
-        && r["replaces"].is_null()
-        && r["asked"]["event"]["kind"] == "evt.builder.built"
-        && r["asked"]["event"]["build"] == r["build"]
-        && r["asked"]["request"].is_null()
-        && (r["retry_of"].is_null() || r["automatic_retry"] == true)
-}
-
 // A manual fresh or again keeps the original request but has a new ID.
 // Never follow reuse back to a producer, which may serve other gates.
 fn automatic(b: &Value) -> bool {
@@ -149,7 +140,7 @@ impl Work {
             .await?;
         for doc in runs.values() {
             let r = &doc.value;
-            if r["repo"] == repo && r["purpose"] == "gate" && automatic_release(r) {
+            if r["repo"] == repo && r["purpose"] == "gate" && plan::automatic_release(r) {
                 if pending(r) {
                     return Ok(true);
                 }
@@ -289,7 +280,7 @@ impl Work {
             if r["repo"] != repo
                 || r["head"] != *tip
                 || r["purpose"] != "gate"
-                || !automatic_release(r)
+                || !plan::automatic_release(r)
             {
                 continue;
             }

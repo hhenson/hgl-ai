@@ -317,7 +317,10 @@ fn the_program_ends_beside_a_cleanup_of_a_lost_build_that_never_returns() {
 async fn the_lock_stays_while_a_landing_removes_a_checkout_also_after_a_second_stop() {
     let site = Site::new(LINT).await;
     let h = site.h.as_ref();
-    let landed = json!({"repo":"hgl-ai","issue":12,"builds":[],"ended":true});
+    had_place(h, "host-a", "hgl-ai", 12).await;
+    let mut landed = ended_with(h, 9, json!([])).await;
+    landed["repo"] = "hgl-ai".into();
+    landed["issue"] = 12.into();
     let landing = "doc.builder.landing.hgl-ai.12";
     h.doc_create(landing, landed).await.unwrap();
     let (begun, begins) = oneshot::channel();

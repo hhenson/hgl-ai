@@ -123,7 +123,7 @@ async fn a_dispute_answered_with_findings_goes_back_once_and_then_waits_for_a_ne
 }
 
 #[tokio::test]
-async fn a_ready_after_a_failed_gate_or_a_conflict_asks_nothing() {
+async fn a_ready_after_a_conflict_or_beside_findings_asks_nothing() {
     for (kind, failure) in [("BLOCKED", "checks_failed"), ("CONFLICT", "blocked")] {
         // The fault alone, and beside findings that were sent back before it.
         for findings in [false, true] {
@@ -141,7 +141,11 @@ async fn a_ready_after_a_failed_gate_or_a_conflict_asks_nothing() {
             play(&ctx, &failed).await;
             assert_eq!(all(&p, "note.sendback").len(), 1);
             play(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
-            assert_eq!((asks(&p).len(), waits(&p)), (1, 1), "{kind} {findings}");
+            // It can say of a failed gate alone that the fault was elsewhere (#6624).
+            // Its review was still open, so that is asked for again.
+            let goes_on = kind == "BLOCKED" && !findings;
+            let expected = if goes_on { (2, 0) } else { (1, 1) };
+            assert_eq!((asks(&p).len(), waits(&p)), expected, "{kind} {findings}");
             assert_eq!(all(&p, "note.sendback").len(), 1);
         }
     }

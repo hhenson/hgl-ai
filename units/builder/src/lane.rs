@@ -130,9 +130,40 @@ impl Drop for Lane {
         }
     }
 }
+
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(crate) struct NotOnForge(String);
+
+/// What became of an opening that was to be removed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Removal {
+    /// No place stands any more.
+    Gone,
+    /// Another opening has the place, so nothing is left of this one.
+    Other,
+    /// Tree was not asked: the opening may be another one of the same name.
+    Void,
+}
+
+/// `HOST=REPO=ISSUE` of a place, which can be a copy for a purpose.
+fn task_of(place: &str) -> String {
+    let parts: Vec<_> = place.splitn(4, '=').take(3).collect();
+    parts.join("=")
+}
+
+struct Fence<'a> {
+    lane: &'a Lane,
+    task: String,
+}
+
+impl Drop for Fence<'_> {
+    fn drop(&mut self) {
+        let mut fenced = self.lane.fenced.lock().unwrap();
+        fenced.remove(&self.task);
+        self.lane.unfenced.notify_all();
+    }
+}
 
 struct ListedCheckout {
     key: String,
@@ -150,6 +181,12 @@ pub struct Lane {
     /// The builds that asked tree for a checkout and have not given it back. tree can
     /// give one that the build then has no workspace for.
     taking: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// What tree named in its answer to the last make or copy for a build, until its record
+    /// has it.
+    openings: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    /// The tasks for whose places tree works here now. See [`Lane::fence`].
+    fenced: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    unfenced: std::sync::Condvar,
     /// See [`Lane::free_at`].
     releases: releases::Releases,
     gates: gates::Gates,
@@ -163,7 +200,10 @@ pub struct Lane {
     /// At the last look a former command kept this host from making a new checkout.
     refuses: tokio::sync::watch::Sender<bool>,
     /// Held during a look, so that an older one does not have the last word.
-    looking: std::sync::Mutex<bool>,
+    looking: std::sync::Mutex<()>,
+    /// Set until the first look of a start is over: whether tree has given no list yet for a
+    /// look at this. See [`Lane::await_first_look`].
+    unproven: std::sync::Mutex<Option<bool>>,
     pub(crate) artifact_limit: crate::exec::ArtifactLimit,
 }
 
@@ -456,6 +496,9 @@ impl Lane {
         let mut lane = Self {
             workspaces: Default::default(),
             taking: Default::default(),
+            openings: Default::default(),
+            fenced: Default::default(),
+            unfenced: Default::default(),
             releases: Default::default(),
             gates: Default::default(),
             returned: Default::default(),
@@ -469,6 +512,7 @@ impl Lane {
             admission,
             refuses: Default::default(),
             looking: Default::default(),
+            unproven: Default::default(),
             artifact_limit: crate::exec::ArtifactLimit::of(artifacts),
         };
         lane.check_site().await?;
@@ -574,17 +618,56 @@ impl Lane {
     fn listed(&self) -> Result<Value> {
         self.tree("list", &[NO_SIZE], None)
     }
-    // At task end another service can have removed the place already.
-    pub(crate) fn remove_ended_place(&self, place: &str) -> Result<()> {
+    /// Keep every other make, copy and removal of this process off the task of `place` until
+    /// this goes. Those of other tasks go on.
+    fn fence(&self, place: &str) -> Fence<'_> {
+        let task = task_of(place);
+        let mut fenced = self.fenced.lock().unwrap();
+        while !fenced.insert(task.clone()) {
+            fenced = self.unfenced.wait(fenced).unwrap();
+        }
+        Fence { lane: self, task }
+    }
+
+    /// Whether [`Self::fence`] would wait.
+    #[cfg(test)]
+    pub(crate) fn is_fenced(&self, place: &str) -> bool {
+        self.fenced.lock().unwrap().contains(&task_of(place))
+    }
+
+    /// Remove `place` in the opening `opening`, at the end known by `id`. Tree judges both
+    /// under its lock, so this can run again at any time. `holds` tells whether the opening
+    /// still means what it did: it is asked after every wait, and no build here is given the
+    /// place between its answer and tree's.
+    pub(crate) fn remove_opening(
+        &self,
+        place: &str,
+        opening: &str,
+        id: &str,
+        holds: impl FnOnce() -> Result<bool>,
+    ) -> Result<Removal> {
         self.settle_place(place)?;
-        let (exit, result) = self.tree_command("remove", &[place], None)?;
-        if exit == Some(1) && result["code"] == "not-on-forge" {
-            return Err(NotOnForge(field(&result, "error")?.into()).into());
+        let _fence = self.fence(place);
+        if !holds()? {
+            return Ok(Removal::Void);
         }
-        if exit != Some(0) && !(exit == Some(1) && result["code"] == "gone") {
-            bail!("{}", field(&result, "error")?);
+        let args = [place, "--opening", opening, "--id", id];
+        let (exit, result) = self.tree_command("remove", &args, None)?;
+        let code = result["code"].as_str().filter(|_| exit == Some(1));
+        match (exit, code) {
+            // Another service can have removed it already.
+            (Some(0), _) | (_, Some("gone")) => Ok(Removal::Gone),
+            (_, Some("other-opening")) => {
+                tracing::info!(%place, %opening, "another opening has the place");
+                Ok(Removal::Other)
+            }
+            (_, Some("not-on-forge")) => Err(NotOnForge(field(&result, "error")?.into()).into()),
+            _ => bail!("{}", field(&result, "error")?),
         }
-        Ok(())
+    }
+    /// The opening of its task's place that the build `id` was given here, once.
+    pub(crate) fn opening_of(&self, id: &str) -> Option<String> {
+        self.openings.lock().unwrap().remove(id)
     }
     pub(crate) fn git(&self, src: &str, args: &[&str]) -> Result<String> {
         let out = self
@@ -810,6 +893,7 @@ impl Lane {
 
     fn change_tree(&self, cmd: &str, key: &str, request: Value) -> Result<Value> {
         self.before_change(key, None)?;
+        let _fence = self.fence(key);
         self.tree(cmd, &[], Some(request))
     }
 
@@ -857,21 +941,46 @@ impl Lane {
     }
 
     /// Look whether a former command keeps this host from making a new checkout. A remote
-    /// executor ends its commands itself. Before tree's first list nothing shows that one
-    /// does: the builds wait for that list anyway.
+    /// executor ends its commands itself. Where tree gives no list, nothing shows that none does.
     pub(crate) fn look_new(&self) {
-        let mut listed_before = self.looking.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = self.looking.lock().unwrap_or_else(|e| e.into_inner());
+        let mut listed = true;
         let mut keeps = || match self.checkouts() {
-            Ok(listed) => {
-                *listed_before = true;
-                let dirs = listed.into_iter().filter_map(|row| row.dir.ok());
+            Ok(rows) => {
+                let dirs = rows.into_iter().filter_map(|row| row.dir.ok());
                 self.settle_new(dirs.collect()).is_err()
             }
-            Err(_) => *listed_before,
+            Err(_) => {
+                listed = false;
+                true
+            }
         };
-        let refuses = self.ssh.is_none() && self.exec.unsettled() && keeps();
+        let mut refuses = self.ssh.is_none() && self.exec.unsettled() && keeps();
+        let mut unproven = self.unproven.lock().unwrap();
+        if let Some(unproven) = &mut *unproven {
+            *unproven = !listed;
+            refuses &= listed;
+        }
+        self.set_refuses(refuses);
+    }
+
+    fn set_refuses(&self, refuses: bool) {
         self.refuses
             .send_if_modified(|was| std::mem::replace(was, refuses) != refuses);
+    }
+
+    /// Until [`Self::first_look_over`] a list that is not there yet refuses no checkout: the
+    /// builds of this host wait for it anyway.
+    pub(crate) fn await_first_look(&self) {
+        *self.unproven.lock().unwrap() = Some(true);
+    }
+
+    /// Builds start from now on. A former command that no look has cleared refuses them.
+    pub(crate) fn first_look_over(&self) {
+        let mut unproven = self.unproven.lock().unwrap();
+        if unproven.take() == Some(true) && self.ssh.is_none() && self.exec.unsettled() {
+            self.set_refuses(true);
+        }
     }
 
     /// Whether it did at the last look, and may still.
@@ -1039,6 +1148,10 @@ impl Lane {
             }
         };
         ensure!(result["key"] == expected, "tree gave another checkout");
+        if let Some(opening) = result["opening"].as_str().filter(|_| !main) {
+            let mut openings = self.openings.lock().unwrap();
+            openings.insert(id.into(), opening.into());
+        }
         let dir = self.checkout_dir(&result)?;
         // tree has named the place of a new checkout only now.
         self.settle(&dir)?;

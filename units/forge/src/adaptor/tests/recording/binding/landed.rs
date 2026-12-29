@@ -1316,3 +1316,290 @@ async fn a_landing_that_comes_again_does_not_wait_for_a_slow_close() {
     assert_eq!(rig.written(), [COMMENT, PULL, ISSUE]);
     assert_eq!(rig.trouble(), QUIET);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_settles_extra_issues_once_and_keeps_its_own_task_open() {
+    for lose_at in [2, 3] {
+        let mut rig = Rig::bound().await;
+        ready_extras(&rig, "Part of #12\nAlso settles #41, #43").await;
+        rig.forge(|f| {
+            let mut closed = issue(43);
+            closed["state"] = json!("closed");
+            f.extra_issues.insert(43, closed);
+            f.plain = lose_at;
+            f.write_answers = vec![None];
+        });
+        assert_eq!(rig.hear(event(Some(12))).await, Handled::Done);
+        if lose_at == 3 {
+            rig.forge(|f| f.extra_issues.get_mut(&41).unwrap()["state"] = json!("open"));
+        }
+        rig.restart().await;
+        assert_eq!(
+            rig.written(),
+            [COMMENT, PULL, "POST issues/41/comments", "PATCH issues/41"]
+        );
+        assert_eq!(rig.states(), ["closed", "open"]);
+        rig.forge(|f| {
+            assert_eq!(
+                f.extra_issues[&41]["state"],
+                if lose_at == 3 { "open" } else { "closed" }
+            );
+            let comments = f.extra_comments[&41].as_array().unwrap();
+            assert_eq!(comments.len(), 1);
+            let text = comments[0]["body"].as_str().unwrap();
+            assert!(text.contains("pull request #40"));
+            assert!(text.contains(MERGE));
+            f.extra_issues.get_mut(&41).unwrap()["state"] = json!("open");
+        });
+        assert_eq!(rig.hear(event(Some(12))).await, Handled::Done);
+        rig.restart().await;
+        assert_eq!(rig.written().len(), 4);
+        rig.forge(|f| assert_eq!(f.extra_issues[&41]["state"], "open"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_resumes_remaining_issues_after_one_was_reopened() {
+    let mut rig = Rig::bound().await;
+    ready_extras(&rig, "Also settles #41, #43").await;
+    rig.forge(|f| {
+        f.plain = 4;
+        f.write_answers = vec![Some(403)];
+    });
+    rig.hear(event(Some(12))).await;
+    rig.forge(|f| {
+        assert_eq!(f.extra_issues[&41]["state"], "closed");
+        f.extra_issues.get_mut(&41).unwrap()["state"] = json!("open");
+        assert_eq!(f.issue["state"], "closed");
+        f.issue["state"] = json!("open");
+    });
+    rig.restart().await;
+    rig.forge(|f| {
+        assert_eq!(f.extra_issues[&41]["state"], "open");
+        assert_eq!(f.extra_issues[&43]["state"], "closed");
+    });
+    assert_eq!(rig.states(), ["closed", "open"]);
+    assert_eq!(
+        rig.written().iter().filter(|write| *write == ISSUE).count(),
+        1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn landing_uses_the_accepted_ready_after_description_edits_and_branch_moves() {
+    for head in [HEAD, NEXT] {
+        let rig = Rig::bound().await;
+        ready_extras(&rig, "Also settles #41").await;
+        rig.pull(|pull| {
+            let marker = pull["body"].as_str().unwrap().lines().last().unwrap();
+            pull["body"] = json!(format!(
+                "Closes #12\nAlso settles #43, other/repo#44\n\n{marker}"
+            ));
+            pull["head"]["sha"] = json!(head);
+        });
+        rig.hear(event(Some(12))).await;
+        rig.forge(|f| {
+            assert_eq!(f.extra_issues[&41]["state"], "closed");
+            assert!(!f.extra_issues.contains_key(&43));
+        });
+        assert_eq!(rig.states(), ["closed", "closed"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_issue_that_disappears_after_ready_does_not_hold_other_closures() {
+    let rig = Rig::bound().await;
+    ready_extras(&rig, "Also settles #41, #43").await;
+    rig.forge(|f| {
+        f.extra_issues
+            .insert(41, json!({"number":41,"pull_request":{}}));
+    });
+    rig.hear(event(Some(12))).await;
+    rig.forge(|f| assert_eq!(f.extra_issues[&43]["state"], "closed"));
+    assert_eq!(rig.states(), ["closed", "closed"]);
+}
+
+async fn ready_extras(rig: &Rig, text: &str) {
+    let mut ready = ready_note(&rig.ingress);
+    ready.env.id = "extra-settlement".into();
+    ready.body["text"] = json!(text);
+    assert_eq!(apply(&rig.ingress, &ready).await, Handled::Done);
+    rig.forge(|f| f.written.clear());
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_landing_close_does_not_confirm_a_failed_settlement() {
+    let mut rig = Rig::bound().await;
+    ready_extras(&rig, "Also settles #41").await;
+    rig.forge(|f| {
+        f.plain = 3;
+        f.write_answers = vec![Some(502)];
+    });
+    rig.hear(event(Some(12))).await;
+    // Another landing has #41 as its own task: it closes it and leaves no comment there.
+    let hub = rig.ingress.hub.as_ref();
+    let repo = rig.ingress.repos.values().next().unwrap();
+    let writer = rig.forge(|f| f.actor);
+    let closes = &rig.ingress.landings.closes;
+    let another = async || {
+        let turn = closes.turn(hub, repo, 41, 120).await;
+        let claimed = turn.claim(writer, "another", None).await;
+        turn.ended("another", true).await;
+        claimed
+    };
+    // The gateway's answer proves nothing: the close can still arrive.
+    assert!(another().await.unwrap_err().contains("can still arrive"));
+    rig.clock.advance(chrono::Duration::seconds(120));
+    assert_eq!(another().await, Ok(true));
+    rig.forge(|f| {
+        let rows = f
+            .extra_timeline
+            .get_mut(&41)
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        let id = 100 + rows.len();
+        rows.push(json!({"id":id,"type":"close","user":{"id":writer}}));
+    });
+    // Somebody opened it again, so the other has its close and this one is still to come.
+    assert_eq!(another().await, Ok(false));
+    rig.restart().await;
+    rig.forge(|f| {
+        assert_eq!(f.extra_issues[&41]["state"], "closed");
+        assert_eq!(f.extra_comments[&41].as_array().unwrap().len(), 1);
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_task_that_was_reopened_before_its_close_was_saved_stays_open() {
+    let landed = format!(
+        "doc.forge.landed.{}",
+        crate::fact::digest(&("demo", 40, MERGE))
+    );
+    let task = format!("doc.forge.landing-task.{}", crate::fact::digest(&landed));
+    // With other issues to settle its result has a record of its own.
+    for (text, record, writes) in [("Ready.", landed, 1), ("Also settles #41", task, 0)] {
+        let mut rig = Rig::bound().await;
+        ready_extras(&rig, text).await;
+        rig.bus.cut(&record, writes);
+        rig.hear(event(Some(12))).await;
+        assert!(rig.trouble().contains("the hub could not"), "{text}");
+        assert_eq!(rig.states(), ["closed", "closed"], "{text}");
+        rig.forge(|f| f.issue["state"] = json!("open"));
+        rig.restart().await;
+        assert_eq!(rig.trouble(), QUIET, "{text}");
+        assert_eq!(rig.states(), ["closed", "open"], "{text}");
+        let written = rig.written();
+        assert_eq!(written.iter().filter(|w| *w == ISSUE).count(), 1, "{text}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_close_belongs_to_the_last_claim_before_it() {
+    let rig = Rig::bound().await;
+    let hub = rig.ingress.hub.as_ref();
+    let repo = rig.ingress.repos.values().next().unwrap();
+    let writer = rig.forge(|f| f.actor);
+    let closes = &rig.ingress.landings.closes;
+    let row = |id: u64, kind: &str, user: u64, at: &str| json!({"id":id,"type":kind,"user":{"id":user},"created_at":at});
+    let show = |rows: Value| rig.forge(|f| f.extra_timeline.insert(41, rows));
+    let closed = async |by: &str, seen| {
+        let turn = closes.turn(hub, repo, 41, 120).await;
+        let claimed = turn.claim(writer, by, seen).await.unwrap();
+        turn.ended(by, true).await;
+        !claimed
+    };
+    let early = row(1, "close", writer, "2026-01-01T00:00:00Z");
+    show(json!([early]));
+    assert!(!closed("first", None).await, "a close from before");
+    let other = row(2, "close", writer + 1, "2026-01-02T00:00:00Z");
+    show(json!([early, other]));
+    assert!(!closed("first", None).await, "a close by a person");
+    // The second read only the recent records, and there was none.
+    let since = "2026-01-04T00:00:00Z".parse().unwrap();
+    assert!(!closed("second", Some((0, since))).await);
+    let late = row(4, "close", writer, "2026-01-05T00:00:00Z");
+    show(json!([early, other, late]));
+    assert!(closed("second", None).await);
+    let own = row(3, "close", writer, "2026-01-03T00:00:00Z");
+    show(json!([early, other, own, late]));
+    assert!(closed("first", None).await);
+    show(json!([early, other, late]));
+    assert!(!closed("first", None).await, "the close of the second");
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_other_claims_an_issue_while_a_close_can_still_arrive() {
+    let rig = Rig::bound().await;
+    let hub = rig.ingress.hub.as_ref();
+    let repo = rig.ingress.repos.values().next().unwrap();
+    let writer = rig.forge(|f| f.actor);
+    let closes = &rig.ingress.landings.closes;
+    let wait = |s| rig.clock.advance(chrono::Duration::seconds(s));
+    let turn = async || closes.turn(hub, repo, 41, 120).await;
+    let claim = async |by: &str| turn().await.claim(writer, by, None).await;
+    let refused =
+        |claimed: std::result::Result<bool, String>| claimed.unwrap_err().contains("still arrive");
+
+    // The time counts from the end of the request, however late it was sent.
+    let first = turn().await;
+    assert_eq!(first.claim(writer, "a", None).await, Ok(true));
+    wait(500);
+    first.ended("a", false).await;
+    drop(first);
+    wait(119);
+    assert!(refused(claim("b").await));
+    // One that looked at the issue before the time was over looks again.
+    let early = turn().await;
+    wait(1);
+    assert!(refused(early.claim(writer, "b", None).await));
+    drop(early);
+    assert_eq!(claim("b").await, Ok(true));
+
+    // The end of that one was not saved: the time counts from when the next finds it so.
+    wait(500);
+    assert!(refused(claim("c").await));
+    wait(119);
+    assert!(refused(claim("c").await));
+    wait(1);
+    let third = turn().await;
+    assert_eq!(third.claim(writer, "c", None).await, Ok(true));
+    third.ended("c", false).await;
+    drop(third);
+    // It does not send a second one either, but it knows its close once that shows.
+    wait(119);
+    assert!(refused(claim("c").await));
+    rig.forge(|f| {
+        let close = json!({"id":900,"type":"close","user":{"id":writer}});
+        f.extra_timeline.insert(41, json!([close]));
+    });
+    assert_eq!(claim("c").await, Ok(false));
+    wait(1);
+    let fourth = turn().await;
+    assert_eq!(fourth.claim(writer, "d", None).await, Ok(true));
+    // With an answer to all that it sent nobody waits.
+    fourth.ended("d", true).await;
+    drop(fourth);
+    assert_eq!(claim("e").await, Ok(true));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_close_that_can_still_arrive_is_not_sent_again() {
+    // A gateway's error and an acceptance prove nothing, the forge's refusal does.
+    for (status, waits) in [(502, 4), (202, 4), (403, 1)] {
+        let rig = Rig::bound().await;
+        rig.forge(|f| {
+            f.plain = 2;
+            f.write_answers = vec![Some(status)];
+        });
+        rig.hear(event(Some(12))).await;
+        for _ in 0..waits {
+            assert_eq!(rig.written(), [COMMENT, PULL, ISSUE], "{status}");
+            assert_eq!(rig.states(), ["closed", "open"], "{status}");
+            rig.later().await;
+        }
+        assert_eq!(rig.written(), [COMMENT, PULL, ISSUE, ISSUE], "{status}");
+        assert_eq!(rig.states(), ["closed", "closed"], "{status}");
+        assert_eq!(rig.trouble(), QUIET, "{status}");
+    }
+}

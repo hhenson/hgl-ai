@@ -115,13 +115,22 @@ impl History {
     }
 }
 
-/// The task that the adaptor wrote in the body of a PR it made.
+/// The task that the adaptor named when it opened the PR.
 fn task_of(pull: &Value) -> Option<u64> {
-    let (task, _) = pull["body"].as_str()?.split_once("\n\n<!-- forge-task-")?;
-    let number = task
-        .strip_prefix("Closes #")
-        .or_else(|| task.strip_prefix("Refs #"))?;
-    number.parse().ok()
+    let body = pull["body"].as_str()?;
+    let (header, _) = body.split_once("\n\n")?;
+    if !body
+        .lines()
+        .any(|line| line.starts_with("<!-- forge-task-") && line.ends_with(" -->"))
+    {
+        return None;
+    }
+    let task = header.lines().next()?;
+    task.strip_prefix("Closes #")
+        .or_else(|| task.strip_prefix("Refs #"))
+        .or_else(|| task.strip_prefix("Part of #"))?
+        .parse()
+        .ok()
 }
 
 /// The head in the timeline row that Forgejo writes with the PR itself. A
@@ -1002,5 +1011,17 @@ mod tests {
             current_position(&repo, 7, &pull, &seen, true, Some(83)).await,
             Ok((None, 0))
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn generated_body_names_the_task_even_if_the_title_was_edited() {
+    for header in ["Closes #12", "Refs #12", "Part of #12\nAlso settles #41"] {
+        let pull = serde_json::json!({
+            "title": "Task #41",
+            "body": format!("{header}\n\n<!-- forge-task-x -->"),
+        });
+        assert_eq!(task_of(&pull), Some(12));
     }
 }

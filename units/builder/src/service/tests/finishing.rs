@@ -103,7 +103,7 @@ async fn an_end_waits_until_another_process_has_let_the_build_go() {
         let mut r = record(FIRST, "running");
         r["landing"] = 12.into();
         h.doc_create(&key(FIRST), r).await.unwrap();
-        let landed = json!({"ended":true,"builds":[FIRST]});
+        let landed = ended_with(h.as_ref(), 9, json!([FIRST])).await;
         let landed = worker.record_landing(h.as_ref(), "demo", 12, landed);
         landed.await.unwrap();
         let beside = begin(&worker, &h).await;
@@ -141,8 +141,11 @@ async fn a_landing_whose_task_another_process_still_builds_does_not_hold_up_the_
     assert!(old.take(FIRST).unwrap());
     let mut r = record(FIRST, "running");
     r["issue"] = 12.into();
+    let r = placed(site.h.as_ref(), r).await;
     site.h.doc_create(&key(FIRST), r).await.unwrap();
-    let landed = json!({"repo":"demo","issue":12,"builds":[],"ended":true});
+    let mut landed = ended_with(site.h.as_ref(), 9, json!([])).await;
+    landed["repo"] = "demo".into();
+    landed["issue"] = 12.into();
     site.h.doc_create(Looks::LANDING, landed).await.unwrap();
     let ownership = site.worker.start(site.h.clone()).await.unwrap();
     assert!(site.worker.held_beside(FIRST));
@@ -170,7 +173,9 @@ async fn a_second_stop_ends_a_landing_that_waits_for_another_process() {
         let mut r = record(FIRST, "running");
         r["issue"] = 12.into();
         site.h.doc_create(&key(FIRST), r).await.unwrap();
-        let landed = json!({"repo":"demo","issue":12,"builds":[],"ended":true});
+        let mut landed = ended_with(site.h.as_ref(), 9, json!([])).await;
+        landed["repo"] = "demo".into();
+        landed["issue"] = 12.into();
         site.h.doc_create(Looks::LANDING, landed).await.unwrap();
         let asks = Arc::new(tokio::sync::Notify::new());
         let (asked, wish) = (asks.clone(), handover::end_doc(FIRST));

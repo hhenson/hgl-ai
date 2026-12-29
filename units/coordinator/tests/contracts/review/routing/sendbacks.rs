@@ -511,7 +511,7 @@ async fn a_later_ready_at_a_sent_back_head_records_its_wait_once() {
         let answering = p.answer_requests(&unit).await;
         play(&ctx, &m).await;
         play(&ctx, &receipt(&asks(&p)[0], 10, NEON, "clean")).await;
-        play(&ctx, &refused(11, "BLOCKED", "checks_failed")).await;
+        play(&ctx, &refused(11, "CONFLICT", "blocked")).await;
         let waits = |p: &Player| {
             let mut said = decisions(p, "park");
             said.retain(|m| m.body["reason"].to_string().contains("sent back by"));
@@ -566,7 +566,7 @@ pub(super) async fn pin_update(n: u64) -> (Player, UnitToml, Ctx, Message) {
 }
 
 /// A pin update at HEAD, ready, with room for `n` tasks in hand.
-async fn pin_ready(n: u64) -> (Player, UnitToml, Ctx, Message) {
+pub(super) async fn pin_ready(n: u64) -> (Player, UnitToml, Ctx, Message) {
     let (p, unit, ctx, _) = setup_candidate(19, true, false, Some(MAIN), None).await;
     pin_worker(&p, &ctx, n).await;
     (p, unit, ctx, pin_updater_ready(9, HEAD, Some(40)))

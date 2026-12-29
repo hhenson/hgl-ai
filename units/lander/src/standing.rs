@@ -60,10 +60,6 @@ impl Unmet {
         }
     }
 
-    pub(crate) fn missing_id(&self) -> Option<&str> {
-        self.lacked.as_deref()
-    }
-
     pub(crate) fn gate_failed(&self) -> bool {
         self.end.is_some_and(|end| end.failure == "build_failed")
     }
@@ -214,7 +210,7 @@ pub(crate) fn way_past(why: &str, then: &str, command: &str) -> String {
 }
 
 /// v2's status_line: printable ASCII, at most 512.
-fn line(text: &str) -> String {
+pub(crate) fn line(text: &str) -> String {
     redact(text)
         .chars()
         .map(|c| if c.is_ascii_graphic() { c } else { ' ' })

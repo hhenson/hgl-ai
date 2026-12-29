@@ -819,6 +819,11 @@ async fn an_accepted_ready_that_is_stopped_ends_with_a_record() {
         let mut ask = either();
         ask.body["issue"] = 72.into();
         ask.env.about.as_mut().unwrap().issue = Some(72);
+        if how == "closed" {
+            // Its second life, as only an end after another one counts without a landing.
+            ended_once((&memory, a.h.as_ref()), ("demo", 72)).await;
+            ask.body["life"] = 2.into();
+        }
         accept(&a, &ask).await.unwrap();
         // The pair is gone since.
         offer(&memory, LINUX, json!([]), 0).await;
@@ -834,7 +839,8 @@ async fn an_accepted_ready_that_is_stopped_ends_with_a_record() {
                     .unwrap();
             }
             "closed" => {
-                let closed = ready_rebuild::decision("closed", 50);
+                let at = (&memory, a.h.as_ref());
+                let closed = decided(at, "closed", ("demo", 72), 50).await;
                 a.worker.handle(a.h.clone(), &closed).await.unwrap();
             }
             _ => {
@@ -934,6 +940,9 @@ async fn an_operators_retry_of_a_stopped_ready_is_placed() {
     let mut ask = either();
     ask.body["issue"] = 72.into();
     ask.env.about.as_mut().unwrap().issue = Some(72);
+    // Its second life, as only an end after another one counts without a landing.
+    ended_once((&memory, a.h.as_ref()), ("demo", 72)).await;
+    ask.body["life"] = 2.into();
     unrun(&a, FIRST, &ask).await;
     let why = mark(&memory, FIRST).await["reason"].clone();
     let refused = accept(&a, &retry(FIRST, "coordinator")).await.unwrap_err();
@@ -951,11 +960,38 @@ async fn an_operators_retry_of_a_stopped_ready_is_placed() {
             .is_none()
     );
     // The end of its task still counts.
-    a.worker
-        .handle(a.h.clone(), &ready_rebuild::decision("closed", 50))
-        .await
-        .unwrap();
+    let closed = decided((&memory, a.h.as_ref()), "closed", ("demo", 72), 50).await;
+    a.worker.handle(a.h.clone(), &closed).await.unwrap();
     assert!(a.worker.over(a.h.as_ref(), &row).await.unwrap().is_some());
+}
+
+/// Only a new build has to know how far EVT is.
+#[tokio::test(start_paused = true)]
+async fn a_request_that_was_accepted_is_answered_again_without_a_look_at_evt() {
+    for placed in [false, true] {
+        let (memory, _) = setup();
+        let mut a = Site::new(&memory, LINUX).await;
+        if placed {
+            enable(&a);
+        }
+        offer(&memory, LINUX, json!(["demo"]), 0).await;
+        let ask = either();
+        if placed {
+            accept(&a, &ask).await.unwrap();
+        } else {
+            unrun(&a, FIRST, &ask).await;
+        }
+        let kept = get(a.h.as_ref(), FIRST).await.unwrap().value;
+        let hub = a.h.clone();
+        a.h = Faulty::picked(&hub, |call, _, _| match call {
+            "stream" => Fault::Away,
+            _ => Fault::No,
+        });
+        assert_eq!(accept(&a, &ask).await.unwrap(), FIRST, "{placed}");
+        let now = get(hub.as_ref(), FIRST).await.unwrap().value;
+        assert_eq!(now["admitted"], kept["admitted"], "{placed}");
+        assert_eq!(now["admitted"].is_object(), placed);
+    }
 }
 
 /// The kit gives a request again with a later time if its answer was lost.

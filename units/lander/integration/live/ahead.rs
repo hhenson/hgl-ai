@@ -736,6 +736,7 @@ mod train {
     use super::*;
 
     mod live;
+    mod red;
     mod replay;
     mod trial;
     mod units;
@@ -938,11 +939,20 @@ mod train {
     }
 
     async fn answer_tip(run: &Run, tip: &Staged, work: Work) -> Result<Vec<Message>> {
+        answer_at(run, tip, work, 2).await
+    }
+
+    /// A probe is on the failed platform alone.
+    async fn answer_probe(run: &Run, tip: &Staged, work: Work) -> Result<Vec<Message>> {
+        answer_at(run, tip, work, 1).await
+    }
+
+    async fn answer_at(run: &Run, tip: &Staged, work: Work, jobs: usize) -> Result<Vec<Message>> {
         let requests: Vec<_> = stated(&run.hub, GATE)
             .into_iter()
             .filter(|m| m.body["head"] == tip.merge)
             .collect();
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), jobs);
         answer_jobs(run, &requests, &tip.tree, work).await?;
         Ok(requests)
     }
@@ -963,17 +973,19 @@ mod train {
     }
 
     #[tokio::test]
-    async fn a_second_refusal_ends_the_routing_entry_without_inventing_ids() -> Result<()> {
+    async fn a_request_refused_twice_blames_nobody_and_waits_for_a_person() -> Result<()> {
         let (run, _) = repository_play(TESTS, &["src/a"], 1, Work::Refused).await?;
         assert!(!run.lander.exercise_train("demo").await?);
         run.fleet.clock.advance(seconds(RETRY));
         assert!(!run.lander.exercise_train("demo").await?);
-        assert_eq!(stated(&run.hub, GATE).len(), 4);
-        assert!(!run.lander.exercise_train("demo").await?);
-        let events = stated(&run.hub, REFUSED);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].body["failure"], "build_not_run");
-        assert!(events[0].body.get("ids").is_none());
+        for _ in 0..2 {
+            run.fleet.clock.advance(seconds(RETRY));
+            let why = run.lander.exercise_train("demo").await.unwrap_err();
+            let why = format!("{why:#}");
+            assert!(why.contains("the train waits for a person"), "{why}");
+            assert_eq!(stated(&run.hub, GATE).len(), 4);
+        }
+        assert!(stated(&run.hub, REFUSED).is_empty());
         run.running.stop().await?;
         Ok(())
     }
@@ -1001,7 +1013,7 @@ mod train {
     }
 
     #[tokio::test]
-    async fn not_run_releases_the_singleton_and_names_both_jobs() -> Result<()> {
+    async fn not_run_keeps_the_only_member_and_asks_for_both_jobs_again() -> Result<()> {
         let (run, _) = repository(&["src/a"], 1).await?;
         let (members, _) = run.lander.preview_train_gate("demo").await?;
         let jobs = answer_tip(&run, &members[0], Work::NotRun).await?;
@@ -1013,19 +1025,24 @@ mod train {
             h.doc_update(&key, doc.value, doc.revision).await?;
         }
         assert!(!run.lander.exercise_train("demo").await?);
-        let events = stated(&run.hub, REFUSED);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].body["failure"], "build_not_run");
-        assert_eq!(events[0].body["request"], "land-34");
-        for job in jobs {
-            assert!(
-                events[0].body["ids"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&job.body["id"])
-            );
+        // Not before the wait is over.
+        assert_eq!(stated(&run.hub, GATE).len(), 2);
+        let run = run.restarted().await?;
+        caught_up(&run).await?;
+        run.fleet.clock.advance(seconds(RETRY));
+        assert!(!run.lander.exercise_train("demo").await?);
+        let all = stated(&run.hub, GATE);
+        assert_eq!(all.len(), 4);
+        for (old, again) in jobs.iter().zip(&all[2..]) {
+            assert_ne!(old.body["id"], again.body["id"]);
+            for key in ["head", "platform"] {
+                assert_eq!(old.body[key], again.body[key]);
+            }
         }
-        assert!(run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value["train_gate"].is_null());
+        assert!(stated(&run.hub, REFUSED).is_empty());
+        answer_jobs(&run, &all[2..], &members[0].tree, PASS).await?;
+        assert!(run.lander.exercise_train("demo").await?);
+        assert_eq!(landings(&run.hub), [34]);
         run.running.stop().await?;
         Ok(())
     }
@@ -1198,10 +1215,11 @@ mod train {
         let run = run.restarted().await?;
         caught_up(&run).await?;
         assert!(!run.lander.exercise_train("demo").await?);
-        let refusals = stated(&run.hub, REFUSED);
-        assert_eq!(refusals.len(), 1);
-        assert_eq!(refusals[0].body["failure"], "build_failed");
-        assert_eq!(refusals[0].body["request"], "land-34");
+        assert!(stated(&run.hub, REFUSED).is_empty());
+        let doc = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
+        let failure = &doc.value["train_gate"]["search"]["failure"];
+        assert_eq!(failure["build"], jobs[1].body["id"]);
+        assert!(failure["run"].is_null());
         run.running.stop().await?;
         Ok(())
     }
@@ -1295,12 +1313,12 @@ mod train {
             answer_tip(&run, &all[3], Work::BuildFails).await?;
             assert!(!run.lander.exercise_train("demo").await?);
             assert!(!run.lander.exercise_train("demo").await?);
-            pass_tip(&run, &all[1]).await?;
+            answer_probe(&run, &all[1], PASS).await?;
             if lower {
                 assert!(!run.lander.exercise_train("demo").await?);
             }
             let jobs = stated(&run.hub, GATE);
-            assert_eq!(jobs.len(), 4);
+            assert_eq!(jobs.len(), 3);
             let id = jobs[if lower { 2 } else { 0 }].body["id"].as_str().unwrap();
             let builder = run.fleet.hub("builder");
             let key = format!("doc.builder.build.{id}");
@@ -1314,8 +1332,8 @@ mod train {
             assert!(!run.lander.exercise_train("demo").await?);
             assert!(stated(&run.hub, REFUSED).is_empty());
             let fresh = stated(&run.hub, GATE);
-            assert_eq!(fresh.len(), 6);
-            for m in &fresh[4..] {
+            assert_eq!(fresh.len(), 5);
+            for m in &fresh[3..] {
                 assert_eq!(m.body["head"], all[3].merge);
                 assert!(jobs.iter().all(|old| old.env.id != m.env.id));
             }
@@ -1325,7 +1343,7 @@ mod train {
     }
 
     #[tokio::test]
-    async fn named_failure_returns_only_the_third_and_lands_four_in_two_gates() -> Result<()> {
+    async fn a_step_with_the_name_of_a_members_crate_blames_nobody_without_a_build() -> Result<()> {
         let (run, later) = repository(
             &[
                 "src/a",
@@ -1385,27 +1403,39 @@ mod train {
         let run = run.restarted().await?;
         caught_up(&run).await?;
         assert!(!run.lander.exercise_train("demo").await?);
+        assert!(stated(&run.hub, REFUSED).is_empty());
+        // The step `compile` failed, but #35 is at fault and not #36 with its crate.
+        for (probe, work) in [(1, Work::BuildFails), (0, PASS)] {
+            assert!(!run.lander.exercise_train("demo").await?);
+            assert!(stated(&run.hub, REFUSED).is_empty());
+            let [job] = &answer_probe(&run, &members[probe], work).await?[..] else {
+                panic!("one job");
+            };
+            assert_eq!(job.body["platform"], failed.body["platform"]);
+            assert!(!run.lander.exercise_train("demo").await?);
+        }
         let refusals = stated(&run.hub, REFUSED);
         assert_eq!(refusals.len(), 1);
-        assert_eq!(refusals[0].body["request"], "land-36");
+        assert_eq!(refusals[0].body["request"], "land-35");
         assert_eq!(refusals[0].body["failure"], "build_failed");
-        assert!(refusals[0].body["line"].as_str().unwrap().contains(id));
+        let line = refusals[0].body["line"].as_str().unwrap();
+        assert!(line.contains("step compile"), "{line}");
         assert_eq!(
             refusals[0].env.about.as_ref().unwrap().head.as_ref(),
-            Some(&members[2].head)
+            Some(&members[1].head)
         );
         let run = run.restarted().await?;
         caught_up(&run).await?;
         let (rest, _) = run.lander.preview_train_gate("demo").await?;
         assert_eq!(
             rest.iter().map(|m| m.pr).collect::<Vec<_>>(),
-            [34, 35, 37, 38, 39]
+            [34, 36, 37, 38, 39]
         );
         pass_tip(&run, &rest[3]).await?;
         assert!(run.lander.exercise_train("demo").await?);
-        assert_eq!(landings(&run.hub), [34, 35, 37, 38]);
+        assert_eq!(landings(&run.hub), [34, 36, 37, 38]);
         assert_eq!(run.fleet.asks().await?[0]["pr"], 39);
-        assert_eq!(stated(&run.hub, GATE).len(), 4);
+        assert_eq!(stated(&run.hub, GATE).len(), 6);
         assert_eq!(stated(&run.hub, REFUSED).len(), 1);
         assert_eq!(attempts(&run.fleet.rig.primary).len(), 1);
         run.running.stop().await?;
@@ -1421,16 +1451,16 @@ mod train {
         let run = run.restarted().await?;
         caught_up(&run).await?;
         assert!(!run.lander.exercise_train("demo").await?);
-        assert_eq!(stated(&run.hub, GATE).len(), 4);
-        answer_tip(&run, &all[1], Work::TestsFail).await?;
+        assert_eq!(stated(&run.hub, GATE).len(), 3);
+        answer_probe(&run, &all[1], Work::TestsFail).await?;
         let verdicts = stated(&run.hub, "evt.tester.verdict");
         assert!(!run.lander.exercise_train("demo").await?);
         let run = run.restarted().await?;
         caught_up(&run).await?;
         assert!(!run.lander.exercise_train("demo").await?);
-        assert_eq!(stated(&run.hub, GATE).len(), 6);
+        assert_eq!(stated(&run.hub, GATE).len(), 4);
         assert!(stated(&run.hub, REFUSED).is_empty());
-        pass_tip(&run, &all[0]).await?;
+        answer_probe(&run, &all[0], PASS).await?;
         let run = run.restarted().await?;
         caught_up(&run).await?;
         assert!(!run.lander.exercise_train("demo").await?);
@@ -1449,7 +1479,7 @@ mod train {
         pass_tip(&run, &rest[3]).await?;
         assert!(run.lander.exercise_train("demo").await?);
         assert_eq!(landings(&run.hub), [34, 36, 37, 38]);
-        assert_eq!(stated(&run.hub, GATE).len(), 8);
+        assert_eq!(stated(&run.hub, GATE).len(), 6);
         assert_eq!(attempts(&run.fleet.rig.primary).len(), 1);
         run.running.stop().await?;
         Ok(())

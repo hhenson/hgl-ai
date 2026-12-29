@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 
 mod claims;
+pub(super) mod closing;
 mod life;
 mod provider;
 mod queue;
@@ -82,6 +83,8 @@ struct Intent {
     base: String,
     writer_id: u64,
     marker: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    closing_edit: Option<closing::Edit>,
     // A missing flag (including an older claim) is uncertain. Only the
     // claimant can restore it, with proof that no PR was created.
     #[serde(default)]
@@ -275,10 +278,17 @@ impl Intent {
         Some(Rejected { ready, refusal })
     }
 
-    /// Of the create that is sent now. The landing closes the task's issue if the pull
-    /// request still says so then.
-    fn body(&self) -> String {
-        self.text("Closes", self.starts.len())
+    /// Of the create that is sent now, with the Ready's closing block if it names one. The
+    /// landing closes the task's issue if the pull request still says so then.
+    fn body(&self, closing: Option<&str>) -> String {
+        let generated = self.text("Closes", self.starts.len());
+        match closing {
+            Some(block) => {
+                let marker = generated.lines().last().unwrap_or_default();
+                format!("{block}{marker}")
+            }
+            None => generated,
+        }
     }
 
     fn text(&self, verb: &str, again: usize) -> String {
@@ -296,7 +306,17 @@ impl Intent {
         if *body == self.text("Refs", 0) {
             return Some(0);
         }
-        (0..=self.starts.len()).find(|&n| *body == self.text("Closes", n))
+        (0..=self.starts.len()).find(|&n| {
+            let generated = self.text("Closes", n);
+            if *body == generated {
+                return true;
+            }
+            self.closing_edit.is_some()
+                && body.as_str().is_some_and(|body| {
+                    let marker = generated.lines().last().unwrap_or_default();
+                    body.lines().any(|line| line == marker)
+                })
+        })
     }
 
     /// Adds the branch's tip, as the forge has it now. False if the claim has it already.
@@ -561,6 +581,8 @@ struct Work {
     id: String,
     head: String,
     pr: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    closing: Option<Vec<String>>,
     /// Its place in EVT. One queued before this was saved has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     place: Option<u64>,
@@ -721,6 +743,7 @@ async fn checked(
         id: msg.env.id.clone(),
         head: head.to_owned(),
         pr: about.pr,
+        closing: closing::lines(msg.body["text"].as_str().unwrap_or_default(), issue),
         place: (msg.place.stream == EVENTS).then_some(msg.place.seq),
     };
     work.assignment = assignment_id(ingress, &work, row.writer_id);
@@ -1281,6 +1304,7 @@ async fn publish(
     record::check_binding(hub, name, issue, head, &files)
         .map_err(|e| publication_error(e, &work.branch))?;
 
+    let closing = ready.closing_block().await?;
     let existing = ready.branch_pr(tracking).await?;
     ready.previous = None;
     let (number, mut revision) = match revision {
@@ -1336,6 +1360,9 @@ async fn publish(
                 },
             };
             intent.unsent = false;
+            if let Some(block) = closing.as_deref() {
+                intent.create_closing(block);
+            }
             let last_sent = intent.sent.replace(hub.clock().now());
             let last_dispatched = intent.dispatched_at.take();
             if again {
@@ -1357,7 +1384,13 @@ async fn publish(
                 }
             };
             match ready
-                .open(hub.clock().as_ref(), &mut intent, &base, &files)
+                .open(
+                    hub.clock().as_ref(),
+                    &mut intent,
+                    &base,
+                    &files,
+                    closing.as_deref(),
+                )
                 .await
             {
                 Ok(()) => (),
@@ -1456,7 +1489,7 @@ async fn publish(
     record::resume(hub, &ingress.docs, &pending)
         .await
         .map_err(unfinished)?;
-    let pull = ready.current(&intent, number).await?;
+    let mut pull = ready.current(&intent, number).await?;
     if tracking.is_none() {
         intent
             .replay_tips(hub, repo, number, &pull)
@@ -1484,6 +1517,39 @@ async fn publish(
         return Err(retry(
             "main, the branch and the pull request are not at one state yet",
         ));
+    }
+    if let Some(block) = closing.as_deref()
+        && let Some((edit, body)) = intent.edit_closing(&pull, block)?
+    {
+        intent.closing_edit = Some(edit);
+        revision = hub
+            .doc_update(&key, json!(intent), revision)
+            .await
+            .map_err(|_| hub_away())?;
+        // The forge has no conditional edit: no hub round trip between this read and
+        // the write.
+        if let Some(held) = held.as_deref_mut() {
+            held.writing().await?;
+        }
+        let current = ready.current(&intent, number).await?;
+        if current["body"] != pull["body"]
+            || current["base"]["sha"] != base
+            || current["head"]["sha"] != head
+        {
+            return Err(retry(
+                "the pull request changed before updating its description",
+            ));
+        }
+        ready.write_closing(number, &body).await?;
+        if let Some(held) = held.as_deref_mut() {
+            held.written().await?;
+        }
+        pull = ready.current(&intent, number).await?;
+        if pull["body"] != body || pull["base"]["sha"] != base || pull["head"]["sha"] != head {
+            return Err(retry(
+                "the forge has not confirmed the pull request description at the Ready's head",
+            ));
+        }
     }
     let observation = record::Observation::Snapshot {
         pull: &pull,
@@ -1557,6 +1623,9 @@ async fn publish(
         .observations(repo, Delivery::PullLabel, &payload, None, vec![snapshot])
         .await
         .map_err(|e| failed(e, "the labels and review threads", &work.branch))?;
+    if let Some(block) = closing.as_deref() {
+        closing::save(hub, name, number, head, &request, block).await?;
+    }
     if let Some(held) = held {
         held.writing().await?;
     }

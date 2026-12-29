@@ -457,6 +457,257 @@ async fn a_step_lands_a_change_that_a_question_to_the_owner_holds() {
     keeps_contracts(&mut p, &unit);
 }
 
+/// The gate of the change failed, or a red train sent it back (#6624). Its author holds that
+/// the fault was elsewhere and says Ready again.
+#[tokio::test]
+async fn after_a_failed_gate_a_new_ready_asks_once_more() {
+    for failure in ["build_failed", "checks_failed"] {
+        let (mut p, unit, ctx, _a) = queued(carries).await;
+        for (n, seq) in [42, 52].into_iter().enumerate() {
+            let failed = re(&p, refusal(seq, failure, "BLOCKED", false));
+            queue(&p, None).await;
+            for m in [&failed, &failed, &changed(seq + 1)] {
+                give(&ctx, m).await;
+            }
+            // The author is told, and nothing asks by itself.
+            assert_eq!(all(&p, "note.sendback").len(), n + 1, "{failure}");
+            assert_eq!(asked(&p).len(), n + 1, "{failure}");
+
+            for _ in 0..2 {
+                give(&ctx, &again(seq + 2)).await;
+                assert_eq!((asked(&p).len(), asks(&p).len()), (n + 2, 1));
+                queue(&p, asked(&p).last()).await;
+            }
+            give(&ctx, &changed(seq + 3)).await;
+            assert_eq!(asked(&p).len(), n + 2, "{failure}");
+        }
+        assert_eq!(on(asked(&p).last().unwrap()).2.as_deref(), Some(HEAD));
+        // The author is not told to wait for a new head.
+        let mut parked = decisions(&p, "park").into_iter();
+        assert!(!parked.any(|m| m.body["reason"].to_string().contains("sent back by")));
+        assert!(told(&p).is_empty(), "{:?}", told(&p));
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+/// One more Ready of the same head.
+fn again(seq: u64) -> Message {
+    let mut m = ready(seq, HEAD, Some(40));
+    m.env.id = format!("ready-{seq}");
+    m
+}
+
+/// The gate of the change has failed at EVT 42, and its author has the note.
+async fn gate_failed() -> (Player, UnitToml, Ctx, Answering) {
+    let (p, unit, ctx, a) = queued(carries).await;
+    let failed = re(&p, refusal(42, "build_failed", "BLOCKED", false));
+    queue(&p, None).await;
+    give(&ctx, &failed).await;
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    (p, unit, ctx, a)
+}
+
+/// Another change landed, so `main` has moved.
+async fn other_landed(ctx: &Ctx, seq: u64) {
+    let mut other = landed(seq);
+    other.env.about.as_mut().unwrap().pr = Some(41);
+    other.env.about.as_mut().unwrap().issue = Some(13);
+    other.env.about.as_mut().unwrap().head = Some(NEXT.into());
+    for key in ["merge_commit", "resulting_main"] {
+        other.body["merge"][key] = json!(LATER);
+    }
+    give(ctx, &other).await;
+}
+
+/// Cut at each write of it, a new Ready asks once. An ordinary event can come before the
+/// next try.
+#[tokio::test]
+async fn a_cut_at_each_write_of_one_more_ask_is_finished_once() {
+    for (point, least) in [("doc.coordinator.pool", 3), ("evt.coordinator.decision", 1)] {
+        let mut cuts = 0;
+        for after in 0.. {
+            let (mut p, unit, ctx, _a) = gate_failed().await;
+            p.hub.cut(point, after);
+            if lands().handle(&ctx, &again(50)).await == Handled::Done {
+                break;
+            }
+            cuts += 1;
+            let at = format!("{point} {after}");
+            for m in [changed(51), again(50), changed(52)] {
+                give(&ctx, &m).await;
+            }
+            let ids: BTreeSet<_> = asked(&p).into_iter().map(|m| m.env.id).collect();
+            assert_eq!(ids.len(), 2, "{at}");
+            assert_eq!(decisions(&p, "land").len(), 2, "{at}");
+            assert_eq!(all(&p, "note.sendback").len(), 1, "{at}");
+            keeps_contracts(&mut p, &unit);
+        }
+        assert!(cuts >= least, "{point}: {cuts}");
+    }
+}
+
+/// The author's Ready can come here before the failure that it answers, and answers no other.
+#[tokio::test]
+async fn a_ready_that_overtakes_the_failed_gate_asks_once_more() {
+    for early in [false, true] {
+        let (mut p, unit, ctx, _a) = queued(carries).await;
+        let failed = re(&p, refusal(42, "build_failed", "BLOCKED", false));
+        queue(&p, None).await;
+        let mut events = [failed, again(50)];
+        if early {
+            events.reverse();
+        }
+        for m in events.iter().chain(&events) {
+            give(&ctx, m).await;
+        }
+        assert_eq!(asked(&p).len(), 2, "{early}");
+        let told = usize::from(!early);
+        assert_eq!(all(&p, "note.sendback").len(), told, "{early}");
+        // The next failure is newer than it.
+        let failed = re(&p, refusal(52, "build_failed", "BLOCKED", false));
+        for m in [&failed, &changed(53), &events[0], &events[1]] {
+            give(&ctx, m).await;
+        }
+        assert_eq!(asked(&p).len(), 2, "{early}");
+        assert_eq!(all(&p, "note.sendback").len(), told + 1, "{early}");
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+/// What is said of one pull request of a task says nothing of the next one's gate.
+#[tokio::test]
+async fn a_ready_says_nothing_of_the_gate_of_another_pull_request() {
+    let (p, _, ctx, _a) = gate_failed().await;
+    let on_41 = |mut m: Message| {
+        m.env.id = format!("other-{}", m.place.seq);
+        m.env.about.as_mut().unwrap().pr = Some(41);
+        if m.body["pr"].is_u64() {
+            m.body["pr"] = json!(41);
+        }
+        m
+    };
+    let failed = refusal(48, "build_failed", "BLOCKED", false);
+    for m in [
+        pr(44, "opened-with-files", HEAD, Some(12)),
+        pr(45, "read", HEAD, Some(12)),
+        pr(46, "unlabelled", HEAD, None),
+        ready(47, HEAD, Some(41)),
+        names(failed, "console-ask"),
+    ] {
+        lands().handle(&ctx, &on_41(m)).await;
+    }
+    give(&ctx, &again(50)).await;
+    assert_eq!(asked(&p).len(), 2);
+    let mut shut = pr(60, "merged", HEAD, None);
+    shut.body = json!({"kind":"pull-request-closed","closed_at":"2026-12-20T09:00:00Z"});
+    give(&ctx, &shut).await;
+    give(&ctx, &changed(61)).await;
+    assert_eq!(asked(&p).len(), 2);
+    let notes = all(&p, "note.sendback");
+    assert_eq!(notes.len(), 2);
+    assert_eq!(on(&notes[1]).1, Some(41));
+}
+
+/// A question to the owner held the send-back, so nobody was told.
+#[tokio::test]
+async fn a_failed_gate_that_was_never_sent_back_is_asked_for_again() {
+    use crate::question::{answer, ask};
+    let (mut p, unit, ctx, _a) = queued(carries).await;
+    ask(&p, "q-0123abcd", Some("demo#12")).await;
+    let failed = re(&p, refusal(42, "build_failed", "BLOCKED", false));
+    queue(&p, None).await;
+    for m in [failed, again(50)] {
+        give(&ctx, &m).await;
+    }
+    assert_eq!(asked(&p).len(), 1);
+    answer(&p, "q-0123abcd", "answered").await;
+    give(&ctx, &changed(51)).await;
+    assert_eq!(asked(&p).len(), 2);
+    assert!(all(&p, "note.sendback").is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+/// The operator's step does not speak of a failed gate (#6651). It is refused, and the
+/// send-back stands as it was until the author's Ready.
+#[tokio::test]
+async fn a_step_after_a_failed_gate_is_refused_and_changes_nothing() {
+    let (mut p, unit, ctx, _a) = gate_failed().await;
+    let before = standing(&ctx).await["routing"].clone();
+    assert_eq!(before["sendback"]["sent"], true);
+    let why = take(&ctx, &wants("ov-1", 40, HEAD)).await.unwrap_err();
+    assert!(why.contains("one more Ready"), "{why}");
+    assert_eq!(standing(&ctx).await["routing"], before);
+    give(&ctx, &changed(45)).await;
+    assert_eq!(asked(&p).len(), 1);
+    give(&ctx, &again(50)).await;
+    assert_eq!(asked(&p).len(), 2);
+    keeps_contracts(&mut p, &unit);
+}
+
+/// No Ready says of findings that the fault was elsewhere. The author gets them with the
+/// failure.
+#[tokio::test]
+async fn findings_beside_a_failed_gate_still_go_back() {
+    let (mut p, unit, ctx, m) = setup_route(14, true, false).await;
+    let _a = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    // An operator's ask fails before the review is over.
+    let failed = refusal(20, "build_failed", "BLOCKED", false);
+    give(&ctx, &names(failed, "console-ask")).await;
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    give(&ctx, &receipt(&asks(&p)[0], 43, NEON, "findings")).await;
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    let again = again(50);
+    for m in [&again, &again, &changed(51)] {
+        give(&ctx, m).await;
+    }
+    assert!(asked(&p).is_empty());
+    let notes = all(&p, "note.sendback");
+    assert_eq!(notes.len(), 2);
+    let text = notes[1].body["text"].as_str().unwrap();
+    assert!(text.contains("Findings from"), "{text}");
+    assert!(text.contains("The gate failed"), "{text}");
+    keeps_contracts(&mut p, &unit);
+}
+
+/// The rest of the train landed since, so `main` has moved. The send-back stands until the
+/// author's Ready, and that asks once.
+#[tokio::test]
+async fn a_new_ready_after_a_failed_gate_counts_on_a_later_main() {
+    let (mut p, unit, ctx, _a) = gate_failed().await;
+    other_landed(&ctx, 43).await;
+    give(&ctx, &changed(44)).await;
+    assert_eq!(asked(&p).len(), 1);
+    let again = ready(50, HEAD, Some(40));
+    for _ in 0..2 {
+        give(&ctx, &again).await;
+        assert_eq!((asked(&p).len(), asks(&p).len()), (2, 1));
+        queue(&p, asked(&p).last()).await;
+    }
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    keeps_contracts(&mut p, &unit);
+}
+
+/// Neither mends a conflict, and a Ready from before the failure says nothing of it.
+#[tokio::test]
+async fn a_ready_mends_no_conflict_and_an_earlier_one_no_failed_gate() {
+    for (kind, failure, at) in [("CONFLICT", "blocked", 50), ("BLOCKED", "build_failed", 45)] {
+        let (p, _, ctx, _a) = queued(carries).await;
+        let failed = re(&p, refusal(46, failure, kind, false));
+        queue(&p, None).await;
+        let mut again = ready(at, HEAD, Some(40));
+        again.env.id = "ready-again".into();
+        let mut events = [failed, again];
+        events.sort_by_key(|m| m.place.seq);
+        for m in &events {
+            give(&ctx, m).await;
+        }
+        give(&ctx, &changed(51)).await;
+        assert_eq!(asked(&p).len(), 1, "{kind}");
+        assert_eq!(all(&p, "note.sendback").len(), 1, "{kind}");
+    }
+}
+
 #[tokio::test]
 async fn a_landing_is_not_asked_for_against_an_answer_that_stands() {
     for (end, part) in [
@@ -507,30 +758,66 @@ async fn a_landing_is_not_asked_for_against_an_answer_that_stands() {
     );
 }
 
+/// A failed pin update starts an implementor. Its bind is made void before the send-back
+/// ends, and one that won is finished first.
 #[tokio::test]
-async fn a_cut_step_to_land_is_finished_once() {
-    let mut cuts = 0;
-    for point in [
-        "doc.coordinator.pool",
-        "evt.coordinator.decision",
-        "req.lander.land",
-    ] {
-        for after in 0.. {
-            let (p, _, ctx, _a) = queued(carries).await;
-            ends(&p, &ctx, 42).await;
-            let calls = p.hub.sent_calls().len();
-            p.hub.cut(point, after);
-            // The step tries again by itself.
-            take(&ctx, &wants("ov-1", 40, HEAD)).await.unwrap();
-            let ids: BTreeSet<_> = asked(&p).into_iter().map(|m| m.env.id).collect();
-            assert_eq!(ids.len(), 2, "{point} {after}");
-            assert_eq!(decisions(&p, "land").len(), 2, "{point} {after}");
-            assert!(p.hub.sent_calls().len() > calls);
-            cuts += 1;
-            if after == 3 {
-                break;
-            }
+async fn an_open_takeover_of_a_failed_pin_is_settled_before_the_next_ask() {
+    use super::sendbacks::pin_ready;
+    for won in [false, true] {
+        let at = format!("won {won}");
+        let (mut p, unit, ctx, m) = pin_ready(1).await;
+        let _a = p.answer_requests(&unit).await;
+        give(&ctx, &m).await;
+        give(&ctx, &receipt(&asks(&p)[0], 20, CARBON, "clean")).await;
+        assert_eq!(asked(&p).len(), 1, "{at}");
+        let failed = re(&p, refusal(42, "build_failed", "BLOCKED", false));
+        queue(&p, None).await;
+        let binds = |p: &Player| {
+            let mut all = all(p, "req.bridge.bind");
+            all.retain(|m| m.body["worker"]["role"] == "impl");
+            all
+        };
+        // The bridge is asked, and its answer is not on record.
+        p.hub.cut("evt.coordinator.decision", 0);
+        let stopped = lands().handle(&ctx, &failed).await;
+        assert!(matches!(stopped, Handled::Stuck(_)), "{at}: {stopped:?}");
+        let order = standing(&ctx).await["routing"]["sendback"].clone();
+        assert_eq!(
+            (&order["sent"], &order["bind"]),
+            (&json!(false), &json!(true))
+        );
+        assert_eq!(binds(&p).len(), 1, "{at}");
+
+        let mut again = pin_updater_ready(50, HEAD, Some(40));
+        again.env.id = "ready-again".into();
+        if won {
+            bridge_wrote(&p, &binds(&p)[0]).await;
+        } else {
+            // Until the number is known to be void, all waits.
+            let waits = lands().handle(&ctx, &again).await;
+            assert!(matches!(waits, Handled::Stuck(_)), "{at}: {waits:?}");
+            assert_eq!(asked(&p).len(), 1, "{at}");
+            assert_eq!(standing(&ctx).await["routing"]["sendback"], order, "{at}");
+            let bind = binds(&p).pop().unwrap();
+            assert_eq!(bind.body["void"], true, "{at}");
+            let voided = json!({"seat":bind.body["worker"],"repo":"demo","issue":12,
+                "bindings":[],"voided":[bind.body["number"]]});
+            let bridge = p.connect("bridge.host-a");
+            let key = "doc.bridge.seat.worker.impl.demo.12";
+            bridge.doc_create(key, voided).await.unwrap();
         }
+        give(&ctx, &again).await;
+        assert_eq!(asked(&p).len(), 2, "{at}");
+        give(&ctx, &changed(51)).await;
+        assert_eq!(asked(&p).len(), 2, "{at}");
+        assert_eq!(decisions(&p, "sendback").len(), usize::from(won), "{at}");
+        assert_eq!(all(&p, "note.sendback").len(), usize::from(won), "{at}");
+        let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
+        let pool = pool.unwrap().value;
+        assert!(pool["row"]["routing"]["sendback"].is_null(), "{at}");
+        let mut kept = pool["reservations"].as_array().into_iter().flatten();
+        let kept = kept.any(|r| r[0]["role"] == "impl");
+        assert!(!kept, "{at} {}", pool["reservations"]);
+        keeps_contracts(&mut p, &unit);
     }
-    assert_eq!(cuts, 12);
 }

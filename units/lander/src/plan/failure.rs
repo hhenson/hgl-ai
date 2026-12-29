@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct TrainFailure {
+    /// Of a unit train. A train of the whole repository has one target: [Self::unit].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
     pub platform: String,
     pub request: String,
     pub build: String,
@@ -14,6 +17,9 @@ pub(crate) struct TrainFailure {
 
 impl std::fmt::Display for TrainFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(unit) = &self.unit {
+            write!(f, "{unit} ")?;
+        }
         match &self.run {
             Some((run, _)) => write!(
                 f,
@@ -27,6 +33,7 @@ impl std::fmt::Display for TrainFailure {
 impl std::error::Error for TrainFailure {}
 
 impl Gate<'_> {
+    /// `unit`: whether the failure is to name it, as one of several targets.
     pub(super) async fn failure(
         &self,
         hub: &dyn Hub,
@@ -34,6 +41,7 @@ impl Gate<'_> {
         request: &Draft,
         built: &Value,
         verdict: Option<&Value>,
+        unit: bool,
     ) -> Result<TrainFailure> {
         let id = built["id"].as_str().context("missing build id")?;
         let build = hub
@@ -57,7 +65,10 @@ impl Gate<'_> {
                 && exact(b)
                 && b["id"] == id
                 && b["status"] == built["status"]
-                && b["compared"] == self.staged.main
+                && match self.unit {
+                    REPOSITORY => b["compared"] == self.staged.main,
+                    _ => b["compared"].is_null(),
+                }
                 && req["env"]["id"] == *job
                 && req["env"]["sender"] == "lander"
                 && req["env"]["kind"] == "req.builder.run"
@@ -96,6 +107,7 @@ impl Gate<'_> {
             None
         };
         Ok(TrainFailure {
+            unit: unit.then(|| self.unit.to_owned()),
             platform: platform.to_owned(),
             request: job.clone(),
             build: id.to_owned(),
@@ -106,8 +118,45 @@ impl Gate<'_> {
 }
 
 impl TrainFailure {
+    /// The target that failed.
+    pub(crate) fn unit(&self) -> &str {
+        self.unit.as_deref().unwrap_or(REPOSITORY)
+    }
+
     pub(crate) fn failed_id(&self) -> &str {
         self.run.as_ref().map_or(&self.build, |(id, _)| id)
+    }
+
+    /// The failed step and what its record says of it, for the author of the change. Only a
+    /// bridge or an operator may read the log itself.
+    pub(crate) fn told(&self, record: &Value) -> String {
+        let text = |v: &Value| v.as_str().map(str::to_owned).filter(|s| !s.is_empty());
+        let rows = |v: &Value| v.as_array().cloned().unwrap_or_default();
+        let steps = rows(&record["steps"]);
+        let Some(step) = steps.iter().find(|s| s["status"] == "fail") else {
+            return text(&record["reason"]).unwrap_or_else(|| "no step is named".into());
+        };
+        let of = |row: &&Value| row["step"] == step["name"];
+        let tests = rows(&record["tests"]["failures"]);
+        let errors = rows(&record["errors"]);
+        let mut said: Vec<_> = tests
+            .iter()
+            .filter(of)
+            .map(|t| [&t["name"], &t["message"]])
+            .chain(
+                errors
+                    .iter()
+                    .filter(of)
+                    .map(|e| [&e["file"], &e["message"]]),
+            )
+            .map(|parts| parts.into_iter().filter_map(text).collect::<Vec<_>>())
+            .map(|parts| parts.join(": "))
+            .collect();
+        if said.is_empty() {
+            said.extend(text(&step["reason"]));
+        }
+        let name = text(&step["name"]).unwrap_or_default();
+        format!("step {name}: {}", said.join("; "))
     }
 
     /// Recheck the failed upper bound even after a passing probe.
