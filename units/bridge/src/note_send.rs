@@ -906,9 +906,13 @@ impl Handler {
             return event.send(&self.bus, &self.doc, &self.cfg.name, row).await;
         }
         let journaled = row.is_some();
-        if let Some(row) = row {
+        if let Some(mut row) = row {
             let mut doc = self.bus.record(&self.doc).await?;
             ensure!(doc.value["turn"]["id"] == self.turn, "turn ended");
+            if row["kind"] == "build" && row["purpose"] == "ready" {
+                // Keep the turn's rule with the wait after its draft is cleared.
+                row["ready_flow"] = doc.value["turn"]["flow"].clone();
+            }
             let mut next = doc.value.clone();
             Self::insert_ask(&mut next, row)?;
             if let Err(error) = doc.save(&self.bus, next).await {
@@ -1534,6 +1538,7 @@ mod relay_tests {
         assert_eq!(asks[0]["ref"], request.body["id"]);
         assert_eq!(asks[0]["head"], request.body["head"]);
         assert_eq!(asks[0]["expected"], "release");
+        assert_eq!(asks[0].get("ready_flow"), Some(&doc.value["turn"]["flow"]));
         assert!(asks[0].get("request").is_none());
     }
 
@@ -1554,6 +1559,12 @@ mod relay_tests {
 
     async fn recorded_ready_after_timeout(retry: bool, cut_cleanup: bool) {
         let (p, handler, _) = ready_relay().await;
+        if cut_cleanup {
+            let mut doc = handler.bus.record(&handler.doc).await.unwrap();
+            let mut next = doc.value.clone();
+            next["turn"]["flow"] = json!({"id":"demo","rev":17,"needs":["tested-alone"]});
+            doc.save(&handler.bus, next).await.unwrap();
+        }
         let ask = deferred_ready();
         let send = handler.send_result(&ask, None);
         tokio::pin!(send);

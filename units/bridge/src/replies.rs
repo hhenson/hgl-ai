@@ -2757,6 +2757,92 @@ mod tests {
         worker_handoff(RUNS, "test", "tester", direct(LATER, LATER)).await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_release_uses_the_originating_flow_in_its_request_and_saved_turn() {
+        let rule = json!({"id":"demo","rev":17,"needs":["tested-alone"]});
+        for (snapshot, current, expected) in [
+            (Some(&rule), None, Some(&rule)),
+            (Some(&Value::Null), Some(&rule), None),
+            (None, Some(&rule), None),
+        ] {
+            let rig = Rig::new();
+            let name = "worker.impl.demo.12";
+            let key = seat::document(name);
+            let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+            let target = |record: &mut Value| {
+                record.as_object_mut().unwrap().remove("notify");
+                record["notify_parts"] = worker.clone();
+            };
+            let mut build = ready_build();
+            target(&mut build);
+            let request = &mut build["asked"]["request"]["env"];
+            request.as_object_mut().unwrap().remove("seat");
+            request["seat_parts"] = worker.clone();
+            request["role"] = json!("implementor");
+            rig.put(BUILDS, &build).await;
+            let mut run = release(LATER);
+            target(&mut run);
+            target(&mut run["asked"]["event"]);
+            rig.put(RUNS, &run).await;
+            let msg = sent(&of(&run), |m| {
+                m["env"].as_object_mut().unwrap().remove("to");
+                m["env"]["to_parts"] = worker.clone();
+            });
+            let mut ask = json!({"id":"ask-a","kind":"build","ref":FIRST,"purpose":"ready",
+                "expected":"release","head":H1,"role":"implementor"});
+            if let Some(snapshot) = snapshot {
+                ask["ready_flow"] = snapshot.clone();
+            }
+            let card = json!({"seat":worker,"repo":"demo","issue":12,"asks":[ask],
+                "bindings":[{"number":1,"host":"one","account":"login","model":"model-a"}]});
+            let bus = &rig.bus;
+            bus.hub.doc_create(&key, card).await.unwrap();
+            let rules = rig
+                .memory
+                .connect("rules")
+                .doc_create(RULES, json!({}))
+                .await
+                .unwrap()
+                .0;
+            let doc = Arc::new(tokio::sync::Mutex::new(Record::unknown(name)));
+            let id = "20261218T000000Z-one-impl-demo-12-1-2";
+            let mut job = Job {
+                id: id.into(),
+                turn: json!({"id":id,"binding":1,"started_at":"20261218T000000Z",
+                    "notes":[msg.env.id],"end_id":"end-result"}),
+                request: json!({"notes":[{"note":msg.to_json()}]}),
+                delivered: false,
+                ready: false,
+                read: None,
+                tree: None,
+            };
+            if let Some(current) = current {
+                job.turn["flow"] = current.clone();
+                job.request["flow"] = current.clone();
+            }
+            let begun = work::begin(
+                bus,
+                &doc,
+                &mut job,
+                Some(&msg),
+                rules,
+                None,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(begun, work::Begun::Started));
+            let saved = bus.hub.doc_get(&key).await.unwrap().unwrap().value;
+            assert_eq!(saved["turn"].get("flow"), expected);
+            assert_eq!(job.turn.get("flow"), expected);
+            assert_eq!(job.request.get("flow"), expected);
+            assert_eq!(
+                job.request["notes"][0]["matched"].get("ready_flow"),
+                snapshot
+            );
+        }
+    }
+
     /// The tester's retry keeps the request, with the id of the first run in it. A wait
     /// that names the retry ends by it, but only where the first run gave no result.
     #[tokio::test(start_paused = true)]
@@ -3027,7 +3113,9 @@ mod tests {
         let rig = Rig::new();
         let mut made = ready_build();
         made["ready_placement"] = json!("build and test here");
-        let ask = json!({"id":"ask-a","kind":"build","ref":FIRST,"purpose":"ready","expected":"release","head":H1});
+        let rule = json!({"id":"demo","rev":17,"needs":["tested-alone"]});
+        let ask = json!({"id":"ask-a","kind":"build","ref":FIRST,"purpose":"ready",
+            "expected":"release","head":H1,"ready_flow":rule});
         let mut old = release(LATER);
         old["host"] = made["host"].clone();
         let late = of(&old);
@@ -3054,7 +3142,9 @@ mod tests {
         let msg = of(&result);
         assert!(rig.proves(&ask, &msg).await.is_none());
         rig.put(BUILDS, &next).await;
-        assert_eq!(rig.proves(&ask, &msg).await, Some(json!(STRAY)));
+        let matched = prove(&rig.bus, &desk(), &ask, &msg).await.unwrap().unwrap();
+        assert_eq!(matched["ref"], STRAY);
+        assert_eq!(matched["ready_flow"], rule);
         assert!(rig.proves(&ask, &late).await.is_none());
         let advanced = changed(&ask, |a| a["ref"] = json!(STRAY));
         assert_eq!(rig.proves(&advanced, &msg).await, Some(json!(STRAY)));
