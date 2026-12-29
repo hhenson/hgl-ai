@@ -535,13 +535,18 @@ offer still stands. A failed or inconclusive check keeps the attempt and
 shows the PR in live health. A closed or landed PR retires its attempt.
 A negative check releases the PR. A new attempt requires a live offer
 and fresh checks. A separate record under the attempt key keeps both
-pinned commits, the observed remote head and the original Ready. If the
-branch moves without another author turn, the original host checks once
-more for a delayed push. Only the merge commit proved by the check can
-receive the Ready, even when the branch has advanced beyond that merge.
+pinned commits, the observed remote head, the head and revision seen
+in PR state, and the original Ready. A lagging state snapshot or a metadata
+update alone does not trigger another check. Under the work lock the
+original host selects a pair whose branch moved without another author
+turn and checks once more for a delayed push. Only the merge commit
+proved by the check can receive the Ready, even when the branch has
+advanced beyond that merge.
 
 `doc.bridge.follow.<repo>.<pr>` records the outcome before delivery.
-The previous input is kept under `doc.bridge.followed` before replacement.
+Both fresh and recovered results save the previous input under
+`doc.bridge.followed` before replacing it. The new journal keeps the IDs
+of outstanding conflict notes so they retain priority across restarts.
 A stale reply spends its input there without reporting a merge. A new
 revision alone never spends another attempt. Only a push advances `last_push`.
 

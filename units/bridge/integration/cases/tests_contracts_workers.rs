@@ -3980,14 +3980,22 @@ async fn an_uncertain_push_without_an_offer_only_checks_ancestry() {
     assert_eq!(w.roles.runs().len(), 2);
     assert!(w.h.events("evt.roles.ready").is_empty());
 
+    // Another target settled while the first push appeared absent.
+    let journal = "doc.bridge.follow.demo.44";
+    let prior = json!({"issue":12,"head":expected["head"],"main":H2,
+        "last_push":null,"result":expected["head"],"conflict":false});
+    bridge.doc_create(journal, prior).await.unwrap();
     // The proved merge can be behind the tip at the time of the check.
     row["head"] = example("moved-head")["result"]["head"].clone();
     state.doc_update(pr, row, at).await.unwrap();
     w.roles.answers(pushed["result"].clone());
     let running = w.start().await;
-    let journal = "doc.bridge.follow.demo.44";
     let saved = w.until(journal, |row| row["sent"].is_string()).await;
     running.stop().await.unwrap();
+    let archived = bridge.doc_keys("doc.bridge.followed.").await.unwrap();
+    assert_eq!(archived.len(), 1);
+    let displaced = bridge.doc_get(&archived[0]).await.unwrap().unwrap();
+    assert_eq!(displaced.value["main"], H2);
     let merge = &pushed["result"]["head"];
     assert_eq!(&saved["result"], merge);
     assert!(bridge.doc_get(key).await.unwrap().is_none());

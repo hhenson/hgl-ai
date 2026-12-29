@@ -41,8 +41,55 @@ pub(super) async fn health(bus: &Bus) -> Result<Option<kit::Check>> {
     }))
 }
 
+fn pr_closed(doc: &Doc) -> bool {
+    doc.value["closed"] == true || !doc.value["landed"].is_null()
+}
+
 fn pending(row: &Value) -> bool {
     row.get("pending").is_some() || (row["conflict"] == true && row["sent"].is_null())
+}
+
+// Sent conflicts can outlive the input occupying the public journal.
+// Carry only their note IDs, and discard each once it ends or moves.
+async fn outstanding(bus: &Bus, doc: &Doc) -> Result<Vec<String>> {
+    let input = Input::saved(doc).context("invalid follow journal")?;
+    let seat = json!(input.worker("impl"));
+    let mut ids = Vec::new();
+    let mut candidates = list(&doc.value, "priority").to_vec();
+    let mut unsent = None;
+    if doc.value["conflict"] == true {
+        let current = input.id(true);
+        candidates.push(json!(current));
+        if doc.value["sent"].is_null() {
+            unsent = Some(current);
+        }
+    }
+    for candidate in candidates {
+        let id = candidate.as_str().context("invalid conflict note id")?;
+        let note = bus.hub.doc_get(&dispatch::note_key(id)).await?;
+        if let Some(note) = note
+            && (!note.value["end"].is_null() || note.value["seat"] != seat)
+        {
+            continue;
+        }
+        if unsent.as_deref() == Some(id) || bus.hub.fetch(id).await?.is_some() {
+            ids.push(id.to_owned());
+        }
+    }
+    Ok(ids)
+}
+
+async fn archive(bus: &Bus, doc: &Doc, next: &mut Value) -> Result<()> {
+    let prior = Input::saved(doc).context("invalid saved follow")?;
+    let key = format!("doc.bridge.followed.{}", prior.id(false));
+    if bus.hub.doc_get(&key).await?.is_none() {
+        bus.hub.doc_create(&key, json!(prior)).await?;
+    }
+    let ids = outstanding(bus, doc).await?;
+    if !ids.is_empty() {
+        next["priority"] = json!(ids);
+    }
+    Ok(())
 }
 
 /// Called with the same reservation that will be carried into the turn.
@@ -58,6 +105,9 @@ pub(super) async fn blocked(bus: &Bus, seat: &Seat, taking: Option<&str>) -> Res
     let prefix = format!("{JOURNAL}{token}.");
     let direct = bus.direct();
     let hold = || direct.hub.doc_hold(JOURNAL);
+    let relevant = |row: &Value| {
+        row["issue"] == *issue && (row["conflict"] == true || row["priority"].is_array())
+    };
     let mut rows = Vec::new();
     match bus.bound.conflicts.get_or_try_init(hold).await {
         Ok(held) => {
@@ -66,7 +116,7 @@ pub(super) async fn blocked(bus: &Bus, seat: &Seat, taking: Option<&str>) -> Res
                 if !name.starts_with(&prefix) {
                     break;
                 }
-                if doc.value["issue"] == *issue && doc.value["conflict"] == true {
+                if relevant(&doc.value) {
                     rows.push(doc.clone());
                 }
             }
@@ -74,8 +124,7 @@ pub(super) async fn blocked(bus: &Bus, seat: &Seat, taking: Option<&str>) -> Res
         Err(kit::HubError::Invalid(_)) => {
             for name in bus.hub.doc_keys(&prefix).await? {
                 if let Some(doc) = bus.hub.doc_get(&name).await?
-                    && doc.value["issue"] == *issue
-                    && doc.value["conflict"] == true
+                    && relevant(&doc.value)
                 {
                     rows.push(Arc::new(doc));
                 }
@@ -85,18 +134,10 @@ pub(super) async fn blocked(bus: &Bus, seat: &Seat, taking: Option<&str>) -> Res
     }
     let mut waiting = false;
     for doc in rows {
-        let input = Input::saved(&doc).context("invalid follow conflict")?;
-        let id = input.id(true);
-        if taking == Some(id.as_str()) {
-            return Ok(false);
-        }
-        let note = bus.hub.doc_get(&dispatch::note_key(&id)).await?;
-        if let Some(note) = note
-            && (!note.value["end"].is_null() || note.value["seat"] != json!(seat))
-        {
-            continue;
-        }
-        if pending(&doc.value) || bus.hub.fetch(&id).await?.is_some() {
+        for id in outstanding(bus, &doc).await? {
+            if taking == Some(id.as_str()) {
+                return Ok(false);
+            }
             waiting = true;
         }
     }
@@ -733,12 +774,26 @@ impl Input {
         Ok(turns)
     }
 
+    async fn state_pr(&self, bus: &Bus) -> Result<Option<Doc>> {
+        let token = key_token(&self.repo).map_err(anyhow::Error::msg)?;
+        let key = format!("doc.state.pr.{token}.{}", self.pr);
+        let doc = bus.hub.doc_get(&key).await?;
+        let ours = |d: &Doc| d.value["repo"] == self.repo && d.value["number"] == self.pr;
+        Ok(doc.filter(ours))
+    }
+
     // A negative proof ends the attempt. Keep its evidence under a
     // separate key so a fresh offer can compete for the vacant PR slot.
     async fn remember(&self, bus: &Bus, flight: &str, doc: &Doc, head: &Value) -> Result<()> {
         let key = format!("{flight}.{}", self.id(false));
         let mut row = doc.value.clone();
         row["observed"] = head.clone();
+        // The forge and state can disagree already at the first check.
+        // Do not spend the recheck on that same disagreement.
+        if let Some(pr) = self.state_pr(bus).await? {
+            row["state_head"] = pr.value["head"].clone();
+            row["state_revision"] = json!(pr.revision.0);
+        }
         if row.get("turns").is_none() {
             row["turns"] = self.turns(bus).await?;
         }
@@ -757,36 +812,49 @@ impl Input {
 
     // Reserve the same PR slot for a late check before any fresh offer
     // for the changed head. A crash after reservation repeats only a check.
-    async fn late(&self, bus: &Bus, flight: &str, pr: &Value) -> Result<bool> {
+    async fn late(&self, bus: &Bus, flight: &str, state: &Doc) -> Result<bool> {
+        let pr = &state.value;
+        let mut due = false;
         let prefix = format!("{flight}.");
         for key in bus.hub.doc_keys(&prefix).await? {
             let Some(doc) = bus.hub.doc_get(&key).await? else {
                 continue;
             };
             let input = Self::saved(&doc).context("invalid retained follow pair")?;
-            let closed = pr["closed"] == true || !pr["landed"].is_null();
-            if closed || doc.value["turns"] != input.turns(bus).await? {
+            if pr_closed(state) || doc.value["turns"] != input.turns(bus).await? {
                 bus.hub.doc_delete(&key, doc.revision).await?;
                 continue;
             }
-            if !pr["head"].is_string() || pr["head"] == doc.value["observed"] {
+            let baseline = doc.value["state_revision"].as_u64().unwrap_or_default();
+            if !pr["head"].is_string()
+                || state.revision.0 <= baseline
+                || pr["head"] == doc.value["state_head"]
+            {
                 continue;
             }
-            // State may still show the input head when the checker has
-            // already observed a different remote tip.
-            if pr["head"] == input.head && doc.value["observed"] != input.head {
-                continue;
-            }
-            if doc.value["host"] == bus.host()? && input == *self {
+            if pr["head"] == doc.value["observed"] || !doc.value["state_head"].is_string() {
+                // State caught up with the check, or this is the first
+                // state observation. Establish a baseline for later moves.
                 let mut row = doc.value;
-                row.as_object_mut().unwrap().remove("observed");
-                row["recheck"] = json!(true);
-                bus.hub.doc_create(flight, row).await?;
-                bus.hub.doc_delete(&key, doc.revision).await?;
+                row["state_head"] = pr["head"].clone();
+                row["state_revision"] = json!(state.revision.0);
+                bus.hub.doc_update(&key, row, doc.revision).await?;
+                continue;
             }
-            return Ok(true);
+            due = true;
+            if doc.value["host"] != bus.host()? || input.issue != self.issue {
+                continue;
+            }
+            // The watcher that won the reservation may be for a different
+            // retained pair of this PR. Promote the due pair itself.
+            let mut row = doc.value;
+            row.as_object_mut().unwrap().remove("observed");
+            row["recheck"] = json!(true);
+            bus.hub.doc_create(flight, row).await?;
+            bus.hub.doc_delete(&key, doc.revision).await?;
+            break;
         }
-        Ok(false)
+        Ok(due)
     }
 
     async fn apply(
@@ -821,17 +889,14 @@ impl Input {
                 }
                 return Ok(());
             }
-            if input == *self {
-                self.forget_pair(bus, &flight).await?;
-                return Ok(());
-            }
+            input.forget_pair(bus, &flight).await?;
         }
-        let pr_key = format!("doc.state.pr.{token}.{}", self.pr);
-        let pr = bus.hub.doc_get(&pr_key).await?;
-        let pr = pr.as_ref().map_or(&Value::Null, |doc| &doc.value);
-        let ours = pr["repo"] == self.repo && pr["number"] == self.pr;
-        let closed = ours && (pr["closed"] == true || !pr["landed"].is_null());
-        if started.is_none() && ours && self.late(bus, &flight, pr).await? {
+        let state = self.state_pr(bus).await?;
+        let closed = state.as_ref().is_some_and(pr_closed);
+        if started.is_none()
+            && let Some(pr) = &state
+            && self.late(bus, &flight, pr).await?
+        {
             // The watch can run while this same reservation is still held.
             // Handle a promoted pair here before releasing the reservation.
             started = bus.hub.doc_get(&flight).await?;
@@ -839,23 +904,27 @@ impl Input {
                 return Ok(());
             }
         }
-        if let Some(doc) = &started {
+        let selected = if let Some(doc) = &started {
             // Before the compare-and-set to armed, no command may start.
             if doc.value["prepared"] == true || closed {
                 bus.hub.doc_delete(&flight, doc.revision).await?;
                 return Ok(());
             }
             let input = Self::saved(doc).context("invalid follow attempt")?;
-            if input != *self || doc.value["host"] != bus.host()? {
+            if input.issue != self.issue || doc.value["host"] != bus.host()? {
                 return Ok(());
             }
             if doc.value["recheck"] == true {
-                self.forget_pair(bus, &flight).await?;
+                input.forget_pair(bus, &flight).await?;
             }
-        } else if closed {
-            return Ok(());
-        }
-        let attempt = format!("doc.bridge.followed.{}", self.id(false));
+            input
+        } else {
+            if closed || old.as_ref().and_then(Self::saved).as_ref() == Some(self) {
+                return Ok(());
+            }
+            self.clone()
+        };
+        let attempt = format!("doc.bridge.followed.{}", selected.id(false));
         if started.is_none() && bus.hub.doc_get(&attempt).await?.is_some() {
             return Ok(());
         }
@@ -877,13 +946,6 @@ impl Input {
             };
             if blocked(bus, author, None).await? {
                 return Ok(());
-            }
-            // Preserve the previous tuple before replacing the public journal.
-            if let Some(input) = old.as_ref().and_then(Self::saved) {
-                let prior = format!("doc.bridge.followed.{}", input.id(false));
-                if bus.hub.doc_get(&prior).await?.is_none() {
-                    bus.hub.doc_create(&prior, json!(input)).await?;
-                }
             }
             let ready = snapshot.ready;
             let live = self.authorized(bus, author, &token, activity).await?;
@@ -909,7 +971,7 @@ impl Input {
             }
             (armed, Some(at), ready, last)
         };
-        let result = match self.invoke(bus, roles, offer).await {
+        let result = match selected.invoke(bus, roles, offer).await {
             Err(error) if offer.is_some() && error.is::<chores::NotStarted>() => {
                 bus.hub.doc_delete(&flight, saved).await?;
                 return Err(error);
@@ -922,13 +984,14 @@ impl Input {
             && result["outcome"] == "not_pushed"
         {
             if doc.value["recheck"] != true {
-                self.remember(bus, &flight, doc, &result["head"]).await?;
+                let head = &result["head"];
+                selected.remember(bus, &flight, doc, head).await?;
             }
             bus.hub.doc_delete(&flight, saved).await?;
             return Ok(());
         }
         let now = bus.hub.clock().now();
-        let Some(mut row) = self.settled(previous, &result, ready, now)? else {
+        let Some(mut row) = selected.settled(previous, &result, ready, now)? else {
             // A classified stale input is spent, but is no settled merge.
             bus.hub.doc_create(&attempt, result).await?;
             bus.hub.doc_delete(&flight, saved).await?;
@@ -937,14 +1000,19 @@ impl Input {
         if row["last_push"].is_null() {
             row["last_push"] = json!(last);
         }
+        // Every replacement, including a recovered push, preserves the
+        // displaced input before the journal compare-and-set.
+        if let Some(doc) = &old {
+            archive(bus, doc, &mut row).await?;
+        }
         bus.check("doc.bridge.follow.v1", &row)?;
         let at = bus.put(&key, row.clone(), old.map(|d| d.revision)).await?;
-        self.forget_pair(bus, &flight).await?;
+        selected.forget_pair(bus, &flight).await?;
         bus.hub.doc_delete(&flight, saved).await?;
         if pending(&row)
             && let Some(author) = author
         {
-            self.deliver(bus, &author, &key, &row, at).await?;
+            selected.deliver(bus, &author, &key, &row, at).await?;
         }
         Ok(())
     }
@@ -1143,6 +1211,53 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn first_pair_can_check_the_second_after_a_real_head_change() -> Result<()> {
+        let (bus, state) = Bus::test_with_state();
+        let mut first = offers(&bus, &offer(&bus)).pop().unwrap();
+        let mut second = first.clone();
+        second.main = "f".repeat(40);
+        if first.id(false) > second.id(false) {
+            std::mem::swap(&mut first, &mut second);
+        }
+        let flight = "doc.bridge.following.demo.40";
+        let key = "doc.state.pr.demo.40";
+        let intermediate = "b".repeat(40);
+        let remote = "c".repeat(40);
+        let moved = "d".repeat(40);
+        let mut pr = json!({"repo":"demo","number":40,"head":intermediate});
+        let at = state.doc_create(key, pr.clone()).await?;
+        for (input, observed) in [(&first, &moved), (&second, &remote)] {
+            let mut doc = offer(&bus);
+            doc.value = json!(input);
+            doc.value["host"] = json!(bus.host()?);
+            let head = json!(observed);
+            input.remember(&bus, flight, &doc, &head).await?;
+        }
+
+        // Neither the stale intermediate head nor a newer revision with
+        // that same head is evidence of a move after the negative check.
+        let activity = ActivityDocs::default();
+        let run = || first.apply(&bus, None, PathBuf::new(), &activity, None);
+        run().await?;
+        pr["draft"] = json!(true);
+        let at = state.doc_update(key, pr.clone(), at).await?;
+        run().await?;
+        assert!(bus.hub.doc_get(flight).await?.is_none());
+
+        // The first pair matches the new head. The second must reach the
+        // checker even though the first pair won the tree reservation.
+        pr["head"] = json!(moved);
+        state.doc_update(key, pr, at).await?;
+        assert!(run().await.unwrap_err().is::<chores::NotStarted>());
+        let armed = bus.hub.doc_get(flight).await?.unwrap();
+        assert_eq!(Input::saved(&armed), Some(second));
+        assert_eq!(armed.value["recheck"], true);
+        let retained = format!("{flight}.{}", first.id(false));
+        assert!(bus.hub.doc_get(&retained).await?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn saved_conflict_replays_without_a_live_offer_or_roles() -> Result<()> {
         let bus = Bus::test_bus();
         let input = offers(&bus, &offer(&bus)).pop().unwrap();
@@ -1175,6 +1290,18 @@ mod tests {
         assert_eq!(saved["paths"], result["paths"]);
         let id = input.id(true);
         let note = bus.hub.fetch(&id).await?.unwrap();
+        // A recovered push displaces the conflict before the worker takes it.
+        let conflict = bus.hub.doc_get(key).await?.unwrap();
+        let mut recovered = input.clone();
+        recovered.main = "f".repeat(40);
+        let push = json!({"outcome":"pushed","head":"c".repeat(40)});
+        let mut next = recovered.settled(&saved, &push, None, now)?.unwrap();
+        archive(&bus, &conflict, &mut next).await?;
+        bus.hub.doc_update(key, next, conflict.revision).await?;
+        let prior = format!("doc.bridge.followed.{}", input.id(false));
+        let archived = bus.hub.doc_get(&prior).await?.unwrap();
+        assert_eq!(archived.value, json!(input));
+
         // Restart with no local knowledge of the delivery.
         let mut restarted = bus.clone();
         restarted.bound = Default::default();
