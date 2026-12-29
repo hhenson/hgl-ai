@@ -548,6 +548,17 @@ so a reply or a closure passes the notes that wait (#2538).
 that is not void is in force. Every rule on them is a function of the document
 read, and every write is guarded by its revision.
 
+At the start of an implementor's turn the bridge takes the first `flow` row
+that matches the repository. A missing `when` matches all repositories.
+The bridge skips rows that require class, risk, labels or authors. Matching
+those conditions is for a later piece.
+
+The request and the seat's `turn.flow` carry the row's id, its own revision
+and the Ready needs. An omitted `ready` step means `tested-alone`. A Ready
+must copy that whole value into `rule`, even after a rules change. With no
+matching row the turn uses today's needs and omits both fields. Pin updaters
+always omit them.
+
 Before publishing Ready, a worker saves the current EVT tail in
 `turn.ready_tail` under that revision. Ready can take only the next place.
 If the place is still open, the bridge handling `--over` takes it with

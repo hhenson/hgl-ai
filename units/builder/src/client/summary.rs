@@ -75,6 +75,7 @@ pub fn cancelled(mut s: Summary, reason: &str) -> Summary {
         s.slot_reason = None;
         s.log_dir.clear();
         s.steps.clear();
+        s.resources.clear();
         s.total_steps = None;
         s.errors.clear();
         s.errors_total = 0;
