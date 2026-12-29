@@ -50,6 +50,14 @@ pub trait Source {
     /// Whether `path` exists in the tree (as a file or a directory), without reading any
     /// file's content, following a link, or exposing Git metadata.
     fn exists(&self, path: &str) -> Result<bool>;
+    /// Read a symlink target without following it. For request trees, callers interpret
+    /// a file at a path reserved for a symlink as the target text.
+    fn link_target(&self, path: &str) -> Result<Option<String>> {
+        if self.exists(path)? {
+            return Ok(None);
+        }
+        self.read(path)
+    }
     /// The names of the directories under `units/` that hold a path of the tree.
     fn units(&self) -> Result<BTreeSet<String>> {
         Ok(self.paths()?.iter().filter_map(|p| unit_of(p)).collect())
@@ -465,6 +473,10 @@ impl Source for Mem {
         Ok(self.0.get(path).cloned())
     }
 
+    fn link_target(&self, path: &str) -> Result<Option<String>> {
+        self.read(path)
+    }
+
     fn exists(&self, path: &str) -> Result<bool> {
         let want_dir = path.ends_with('/');
         let path = path.strip_suffix('/').unwrap_or(path);
@@ -547,6 +559,26 @@ impl Input {
 mod tests {
     use super::*;
     use std::io::{Error, ErrorKind};
+
+    #[cfg(unix)]
+    #[test]
+    fn checkout_reads_only_terminal_symlinks_as_link_targets() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join("dir")).unwrap();
+        fs::write(root.join("file"), "dir").unwrap();
+        symlink("dir", root.join("mirror")).unwrap();
+        symlink("../file", root.join("dir").join("nested")).unwrap();
+
+        let checkout = Checkout(root.to_owned());
+        let target = checkout.link_target("mirror").unwrap();
+        assert_eq!(target.as_deref(), Some("dir"));
+        for path in ["file", "dir", "missing", "mirror/nested"] {
+            assert_eq!(checkout.link_target(path).unwrap(), None, "{path}");
+        }
+    }
 
     #[test]
     fn one_windows_component_never_changes_the_directory_or_selects_a_device() {

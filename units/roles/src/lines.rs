@@ -334,9 +334,9 @@ async fn prepare(env: &Env, j: &Job, control: &mut Control<'_>) -> Result<()> {
             state,
         });
     }
-    let base = base::load(env, j, rules, &extra, control).await;
     // The turn runs once, so nothing was set before.
     let _ = j.lines.set(Plan { groups });
+    let base = base::load(env, j, rules, &extra, control).await;
     let _ = j.base.set(base);
     Ok(())
 }

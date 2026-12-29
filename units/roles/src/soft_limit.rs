@@ -947,7 +947,7 @@ mod tests {
           "result":{"messages":[],"outcome":"failed","failure":{"turn_id":j.turn_id,"why":"stop","ending":{"kind":"controller-ended","reason":"stop"}}}});
         let dir = crate::inputs::staged(|name| name.ends_with(".schema.json"));
         let mut contracts = Contracts::open(&[dir.path().to_owned()]).unwrap();
-        let errors = contracts.check("cmd.roles.turn.v2", &record);
+        let errors = contracts.check("cmd.roles.turn.v3", &record);
         assert!(errors.is_empty(), "{errors:?}");
         end.as_object_mut().unwrap().remove("warning");
         assert_eq!(
