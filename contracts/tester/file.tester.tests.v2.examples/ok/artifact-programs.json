@@ -1,0 +1,41 @@
+{
+  "repo": "hgl-ai",
+  "unit": "tree",
+  "step": [
+    {
+      "name": "tree-soak",
+      "on": [
+        "nightly",
+        "release"
+      ],
+      "run": "tests/hgl-ai-tree-soak --format=json --rounds 200",
+      "platforms": [
+        "linux",
+        "macos"
+      ],
+      "parallel_safe": true,
+      "memcap_gb": 40,
+      "time": "40m",
+      "parser": "cargo",
+      "needs": [
+        "tool:git"
+      ]
+    },
+    {
+      "name": "git-fixtures-integration",
+      "run": "tests/hgl-ai-tree-integration --format=json tests:: --skip clean:: --skip layout::",
+      "platforms": [
+        "linux",
+        "macos"
+      ],
+      "parallel_safe": true,
+      "memcap_gb": 32,
+      "time": "40m",
+      "parser": "cargo",
+      "needs": [
+        "tool:git",
+        "tool:nats-server"
+      ]
+    }
+  ]
+}

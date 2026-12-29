@@ -1,0 +1,26 @@
+{
+  "repo": "hgl-compiler",
+  "unit": "repository",
+  "release": {
+    "paths": [
+      "docs/releases"
+    ]
+  },
+  "step": [
+    {
+      "name": "test",
+      "run": "tests/test",
+      "paths": [
+        "src/**"
+      ]
+    },
+    {
+      "name": "test-full",
+      "run": "tests/test --full",
+      "on": [
+        "nightly",
+        "release"
+      ]
+    }
+  ]
+}

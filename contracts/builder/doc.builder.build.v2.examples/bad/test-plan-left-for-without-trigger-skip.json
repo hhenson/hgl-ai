@@ -1,0 +1,100 @@
+{
+  "v": 1,
+  "id": "20261229-090000-6210ab",
+  "repo": "hgl_core",
+  "head": "6210f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d9e",
+  "host": "build-a",
+  "platform": "linux",
+  "arch": "x86_64",
+  "executor": "local",
+  "started_at": "20261229T090000Z",
+  "log_dir": "",
+  "purpose": "ready",
+  "unit": "repository",
+  "notify_parts": {
+    "kind": "worker",
+    "role": "impl",
+    "repo": "hgl_core",
+    "issue": 31
+  },
+  "recipe_rev": 3,
+  "status": "pass",
+  "steps": [
+    {
+      "name": "compile",
+      "status": "pass"
+    },
+    {
+      "name": "docs",
+      "status": "skipped",
+      "selection": "unrelated"
+    },
+    {
+      "name": "compile-sanitize",
+      "status": "skipped",
+      "trigger_skip": "trigger-mismatch",
+      "left_for": "train"
+    }
+  ],
+  "test": {
+    "release": true
+  },
+  "compared": "2b4d6f8091a3b5c7d9e1f3a5b7c9d0e2f4a6b8ca",
+  "test_plan": [
+    {
+      "name": "test"
+    },
+    {
+      "name": "docs-links",
+      "selection": "unrelated"
+    },
+    {
+      "name": "test-full",
+      "trigger_skip": "trigger-mismatch"
+    },
+    {
+      "name": "sdk-sanitize",
+      "left_for": "train"
+    }
+  ],
+  "asked": {
+    "request": {
+      "env": {
+        "id": "ask-ready-step-left-for-train",
+        "kind": "req.builder.run",
+        "v": 2,
+        "time": "20261229T085955Z",
+        "sender": "bridge.host-a",
+        "about": {
+          "repo": "hgl_core",
+          "issue": 31,
+          "head": "6210f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d9e"
+        },
+        "seat_parts": {
+          "kind": "worker",
+          "role": "impl",
+          "repo": "hgl_core",
+          "issue": 31
+        },
+        "role": "implementor",
+        "account": "worker-a",
+        "model": "vendor/model-1",
+        "until": "20261229T090455Z",
+        "reply": "_INBOX.bridge.host-a.6210"
+      },
+      "body": {
+        "id": "20261229-090000-6210ab",
+        "repo": "hgl_core",
+        "issue": 31,
+        "head": "6210f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d9e",
+        "purpose": "ready",
+        "unit": "repository",
+        "platform": "linux",
+        "arch": "x86_64",
+        "test": {
+          "release": true
+        }
+      }
+    }
+  }
+}

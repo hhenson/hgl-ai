@@ -1,0 +1,8 @@
+{
+  "name": "test",
+  "run": "cargo test --locked",
+  "memcap_gb": 16,
+  "memory_per_job_mib": 1024,
+  "job_budget_mib": 8192,
+  "min_jobs": 4
+}

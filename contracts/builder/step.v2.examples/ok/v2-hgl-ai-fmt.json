@@ -1,0 +1,22 @@
+{
+  "name": "fmt",
+  "run": "cargo fmt --all --check",
+  "platforms": ["linux", "macos"],
+  "paths": [
+    "crates/**",
+    "Cargo.*",
+    ".cargo/**",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    "web/**",
+    "recipes/**",
+    "ci/**"
+  ],
+  "cargo_group": "fmt",
+  "parallel_safe": true,
+  "memcap_gb": 4,
+  "time": "10m",
+  "parser": "lines",
+  "needs": ["tool:cargo"],
+  "patterns": {"error": ["^Diff in (?P<file>.+?):(?P<line>\\d+):"]}
+}

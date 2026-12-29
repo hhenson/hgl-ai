@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "summary.v1: v2's `Summary` (crates/proto/src/build.rs), whole, with its wire names, its value types and its required fields (those without `serde(default)`). A part, not a message: an example is the value. The one definition of a run's summary: `evt.builder.built`, `evt.builder.not_run`, `doc.builder.build`, `evt.tester.verdict`, `evt.tester.not_run`, `doc.tester.run` and the notes `note.build` and `note.test` take it by `$ref` and add their own fields beside it. Who fills what: the builder the rows of build steps and no `tests`; the tester the rows of test steps, `tests` and the verdict. What names the run is the same in both. Added: `arch`, `usual_ms`, `admission`, and `reserved_bytes` and `peak_at_us` of a step.",
+  "description": "summary.v1: v2's `Summary` (crates/proto/src/build.rs), whole, with its wire names, its value types and its required fields (those without `serde(default)`). A part, not a message: an example is the value. The one definition of a run's summary: `evt.builder.built`, `evt.builder.not_run`, `doc.builder.build`, `evt.tester.verdict`, `evt.tester.not_run`, `doc.tester.run` and the notes `note.build` and `note.test` take it by `$ref` and add their own fields beside it. Who fills what: the builder the rows of build steps and no `tests`; the tester the rows of test steps, `tests` and the verdict. What names the run is the same in both. Added: `arch`, `usual_ms`, `admission`, and `reserved_bytes`, `peak_at_us` and `left_for` of a step.",
   "type": "object",
   "properties": {
     "v": {"description": "v2 `BUILD_VERSION`.", "const": 1},
@@ -173,6 +173,10 @@
           "trigger_skip": {
             "enum": ["main-only", "release-only", "main-release-only", "trigger-mismatch"]
           },
+          "left_for": {
+            "description": "Added (hgl-ai#6210): the run that this step is left for. `train`: the `on` of the step names `train` and not `pull-request` (`step.v2`), and this is a Ready build or its tests, so the step waits for the gate. Only on a `skipped` row, beside `trigger_skip` `trigger-mismatch`, which a reader without this field still understands. It is no pass: nothing has judged the step. A `ready` result with such a row, also one of the same tree, proves no gate and is not reused for a run that has to run the step, and a gate has no such row. Absent where a Ready build of a release cut runs the steps of the night, since its gate does too.",
+            "enum": ["train"]
+          },
           "changed_paths": {"type": "integer", "minimum": 0},
           "log": {"type": "string"},
           "log_bytes": {"type": "integer", "minimum": 0},
@@ -184,7 +188,20 @@
             "items": {"type": "string"}
           }
         },
-        "required": ["name", "status"]
+        "required": ["name", "status"],
+        "oneOf": [
+          {},
+          {
+            "description": "Refused: only a `skipped` step is left for another run.",
+            "properties": {"status": {"enum": ["running", "pass", "fail", "not-run", "stopped"]}},
+            "required": ["left_for"]
+          },
+          {
+            "description": "Refused: `left_for` without `trigger_skip`.",
+            "properties": {"trigger_skip": {"type": "null"}},
+            "required": ["left_for"]
+          }
+        ]
       }
     },
     "waiting_jobs": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},

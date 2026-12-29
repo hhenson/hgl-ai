@@ -1,0 +1,69 @@
+{
+  "repo": "hgl_jetbrains_plugin",
+  "env": {"CXX": "g++-15"},
+  "step": [
+    {
+      "name": "compiler",
+      "run": "set -eu\n: \"${HOME:?HOME is not set}\"\ndest=\"$HGL_AI_BUILD_DIR/test-compiler\"\nsdk=\"$HGL_AI_BUILD_DIR/sdk\"\ndeps=\"$HGL_AI_BUILD_DIR/deps\"\nenv_file=\"$HGL_AI_BUILD_DIR/hgl-test-compiler.env\"\npin=$(cat -- tools/test-compiler.pin)\necho \"hgl_jetbrains_plugin test compiler pin $pin\"\n# The script prints one line, HGL_TEST_CLI=<path>; its progress goes to stderr.\n# Keep hgl where refresh_doc_fixture.py expects it: <checkout>/target/debug/hgl.\nline=$(CARGO_TARGET_DIR=\"$dest/target\" HGL_HGRAPH_SDK=\"$sdk\" HGL_HGRAPH_DEPS=\"$deps\" tools/build_test_compiler.sh \"$dest\")\ncase $line in\n  HGL_TEST_CLI=/*) ;;\n  *) echo \"compiler: tools/build_test_compiler.sh printed no HGL_TEST_CLI path\" >&2; exit 1 ;;\nesac\n{\n  printf '%s\\n' \"$line\"\n  printf 'HGL_HGRAPH_SDK=%s\\n' \"$sdk\"\n  printf 'HGL_HGRAPH_DEPS=%s\\n' \"$deps\"\n} > \"$env_file\"\n",
+      "platforms": ["linux"],
+      "memcap_gb": 56,
+      "time": "60m",
+      "parser": "lines",
+      "patterns": {
+        "error": ["^error(\\[[A-Za-z0-9]+\\])?: .+$", "^CMake Error.*$", "^cargo: error: .+$"],
+        "warning": ["^warning: .+$", "^CMake Warning.*$"]
+      },
+      "needs": ["tool:cargo", "tool:git", "tool:g++-15", "tool:micromamba"]
+    },
+    {
+      "name": "parser-fixtures",
+      "run": "set -eu\ntools/refresh_test_data.sh\ntest -z \"$(git status --porcelain -- src/test/testData/parser)\"\n",
+      "platforms": ["linux"],
+      "memcap_gb": 2,
+      "time": "10m",
+      "parser": "lines",
+      "needs": ["tool:python3", "tool:git"]
+    },
+    {
+      "name": "documentation-fixture",
+      "run": "set -eu\npython3 tools/refresh_doc_fixture.py \"$HGL_AI_BUILD_DIR/test-compiler\"\ngit diff --exit-code -- src/test/testData/documentation\n",
+      "platforms": ["linux"],
+      "memcap_gb": 2,
+      "time": "10m",
+      "parser": "lines",
+      "needs": ["tool:python3", "tool:git", "step:compiler"]
+    },
+    {
+      "name": "gradle",
+      "run": "set -eu\n: \"${HOME:?HOME is not set}\"\nenv_file=\"$HGL_AI_BUILD_DIR/hgl-test-compiler.env\"\n[ -f \"$env_file\" ] || {\n  echo \"gradle: $env_file is missing; the compiler step did not run\" >&2\n  exit 1\n}\nhgl_test_cli=$(sed -n 's/^HGL_TEST_CLI=//p' \"$env_file\" | head -n 1)\nsdk=$(sed -n 's/^HGL_HGRAPH_SDK=//p' \"$env_file\" | head -n 1)\ndeps=$(sed -n 's/^HGL_HGRAPH_DEPS=//p' \"$env_file\" | head -n 1)\n[ -n \"$hgl_test_cli\" ] && [ -x \"$hgl_test_cli\" ] || {\n  echo \"gradle: no compiler at $hgl_test_cli\" >&2; exit 1\n}\n[ -d \"$sdk\" ] || { echo \"gradle: no native SDK at $sdk\" >&2; exit 1; }\n[ -x \"$deps/bin/cmake\" ] || { echo \"gradle: no cmake in $deps\" >&2; exit 1; }\nHGL_TEST_CLI=$hgl_test_cli\nHGL_HGRAPH_SDK=$sdk\nHGL_HGRAPH_DEPS=$deps\nexport HGL_TEST_CLI HGL_HGRAPH_SDK HGL_HGRAPH_DEPS\nPATH=\"$deps/bin:$PATH\"\nexport PATH\nJAVA_HOME=\"${HGL_SDK_JAVA:-$HOME/.jdks/temurin-25}\"\nexport JAVA_HOME\nversion=\"$(\"$JAVA_HOME/bin/java\" -version 2>&1 | head -n 1)\"\necho \"$version\"\ncase \"$version\" in\n  *'\"25\"'*|*'\"25.'*) ;;\n  *) echo \"hgl_jetbrains_plugin builds with JDK 25; JAVA_HOME=$JAVA_HOME is not JDK 25\" >&2; exit 1 ;;\nesac\n# --no-daemon leaves no Gradle process outside the step's cap. With HGL_TEST_CLI\n# set, both test tasks run the compiler-backed classes instead of excluding them.\n./gradlew --no-daemon test testRustRover buildPlugin verifyPlugin\n",
+      "platforms": ["linux"],
+      "memcap_gb": 28,
+      "time": "90m",
+      "parser": "lines",
+      "patterns": {
+        "error": ["^> Task .+ FAILED$", "^.+ > .+ FAILED$", "^e: .+$", "^[[:space:]]*error: .+$"],
+        "warning": ["^w: .+$", "^[[:space:]]*warning: .+$"]
+      },
+      "needs": ["step:compiler"]
+    },
+    {
+      "name": "verifier-integration",
+      "run": "set -eu\n: \"${HOME:?HOME is not set}\"\nJAVA_HOME=\"${HGL_SDK_JAVA:-$HOME/.jdks/temurin-25}\"\nexport JAVA_HOME\nversion=\"$(\"$JAVA_HOME/bin/java\" -version 2>&1 | head -n 1)\"\necho \"$version\"\ncase \"$version\" in\n  *'\"25\"'*|*'\"25.'*) ;;\n  *) echo \"hgl_jetbrains_plugin builds with JDK 25; JAVA_HOME=$JAVA_HOME is not JDK 25\" >&2; exit 1 ;;\nesac\n# The integration fixture invokes the checkout's Gradle wrapper.\npython3 -m unittest discover -s tools/integration -p 'test_*.py'\n",
+      "platforms": ["linux"],
+      "paths": [
+        "build.gradle.kts",
+        "settings.gradle.kts",
+        "gradle.properties",
+        "gradlew",
+        "gradle/wrapper/**",
+        "tools/integration/**",
+        "recipes/hgl_jetbrains_plugin.toml",
+        ".github/workflows/ci.yml"
+      ],
+      "memcap_gb": 8,
+      "time": "5m",
+      "parser": "lines",
+      "needs": ["tool:python3"]
+    }
+  ]
+}

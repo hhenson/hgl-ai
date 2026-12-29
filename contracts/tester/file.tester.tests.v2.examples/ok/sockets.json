@@ -1,0 +1,21 @@
+{
+  "repo": "hgl-ai",
+  "unit": "forge",
+  "step": [
+    {
+      "name": "unit",
+      "run": "tests/hgl_ai_forge",
+      "time": "10m"
+    },
+    {
+      "name": "integration",
+      "run": "tests/integration",
+      "needs": [
+        "tool:git",
+        "step:unit"
+      ],
+      "time": "10m",
+      "sockets": true
+    }
+  ]
+}

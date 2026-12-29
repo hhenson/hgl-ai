@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "file.tester.tests.v2: v1 with each step `step.v2`, whose `on` can name `train` (hgl-ai#6210). It takes each file that v1 takes, so a reader of v2 needs no other; the file does not name its version. Where the file runs whole, only the tests of a Ready build leave out a step whose `on` names `train` and not `pull-request`: its row is `skipped`, with `left_for` (`summary.v1`). Those of a gate, a release or an artifact run it. `units/<unit>/tests.toml`, read as JSON: the unit's release test recipe, run whole on a build's artifacts (tester card), but for a gate or Ready build of the unit `repository` with a `test_plan` (`doc.builder.build`), which says which steps run. v2's `Recipe`, each step `step.v2`, as a line of `recipe.toml` is. Left out: `inert`, `generated`, `source` and `git`, which name what a checkout and a build read; the tester compiles nothing (`inert` of `recipe.toml` counts for these steps too). Added: `unit`. A reader keeps the rest of v2's `Recipe::validate`, which these words cannot say: at least one step, no step name twice, and each step's own checks (`step.v2`). The reserved unit `repository` (contracts/README.md) has its file at the root, `tests.toml`, which names `unit = \"repository\"`.",
+  "type": "object",
+  "properties": {
+    "repo": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"},
+    "unit": {
+      "description": "Added: the unit.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+    },
+    "flakes": {
+      "description": "v2 `FlakePolicy`.",
+      "type": "object",
+      "properties": {
+        "percent": {"type": "integer", "minimum": 0, "maximum": 100},
+        "min_runs": {"type": "integer", "minimum": 1}
+      }
+    },
+    "env": {"type": "object", "additionalProperties": {"type": "string"}},
+    "release": {
+      "description": "v2 `Release`, the table `[release]`: a change to one of `paths`, or under one, is a release cut, and its gate and Ready builds run the night's steps too. So does a build whose comparison was not possible. The lander compares for itself, and a release cut lands only if each of `steps` that runs on the platform passed. Read only for the unit `repository` (hgl-ai#3548). The reader keeps v2's checks: neither list empty, no pattern in `paths`, each of `steps` a step of this file that runs at night, and one of them on each platform that has steps.",
+      "type": "object",
+      "properties": {
+        "paths": {
+          "description": "Files or directories, relative to the root.",
+          "type": "array",
+          "items": {"type": "string", "minLength": 1}
+        },
+        "steps": {
+          "description": "The steps that a release cut must have passed, each on the platforms it runs on.",
+          "type": "array",
+          "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}
+        }
+      },
+      "required": ["paths", "steps"]
+    },
+    "step": {"type": "array", "items": {"$ref": "../builder/step.v2.schema.json"}}
+  },
+  "required": ["repo", "step"]
+}

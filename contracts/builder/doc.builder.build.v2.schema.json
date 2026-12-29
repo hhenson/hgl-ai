@@ -82,7 +82,7 @@
       "pattern": "^[0-9a-f]{40}$"
     },
     "test_plan": {
-      "description": "Added (hgl-ai#3548), only on a gate or Ready build of the unit `repository`: the steps of `tests.toml` that its tester runs. The builder plans both recipe files once, by v2's rules (`on`, `paths`, `needs`, `inert`, `[release]`), and the tester follows. With release paths configured and no usable comparison, a step runs if either the full pull-request plan or the nightly plan selects it. One row for each step of `tests.toml` for this `platform` and `arch`: its name alone if it runs, else also why it is left out, by one word of `summary.v1`. The schema does not say what else the tester refuses: a plan on a build of another unit or purpose; a name twice; a step left out by path where `compared` is absent; a step of `tests.toml` with no row; a row for a step that `tests.toml` does not have for this `platform` and `arch`; a step left out by its trigger that has no `on`. Absent: `tests.toml` runs whole.",
+      "description": "Added (hgl-ai#3548), only on a gate or Ready build of the unit `repository`: the steps of `tests.toml` that its tester runs. The builder plans both recipe files once, by v2's rules (`on`, `paths`, `needs`, `inert`, `[release]`), and the tester follows. With release paths configured and no usable comparison, a step runs if either the full pull-request plan or the nightly plan selects it. One row for each step of `tests.toml` for this `platform` and `arch`: its name alone if it runs, else also why it is left out, by one word of `summary.v1`, and with `left_for` where a Ready build leaves it to the train. The schema does not say what else the tester refuses: a plan on a build of another unit or purpose; a name twice; a step left out by path where `compared` is absent; a step of `tests.toml` with no row; a row for a step that `tests.toml` does not have for this `platform` and `arch`; a step left out by its trigger that has no `on`. Absent: `tests.toml` runs whole.",
       "type": "array",
       "items": {
         "type": "object",
@@ -95,10 +95,22 @@
           "trigger_skip": {
             "description": "Left out by its `on`.",
             "$ref": "summary.v1.schema.json#/properties/steps/items/properties/trigger_skip"
+          },
+          "left_for": {
+            "description": "Added (hgl-ai#6210): left out by its `on` for the train to run. Beside `trigger_skip`, and no pass. The run has it in its row.",
+            "$ref": "summary.v1.schema.json#/properties/steps/items/properties/left_for"
           }
         },
         "required": ["name"],
-        "oneOf": [{}, {"required": ["selection", "trigger_skip"]}]
+        "oneOf": [
+          {},
+          {"required": ["selection", "trigger_skip"]},
+          {
+            "description": "Refused: `left_for` without `trigger_skip`.",
+            "properties": {"trigger_skip": {"type": "null"}},
+            "required": ["left_for"]
+          }
+        ]
       }
     },
     "version": {

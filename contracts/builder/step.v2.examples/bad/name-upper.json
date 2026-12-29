@@ -1,0 +1,1 @@
+{"name": "Fmt", "run": "cargo fmt --check"}

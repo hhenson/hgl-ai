@@ -1,0 +1,26 @@
+{
+  "repo": "hgl-compiler",
+  "unit": "repository",
+  "step": [
+    {
+      "name": "sdk-plain",
+      "run": "tests/sdk"
+    },
+    {
+      "name": "sdk-sanitize",
+      "run": "sh ci/sdk.sh --sanitize",
+      "platforms": [
+        "linux"
+      ],
+      "on": [
+        "train",
+        "nightly"
+      ],
+      "paths": [
+        "src/**"
+      ],
+      "memcap_gb": 15,
+      "time": "60m"
+    }
+  ]
+}

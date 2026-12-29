@@ -1,0 +1,21 @@
+{
+  "name": "test-schedule",
+  "on": ["nightly", "release"],
+  "run": "module=crates/ci/src/workspace/inventory/schedule.rs\nif [ -f \"$module\" ] && grep -Fq 'test-schedule' recipes/hgl-ai.toml; then\n  cargo run --locked -p hgl-ai-ci -- test-schedule\nelse\n  if [ -n \"${HGL_AI_STRUCTURE_BASE:-}\" ]; then\n    base=$(git merge-base HEAD \"$HGL_AI_STRUCTURE_BASE\") || exit 1\n  else\n    base=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main) || exit 1\n  fi\n  prior=$(git show \"$base:recipes/hgl-ai.toml\") || exit 1\n  entry=$(git ls-tree \"$base\" -- \"$module\") || exit 1\n  if [ ! -f \"$module\" ] && [ -s recipes/hgl-ai.toml ] && ! grep -Fq 'test-schedule' recipes/hgl-ai.toml &&\n     [ -n \"$prior\" ] && [ -z \"$entry\" ] && ! printf '%s' \"$prior\" | grep -Fq 'test-schedule'; then\n    echo 'skipped: no schedule audit here or at the merge base'\n  else\n    echo 'missing test-schedule module or recipe entry' >&2\n    exit 1\n  fi\nfi\n",
+  "platforms": ["linux", "macos"],
+  "paths": [
+    "crates/**",
+    "**/*.rs",
+    "recipes/**",
+    "ci/**",
+    "Cargo.*",
+    ".cargo/**",
+    "rust-toolchain",
+    "rust-toolchain.toml"
+  ],
+  "parallel_safe": true,
+  "memcap_gb": 40,
+  "time": "40m",
+  "parser": "lines",
+  "needs": ["tool:cargo", "tool:git"]
+}
