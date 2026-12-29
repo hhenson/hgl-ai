@@ -23,6 +23,8 @@ pub(super) struct Documents {
     pub locks: lock::SeatLocks,
     /// What the builder's and the tester's records are of, for the replies to asks.
     pub kin: replies::Kin,
+    /// A saved conflict published while this worker's tree was reserved.
+    pub conflicts: Mutex<BTreeMap<String, String>>,
 }
 
 impl Documents {
@@ -476,6 +478,10 @@ impl Bound {
 
     pub fn serves(&self, host: &str) -> bool {
         self.inbox.is_some() && self.here(host)
+    }
+
+    pub fn idle_for_follow(&self, now: Time) -> bool {
+        !self.notes_wait(now) && !self.unresolved() && ways::readies(&self.seen).is_none()
     }
 
     /// Whether this bridge speaks for the worker: it serves it, or it leaves and has its
@@ -1142,6 +1148,24 @@ impl Bound {
         self.judge(bus).await;
         if self.awaits() {
             return Ok(());
+        }
+        // Publication can precede delivery by a pass of this loop. Don't let
+        // fresh work slip into that gap. Replies can still end waits above.
+        let conflict = bus.bound.conflicts.lock().unwrap().get(&self.name).cloned();
+        if let Some(id) = conflict {
+            if !self.waiting_here().any(|m| m.env.id == id) {
+                let doc = bus.hub.doc_get(&dispatch::note_key(&id)).await?;
+                let waiting = doc.is_none_or(|doc| {
+                    doc.value["end"].is_null() && ways::ours(&self.name, &doc.value["seat"])
+                });
+                if waiting && bus.hub.fetch(&id).await?.is_some() {
+                    return Ok(());
+                }
+            }
+            let mut conflicts = bus.bound.conflicts.lock().unwrap();
+            if conflicts.get(&self.name) == Some(&id) {
+                conflicts.remove(&self.name);
+            }
         }
         // A closure waits for every round end owed here: removing the place
         // would lose that work (roles, close). Its debt is tried each hour.

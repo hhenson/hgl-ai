@@ -14,6 +14,7 @@ mod dispatch_hold;
 mod ending;
 mod events;
 mod feed;
+mod follow;
 mod gather;
 mod held;
 mod host;
@@ -695,6 +696,7 @@ impl Bridge {
         };
         let mut beat = clock.now() + chrono::Duration::seconds(30);
         let mut workers = None;
+        let mut follows = follow::Watch::default();
         // Each call of a control seat below waits a short outage out, up to
         // `expiry`. A worker's fail alone, and are made again at a beat.
         let bus = self.bus.waiting();
@@ -718,6 +720,7 @@ impl Bridge {
                         self.refresh_logins();
                         self.beat_seats(&bus).await?;
                         self.beat_bound().await;
+                        follows.beat();
                         self.discover(&mut workers).await;
                         self.tell_unreported().await;
                         self.retry_binds().await;
@@ -757,6 +760,7 @@ impl Bridge {
                             self.state.retiring_docs.push(key);
                         }
                     }
+                    () = follows.next(&self.bus) => {}
                     next = forwarded.next() => self.forwarded(next.context("mailbox closed")??).await?,
                     r = requests.recv() => {
                         let Some(r) = r else {return Ok(Flow::Over)};
@@ -798,6 +802,7 @@ impl Bridge {
                         }
                     }
                 }
+                follows.dispatch(&mut self).await;
                 self.bus.bound.kin.pass();
                 self.reconcile().await?;
                 Ok::<_, anyhow::Error>(Flow::On)

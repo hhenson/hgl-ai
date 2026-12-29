@@ -3819,3 +3819,72 @@ async fn releasing_a_gate_fails_when_the_command_does_not_start() {
     admit.open();
     releasing.await;
 }
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn an_idle_offer_pushes_once_and_projects_ready_without_a_turn() {
+    let mut w = W::new().await;
+    w.roles.answers(json!({"outcome":"pushed","head":H3}));
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    let state = w.h.p.connect("state");
+    let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
+    let body = json!({"branch":"topic","headline":"Keep the fix","text":"Release passed"});
+    let mut about = demo();
+    about.head = Some(H1.into());
+    let ready = Draft::new("evt.roles.ready", body.clone())
+        .from_parts(worker("impl"), "implementor")
+        .binding("login", "model-a")
+        .about(about);
+    let sent = bridge.publish(ready).await.unwrap();
+    let task = json!({"repo":"demo","issue":12});
+    let mut pr = json!({"repo":"demo","number":44,"head":H1,"task":task});
+    pr["folded"] = json!({"place":sent.place.seq,"id":sent.id});
+    let mut row = task.clone();
+    row["pr"] = json!({"number":44,"head":H1});
+    row["folded"] = pr["folded"].clone();
+    let mut timeline = task;
+    timeline["rows"] = json!([{"kind":"evt.roles.ready","id":sent.id,"place":sent.place.seq}]);
+    for (key, value) in [
+        ("doc.state.task.demo.12", row),
+        ("doc.state.pr.demo.44", pr),
+        ("doc.state.timeline.demo.12", timeline),
+    ] {
+        state.doc_create(key, value).await.unwrap();
+    }
+    let coord = w.h.p.connect("coordinator");
+    let offer = json!({"repo":"demo","enabled":true,"serial":1,"scanned":1,
+        "through":{"seq":1,"origin":{}},
+        "landings":[{"main":H2,"members":[43],"landed":1,"elapsed_seconds":null}],
+        "branches":{"44":{"issue":12,"head":H1,"behind":1,"last_push":null,"reason":"offer"}}});
+    let key = "doc.coordinator.follow.demo";
+    let at = coord.doc_create(key, offer.clone()).await.unwrap();
+    let journal = "doc.bridge.follow.demo.44";
+    let saved = w.until(journal, |row| row["sent"].is_string()).await;
+    assert_eq!(saved["result"], H3);
+    let ready = w.h.events("evt.roles.ready");
+    assert_eq!(ready.len(), 2);
+    assert_eq!(ready[1].body, body);
+    assert_eq!(ready[1].env.about.as_ref().unwrap().head.as_deref(), Some(H3));
+    coord.doc_update(key, offer, at).await.unwrap();
+    running.stop().await.unwrap();
+
+    let running = w.start().await;
+    // A different target establishes that the restarted watcher is serving.
+    let live = coord.doc_get(key).await.unwrap().unwrap();
+    let mut newer = live.value;
+    newer["landings"][0]["main"] = json!(H0);
+    w.roles.answers(json!({"outcome":"current","head":H1}));
+    coord.doc_update(key, newer, live.revision).await.unwrap();
+    let next = w.until(journal, |row| row["main"] == H0).await;
+    assert_eq!(next["last_push"], saved["last_push"]);
+    running.stop().await.unwrap();
+    let runs = w.roles.runs();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0]["offer_revision"], at.0);
+    assert_eq!(runs[0]["main"], H2);
+    assert_eq!(runs[1]["main"], H0);
+    assert!(w.h.events("evt.bridge.turn").is_empty());
+    assert_eq!(w.h.events("evt.roles.ready").len(), 2);
+    w.check();
+}
