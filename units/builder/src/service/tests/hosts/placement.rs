@@ -36,6 +36,79 @@ pub(super) async fn pair(site: &Site, arch: &str) -> Worker {
 }
 
 #[tokio::test(start_paused = true)]
+async fn worker_affinity_requires_a_builder_that_can_serve_the_recipe() {
+    let (memory, _) = fleet();
+    let linux = Site::new(&memory, LINUX).await;
+    let mac = Site::new(&memory, MAC).await;
+    let h = linux.h.as_ref();
+    let mut ask = role_request(FIRST);
+    ask.env.sender = format!("bridge.{MAC}");
+    ask.body["purpose"] = "iterate".into();
+    ask.body["worktree_trigger"] = "manual".into();
+    for key in ["platform", "arch"] {
+        ask.body.as_object_mut().unwrap().remove(key);
+    }
+    let snapshot = format!("doc.builder.placement.{}.demo", "a".repeat(40));
+    for (suffix, expected) in [
+        ("platforms=['linux']\n", Some(LINUX)),
+        ("", Some(MAC)),
+        ("platforms=['linux']\nneeds=['sdk:absent']\n", None),
+    ] {
+        owner::replace(h, &snapshot, json!({"recipe":format!("{RECIPE}{suffix}")}))
+            .await
+            .unwrap();
+        for site in [&linux, &mac] {
+            assert_eq!(
+                site.worker
+                    .route(site.h.as_ref(), &ask)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                expected
+            );
+        }
+    }
+    owner::replace(
+        h,
+        &snapshot,
+        json!({"recipe":format!("{RECIPE}platforms=['linux']\n")}),
+    )
+    .await
+    .unwrap();
+    let asked = json!({"request":ask.to_json()});
+    linux.worker.validate_local(h, &asked, None).await.unwrap();
+    let row = json!({"asked":asked,"host":MAC,"platform":"macos","arch":"aarch64"});
+    assert_eq!(
+        linux
+            .worker
+            .takeover(h, &row, None)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(LINUX)
+    );
+    assert_eq!(
+        linux
+            .worker
+            .takeover(h, &row, Some(LINUX))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(LINUX)
+    );
+    for (key, value) in [
+        ("platform", "macos"),
+        ("arch", "aarch64"),
+        ("host", MAC),
+        ("tree", "host-b=demo=12=debug"),
+    ] {
+        ask.body[key] = value.into();
+        assert!(linux.worker.route(h, &ask).await.unwrap().is_none(), "{key}");
+        ask.body.as_object_mut().unwrap().remove(key);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn unsupported_arm_step_has_the_same_result_at_either_consumer() {
     unsupported_manual(
         "demo",

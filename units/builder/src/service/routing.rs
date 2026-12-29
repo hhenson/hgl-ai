@@ -217,7 +217,7 @@ impl Worker {
         )
     }
 
-    /// The builder beside the worker that asked for `b`, where the ask names no platform.
+    /// The preferred builder beside the worker, where the ask names no platform or CPU.
     fn own_builder<'a>(&self, b: &Value, sender: Option<&'a str>) -> Option<&'a str> {
         let own = sender?.strip_prefix("bridge.")?;
         let cfg = &self.lane.cfg;
@@ -229,7 +229,8 @@ impl Worker {
 
     /// The builder to take over the build `r`, whose own is away: the best one, or `here` if
     /// that is fit for it. `None`: none is, or what was asked ties the build to its host.
-    /// The new one has the platform and CPU of the old one, also where the ask left them open.
+    /// Asks with a sibling preference use normal placement. Other asks keep the old
+    /// platform and CPU.
     pub(super) async fn takeover(
         &self,
         h: &dyn Hub,
@@ -332,9 +333,11 @@ impl Worker {
             );
             require(field(&source.value, "host")?)?;
         }
-        if pin.is_none() {
-            pin = self.own_builder(b, sender).map(String::from);
-        }
+        let own = if pin.is_none() {
+            self.own_builder(b, sender)
+        } else {
+            None
+        };
         let (mut rows, why, refusing) = self.inventory(h, &target).await?;
         rows.retain(|r| {
             pin.as_ref().is_none_or(|p| *p == r.label)
@@ -352,10 +355,11 @@ impl Worker {
             _ => true,
         };
         let live = |row: &BuilderRecord| row.reachable;
-        let destination = rows.iter().position(|r| live(r) && addressed(r));
-        // With none up, what the rows could do still decides: one that is away and could
-        // not run it either is no builder for it.
-        if rows.is_empty() || destination.is_none() && rows.iter().any(live) {
+        if rows.is_empty()
+            || own.is_none()
+                && !rows.iter().any(|r| live(r) && addressed(r))
+                && rows.iter().any(live)
+        {
             return Ok(Placement::Unsupported);
         }
         let (resolved, installed) = match target {
@@ -398,6 +402,22 @@ impl Worker {
             arch: b["arch"].as_str().map(String::from),
             without: without.map(String::from),
         };
+        // Decide affinity before looking at the delivery address or reachability.
+        // An away sibling can still serve the recipe when it comes back.
+        if let Some(own) = own
+            && recipe.as_ref().is_none_or(|recipe| {
+                rows.iter()
+                    .any(|r| r.label == own && sdk::can_serve(recipe, &plan, r))
+            })
+        {
+            rows.retain(|r| r.label == own);
+            pin = Some(own.to_owned());
+        }
+        let destination = rows.iter().position(|r| live(r) && addressed(r));
+        // An away builder still counts if it could serve the recipe.
+        if rows.is_empty() || destination.is_none() && rows.iter().any(live) {
+            return Ok(Placement::Unsupported);
+        }
         if let Some(recipe) = &recipe {
             if plan.steps.is_some() {
                 // Reject the selection only if no candidate matches it.
