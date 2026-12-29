@@ -526,7 +526,11 @@ impl Input {
         let conflict = row["conflict"] == true;
         let id = self.id(conflict);
         if let Some(sent) = bus.hub.fetch(&id).await? {
-            let kind = if conflict { "note.sendback" } else { ways::MADE };
+            let kind = if conflict {
+                "note.sendback"
+            } else {
+                ways::MADE
+            };
             ensure!(sent.env.kind == kind, "follow id in use");
         } else if conflict {
             let text = format!(
