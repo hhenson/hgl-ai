@@ -3,22 +3,11 @@
 use super::{Change, Member, Names, Source, unit_name};
 use crate::receiver::Config;
 use anyhow::{Context, Result, ensure};
+use hgl_ai_kit::command::read_bounded;
 use hgl_ai_kit::hub::is_head;
-use std::{
-    io::Read,
-    process::{Command, Stdio},
-};
+use std::process::{Command, Stdio};
 
 pub(in crate::receiver::train) struct Objects<'a>(pub(in crate::receiver::train) &'a Config);
-
-fn bounded(input: impl Read, limit: usize) -> Result<String> {
-    let mut text = String::new();
-    input
-        .take((limit as u64).saturating_add(1))
-        .read_to_string(&mut text)?;
-    ensure!(text.len() <= limit, "gate input exceeds {limit} bytes");
-    Ok(text)
-}
 
 fn git(args: &[&str], limit: usize) -> Result<String> {
     let mut child = Command::new("git")
@@ -28,7 +17,8 @@ fn git(args: &[&str], limit: usize) -> Result<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let result = bounded(child.stdout.take().expect("piped output"), limit);
+    let stdout = child.stdout.take().expect("piped output");
+    let result = read_bounded(stdout, "gate input", limit);
     if result.is_err() {
         let _ = child.kill();
     }
@@ -225,9 +215,10 @@ mod tests {
 
     #[test]
     fn reads_stop_at_one_byte_over_the_configured_ceiling() {
-        assert_eq!(bounded(&b"abc"[..], 3).unwrap(), "abc");
+        assert_eq!(read_bounded("éa".as_bytes(), "gate input", 3).unwrap(), "éa");
+        assert!(read_bounded(&b"\xff"[..], "gate input", 1).is_err());
         let mut bytes = &b"abcde"[..];
-        assert!(bounded(&mut bytes, 3).is_err());
+        assert!(read_bounded(&mut bytes, "gate input", 3).is_err());
         assert_eq!(bytes, b"e");
     }
 
