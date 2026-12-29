@@ -544,7 +544,7 @@ impl<'a> Unit<'a> {
             if self.profile.hands_over {
                 files::native(&new.join(&self.profile.name))?;
                 self.begin_images(&new)?;
-                self.known(&pair, slot)?;
+                self.publish_client(slot, self.client_pid(&pair, slot)?)?;
             }
         }
         self.matches(Some(&new), &new)?;
@@ -714,7 +714,13 @@ impl<'a> Unit<'a> {
             );
             old
         };
+        if self.profile.hands_over {
+            ensure!(self.client_pid(&pair, stays)? == proved, "stale proof");
+        }
         self.select("switch ", stays)?;
+        if self.profile.hands_over {
+            self.publish_client(stays, proved)?;
+        }
         pair.retire(stays.other())?;
         self.select("", stays)
     }
@@ -817,6 +823,9 @@ impl<'a> Unit<'a> {
         if starts && keep(&mut failed, pair.up(slot)).is_some() {
             ending.retain(|left| *left != slot);
             self.note_ending(&ending)?;
+            if self.profile.hands_over && failed.is_none() {
+                self.publish_client(slot, self.client_pid(&pair, slot)?)?;
+            }
         }
         match failed {
             Some(e) => Err(e),
@@ -955,14 +964,43 @@ impl<'a> Unit<'a> {
             .map(|(_, program)| program))
     }
 
-    /// The running process has the installed version. Else no roll-back could judge it.
-    fn known(&self, pair: &Pair, slot: Slot) -> Result<()> {
+    /// After rollback the running file can differ from the restored one by inode, but
+    /// never by digest. Check launchd again in case the process exited during lsof.
+    fn client_pid(&self, pair: &Pair, slot: Slot) -> Result<i32> {
+        self.matches(None, &self.active)?;
         let pid = pair.pid(slot)?.context("the service stopped")?;
-        let runs = self.version_of(pair, pid)?;
         ensure!(
-            runs == Some(self.program(&self.active)?),
+            self.version_of(pair, pid)? == Some(self.program(&self.active)?),
             "the running service does not run the installed program"
         );
-        Ok(())
+        ensure!(pair.pid(slot)? == Some(pid), "the service restarted");
+        Ok(pid)
+    }
+
+    /// Keep a public name for the serving program when install replaces its launch path.
+    /// The launcher checks the boot and PID again on every invocation.
+    fn publish_client(&self, slot: Slot, pid: i32) -> Result<()> {
+        let boot = self.boot()?;
+        let binary = &self.profile.binary;
+        let bin = binary.parent().context("invalid binary")?;
+        let letter = slot.letter();
+        let client = bin.join(format!("client-{letter}"));
+        let new = files::with(&client, ".new");
+        let identity = files::with(&client, ".pid");
+
+        // Renaming between two names of the same inode would leave the temporary
+        // name behind on a retry. Invalidate the old identity before reusing a slot.
+        if files::identity(&client).ok() != Some(files::identity(binary)?) {
+            self.sys.step()?;
+            files::remove(&new)?;
+            fs::hard_link(binary, &new)?;
+            files::remove(&identity)?;
+            fs::rename(&new, &client)?;
+            sync_dir(bin)?;
+        }
+        let record = format!("{boot} {pid}\n");
+        self.publish(&identity, record.as_bytes(), 0o644)?;
+        let selected = format!("{letter}\n");
+        self.publish(&bin.join("client-slot"), selected.as_bytes(), 0o644)
     }
 }
