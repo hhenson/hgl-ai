@@ -1,0 +1,41 @@
+{
+  "repo": "demo",
+  "enabled": true,
+  "through": {
+    "seq": 132,
+    "origin": {
+      "created": "2026-12-29T14:41:39.123456789Z",
+      "taken": "2026-12-29T14:45:01.987654321Z"
+    }
+  },
+  "serial": 2,
+  "scanned": 2,
+  "landings": [
+    {
+      "main": "dddddddddddddddddddddddddddddddddddddddd",
+      "members": [
+        30
+      ],
+      "landed": 1798555000,
+      "elapsed_seconds": 100
+    },
+    {
+      "main": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "members": [
+        37,
+        38
+      ],
+      "landed": 1798555500,
+      "elapsed_seconds": null
+    }
+  ],
+  "branches": {
+    "40": {
+      "issue": 39,
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "behind": 1,
+      "last_push": null,
+      "reason": "retry"
+    }
+  }
+}
