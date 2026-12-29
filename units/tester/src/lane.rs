@@ -31,6 +31,8 @@ mod followed;
 mod local;
 #[cfg(any(target_os = "macos", all(unix, test)))]
 mod memory_disk;
+#[cfg(unix)]
+mod resource;
 pub(crate) mod scratch;
 use followed::{Followed, InForce};
 
@@ -117,6 +119,8 @@ pub struct Lane {
     pub launcher: Launcher,
     /// Held while a run's directory is made, and while a task's empty one is removed.
     task_dirs: Mutex<()>,
+    #[cfg(unix)]
+    resources: resource::Copies,
     pub live: Arc<Live>,
     /// What this host runs.
     pub(crate) here: Peer,
@@ -498,30 +502,52 @@ async fn fetch(
     inputs: &mut BTreeMap<PathBuf, [u8; 32]>,
     cancel: &Cancel,
     send: &tokio::sync::watch::Sender<Value>,
-) -> Result<()> {
-    let (lane, b) = (pieces.lane, pieces.build);
-    ensure!(lane.here.runs(b), "no tester on this platform");
-    let initial_files = inputs.len();
-    let most = u64::from(lane.figures().build_artifacts_gib) << 30;
-    let mut bytes_left = most;
-    let stop = Arc::new(tokio::sync::Notify::new());
-    let wake = stop.clone();
-    let _hook = cancel.hook(move || wake.notify_one());
-    let items = b["steps"]
+) -> Result<u64> {
+    let build = pieces.build;
+    let items = build["steps"]
         .as_array()
         .context("missing inventory")?
         .iter()
         .filter(|row| row["status"] == "pass")
-        .flat_map(|row| row["artifacts"].as_array().into_iter().flatten());
-    let files = items.clone().count();
-    for (index, item) in items.enumerate() {
+        .flat_map(|row| row["artifacts"].as_array().into_iter().flatten())
+        // Reserved resource archives never enter the writable test pack.
+        .filter(|item| {
+            !item
+                .as_str()
+                .is_some_and(|p| p.starts_with("artifacts/@resource/"))
+        })
+        .map(|item| item.as_str().context("invalid artifact"))
+        .collect::<Result<Vec<_>>>()?;
+    let most = u64::from(pieces.lane.figures().build_artifacts_gib) << 30;
+    fetch_paths(&mut pieces, dest, inputs, cancel, send, &items, most).await
+}
+
+async fn fetch_paths(
+    pieces: &mut Pieces<'_>,
+    dest: &Path,
+    inputs: &mut BTreeMap<PathBuf, [u8; 32]>,
+    cancel: &Cancel,
+    send: &tokio::sync::watch::Sender<Value>,
+    items: &[&str],
+    most: u64,
+) -> Result<u64> {
+    ensure!(
+        pieces.lane.here.runs(pieces.build),
+        "no tester on this platform"
+    );
+    let initial_files = inputs.len();
+    let mut bytes_left = most;
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let wake = stop.clone();
+    let _hook = cancel.hook(move || wake.notify_one());
+    let files = items.len();
+    for (index, &path) in items.iter().enumerate() {
         let progress = Progress {
             send: send.clone(),
             file: index + 1,
             files,
         };
         send.send_replace(json!({"file":index+1,"files":files}));
-        let path = item.as_str().context("invalid artifact")?;
         ensure!(
             path.starts_with("artifacts/")
                 && !path.contains(['\\', '\0'])
@@ -605,7 +631,7 @@ async fn fetch(
         inputs.insert(target, digest);
     }
     ensure!(inputs.len() > initial_files, "empty artifact");
-    Ok(())
+    Ok(bytes_left)
 }
 
 impl Lane {
@@ -696,6 +722,8 @@ impl Lane {
             here: Peer::here(),
             launcher,
             task_dirs: Mutex::default(),
+            #[cfg(unix)]
+            resources: Default::default(),
             followed,
             #[cfg(unix)]
             apple,
@@ -732,6 +760,10 @@ impl Lane {
     /// Remove the scratch outside `root` of the run `id`, or of every run. After a cap
     /// that ended without its result a command may still use it, so it stays.
     pub(crate) fn clear_scratch(&self, id: Option<&str>) {
+        #[cfg(unix)]
+        if id.is_none() && !self.launcher.fenced() {
+            let _ = fs::remove_dir_all(self.cfg.root.join(resource::STORE));
+        }
         if let Some(scratch) = &self.scratch
             && !self.launcher.fenced()
         {
@@ -1277,7 +1309,7 @@ impl Lane {
             local_only: crate::plan::placed_ready(r, &b),
             ..Pieces::of(h, self, &b)
         };
-        fetch(pieces, &root, &mut inputs, cancel, &progress).await?;
+        let pack_left = fetch(pieces, &root, &mut inputs, cancel, &progress).await?;
         let pack = root.join("artifacts/pack");
         // Keep the step's pack path for notes published after scratch cleanup or restart.
         if place.is_some()
@@ -1295,11 +1327,11 @@ impl Lane {
             ("HGL_AI_BUILD_ID".into(), field(r, "build")?.to_owned()),
             ("HGL_AI_RUN_ID".into(), id.into()),
         ];
-        if let Some(source) = under_test {
+        let remaining = if let Some(source) = &under_test {
             let under = pack.join("under-test");
             fs::create_dir(&under)?;
-            fetch(
-                Pieces::of(h, self, &source),
+            let left = fetch(
+                Pieces::of(h, self, source),
                 &under,
                 &mut inputs,
                 cancel,
@@ -1310,7 +1342,12 @@ impl Lane {
                 "HGL_AI_UNDER_TEST".into(),
                 crate::exec::step_path(&under.join("artifacts")),
             ));
-        }
+            left
+        } else {
+            pack_left
+        };
+        #[cfg(windows)]
+        let _ = remaining;
         // Packed entry points run from the unpacked unit. Preserve the
         // declared paths of additional outputs alongside tests/ and bin/.
         let artifacts = pack.join("artifacts");
@@ -1434,6 +1471,20 @@ impl Lane {
             failed: figures.failed,
             log_dir: dir,
             ..Default::default()
+        };
+        #[cfg(unix)]
+        let opts = {
+            let mut opts = opts;
+            let tested = under_test.as_ref().unwrap_or(&b);
+            let mut resources = Pieces {
+                once: true,
+                local_only: crate::plan::placed_ready(r, tested),
+                ..Pieces::of(h, self, tested)
+            };
+            resources
+                .supply(&recipe, &mut opts, cancel, &progress, remaining)
+                .await;
+            opts
         };
         let inputs = inputs
             .into_iter()
@@ -1909,6 +1960,9 @@ mod piece_tests {
     use futures::StreamExt;
     use hgl_ai_kit::hub::memory::{MemoryClient, MemoryHub};
 
+    #[cfg(unix)]
+    mod resources;
+
     const BUILD: &str = "20261219-110000-abcdef";
     const PATH: &str = "artifacts/build/tests.tar";
 
@@ -2062,7 +2116,7 @@ mod piece_tests {
             };
             let cancel = Cancel::default();
             tokio::select! {
-                result = fetch(Pieces::of(&h, &lane, &build), &dest, &mut inputs, &cancel, &send) => result.unwrap(),
+                result = fetch(Pieces::of(&h, &lane, &build), &dest, &mut inputs, &cancel, &send) => { result.unwrap(); },
                 () = serve => panic!("unexpected piece request for {key}"),
             }
             let target = dest.join(PATH);
@@ -2316,7 +2370,7 @@ mod piece_tests {
             () = serve => panic!("a request too many"),
         };
         let target = dest.join(PATH);
-        let whole = fetched.map(|()| (fs::read(&target).unwrap(), inputs[&target]));
+        let whole = fetched.map(|_| (fs::read(&target).unwrap(), inputs[&target]));
         (whole, asked)
     }
 

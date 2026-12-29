@@ -110,6 +110,7 @@ impl std::fmt::Debug for FailureSource {
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
+    pub(crate) resources: BTreeMap<String, crate::exec::Resource>,
     pub release: bool,
     pub times: u32,
     /// Resource policy supplied by a native builder lane.
@@ -216,7 +217,11 @@ fn elsewhere(step: &Step, platform: Platform) -> Option<&'static str> {
     (!step.on_arch(Some(std::env::consts::ARCH))).then_some("does not run on this processor")
 }
 /// Why the run's scope leaves out a step, whoever named it.
-fn scope_exclusion(step: &Step, platform: Platform, opts: &Options) -> Option<&'static str> {
+pub(crate) fn scope_exclusion(
+    step: &Step,
+    platform: Platform,
+    opts: &Options,
+) -> Option<&'static str> {
     if let Some(why) = elsewhere(step, platform) {
         return Some(why);
     }
