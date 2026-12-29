@@ -134,6 +134,8 @@ impl Script {
         input: Option<Value>,
     ) -> Result<(Option<i32>, Value)> {
         if cmd == "list" {
+            // The walk for the sizes can take longer than an asker waits (hgl-ai#6569).
+            assert_eq!(args, ["--no-size"]);
             let wait = self.list.lock().unwrap().take();
             if let Some(wait) = wait {
                 wait();

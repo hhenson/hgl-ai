@@ -2103,20 +2103,19 @@ that `sdk-full` (`macos-sdk-full` on macOS) replaces the plain SDK sample.
 The macOS SDK steps run one case per admitted job, up to 12 plain or 10
 sanitized cases, with one native build job per case. Older checkouts
 already run the full suite without the new flags. On PRs touching native
-inputs, the runtime sanitizer build and ctest run alongside the SDK
-sanitizer sample from `gate.txt`. Nightly and release builds replace that
-sample with `sdk-sanitize-full` (`macos-sdk-sanitize-full` on macOS).
-Sanitized macOS Core runs on PR changes to native generation or Core inputs,
-including parser sources, and on all other triggers. Check a runtime change,
-a gate list edit and a parser-only change against the PR base when verifying
-rollout.
+inputs the only sanitizer steps are the runtime's build and its ctest. The
+sanitized SDK cases (`sdk-sanitize-full`, `macos-sdk-sanitize-full` on macOS)
+and sanitized macOS Core (`macos-core-cases-sanitize`) run only on nightly and
+release builds (the compiler's issue 3783). Check a runtime change and a parser-only
+change against the PR base when verifying rollout.
 
 A pull request whose landing tree changes a path under the recipe's `[release]` `paths`
 (the release note's directory) is a release cut (hgl-ai#2441). The delta is the merge of
 the head onto the base against that base, as the builder compares it, and a same-head
 rerun counts. The builder plans the gate build as the nightly: `test-full`, `sdk-full`
-and `sdk-sanitize-full` (the `macos-` steps on macOS) replace `test` and the plain SDK
-sample. Placement keeps as hard only the SDKs both plans need. A recipe with steps
+and `sdk-sanitize-full` (the `macos-` steps on macOS, with `macos-core-cases-sanitize`)
+replace `test` and the plain SDK sample. Placement keeps as hard only the SDKs both
+plans need. A recipe with steps
 for a platform and no `[release]` step there, on any trigger, is refused. When every `[release]` `steps`
 of its platform passed, the builder writes `scope=release` in its verdict (after
 `scope=full`); that protected value, never the run record, is the evidence. A recipe it

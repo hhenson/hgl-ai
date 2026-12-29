@@ -36,7 +36,8 @@ async fn an_ask_appended_during_judgement_does_not_delay_a_passed_train() -> Res
     let hub = run.fleet.hub("lander");
     let mut visits = hub.doc_get(VISITS).await?.unwrap();
     visits.value["seen"].as_object_mut().unwrap().remove("35");
-    hub.doc_update(VISITS, visits.value, visits.revision).await?;
+    hub.doc_update(VISITS, visits.value, visits.revision)
+        .await?;
     let hooks = run.fleet.rig.primary.path().join("hooks");
     std::fs::write(hooks.join("moves-35"), "")?;
     base_edit(&run, 35).await?;
