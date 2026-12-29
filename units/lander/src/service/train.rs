@@ -743,10 +743,6 @@ impl Lander {
                 }
             }
         }
-        if !deferred.is_empty() {
-            self.hold_train(lane, &deferred, "waiting for the preceding train to land")
-                .await?;
-        }
         for (ask, place, mut judged) in statuses {
             train.describe(ask.pr, &mut judged);
             let body = judged.status(ask, place)?;
@@ -754,6 +750,10 @@ impl Lander {
                 self.tell(ask, &body).await?;
                 lane.told.insert(ask.request.clone(), body);
             }
+        }
+        if !deferred.is_empty() {
+            self.hold_train(lane, &deferred, "waiting for the preceding train to land")
+                .await?;
         }
         Ok(())
     }
