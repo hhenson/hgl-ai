@@ -1,5 +1,6 @@
 #!/bin/sh
 # sh ci/v3-landed-read.sh DIR next REPO    read one batch, or wait below five
+# sh ci/v3-landed-read.sh DIR next REPO rest   read also fewer than five, before a release
 # sh ci/v3-landed-read.sh DIR status       show all repositories in priority order
 #
 # Give this script its own DIR with a trusted shell file DIR/settings.env, e.g.
@@ -20,8 +21,9 @@ set -eu
 umask 077
 fail() { echo "v3-landed-read: $*" >&2; exit 1; }
 case "$# ${2-}" in
-  '2 status' | '3 next') ;;
-  *) fail "usage: $0 DIR status | DIR next REPO" ;;
+  '2 status' | '3 next') least=5 ;;
+  '4 next') least=1; [ "$4" = rest ] || fail "expected rest, not $4" ;;
+  *) fail "usage: $0 DIR status | DIR next REPO [rest]" ;;
 esac
 case $1 in
   /*) dir=$1 ;;
@@ -69,7 +71,7 @@ read_batch() {
     awk -v end="$end" '$1 == end { found = 1 } END { exit !found }' "$unread" ||
       fail "$repo pending commit missing from main"
   else
-    end=$(awk -v n="$BATCH" 'NR <= n { last = $1 } END { if (NR >= 5) print last }' "$unread")
+    end=$(awk -v n="$BATCH" -v least="$least" 'NR <= n { last = $1 } END { if (NR >= least) print last }' "$unread")
     [ -n "$end" ] || return 0
     echo "$end" >"$pending.new"
     mv "$pending.new" "$pending"

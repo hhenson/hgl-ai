@@ -70,3 +70,13 @@ printf '%s\n' 60 11 11 11 | cmp - "$work/calls"
 printf '%s\n' 'read through 60' 'read through 11' | cmp - "$work/told"
 grep -Fxq '+7' "$work/additions"
 if grep -Fxq '+60' "$work/additions"; then exit 1; fi
+
+# Before a release: also a rest smaller than five.
+end=$(git rev-parse HEAD)
+run next one
+echo "$last" | cmp - "$work/one/mark"
+if run next one all 2>/dev/null; then exit 1; fi
+run next one rest
+echo "$end" | cmp - "$work/one/mark"
+run next one rest
+printf '%s\n' 60 11 11 11 12 | cmp - "$work/calls"
