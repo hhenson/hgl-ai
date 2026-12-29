@@ -108,9 +108,9 @@ compiles them with the unit, and the tester runs them.
 | Contract tests | It writes only what its contracts allow, and it reads everything they allow. | For each contract it provides: all it publishes in its tests is checked against the schema. For each it consumes: it accepts every `ok` example, with fields it does not know, and refuses every `bad` one without failing. |
 | Its own integration tier | The real unit as a process. | A real hub and real git where its job needs them. Every other unit is played from the contract examples by the kit's test player. |
 
-The gate never builds, links or starts another unit. A unit's integration tier runs when
-that unit changes, which is requirement 3 of `design/4-non-functional.md` with nothing left
-to choose by path.
+The gate never builds, links or starts another unit. The integration unit runs each unit's
+integration tier nightly, for releases and on request (requirement 3 of
+`design/4-non-functional.md`).
 
 The gate runs on the platforms that the root-owned landing settings ask for the unit. With
 no row for a unit, that is every platform the repository is gated on. The `platforms` line
