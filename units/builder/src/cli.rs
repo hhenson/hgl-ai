@@ -1009,6 +1009,7 @@ async fn way_out(
     h: &dyn Hub,
     row: &Value,
     control: Option<&str>,
+    windows_owner: bool,
 ) -> Result<Option<(String, Option<String>)>> {
     let (Some(id), Some(status)) = (row["id"].as_str(), row["status"].as_str()) else {
         return Ok(None);
@@ -1016,7 +1017,7 @@ async fn way_out(
     let over = "hgl-ai build override";
     let way = match status {
         "queued" | "running" => {
-            if row["platform"] == "windows" {
+            if windows_owner {
                 // Windows builders do not handle overrides.
                 return Ok(row["host"]
                     .as_str()
@@ -1269,23 +1270,26 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
             let id = args.first().context("status BUILD")?;
             check_build_id(id)?;
             let mut control = None;
-            let mut row = match h.doc_get(&format!("doc.builder.build.{id}")).await? {
+            let build = h.doc_get(&format!("doc.builder.build.{id}")).await?;
+            let (mut row, windows_owner) = match build {
                 Some(d) => {
+                    let unplaced = is_unplaced(&d.value);
+                    let windows_owner = d.value["platform"] == "windows" && !unplaced;
                     // Only a queued build's way out depends on it, and a turn's relay
                     // refuses it: the row's reason names a drain there.
                     if d.value["status"] == "queued"
-                        && d.value["platform"] != "windows"
-                        && !is_unplaced(&d.value)
+                        && !windows_owner
+                        && !unplaced
                         && !in_turn(h)
                         && let Some(host) = d.value["host"].as_str()
                     {
                         control = h.doc_get(&format!("doc.builder.control.{host}")).await?;
                     }
-                    d.value
+                    (d.value, windows_owner)
                 }
                 None if in_turn(h) => bail!("unknown build"),
                 None => match h.doc_get(&claim_doc(id)).await? {
-                    Some(claim) => untaken(id, &claim.value),
+                    Some(claim) => (untaken(id, &claim.value), false),
                     None => bail!("unknown build"),
                 },
             };
@@ -1293,7 +1297,7 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                 row["reason"] = "it waits for a builder and tester pair".into();
             }
             let state = control.as_ref().and_then(|d| d.value["state"].as_str());
-            if let Some((way, if_gone)) = way_out(h, &row, state).await? {
+            if let Some((way, if_gone)) = way_out(h, &row, state, windows_owner).await? {
                 row["way_out"] = way.into();
                 if let Some(way) = if_gone {
                     row["way_out_if_builder_gone"] = way.into();
@@ -2817,7 +2821,7 @@ mod tests {
         );
         let held = json!({"id":id(5),"host":"host-a","status":"not-run",
             "reason":format!("the checkout is not free: `{settle}` (record")});
-        let (said, _) = way_out(&op, &held, None).await.unwrap().unwrap();
+        let (said, _) = way_out(&op, &held, None, false).await.unwrap().unwrap();
         let again = format!("then {settle}, then hgl-ai build again {}", id(5));
         assert!(said.ends_with(&again), "{said}");
         let control = "doc.builder.control.host-a";
@@ -2834,22 +2838,30 @@ mod tests {
                 assert_eq!(shown["way_out"], want, "{state}");
             }
         }
+        // An untaken Windows artifact claim still belongs to a Unix builder.
         let claim = json!({"host":"host-a","landing":7,"asked":{"event":{"body":{
-            "repo":"demo","unit":"release","platform":"linux"}}}});
+            "repo":"demo","unit":"release","platform":"windows"}}}});
         builder.doc_create(&claim_doc(&id(9)), claim).await.unwrap();
         let shown = client(&op, "status", &[id(9)], None).await.unwrap().value;
         assert_eq!(
             (&shown["status"], &shown["unit"]),
             (&json!("queued"), &json!("release"))
         );
-        assert!(shown["way_out"].as_str().unwrap().contains("override end"));
+        let end = format!("hgl-ai build override end {} --reason TEXT", id(9));
+        assert_eq!(shown["way_out"], end);
         let list = client(&op, "list", &["release".into()], None)
             .await
             .unwrap();
         assert_eq!(list.value[0]["id"], json!(id(9)));
         assert!(client(&op, "status", &[id(8)], None).await.is_err());
         // A Ready that was accepted, and that no pair has yet.
-        let row = json!({"id":id(8),"host":"host-a","status":"queued","placing":{}});
+        let row = json!({
+            "id": id(8),
+            "host": "host-a",
+            "status": "queued",
+            "platform": "windows",
+            "placing": {}
+        });
         let name = format!("doc.builder.build.{}", id(8));
         builder.doc_create(&name, row).await.unwrap();
         let shown = client(&op, "status", &[id(8)], None).await.unwrap().value;
@@ -2861,7 +2873,8 @@ mod tests {
             });
         let turn = client(relay.as_ref(), "status", &[id(8)], None).await;
         assert_eq!(turn.unwrap().value["reason"], shown["reason"]);
-        assert!(shown["way_out"].as_str().unwrap().contains("override end"));
+        let end = format!("hgl-ai build override end {} --reason TEXT", id(8));
+        assert_eq!(shown["way_out"], end);
         let end = json!({"way":"end","item":{"id":id(8)}});
         assert_eq!(override_host(&op, &end).await.unwrap(), None);
         // The result of another build, which `fresh` has replaced since.
