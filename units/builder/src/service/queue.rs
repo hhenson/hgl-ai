@@ -530,9 +530,15 @@ impl Places {
         self.0.send_modify(|held| held.unlooked = true);
     }
 
-    /// The first look at the checkouts is over.
+    /// A look at the checkouts has succeeded.
     pub(super) fn looked(&self) {
-        self.0.send_modify(|held| held.unlooked = false);
+        self.0
+            .send_if_modified(|held| std::mem::take(&mut held.unlooked));
+    }
+
+    /// Whether the first look is still to come.
+    pub(super) fn awaits_look(&self) -> bool {
+        self.0.borrow().unlooked
     }
 
     /// Wait for [`Places::looked`].
@@ -820,7 +826,7 @@ impl Worker {
                 format!("waits for build {id} of the same unit")
             }
             (For::Tree(id), _) => format!("waits for the checkout of {id}"),
-            (For::Slot, _) if self.slots.0.borrow().unlooked => {
+            (For::Slot, _) if self.slots.awaits_look() => {
                 format!("waits until {host} has looked at its checkouts")
             }
             (For::Slot, 1) => {

@@ -968,7 +968,12 @@ impl Worker {
         Ok(())
     }
 
+    /// Not before the first look at the checkouts is over: tree could hold up the start, or a
+    /// request behind this event. The owner task then looks at all landings.
     async fn attempt_remove(&self, h: &dyn Hub, name: &str) {
+        if self.slots.awaits_look() {
+            return;
+        }
         if let Err(error) = self.try_remove(h, name).await {
             tracing::warn!(%name,%error,"task cleanup needs retry");
             self.retry_landing.notify_one();

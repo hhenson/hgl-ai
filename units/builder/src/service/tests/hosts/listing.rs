@@ -126,3 +126,108 @@ async fn a_start_gives_its_sign_and_takes_requests_while_its_first_list_runs() {
     service.stop().await.unwrap();
     ownership.abort();
 }
+
+/// Nothing shows yet that a build may start: a checkout can still be a former build's.
+#[tokio::test(start_paused = true)]
+async fn builds_wait_until_a_first_list_succeeds() {
+    let mut site = Looks::new().await;
+    let script = site.worker.lane.cfg.script.clone().unwrap();
+    script.tree.lock().unwrap().list = None;
+    let mut queued = record(FIRST, "queued");
+    queued["head"] = "a".repeat(40).into();
+    queued["issue"] = 12.into();
+    site.h.doc_create(&key(FIRST), queued).await.unwrap();
+    let (makes, make) = hold(&script.make);
+    let ownership = site.worker.start(site.h.clone()).await.unwrap();
+    let retry = chrono::Duration::seconds(30);
+    while site.waits.recv().await.unwrap() != retry {}
+
+    // The first list has failed. The next one is held.
+    script.tree.lock().unwrap().list = Some(json!([]));
+    let (lists, list) = hold(&script.list);
+    site.clock.advance(retry);
+    lists.await.unwrap();
+    assert!(site.worker.slots.awaits_look());
+    let row = get(site.h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(row["status"], "queued", "{row}");
+    list.send(()).unwrap();
+    makes.await.unwrap();
+    make.send(()).unwrap();
+    ownership.abort();
+}
+
+/// The last artifact of a task that is over has no builder, and a crash came before its record.
+#[tokio::test(start_paused = true)]
+async fn a_start_that_recovers_a_claim_waits_for_no_removal() {
+    let (memory, _) = fleet();
+    let site = Site::scripted(&memory, LINUX).await;
+    let script = site.worker.lane.cfg.script.clone().unwrap();
+    let h = site.h.as_ref();
+    let asked = json!({"event":{"body":{"id":FIRST,"purpose":"artifact","repo":"demo",
+        "unit":"demo","head":"a".repeat(40),"platform":"linux","arch":"x86_64"}}});
+    let mut row = site.worker.initial(h, FIRST, asked.clone());
+    row["landing"] = 12.into();
+    unsupported(h, &mut row);
+    let claim = json!({"host":LINUX,"unsupported":true,"asked":asked,"landing":12,
+        "submission":row});
+    let name = format!("{}{FIRST}", landing::CLAIMS);
+    h.doc_create(&name, claim).await.unwrap();
+    let place = format!("doc.builder.retire.{LINUX}.demo.12");
+    let over = json!({"repo":"demo","issue":12,"builds":[FIRST],"ended":true});
+    h.doc_create(&place, over).await.unwrap();
+
+    let (lists, list) = hold(&script.list);
+    let (removes, remove) = hold(&script.remove);
+    let ownership = site.worker.start(site.h.clone()).await.unwrap();
+    let row = get(h, FIRST).await.unwrap().value;
+    assert_eq!(row["not_run_cause"], "no-builder", "{row}");
+    lists.await.unwrap();
+    assert!(script.tree.lock().unwrap().removed.is_empty());
+    list.send(()).unwrap();
+    removes.await.unwrap();
+    remove.send(()).unwrap();
+    let mut rows = h.doc_watch(&place).await.unwrap();
+    while rows.next().await.unwrap().unwrap().value["done"] != true {}
+    ownership.abort();
+}
+
+/// Whether the command that was left keeps this host from a new checkout shows only in the
+/// list. Until then a Ready is placed here, and waits.
+#[tokio::test(start_paused = true)]
+async fn a_ready_is_placed_on_a_host_whose_first_list_runs_beside_a_former_command() {
+    use super::ready_placement::{either, enable, offer, pairs, setup};
+    let (memory, _) = setup();
+    let site = Site::scripted(&memory, LINUX).await;
+    offer(&memory, LINUX, json!(["demo"]), 0).await;
+    enable(&site);
+    let script = site.worker.lane.cfg.script.clone().unwrap();
+    for kept in [&script.kept, &script.kept_outside] {
+        kept.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let (lists, list) = hold(&script.list);
+    let resources = site.worker.follow_resources(site.h.clone()).await;
+    let ownership = site.worker.start(site.h.clone()).await.unwrap();
+    lists.await.unwrap();
+    let h = site.h.as_ref();
+    let mut signs = h
+        .doc_watch(&format!("doc.builder.sign.{LINUX}"))
+        .await
+        .unwrap();
+    site.worker.admit();
+    site.worker.share_placements(h, None).await.unwrap();
+    let mut sign = async |so: &dyn Fn(&Value) -> bool| {
+        while !so(&signs.next().await.unwrap().unwrap().value) {}
+    };
+    sign(&|s| s["owner"] != 0 && s["buildable_repositories"] == json!(["demo"])).await;
+    let ask = either();
+    assert_eq!(pairs(&site, &ask, ready::For::Ask).await, [LINUX]);
+    let reply = site.worker.request(site.h.clone(), &ask).await.unwrap();
+    assert_eq!(reply.state, hgl_ai_kit::State::Accepted, "{reply:?}");
+
+    // The list shows that it does.
+    list.send(()).unwrap();
+    sign(&|s| s["refuses"] == true).await;
+    assert!(pairs(&site, &ask, ready::For::Ask).await.is_empty());
+    ownership.abort();
+    resources.abort();
+}

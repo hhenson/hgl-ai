@@ -581,6 +581,16 @@ impl Worker {
         held
     }
 
+    /// [`Worker::free_left`], and whether to do it again. No build starts before one of these
+    /// has succeeded: until then a checkout can still be a former build's.
+    async fn look_at_checkouts(&self, h: &dyn Hub) -> bool {
+        let again = self.looked("checkouts", self.free_left(h).await);
+        if !again {
+            self.slots.looked();
+        }
+        again
+    }
+
     pub(super) async fn kept_pause(&self, h: &dyn Hub) {
         let clock = h.clock();
         self.lane
@@ -683,7 +693,6 @@ impl Worker {
         // taken meanwhile (hgl-ai#6569). The builds wait until the checkouts that ended ones
         // left are freed (hgl-ai#5257).
         self.slots.await_look();
-        self.lane.expect_refusal();
         self.settle_runs(h.clone()).await?;
         self.signs.lock().await.owner = epoch;
         self.shows.send_replace(Some(epoch));
@@ -702,9 +711,8 @@ impl Worker {
             let joins = async {
                 let mut look = Look {
                     queue: false,
-                    checkouts: worker.looked("checkouts", worker.free_left(h.as_ref()).await),
+                    checkouts: worker.look_at_checkouts(h.as_ref()).await,
                 };
-                worker.slots.looked();
                 worker.look_at_landings(h.as_ref()).await;
                 loop {
                     tokio::select! {
@@ -723,8 +731,7 @@ impl Worker {
                         look.queue = worker.looked("queue", moved.and(adopted));
                     }
                     if look.checkouts {
-                        look.checkouts =
-                            worker.looked("checkouts", worker.free_left(h.as_ref()).await);
+                        look.checkouts = worker.look_at_checkouts(h.as_ref()).await;
                     }
                     worker.look_at_landings(h.as_ref()).await;
                 }

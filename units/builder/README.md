@@ -237,7 +237,8 @@ working copies`, it gives any other request back and takes no event, and its `ex
 check replaces that once startup finishes and it takes work. It does not wait for tree's
 list of the checkouts, which can take minutes: it gives its sign of life and accepts
 requests meanwhile. The accepted builds stay queued until that list has come and the
-checkouts of ended builds are freed (#6569). Another
+checkouts of ended builds are freed, and no landing removes a place before that (#6569). A
+list that fails is asked for again after `look_retry`. Another
 `serve` with that `root` is a standby (#4090): it sends its `up` and answers `health`,
 whose `standby` check says so, and touches nothing of the lane. It gives any other
 request back, for the other builder or for itself later, and takes no event. Once the

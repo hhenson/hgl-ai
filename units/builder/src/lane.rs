@@ -163,7 +163,7 @@ pub struct Lane {
     /// At the last look a former command kept this host from making a new checkout.
     refuses: tokio::sync::watch::Sender<bool>,
     /// Held during a look, so that an older one does not have the last word.
-    looking: std::sync::Mutex<()>,
+    looking: std::sync::Mutex<bool>,
     pub(crate) artifact_limit: crate::exec::ArtifactLimit,
 }
 
@@ -857,22 +857,21 @@ impl Lane {
     }
 
     /// Look whether a former command keeps this host from making a new checkout. A remote
-    /// executor ends its commands itself.
+    /// executor ends its commands itself. Before tree's first list nothing shows that one
+    /// does: the builds wait for that list anyway.
     pub(crate) fn look_new(&self) {
-        let _one = self.looking.lock().unwrap_or_else(|e| e.into_inner());
-        let free = || {
-            let listed = self.checkouts()?.into_iter();
-            self.settle_new(listed.filter_map(|row| row.dir.ok()).collect())
+        let mut listed_before = self.looking.lock().unwrap_or_else(|e| e.into_inner());
+        let mut keeps = || match self.checkouts() {
+            Ok(listed) => {
+                *listed_before = true;
+                let dirs = listed.into_iter().filter_map(|row| row.dir.ok());
+                self.settle_new(dirs.collect()).is_err()
+            }
+            Err(_) => *listed_before,
         };
-        let refuses = self.ssh.is_none() && self.exec.unsettled() && free().is_err();
+        let refuses = self.ssh.is_none() && self.exec.unsettled() && keeps();
         self.refuses
             .send_if_modified(|was| std::mem::replace(was, refuses) != refuses);
-    }
-
-    /// Before the first look, which asks tree: a command that is not proven gone may keep it.
-    pub(crate) fn expect_refusal(&self) {
-        let may = self.ssh.is_none() && self.exec.unsettled();
-        self.refuses.send_replace(may);
     }
 
     /// Whether it did at the last look, and may still.

@@ -34,6 +34,8 @@ impl Home {
         let played = Path::new("tests/support/checks").canonicalize().unwrap();
         std::os::unix::fs::symlink(played, &checks).unwrap();
         site.set_checks(checks).await;
+        // A builder that starts asks tree for its list before a build is asked for.
+        site.install_tree();
         let origin = place.path().join(HOME);
         for (path, text) in [
             ("README.md", "a\n"),

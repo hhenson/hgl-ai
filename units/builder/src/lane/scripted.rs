@@ -52,6 +52,8 @@ pub(crate) struct Script {
     pub kept: AtomicBool,
     pub superseded: AtomicBool,
     pub kept_dir: Mutex<Option<String>>,
+    /// The kept command may write where tree would make a new checkout.
+    pub kept_outside: AtomicBool,
     pub kit: AtomicBool,
     pub train: Mutex<Train>,
 }
@@ -393,6 +395,12 @@ impl Executor for Script {
     fn settle(&self, dir: Option<&str>) -> Result<(), HostError> {
         let kept = self.kept_dir.lock().unwrap();
         if self.unsettled() && (dir.is_none() || kept.is_none() || kept.as_deref() == dir) {
+            return Err(HostError::Failed("command still running".into()));
+        }
+        Ok(())
+    }
+    fn settle_outside(&self, _: &[String]) -> Result<(), HostError> {
+        if self.unsettled() && self.kept_outside.load(Ordering::Relaxed) {
             return Err(HostError::Failed("command still running".into()));
         }
         Ok(())
