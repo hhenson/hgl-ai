@@ -673,6 +673,74 @@ fn turn_started(p: &Player) -> Message {
 }
 
 #[tokio::test]
+async fn a_legacy_note_can_finish_in_another_evt_without_claiming_its_next_turn() {
+    use super::super::landing::restored::remake;
+    for (remade, started) in [(false, false), (true, true), (true, false)] {
+        let (p, unit, ctx) = writing(&["claude-a"]).await;
+        let answering = p.answer_requests(&unit).await;
+        upgrade(&p, 58);
+        let original = author_ran_out(&p);
+        assert_eq!(original.place.seq, 60);
+        play(&ctx, &original).await;
+        // The earlier version saved the request without an EVT mark.
+        revise(&p, "coordinator", "doc.coordinator.pool", |d| {
+            let spent = &mut d["row"]["spent"];
+            spent.as_object_mut().unwrap().remove("tried_in");
+            spent["request"].as_object_mut().unwrap().remove("at_in");
+        })
+        .await;
+        read_again(&p, &ctx, "claude-a").await;
+        let reset = resets(&p, &ctx).await.remove(0);
+        stopped(&p, &ctx, &reset, "evt.coordinator.decision", 0).await;
+        let note = all(&p, "note.assign").remove(0);
+        let route = note.env.about.as_ref().unwrap().step.as_ref().unwrap();
+        let scope = route.strip_prefix("route-quota-60-").unwrap();
+        assert_eq!(scope.len(), 16);
+        assert_eq!(note.env.id, format!("assign-quota-60-{scope}"));
+        assert!(decisions(&p, "assign").is_empty());
+
+        if remade {
+            remake(&p);
+            // With the start delivered, the old decision precedes B:60.
+            // Otherwise B:60 itself finishes the old decision first.
+            if started {
+                upgrade(&p, 18);
+                let start = turn(&p, "started", "quota-2", |m| {
+                    m.body["started_at"] = json!("20261205T043000Z");
+                    m.body["account"] = json!("claude-a");
+                    m.body["notes"][0]["id"] = json!(note.env.id);
+                });
+                play(&ctx, &start).await;
+            }
+            upgrade(&p, 58);
+            let next = failed(&p, "quota-2-end", |m| {
+                on_quota(m, "claude-a");
+                m.body["id"] = json!("20261220T100000Z-host-a-quota-2");
+                m.body["notes"] = json!([{"kind":"assign","id":note.env.id}]);
+            });
+            assert_eq!(next.place.seq, 60);
+            play(&ctx, &next).await;
+            play(&ctx, &next).await;
+        } else {
+            // A genuine redelivery in A still finds the unmarked decision.
+            play(&ctx, &reset).await;
+            play(&ctx, &original).await;
+        }
+        let steps = decisions(&p, "assign");
+        let expected = if remade { 2 } else { 1 };
+        assert_eq!(steps.len(), expected);
+        assert_eq!(all(&p, "note.assign").len(), expected);
+        assert_eq!(&steps[0].env.id, route);
+        if remade {
+            assert_eq!(steps[0].place.seq < 60, started);
+            assert_ne!(&steps[1].env.id, route);
+            assert_ne!(steps[1].body["note"]["id"], note.env.id);
+        }
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn quota_retries_at_the_same_place_in_two_evts_have_distinct_notes() {
     use super::super::landing::restored::remake;
     let (p, unit, ctx) = writing(&["claude-a"]).await;

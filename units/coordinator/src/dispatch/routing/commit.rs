@@ -168,10 +168,13 @@ impl Handling<'_> {
             refused: true,
         };
         // A row that was made anew does not know that it is out.
-        if !request.decided(hub, &row.task).await? && !report::told(hub, &row.task, place).await? {
+        let notes = taken(doc, turn);
+        if !request.decided(hub, &row.task, &notes).await?
+            && !report::told(hub, &row.task, place).await?
+        {
             row.spent = Some(Box::new(Spent {
                 request,
-                notes: taken(doc, turn),
+                notes,
                 tried: 0,
                 tried_in: None,
                 short: None,

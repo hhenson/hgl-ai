@@ -979,14 +979,53 @@ impl Resent {
         self.key_with(task, self.place().mark().as_deref())
     }
 
-    /// A decision published before the upgrade can still be in EVT.
-    /// Never use a legacy note alone as proof: NOTES survives a new EVT.
-    pub async fn decided(&self, hub: &dyn Hub, task: &Task) -> Result<bool> {
-        if hub.fetch(&self.id(task)).await?.is_some() {
+    /// An unmarked decision may have finished a saved request from a lost EVT.
+    /// It must follow this event, and its note cannot have started this turn.
+    pub async fn decided(&self, hub: &dyn Hub, task: &Task, taken: &[String]) -> Result<bool> {
+        if self.place().mark().is_some() && hub.fetch(&self.id(task)).await?.is_some() {
             return Ok(true);
         }
-        let old = format!("route-{}", self.key_with(task, None));
-        Ok(self.place().mark().is_some() && hub.fetch(&old).await?.is_some())
+        let key = self.key_with(task, None);
+        let Some(route) = hub.fetch(&format!("route-{key}")).await? else {
+            return Ok(false);
+        };
+        let Some(origin) = self.at_in else {
+            return Ok(false);
+        };
+        let body = &route.body;
+        if route.env.sender != hub.identity()
+            || route.env.kind != "evt.coordinator.decision"
+            || route.env.v != 2
+            || !route
+                .env
+                .about
+                .as_ref()
+                .is_some_and(|a| a.repo.as_ref() == Some(&task.repo) && a.issue == Some(task.issue))
+            || body["rule"] != self.rule()
+            || body["state"] != "applied"
+            || route.place.seq <= self.at
+            || !origin.same_evt(&Origin::read(hub, &route).await?)
+        {
+            return Ok(false);
+        }
+        let id = format!("assign-{key}");
+        if taken.contains(&id) {
+            return Ok(false);
+        }
+        // A rebind names the event that made room, and sends its note later.
+        if !body["binding"].is_object() && (body["trigger"] != self.at || body["note"]["id"] != id)
+        {
+            return Ok(false);
+        }
+        // Even a decision published late in this EVT can name an older note.
+        if let Some(note) = hub.fetch(&id).await? {
+            return Ok(note.env.sender == hub.identity()
+                && note.env.recipient() == Some(task.worker("impl").seat())
+                && note.env.about.as_ref().and_then(|a| a.step.as_ref()) == Some(&route.env.id)
+                && note.accepted_at().is_some_and(|at| origin.since(at)));
+        }
+        // NOTES may have expired while the decision is still retained.
+        Ok(true)
     }
 
     pub fn id(&self, task: &Task) -> String {

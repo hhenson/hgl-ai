@@ -465,7 +465,9 @@ impl Handling<'_> {
         }
         let kept = row.spent.as_ref().map(|s| s.request.place());
         // A replay must not replace a later request or repeat a decision.
-        if kept.is_some_and(|old| !at.newer(&old)) || request.decided(hub, &row.task).await? {
+        if kept.is_some_and(|old| !at.newer(&old))
+            || request.decided(hub, &row.task, &notes).await?
+        {
             return Ok(true);
         }
         // Roles compares the whole body with the one that it kept a Ready for.
