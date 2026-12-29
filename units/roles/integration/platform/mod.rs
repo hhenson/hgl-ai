@@ -296,9 +296,9 @@ fn a_change_outside_the_units_is_offered_the_build_of_the_repository() {
 /// hgl-ai#2690: the kit with the locks that its dependencies refresh, and the contracts.
 #[test]
 fn a_change_of_the_kit_or_the_contracts_asks_for_that_target() {
-    let here = match local() {
-        ("macos", "aarch64") => ("macos", "aarch64"),
-        _ => ("linux", "x86_64"),
+    let (here, default) = match local() {
+        ("macos", "aarch64") => (("macos", "aarch64"), "macos-arm64"),
+        _ => (("linux", "x86_64"), "linux-x86_64"),
     };
     let refresh = [
         "kit/Cargo.lock",
@@ -359,8 +359,7 @@ fn a_change_of_the_kit_or_the_contracts_asks_for_that_target() {
             said("other")
         );
         let offer = format!(
-            "Your branch changes `{area}/`. Ask with `hgl-ai note send --kind ready --headline \"TEXT\" --unit {area} --platform {} --body-file -`",
-            here.0
+            "Your branch changes `{area}/`. Ask with `hgl-ai note send --kind ready --headline \"TEXT\" --unit {area} --body-file -`, the body on stdin. The default is {default}."
         );
         assert_eq!(said("prompt").contains(&offer), offered, "{files:?}");
         let builds = r["messages"].as_array().unwrap().iter();
