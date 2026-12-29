@@ -171,9 +171,6 @@ pub async fn turn(
     }
     let ran = run.launched.then_some(&run);
     result["record"] = draft.finish(j, &result, "", &cwd, ran);
-    if let Some(run) = ran {
-        crate::record::worker_message(j, &mut result, run);
-    }
     Ok(result)
 }
 

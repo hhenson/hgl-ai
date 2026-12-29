@@ -1140,11 +1140,6 @@
               "$ref": "../bridge/evt.bridge.turn.v3.schema.json",
               "description": "The turn record, as evt.bridge.turn has it (v2 TurnRecord, which roles writes in crates/roles/src/record.rs)."
             },
-            "last_message": {
-              "type": "string",
-              "minLength": 1,
-              "description": "The redacted closing message of a worker, present when it exceeds the turn record's summary byte limit. The bridge archives it as display data."
-            },
             "handoff": {
               "$ref": "handoff.v1.schema.json",
               "description": "Added (#2445): the handoff draft at round end. The bridge completes role.asked and writes the record (doc.bridge.handoff) before the turn's end is decided. Its `model` part only where the model gave one; none from a probe turn."

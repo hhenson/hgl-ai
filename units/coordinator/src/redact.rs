@@ -14,6 +14,30 @@ pub fn line(s: &str) -> String {
 static HIDDEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\p{C}\u{2028}\u{2029}&&[^\t]]").expect("hidden class"));
 
+static SUMMARY_ESCAPE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\\([\\'"nrt])"#).expect("summary escapes"));
+
+/// Roles writes the turn summary as one escaped line of at most 8192 bytes.
+/// Restore its layout while leaving escaped control characters visible.
+pub fn turn_summary(body: &serde_json::Value) -> Option<String> {
+    let summary = body["summary"].as_str()?;
+    let mut text = SUMMARY_ESCAPE
+        .replace_all(summary, |m: &regex::Captures<'_>| match &m[1] {
+            "n" => "\n",
+            "r" => "\r",
+            "t" => "\t",
+            "'" => "'",
+            "\"" => "\"",
+            _ => "\\",
+        })
+        .into_owned();
+    // A UTF-8 cut can leave up to three unused bytes before the ellipsis.
+    if summary.len() >= 8189 && summary.ends_with('…') {
+        text.push_str("\n… (cut in the turn record)");
+    }
+    Some(text)
+}
+
 /// The line that ends a quote which does not have the whole text.
 pub const QUOTE_CUT: &str = "> … (cut here; the receipt has the rest)\n";
 
@@ -49,6 +73,21 @@ pub fn quoted(s: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turn_summary_restores_paragraphs_and_marks_a_cut_in_the_event() {
+        let words = "First paragraph.\n\nKeep the literal \\n and \"quotes\".";
+        let turn = serde_json::json!({"summary": escape(words)});
+        assert_eq!(turn_summary(&turn).as_deref(), Some(words));
+
+        let words = format!("{}\n\nNext paragraph.", "é".repeat(4094));
+        let turn = serde_json::json!({"summary": single_line(&words, 8192)});
+        assert!(
+            turn_summary(&turn)
+                .unwrap()
+                .ends_with("\n… (cut in the turn record)")
+        );
+    }
 
     #[test]
     fn quoted_text_keeps_its_lines_hides_controls_and_stops_at_its_bound() {

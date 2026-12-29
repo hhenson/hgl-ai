@@ -1266,7 +1266,6 @@ async fn run_held(
     result["handoff"] = handoff;
     result["messages"] = json!(events.messages);
     result["record"] = draft.finish(j, &result, &start, &ck.dir, can_write.then_some(&run));
-    record::worker_message(j, &mut result, &run);
     Ok(result)
 }
 

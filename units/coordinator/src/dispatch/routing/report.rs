@@ -319,12 +319,11 @@ impl Halted {
         let name = worker.seat().written();
         let turn = b["id"].as_str().unwrap_or_default();
         let message = match halt {
-            Halt::Blocked => b["text"].as_str(),
+            Halt::Blocked => b["text"].as_str().map(str::to_owned),
             Halt::Refused => None,
-            _ => b["summary"].as_str(),
+            _ => crate::redact::turn_summary(b),
         }
-        .filter(|text| !text.trim().is_empty())
-        .map(str::to_owned);
+        .filter(|text| !text.trim().is_empty());
         let mut head = b["end_head"].as_str().map(str::to_owned);
         let (rule, what, said) = match halt {
             Halt::Idle { refused, owed } => {
@@ -636,7 +635,8 @@ impl Report {
             let mut summary = format!("Still waiting after a day. {}", self.reason);
             if let Some(first) = self.message_reason.as_deref().and_then(|text| {
                 text.lines().find_map(|line| {
-                    line.strip_prefix("> ").filter(|text| !text.trim().is_empty())
+                    line.strip_prefix("> ")
+                        .filter(|text| !text.trim().is_empty())
                 })
             }) {
                 summary += " — ";
@@ -658,11 +658,17 @@ impl Report {
             reason
         } else if let Some(message) = &self.message_reason {
             // Keep the reason's existing bound, including its heading.
-            let limit = self.reason_bytes.unwrap_or_else(|| Tuning::default().escalation_bytes);
+            let limit = self
+                .reason_bytes
+                .unwrap_or_else(|| Tuning::default().escalation_bytes);
             let room = limit.saturating_sub(reason.len() + 2);
             if room < super::sendback::CUT.len() && message.len() > room {
                 let keep = limit.saturating_sub(super::sendback::CUT.len() + 2);
-                format!("{}\n\n{}", crate::redact::bound(reason, keep), super::sendback::CUT)
+                format!(
+                    "{}\n\n{}",
+                    crate::redact::bound(reason, keep),
+                    super::sendback::CUT
+                )
             } else {
                 format!("{reason}\n\n{}", bound_quote(message, room))
             }

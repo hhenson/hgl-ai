@@ -40,50 +40,38 @@ pub fn message_asked(ctx: &command::Ctx) -> Result<Option<u64>> {
     match args {
         ["turn-message", place] => {
             ensure!(ctx.request.is_none(), "{MESSAGE_USAGE}");
-            Ok(Some(place.parse::<u64>().ok().filter(|n| *n > 0).context(MESSAGE_USAGE)?))
+            Ok(Some(
+                place
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .context(MESSAGE_USAGE)?,
+            ))
         }
         ["turn-message", ..] => bail!(MESSAGE_USAGE),
         _ => Ok(None),
     }
 }
 
-/// Read from shared EVT and, for large captures, the bridge's shared archive.
+/// Read the report or recorded summary directly from shared EVT.
 pub async fn turn_message(hub: &dyn Hub, place: u64) -> Result<Done> {
-    let event = hub.read_at(&Place::new(EVENTS, place)).await?
+    let event = hub
+        .read_at(&Place::new(EVENTS, place))
+        .await?
         .with_context(|| format!("EVT {place} is no longer available"))?;
-    let preview = match event.env.kind.as_str() {
-        "evt.roles.blocked" => event.body["text"].as_str(),
-        "evt.bridge.turn" if matches!(event.body["phase"].as_str(), Some("ended" | "failed")) => {
-            event.body["summary"].as_str()
+    let message = match event.env.kind.as_str() {
+        "evt.roles.blocked" => event.body["text"].as_str().map(str::to_owned),
+        "evt.bridge.turn"
+            if event.body["seat"]["kind"] == "worker"
+                && matches!(event.body["phase"].as_str(), Some("ended" | "failed")) =>
+        {
+            crate::redact::turn_summary(&event.body)
         }
         _ => None,
-    }.with_context(|| format!("EVT {place} has no worker message"))?;
-
-    let full = if event.env.kind == "evt.bridge.turn" {
-        archived_message(hub, &event.env.id).await?
-    } else {
-        None
-    };
-    let message = crate::redact::multiline(full.as_deref().unwrap_or(preview));
-    Ok(Done::new(json!({"place":place,"message":message}), message))
-}
-
-async fn archived_message(hub: &dyn Hub, id: &str) -> Result<Option<String>> {
-    let key = format!("doc.bridge.turn-message.{id}");
-    let Some(first) = hub.doc_get(&format!("{key}.0")).await? else {
-        return Ok(None);
-    };
-    let count = first.value["parts"]
-        .as_u64()
-        .filter(|count| (1..=65).contains(count))
-        .context("invalid message archive")?;
-    let mut text = first.value["text"].as_str().context("invalid message archive")?.to_owned();
-    for index in 1..count {
-        let part = hub.doc_get(&format!("{key}.{index}")).await?.context("incomplete message archive")?;
-        ensure!(part.value["parts"].as_u64() == Some(count), "invalid message archive");
-        text.push_str(part.value["text"].as_str().context("invalid message archive")?);
     }
-    Ok(Some(text))
+    .with_context(|| format!("EVT {place} has no worker message"))?;
+    let message = crate::redact::multiline(&message);
+    Ok(Done::new(json!({"place":place,"message":message}), message))
 }
 
 pub(crate) fn named(text: &str) -> Result<Task> {

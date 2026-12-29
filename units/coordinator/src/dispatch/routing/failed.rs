@@ -471,7 +471,7 @@ impl Handling<'_> {
             head: None,
             what,
             said: failure(b),
-            message: b["summary"].as_str().map(str::to_owned),
+            message: crate::redact::turn_summary(b),
         };
         let mut report = Report::new(halted, decides, &self.tuning.get());
         report.review_note = row
