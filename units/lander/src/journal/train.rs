@@ -382,12 +382,44 @@ pub(super) async fn published<'a>(
     members: impl Iterator<Item = (u64, &'a str, &'a str)>,
 ) -> Result<()> {
     let key = publication_key(repo, tip)?;
-    let mut rows = Vec::new();
-    for (pr, head, merge) in members {
-        rows.push(json!({"pr":pr,"head":head,"merge":merge}));
-    }
-    let receipt = json!({"repo":repo,"tip":tip,"members":rows});
-    write_once(h, &key, receipt).await
+    write_once(h, &key, receipt(repo, tip, members)).await
+}
+
+fn receipt<'a>(
+    repo: &str,
+    tip: &str,
+    members: impl Iterator<Item = (u64, &'a str, &'a str)>,
+) -> Value {
+    let rows: Vec<_> = members
+        .map(|(pr, head, merge)| json!({"pr":pr,"head":head,"merge":merge}))
+        .collect();
+    json!({"repo":repo,"tip":tip,"members":rows})
+}
+
+/// What the receipt names of each member, in landing order.
+fn landings(train: &attempt::Train) -> impl Iterator<Item = (u64, &str, &str)> {
+    let members = train.land.members.iter();
+    members.map(|m| (m.pr, m.head.as_str(), m.merge.as_str()))
+}
+
+/// Whether the receipt of exactly this train is there. Another one under its
+/// name does not count: [archive_published] refuses that.
+pub(super) async fn is_published(h: &dyn Hub, repo: &str, train: &attempt::Train) -> Result<bool> {
+    let tip = &train.land.tip;
+    let doc = h.doc_get(&publication_key(repo, tip)?).await?;
+    Ok(doc.is_some_and(|doc| doc.value == receipt(repo, tip, landings(train))))
+}
+
+/// Keep the membership and then the receipt. Only for a train whose every
+/// event was checked against its mark or is stated from its record.
+pub(super) async fn archive_published(
+    h: &dyn Hub,
+    repo: &str,
+    train: &attempt::Train,
+    pairs: &[[u64; 2]],
+) -> Result<()> {
+    archive_overlaps(h, repo, train, pairs).await?;
+    published(h, repo, &train.land.tip, landings(train)).await
 }
 
 /// A later dispatch replaces the record. Keep membership even without
@@ -443,13 +475,7 @@ impl TrainGate {
 impl Record {
     pub(super) async fn archive_overlaps(&self, h: &dyn Hub) -> Result<()> {
         if let Some(saved) = &self.train {
-            archive_overlaps(h, &self.ask.repo, &saved.attempt, &saved.overlaps).await?;
-            let land = &saved.attempt.land;
-            let members = land
-                .members
-                .iter()
-                .map(|m| (m.pr, m.head.as_str(), m.merge.as_str()));
-            published(h, &self.ask.repo, &land.tip, members).await?;
+            archive_published(h, &self.ask.repo, &saved.attempt, &saved.overlaps).await?;
         }
         Ok(())
     }
