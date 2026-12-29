@@ -320,7 +320,7 @@ fn parse_head(line: &str) -> std::result::Result<Head, String> {
     })
 }
 
-fn parse_heading(line: &str) -> Option<(usize, &str)> {
+pub(crate) fn parse_heading(line: &str) -> Option<(usize, &str)> {
     let hashes = line.bytes().take_while(|&b| b == b'#').count();
     if !(1..=6).contains(&hashes) {
         return None;
@@ -333,7 +333,7 @@ fn parse_heading(line: &str) -> Option<(usize, &str)> {
     Some((hashes, title))
 }
 
-fn fence_open(line: &str) -> Option<(u8, usize)> {
+pub(crate) fn fence_open(line: &str) -> Option<(u8, usize)> {
     let trimmed = line.trim_start_matches([' ', '\t']);
     let first = *trimmed.as_bytes().first()?;
     if first != b'`' && first != b'~' {
@@ -349,7 +349,7 @@ fn fence_open(line: &str) -> Option<(u8, usize)> {
     Some((first, len))
 }
 
-fn fence_close(line: &str, ch: u8, min_len: usize) -> bool {
+pub(crate) fn fence_close(line: &str, ch: u8, min_len: usize) -> bool {
     let trimmed = line.trim_start_matches([' ', '\t']);
     let len = trimmed.bytes().take_while(|&b| b == ch).count();
     len >= min_len && trimmed[len..].trim().is_empty()

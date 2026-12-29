@@ -257,7 +257,7 @@ impl Closing {
         }
     }
 
-    /// A turn-level end for this turn (cmd.roles.turn.v2 `control.in`).
+    /// A turn-level end for this turn (cmd.roles.turn.v3 `control.in`).
     /// No warning was given, so a warning-scoped answer applies to nothing.
     fn ended(&self, answer: &Value) -> Option<String> {
         let reason = answer["reason"]
@@ -475,7 +475,7 @@ mod tests {
         let c = Closing::parse(&v).unwrap();
         assert_eq!(c.key(), "host-b=demo=12");
         let expected =
-            crate::job::contract("roles/cmd.roles.turn.v2.examples/ok/landed-distil.json");
+            crate::job::contract("roles/cmd.roles.turn.v3.examples/ok/landed-distil.json");
         assert_eq!(json!(c.distil()), expected["result"]["messages"]);
     }
 

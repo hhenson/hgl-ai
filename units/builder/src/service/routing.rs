@@ -13,8 +13,9 @@ pub(super) const NO_PAIR: &str = "no eligible Ready builder and tester";
 
 enum Target<'a> {
     Request(Option<&'a str>),
-    // Admission at the delivery address, with the original envelope.
-    Admission(&'a str, &'a Message),
+    // Local admission or retry, with the request that elected this host
+    // and its live envelope when the election is new.
+    Delivery(&'a str, &'a Value, Option<&'a Message>),
     // A build that moves, as a request, with what its former attempt chose from main.
     Moved(Option<&'a str>, &'a Value),
     // A Ready on this host alone, by the recipe that is installed there.
@@ -33,9 +34,13 @@ enum Target<'a> {
 /// copy keeps the shared request's reply binding when it names a host
 /// (kit/src/hub.rs, `saved_reply_target_keeps_the_original_binding_after_a_pass`).
 fn passed_copy(request: &Message) -> Result<bool> {
-    let mut shared = request.clone();
-    shared.env.host = None;
-    Ok(request.reply_target()? == shared.reply_target()?)
+    let mut copy = request.clone();
+    // reply_target requires a subject, but Envelope::fixed omits it from
+    // the binding. The placeholder stays on this local copy.
+    copy.env.reply.get_or_insert_with(String::new);
+    let addressed = copy.reply_target()?;
+    copy.env.host = None;
+    Ok(addressed == copy.reply_target()?)
 }
 
 // A request may have a perfectly good destination even when the
@@ -362,17 +367,13 @@ impl Worker {
         });
         let addressed = |row: &BuilderRecord| match target {
             Target::Request(Some(host))
-            | Target::Admission(host, _)
+            | Target::Delivery(host, ..)
             | Target::Moved(Some(host), _)
             | Target::Pair(host, ..) => row.label == host,
             _ => true,
         };
         let live = |row: &BuilderRecord| row.reachable;
-        if rows.is_empty()
-            || own.is_none()
-                && !rows.iter().any(|r| live(r) && addressed(r))
-                && rows.iter().any(live)
-        {
+        if rows.is_empty() {
             return Ok(Placement::Unsupported);
         }
         let (resolved, installed) = match target {
@@ -416,36 +417,32 @@ impl Worker {
             arch: b["arch"].as_str().map(String::from),
             without: without.map(String::from),
         };
-        // Decide affinity before looking at the delivery address or reachability.
+        // The passer may have ruled out the sibling using its own snapshot.
+        // Defer to checkout only for a recorded pass to this host.
+        let defer_affinity = if let Target::Delivery(here, request, delivery) = target
+            && recipe.is_none()
+            && own.is_some_and(|host| host != here)
+            && request["env"]["host"] == here
+        {
+            // A retry on the saved host has only the original request on
+            // disk. For a new election check the live envelope as well.
+            delivery.map(passed_copy).transpose()?.unwrap_or(true)
+                && !ready::pinned(h, request).await?
+        } else {
+            false
+        };
         // An away sibling can still serve the recipe when it comes back.
         let can_serve = |row: &BuilderRecord| {
             recipe
                 .as_ref()
                 .is_none_or(|recipe| sdk::can_serve(recipe, &plan, row))
         };
-        // A peer may have ruled out the worker's sibling using a recipe we
-        // lack. Keep its choice only for a copy the kit passed here.
-        let defer = match target {
-            Target::Admission(here, request)
-                if recipe.is_none()
-                    && own.is_some_and(|own| own != here)
-                    && request.env.host.as_deref() == Some(here) =>
-            {
-                passed_copy(request)? && !ready::pinned(h, &request.to_json()).await?
-            }
-            _ => false,
-        };
         if let Some(own) = own
-            && !defer
+            && !defer_affinity
             && rows.iter().any(|r| r.label == own && can_serve(r))
         {
             rows.retain(|r| r.label == own);
             pin = Some(own.to_owned());
-        }
-        let destination = rows.iter().position(|r| live(r) && addressed(r));
-        // An away builder still counts if it could serve the recipe.
-        if rows.is_empty() || destination.is_none() && rows.iter().any(live) {
-            return Ok(Placement::Unsupported);
         }
         if let Some(recipe) = &recipe {
             if plan.steps.is_some() {
@@ -464,12 +461,17 @@ impl Worker {
                     })
                     .collect::<Option<Vec<_>>>();
                 if let Some(errors) = errors {
+                    let destination = rows.iter().position(|r| live(r) && addressed(r));
+                    if destination.is_none() && rows.iter().any(live) {
+                        return Ok(Placement::Unsupported);
+                    }
                     return Ok(Placement::InvalidSteps(
                         destination.map(|d| rows[d].label.clone()),
                         errors[destination.unwrap_or(0)].clone(),
                     ));
                 }
             }
+            // A live peer that cannot run the recipe must not hide an away reason.
             rows.retain(can_serve);
         }
         if let (Target::Later | Target::Resumed(_), Some(row)) = (&target, rows.first()) {
@@ -835,7 +837,7 @@ impl Worker {
                 h,
                 &m.body,
                 Some(&m.env.sender),
-                Target::Admission(here, m),
+                Target::Delivery(here, &r["asked"]["request"], Some(m)),
                 None,
                 None,
             )
@@ -931,15 +933,18 @@ impl Worker {
         h: &dyn Hub,
         asked: &Value,
         without: Option<&str>,
+        retry: Option<&Message>,
     ) -> Result<()> {
         if let Some(here) = h.host() {
             self.refresh_inputs(h, asked_body(asked)).await?;
+            let delivery = retry.map(Message::to_json);
+            let request = delivery.as_ref().unwrap_or(&asked["request"]);
             let selected = self
                 .select_plan(
                     h,
                     asked_body(asked),
                     asked["request"]["env"]["sender"].as_str(),
-                    Target::Request(Some(here)),
+                    Target::Delivery(here, request, retry),
                     without,
                     None,
                 )

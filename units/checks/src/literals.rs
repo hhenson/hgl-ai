@@ -115,8 +115,7 @@ const NON_OWNERS: &[&str] = &[
     "v2",
     "www",
 ];
-const AUDITED_VALUES: &[&str] = &[
-    "@codex review",
+const AUDITED_ACCOUNTS: &[&str] = &[
     "bridge@hgl-ai.invalid",
     "builder@hgl-ai.invalid",
     "chatgpt-codex-connector",
@@ -124,6 +123,10 @@ const AUDITED_VALUES: &[&str] = &[
     "_hgl-bot",
     "_hgl-build",
     "_hgl-ai",
+];
+
+const AUDITED_VALUES: &[&str] = &[
+    "@codex review",
     "io.github.hhenson.hgl-ai",
     "hgl-compiler",
     "hgl_core",
@@ -356,6 +359,7 @@ impl Finder<'_> {
             let literal = literal.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']']);
             let audited = AUDITED_VALUES
                 .iter()
+                .chain(AUDITED_ACCOUNTS)
                 .copied()
                 .find(|word| word.eq_ignore_ascii_case(literal));
             let canonical = if let Some(audited) = audited {
@@ -591,7 +595,7 @@ impl Rule {
 
 fn audited_pattern() -> &'static Regex {
     static PATTERN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        let mut values = AUDITED_VALUES.to_vec();
+        let mut values = [AUDITED_VALUES, AUDITED_ACCOUNTS].concat();
         values.sort_by_key(|value| std::cmp::Reverse(value.len()));
         let alternatives = values
             .into_iter()
@@ -820,6 +824,30 @@ fn file_findings(path: &str, text: &str, protocol: &BTreeSet<String>) -> Vec<Hit
         });
     }
     hits
+}
+
+pub(crate) fn skill_findings(path: &str, text: &str, protocol: &BTreeSet<String>) -> Vec<Finding> {
+    file_findings(path, text, protocol)
+        .into_iter()
+        .filter(|hit| {
+            matches!(
+                hit.category,
+                "authority" | "host" | "address" | "home" | "owner" | "seat" | "port"
+            ) || (hit.category == "audited" && AUDITED_ACCOUNTS.contains(&hit.literal.as_str()))
+        })
+        .map(|hit| {
+            Finding::new(
+                "skill-plain",
+                path,
+                format!("{} {}", hit.category, hit.literal),
+            )
+            .at(hit.line)
+        })
+        .collect()
+}
+
+pub(crate) fn skill_protocol() -> Result<BTreeSet<String>> {
+    protocol_list(PROTOCOL).context("the protocol list")
 }
 
 pub fn run(ctx: &Ctx) -> Result<Done> {
