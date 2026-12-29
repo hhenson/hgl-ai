@@ -1426,7 +1426,15 @@ impl Lane {
             meta.base = Some(base);
         }
         let whole = whole::planned(unit, purpose)
-            .then(|| self.plan_whole(&ws, &landed, &candidate, main, b["full"] == true))
+            .then(|| {
+                self.plan_whole(
+                    &ws,
+                    &landed,
+                    &candidate,
+                    main,
+                    (b["full"] == true, purpose.into()),
+                )
+            })
             .transpose()?;
         let pins = pins::moved(&landed, &candidate);
         let mut recipe = if matches!(purpose, "iterate" | "custom") {
@@ -1526,6 +1534,15 @@ impl Lane {
         if let Some(input) = whole.as_ref().and_then(|w| w.input.as_ref()) {
             inputs["plan"] = input.clone();
         }
+        // Separate both work and admission even if only tests.toml defers a step.
+        let left_for_train = purpose == "ready"
+            && whole.as_ref().map_or_else(
+                || recipe.steps.iter().any(|s| s.train_only()),
+                |w| w.left_for_train,
+            );
+        if left_for_train {
+            inputs["left_for"] = json!("train");
+        }
         // It is of main, so the tree does not cover it: neither its tests nor its scripts.
         if let Some(plan) = &reviewed {
             inputs["reviewed"] = plan.tree.clone().into();
@@ -1547,6 +1564,7 @@ impl Lane {
             whole.bind_proof(&mut inputs, meta.base_sha.as_deref(), id);
         }
         let ready_key = if purpose == "ready"
+            && !left_for_train
             && (repo != crate::unit::HOME || !self.batch_tip(&ws.src, head)?)
             && compare::ready_reusable(&recipe, &ws)
             && whole.as_ref().is_none_or(|w| w.compared.is_some())

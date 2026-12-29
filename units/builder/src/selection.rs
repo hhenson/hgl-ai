@@ -4,7 +4,7 @@ use crate::check_head;
 use crate::exec::{Executor, Workspace};
 use crate::recipe::{Step, unnamed_pathspecs};
 
-pub use crate::client::selection::{StepPlan, Trigger, plan_by};
+pub use crate::client::selection::{Purpose, StepPlan, Trigger, plan_by, plan_for};
 
 /// Compare the prepared checkout with its exact base. Resolve HEAD once so all
 /// filters use the same commit. A missing base or a checkout off that base runs fully.
@@ -241,7 +241,7 @@ pub(crate) fn plan<'a>(
     trigger: &Trigger,
     named: Option<&[String]>,
 ) -> Vec<(&'a Step, StepPlan)> {
-    plan_release(exec, ws, steps, trigger, named, None)
+    plan_release(exec, ws, steps, trigger, Purpose::Other, named, None)
 }
 
 /// [`plan`], where `release` holds the recipe's release paths.
@@ -250,6 +250,7 @@ pub(crate) fn plan_release<'a>(
     ws: &Workspace,
     steps: Vec<&'a Step>,
     trigger: &Trigger,
+    purpose: Purpose,
     named: Option<&[String]>,
     release: Option<&[String]>,
 ) -> Vec<(&'a Step, StepPlan)> {
@@ -271,7 +272,7 @@ pub(crate) fn plan_release<'a>(
         && let Some(head) = comparison_head(exec, ws, base)
         && compare(exec, ws, Some((base, &head)), paths) == Selection::Matched
     {
-        return plan_release(exec, ws, steps, &Trigger::Nightly, named, None);
+        return plan_release(exec, ws, steps, &Trigger::Nightly, purpose, named, None);
     }
     let comparison = match trigger {
         Trigger::PullRequest {
@@ -293,7 +294,7 @@ pub(crate) fn plan_release<'a>(
         }
         _ => Some(false),
     };
-    plan_by(steps, trigger, |paths| match unnamed {
+    plan_for(steps, trigger, purpose, |paths| match unnamed {
         Some(true) => Selection::Unnamed,
         Some(false) => compare(exec, ws, comparison, paths),
         None => Selection::Unavailable,
@@ -312,11 +313,12 @@ pub(crate) fn plan_whole<'a>(
     ws: &Workspace,
     steps: Vec<&'a Step>,
     base: Option<&str>,
-    full: bool,
+    (full, purpose): (bool, Purpose),
     named: Option<&[String]>,
     release: Option<&[String]>,
 ) -> (Vec<(&'a Step, StepPlan)>, bool) {
-    let plan = |trigger: &Trigger| plan_release(exec, ws, steps.clone(), trigger, named, None);
+    let plan =
+        |trigger: &Trigger| plan_release(exec, ws, steps.clone(), trigger, purpose, named, None);
     if let Some(base) = base
         && let Some(head) = comparison_head(exec, ws, base)
         && let Some(recipes) = diff_status(
@@ -579,13 +581,13 @@ paths = ["crates/**"]
             omitted: false,
             selection: None,
             trigger_skip: Some(reason),
-            unbased: false,
+            ..Default::default()
         };
         let sel = |selection| StepPlan {
             omitted: false,
             selection: Some(selection),
             trigger_skip: None,
-            unbased: false,
+            ..Default::default()
         };
 
         // PR gate build (paths match crates/**): musl, main-only, release-only are skipped by trigger.
@@ -681,7 +683,7 @@ needs = ["step:musl"]
                 omitted: false,
                 selection: Some(Selection::Unrelated),
                 trigger_skip: None,
-                unbased: false,
+                ..Default::default()
             }
         );
         assert_eq!(
@@ -690,7 +692,7 @@ needs = ["step:musl"]
                 omitted: false,
                 selection: None,
                 trigger_skip: Some(TriggerSkip::MainReleaseOnly),
-                unbased: false,
+                ..Default::default()
             }
         );
         assert_eq!(planned[2].1, StepPlan::default());
@@ -1045,6 +1047,7 @@ run = "true"
                     &ws(),
                     steps.clone(),
                     trigger,
+                    Purpose::Other,
                     recipe.named_patterns().as_deref(),
                     Some(&release.globs()),
                 )

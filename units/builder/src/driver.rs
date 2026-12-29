@@ -998,6 +998,13 @@ fn drive_inner<const WIDTH: usize>(
             ws,
             plan,
             &opts.trigger,
+            if opts.gate {
+                selection::Purpose::Gate
+            } else if opts.ready {
+                selection::Purpose::Ready
+            } else {
+                selection::Purpose::Other
+            },
             recipe.named_patterns().as_deref(),
             recipe.release.as_ref().map(|r| r.globs()).as_deref(),
         )
