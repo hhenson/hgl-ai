@@ -2679,6 +2679,17 @@
             ]
           }
         },
+        "skills": {
+          "type": "object",
+          "description": "Added (#6841). Skill repositories on main, in order for all, then workers or control, then the turn role. {task} names the turn's repository. Only repositories readable with record are used.",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|[{]task[}])$"
+            }
+          }
+        },
         "distil": {
           "type": "array",
           "items": {

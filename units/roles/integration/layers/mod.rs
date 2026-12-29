@@ -130,6 +130,32 @@ fn a_worker_s_session_starts_with_the_three_layers() {
 }
 
 #[test]
+fn reviewer_skills_follow_main_even_with_a_pinned_project_and_another_branch_checked_out() {
+    let f = Fixture::reviewer();
+    let [_, project] = f.layered();
+    let skill = "---\ndescription: Review it\nmetadata:\n  roles: [reviewer]\n---\nPrivate body";
+    f.lands("demo", ".agents/skills/landed/SKILL.md", skill);
+    let work = f.root.join("layers/demo");
+    f.git.run(&work, ["checkout", "-qb", "task"]).unwrap();
+    f.lands("demo", ".agents/skills/branch-only/SKILL.md", skill);
+    let mut req = f.review("review", "clean");
+    req["layers"] = json!({"project":project});
+    let mut context = places("reviewer");
+    context["skills"] = json!({"workers":["{task}"]});
+    let (_, prompt) = f.placed(&req, &context);
+    ordered(
+        &prompt,
+        &[
+            HEAD,
+            "Role, old.",
+            "hgl-ai record demo .agents/skills/landed/SKILL.md",
+            "You are seat",
+        ],
+    );
+    assert!(!prompt.contains("branch-only") && !prompt.contains("Private body"));
+}
+
+#[test]
 fn a_control_seat_s_session_on_a_topic_starts_with_the_three_layers() {
     let f = Fixture::architect();
     starts(&f, "architect", f.signoff());

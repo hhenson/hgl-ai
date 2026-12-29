@@ -2,6 +2,8 @@
 //! the request's version has them on the forge. Every turn that runs a model loads them. A
 //! session that goes on is told what changed since the versions in its request.
 //! [`crate::open`] fetches a record with the same Git.
+mod skills;
+
 use crate::{
     Env, Git, Result, TreeError, Trees, check_head,
     child::Stop,
@@ -30,6 +32,7 @@ pub struct Base {
     /// Why the rules were not read. They place the core's layer and the role's.
     pub unplaced: Option<String>,
     pub layers: Vec<Layer>,
+    pub skills: String,
     pub goes_on: bool,
     /// The versions that a session that goes on has. Null where the request does not say.
     pub had: Value,
@@ -232,7 +235,9 @@ pub async fn load(
         }
     }
     let limits = Limits::read(env);
-    let mut repos: Vec<String> = Vec::new();
+    let mut index = skills::Index::new(j, &limits);
+    let sources = skills::sources(j, &rules, &limits);
+    let mut repos = sources.clone();
     for layer in &base.layers {
         if !repos.contains(&layer.place.repo) {
             repos.push(layer.place.repo.clone());
@@ -245,13 +250,27 @@ pub async fn load(
         }
         let layers = base.layers.iter_mut();
         let mut layers: Vec<_> = layers.filter(|l| l.place.repo == repo).collect();
+        let skills = sources
+            .contains(&repo)
+            .then_some((repo.as_str(), &mut index));
         let done = match limits.clone_url(&repo) {
             Ok(url) => {
-                let step = read(&url, &mut layers, base.goes_on, control.stop.clone());
+                let step = read(
+                    &url,
+                    &mut layers,
+                    base.goes_on,
+                    control.stop.clone(),
+                    skills,
+                );
                 control.step(step).await.map_err(|e| e.to_string())
             }
             Err(why) => Err(why),
         };
+        if let Err(why) = &done
+            && sources.contains(&repo)
+        {
+            tracing::warn!("cannot index skills in {repo}: {why}");
+        }
         for layer in layers {
             if let Err(why) = &done {
                 layer.read = Err(why.clone());
@@ -262,6 +281,7 @@ pub async fn load(
             }
         }
     }
+    base.skills = index.text;
     base
 }
 
@@ -325,16 +345,23 @@ fn wanted(j: &Job, rules: &Value, extra: &[(String, Place)]) -> Vec<Layer> {
 
 /// Read `layers`, all of the repository at `url`. A new session takes each at its version,
 /// else at the tip of `main`, with one fetch. One that goes on takes the tip, and fetches
-/// nothing where it has that commit. A version from another place, or from one not known, is
-/// compared with nothing: the text is given whole.
-async fn read(url: &str, layers: &mut [&mut Layer], goes_on: bool, stop: Stop) -> Result<()> {
+/// nothing where it has that commit and needs no skill index. A version from another
+/// place, or from one not known, is compared with nothing: the text is given whole.
+async fn read(
+    url: &str,
+    layers: &mut [&mut Layer],
+    goes_on: bool,
+    stop: Stop,
+    skills: Option<(&str, &mut skills::Index<'_>)>,
+) -> Result<()> {
     let scratch = Scratch::new(stop)?;
     let mut tip: Option<String> = None;
     if goes_on {
         let commit = scratch.tip(url).await?;
-        if layers
-            .iter()
-            .all(|l| l.placed && l.version.as_ref() == Some(&commit))
+        if skills.is_none()
+            && layers
+                .iter()
+                .all(|l| l.placed && l.version.as_ref() == Some(&commit))
         {
             for layer in layers.iter_mut() {
                 let commit = commit.clone();
@@ -358,6 +385,11 @@ async fn read(url: &str, layers: &mut [&mut Layer], goes_on: bool, stop: Stop) -
             }
         }
     }
+    // Never take a skill from a layer version supplied by the request.
+    let latest = from(&None);
+    if skills.is_some() && !wants.contains(&latest) {
+        wants.push(latest.clone());
+    }
     let gone = scratch.fetch(url, &wants).await?;
     for layer in layers.iter_mut() {
         let want = from(&layer.version);
@@ -369,6 +401,17 @@ async fn read(url: &str, layers: &mut [&mut Layer], goes_on: bool, stop: Stop) -
             let text = scratch.text(rev, layer.place.file(), had);
             text.map_err(|e| e.to_string())
         };
+    }
+    if let Some((repo, index)) = skills {
+        let rev = tip.as_deref().unwrap_or(TIP);
+        if let Some((_, why)) = gone.iter().find(|(want, _)| *want == latest) {
+            tracing::warn!("cannot index skills in {repo}: {why}");
+        } else if let Err(e) = index
+            .add(repo, &scratch.trees.git, scratch.dir.path(), rev)
+            .await
+        {
+            tracing::warn!("cannot index skills in {repo}: {e}");
+        }
     }
     Ok(())
 }
