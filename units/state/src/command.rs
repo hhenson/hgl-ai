@@ -2,7 +2,7 @@
 //! views read the published documents, so they agree with other readers.
 use super::*;
 use crate::redact::{escape_json, single_line};
-use crate::tasks::HELD_ASSIGN;
+use crate::tasks::{HELD_ASSIGN, LANDING_CONFLICT};
 use anyhow::bail;
 use hgl_ai_kit::{
     Answer, Draft, Reply, State,
@@ -32,7 +32,7 @@ const STATES: [&str; 10] = [
     "DONE",
 ];
 /// The names of a task's wait cause in `doc.state.task.v1`.
-const WAITS: [&str; 14] = [
+const WAITS: [&str; 13] = [
     "review",
     "signoff",
     "build",
@@ -45,7 +45,6 @@ const WAITS: [&str; 14] = [
     "family",
     "push",
     "change",
-    "conflict",
     "turn",
 ];
 /// The names of a seat's role in `doc.state.seat.v2`.
@@ -553,8 +552,8 @@ impl Filter {
                 }
                 "--for" if filter.wait.is_none() => {
                     let name = value.to_ascii_lowercase();
-                    if !WAITS.contains(&name.as_str()) {
-                        let waits = WAITS.join(", ");
+                    if name != "conflict" && !WAITS.contains(&name.as_str()) {
+                        let waits = format!("{}, conflict", WAITS.join(", "));
                         let shown = single_line(value, 128);
                         return Err(Usage(format!(
                             "\"{shown}\" is no wait cause; the wait causes: {waits}"
@@ -580,9 +579,12 @@ impl Filter {
         let is = |wanted: &Option<String>, found: &Value| {
             wanted.as_deref().is_none_or(|w| found.as_str() == Some(w))
         };
-        is(&self.repo, &task["repo"])
-            && is(&self.state, &task["state"]["name"])
-            && is(&self.wait, &task["state"]["for"])
+        let wait_matches = if self.wait.as_deref() == Some("conflict") {
+            landing_conflict(task).is_some()
+        } else {
+            is(&self.wait, &task["state"]["for"])
+        };
+        is(&self.repo, &task["repo"]) && is(&self.state, &task["state"]["name"]) && wait_matches
     }
 }
 
@@ -1236,12 +1238,15 @@ fn wait_name(task: &Value) -> &str {
     }
 }
 
-fn wait_text(task: &Value) -> String {
-    let name = wait_name(task);
-    match (name, task["state"]["detail"].as_str()) {
-        ("conflict", Some(detail)) => format!("{name} {detail}"),
-        _ => name.to_owned(),
-    }
+fn landing_conflict(task: &Value) -> Option<&str> {
+    let detail = task["state"]["detail"].as_str()?;
+    let pr = detail.strip_prefix(LANDING_CONFLICT)?;
+    (task["state"]["for"] == "change" && !pr.is_empty() && pr.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(detail)
+}
+
+fn wait_text(task: &Value) -> &str {
+    landing_conflict(task).unwrap_or_else(|| wait_name(task))
 }
 
 /// One line on the task from its own document.

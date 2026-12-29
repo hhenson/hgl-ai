@@ -71,7 +71,6 @@
               "family",
               "push",
               "change",
-              "conflict",
               "turn"
             ],
             "description": "WAITING only: what for, a word of `state.for` in doc.state.task."

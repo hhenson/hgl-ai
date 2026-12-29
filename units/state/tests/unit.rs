@@ -7856,7 +7856,11 @@ async fn a_limited_reviewer_leaves_the_clean_tasks_landing_wait_in_force() {
     let record = "no build yet: it conflicts with #16, which is to land first";
     let clash = landing_status("not_ready", &[("gate", "missing", record)]);
     apply(&p, &c, clash, 7).await;
-    assert_waits(&get(&c, key).await, "conflict", "#16");
+    assert_waits(&get(&c, key).await, "change", "conflict #16");
+    for opts in [&["--for", "conflict"][..], &["demo#17"]] {
+        let shown = status(&c, opts).await.unwrap();
+        assert!(shown.text.contains(" conflict #16"), "{}", shown.text);
+    }
 
     apply(&p, &c, close_at(&head), 8).await;
     let mut block = park_for("owner");

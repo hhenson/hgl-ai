@@ -17,6 +17,7 @@ const NOT_RUN: &str = "not-run";
 /// ask (hgl-ai#4213). `state.detail` keeps the reason. No reason can read the
 /// same: `single_line` puts a backslash before each quote of one.
 pub(super) const HELD_ASSIGN: &str = r#"an "assign" waits behind an unanswered ask"#;
+pub(super) const LANDING_CONFLICT: &str = "conflict #";
 
 #[derive(Clone, Serialize, Deserialize)]
 struct LastNote {
@@ -1216,11 +1217,11 @@ impl Work {
                         .filter(|line| line["status"] != "holds");
                     let conflict = unmet
                         .clone()
-                        .find_map(|line| conflicting_pr(text(&line["record"])));
+                        .find_map(|line| conflict_detail(text(&line["record"])));
                     let (on, detail) = if let Some(line) = pipeline::landing_hold(b) {
                         ("hold", text(&line["record"]))
-                    } else if let Some(pr) = conflict {
-                        ("conflict", pr)
+                    } else if let Some(detail) = &conflict {
+                        ("change", detail.as_str())
                     } else if b["queue"]["place"].is_number() {
                         ("queue", text(&b["summary"]))
                     } else {
@@ -1244,11 +1245,12 @@ impl Work {
                     } else {
                         &b["failure"]
                     };
-                    if let Some(pr) = conflicting_pr(text(detail)) {
-                        self.wait(Wait::Landing, "conflict", pr);
-                    } else {
-                        self.wait(Wait::Landing, "change", text(detail));
-                    }
+                    let conflict = conflict_detail(text(detail));
+                    self.wait(
+                        Wait::Landing,
+                        "change",
+                        conflict.as_deref().unwrap_or_else(|| text(detail)),
+                    );
                 }
             }
             "evt.usage.cost" => {
@@ -1396,10 +1398,11 @@ impl Work {
                     && matches!(key, Wait::Note(_, to) | Wait::Bound(to) if to == seat)
             })
         });
-        if let Some((key, (on, detail))) = waits.min_by_key(|(key, (on, _))| match on.as_str() {
+        if let Some((key, (on, detail))) = waits.min_by_key(|(key, (on, detail))| match on.as_str() {
             "hold" => 0,
             "allowance" | "push" => 1,
-            "review" | "signoff" | "conflict" => 2,
+            "review" | "signoff" => 2,
+            "change" if **key == Wait::Landing && detail.starts_with(LANDING_CONFLICT) => 2,
             "turn" => 5,
             // Work that was not committed. A block says more.
             _ if matches!(key, Wait::Push { .. }) => 4,
@@ -1739,13 +1742,13 @@ fn refused_commit(refused: &Value) -> String {
 }
 
 // The lander's gate record names the PR blocking a stacked build.
-fn conflicting_pr(record: &str) -> Option<&str> {
+fn conflict_detail(record: &str) -> Option<String> {
     let (_, tail) = record.split_once("conflicts with ")?;
     let digits = tail.strip_prefix('#')?;
     let end = digits
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(digits.len());
-    (end != 0).then(|| &tail[..end + 1])
+    (end != 0).then(|| format!("{LANDING_CONFLICT}{}", &digits[..end]))
 }
 
 // A binding can arrive before the decision that names its note. The role
