@@ -119,6 +119,58 @@ fn hgl_ai_2513_and_hgraph_2215_before_and_across_a_main_move() {
 }
 
 #[test]
+fn status_identifies_the_clean_review_that_cannot_carry_to_new_main() {
+    let doc = policy(
+        1,
+        r#"
+[[rule]]
+id = "first-landing"
+[[rule.path]]
+id = "one"
+[[rule.path.stage]]
+id = "review"
+proof = ["bridge"]
+main = "disjoint"
+"#,
+    );
+    // The review starts on BASE. Main touches one of the change's paths
+    // before the same-head receipt arrives.
+    let events = [writer(), review(41, false, BASE)];
+    let before = Checked::check(
+        Target { main: BASE, ..target() },
+        &[],
+        &events,
+        |s| s == BASE,
+        |_| unreachable!(),
+        |_, _| false,
+    )
+    .unwrap();
+    assert!(judge(Ok(&doc), &before.change, &before.receipts).holds());
+
+    let after = check(&events, false);
+    let judged = judge(Ok(&doc), &after.change, &after.receipts);
+    let mut standing = crate::standing::Standing::default();
+    standing.take(1, Ok(()));
+    standing.take(2, after.require_review(Ok(&doc), judged, &Limits::default()));
+    let ask = crate::queue::LandAsk {
+        repo: "demo".into(),
+        pr: 40,
+        issue: Some(12),
+        head: HEAD.into(),
+        asked_at: hgl_ai_kit::Time::UNIX_EPOCH,
+        request: "land-review".into(),
+        revision: 1,
+        under_way: false,
+    };
+    let status = standing.status(&ask, Some(MAIN), &[], (1, 1));
+    let reason = "worker.review.demo.12 seq 41: main: not carried (global path), needs disjoint";
+    for line in [&status["summary"], &status["lines"][1]["record"]] {
+        assert!(line.as_str().unwrap().contains(reason), "{line}");
+    }
+    assert!(crate::schema::accepts("evt.lander.status.v1", &status));
+}
+
+#[test]
 fn each_original_survives_replay() {
     let mut a = review(41, false, MAIN);
     a.body["receipt_effort"] = json!("high");
