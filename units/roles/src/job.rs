@@ -167,6 +167,16 @@ pub fn check_handoff(h: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Whether `row` is a row of the rules' `flow`, as `evt.roles.ready.v1` has it in `rule`.
+fn flow(row: &Value) -> bool {
+    let text = |v: &Value, pattern: &str| v.as_str().is_some_and(|s| matches(s, pattern));
+    text(&row["id"], r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+        && row["rev"].is_u64()
+        && row["needs"]
+            .as_array()
+            .is_some_and(|all| all.iter().all(|n| text(n, r"^[a-z][a-z0-9-]{0,63}$")))
+}
+
 impl Job {
     pub fn parse(v: &Value) -> Result<Self> {
         let mut j: Self = serde_json::from_value(v.clone()).context("invalid worker request")?;
@@ -250,6 +260,8 @@ impl Job {
                 .is_none_or(|l| l.as_u64().is_some_and(|n| n > 0)),
             "invalid life"
         );
+        // Only checked: a Ready still waits for its own tests, whatever the row leaves out.
+        ensure!(v.get("flow").is_none_or(flow), "invalid flow");
         if let Some(o) = &j.ready {
             ensure!(
                 j.role == "implementor" && j.notes.is_none() && j.owed.is_none(),
@@ -782,7 +794,7 @@ pub fn contract(path: &str) -> Value {
 
 #[cfg(test)]
 pub fn example(name: &str) -> Value {
-    contract(&format!("roles/cmd.roles.turn.v2.examples/ok/{name}.json"))["request"].take()
+    contract(&format!("roles/cmd.roles.turn.v3.examples/ok/{name}.json"))["request"].take()
 }
 
 #[cfg(test)]

@@ -1,6 +1,19 @@
 use super::*;
 use hgl_ai_kit::hub::memory::MemoryHub;
 
+#[test]
+fn a_refused_push_has_its_own_retry_delay() {
+    let mut lane = Lane::new("demo".into());
+    let mut figures = Figures::default();
+    assert_eq!(lane.retry_delay(&figures), 30);
+    lane.refused_push = true;
+    assert_eq!(lane.retry_delay(&figures), 3);
+    figures.refusal_retry_seconds = 7;
+    assert_eq!(lane.retry_delay(&figures), 7);
+    lane.refused_push = false;
+    assert_eq!(lane.retry_delay(&figures), 30);
+}
+
 #[tokio::test]
 async fn evidence_is_ok_only_where_it_is_known_to_reach_the_newest_place() -> Result<()> {
     let (hub, _) = MemoryHub::scripted();

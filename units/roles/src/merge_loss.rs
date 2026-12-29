@@ -347,7 +347,12 @@ impl Trees {
         const MAX_OUTPUT: usize = 8 * 1024 * 1024;
         let out = self
             .git
-            .stoppable_output(&self.checkout, args, None, Some(MAX_OUTPUT as u64 + 1))
+            .stoppable_output(
+                &self.checkout,
+                args,
+                None,
+                Some(crate::child::Prefix::Bytes(MAX_OUTPUT as u64 + 1)),
+            )
             .await?;
         ensure!(
             out.stdout.len() <= MAX_OUTPUT,

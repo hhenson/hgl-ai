@@ -267,7 +267,7 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
     fn words(&self, id: &str) -> Vec<String> {
         match id {
             "cmd.roles.follow.v1" => vec!["roles".into()],
-            "cmd.roles.turn.v2" => vec!["roles".into(), "turn".into()],
+            "cmd.roles.turn.v3" => vec!["roles".into(), "turn".into()],
             "cmd.roles.note-send.v1" => vec!["note".into(), "send".into()],
             "cmd.roles.ask.v1" => vec!["ask".into()],
             "cmd.roles.ask-reply.v1" => vec!["ask".into(), "reply".into()],

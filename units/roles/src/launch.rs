@@ -30,6 +30,8 @@ use tokio::{
 mod author;
 
 const HOST_OOM: &str = "host out of memory";
+/// Where the provider refused a turn without a message.
+const REFUSED: &str = "the provider refused the turn";
 /// 128 + SIGKILL, as cap and the adaptor report a killed command.
 const KILLED: i32 = 137;
 
@@ -484,7 +486,13 @@ impl Run {
         if self.quota {
             return Ok(());
         }
-        ensure!(self.result["refused"] != true, "model refused the turn");
+        if self.result["refused"] == true {
+            let said = self.result["error"].as_str().map(str::trim);
+            let said = said.filter(|s| !s.is_empty()).unwrap_or(REFUSED);
+            // As the provider said it: neither a crash nor a spent allowance (hgl-ai#4657).
+            self.ending = Some(json!({"kind":"refused","why":single_line(said, 512)}));
+            bail!("{}", redact(said));
+        }
         // The adaptor outlived the vendor CLI and reported its status.
         if self.host_kill && self.result["ended"]["status"] == KILLED {
             return Err(self.out_of_host_memory());
@@ -917,6 +925,62 @@ mod tests {
             assert_eq!(run.error.as_deref(), Some("host out of memory"));
             assert!(run.can_write());
         }
+    }
+
+    /// A run whose adaptor ended with `fields` in its result, and exit 1.
+    fn refused(fields: Value) -> Run {
+        let mut run = Run {
+            cap_spawned: true,
+            ..Run::default()
+        };
+        let mut line = json!({"line":"result","session_id":"s","result_ok":false,
+            "output_tokens":9,"ended":{"kind":"exited","status":1}});
+        for (key, value) in fields.as_object().unwrap() {
+            line[key] = value.clone();
+        }
+        run.observe(line).unwrap();
+        run.complete_cap(Some(1), scope(1, 0), None).unwrap();
+        let done = run.validate_adaptor(1).and_then(|()| run.model_outcome(1));
+        if let Err(e) = done {
+            run.failed(e);
+        }
+        run
+    }
+
+    #[test]
+    fn a_refusal_of_the_provider_keeps_its_message_and_is_no_crash() {
+        let flagged = "This content was flagged.";
+        let run = refused(json!({"refused":true,"error":flagged}));
+        assert_eq!(
+            run.ending.as_ref().unwrap(),
+            &json!({"kind":"refused","why":flagged})
+        );
+        assert_eq!(run.error.as_deref(), Some(flagged));
+        assert!(run.can_write());
+
+        let secret = "synthetic".repeat(4);
+        let said = format!("Refused:\nBearer {secret} {}", "é".repeat(400));
+        let run = refused(json!({"refused":true,"error":said}));
+        let why = run.ending.unwrap()["why"].as_str().unwrap().to_owned();
+        assert!(why.starts_with(r"Refused:\n") && why.len() <= 512, "{why}");
+        assert!(!why.contains(&secret), "{why}");
+        assert!(!run.error.unwrap().contains(&secret));
+
+        for silent in [json!({"refused":true}), json!({"refused":true,"error":" "})] {
+            let why = json!({"kind":"refused","why":REFUSED});
+            assert_eq!(refused(silent).ending.unwrap(), why);
+        }
+    }
+
+    #[test]
+    fn an_ordinary_failure_and_a_spent_allowance_are_no_refusal() {
+        let run = refused(json!({"error":"connection lost"}));
+        assert_eq!(
+            run.ending.unwrap(),
+            json!({"kind":"crashed","exit":1,"why":"connection lost"})
+        );
+        let run = refused(json!({"quota":true,"refused":true,"error":"no allowance"}));
+        assert!(run.quota && run.ending.is_none() && run.error.is_none());
     }
 
     #[test]

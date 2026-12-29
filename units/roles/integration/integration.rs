@@ -74,13 +74,13 @@ fn check(id: &str, value: &Value) -> Vec<String> {
 
 #[test]
 fn embedded_turn_schema_rejects_a_malformed_result() {
-    let mut record = contract("roles/cmd.roles.turn.v2.examples/ok/assign.json");
+    let mut record = contract("roles/cmd.roles.turn.v3.examples/ok/assign.json");
     let mut contracts = Contracts::built().unwrap();
-    let errors = contracts.check("cmd.roles.turn.v2", &record);
+    let errors = contracts.check("cmd.roles.turn.v3", &record);
     assert!(errors.is_empty(), "{errors:?}");
 
     record["result"]["outcome"] = json!(false);
-    let errors = contracts.check("cmd.roles.turn.v2", &record);
+    let errors = contracts.check("cmd.roles.turn.v3", &record);
     assert!(!errors.is_empty(), "{record}");
 }
 
@@ -101,7 +101,7 @@ fn read(p: impl AsRef<Path>) -> Value {
     serde_json::from_slice(&fs::read(p).unwrap()).unwrap()
 }
 fn assign() -> Value {
-    contract("roles/cmd.roles.turn.v2.examples/ok/assign.json")["request"].take()
+    contract("roles/cmd.roles.turn.v3.examples/ok/assign.json")["request"].take()
 }
 fn script(path: &Path, text: &str) {
     let tmp = path.with_extension("tmp");
@@ -395,7 +395,7 @@ exec '{}' --exact role_helper --nocapture 3>&1 >/dev/null"#,
             record["control"] = json!({"out":lines,"in":[]});
         }
         let mut contracts = Contracts::built().unwrap();
-        let errors = contracts.check("cmd.roles.turn.v2", &record);
+        let errors = contracts.check("cmd.roles.turn.v3", &record);
         assert!(errors.is_empty(), "{errors:?} {record}");
         for msg in result["messages"].as_array().unwrap() {
             let kind = msg["kind"].as_str().unwrap();
@@ -411,7 +411,13 @@ exec '{}' --exact role_helper --nocapture 3>&1 >/dev/null"#,
             } else {
                 1
             };
-            let errors = contracts.check_value(&format!("{kind}.v{version}"), &msg["body"]);
+            let mut body = msg["body"].clone();
+            if kind == "evt.roles.run" {
+                // The bridge writes the vendor account's fingerprint (hgl-ai#2566).
+                assert!(body.get("account").is_none(), "{msg}");
+                body["account"] = json!("0123456789ab");
+            }
+            let errors = contracts.check_value(&format!("{kind}.v{version}"), &body);
             assert!(errors.is_empty(), "{errors:?} {msg}");
         }
         result
@@ -749,7 +755,7 @@ fn a_restarted_bridge_pushes_the_owed_commit_once() {
     assert_eq!(r["record"]["end_head"], first);
     assert_eq!(r["run"]["result_ok"], true);
     let mut retry =
-        contract("roles/cmd.roles.turn.v2.examples/ok/round-end-alone.json")["request"].take();
+        contract("roles/cmd.roles.turn.v3.examples/ok/round-end-alone.json")["request"].take();
     retry["owed"]["turn"] = json!("evt-first");
     let blocked = f.turn(&retry);
     assert_eq!(blocked["record"]["from_turn"], "evt-first");
@@ -1210,7 +1216,7 @@ exec cat wait"#,
     assert_eq!(r["record"]["can_write"], true);
     f.pushed(&r);
     let record = json!({"args":["--request","request","--json"],"request":j,"control":{"in":[end],"out":warnings},"result":r,"exit":0});
-    let errors = check("cmd.roles.turn.v2", &record);
+    let errors = check("cmd.roles.turn.v3", &record);
     assert!(errors.is_empty(), "{errors:?}");
 }
 
@@ -1228,7 +1234,7 @@ fn a_held_turn_lock_defers_the_turn() {
 fn a_spent_allowance_keeps_the_previous_model_text_and_still_pushes() {
     let f = Fixture::new();
     let mut j = assign();
-    j["handoff"] = contract("roles/cmd.roles.turn.v2.examples/ok/round-end-alone.json")["request"]
+    j["handoff"] = contract("roles/cmd.roles.turn.v3.examples/ok/round-end-alone.json")["request"]
         ["handoff"]
         .clone();
     f.run.answer("claude-quota.json").unwrap();
@@ -2032,6 +2038,23 @@ exit 1"#);
         json!({"kind":"crashed","exit":42,"why":"model stopped"}),
         "{r}"
     );
+    f.pushed(&r);
+}
+
+#[test]
+fn a_turn_that_the_provider_refused_ends_with_its_message() {
+    let f = Fixture::new();
+    let why = "This content was flagged.";
+    f.adaptor(r#"echo '{"line":"result","session_id":"s-1","result_ok":false,"refused":true,"output_tokens":7,"error":"This content was flagged.","ended":{"kind":"exited","status":1}}'
+exit 1"#);
+    let r = f.turn(&assign());
+    let ending = json!({"kind":"refused","why":why});
+    assert_eq!(r["outcome"], "failed", "{r}");
+    assert_eq!(r["failure"]["ending"], ending, "{r}");
+    assert_eq!(r["failure"]["why"], why);
+    assert_eq!(r["record"]["ending"], ending);
+    assert_eq!(r["record"]["error"], why);
+    assert!(find(&r, "evt.roles.run").is_some());
     f.pushed(&r);
 }
 

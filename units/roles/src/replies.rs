@@ -277,15 +277,16 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// The examples have the sender of a unit with one identity. The tree's own rows
-    /// may give each host one (hgl-ai#2680).
+    /// An example has the sender of a unit with one identity, or of one with an identity for
+    /// each host. The tree's own rows say which it is (hgl-ai#2680).
     fn check(
         seat: &Value,
         asked: Option<&Value>,
         note: &Value,
         wait: Option<&Value>,
     ) -> Result<()> {
-        check_in(&identities(false), seat, asked, note, wait)
+        let sender = note["env"]["sender"].as_str().unwrap_or_default();
+        check_in(&identities(sender.contains('.')), seat, asked, note, wait)
     }
 
     #[test]
@@ -343,7 +344,7 @@ mod tests {
 
     #[test]
     fn every_matched_example_ends_its_wait_and_every_refused_one_does_not() {
-        let dir = "roles/cmd.roles.turn.v2.examples/ok/";
+        let dir = "roles/cmd.roles.turn.v3.examples/ok/";
         let mut seen = [0, 0];
         let names = crate::inputs::CONTRACTS.keys();
         for name in names.filter_map(|name| name.strip_prefix(dir)?.strip_suffix(".json")) {

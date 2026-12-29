@@ -9,11 +9,20 @@ use tokio::sync::watch;
 /// The longest that a sign of life may hold.
 pub(crate) const MOST_ALIVE_FOR: Duration = Duration::from_secs(3600);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReadyMode {
+    Head,
+    Merged,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Waits {
     /// Ask the coordinator to place new Ready builds with their tests.
     pub ready_placement: bool,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub ready_mode: std::collections::BTreeMap<String, ReadyMode>,
     /// How long the coordinator has to choose the host of a Ready. The asker's own deadline
     /// ends it earlier.
     #[serde(with = "text")]
@@ -96,6 +105,7 @@ impl Default for Waits {
     fn default() -> Self {
         Self {
             ready_placement: false,
+            ready_mode: Default::default(),
             ready_ask: Duration::from_secs(30),
             reread: Duration::from_secs(30),
             kept_retry: Duration::from_secs(30),
@@ -133,6 +143,13 @@ impl Waits {
     fn of(table: &toml::Table) -> Result<Self, String> {
         let mut waits = Self::default();
         for (key, value) in table {
+            if key == "ready_mode" {
+                waits.ready_mode = value
+                    .clone()
+                    .try_into()
+                    .map_err(|_| "waits.ready_mode must map repositories to head or merged")?;
+                continue;
+            }
             if key == "ready_placement" {
                 waits.ready_placement = value
                     .as_bool()
@@ -173,6 +190,13 @@ impl Waits {
     }
 
     fn check(&self) -> Result<(), String> {
+        if self
+            .ready_mode
+            .keys()
+            .any(|repo| !hgl_ai_kit::hub::is_repo(repo))
+        {
+            return Err("invalid repository in waits.ready_mode".into());
+        }
         let within = |name: &str, value: Duration, least: u64, most: u64| {
             if (least..=most).contains(&value.as_secs()) {
                 Ok(())
@@ -361,6 +385,27 @@ mod tests {
         let text = format!("[builder]\nhost = 'host-a'\n{waits}");
         std::fs::write(&path, text).unwrap();
         path
+    }
+
+    #[test]
+    fn ready_mode_is_live_and_per_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = Live::of(file(&dir, ""));
+        assert!(live.get().ready_mode.is_empty());
+        for (value, mode, bad) in [
+            ("merged", ReadyMode::Merged, false),
+            ("other", ReadyMode::Merged, true),
+            ("head", ReadyMode::Head, false),
+        ] {
+            file(
+                &dir,
+                &format!("[builder.waits.ready_mode]\ndemo = '{value}'"),
+            );
+            live.reread();
+            assert_eq!(live.get().ready_mode["demo"], mode);
+            assert!(!live.get().ready_mode.contains_key("another"));
+            assert_eq!(live.shown().refused.is_some(), bad);
+        }
     }
 
     #[test]

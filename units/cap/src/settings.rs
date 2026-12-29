@@ -32,6 +32,28 @@ struct ShareSettings {
     author_cpu_weight: Option<u32>,
 }
 
+#[derive(Default, Deserialize)]
+struct ReloadSettings {
+    author_weight_recheck: Option<String>,
+}
+
+const DEFAULT_AUTHOR_RECHECK: Duration = Duration::from_secs(30);
+
+fn reload_interval(value: Option<&str>) -> Result<Duration, String> {
+    match value {
+        None => Ok(DEFAULT_AUTHOR_RECHECK),
+        Some(text) => parse_duration(text)
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| "cap.author_weight_recheck: expected a positive duration".into()),
+    }
+}
+
+/// A malformed interval leaves the last cadence intact, independently of the weight.
+pub(crate) fn author_weight_recheck(file: Option<&Path>) -> Option<Duration> {
+    let settings = load::<ReloadSettings>(file).ok()?;
+    reload_interval(settings.author_weight_recheck.as_deref()).ok()
+}
+
 /// Default `author_cpu_weight`: a quarter of what the builder has.
 const DEFAULT_AUTHOR_CPU_WEIGHT: u32 = 25;
 /// Default limit on concurrently held `--sockets` calls on Linux.
@@ -57,6 +79,7 @@ pub(crate) struct CapSettings {
     pub census_limit: Option<Duration>,
     pub census_retries: u32,
     pub author_cpu_weight: u32,
+    pub author_weight_recheck: Duration,
 }
 
 impl Default for CapSettings {
@@ -74,6 +97,7 @@ impl Default for CapSettings {
             census_limit: Some(DEFAULT_CENSUS_LIMIT),
             census_retries: DEFAULT_CENSUS_RETRIES,
             author_cpu_weight: DEFAULT_AUTHOR_CPU_WEIGHT,
+            author_weight_recheck: DEFAULT_AUTHOR_RECHECK,
         }
     }
 }
@@ -87,7 +111,7 @@ impl CapSettings {
             "total_gib={} count_percent={} reserve_gib={} start_percent={} \
              block_for={} recheck={} report_every={} slice_wait={} \
              socket_calls={} census_limit={} census_retries={} \
-             author_cpu_weight={}",
+             author_cpu_weight={} author_weight_recheck={}",
             self.total_gib,
             self.count_percent,
             self.reserve_gib,
@@ -100,6 +124,7 @@ impl CapSettings {
             census_limit,
             self.census_retries,
             self.author_cpu_weight,
+            crate::format_duration(self.author_weight_recheck),
         )
     }
 }
@@ -119,6 +144,7 @@ struct RawCapSettings {
     census_limit: Option<String>,
     census_retries: Option<u32>,
     author_cpu_weight: Option<u32>,
+    author_weight_recheck: Option<String>,
 }
 
 impl Default for RawCapSettings {
@@ -136,6 +162,7 @@ impl Default for RawCapSettings {
             census_limit: None,
             census_retries: None,
             author_cpu_weight: None,
+            author_weight_recheck: None,
         }
     }
 }
@@ -184,6 +211,7 @@ impl RawCapSettings {
             census_limit,
             census_retries: self.census_retries.unwrap_or(DEFAULT_CENSUS_RETRIES),
             author_cpu_weight: author_weight(self.author_cpu_weight)?,
+            author_weight_recheck: reload_interval(self.author_weight_recheck.as_deref())?,
         })
     }
 }

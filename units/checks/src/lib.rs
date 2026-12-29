@@ -1,5 +1,5 @@
 //! The checks unit (design/v3/3-contracts.md, checks): the repository's own rules, by
-//! tool. A command, on the kit's command part. Each of the five commands reads a tree
+//! tool. A command, on the kit's command part. Each file check reads a tree
 //! (the checkout, or the one that a request gives) and, for `change` and `contracts`,
 //! the base, and prints findings that name the rule and the file
 //! (`contracts/checks/cmd.checks.<name>.v1`). It never builds a unit.
@@ -25,6 +25,7 @@ pub mod recipe;
 mod release_workflow;
 pub mod rust_source;
 pub mod schema;
+pub mod skills;
 pub mod source;
 mod test_code;
 pub mod test_sleeps;
@@ -44,6 +45,7 @@ pub struct Checks;
 const USAGE: &str = concat!(
     "usage: hgl-ai checks change|contracts|units|literals [--root DIR] [--base REV] [--rule RULE]...\n",
     "       hgl-ai checks layers [--root DIR] [--rule RULE]... FILE...\n",
+    "       hgl-ai checks skills [--root DIR] [--rule RULE]...\n",
     "       hgl-ai checks health [--json]",
 );
 
@@ -68,6 +70,7 @@ impl Checks {
             Some("units") => units::run(ctx),
             Some("literals") => literals::run(ctx),
             Some("layers") => layers::run(ctx),
+            Some("skills") => skills::run(ctx),
             Some("health") => health::run(cmd, ctx),
             Some(other) => bail!("unknown command {other}; {USAGE}"),
             None => bail!("{USAGE}"),

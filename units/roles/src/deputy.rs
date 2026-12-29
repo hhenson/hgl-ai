@@ -47,6 +47,17 @@ pub fn thread(j: &Job) -> Option<&str> {
     ask::names_thread(id).then_some(id)
 }
 
+/// The thread that the wake names (`env.about.ask`), for an event whose link names none. The
+/// deputy writes there where it found no other thread of the subject, and its message opens
+/// the thread where it is not there yet (hgl-ai#5249).
+pub fn fallback(j: &Job) -> Option<&str> {
+    if !j.woken() || thread(j).is_some() {
+        return None;
+    }
+    let id = j.items()[0].note["env"]["about"]["ask"].as_str()?;
+    ask::names_thread(id).then_some(id)
+}
+
 /// Whether `body` is a wake's: an event with its link, at a stage that sends a note.
 fn wakes(body: &Value) -> bool {
     let text = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
@@ -108,7 +119,7 @@ pub fn check(j: &Job) -> Result<()> {
     ensure!(
         j.owner_thread
             .as_ref()
-            .is_none_or(|t| t.record["id"].as_str() == thread),
+            .is_none_or(|t| t.record["id"].as_str() == thread.or(fallback(j))),
         "the record is not of the thread that the note names"
     );
     ensure!(
@@ -231,7 +242,7 @@ pub async fn look(
         let out = out.borrow();
         out.searched.contains(*id) && !out.found.contains(*id)
     };
-    if !j.woken() || thread(j).is_some() {
+    if !j.woken() || thread(j).is_some() || (to.is_some() && to == fallback(j)) {
         return Ok(());
     }
     let (Some(id), Some(subject)) = (to.filter(waits), subject(j)) else {
@@ -263,7 +274,7 @@ pub async fn look(
 pub fn refusal(j: &Job, out: &Outbox, thread: Option<&str>, body: &Value) -> Option<String> {
     let given = self::thread(j);
     if body["type"] != "message" {
-        let own = given.unwrap_or("ID");
+        let own = given.or(fallback(j)).unwrap_or("ID");
         return Some(format!(
             "the deputy opens and withdraws no question. Ask back in the thread: `hgl-ai ask \
              reply {own} --asks-back --body-file -`"
@@ -276,16 +287,24 @@ pub fn refusal(j: &Job, out: &Outbox, thread: Option<&str>, body: &Value) -> Opt
         Some(own) if thread != Some(own) => {
             return Some(format!("this turn writes in {own} alone"));
         }
-        None if !thread.is_some_and(|id| out.found.contains(id)) => {
-            return Some(match subject(j) {
-                Some(subject) => format!(
+        None if !thread.is_some_and(|id| out.found.contains(id) || Some(id) == fallback(j)) => {
+            return Some(match (subject(j), fallback(j)) {
+                (Some(subject), Some(own)) => format!(
+                    "this turn writes in a thread that it found for the subject of the event, \
+                     and that names {subject} as a word of its own, or else in {own}. Search \
+                     with `hgl-ai thread find {subject}`. If none is found, write in {own}"
+                ),
+                (None, Some(own)) => format!("this turn writes in {own} alone"),
+                (Some(subject), None) => format!(
                     "this turn writes only in a thread that it found for the subject of the \
                      event, and that names {subject} as a word of its own. Search with `hgl-ai \
                      thread find {subject}`. If none is found, write nothing"
                 ),
-                None => "this turn has no thread to write in: the title of the event names no \
+                (None, None) => {
+                    "this turn has no thread to write in: the title of the event names no \
                          subject. Write nothing"
-                    .into(),
+                        .into()
+                }
             });
         }
         _ => {}
