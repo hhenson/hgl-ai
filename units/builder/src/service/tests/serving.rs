@@ -311,6 +311,91 @@ async fn a_handover_ends_while_a_build_waits_for_a_queued_fresh_build() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn repeated_ready_retains_an_independent_pass_and_runs_the_timed_out_step() {
+    fn step<'a>(row: &'a Value, name: &str) -> &'a Value {
+        row["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["name"] == name)
+            .unwrap_or_else(|| panic!("missing step {name}: {row}"))
+    }
+
+    let site = Site::new(
+        "[[source]]
+name='ccache-linux'
+url='https://example.invalid/ccache.tar.gz'
+sha256='0bc8e7d2f7f23a9c31d824955d51e6b61eb4ffbe32ae2615696769d87c3a07a2'
+[[step]]
+name='lint'
+run='cargo clippy --message-format=json'
+parser='cargo'
+[[step]]
+name='runtime-plain'
+run='cmake --build cpp-plain'
+env={CXX='g++-15'}
+cxx_cache={source='ccache-linux', mode='plain'}
+parser='gcc'
+[[step]]
+name='runtime-plain-test'
+run='ctest --test-dir cpp-plain'
+needs=['step:runtime-plain']
+parser='ctest'
+[[step]]
+name='compile'
+run='true'
+[[step]]
+name='check'
+run='true'
+needs=['step:compile']
+",
+    )
+    .await;
+    site.run(|_, step, log, _| match step.name.as_str() {
+        "lint" | "compile" | "runtime-plain" => Script::pass(),
+        "runtime-plain-test" => {
+            fs::write(log, "1/1 Test #1: smoke .... Passed 0.01 sec\n").unwrap();
+            Script::pass()
+        }
+        "check" => StepRun {
+            exit: Some(1),
+            limit: Some("time"),
+            ..Default::default()
+        },
+        name => panic!("unexpected step {name}"),
+    });
+    site.submit(FIRST).await;
+    let first = site.ended(FIRST).await;
+    assert_eq!(step(&first, "lint")["status"], "pass", "{first}");
+    assert_eq!(step(&first, "check")["limit"], "time", "{first}");
+    site.worker.drained().await;
+
+    site.run(|_, step, _, _| {
+        assert!(matches!(step.name.as_str(), "compile" | "check"));
+        Script::pass()
+    });
+    site.submit(SECOND).await;
+    let second = site.ended(SECOND).await;
+    assert_eq!(second["status"], "pass", "{second}");
+    let retained = format!("passed in {FIRST}");
+    for name in ["lint", "runtime-plain", "runtime-plain-test"] {
+        assert_eq!(step(&second, name)["reason"], retained, "{second}");
+    }
+    let tests = json!([1, 0, 0]);
+    assert_eq!(step(&first, "runtime-plain-test")["test_counts"], tests);
+    assert_eq!(step(&second, "runtime-plain-test")["test_counts"], tests);
+    let logs = site.worker.lane.log_dir(SECOND).unwrap();
+    let summary = crate::store::saved_builder_result(&logs, SECOND, None).unwrap();
+    assert_eq!(summary.tests.passed, 1);
+    for name in ["compile", "check"] {
+        let rerun = step(&second, name);
+        assert_eq!(rerun["status"], "pass", "{second}");
+        assert!(rerun["reason"].is_null(), "{second}");
+    }
+    site.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn immediate_reuse_keeps_its_pass_when_takeover_pauses_cleanup() {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
     site.submit(FIRST).await;

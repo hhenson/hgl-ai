@@ -327,12 +327,19 @@ pub struct StepSummary {
     pub errors: u64,
     #[serde(default)]
     pub warnings: u64,
+    /// Passed, failed and skipped tests counted for this step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_counts: Option<[u64; 3]>,
+    /// The complete Cargo log contained no executables for packing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cargo_pack_empty: bool,
     /// Artifacts kept, relative to the run's log directory.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<String>,
 }
 
 pub const HOST_OOM: &str = "host out of memory";
+pub(crate) const FAIL_FAST_STOP: &str = "stopped after another step failed";
 
 impl StepSummary {
     pub fn new(name: impl Into<String>, status: StepStatus) -> Self {
@@ -366,6 +373,8 @@ impl StepSummary {
             log_bytes: 0,
             errors: 0,
             warnings: 0,
+            test_counts: None,
+            cargo_pack_empty: false,
             artifacts: Vec::new(),
         }
     }

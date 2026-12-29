@@ -12,7 +12,7 @@ use super::admission::{Admission, BuildAdmission, Client, Permit};
 use super::figures::Rules;
 use super::step::{Completion, StepContext};
 use crate::exec::{Cancel, HostError, StepSpec};
-use crate::recipe::{Need, Step};
+use crate::recipe::{Need, ParserKind, Step};
 use crate::render::waiting;
 use crate::selection::StepPlan;
 use crate::summary::{Collect, overall};
@@ -39,6 +39,7 @@ struct Schedule<'a> {
     summary: Summary,
     started: Instant,
     stop_rest: Option<String>,
+    stopped_after_exit_failure: bool,
     unreachable: bool,
     /// What the last look found its first step waiting for at the step pool.
     waiting: Option<AdmissionWait>,
@@ -91,6 +92,7 @@ impl<'a> Schedule<'a> {
             summary,
             started,
             stop_rest: None,
+            stopped_after_exit_failure: false,
             unreachable: false,
             waiting: None,
         }
@@ -107,6 +109,54 @@ impl<'a> Schedule<'a> {
                         .as_ref()
                         .is_some_and(|st| st.status != StepStatus::Running)
                 }))
+    }
+
+    fn retain_passes(&mut self, prior: &[StepSummary]) {
+        if prior.is_empty() {
+            return;
+        }
+        let mut needed = vec![false; self.slots.len()];
+        for (index, slot) in self.slots.iter_mut().enumerate().rev() {
+            if slot.plan.is_skipped() {
+                continue;
+            }
+            // Packing needs fresh artifact files and executable Cargo outputs.
+            // An executing dependent needs its prerequisites' workspace output.
+            let position = u32::try_from(index + 1).ok();
+            if !needed[index]
+                && slot.step.artifacts.is_empty()
+                && slot.step.name != "pack"
+                && let Some(pass) = prior.iter().find(|pass| {
+                    pass.status == StepStatus::Pass
+                        && pass.name == slot.step.name
+                        && pass.index.is_none_or(|_| pass.index == position)
+                        && pass.selection == slot.plan.selection
+                        && (slot.step.parser != ParserKind::Cargo || pass.cargo_pack_empty)
+                        && pass.test_counts.map_or_else(
+                            || {
+                                matches!(
+                                    slot.step.parser,
+                                    ParserKind::Lines
+                                        | ParserKind::Gcc
+                                        | ParserKind::Clang
+                                        | ParserKind::Msvc
+                                )
+                            },
+                            |counts| counts[1] == 0,
+                        )
+                })
+            {
+                let mut pass = pass.clone();
+                pass.index = position;
+                self.findings[index].retain_tests(pass.test_counts.unwrap_or_default());
+                slot.summary = Some(pass);
+            } else {
+                for &dep in &slot.deps {
+                    needed[dep] = true;
+                }
+            }
+        }
+        Collect::fill_ordered(&self.findings, &mut self.summary);
     }
 
     /// Record an immediate outcome or prepare a command. A missing static
@@ -425,9 +475,23 @@ impl<'a> Schedule<'a> {
             if reason == HOST_OOM {
                 self.summary.reason = Some(reason.clone());
             }
+            if self.stop_rest.is_none() {
+                self.stopped_after_exit_failure = st.status == StepStatus::Fail
+                    && st.exit.is_some_and(|exit| exit != 0)
+                    && st.limit.is_none();
+            }
+            if st.status == StepStatus::Stopped
+                && self.stopped_after_exit_failure
+                && !ctx.build_stop.is_cancelled()
+            {
+                st.reason = Some(crate::build::FAIL_FAST_STOP.into());
+            }
             self.stop_after(reason, cancel);
         }
         (st.errors, st.warnings) = self.findings[index].add(&st.name, done.parsed);
+        if st.status == StepStatus::Pass {
+            st.test_counts = Some(self.findings[index].test_counts());
+        }
         self.slots[index].summary = Some(st);
         Collect::fill_ordered(&self.findings, &mut self.summary);
     }
@@ -490,6 +554,7 @@ pub(super) fn run(
 ) -> Driven {
     assert!(width > 0);
     let mut state = Schedule::new(plan, summary, started);
+    state.retain_passes(&ctx.opts.prior_passes);
     let child = Cancel::default();
     let forward = child.clone();
     let _hook = external.hook(move || forward.cancel());

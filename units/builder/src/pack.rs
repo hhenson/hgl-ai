@@ -129,6 +129,14 @@ fn check_stamp(service: Option<&(String, &str)>, name: &str, file: &Path) -> Res
     Ok(())
 }
 
+pub(crate) fn cargo_executable(message: &Value) -> Option<&str> {
+    if message["reason"] == "compiler-artifact" {
+        message["executable"].as_str()
+    } else {
+        None
+    }
+}
+
 pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Result<()> {
     let check = || {
         ensure!(!cancel.is_cancelled(), "packing ended");
@@ -172,7 +180,8 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
         }
         // Cargo's compiler-artifact messages give exact names, including
         // the hashed test programs. Never search an old target directory.
-        if step.parser == crate::ParserKind::Cargo {
+        let needs_cargo_log = row.log.is_some() || !row.cargo_pack_empty;
+        if step.parser == crate::ParserKind::Cargo && needs_cargo_log {
             let f = fs::File::open(job.opts.log_dir.join(format!("{}.log", row.name)))?;
             // A tool that the step runs may print any bytes between them.
             for line in BufReader::new(f).split(b'\n') {
@@ -180,10 +189,7 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
                 let Ok(v) = serde_json::from_slice::<Value>(&line?) else {
                     continue;
                 };
-                if v["reason"] != "compiler-artifact" {
-                    continue;
-                }
-                let Some(exe) = v["executable"].as_str() else {
+                let Some(exe) = cargo_executable(&v) else {
                     continue;
                 };
                 let name = v["target"]["name"]

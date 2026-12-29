@@ -23,6 +23,16 @@ pub struct Collect {
 }
 
 impl Collect {
+    pub(crate) fn test_counts(&self) -> [u64; 3] {
+        [self.passed, self.failed, self.skipped]
+    }
+
+    pub(crate) fn retain_tests(&mut self, [passed, failed, skipped]: [u64; 3]) {
+        self.passed = passed;
+        self.failed = failed;
+        self.skipped = skipped;
+    }
+
     /// Add one step's findings; returns its distinct error and warning counts.
     pub fn add(&mut self, step: &str, p: Parsed) -> (u64, u64) {
         let counts = (p.errors.len() as u64, p.warnings.len() as u64);

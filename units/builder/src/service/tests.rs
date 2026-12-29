@@ -187,6 +187,112 @@ async fn a_follower_runs_when_its_leader_did_not_judge() {
     );
     assert_eq!(h.doc_get(CLAIM).await.unwrap().unwrap().value["id"], SECOND);
 }
+
+#[tokio::test(start_paused = true)]
+async fn repeated_ready_checks_step_outcomes_before_reusing_a_result() {
+    for (status, check, legacy_skip, reuse) in [
+        (
+            "fail",
+            json!({"name":"check","status":"fail","limit":"time","exit":1}),
+            false,
+            false,
+        ),
+        (
+            "fail",
+            json!({"name":"check","status":"stopped"}),
+            false,
+            false,
+        ),
+        (
+            "fail",
+            json!({"name":"check","status":"stopped"}),
+            true,
+            true,
+        ),
+        (
+            "fail",
+            json!({"name":"check","status":"stopped","reason":"the remote dropped"}),
+            true,
+            false,
+        ),
+        (
+            "fail",
+            json!({"name":"check","status":"stopped","reason":crate::build::FAIL_FAST_STOP}),
+            false,
+            true,
+        ),
+        (
+            "not-run",
+            json!({"name":"check","status":"stopped","reason":"the remote dropped"}),
+            false,
+            false,
+        ),
+        (
+            "fail",
+            json!({"name":"check","status":"fail","exit":1}),
+            false,
+            true,
+        ),
+        (
+            "pass",
+            json!({"name":"check","status":"pass","exit":0}),
+            false,
+            true,
+        ),
+    ] {
+        let (_, h) = hub();
+        h.doc_create(CLAIM, json!({"id":FIRST})).await.unwrap();
+        let mut leader = record(FIRST, status);
+        leader["steps"] = json!([{"name":"compile","status":"pass"}, check]);
+        if status == "fail" && leader["steps"][1]["status"] == "stopped" {
+            // An ordinary failure can mask a stopped sibling in the overall status.
+            leader["steps"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":"other","status":"fail","exit":1}));
+        }
+        if legacy_skip {
+            leader["purpose"] = "gate".into();
+            leader["steps"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":"pending","status":"skipped","reason":"earlier failure"}));
+        }
+        h.doc_create(&key(FIRST), leader).await.unwrap();
+        let answer = admit_work(
+            h.as_ref(),
+            &record(SECOND, "running"),
+            CLAIM,
+            &Cancel::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            answer.map(|(s, how)| (s.id, how)),
+            reuse.then(|| (FIRST.to_owned(), ReuseKind::Pass))
+        );
+        let claimed = if reuse { FIRST } else { SECOND };
+        assert_eq!(
+            h.doc_get(CLAIM).await.unwrap().unwrap().value["id"],
+            claimed
+        );
+    }
+}
+#[test]
+fn a_ready_retry_does_not_discard_first_attempt_failures() {
+    let mut prior = record(FIRST, "fail");
+    prior["steps"] = json!([
+        {"name":"clean","status":"pass"},
+        {"name":"flaky","status":"pass","flaky":true},
+        {"name":"retried","status":"pass","first_attempt":{
+            "exit":1,"reason":null,"wall_ms":0,"log_bytes":0,"errors":0,"warnings":0,"artifacts":[]
+        }}
+    ]);
+    let passes = ready_passes(&prior);
+    assert_eq!(passes.len(), 1);
+    assert_eq!(passes[0].name, "clean");
+}
+
 /// hgl-ai#4996: a leader whose inputs changed is queued again, and leads this work no more.
 #[tokio::test(start_paused = true)]
 async fn a_follower_leads_once_its_leader_is_queued_again() {
