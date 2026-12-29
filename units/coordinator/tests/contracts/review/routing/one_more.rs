@@ -848,3 +848,63 @@ async fn a_cut_turn_whose_worker_went_on_sends_nothing() {
 }
 
 crate::integration_items!("tests_contracts_review_routing_one_more.rs");
+
+#[tokio::test]
+async fn an_assignment_held_across_the_reminder_answers_the_stop() {
+    for controller in [true, false] {
+        let (p, _, ctx) = coding().await;
+        play(&ctx, &idle(&p, "stop", |_| ())).await;
+        assert_eq!(told(&p).len(), 1);
+        p.clock.advance(chrono::Duration::hours(1));
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["dispatch_hold"]["holds"] = json!([{"id":1,"covers":{"kind":"fleet"},
+                "reason":"night","by":"operator","at":"20261218T120000Z"}]);
+        })
+        .await;
+        if controller {
+            given(&ctx, &again("ask-1", &last(&p))).await;
+        } else {
+            let mut ask = request("ov-1", 12, assign());
+            ask.body["item"]["repo"] = json!("demo");
+            set_aside(take(&ctx, &ask).await);
+        }
+        let note = assigns(&p).pop().unwrap();
+        let assignment = decisions(&p, "assign").pop().unwrap();
+        assert_eq!(assignment.body["note"]["id"], note.env.id);
+        p.clock.advance(chrono::Duration::hours(23));
+        play(&ctx, &follow_up_tick(&p, "held")).await;
+        assert!(reminders(&p).is_empty());
+
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["dispatch_hold"]["holds"] = json!([]);
+        })
+        .await;
+        let admit = |m: &mut Message| {
+            m.body["id"] = json!("20261220T100000Z-host-a-resumed");
+            m.body["notes"][0]["id"] = json!(note.env.id);
+            m.body["notes"][0]["seq"] = json!(note.place.seq);
+            if m.body["phase"] == "started" {
+                m.body["note"]["seq"] = json!(note.place.seq);
+            } else {
+                m.body["trigger"][0]["seq"] = json!(note.place.seq);
+            }
+        };
+        play(&ctx, &turn(&p, "started", "resume-start", admit)).await;
+        let mut build = event(
+            "builder/evt.builder.progress.v1.examples/ok/build-starts",
+            0,
+        );
+        let about = build.env.about.as_mut().unwrap();
+        about.repo = Some("demo".into());
+        about.issue = Some(12);
+        about.head = Some(HEAD.into());
+        build.body["task"] = json!({"repo":"demo","issue":12});
+        inject(&p, &mut build);
+        play(&ctx, &turn(&p, "ended", "resume-end", admit)).await;
+        assert!(
+            decisions(&p, "escalate")
+                .iter()
+                .all(|m| m.place.seq < assignment.place.seq)
+        );
+    }
+}

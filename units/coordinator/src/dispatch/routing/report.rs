@@ -43,6 +43,13 @@ pub(in crate::dispatch) struct Report {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     remind_at: Option<Time>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    reminder_seconds: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<u64>,
+    /// The note that led to the stop is not a response to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prior_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     ask: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) review_note: Option<String>,
@@ -184,6 +191,14 @@ fn turn_at(doc: &Value, m: &Message) -> Option<String> {
 }
 
 impl Row {
+    fn current_binding(&self, worker: &Worker, doc: &Value) -> Result<Option<u64>> {
+        let mut seats = Snapshot::default();
+        seats.seat(doc.clone())?;
+        seats.set_aside(&self.task, &self.work.prior, self.reopened());
+        let bound = seats.workers.get(worker).filter(|h| !h.cleared);
+        Ok(bound.and_then(|h| Some(h.current.as_ref()?.number)))
+    }
+
     /// Whether the implementor's Ready at this head waits for review, signoff
     /// or landing. One that was sent back does not.
     pub(super) fn in_hand(&self, head: Option<&str>) -> bool {
@@ -504,6 +519,9 @@ impl Report {
             owner: false,
             held: None,
             remind_at: None,
+            reminder_seconds: None,
+            binding: None,
+            prior_note: None,
             ask: None,
             review_note: None,
             reason_bytes: Some(tuning.escalation_bytes),
@@ -547,8 +565,17 @@ impl Report {
         self.remind_at.is_some()
     }
 
-    pub(in crate::dispatch) fn implementor(&self) -> bool {
-        self.worker.role == "impl"
+    pub(super) fn at_stop(&mut self, row: &Row, binding: u64) {
+        self.binding = Some(binding);
+        if self.worker.role == "impl" {
+            self.prior_note = row.last_note.clone();
+        }
+    }
+
+    pub(in crate::dispatch) fn resolved_by_ready(&self, at: At) -> bool {
+        self.awaiting_reminder()
+            && matches!(self.worker.role.as_str(), "impl" | "pin")
+            && at.newer(&self.place())
     }
 
     /// Find the EVT of its event if an earlier version saved it without.
@@ -576,6 +603,25 @@ impl Report {
                 .is_some_and(|doc| !crate::question::is_open(&doc.value))
         {
             return Ok(false);
+        }
+        let Some(doc) = closing::worker_doc(hub, &self.worker).await? else {
+            return Ok(false);
+        };
+        let Some(binding) = row.current_binding(&self.worker, &doc)? else {
+            return Ok(false);
+        };
+        if self.binding.is_some_and(|old| old != binding) {
+            return Ok(false);
+        }
+        if self.worker.role == "impl" {
+            // Both again and step assign record the new note before the
+            // bridge can be expected to start a turn. Older reports lack
+            // the binding and note snapshot.
+            return Ok(if self.binding.is_some() {
+                row.last_note == self.prior_note
+            } else {
+                row.open_note(hub, &doc).await?.is_none()
+            });
         }
         if !crate::worker::review(&self.worker.role) {
             return Ok(true);
@@ -615,11 +661,16 @@ impl Report {
         };
         let id = self.id();
         let (id, rule, reason) = if reminder {
+            let wait = match self.reminder_seconds {
+                None | Some(86_400) => "a day".to_owned(),
+                Some(1) => "1 second".to_owned(),
+                Some(n) => format!("{n} seconds"),
+            };
             (
                 format!("reminder-{id}"),
                 "worker-stop-reminder",
                 crate::redact::bound(
-                    format!("Still waiting after a day. {}", self.reason),
+                    format!("Still waiting after {wait}. {}", self.reason),
                     self.reason_bytes
                         .unwrap_or_else(|| Tuning::default().escalation_bytes),
                 ),
@@ -672,9 +723,7 @@ impl Handling<'_> {
         if started {
             row.judge_held(m, at, served, &tuning);
             // A round end alone does not resume the stopped work.
-            let resumes = m.body["notes"]
-                .as_array()
-                .is_some_and(|notes| !notes.is_empty());
+            let resumes = !quota::round_end_alone(&m.body);
             row.reports.retain(|r| {
                 !r.decided
                     || r.place().newer(&at)
@@ -695,11 +744,7 @@ impl Handling<'_> {
         let Some(doc) = closing::worker_doc(hub, &worker).await? else {
             return Ok(());
         };
-        let mut seats = Snapshot::default();
-        seats.seat(doc.clone())?;
-        seats.set_aside(&row.task, &row.work.prior, row.reopened());
-        let bound = seats.workers.get(&worker).filter(|h| !h.cleared);
-        let Some(binding) = bound.and_then(|h| Some(h.current.as_ref()?.number)) else {
+        let Some(binding) = row.current_binding(&worker, &doc)? else {
             return Ok(());
         };
         if matches!(halt, Halt::Blocked)
@@ -831,12 +876,14 @@ impl Handling<'_> {
             None
         };
         let halted = Halted::read((m, at), worker, halt, &doc);
-        row.reports.push(Report {
+        let mut report = Report {
             held,
             review_note,
             ask: m.env.about.as_ref().and_then(|a| a.ask.clone()),
             ..Report::new(halted, decides, &tuning)
-        });
+        };
+        report.at_stop(row, binding);
+        row.reports.push(report);
         Ok(())
     }
 
@@ -931,7 +978,10 @@ impl Handling<'_> {
             if !over && report.follows_up() {
                 let report = &mut j.row.reports[at];
                 report.decided = true;
-                report.remind_at = Some(hub.clock().now() + chrono::Duration::days(1));
+                let seconds = self.tuning.get().worker_stop_reminder_seconds;
+                report.reminder_seconds = Some(seconds);
+                report.remind_at =
+                    Some(hub.clock().now() + chrono::Duration::seconds(seconds as i64));
                 at += 1;
             } else {
                 j.row.reports.remove(at);

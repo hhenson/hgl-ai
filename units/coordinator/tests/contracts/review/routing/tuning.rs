@@ -37,6 +37,7 @@ async fn health_shows_the_values_in_force_and_what_was_refused() {
                     seat_repeat_s 300 (default 300), \
                     document_reads 64 (default 64), \
                     not_run_wait_seconds 60 (default 60), \
+                    worker_stop_reminder_seconds 86400 (default 86400), \
                     override_request_seconds 300 (default 300), \
                     again_request_seconds 70 (default 70), \
                     ready_linux_weight 1 (default 1), ready_macos_weight 1 (default 1), \

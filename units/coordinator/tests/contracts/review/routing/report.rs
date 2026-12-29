@@ -885,3 +885,94 @@ mod commit;
 
 #[path = "full.rs"]
 mod full;
+
+#[tokio::test]
+async fn an_override_ready_turn_without_notes_resumes_the_work() {
+    let (p, _, ctx) = coding().await;
+    play(&ctx, &idle(&p, "stop", |_| ())).await;
+    assert_eq!(told(&p).len(), 1);
+    let started = turn(&p, "started", "override-ready", |m| {
+        m.body["notes"] = json!([]);
+        m.body.as_object_mut().unwrap().remove("note");
+        m.body["override"] = json!("req-override-ready");
+    });
+    play(&ctx, &started).await;
+    p.clock.advance(chrono::Duration::days(1));
+    play(&ctx, &follow_up_tick(&p, "override")).await;
+    assert!(reminders(&p).is_empty());
+}
+
+#[tokio::test]
+async fn a_pin_ready_resolves_the_pin_stop() {
+    let (p, unit, ctx, mut ready) = sendbacks::pin_ready(2).await;
+    let _answering = p.answer_requests(&unit).await;
+    upgrade(&p, 20);
+    let seat = json!({"kind":"worker","role":"pin","repo":"demo","issue":12});
+    play(&ctx, &blocked(&p, "stop", Some(seat))).await;
+    assert_eq!(told(&p).len(), 1);
+    inject(&p, &mut ready);
+    play(&ctx, &ready).await;
+    p.clock.advance(chrono::Duration::days(1));
+    play(&ctx, &follow_up_tick(&p, "pin")).await;
+    assert!(reminders(&p).is_empty());
+}
+
+#[tokio::test]
+async fn a_helper_stop_ends_with_its_binding() {
+    for cleared in [true, false] {
+        let (p, _, ctx) = coding().await;
+        let seat = json!({"kind":"worker","role":"debug","repo":"demo","issue":12});
+        let key = "doc.bridge.seat.worker.debug.demo.12";
+        let binding = |number: u64| json!({"number":number,"host":"host-a","account":"claude-a","model":"claude-opus-5-5"});
+        p.connect("bridge.host-a")
+            .doc_create(
+                key,
+                json!({"seat":seat,"repo":"demo","issue":12,"bindings":[binding(1)]}),
+            )
+            .await
+            .unwrap();
+        play(&ctx, &blocked(&p, "stop", Some(seat))).await;
+        assert_eq!(told(&p).len(), 1);
+        revise(&p, "bridge.host-a", key, |doc| {
+            if cleared {
+                doc["cleared"] = json!(true);
+            } else {
+                doc["bindings"].as_array_mut().unwrap().push(binding(2));
+            }
+        })
+        .await;
+        p.clock.advance(chrono::Duration::days(1));
+        play(&ctx, &follow_up_tick(&p, "helper")).await;
+        assert!(reminders(&p).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_reloaded_reminder_interval_survives_restart() {
+    use hgl_ai_kit::way::Level;
+    let (p, _, ctx) = coding().await;
+    let file = HostFile::new("worker-reminder");
+    let d = file.start(service());
+    file.set("worker_stop_reminder_seconds = 3600");
+    assert_eq!(
+        d.handle(&ctx, &idle(&p, "stop", |_| ())).await,
+        Handled::Done
+    );
+    assert_eq!(told(&p).len(), 1);
+    file.set("worker_stop_reminder_seconds = 0");
+    let check = d.tuning.check();
+    assert_eq!(check.level, Level::Warn);
+    assert!(check.detail.contains("worker_stop_reminder_seconds is 0"));
+    assert_eq!(d.tuning.get().worker_stop_reminder_seconds, 3600);
+    // Each play starts a fresh service with default tuning.
+    for (id, seconds, count) in [("before", 3599, 0), ("due", 1, 1)] {
+        p.clock.advance(chrono::Duration::seconds(seconds));
+        let tick = follow_up_tick(&p, id);
+        for _ in 0..2 {
+            play(&ctx, &tick).await;
+            assert_eq!(reminders(&p).len(), count);
+        }
+    }
+    assert!(reason(&reminders(&p)[0]).starts_with("Still waiting after 3600 seconds."));
+    assert_eq!(all(&p, "note.escalate").len(), 1);
+}

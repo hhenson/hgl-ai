@@ -473,6 +473,7 @@ impl Handling<'_> {
             said: failure(b),
         };
         let mut report = Report::new(halted, decides, &self.tuning.get());
+        report.at_stop(row, binding);
         report.review_note = row
             .owed_review(hub, worker, &b["notes"])
             .await?

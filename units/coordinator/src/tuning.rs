@@ -77,6 +77,8 @@ pub struct Tuning {
     /// Seconds before work that was not run is first asked for again, where
     /// the rules name no wait.
     pub not_run_wait_seconds: usize,
+    /// Seconds from a worker stop escalation to its one reminder.
+    pub worker_stop_reminder_seconds: usize,
     /// Seconds that the command `override` waits for its answer, without
     /// `--wait`.
     pub override_request_seconds: usize,
@@ -124,6 +126,7 @@ impl Default for Tuning {
             seat_repeat_s: 300,
             document_reads: 64,
             not_run_wait_seconds: 60,
+            worker_stop_reminder_seconds: 86_400,
             override_request_seconds: 300,
             again_request_seconds: 70,
             ready_linux_weight: 1,
@@ -138,7 +141,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut usize,
 }
 
-const KEYS: [Key; 30] = [
+const KEYS: [Key; 31] = [
     Key {
         name: "history_reads",
         range: 1..=1024,
@@ -264,6 +267,11 @@ const KEYS: [Key; 30] = [
         name: "not_run_wait_seconds",
         range: 1..=86_400,
         slot: |t| &mut t.not_run_wait_seconds,
+    },
+    Key {
+        name: "worker_stop_reminder_seconds",
+        range: 1..=86_400,
+        slot: |t| &mut t.worker_stop_reminder_seconds,
     },
     Key {
         name: "override_request_seconds",
@@ -476,7 +484,8 @@ mod tests {
                     not_run_tries = 1\nfailed_turn_tries = 2\n\
                     accounts_look_seconds = 9\nforge_conflicts = 1\n\
                     seat_repeat_s = 60\ndocument_reads = 16\n\
-                    not_run_wait_seconds = 20\noverride_request_seconds = 40\n\
+                    not_run_wait_seconds = 20\nworker_stop_reminder_seconds = 3600\n\
+                    override_request_seconds = 40\n\
                     again_request_seconds = 50\n\
                     ready_linux_weight = 3\nready_macos_weight = 2";
         assert!(t.apply(Some(&table(good))).is_empty());
@@ -507,6 +516,7 @@ mod tests {
             seat_repeat_s: 60,
             document_reads: 16,
             not_run_wait_seconds: 20,
+            worker_stop_reminder_seconds: 3600,
             override_request_seconds: 40,
             again_request_seconds: 50,
             ready_linux_weight: 3,
@@ -526,7 +536,8 @@ mod tests {
                      not_run_tries = 21\nfailed_turn_tries = 21\n\
                      accounts_look_seconds = 0\nforge_conflicts = 2\n\
                      seat_repeat_s = 86401\ndocument_reads = 0\n\
-                     not_run_wait_seconds = 0\noverride_request_seconds = 0\n\
+                     not_run_wait_seconds = 0\nworker_stop_reminder_seconds = 0\n\
+                     override_request_seconds = 0\n\
                      again_request_seconds = 3601\n\
                      ready_linux_weight = 0\nready_macos_weight = 4\nother = 1";
         let bad = t.apply(Some(&table(mixed)));
@@ -564,6 +575,7 @@ mod tests {
                 "seat_repeat_s is 86401, not an integer from 0 to 86400",
                 "document_reads is 0, not an integer from 1 to 1024",
                 "not_run_wait_seconds is 0, not an integer from 1 to 86400",
+                "worker_stop_reminder_seconds is 0, not an integer from 1 to 86400",
                 "override_request_seconds is 0, not an integer from 1 to 86400",
                 "again_request_seconds is 3601, not an integer from 1 to 3600",
                 "ready_linux_weight is 0, not an integer from 1 to 1000",
