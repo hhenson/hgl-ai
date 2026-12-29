@@ -1475,6 +1475,10 @@ impl Sorter<'_> {
             dropped.push(format!("train_red: {e:#}. The count begins anew"));
             None
         });
+        kept.train_wait = part(raw, "train_wait").unwrap_or_else(|e| {
+            dropped.push(format!("train_wait: {e:#}"));
+            None
+        });
         Ok(kept)
     }
 

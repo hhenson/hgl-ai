@@ -46,6 +46,84 @@ pub(crate) struct Admission {
     pub targets: Vec<GateUnit>,
 }
 
+/// The admitted asks that remained open when the last train landed.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TrainWait {
+    #[serde(with = "hgl_ai_kit::clock::compact")]
+    since: Time,
+    requests: BTreeSet<String>,
+}
+
+impl TrainWait {
+    pub(crate) fn until(
+        &self,
+        now: Time,
+        limit: u32,
+        unsettled: &BTreeSet<&str>,
+    ) -> Option<Time> {
+        let deadline = self.since + crate::settings::seconds(limit);
+        (limit > 0
+            && now < deadline
+            && unsettled
+                .iter()
+                .any(|request| self.requests.contains(*request)))
+        .then_some(deadline)
+    }
+}
+
+#[cfg(test)]
+mod train_wait_tests {
+    use super::*;
+    use crate::settings::seconds;
+    use hgl_ai_kit::clock::{Clock, ScriptedClock};
+
+    #[test]
+    fn both_remaining_members_make_the_next_gate() {
+        let clock = ScriptedClock::at_epoch();
+        let before = ["ask-1", "ask-2", "ask-3", "ask-4"];
+        let wait = TrainWait {
+            since: clock.now(),
+            requests: before[2..].iter().map(|ask| (*ask).to_owned()).collect(),
+        };
+        let gate = |ready: &[&str]| {
+            let unsettled = before[2..]
+                .iter()
+                .copied()
+                .filter(|ask| !ready.contains(ask))
+                .collect();
+            wait.until(clock.now(), 180, &unsettled)
+                .is_none()
+                .then(|| ready.to_vec())
+        };
+        assert_eq!(gate(&[]), None);
+        clock.advance(seconds(40));
+        assert_eq!(gate(&["ask-3"]), None);
+        clock.advance(seconds(40));
+        assert_eq!(gate(&["ask-3", "ask-4"]), Some(vec!["ask-3", "ask-4"]));
+    }
+
+    #[test]
+    fn the_deadline_releases_the_ready_prefix() {
+        let clock = ScriptedClock::at_epoch();
+        let wait = TrainWait {
+            since: clock.now(),
+            requests: BTreeSet::from(["ask-3".into(), "ask-4".into()]),
+        };
+        let unsettled = BTreeSet::from(["ask-4", "new-ask"]);
+        let deadline = clock.now() + seconds(180);
+        clock.advance(seconds(179));
+        assert_eq!(wait.until(clock.now(), 180, &unsettled), Some(deadline));
+        assert_eq!(wait.until(clock.now(), 0, &unsettled), None);
+        assert_eq!(wait.until(clock.now(), 179, &unsettled), None);
+        assert_eq!(
+            wait.until(clock.now(), 180, &BTreeSet::from(["new-ask"])),
+            None
+        );
+        clock.advance(seconds(1));
+        assert_eq!(wait.until(clock.now(), 180, &unsettled), None);
+    }
+}
+
 /// Once recorded, this prefix owns the gate even as the queue grows.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TrainGate {
@@ -1005,6 +1083,7 @@ struct Kept {
     /// Replies are separate from the membership that determines request IDs.
     train_answers: crate::plan::Asked,
     train_red: Option<Red>,
+    train_wait: Option<TrainWait>,
     /// By the request of each `queue-renew` whose answer the kit has not recorded: what
     /// it set aside.
     renewed: BTreeMap<String, Vec<String>>,
@@ -1031,6 +1110,7 @@ impl Kept {
             train_jobs: TrainJobs::new(),
             train_answers: BTreeMap::new(),
             train_red: None,
+            train_wait: None,
             renewed: BTreeMap::new(),
             untold: None,
         })
@@ -1048,6 +1128,9 @@ impl Kept {
         let moved =
             |red: &mut Red| matches!(&gate, Some(g) if g.members[0].staged.main != red.main);
         self.train_red.take_if(moved);
+        if gate.is_some() {
+            self.train_wait = None;
+        }
         self.train_gate = gate;
         self.train_jobs.clear();
         self.train_answers.clear();
@@ -1118,6 +1201,9 @@ impl Kept {
         }
         if let Some(red) = &self.train_red {
             value["train_red"] = json!(red);
+        }
+        if let Some(wait) = &self.train_wait {
+            value["train_wait"] = json!(wait);
         }
         if !self.renewed.is_empty() {
             value["renewed"] = json!(self.renewed);
@@ -1766,6 +1852,7 @@ impl Journal {
             train_jobs,
             train_answers,
             train_red: part(value, "train_red")?,
+            train_wait: part(value, "train_wait")?,
             renewed: part(value, "renewed")?.unwrap_or_default(),
             untold,
         })
@@ -2266,6 +2353,10 @@ impl Journal {
 
     pub(crate) fn train(&self) -> &[Admission] {
         &self.kept.train
+    }
+
+    pub(crate) fn train_wait(&self) -> Option<&TrainWait> {
+        self.kept.train_wait.as_ref()
     }
 
     pub(crate) fn train_gate(&self) -> Option<&TrainGate> {
@@ -3244,6 +3335,19 @@ impl Journal {
             }
             kept.replace_gate(None);
             kept.queue.settle(&record.ask, true)?;
+            if record.train.as_ref().is_some_and(|train| !train.stack) {
+                let open: BTreeSet<_> = kept.queue.asks().iter().map(|ask| &ask.request).collect();
+                let requests: BTreeSet<_> = kept
+                    .train
+                    .iter()
+                    .filter(|member| open.contains(&member.request))
+                    .map(|member| member.request.clone())
+                    .collect();
+                kept.train_wait = (!requests.is_empty()).then(|| TrainWait {
+                    since: hgl_ai_kit::clock::whole_second_up(self.hub.clock().now()),
+                    requests,
+                });
+            }
         }
         kept.fences.retain(|f| !record.asks().any(|a| a.pr == f.pr));
         record.state = State::Finished;

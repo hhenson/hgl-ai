@@ -87,6 +87,8 @@ pub struct Figures {
     pub batch: u32,
     /// Maximum number of repository trains with a gate in flight.
     pub trains: u32,
+    /// How long a landed train gives its remaining members to qualify on the new main.
+    pub train_recheck_seconds: u32,
     /// How many extra builds a red train may cost on one `main`. What does not fit is not sent,
     /// and a person is told. 0: a person drops the member.
     pub red_builds: u32,
@@ -166,6 +168,7 @@ impl Default for Figures {
             gates_ahead: 6,
             batch: 16,
             trains: 4,
+            train_recheck_seconds: 180,
             red_builds: 24,
             stack_ahead: 0,
             risk_seconds: 60,
@@ -338,7 +341,7 @@ impl Figures {
         format!(
             "lease_seconds {}, lease_refreshes {}, lease_retries {}, retry_seconds {}, \
              recheck_seconds {}, ask_seconds {}, gates_ahead {}, batch {}, trains {}, red_builds {}, \
-             stack_ahead {}, \
+             train_recheck_seconds {}, stack_ahead {}, \
              risk_seconds {}, \
              git_seconds {}, override_wait_seconds {}, override_judge_seconds {}, \
              override_late_seconds {}, override_merge_tries {}, page_bytes {}, \
@@ -359,6 +362,7 @@ impl Figures {
             self.batch,
             self.trains,
             self.red_builds,
+            self.train_recheck_seconds,
             self.stack_ahead,
             self.risk_seconds,
             self.git_seconds,
@@ -646,11 +650,13 @@ mod tests {
         assert_eq!(live.current().figures.batch, 16);
         assert_eq!(live.current().figures.trains, 4);
         assert_eq!(live.current().figures.red_builds, 24);
+        assert_eq!(live.current().figures.train_recheck_seconds, 180);
         assert!(live.current().train_repositories.is_empty());
         assert_eq!(live.current().figures.stack_ahead, 0);
         assert!(live.shown().1.is_none());
-        write("[lander.figures]\nretry_seconds=7\nbatch=0\n")?;
+        write("[lander.figures]\nretry_seconds=7\nbatch=0\ntrain_recheck_seconds=0\n")?;
         assert_eq!(live.current().figures.batch, 0);
+        assert_eq!(live.current().figures.train_recheck_seconds, 0);
         let (line, error) = live.shown();
         assert!(line.contains("batch 0") && error.is_none());
         for bad in [
