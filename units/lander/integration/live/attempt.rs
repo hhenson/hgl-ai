@@ -318,10 +318,98 @@ fn tell_push(facts: &mut [Message]) {
 }
 
 #[tokio::test]
+async fn a_late_first_observation_excludes_the_review_on_either_forge_history() -> Result<()> {
+    // The incident's forge event bodies are unavailable, so replay both histories.
+    for known_push in [false, true] {
+        let (fleet, hub, idle) = unseen().await?;
+        let rules = fleet.hub("rules");
+        let saved = rules.doc_get("doc.rules.rules").await?.unwrap();
+        let mut policy = saved.value;
+        policy["review"] = json!({"rule":[{"id":"first-landing","path":[{"id":"one","stage":[{
+            "id":"review", "main":"any", "proof":["bridge"],
+            "reviewer":{"model":["gpt-6.3-astra","gpt-6.2-sol","gemini-4-neon"]},
+            "seat_not_in":["contributors"], "writer_family_counts":true, "after_findings":true
+        }]}]}]});
+        rules
+            .doc_update("doc.rules.rules", policy, saved.revision)
+            .await?;
+        let mut facts = fleet.facts().await?;
+        if known_push {
+            tell_push(&mut facts);
+        }
+        fleet.publish(&facts).await?;
+        let receipt = super::stated(&hub, "evt.roles.receipt").pop().unwrap();
+        let mut ask = Message::decode(
+            include_bytes!(
+                "../../../../contracts/lander/req.lander.land.v1.examples/ok/coordinator-task.json"
+            ),
+            Place::new("REQ", 1),
+        )?;
+        ask.env.about.as_mut().unwrap().head = Some(fleet.rig.staged.head.clone());
+        let own = fleet.hub("lander");
+        let mut journal = Journal::acquire(own.clone(), "demo", "setup", TTL).await?;
+        journal.enqueue(&ask, fleet.clock.now()).await?;
+        journal.release().await?;
+        assert!(own.doc_get(VISITS).await?.is_none());
+
+        let ws = &fleet.rig.primary;
+        let base = &fleet.rig.staged.main;
+        let who = CommitIdentity {
+            name: "test".into(),
+            email: "test@example.invalid".into(),
+        };
+        let main = ws
+            .commit_tree(
+                &ws.tree_of(base).await?,
+                &[base],
+                "main advanced",
+                &who,
+                Time::UNIX_EPOCH,
+            )
+            .await?;
+        ws.run_checked(&["update-ref", MAIN, &main], None, None)
+            .await?;
+        let mut unrelated = Message::decode(
+            include_bytes!("../../../../contracts/bridge/evt.bridge.seat.v1.examples/ok/idle.json"),
+            Place::new("EVT", 1),
+        )?;
+        unrelated.body["seat"]["issue"] = json!(99);
+        fleet.publish(&[unrelated]).await?;
+        let tail = own.events_tail().await?.seq;
+        assert!(receipt.place.seq < tail);
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        past_errors(&fleet, &hub, &idle, &lander, lacks_review).await;
+        let visits = own.doc_get(VISITS).await?.unwrap();
+        let observed = visits.value["seen"]["34"]["after"].as_u64().unwrap();
+        assert!(observed >= tail);
+        let status = super::stated(&hub, STATUS).pop().unwrap();
+        let declined = format!("seq {}", receipt.place.seq);
+        let cutoff = format!("which counts after EVT {observed} (first receiver observation");
+        for text in [row(&status, 2).1, status.body["summary"].as_str().unwrap()] {
+            assert!(text.contains(&declined) && text.contains(&cutoff), "{text}");
+        }
+        assert_eq!(status.body["main"], main);
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_first_observation_of_an_unannounced_return_needs_a_new_review() -> Result<()> {
     let (fleet, hub, idle) = unseen().await?;
     let mut facts = fleet.facts().await?;
     tell_push(&mut facts);
+    let settings = fleet.dir.path().join("landing.toml");
+    let rows = std::fs::read_to_string(&settings)?;
+    std::fs::write(
+        &settings,
+        rows.replace("tier3_paths=[]", "tier3_paths=[]\nowner_bar=true"),
+    )?;
+    let old = crate::independence::architect_signoff(&fleet.rig.staged, facts.last().unwrap());
+    let mut fresh = old.clone();
+    fresh.env.id = "fresh-signoff".into();
+    fresh.body["evidence"] = json!("Signed after the return.");
+    facts.push(old);
     fleet.publish(&facts).await?;
     let receipt = super::stated(&hub, "evt.roles.receipt").pop().unwrap();
     // The receiver is now at a different visit of the head than the published push.
@@ -344,7 +432,9 @@ async fn a_first_observation_of_an_unannounced_return_needs_a_new_review() -> Re
     assert!(receipt.place.seq <= visit["after"].as_u64().unwrap());
     let status = super::stated(&hub, STATUS).pop().unwrap();
     assert!(row(&status, 2).1.contains("no push bound to this visit"));
-    fleet.publish(&[reviewed_again(&facts)]).await?;
+    assert_eq!(row(&status, 3).0, "missing");
+    assert!(row(&status, 3).1.contains("no push bound to this visit"));
+    fleet.publish(&[reviewed_again(&facts), fresh]).await?;
     past_errors(&fleet, &hub, &idle, &lander, landed).await;
     running.stop().await?;
     Ok(())

@@ -271,7 +271,7 @@ async fn finding_on_replay(family: &str, bad_stamp: bool) -> Result<()> {
 }
 
 /// The architect's sign-off of the staged change at EVT 10, about what `of` is about.
-fn architect_signoff(staged: &Staged, of: &Message) -> Message {
+pub(super) fn architect_signoff(staged: &Staged, of: &Message) -> Message {
     let mut signoff = Message::decode(
         include_bytes!(
             "../../../../contracts/roles/evt.roles.signoff.v2.examples/ok/v3-architect.json"

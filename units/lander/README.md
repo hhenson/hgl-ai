@@ -1263,7 +1263,8 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
   A forge push names a head but does not identify the receiver's visit. The first
   receiver observation can already be a return to that head. Lines 2, 3 and 5 name
   the evidence that predates its cutoff. The operator's same-head review retry is
-  tracked in hgl-ai#6856.
+  tracked in hgl-ai#6856 (PR #6871). The receiver boundary needed to credit
+  earlier evidence is tracked in hgl-ai#6881.
 - **No answer.** The receiver refuses a question about a PR that is not open onto `main`,
   that was pushed to `refs/for/`, or whose source branch or its history is gone. The record
   keeps that with the place that told of the head, and the log has what the push said. The
