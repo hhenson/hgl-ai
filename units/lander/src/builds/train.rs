@@ -61,10 +61,7 @@ impl Want<'_> {
         let stamped: Envelope = serde_json::from_value(request["env"].clone())
             .with_context(|| format!("{id} has an invalid request envelope"))?;
         ensure!(
-            stamped.check().is_ok()
-                && stamped.from_seat().is_none()
-                && absent(about, &["ask"])
-                && job.get("host").is_none_or(|host| *host == d["host"]),
+            stamped.check().is_ok() && job.get("host").is_none_or(|host| *host == d["host"]),
             "{id} was not built as its request asked"
         );
         // Without a full request the builder of `repository` can leave out steps by path.
@@ -86,8 +83,7 @@ impl Want<'_> {
     fn check_train_run(&self, d: &Value, build: &Value) -> Result<()> {
         self.check_tip(d)?;
         ensure!(
-            accepts("doc.tester.run.v2", d)
-                && d["full"] == true
+            d["full"] == true
                 && d["tests"]["failed"] == 0
                 && d["builder"] == build["host"]
                 && d["test_plan"] == build["test_plan"]
@@ -119,14 +115,24 @@ impl Want<'_> {
             }),
             "gate request of another train"
         );
+        self.check_train_build(record)?;
+        if f.build.original["id"] != record["id"] {
+            self.check_train_build(&f.build.original)?;
+        }
+        // The judge already checked that the prior build has the same producer.
+        if let Some(prior) = &f.prior
+            && prior.record["id"] != f.build.original["id"]
+        {
+            self.check_train_build(&prior.record)?;
+        }
         for work in [Some(&f.build), f.prior.as_ref()].into_iter().flatten() {
-            self.check_train_build(&work.record)?;
-            self.check_train_build(&work.original)?;
             same_inputs(work, &["work_key"])?;
         }
         let source = f.prior.as_ref().unwrap_or(&f.build);
         self.check_train_run(&f.run.record, record)?;
-        self.check_train_run(&f.run.original, &source.record)?;
+        if f.run.original["id"] != f.run.record["id"] || f.prior.is_some() {
+            self.check_train_run(&f.run.original, &source.record)?;
+        }
         same_inputs(&f.run, &[])?;
         ensure!(
             f.prior.is_some() || f.run.original["asked"]["event"]["id"] == built.env.id,
@@ -145,7 +151,8 @@ impl Want<'_> {
             );
         }
         let mut triggers = BTreeMap::new();
-        for run in [&f.run.record, &f.run.original] {
+        let producer = (f.run.original["id"] != f.run.record["id"]).then_some(&f.run.original);
+        for run in std::iter::once(&f.run.record).chain(producer) {
             let event = &run["asked"]["event"];
             let [id, build] = ["id", "build"].map(|k| string(&event[k]).to_owned());
             one_build(&mut triggers, id, build)?;

@@ -708,7 +708,8 @@ No ask, label or result adds to it or takes from it.
   `units/builder/plans/<repo>/<target>/tests.toml`. A unit's are its own in the merge.
 - **One request** goes out for each target on each platform, and each has its own build and
   verdict. Line 5 gives the count and the missing ones, as many as fit in 512 characters.
-  A failed one ends the ask.
+  A failed one ends the ask. If work was refused without being run,
+  line 5 includes its build or test run ID when known.
 - The attempt in `doc.lander.dispatch` keeps all `proofs`: target, platform, both EVT
   places and the revision of each work record. The landed event has none of them.
 - **A passing stack** proves its final tree for every member whose entire gate it covers.
@@ -1405,8 +1406,8 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `figures.retry_seconds` | 30 | wait after other errors |
 | `figures.ask_seconds` | 30 | wait for a gate request or cancellation reply |
 | `figures.gates_ahead` | 6 | how many asks have a gate under way [at once](#gates-ahead), at least 1. With 1 only the first in line, and those that no builder took before. The builder's own limits say what runs |
-| `train_repositories` | [] | explicit repository names for [shared trains](#shared-trains-6010) |
-| `figures.batch` | 16 | maximum members in a new train. 0 holds new repository-only gates and drains shared trains. Individual gates under way can finish |
+| `train_repositories` | [] | opt-in for repository trains with the sole `repository` target and for unit trains with named gate targets, including a single named unit. Unit trains require the coordinated Forge receiver switch described under [shared trains](#shared-trains-6010) |
+| `figures.batch` | 16 | maximum members in a new train. 0 pauses new shared trains of either kind and drains issued work and prior pushes. Individual gates under way can finish |
 | `figures.trains` | 4 | concurrent shared gates across selected repositories. 0 holds fresh trains |
 | `figures.recipe_min_others` | 4 | minimum other ready changes that can pass a root recipe edit. Set `recipe_wait.<repo>.min_others` for one repository |
 | `figures.recipe_max_trains` | 2 | maximum trains that can land ahead of a root recipe edit. Set `recipe_wait.<repo>.max_trains` for one repository. 0 gives the edit its turn immediately |

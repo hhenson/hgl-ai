@@ -1,4 +1,4 @@
-//! The kit's schema checks for self-contained inputs. These schemas ship
+//! Schema checks for inputs read by install. These schemas ship
 //! in the executable so manifest and login validation work before staging.
 //! Use the kit's file validator as the reference in tests/contracts.rs.
 use regex::Regex;
@@ -20,11 +20,12 @@ pub fn accepts(id: &str, value: &Value) -> bool {
         "receiver-answer.v1" => {
             include_str!("../../../contracts/forge/receiver-answer.v1.schema.json")
         }
-        "evt.lander.landed.v1" => {
-            include_str!("../../../contracts/lander/evt.lander.landed.v1.schema.json")
-        }
-        "landing-attempt.v1" | "landing-attempt.v2" | "landing-attempt.v4"
-        | "landing-attempt.v6" | "landing-attempt.v7" => {
+        "evt.lander.landed.v1"
+        | "landing-attempt.v1"
+        | "landing-attempt.v2"
+        | "landing-attempt.v4"
+        | "landing-attempt.v6"
+        | "landing-attempt.v7" => {
             // The kit compares numbers by value and resolves schema references.
             return hgl_ai_kit::testing::player::Contracts::built()
                 .is_ok_and(|mut schemas| schemas.check_value(id, value).is_empty());
@@ -58,17 +59,6 @@ fn matches(s: &Value, v: &Value) -> bool {
     };
     words.iter().all(|(key, rule)| match key.as_str() {
         "$schema" | "description" => true,
-        // The one schema that another of these refers to.
-        "$ref" => {
-            rule == "../bridge/seat-parts.v1.schema.json"
-                && matches(
-                    &serde_json::from_str(include_str!(
-                        "../../../contracts/bridge/seat-parts.v1.schema.json"
-                    ))
-                    .expect("embedded schema"),
-                    v,
-                )
-        }
         "type" => match rule.as_str() {
             Some("object") => v.is_object(),
             Some("array") => v.is_array(),
