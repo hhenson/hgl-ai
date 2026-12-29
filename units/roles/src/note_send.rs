@@ -627,19 +627,31 @@ fn stated(value: &Value) -> &str {
         .unwrap_or("unknown")
 }
 
-fn result_line(text: &mut String, label: &str, id: &Value, result: &Value) {
-    let arch = result["arch"]
+fn result_line(text: &mut String, label: &str, reply: &Value, record: &Value) {
+    let field = |key: &str| {
+        reply[key]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| stated(&record[key]))
+    };
+    let arch = reply["arch"]
         .as_str()
+        .filter(|arch| !arch.is_empty())
+        .or_else(|| record["arch"].as_str())
         .map_or_else(String::new, |arch| format!("/{}", single_line(arch, 64)));
     let _ = writeln!(
         text,
         "{label} {} ({}) on {}{arch}, host {}.",
-        single_line(stated(id), 160),
-        single_line(stated(&result["status"]), 64),
-        single_line(stated(&result["platform"]), 64),
-        single_line(stated(&result["host"]), 64),
+        single_line(field("id"), 160),
+        single_line(field("status"), 64),
+        single_line(field("platform"), 64),
+        single_line(field("host"), 64),
     );
-    match result["steps"].as_array() {
+    let steps = reply["steps"]
+        .as_array()
+        .filter(|steps| !steps.is_empty())
+        .or_else(|| record["steps"].as_array());
+    match steps {
         Some(steps) if !steps.is_empty() => {
             for step in steps {
                 let name = single_line(stated(&step["name"]), 80);
@@ -696,25 +708,13 @@ pub(crate) fn work_result(item: &Item) -> String {
         "{subject} {status} at this head ({}).\n\n",
         single_line(head, 64)
     );
-    let build_id = &body[if test { "build" } else { "id" }];
-    if !result.is_object() {
-        let unknown = if test {
-            "The platform, host, test run and steps are unknown to the bridge."
-        } else {
-            "The platform, host and steps are unknown to the bridge."
-        };
-        let _ = write!(
-            text,
-            "Build {}. {unknown}",
-            single_line(stated(build_id), 160)
-        );
-        return text;
-    }
-    result_line(&mut text, "Build", build_id, &result["build"]);
     if test {
+        let build_reply = json!({"id":body["build"]});
+        result_line(&mut text, "Build", &build_reply, &result["build"]);
         text.push('\n');
-        let run = &result["test"];
-        result_line(&mut text, "Test run", &run["id"], run);
+        result_line(&mut text, "Test run", body, &result["test"]);
+    } else {
+        result_line(&mut text, "Build", body, &result["build"]);
     }
     text.truncate(text.trim_end().len());
     text
@@ -839,11 +839,27 @@ mod tests {
             "Release tests failed at this head ({}).",
             "a".repeat(40)
         )));
-        assert!(result.contains("Build build-1."));
-        assert!(result.contains("platform, host, test run and steps are unknown to the bridge"));
-        assert!(!result.contains("run-1"));
-        assert!(!result.contains("tester-a"));
-        assert!(!result.contains("- unit fail"));
+        assert!(result.contains("Build build-1 (unknown) on unknown, host unknown."));
+        assert!(result.contains("Steps unknown."));
+        assert!(result.contains("Test run run-1 (fail) on linux, host tester-a."));
+        assert!(result.contains("- unit fail"));
+    }
+
+    #[test]
+    fn a_build_reply_supplies_its_own_platform_host_and_steps() {
+        let item = Item {
+            seq: 1,
+            delivery: 1,
+            note: json!({"env":{"kind":"note.build"},"body":{
+                "id":"build-1","status":"fail","platform":"macos","host":"builder-a",
+                "steps":[{"name":"compile","status":"fail"}]
+            }}),
+            matched: Some(json!({"id":"ask-1","kind":"build"})),
+        };
+        let result = work_result(&item);
+        assert!(result.contains("Build build-1 (fail) on macos, host builder-a."));
+        assert!(result.contains("- compile fail"));
+        assert!(!result.contains("Test run"));
     }
 
     #[test]
