@@ -241,7 +241,9 @@ fn check_soft_warnings(args: &[&str], hard_limit_ms: Option<u64>) {
     let mut lines = String::new();
     for _ in 0..2 {
         assert_ne!(stderr.read_line(&mut lines).unwrap(), 0, "{lines}");
-        let line: Value = serde_json::from_str(lines.lines().last().unwrap()).unwrap();
+        let raw = lines.lines().last().unwrap();
+        let line: Value = serde_json::from_str(raw)
+            .unwrap_or_else(|error| panic!("expected a soft warning, got {raw:?}: {error}"));
         assert_eq!(line["cap"], "soft");
     }
     let after_warning = hard_limit_ms.map(|_| monotonic_ms());
