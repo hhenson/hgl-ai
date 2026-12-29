@@ -627,6 +627,47 @@ async fn a_failed_gate_that_was_never_sent_back_is_asked_for_again() {
     keeps_contracts(&mut p, &unit);
 }
 
+/// An operator's gate can fail before the first Land step. Only a second Ready
+/// answers it, even when neither event could cause an order at the time.
+#[tokio::test]
+async fn a_second_ready_answers_an_external_gate_before_the_first_land_step() {
+    use crate::question::{answer, ask};
+    for (second, early) in [(true, false), (true, true), (false, false), (false, true)] {
+        let (mut p, unit, ctx, _) = setup_route(14, true, false).await;
+        let _a = p.answer_requests(&unit).await;
+        if second {
+            give(&ctx, &again(10)).await;
+        }
+        ask(&p, "q-0123abcd", Some("demo#12")).await;
+        if second {
+            give(&ctx, &receipt(&asks(&p)[0], 15, NEON, "clean")).await;
+        }
+        let failed = refusal(20, "build_failed", "BLOCKED", false);
+        let mut events = [names(failed, "console-ask"), again(50)];
+        if early {
+            events.reverse();
+        }
+        for m in &events {
+            give(&ctx, m).await;
+        }
+        let row = standing(&ctx).await;
+        assert!(row["routing"]["land"].is_null());
+        assert!(row["routing"]["sendback"].is_null());
+        assert!(asked(&p).is_empty() && all(&p, "note.sendback").is_empty());
+
+        answer(&p, "q-0123abcd", "answered").await;
+        for seq in [60, 61] {
+            give(&ctx, &changed(seq)).await;
+        }
+        assert_eq!(asked(&p).len(), usize::from(second), "{second} {early}");
+        assert_eq!(all(&p, "note.sendback").len(), usize::from(!second));
+        if !second {
+            assert_eq!(decisions(&p, "sendback")[0].body["rule"], "gate-failed");
+        }
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
 /// The operator's step does not speak of a failed gate (#6651). It is refused, and the
 /// send-back stands as it was until the author's Ready.
 #[tokio::test]
