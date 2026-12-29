@@ -229,8 +229,8 @@ impl Worker {
 
     /// The builder to take over the build `r`, whose own is away: the best one, or `here` if
     /// that is fit for it. `None`: none is, or what was asked ties the build to its host.
-    /// Asks with a sibling preference use normal placement. Other asks keep the old
-    /// platform and CPU.
+    /// A build placed on the asking worker's sibling uses normal placement. Other
+    /// builds keep the platform and CPU of their previous placement.
     pub(super) async fn takeover(
         &self,
         h: &dyn Hub,
@@ -239,7 +239,8 @@ impl Worker {
     ) -> Result<Option<String>> {
         let mut b = asked_body(&r["asked"]).clone();
         let sender = r["asked"]["request"]["env"]["sender"].as_str();
-        if self.own_builder(&b, sender).is_none() {
+        let own = self.own_builder(&b, sender);
+        if own.is_none_or(|own| r["host"] != own) {
             for k in ["platform", "arch"] {
                 b[k] = r[k].clone();
             }
@@ -404,11 +405,13 @@ impl Worker {
         };
         // Decide affinity before looking at the delivery address or reachability.
         // An away sibling can still serve the recipe when it comes back.
+        let can_serve = |row: &BuilderRecord| {
+            recipe
+                .as_ref()
+                .is_none_or(|recipe| sdk::can_serve(recipe, &plan, row))
+        };
         if let Some(own) = own
-            && recipe.as_ref().is_none_or(|recipe| {
-                rows.iter()
-                    .any(|r| r.label == own && sdk::can_serve(recipe, &plan, r))
-            })
+            && rows.iter().any(|r| r.label == own && can_serve(r))
         {
             rows.retain(|r| r.label == own);
             pin = Some(own.to_owned());
@@ -441,7 +444,7 @@ impl Worker {
                     ));
                 }
             }
-            rows.retain(|r| sdk::can_serve(recipe, &plan, r));
+            rows.retain(can_serve);
         }
         if let (Target::Later | Target::Resumed(_), Some(row)) = (&target, rows.first()) {
             return Ok(Placement::Run(row.label.clone()));

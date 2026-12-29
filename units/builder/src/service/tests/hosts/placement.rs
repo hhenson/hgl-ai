@@ -112,6 +112,63 @@ async fn worker_affinity_requires_a_builder_that_can_serve_the_recipe() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn fallback_takeover_keeps_its_platform_and_cpu_without_a_cached_recipe() {
+    let (memory, _) = fleet();
+    let linux = Site::new(&memory, LINUX).await;
+    let mac = Site::new(&memory, MAC).await;
+    let mut ask = role_request(FIRST);
+    ask.env.sender = format!("bridge.{MAC}");
+    ask.body["purpose"] = "iterate".into();
+    for key in ["platform", "arch"] {
+        ask.body.as_object_mut().unwrap().remove(key);
+    }
+    // The previous Linux host is outside this inventory. The remaining Linux
+    // builder can take over even while the requesting worker's Mac is active.
+    let row = json!({
+        "asked":{"request":ask.to_json()},"host":"host-c","platform":"linux","arch":"x86_64"
+    });
+    assert_eq!(
+        linux
+            .worker
+            .takeover(linux.h.as_ref(), &row, Some(LINUX))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(LINUX)
+    );
+    assert!(
+        mac.worker
+            .takeover(mac.h.as_ref(), &row, Some(MAC))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn retired_sibling_leaves_an_uncached_recipe_to_an_active_builder() {
+    let (memory, _) = fleet();
+    let linux = Site::new(&memory, LINUX).await;
+    let mac = Site::new(&memory, MAC).await;
+    mac.control("retired").await;
+    let mut ask = role_request(FIRST);
+    ask.env.sender = format!("bridge.{MAC}");
+    ask.body["purpose"] = "iterate".into();
+    for key in ["platform", "arch"] {
+        ask.body.as_object_mut().unwrap().remove(key);
+    }
+    assert_eq!(
+        linux
+            .worker
+            .route(linux.h.as_ref(), &ask)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(LINUX)
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn unsupported_arm_step_has_the_same_result_at_either_consumer() {
     unsupported_manual(
         "demo",
