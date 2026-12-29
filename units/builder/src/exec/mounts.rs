@@ -8,7 +8,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 #[derive(Clone)]
 struct Bind {
@@ -25,10 +25,13 @@ impl Mounts {
             .sdk_names()
             .into_iter()
             .filter_map(|name| exec.sdk(&name).map(|path| (name, path)));
-        if !permitted()? {
-            return Ok(Self(Vec::new()));
-        }
-        Self::new(ws, sdks)
+        // The names must be distinct without mounts too.
+        let mounts = Self::new(ws, sdks)?;
+        Ok(if permitted()? {
+            mounts
+        } else {
+            Self(Vec::new())
+        })
     }
 
     pub fn new(ws: &Workspace, sdks: impl Iterator<Item = (String, String)>) -> io::Result<Self> {
@@ -108,10 +111,6 @@ impl Mounts {
         if self.0.is_empty() {
             return Ok(());
         }
-        self.enter(command)
-    }
-
-    fn enter(&self, command: &mut Command) -> io::Result<()> {
         let cwd = command.get_current_dir().unwrap_or(Path::new("/"));
         let cwd = CString::new(self.translate(&cwd.to_string_lossy()))?;
         let mounts = self.clone();
@@ -168,21 +167,40 @@ impl Mounts {
 /// them to a program without a profile, as Ubuntu does. One trial for the process: another
 /// error than a refusal decides nothing, and the next job tries again.
 fn permitted() -> io::Result<bool> {
-    static PERMITTED: OnceLock<bool> = OnceLock::new();
-    if let Some(&known) = PERMITTED.get() {
+    static PERMITTED: Mutex<Option<bool>> = Mutex::new(None);
+    // Held over the trial, so that jobs that start together get one answer.
+    let mut known = PERMITTED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(known) = *known {
         return Ok(known);
     }
-    let mut trial = Command::new("/bin/true");
-    trial.stdin(Stdio::null()).stdout(Stdio::null());
-    Mounts(Vec::new()).enter(&mut trial)?;
-    let answer = verdict(trial.status().map(|_| ()))?;
-    if PERMITTED.set(answer).is_ok() && !answer {
+    let answer = verdict(trial())?;
+    if !answer {
         tracing::warn!(
             "this host refuses private job mounts, so jobs run on the host's own paths \
              and share less of the compiler cache"
         );
     }
+    *known = Some(answer);
     Ok(answer)
+}
+
+/// Makes the mounts of a job, one bind of a directory that every host has, in a child that
+/// ends before it runs a program. So each error is one of the mounts.
+fn trial() -> io::Result<()> {
+    let mut mounts = Mounts(Vec::new());
+    mounts.add("/usr", "trial")?;
+    let mut command = Command::new("/");
+    command.stdin(Stdio::null()).stdout(Stdio::null());
+    mounts.install(&mut command)?;
+    // SAFETY: `_exit` is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| libc::_exit(0));
+    }
+    let status = command.status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!("trial of job mounts: {status}")));
+    }
+    Ok(())
 }
 
 fn verdict(trial: io::Result<()>) -> io::Result<bool> {
@@ -303,6 +321,7 @@ mod tests {
         assert!(!verdict(error(libc::EPERM)).unwrap());
         assert!(!verdict(error(libc::EACCES)).unwrap());
         assert!(verdict(error(libc::EAGAIN)).is_err());
+        assert!(verdict(Err(io::Error::other("ended by a signal"))).is_err());
     }
 
     #[test]
