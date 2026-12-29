@@ -172,11 +172,19 @@ async fn publish_the_plan_then_the_first_unit_before_gating_its_followups() -> R
     ];
     let base: Tree = files
         .iter()
-        .map(|(name, text)| (format!("units/builder/{name}"), text.replace("foo", "builder")))
+        .map(|(name, text)| {
+            (
+                format!("units/builder/{name}"),
+                text.replace("foo", "builder"),
+            )
+        })
         .collect();
     let mut planned = base.clone();
     for (name, text) in files {
-        planned.insert(format!("units/builder/plans/hgl-ai/foo/{name}"), text.into());
+        planned.insert(
+            format!("units/builder/plans/hgl-ai/foo/{name}"),
+            text.into(),
+        );
     }
     let mut created = planned.clone();
     for (name, text) in files {
@@ -189,7 +197,10 @@ async fn publish_the_plan_then_the_first_unit_before_gating_its_followups() -> R
         .unwrap()
         .push_str("\n[[step]]\nname='follow-up'\nrun='true'\n");
     let mut script = created.clone();
-    script.insert("units/foo/scripts/check.sh".into(), "#!/bin/sh\ntrue\n".into());
+    script.insert(
+        "units/foo/scripts/check.sh".into(),
+        "#!/bin/sh\ntrue\n".into(),
+    );
 
     for (first, main, one, two) in [
         ("builder", &base, &planned, &created),
@@ -244,7 +255,12 @@ async fn only_consumers_of_a_changed_reviewed_plan_wait() -> Result<()> {
     }
     train.compatible_tip(&judged, &ask, established).await?;
     let (_, foo) = member(3, "foo");
-    for other in ["hgl-ai/foobar", "demo/foo", "hgl-ai/kit", "hgl-ai/contracts"] {
+    for other in [
+        "hgl-ai/foobar",
+        "demo/foo",
+        "hgl-ai/kit",
+        "hgl-ai/contracts",
+    ] {
         train.member_paths[0] = paths(&format!("units/builder/plans/{other}/tests.toml"));
         train.compatible_tip(&foo, &ask, established).await?;
         if let Some(area) = other.strip_prefix("hgl-ai/").filter(|u| plan::is_area(u)) {
