@@ -7325,12 +7325,16 @@ async fn a_soft_limit_warning_never_waits_for_allowance() {
             assert_ne!(task["state"]["for"], "allowance");
         }
     }
-    // A spent allowance still waits, until the same seat is bound again.
+    // An idle seat has no work to block. An assignment to that seat does.
     let (_, c) = context();
     let p = Projector::default();
     apply(&p, &c, seat("limited"), 1).await;
-    assert_eq!(get(&c, key).await["state"]["for"], "allowance");
+    assert_eq!(get(&c, key).await["state"]["name"], "QUEUED");
     apply(&p, &c, seat("bound"), 2).await;
+    assert_eq!(get(&c, key).await["state"]["for"], "turn");
+    apply(&p, &c, seat("limited"), 3).await;
+    assert_eq!(get(&c, key).await["state"]["for"], "allowance");
+    apply(&p, &c, seat("idle"), 4).await;
     assert_eq!(get(&c, key).await["state"]["for"], "turn");
 }
 
@@ -7807,6 +7811,62 @@ fn landing_status(outcome: &str, lines: &[(&str, &str, &str)]) -> Value {
         }
     }
     v
+}
+
+#[tokio::test]
+async fn a_limited_reviewer_leaves_the_clean_tasks_landing_wait_in_force() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let key = "task.demo.17";
+    let head = "a".repeat(40);
+    let mut open = forge_pr_at("opened", &head);
+    open["env"]["about"]["issue"] = json!(17);
+    apply(&p, &c, open, 1).await;
+    apply(&p, &c, ready(18, &head), 2).await;
+
+    let mut park = park_for("allowance");
+    park["env"]["about"] = json!({"repo":"demo","issue":17,"pr":18,"head":head});
+    park["body"]["rule"] = json!("ready-review");
+    park["body"]["reason"] = json!("the review account has spent its allowance");
+    apply(&p, &c, park, 3).await;
+    assert_waits(&get(&c, key).await, "allowance", "review account");
+
+    let mut receipt = example("evt.roles.receipt.v2", "v3-review-final-of-x");
+    receipt["env"]["about"] = json!({"repo":"demo","issue":17,"pr":18,"head":head});
+    receipt["body"]["repo"] = json!("demo");
+    receipt["body"]["pr"] = json!(18);
+    receipt["body"]["head"] = json!(head);
+    receipt["body"]["reviewer"] =
+        json!({"kind":"worker","role":"review-final","repo":"demo","issue":17});
+    apply(&p, &c, receipt.clone(), 4).await;
+    assert_ne!(get(&c, key).await["state"]["for"], "allowance");
+
+    let mut limited = example("evt.bridge.seat.v1", "bound");
+    limited["body"]["task"]["issue"] = json!(17);
+    limited["body"]["seat"] = receipt["body"]["reviewer"].clone();
+    limited["body"]["role"] = json!("reviewer");
+    limited["body"]["state"] = json!("limited");
+    limited["body"]["account"] = json!("claude-a");
+    limited["body"]["binding"]["account"] = json!("claude-a");
+    let queue = landing_status("not_ready", &[("gate", "missing", "running")]);
+    apply(&p, &c, queue, 5).await;
+    apply(&p, &c, limited.clone(), 6).await;
+    assert_waits(&get(&c, key).await, "queue", "");
+
+    let record = "no build yet: it conflicts with #16, which is to land first";
+    let clash = landing_status("not_ready", &[("gate", "missing", record)]);
+    apply(&p, &c, clash, 7).await;
+    assert_waits(&get(&c, key).await, "conflict", "#16");
+
+    apply(&p, &c, close_at(&head), 8).await;
+    let mut block = park_for("owner");
+    block["env"]["about"]["issue"] = json!(17);
+    apply(&p, &c, block, 9).await;
+    let before = get(&c, key).await;
+    assert!(before.get("pr").is_none());
+    assert_waits(&before, "owner", "dependency");
+    apply(&Projector::default(), &c, limited, 10).await;
+    assert_eq!(get(&c, key).await["state"], before["state"]);
 }
 
 #[tokio::test]

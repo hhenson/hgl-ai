@@ -467,6 +467,7 @@
             "family",
             "push",
             "change",
+            "conflict",
             "turn"
           ],
           "description": "WAITING only, while nothing runs for the task. It waits for a review, a sign-off, a build or a test run that was not run, its turn in the lander's queue, the owner, a hold, room in the count or in a limit, an allowance, a family that can review, the push of an owed round end, another change, or the start of a turn. Use `turn` only when no more specific reason applies. In particular, `hold`, `allowance` and `push` take precedence, and a pending review or sign-off keeps `review` or `signoff`."
@@ -503,7 +504,8 @@
                 "allowance",
                 "family",
                 "push",
-                "change"
+                "change",
+                "conflict"
               ]
             }
           },

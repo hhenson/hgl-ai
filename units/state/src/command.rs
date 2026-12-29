@@ -32,7 +32,7 @@ const STATES: [&str; 10] = [
     "DONE",
 ];
 /// The names of a task's wait cause in `doc.state.task.v1`.
-const WAITS: [&str; 13] = [
+const WAITS: [&str; 14] = [
     "review",
     "signoff",
     "build",
@@ -45,6 +45,7 @@ const WAITS: [&str; 13] = [
     "family",
     "push",
     "change",
+    "conflict",
     "turn",
 ];
 /// The names of a seat's role in `doc.state.seat.v2`.
@@ -1235,6 +1236,14 @@ fn wait_name(task: &Value) -> &str {
     }
 }
 
+fn wait_text(task: &Value) -> String {
+    let name = wait_name(task);
+    match (name, task["state"]["detail"].as_str()) {
+        ("conflict", Some(detail)) => format!("{name} {detail}"),
+        _ => name.to_owned(),
+    }
+}
+
 /// One line on the task from its own document.
 fn summary(task: &Value) -> String {
     let mut line = format!("{}#{}", text(&task["repo"]), task["issue"]);
@@ -1244,7 +1253,7 @@ fn summary(task: &Value) -> String {
         }
     }
     if task["state"]["name"] == "WAITING" {
-        line += &format!(" {}", wait_name(task));
+        line += &format!(" {}", wait_text(task));
     }
     if let Some(pr) = task["pr"]["number"].as_u64() {
         line += &format!(" PR #{pr}");
@@ -1371,7 +1380,7 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
                     t["issue"],
                     text(&t["state"]["name"]),
                     text(&t["state"]["since"]),
-                    wait_name(t),
+                    wait_text(t),
                     if held { " (assign waits)" } else { "" },
                     single_line(&workers, 1024)
                 )?;

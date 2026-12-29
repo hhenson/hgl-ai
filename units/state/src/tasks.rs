@@ -254,6 +254,8 @@ enum Wait {
         turn: String,
     },
     Landing,
+    SeatAllowance(String),
+    ReviewAllowance(u64),
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -636,7 +638,8 @@ impl Work {
         self.waiting.retain(|key, _| match key {
             Wait::Owner { place, .. }
             | Wait::Admission { place, .. }
-            | Wait::Refused { place, .. } => *place >= origin,
+            | Wait::Refused { place, .. }
+            | Wait::ReviewAllowance(place) => *place >= origin,
             _ => true,
         });
     }
@@ -673,6 +676,8 @@ impl Work {
     fn ready(&mut self, place: u64) {
         self.unblock(place);
         self.fixing = false;
+        self.waiting
+            .retain(|key, _| !matches!(key, Wait::Allowance(_)));
         self.wait(Wait::Ready, "review", "");
     }
     fn retire_question_park(&mut self, trigger: u64) {
@@ -711,6 +716,10 @@ impl Work {
         let worker = b.get("worker").unwrap_or(&b["binding"]["worker"]);
         let to = b.get("to").filter(|v| v.is_string()).unwrap_or(worker);
         let inbox = note_address(to);
+        if current && e.pr().is_some() && matches!(action, "review" | "park" | "escalate") {
+            self.waiting
+                .retain(|key, _| !matches!(key, Wait::ReviewAllowance(_)));
+        }
         self.bind(worker, &b["binding"]);
         if note.is_object() {
             self.note(
@@ -751,6 +760,11 @@ impl Work {
                         b["for"].as_str().unwrap_or("owner"),
                         text(&b["reason"]),
                     );
+                }
+            }
+            "park" if b["for"] == "allowance" && e.pr().is_some() => {
+                if current {
+                    self.wait(Wait::ReviewAllowance(place), "allowance", text(&b["reason"]));
                 }
             }
             "block" | "park" | "escalate" => {
@@ -893,8 +907,14 @@ impl Work {
                 self.holds.remove(&seat);
                 self.waiting.remove(&Wait::Bound(note_address(&b["seat"])));
                 self.waiting.remove(&Wait::Allowance(seat.clone()));
+                self.waiting
+                    .remove(&Wait::SeatAllowance(note_address(&b["seat"])));
                 if state == "REVIEWING" {
                     self.waiting.remove(&Wait::Ready);
+                    if current {
+                        self.waiting
+                            .retain(|key, _| !matches!(key, Wait::ReviewAllowance(_)));
+                    }
                 }
                 let keys = kept.iter().map(|(key, _)| key.clone()).collect();
                 self.waiting.extend(kept);
@@ -977,8 +997,14 @@ impl Work {
                     }
                 }
                 let limited = matches!(text(&b["ending"]["kind"]), "limit" | "allowance-spent");
-                if limited && !push {
-                    self.wait(Wait::Allowance(seat), "allowance", "");
+                if limited {
+                    if !push
+                        && current
+                        && state == "CODING"
+                        && !self.waiting.contains_key(&Wait::Ready)
+                    {
+                        self.wait(Wait::Allowance(seat), "allowance", "");
+                    }
                 } else if b["outcome"] == "blocked" && !refused {
                     // The end confirms a block already projected during this
                     // turn, even if an answer or unblock has since cleared it.
@@ -1070,7 +1096,9 @@ impl Work {
             "evt.bridge.turn" => self.turn(t, e, current, fleet, table),
             "evt.bridge.seat" => {
                 let seat = fleet::address(&b["seat"]);
+                let inbox = note_address(&b["seat"]);
                 self.holds.remove(&seat);
+                self.waiting.remove(&Wait::SeatAllowance(inbox.clone()));
                 match text(&b["state"]) {
                     "bound" => {
                         if let Some(binding) = fleet.binding(&b["seat"]) {
@@ -1095,7 +1123,9 @@ impl Work {
                         self.waiting.remove(&Wait::Allowance(seat.clone()));
                         self.end_turns_of(&seat);
                     }
-                    "limited" => self.wait(Wait::Allowance(seat), "allowance", ""),
+                    "limited" if matches!(first_note(b, self.fixing).1, "assign" | "sendback") => {
+                        self.wait(Wait::SeatAllowance(inbox), "allowance", "");
+                    }
                     _ => {}
                 }
             }
@@ -1157,6 +1187,12 @@ impl Work {
                 };
                 let reviewer = note_address(&b["reviewer"]);
                 self.waiting.retain(|key, (reason, _)| {
+                    if kind == "review"
+                        && b["verdict"] == "clean"
+                        && matches!(key, Wait::ReviewAllowance(_))
+                    {
+                        return false;
+                    }
                     if reason != kind {
                         return true;
                     }
@@ -1175,14 +1211,25 @@ impl Work {
                 self.landing = b["outcome"] == "ready";
                 self.waiting.remove(&Wait::Landing);
                 if !self.landing {
+                    let mut unmet = rows(&b["lines"])
+                        .iter()
+                        .filter(|line| line["status"] != "holds");
+                    let conflict = unmet
+                        .clone()
+                        .find_map(|line| conflicting_pr(text(&line["record"])));
                     let (on, detail) = if let Some(line) = pipeline::landing_hold(b) {
-                        ("hold", &line["record"])
+                        ("hold", text(&line["record"]))
+                    } else if let Some(pr) = conflict {
+                        ("conflict", pr)
                     } else if b["queue"]["place"].is_number() {
-                        ("queue", &b["summary"])
+                        ("queue", text(&b["summary"]))
                     } else {
-                        ("change", &b["summary"])
+                        let reason = unmet
+                            .next()
+                            .map_or(text(&b["summary"]), |line| text(&line["record"]));
+                        ("change", reason)
                     };
-                    self.wait(Wait::Landing, on, text(detail));
+                    self.wait(Wait::Landing, on, detail);
                 }
             }
             "evt.lander.refused" => {
@@ -1197,7 +1244,11 @@ impl Work {
                     } else {
                         &b["failure"]
                     };
-                    self.wait(Wait::Landing, "change", text(detail));
+                    if let Some(pr) = conflicting_pr(text(detail)) {
+                        self.wait(Wait::Landing, "conflict", pr);
+                    } else {
+                        self.wait(Wait::Landing, "change", text(detail));
+                    }
                 }
             }
             "evt.usage.cost" => {
@@ -1335,12 +1386,20 @@ impl Work {
         if !self.holds.is_empty() {
             return ("WAITING", "hold", "", false);
         }
-        if let Some((key, (on, detail))) = self.waiting.iter().min_by_key(|(key, (on, _))| match on
-            .as_str()
-        {
+        // A seat can be limited while it has nothing to run for this task.
+        let waits = self.waiting.iter().filter(|(key, _)| {
+            let Wait::SeatAllowance(seat) = key else {
+                return true;
+            };
+            self.waiting.iter().any(|(key, (on, _))| {
+                on == "turn"
+                    && matches!(key, Wait::Note(_, to) | Wait::Bound(to) if to == seat)
+            })
+        });
+        if let Some((key, (on, detail))) = waits.min_by_key(|(key, (on, _))| match on.as_str() {
             "hold" => 0,
             "allowance" | "push" => 1,
-            "review" | "signoff" => 2,
+            "review" | "signoff" | "conflict" => 2,
             "turn" => 5,
             // Work that was not committed. A block says more.
             _ if matches!(key, Wait::Push { .. }) => 4,
@@ -1397,6 +1456,7 @@ impl Work {
                     key,
                     Wait::Landing
                         | Wait::Ready
+                        | Wait::ReviewAllowance(_)
                         | Wait::Work { pr: Some(_), .. }
                         | Wait::Request { pr: Some(_), .. }
                 ) && (matches!(key, Wait::Owner { .. } | Wait::Admission { .. })
@@ -1676,6 +1736,16 @@ fn refused_commit(refused: &Value) -> String {
         String::new()
     };
     format!("commit refused{places}: {}", at.join(", "))
+}
+
+// The lander's gate record names the PR blocking a stacked build.
+fn conflicting_pr(record: &str) -> Option<&str> {
+    let (_, tail) = record.split_once("conflicts with ")?;
+    let digits = tail.strip_prefix('#')?;
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    (end != 0).then(|| &tail[..end + 1])
 }
 
 // A binding can arrive before the decision that names its note. The role
