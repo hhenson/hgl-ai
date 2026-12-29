@@ -1234,6 +1234,12 @@ exec "$0.player" "$@""#,
             Some(libc::SIGKILL),
             "{interrupted:?}"
         );
+        // The Git shim inherits the claim and can outlive the killed Roles process.
+        {
+            let path = f.root.join("state/hgl-ai/roles/host-a=demo=12.lock");
+            let claim = fs::File::open(path).unwrap();
+            claim.lock().unwrap();
+        }
         let remote_before_retry = f.git.run(&f.forge, ["rev-parse", "q12-fix"]).unwrap();
         assert_eq!(remote_before_retry.trim() == head, crash == NOT_DONE);
         let output = run();
