@@ -1,0 +1,177 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "args": {
+      "$ref": "./cmd.roles.turn.v4.schema.json#/properties/args"
+    },
+    "request": {
+      "$ref": "./cmd.roles.turn.v4.schema.json#/properties/request"
+    },
+    "control": {
+      "$ref": "./cmd.roles.turn.v4.schema.json#/properties/control"
+    },
+    "exit": {
+      "$ref": "./cmd.roles.turn.v4.schema.json#/properties/exit"
+    }
+  },
+  "required": [
+    "args",
+    "exit"
+  ],
+  "description": "roles turn --request FILE --json, v4 with evt.bridge.turn.v4 as result.record (#6792). Level: the task's. For reader accept only one note.read from coordinator. Prepare the pinned diff and repository rules before starting the model. Supply no command or write tools. Require explicit findings even when empty. Bind the validated result to the request in record.reader. No model messages or branch changes. Reject incomplete input or malformed output.",
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "$ref": "./cmd.roles.turn.v3.schema.json#/oneOf/0/properties/exit"
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "$ref": "./cmd.roles.turn.v3.schema.json#/oneOf/0/properties/result/properties/outcome"
+            },
+            "why": {
+              "$ref": "./cmd.roles.turn.v3.schema.json#/oneOf/0/properties/result/properties/why"
+            },
+            "failure": {
+              "$ref": "./cmd.roles.turn.v3.schema.json#/oneOf/0/properties/result/properties/failure"
+            },
+            "messages": {
+              "$ref": "./cmd.roles.turn.v3.schema.json#/oneOf/0/properties/result/properties/messages"
+            },
+            "record": {
+              "$ref": "../bridge/evt.bridge.turn.v4.schema.json"
+            },
+            "handoff": {
+              "$ref": "./cmd.roles.turn.v3.schema.json#/oneOf/0/properties/result/properties/handoff"
+            },
+            "round_end": {
+              "$ref": "./cmd.roles.turn.v3.schema.json#/oneOf/0/properties/result/properties/round_end"
+            },
+            "probe": {
+              "$ref": "./cmd.roles.turn.v3.schema.json#/oneOf/0/properties/result/properties/probe"
+            },
+            "place_removed": {
+              "$ref": "./cmd.roles.turn.v3.schema.json#/oneOf/0/properties/result/properties/place_removed"
+            },
+            "owed_end": {
+              "$ref": "./cmd.roles.turn.v3.schema.json#/oneOf/0/properties/result/properties/owed_end"
+            },
+            "run": {
+              "$ref": "./cmd.roles.turn.v3.schema.json#/oneOf/0/properties/result/properties/run"
+            },
+            "layers": {
+              "$ref": "./cmd.roles.turn.v3.schema.json#/oneOf/0/properties/result/properties/layers"
+            }
+          },
+          "required": [
+            "outcome",
+            "messages"
+          ],
+          "description": "The turn result: v2 TurnOut.outcome, with the checked messages. Left out of `TurnOut`: `binding_idx` (the request's `binding` names it) and `audit_tree` (the review registration captured before the run), the bridge's own.",
+          "oneOf": [
+            {
+              "$ref": "./cmd.roles.turn.v3.schema.json#/oneOf/0/properties/result/oneOf/0"
+            },
+            {
+              "$ref": "./cmd.roles.turn.v3.schema.json#/oneOf/0/properties/result/oneOf/1"
+            },
+            {
+              "$ref": "./cmd.roles.turn.v3.schema.json#/oneOf/0/properties/result/oneOf/2"
+            }
+          ]
+        }
+      },
+      "required": [
+        "request",
+        "result"
+      ],
+      "oneOf": [
+        {
+          "properties": {
+            "request": {
+              "properties": {
+                "role": {
+                  "oneOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "const": "reader"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "request": {
+              "properties": {
+                "role": {
+                  "const": "reader"
+                }
+              }
+            },
+            "result": {
+              "properties": {
+                "outcome": {
+                  "const": "clean"
+                },
+                "messages": {
+                  "const": []
+                },
+                "record": {
+                  "required": [
+                    "reader"
+                  ]
+                }
+              },
+              "required": [
+                "record"
+              ]
+            }
+          }
+        },
+        {
+          "properties": {
+            "request": {
+              "properties": {
+                "role": {
+                  "const": "reader"
+                }
+              }
+            },
+            "result": {
+              "properties": {
+                "outcome": {
+                  "oneOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "const": "clean"
+                    }
+                  ]
+                },
+                "record": {
+                  "properties": {
+                    "reader": {
+                      "enum": []
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "$ref": "./cmd.roles.turn.v3.schema.json#/oneOf/1"
+    }
+  ]
+}

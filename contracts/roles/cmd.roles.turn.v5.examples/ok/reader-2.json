@@ -1,0 +1,120 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261223T170000Z-host-a-reader-1-2",
+    "seat": {
+      "kind": "control",
+      "name": "reader"
+    },
+    "role": "reader",
+    "binding": {
+      "index": 0,
+      "runtime": "agy",
+      "family": "gemini",
+      "model": "gemini-4-carbon",
+      "host": "host-a",
+      "account": "agy-a"
+    },
+    "target": {
+      "kind": "inbox"
+    },
+    "notes": [
+      {
+        "seq": 115991,
+        "delivery": 1,
+        "note": {
+          "env": {
+            "id": "read-demo-2",
+            "kind": "note.read",
+            "v": 1,
+            "time": "20261223T170000Z",
+            "sender": "coordinator",
+            "about": {
+              "repo": "demo"
+            },
+            "to": "reader"
+          },
+          "body": {
+            "base": "000000000000000000000000000000000000000f",
+            "tip": "0000000000000000000000000000000000000014",
+            "changes": [
+              {
+                "pr": 16,
+                "previous_main": "000000000000000000000000000000000000000f",
+                "merge_commit": "0000000000000000000000000000000000000010"
+              },
+              {
+                "pr": 17,
+                "previous_main": "0000000000000000000000000000000000000010",
+                "merge_commit": "0000000000000000000000000000000000000011"
+              },
+              {
+                "pr": 18,
+                "previous_main": "0000000000000000000000000000000000000011",
+                "merge_commit": "0000000000000000000000000000000000000012"
+              },
+              {
+                "pr": 19,
+                "previous_main": "0000000000000000000000000000000000000012",
+                "merge_commit": "0000000000000000000000000000000000000013"
+              },
+              {
+                "pr": 20,
+                "previous_main": "0000000000000000000000000000000000000013",
+                "merge_commit": "0000000000000000000000000000000000000014"
+              }
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "result": {
+    "outcome": "clean",
+    "messages": [],
+    "record": {
+      "phase": "ended",
+      "id": "20261223T170000Z-host-a-reader-1-2",
+      "host": "host-a",
+      "seat": {
+        "kind": "control",
+        "name": "reader"
+      },
+      "role": "reader",
+      "runtime": "agy",
+      "family": "gemini",
+      "model": "gemini-4-carbon",
+      "target": {
+        "kind": "inbox"
+      },
+      "started_at": "20261223T170000Z",
+      "notes": [
+        {
+          "id": "read-demo-2",
+          "seq": 115991,
+          "kind": "read",
+          "from": "coordinator"
+        }
+      ],
+      "account": "agy-a",
+      "can_write": false,
+      "ended_at": "20261223T170100Z",
+      "duration_ms": 60000,
+      "outcome": "clean",
+      "actions": [],
+      "files_changed": 0,
+      "reader": {
+        "note": "read-demo-2",
+        "repo": "demo",
+        "base": "000000000000000000000000000000000000000f",
+        "tip": "0000000000000000000000000000000000000014",
+        "findings": []
+      }
+    }
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Whole note.read message (#6792), new in v3. Only coordinator to a reader control seat. Require env.about.repo without a task or issue. One note per fresh read-only turn. Supply repository rules and one complete diff from base to tip. Run no commands and make no changes in the model turn. Reject missing material or a broken range. No receipt, gate, task slot or landing dependency.",
+  "type": "object",
+  "properties": {
+    "base": {
+      "$ref": "../lander/evt.lander.landed.v1.schema.json#/properties/merge/properties/merge_commit"
+    },
+    "tip": {
+      "$ref": "../lander/evt.lander.landed.v1.schema.json#/properties/merge/properties/merge_commit"
+    },
+    "changes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "pr": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "previous_main": {
+            "$ref": "../lander/evt.lander.landed.v1.schema.json#/properties/merge/properties/previous_main"
+          },
+          "merge_commit": {
+            "$ref": "../lander/evt.lander.landed.v1.schema.json#/properties/merge/properties/merge_commit"
+          }
+        },
+        "required": [
+          "pr",
+          "previous_main",
+          "merge_commit"
+        ],
+        "description": "One evt.lander.landed, using about.pr and the member's own merge_commit even in a train. Recover missing previous_main from verified main history. Never substitute resulting_main or the source head."
+      },
+      "description": "Reader check: 5 through 8 distinct PRs in landing order. Starting at base, each previous_main equals the preceding commit and each merge_commit advances it without repetition. End at tip."
+    }
+  },
+  "required": [
+    "base",
+    "tip",
+    "changes"
+  ]
+}

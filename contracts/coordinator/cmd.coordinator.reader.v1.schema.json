@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "hgl-ai coordinator reader --json (#6792). New in v3. One invocation after the group word. Return all configured repositories in rule order from doc.coordinator.reader at a verified EVT boundary. Fail on unavailable or incomplete evidence so release cannot mistake it for zero unread. Exit 1 for invalid arguments or incomplete state and 10 for an unreachable hub.",
+  "type": "object",
+  "properties": {
+    "args": {
+      "const": [
+        "reader"
+      ]
+    },
+    "request": {
+      "enum": []
+    }
+  },
+  "required": [
+    "args",
+    "exit",
+    "result"
+  ],
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "const": 0
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "repos": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "repo": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"
+                  },
+                  "mark": {
+                    "oneOf": [
+                      {
+                        "$ref": "../lander/evt.lander.landed.v1.schema.json#/properties/merge/properties/merge_commit"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "unread": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "prs": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  }
+                },
+                "required": [
+                  "repo",
+                  "mark",
+                  "unread",
+                  "prs"
+                ],
+                "description": "One consistent snapshot. Null mark until the first completed batch. prs lists every unread PR once in landing order, including pending and short batches. unread equals its length."
+              }
+            }
+          },
+          "required": [
+            "repos"
+          ]
+        }
+      }
+    },
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            1,
+            10
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "error"
+          ]
+        }
+      }
+    }
+  ]
+}

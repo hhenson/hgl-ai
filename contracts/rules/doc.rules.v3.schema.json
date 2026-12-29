@@ -1,0 +1,476 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "doc.rules, same document as v2. v3 adds reader to closed role lists for account-backed control seats (#6792). No worker, legacy runtime seat or topic distillation for this role. Upgrade all readers before set or revert can introduce it.",
+  "properties": {
+    "dispatch_hold": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/dispatch_hold"
+    },
+    "caps": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "description": "v2's Capability (crates/proto/src/caps.rs). Capability::check: an implementor or reviewer cell has complexity and risk; the other roles have neither.",
+        "properties": {
+          "v": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/caps/additionalProperties/properties/v"
+          },
+          "seat": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/caps/additionalProperties/properties/seat"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "controller",
+              "architect",
+              "triage",
+              "implementor",
+              "reviewer",
+              "debugger",
+              "test-writer",
+              "pin-updater",
+              "screen",
+              "reader"
+            ],
+            "description": "A role: v2's Role (crates/proto/src/kinds.rs); debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408), as #2416's evt.bridge.seat."
+          },
+          "complexity": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/caps/additionalProperties/properties/complexity"
+          },
+          "risk": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/caps/additionalProperties/properties/risk"
+          },
+          "family": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/caps/additionalProperties/properties/family"
+          }
+        },
+        "required": [
+          "v",
+          "seat",
+          "role"
+        ],
+        "oneOf": [
+          {
+            "$ref": "./doc.rules.v2.schema.json#/properties/caps/additionalProperties/oneOf/0"
+          },
+          {
+            "description": "Any other role carries neither (Capability::check).",
+            "properties": {
+              "role": {
+                "enum": [
+                  "controller",
+                  "architect",
+                  "triage",
+                  "debugger",
+                  "test-writer",
+                  "pin-updater",
+                  "screen",
+                  "reader"
+                ]
+              },
+              "complexity": {
+                "$ref": "./doc.rules.v2.schema.json#/properties/caps/additionalProperties/oneOf/1/properties/complexity"
+              },
+              "risk": {
+                "$ref": "./doc.rules.v2.schema.json#/properties/caps/additionalProperties/oneOf/1/properties/risk"
+              }
+            }
+          }
+        ]
+      },
+      "description": "The capability cells, by `<seat>.<role>`: v2's HGL_CAPS bucket, key cap.<seat>.<role>."
+    },
+    "usage_dispatch": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/usage_dispatch"
+    },
+    "runbook": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/runbook"
+    },
+    "schedules": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/schedules"
+    },
+    "fleet": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/fleet"
+    },
+    "builder": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/builder"
+    },
+    "tester": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/tester"
+    },
+    "roles": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/roles"
+    },
+    "seat": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "description": "v2's SeatConfig ([[seat]], crates/config/src/lib.rs), Binding flattened in. A seat of a model role has v2's binding, exactly one of model and tier (Config::resolve); a pin-updater seat runs no model (page 2) and has no binding.",
+        "properties": {
+          "name": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/seat/items/properties/name"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "controller",
+              "architect",
+              "triage",
+              "implementor",
+              "reviewer",
+              "debugger",
+              "test-writer",
+              "pin-updater",
+              "screen",
+              "designer",
+              "reader"
+            ],
+            "description": "A role: v2's Role (crates/proto/src/kinds.rs); debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408), as #2416's evt.bridge.seat. designer is added (#2445: a control role of its own, which states no sign-off)."
+          },
+          "runtime": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/seat/items/properties/runtime"
+          },
+          "profile": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/seat/items/properties/profile"
+          },
+          "family": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/seat/items/properties/family"
+          },
+          "tier": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/seat/items/properties/tier"
+          },
+          "model": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/seat/items/properties/model"
+          },
+          "effort": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/seat/items/properties/effort"
+          },
+          "cost": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/seat/items/properties/cost"
+          },
+          "qualities": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/seat/items/properties/qualities"
+          },
+          "fallback": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/seat/items/properties/fallback"
+          },
+          "memcap_gb": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/seat/items/properties/memcap_gb"
+          },
+          "headless": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/seat/items/properties/headless"
+          },
+          "account": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/seat/items/properties/account"
+          }
+        },
+        "required": [
+          "name",
+          "role"
+        ],
+        "oneOf": [
+          {
+            "$ref": "./doc.rules.v2.schema.json#/properties/seat/items/oneOf/0"
+          },
+          {
+            "$ref": "./doc.rules.v2.schema.json#/properties/seat/items/oneOf/1"
+          },
+          {
+            "$ref": "./doc.rules.v2.schema.json#/properties/seat/items/oneOf/2"
+          },
+          {
+            "description": "Added (#2445, decision 15): a v3 control seat, placed by its account: the account (a row of `accounts`) and the model, and no runtime, tier, host or user of its own: the account gives the runtime, the host and the user.",
+            "properties": {
+              "role": {
+                "enum": [
+                  "controller",
+                  "architect",
+                  "triage",
+                  "screen",
+                  "designer",
+                  "reader"
+                ],
+                "description": "Added (#2445): a control role. A worker (implementor, reviewer, debugger, test-writer) has no row here: it is bound per task (`mix`)."
+              },
+              "runtime": {
+                "$ref": "./doc.rules.v2.schema.json#/properties/seat/items/oneOf/3/properties/runtime"
+              },
+              "tier": {
+                "$ref": "./doc.rules.v2.schema.json#/properties/seat/items/oneOf/3/properties/tier"
+              },
+              "profile": {
+                "$ref": "./doc.rules.v2.schema.json#/properties/seat/items/oneOf/3/properties/profile"
+              },
+              "fallback": {
+                "$ref": "./doc.rules.v2.schema.json#/properties/seat/items/oneOf/3/properties/fallback"
+              },
+              "host": {
+                "$ref": "./doc.rules.v2.schema.json#/properties/seat/items/oneOf/3/properties/host"
+              },
+              "user": {
+                "$ref": "./doc.rules.v2.schema.json#/properties/seat/items/oneOf/3/properties/user"
+              }
+            },
+            "required": [
+              "account",
+              "model"
+            ]
+          }
+        ]
+      },
+      "description": "v2's [[seat]] tables: the card's seats (model, account, role). v2's field `seats` is `seat` on the wire (#[serde(rename = \"seat\")], crates/config/src/lib.rs). In v3 (#2445) the rows are the control seats: a worker has no row, and is bound to a task by the coordinator. A control seat is placed by its account (`account`): its host and its user are the account's, and the row names none of its own. The designer is a role of its own."
+    },
+    "review_pools": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/review_pools"
+    },
+    "implementor_pool": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/implementor_pool"
+    },
+    "queue_priority": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/queue_priority"
+    },
+    "repos": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/repos"
+    },
+    "start_labels": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/start_labels"
+    },
+    "freezes": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/freezes"
+    },
+    "pins": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/pins"
+    },
+    "stall_limits": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/stall_limits"
+    },
+    "urgent": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/urgent"
+    },
+    "screen_rules": {
+      "type": "object",
+      "description": "v2's screen rules (crates/proto/src/screen.rs), the rule records of the HGL_SCREEN bucket that `screen_rules` lists, by rule id: each value is v2's ScreenRule, whose `id` is its key. Bounds and patterns are ScreenRule::validate's.",
+      "additionalProperties": {
+        "type": "object",
+        "description": "v2's ScreenRule.",
+        "properties": {
+          "id": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/screen_rules/additionalProperties/properties/id"
+          },
+          "kinds": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/screen_rules/additionalProperties/properties/kinds"
+          },
+          "roles": {
+            "type": "array",
+            "description": "The roles whose notes it reads (v2's Role, with #2416's added roles), each once, at least one.",
+            "oneOf": [
+              {
+                "$ref": "./doc.rules.v2.schema.json#/properties/screen_rules/additionalProperties/properties/roles/oneOf/0"
+              },
+              {
+                "$ref": "./doc.rules.v2.schema.json#/properties/screen_rules/additionalProperties/properties/roles/oneOf/1"
+              }
+            ],
+            "items": {
+              "type": "string",
+              "enum": [
+                "controller",
+                "architect",
+                "triage",
+                "implementor",
+                "reviewer",
+                "debugger",
+                "test-writer",
+                "pin-updater",
+                "screen",
+                "reader"
+              ]
+            }
+          },
+          "when": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/screen_rules/additionalProperties/properties/when"
+          },
+          "action": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/screen_rules/additionalProperties/properties/action"
+          },
+          "reply": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/screen_rules/additionalProperties/properties/reply"
+          },
+          "cites": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/screen_rules/additionalProperties/properties/cites"
+          },
+          "mode": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/screen_rules/additionalProperties/properties/mode"
+          },
+          "expires": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/screen_rules/additionalProperties/properties/expires"
+          },
+          "retired_at": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/screen_rules/additionalProperties/properties/retired_at"
+          },
+          "checks": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/screen_rules/additionalProperties/properties/checks"
+          },
+          "does": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/screen_rules/additionalProperties/properties/does"
+          },
+          "escalate": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/screen_rules/additionalProperties/properties/escalate"
+          },
+          "act_thread": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/screen_rules/additionalProperties/properties/act_thread"
+          },
+          "shadow_reason": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/screen_rules/additionalProperties/properties/shadow_reason"
+          }
+        },
+        "required": [
+          "id",
+          "kinds",
+          "roles",
+          "when",
+          "action",
+          "cites",
+          "expires"
+        ],
+        "oneOf": [
+          {
+            "$ref": "./doc.rules.v2.schema.json#/properties/screen_rules/additionalProperties/oneOf/0"
+          },
+          {
+            "$ref": "./doc.rules.v2.schema.json#/properties/screen_rules/additionalProperties/oneOf/1"
+          }
+        ]
+      }
+    },
+    "tasks_in_hand": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/tasks_in_hand"
+    },
+    "accounts": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/accounts"
+    },
+    "models": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/models"
+    },
+    "mix": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/mix"
+    },
+    "context": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/context"
+    },
+    "timeline_kept": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/timeline_kept"
+    },
+    "review_trigger": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/review_trigger"
+    },
+    "review": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/review"
+    },
+    "deputy": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/deputy"
+    },
+    "powers": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/powers"
+    },
+    "ways": {
+      "type": "object",
+      "description": "Added (hgl-ai#3983; page 9, what it remembers): the owner's ways of working, by an id. Require `^[A-Za-z0-9_-][A-Za-z0-9_.=-]{0,99}$` for new or changed rows (reader check). Unchanged legacy rows do not block other edits. For turn lines the bridge maps legacy invalid ids and ids matching `^way-[0-9a-f]{16}$` to `way-` followed by the first 16 lowercase hex digits of SHA-256 of the UTF-8 id. A turn of a role loads the lines that are for it whole, after the base layers and before the topic. Rules limits new rows by its `max_ways` setting (default 60 rows). An existing section above that limit can shrink or stay the same size. Only the owner, after a tap, and the operator set them.",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/ways/additionalProperties/properties/text"
+          },
+          "roles": {
+            "description": "The roles that it is for, at least one; `all` is every role that writes to the owner.",
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "controller",
+                "architect",
+                "triage",
+                "implementor",
+                "reviewer",
+                "debugger",
+                "test-writer",
+                "pin-updater",
+                "screen",
+                "designer",
+                "deputy",
+                "all",
+                "reader"
+              ]
+            },
+            "oneOf": [
+              {
+                "$ref": "./doc.rules.v2.schema.json#/properties/ways/additionalProperties/properties/roles/oneOf/0"
+              },
+              {
+                "$ref": "./doc.rules.v2.schema.json#/properties/ways/additionalProperties/properties/roles/oneOf/1"
+              }
+            ]
+          },
+          "thread": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/ways/additionalProperties/properties/thread"
+          },
+          "at": {
+            "$ref": "./doc.rules.v2.schema.json#/properties/ways/additionalProperties/properties/at"
+          }
+        },
+        "required": [
+          "text",
+          "roles"
+        ]
+      }
+    },
+    "wakes": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/wakes"
+    },
+    "expected_work": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/expected_work"
+    },
+    "triage": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/triage"
+    },
+    "flow": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/flow"
+    },
+    "lander": {
+      "$ref": "./doc.rules.v2.schema.json#/properties/lander"
+    },
+    "reader": {
+      "type": "object",
+      "properties": {
+        "schedule": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_=-]{0,63}$"
+        },
+        "repos": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"
+          }
+        },
+        "batch_size": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 8
+        },
+        "parallel": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "schedule",
+        "repos",
+        "batch_size",
+        "parallel"
+      ],
+      "description": "Optional. When present require a named schedules row, distinct configured repositories in priority order and reader seats with account and model. Use the account runtime and models family, independent of the writers. On each matching tick take the next batch_size contiguous landings per eligible repository, skipping shorter queues. Count outstanding passes across all repositories against parallel and use one free reader seat per pass. Re-read settings before dispatch. Absence disables starts. Changes never cancel outstanding reads or reset marks."
+    }
+  }
+}

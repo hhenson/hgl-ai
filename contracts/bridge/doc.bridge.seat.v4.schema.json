@@ -1,0 +1,141 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.bridge.seat.<seat> as v3, persisting evt.bridge.turn.v4 including the checked reader result before publication (#6792). Retain the same result across restart. Level: the task's.",
+  "type": "object",
+  "properties": {
+    "seat": {
+      "$ref": "./doc.bridge.seat.v3.schema.json#/properties/seat"
+    },
+    "repo": {
+      "$ref": "./doc.bridge.seat.v3.schema.json#/properties/repo"
+    },
+    "issue": {
+      "$ref": "./doc.bridge.seat.v3.schema.json#/properties/issue"
+    },
+    "review": {
+      "$ref": "./doc.bridge.seat.v3.schema.json#/properties/review"
+    },
+    "turn": {
+      "$ref": "./doc.bridge.seat.v3.schema.json#/properties/turn"
+    },
+    "asks": {
+      "$ref": "./doc.bridge.seat.v3.schema.json#/properties/asks"
+    },
+    "bindings": {
+      "$ref": "./doc.bridge.seat.v3.schema.json#/properties/bindings"
+    },
+    "voided": {
+      "$ref": "./doc.bridge.seat.v3.schema.json#/properties/voided"
+    },
+    "turns": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "./doc.bridge.seat.v3.schema.json#/properties/turns/items/properties/id"
+          },
+          "body": {
+            "$ref": "./evt.bridge.turn.v4.schema.json",
+            "properties": {
+              "phase": {
+                "enum": [
+                  "ended",
+                  "failed"
+                ]
+              }
+            },
+            "description": "The end's body, whole, as evt.bridge.turn has it, decided here: the bridge publishes this part under `id` and adds nothing, so after a restart and for `turns TASK` the same event goes out."
+          },
+          "model_ran": {
+            "$ref": "./doc.bridge.seat.v3.schema.json#/properties/turns/items/properties/model_ran"
+          },
+          "published": {
+            "$ref": "./doc.bridge.seat.v3.schema.json#/properties/turns/items/properties/published"
+          },
+          "owed": {
+            "type": "object",
+            "properties": {
+              "host": {
+                "$ref": "./doc.bridge.seat.v3.schema.json#/properties/turns/items/properties/owed/properties/host"
+              },
+              "refusal": {
+                "$ref": "./doc.bridge.seat.v3.schema.json#/properties/turns/items/properties/owed/properties/refusal"
+              },
+              "committed": {
+                "$ref": "./doc.bridge.seat.v3.schema.json#/properties/turns/items/properties/owed/properties/committed"
+              },
+              "done": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "$ref": "./doc.bridge.seat.v3.schema.json#/properties/turns/items/properties/owed/properties/done/properties/id"
+                  },
+                  "body": {
+                    "$ref": "./evt.bridge.turn.v4.schema.json",
+                    "properties": {
+                      "phase": {
+                        "const": "round-end-done"
+                      }
+                    },
+                    "description": "The round-end-done body, whole, as evt.bridge.turn has it: the bridge publishes this part and adds nothing."
+                  },
+                  "published": {
+                    "$ref": "./doc.bridge.seat.v3.schema.json#/properties/turns/items/properties/owed/properties/done/properties/published"
+                  }
+                },
+                "required": [
+                  "id",
+                  "body",
+                  "published"
+                ],
+                "description": "Round end done (evt.bridge.turn), whole: written here, then published, then marked, as an end is."
+              }
+            },
+            "required": [
+              "host"
+            ],
+            "description": "The turn's round end is owed: its push was refused or a restart cut it short. The end stays as it was published; that it is done is a statement of its own, kept here whole."
+          }
+        },
+        "required": [
+          "id",
+          "body",
+          "model_ran",
+          "published"
+        ],
+        "description": "A turn that is over: its end, whole, as decided. The order is one: the outcome is written here first, decided and not yet published; the end is published second, under `id`; `published` is written third, and the turn is over by that mark. A bridge that starts, or that takes a bind, publishes an end that is decided and not marked; no bridge starts the next turn of a worker, or of a control seat in this document, before the end before it is marked. Never changed once published; a control seat's is removed later, as `turns` says."
+      },
+      "description": "Added (#2445): the ends of the seat's turns, in the order decided: each end's body whole (evt.bridge.turn), decided here, then published, then marked published. A worker's and a topic's document keeps every end: the lander reads the task's history here. A control seat has here the ends of its turns that open no topic, and keeps only the newest one and any that is not marked published (hgl-ai#2539): the write that adds an end removes each end that is marked. An end that is not marked is never removed. A removed end is on the hub under its id for as long as the hub keeps events, and nothing reads it here. A document that still has more marked ends is valid, and loses them at the next end."
+    },
+    "handoff": {
+      "$ref": "./doc.bridge.seat.v3.schema.json#/properties/handoff"
+    },
+    "topics": {
+      "$ref": "./doc.bridge.seat.v3.schema.json#/properties/topics"
+    },
+    "gathered": {
+      "$ref": "./doc.bridge.seat.v3.schema.json#/properties/gathered"
+    },
+    "ended": {
+      "$ref": "./doc.bridge.seat.v3.schema.json#/properties/ended"
+    },
+    "renewed": {
+      "$ref": "./doc.bridge.seat.v3.schema.json#/properties/renewed"
+    },
+    "cleared": {
+      "$ref": "./doc.bridge.seat.v3.schema.json#/properties/cleared"
+    }
+  },
+  "required": [
+    "seat"
+  ],
+  "oneOf": [
+    {
+      "$ref": "./doc.bridge.seat.v3.schema.json#/oneOf/0"
+    },
+    {
+      "$ref": "./doc.bridge.seat.v3.schema.json#/oneOf/1"
+    }
+  ]
+}

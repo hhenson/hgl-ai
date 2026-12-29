@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.coordinator.reader.<repo> with repo encoded by key-token.v1. New repository state for #6792. Fold landed facts once per PR and merge commit in main order, including while a pass runs. Keep all unread members, even below batch size. On a history gap retain the mark and report incomplete coverage. Never hold a landing.",
+  "type": "object",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"
+    },
+    "mark": {
+      "$ref": "../lander/evt.lander.landed.v1.schema.json#/properties/merge/properties/merge_commit",
+      "description": "Last successfully read merge_commit. Absent before the first result. Start with the oldest unread landing from verified history. Never infer a successful read from a tick or a missing document."
+    },
+    "unread": {
+      "type": "array",
+      "items": {
+        "$ref": "../roles/note.read.v1.schema.json#/properties/changes/items"
+      }
+    },
+    "pending": {
+      "type": "object",
+      "properties": {
+        "note": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$"
+        },
+        "to": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+        },
+        "at": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+        },
+        "batch": {
+          "$ref": "../roles/note.read.v1.schema.json"
+        }
+      },
+      "required": [
+        "note",
+        "to",
+        "at",
+        "batch"
+      ],
+      "description": "Persist before sending. Exact prefix of unread, starting at mark when set. Reuse id, time, recipient and body on replay. One per repository and per seat. Accept only the matching clean evt.bridge.turn.v4 with the checked result for this seat, note, repository and range. Atomically advance mark to tip, remove just that prefix and clear pending. On terminal failure or drop clear only pending and use a fresh note on retry. Ignore late or duplicate ends."
+    },
+    "place": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Last EVT place folded into this snapshot. Check stream continuity and catch up before reporting status."
+    }
+  },
+  "required": [
+    "repo",
+    "unread",
+    "place"
+  ]
+}

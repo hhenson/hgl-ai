@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "host": {
+      "$ref": "./evt.bridge.seat.v1.schema.json#/properties/host"
+    },
+    "profile": {
+      "$ref": "./evt.bridge.seat.v1.schema.json#/properties/profile"
+    },
+    "seat": {
+      "$ref": "./evt.bridge.seat.v1.schema.json#/properties/seat"
+    },
+    "role": {
+      "enum": [
+        "controller",
+        "architect",
+        "triage",
+        "implementor",
+        "reviewer",
+        "debugger",
+        "test-writer",
+        "pin-updater",
+        "screen",
+        "designer",
+        "deputy",
+        "reader"
+      ],
+      "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408), designer (#2445: a control role of its own). deputy is added (hgl-ai#3953): the control seat that answers the owner."
+    },
+    "runtime": {
+      "$ref": "./evt.bridge.seat.v1.schema.json#/properties/runtime"
+    },
+    "family": {
+      "$ref": "./evt.bridge.seat.v1.schema.json#/properties/family"
+    },
+    "model": {
+      "$ref": "./evt.bridge.seat.v1.schema.json#/properties/model"
+    },
+    "effort": {
+      "$ref": "./evt.bridge.seat.v1.schema.json#/properties/effort"
+    },
+    "turn": {
+      "$ref": "./evt.bridge.seat.v1.schema.json#/properties/turn"
+    },
+    "held": {
+      "$ref": "./evt.bridge.seat.v1.schema.json#/properties/held"
+    },
+    "activity": {
+      "$ref": "./evt.bridge.seat.v1.schema.json#/properties/activity"
+    },
+    "state": {
+      "$ref": "./evt.bridge.seat.v1.schema.json#/properties/state"
+    },
+    "account": {
+      "$ref": "./evt.bridge.seat.v1.schema.json#/properties/account"
+    },
+    "task": {
+      "$ref": "./evt.bridge.seat.v1.schema.json#/properties/task"
+    },
+    "binding": {
+      "$ref": "./evt.bridge.seat.v1.schema.json#/properties/binding"
+    },
+    "pending": {
+      "$ref": "./evt.bridge.seat.v1.schema.json#/properties/pending"
+    }
+  },
+  "required": [
+    "host",
+    "seat",
+    "role",
+    "state"
+  ],
+  "description": "evt.bridge.seat.v2 adds the reader control role to evt.bridge.seat.v1 (#6792). Whole event message. Level: the task's.",
+  "oneOf": [
+    {
+      "$ref": "./evt.bridge.seat.v1.schema.json#/oneOf/0"
+    },
+    {
+      "$ref": "./evt.bridge.seat.v1.schema.json#/oneOf/1"
+    },
+    {
+      "$ref": "./evt.bridge.seat.v1.schema.json#/oneOf/2"
+    },
+    {
+      "$ref": "./evt.bridge.seat.v1.schema.json#/oneOf/3"
+    },
+    {
+      "$ref": "./evt.bridge.seat.v1.schema.json#/oneOf/4"
+    }
+  ]
+}

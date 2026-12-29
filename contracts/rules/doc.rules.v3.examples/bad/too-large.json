@@ -1,0 +1,48 @@
+{
+  "accounts": {
+    "agy-a": {
+      "host": "host-a",
+      "user": "worker",
+      "runtime": "agy"
+    }
+  },
+  "models": {
+    "gemini-4-carbon": {
+      "family": "gemini"
+    }
+  },
+  "seat": [
+    {
+      "name": "reader",
+      "role": "reader",
+      "account": "agy-a",
+      "model": "gemini-4-carbon"
+    }
+  ],
+  "schedules": {
+    "read": {
+      "name": "read",
+      "spec": {
+        "schedule": {
+          "every": {
+            "period": 3600,
+            "offset": 0
+          }
+        },
+        "not_after": 600,
+        "grace": 60
+      },
+      "by": "operator",
+      "at": "20261223T150000Z"
+    }
+  },
+  "reader": {
+    "schedule": "read",
+    "repos": [
+      "demo",
+      "other"
+    ],
+    "batch_size": 9,
+    "parallel": 1
+  }
+}

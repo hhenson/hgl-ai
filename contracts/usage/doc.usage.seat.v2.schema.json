@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "doc.usage.seat.v2 adds the reader control role to doc.usage.seat.v1 (#6792). Document value under the same key. Level: the task's.",
+  "properties": {
+    "seat": {
+      "$ref": "./doc.usage.seat.v1.schema.json#/properties/seat"
+    },
+    "turns": {
+      "$ref": "./doc.usage.seat.v1.schema.json#/properties/turns"
+    },
+    "outcomes": {
+      "$ref": "./doc.usage.seat.v1.schema.json#/properties/outcomes"
+    },
+    "input_tokens": {
+      "$ref": "./doc.usage.seat.v1.schema.json#/properties/input_tokens"
+    },
+    "output_tokens": {
+      "$ref": "./doc.usage.seat.v1.schema.json#/properties/output_tokens"
+    },
+    "last": {
+      "type": "object",
+      "description": "The seat's last turn.",
+      "properties": {
+        "id": {
+          "$ref": "./doc.usage.seat.v1.schema.json#/properties/last/properties/id"
+        },
+        "seat": {
+          "$ref": "./doc.usage.seat.v1.schema.json#/properties/last/properties/seat"
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "controller",
+            "architect",
+            "triage",
+            "implementor",
+            "reviewer",
+            "debugger",
+            "test-writer",
+            "pin-updater",
+            "screen",
+            "deputy",
+            "reader"
+          ],
+          "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408). deputy is added (hgl-ai#3953): the control seat that answers the owner."
+        },
+        "runtime": {
+          "$ref": "./doc.usage.seat.v1.schema.json#/properties/last/properties/runtime"
+        },
+        "family": {
+          "$ref": "./doc.usage.seat.v1.schema.json#/properties/last/properties/family"
+        },
+        "model": {
+          "$ref": "./doc.usage.seat.v1.schema.json#/properties/last/properties/model"
+        },
+        "account": {
+          "$ref": "./doc.usage.seat.v1.schema.json#/properties/last/properties/account"
+        },
+        "provider": {
+          "$ref": "./doc.usage.seat.v1.schema.json#/properties/last/properties/provider"
+        },
+        "started_at": {
+          "$ref": "./doc.usage.seat.v1.schema.json#/properties/last/properties/started_at"
+        },
+        "ended_at": {
+          "$ref": "./doc.usage.seat.v1.schema.json#/properties/last/properties/ended_at"
+        },
+        "duration_ms": {
+          "$ref": "./doc.usage.seat.v1.schema.json#/properties/last/properties/duration_ms"
+        },
+        "outcome": {
+          "$ref": "./doc.usage.seat.v1.schema.json#/properties/last/properties/outcome"
+        },
+        "input_tokens": {
+          "$ref": "./doc.usage.seat.v1.schema.json#/properties/last/properties/input_tokens"
+        },
+        "output_tokens": {
+          "$ref": "./doc.usage.seat.v1.schema.json#/properties/last/properties/output_tokens"
+        }
+      },
+      "required": [
+        "id",
+        "seat",
+        "outcome"
+      ]
+    },
+    "folded": {
+      "$ref": "./doc.usage.seat.v1.schema.json#/properties/folded"
+    },
+    "days": {
+      "$ref": "./doc.usage.seat.v1.schema.json#/properties/days"
+    }
+  },
+  "required": [
+    "seat",
+    "folded"
+  ]
+}
