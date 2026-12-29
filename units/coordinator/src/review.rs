@@ -769,10 +769,17 @@ impl History {
         }
     }
 
-    /// A late push or reopening can put the preceding Ready outside this visit.
+    /// Either Ready can omit the PR. Check each place against its own cutoff,
+    /// since a late push or reopening can put it outside this visit.
     pub fn repeated_ready(&self, head: &str, ready: At) -> bool {
-        self.ready.get(head).into_iter().flatten().any(|r| {
-            r.place().same_place(&ready) && r.previous.is_some_and(|at| self.counts(r.pr, at))
+        let claims = self.ready.get(head).into_iter().flatten();
+        let Some(current) = claims.clone().find(|r| r.place().same_place(&ready)) else {
+            return false;
+        };
+        claims.filter(|r| r.topic == current.topic).any(|r| {
+            std::iter::once(r.place())
+                .chain(r.previous)
+                .any(|at| ready.newer(&at) && self.counts(r.pr, at))
         })
     }
 
