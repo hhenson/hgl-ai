@@ -3,7 +3,9 @@
 # copy of main, by that copy's own ci/v3-gate.sh. It needs no build service and no hub of the
 # fleet: a test starts the servers it uses. ci/v3-nightly.service and .timer start it.
 #
-#   sh ci/v3-nightly.sh DIR
+#   sh ci/v3-nightly.sh DIR          the run
+#   sh ci/v3-nightly.sh --tell DIR   tells of a failed run: gives its result to the command in
+#                                    HGL_AI_NIGHTLY_TELL (ci/v3-nightly-failed.service)
 #
 # DIR is this program's own directory, by a path of letters, digits and / . _ -. It is made if
 # absent, and one that holds anything else is refused. Keep the path short: tests make sockets
@@ -18,6 +20,7 @@
 #   HGL_AI_NIGHTLY_REPO   what to clone (default: `origin` of the checkout with this script)
 #   HGL_AI_NIGHTLY_REF    the branch to test (default: main)
 #   HGL_AI_NIGHTLY_JOBS   compile jobs, and test threads before the gate's share (default: 16)
+#   HGL_AI_NIGHTLY_TELL   for --tell alone: a shell command that reads the text on its stdin
 # The tools of the integration tier must be on PATH: the gate names one that is missing.
 # Exit 0: every target passed. 1: one failed or did not run. 2: a usage error, or another run
 # has DIR.
@@ -27,12 +30,30 @@ usage() {
   printf 'v3-nightly: %s\n' "$*" >&2
   exit 2
 }
-[ "$#" = 1 ] || usage "usage: sh ci/v3-nightly.sh DIR"
+tell=
+[ "${1:-}" != --tell ] || { tell=1; shift; }
+[ "$#" = 1 ] || usage "usage: sh ci/v3-nightly.sh [--tell] DIR"
 case $1 in
   '' | -* | *[!A-Za-z0-9/._-]*) usage "DIR: a path of letters, digits and / . _ -" ;;
   /*) dir=$1 ;;
   *) dir=$PWD/$1 ;;
 esac
+# Only a run that ended with 1 wrote the result that is there. systemd gives the status to the
+# service that it starts on a failure; by hand there is none.
+if [ -n "$tell" ]; then
+  [ -n "${HGL_AI_NIGHTLY_TELL:-}" ] || usage "set HGL_AI_NIGHTLY_TELL"
+  {
+    echo "The nightly run of v3 failed on $(uname -n)."
+    echo
+    if [ -s "$dir/result" ] && [ "${MONITOR_EXIT_STATUS:-1}" = 1 ]; then
+      sed 's/^/    /' "$dir/result"
+    else
+      echo "It came to no result (${MONITOR_SERVICE_RESULT:-unknown}, status ${MONITOR_EXIT_STATUS:-unknown})."
+      echo "See: journalctl --user -u v3-nightly.service"
+    fi
+  } | sh -c "$HGL_AI_NIGHTLY_TELL"
+  exit
+fi
 jobs=${HGL_AI_NIGHTLY_JOBS:-16}
 case $jobs in '' | 0* | *[!0-9]*) usage "HGL_AI_NIGHTLY_JOBS=$jobs is not a number of jobs" ;; esac
 ref=${HGL_AI_NIGHTLY_REF:-main}

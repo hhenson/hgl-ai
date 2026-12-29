@@ -85,7 +85,7 @@ refuses every other path (hgl-ai#3546, hgl-ai#3591):
 | --- | --- | --- |
 | `integration/`, `design/`, `docs/`, `units/README.md`, `README.md`, `AGENTS.md` | in the list | in the list |
 | `recipe.toml`, `tests.toml`, `integration.toml` | v2 lands them | added to the list |
-| `ci/v3-*` | v2 lands them | they go with v2 |
+| `ci/v3-*` | v2 lands them | the nightly run keeps them (`ci/v3-nightly.sh`): added to the list |
 | `.gitignore`, `.gitattributes`, `LICENSE` | v2 lands them | added to the list |
 | `.cargo/`, `clippy.toml`, `rust-toolchain.toml` | v2 lands them | **never in the list** |
 | the rest, such as `crates/`, `recipes/`, `packaging/`, the root `Cargo.toml` | v2 lands them | they go with v2, or the change that keeps one names its gate |
@@ -98,8 +98,9 @@ refuses every other path (hgl-ai#3546, hgl-ai#3591):
   is retired v2 lands both files, and that is the repair. After it the repair is the
   operator's `override merge`, so v2 is not retired before the lander has it
   (hgl-ai#2962). A new `recipe.toml` first runs with the change after it.
-- **`ci/v3-*`** are steps of v2. Their proof, `ci/v3-gate-test.sh`, compiles its fixtures,
-  which v3's tester never does, so it is v2's nightly step `v3-gate-integration`.
+- **`ci/v3-*`** stay when v2 goes: the nightly run uses the gate script and its helpers
+  (hgl-ai#6719). Their proof, `ci/v3-gate-test.sh`, compiles its fixtures, which v3's tester
+  never does. It is v2's nightly step `v3-gate-integration`, and is run by hand after that.
 - **`literals`** needs v2's `ci/deployment-literals.tsv`: a change that must edit that list
   is v2's to land. The change that retires v2 first extends the rule of `units/checks` to
   the paths of this list.
@@ -169,7 +170,9 @@ it.
   runs the integration tier of all units, the landing test and the release tests, each once,
   in one Cargo target directory. `DIR/result` has the commit, each target with pass or FAIL,
   the failed tests and the minutes. It needs no build service and no hub of the fleet.
-  `ci/v3-nightly.service` says how to install it. `ci/v3-nightly-test.sh` is its proof.
+  `ci/v3-nightly.service` says how to install it. After a failed night
+  `ci/v3-nightly-failed.service` gives the result to a command of the host's settings.
+  `ci/v3-nightly-test.sh` is its proof.
 - **A failed test's output** comes again at the end of the log, for each target
   (hgl-ai#3753): at most `HGL_AI_V3_FAILED_BYTES` bytes, by default 16384, 0 for none.
 - **The kit:** the same in `kit/`, then each unit.
