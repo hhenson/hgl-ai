@@ -113,9 +113,11 @@ fn closing_message(result: &mut Value, record: &mut Value, text: &str, worker: b
     const SUMMARY_MAX: usize = 8192;
     let text = redact(text);
     let preview = escape(&text);
-    if worker && !text.is_empty() {
+    if worker {
         record["summary_truncated"] = json!(preview.len() > SUMMARY_MAX);
-        result["last_message"] = json!(text);
+        if !text.is_empty() {
+            result["last_message"] = json!(text);
+        }
     }
     record["summary"] = json!(cut(preview, SUMMARY_MAX));
 }
@@ -363,15 +365,23 @@ mod tests {
     }
 
     #[test]
-    fn empty_and_control_captures_keep_only_the_legacy_preview() {
-        for (text, worker) in [("", true), ("Control seat.", false)] {
-            let mut result = json!({});
-            let mut record = json!({});
-            closing_message(&mut result, &mut record, text, worker);
-            assert_eq!(record["summary"], single_line(text, 8192));
-            assert!(result.get("last_message").is_none());
-            assert!(record.get("summary_truncated").is_none());
-        }
+    fn empty_worker_capture_has_a_known_untruncated_preview() {
+        let mut result = json!({});
+        let mut record = json!({});
+        closing_message(&mut result, &mut record, "", true);
+        assert_eq!(record["summary"], "");
+        assert_eq!(record["summary_truncated"], false);
+        assert!(result.get("last_message").is_none());
+    }
+
+    #[test]
+    fn control_capture_has_only_the_legacy_preview() {
+        let mut result = json!({});
+        let mut record = json!({});
+        closing_message(&mut result, &mut record, "Control seat.", false);
+        assert_eq!(record["summary"], "Control seat.");
+        assert!(record.get("summary_truncated").is_none());
+        assert!(result.get("last_message").is_none());
     }
 
     #[test]
