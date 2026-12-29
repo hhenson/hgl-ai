@@ -30,10 +30,10 @@ async fn add_last(r: &mut Repo<'_>) -> Value {
     let evidence = first.evidence.unwrap();
     let second = r.probe_for(2, Some("")).source.unwrap();
     assert_eq!(second.head, head);
-    let empty = r.ok(r
+    let first_tree = r.ok(r
         .git("lander")
-        .args(["rev-parse", &format!("{}^{{tree}}", r.base)]));
-    let prefix = merge(r, &empty, &r.base, &r.head, 1);
+        .args(["rev-parse", &format!("{}^{{tree}}", r.head)]));
+    let prefix = merge(r, &first_tree, &r.base, &r.head, 1);
     r.merge = merge(r, &tree, &prefix, &head, 2);
     let mut hub = evidence.hub;
     hub.retain(|b| b.stream != "EVT");
@@ -343,4 +343,287 @@ async fn a_ready_after_the_train_compares_both_versions_of_the_change() {
     .await
     .unwrap();
     assert_eq!(files, ["landed", "later"]);
+}
+
+async fn scoped_repo<'a>(forge: &'a Forge, name: &str) -> Repo<'a> {
+    let tests = format!("repo='{name}'\nunit='repository'\n[[step]]\nname='unit'\nrun='true'\n");
+    Repo::initial(forge, name, false, Some(&tests))
+        .await
+        .marked()
+}
+
+/// Stop after pre-receive, then put all 200 places inside the final check.
+#[tokio::test]
+async fn only_unrelated_turns_let_both_refs_advance() {
+    let forge = Forge::start().await;
+    let hub = &forge.hub;
+    let bridge = hub
+        .connect("bridge.host-a", Arc::new(UtcClock))
+        .await
+        .unwrap();
+    for (index, case) in ["unrelated", "withdraw", "unreadable", "legacy"]
+        .into_iter()
+        .enumerate()
+    {
+        let settings = format!(
+            "[landing]\noverriders=['operator']\n[github.gate.{case}.units.repository]\nverdicts=['linux-x86_64']\n"
+        );
+        write(&forge.path("landing.toml"), &settings, 0o600);
+        let mut r = scoped_repo(&forge, case).await;
+        // Each member must independently change a covered path.
+        write(&r.work().join("first"), "one\n", 0o600);
+        r.ok(r.git("writer").args(["add", "first"]));
+        let tree = r.ok(r.git("writer").arg("write-tree"));
+        r.head = r.ok(r
+            .git("writer")
+            .args(["commit-tree", &tree, "-p", &r.head, "-m", "first"]));
+        r.ok(r.push("writer", "owner", &format!("{}:{TASK}", r.head)));
+        r.ok(&mut Forge::command(
+            r.forge.dir.path(),
+            &["manager", "flush-queues"],
+        ));
+        let mut body = add_last(&mut r).await;
+        let land = &mut body["land"];
+        land["repo"] = json!(case);
+        land["members"][0]["issue"] = json!(7);
+        land["members"][1]["issue"] = json!(13);
+        let docs = scoped_documents(hub, land, index, None).await;
+        let bounds = land["evidence"]["hub"].as_array_mut().unwrap();
+        bounds.retain(|b| b["stream"] != "EVT" && b["stream"] != "KV_doc_builder");
+        bounds.extend(docs);
+        for subject in hgl_ai_forge::receiver::hub::scoped_events() {
+            bounds.push(json!(now(hub, "EVT", subject).await));
+        }
+        if case != "legacy" {
+            land["mode"] = json!("repository");
+            body["v"] = json!(7);
+        }
+        if case == "unrelated" {
+            let mut wrong = body.clone();
+            wrong["land"]["members"][0]["issue"] = json!(99);
+            refused(&r, &wrong, "risk task disagrees");
+        }
+        let next = mark(&r, &body);
+        r.arm("before");
+        let mut push = r.spawn("push", &mut r.landing(&next));
+        r.reached("before", &mut push);
+        let mut withdrawal = None;
+        for n in 0..200 {
+            if n == 89 && case == "unreadable" {
+                hub.admin()
+                    .publish("evt.bridge.turn", "broken".into())
+                    .await
+                    .unwrap()
+                    .await
+                    .unwrap();
+                continue;
+            }
+            let withdraw = n == 89 && case == "withdraw";
+            let issue = if withdraw { 13 } else { 100 + n };
+            let turn = json!({
+                "id":format!("20261228T120000Z-host-a-review-{n}"), "host":"host-a",
+                "seat":{"kind":"worker","repo":case.to_ascii_uppercase(),"issue":issue,"role":"review"},
+                "task":{"repo":case,"issue":issue},"role":"reviewer","phase":"ended",
+                "started_at":"20261228T120000Z","ended_at":"20261228T120001Z","duration_ms":1000,
+                "notes":[{"id":"review"}],"family":"gpt","can_write":false,"outcome":"clean",
+                "summary":if withdraw {"I withdraw approval"} else {"Reviewed"}
+            });
+            let sent = bridge
+                .publish(Draft::new("evt.bridge.turn", turn).v(3))
+                .await
+                .unwrap();
+            if withdraw {
+                withdrawal = Some(sent.place.seq);
+            }
+        }
+        r.open("before", &push);
+        let out = r.wait_output("push wait_with_output", push);
+        if case == "unrelated" {
+            assert!(out.status.success(), "{} {}", text(&out), r.refusals());
+            r.assert_landed(&next);
+        } else {
+            assert!(!out.status.success());
+            r.assert_unmoved(case);
+            let log = r.refusals();
+            let prefix = if case == "legacy" {
+                "hgl-refused "
+            } else {
+                "hgl-refused-v2 "
+            };
+            let line = log
+                .lines()
+                .find_map(|line| line.split_once(prefix))
+                .unwrap_or_else(|| panic!("{log}"))
+                .1;
+            let refusal: Refusal = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(refusal.nonce.as_deref(), body["nonce"].as_str());
+            if case != "legacy" {
+                assert_eq!(
+                    refusal.hub.map(|h| h.found),
+                    withdrawal,
+                    "{}",
+                    refusal.reason
+                );
+            } else {
+                assert_eq!(refusal.hub.unwrap().subject, "evt.bridge.turn");
+            }
+        }
+    }
+}
+
+async fn scoped_documents(
+    hub: &LaidOut,
+    land: &Value,
+    index: usize,
+    checkout: Option<&str>,
+) -> Vec<Value> {
+    let mut bounds = Vec::new();
+    let repo = land["repo"].as_str().unwrap();
+    let full = format!("owner/{repo}");
+    let forge = hub.connect("forge", Arc::new(UtcClock)).await.unwrap();
+    for m in land["members"].as_array().unwrap() {
+        let mut risk: Value = serde_json::from_str(include_str!(
+            "../../../../../contracts/forge/doc.forge.risk.v1.examples/ok/closes-nothing.json"
+        ))
+        .unwrap();
+        risk["repo"] = json!(repo);
+        risk["pr"] = m["pr"].clone();
+        let read = &mut risk["read"];
+        read["head"] = m["head"].clone();
+        read["full_repo"] = json!(full);
+        for key in ["named", "to"] {
+            read["task"][key] = json!({"number":m["issue"],"full_repo":full});
+        }
+        for (i, key) in ["pr", "issue"].into_iter().enumerate() {
+            read["subjects"][i]["number"] = m[key].clone();
+            read["subjects"][i]["full_repo"] = json!(full);
+        }
+        let key = format!("risk.{repo}.{}", m["pr"]);
+        let rev = forge
+            .doc_create(&format!("doc.forge.{key}"), risk)
+            .await
+            .unwrap();
+        let mut b = now(hub, "KV_doc_forge", &format!("$KV.doc_forge.{key}")).await;
+        b.after = rev.0;
+        bounds.push(json!(b));
+    }
+    let mut build: Value = serde_json::from_str::<Value>(include_str!(
+        "../../../../../contracts/builder/evt.builder.built.v2.examples/ok/gate.json"
+    ))
+    .unwrap()["body"]
+        .take();
+    let mut request: Value = serde_json::from_str(include_str!(
+        "../../../../../contracts/builder/req.builder.run.v2.examples/ok/gate.json"
+    ))
+    .unwrap();
+    let mut run: Value = serde_json::from_str(include_str!(
+        "../../../../../contracts/tester/doc.tester.run.v2.examples/ok/gate.json"
+    ))
+    .unwrap();
+    let id = format!("20261220-070100-ab000{index}");
+    let run_id = format!("20261220-070200-cd000{index}");
+    for doc in [&mut build, &mut run] {
+        doc["repo"] = json!(repo);
+        doc["unit"] = json!("repository");
+        doc["head"] = land["tip"].clone();
+        doc["base_sha"] = land["base"].clone();
+        doc["tree"] = land["tree"].clone();
+        doc["host"] = json!("host-a");
+    }
+    if let Some(sha) = checkout {
+        build["checkout_sha"] = json!(sha);
+    }
+    let last = land["members"].as_array().unwrap().last().unwrap();
+    request["env"]["about"] =
+        json!({"repo":repo,"head":land["tip"],"pr":last["pr"],"issue":last["issue"]});
+    request["body"]["issue"] = last["pr"].clone();
+    request["body"]["base"] = land["base"].clone();
+    build["id"] = json!(id);
+    build["compared"] = land["base"].clone();
+    for key in ["repo", "head", "unit", "id"] {
+        request["body"][key] = build[key].clone();
+    }
+    build["asked"] = json!({"request":request});
+    run["id"] = json!(run_id);
+    run["builder"] = json!("host-a");
+    run["build"] = json!(id);
+    run["asked"]["event"]["build"] = json!(id);
+    run["asked"]["event"]["unit"] = json!("repository");
+    for (who, unit, key, doc) in [
+        (builder(), "builder", format!("build.{id}"), build),
+        (
+            "tester.host-a".to_owned(),
+            "tester",
+            format!("run.{run_id}"),
+            run,
+        ),
+    ] {
+        let writer = hub.connect(&who, Arc::new(UtcClock)).await.unwrap();
+        let rev = writer
+            .doc_create(&format!("doc.{unit}.{key}"), doc)
+            .await
+            .unwrap();
+        let mut b = now(
+            hub,
+            &format!("KV_doc_{unit}"),
+            &format!("$KV.doc_{unit}.{key}"),
+        )
+        .await;
+        b.after = rev.0;
+        bounds.push(json!(b));
+    }
+    bounds
+}
+
+#[tokio::test]
+async fn a_scoped_single_can_test_a_merge_after_main_diverges() {
+    let forge = Forge::start().await;
+    let hub = &forge.hub;
+    let settings = "[landing]\noverriders=['operator']\n[github.gate.diverged.units.repository]\nverdicts=['linux-x86_64']\n";
+    write(&forge.path("landing.toml"), settings, 0o600);
+    let mut r = scoped_repo(&forge, "diverged").await;
+    let first = r.mark_after(&r.mark, Some(r.land().await));
+    r.ok(&mut r.landing(&first));
+    r.assert_landed(&first);
+    r.mark = first;
+    // Branch from the old main, before the first landing.
+    write(&r.work().join("file"), "second\n", 0o600);
+    r.ok(r.git("writer").args(["add", "file"]));
+    let tree = r.ok(r.git("writer").arg("write-tree"));
+    let head = r.ok(r
+        .git("writer")
+        .args(["commit-tree", &tree, "-p", &r.base, "-m", "second"]));
+    r.base = r.merge.clone();
+    r.merge = merge(&r, &tree, &r.base, &head, 2);
+    let checkout = r.ok(r.git("lander").args([
+        "commit-tree",
+        &tree,
+        "-p",
+        &r.base,
+        "-p",
+        &head,
+        "-m",
+        "gate checkout",
+    ]));
+    let pr = r.open_pull("owner", LAST, &head, "second").await;
+    assert_eq!(pr["number"], 2);
+    let source = r.probe_for(2, Some("")).source.unwrap();
+    let proof = json!({"repo":"diverged","members":[{"pr":2,"issue":13,"head":head}],
+        "base":r.base,"tip":head,"tree":tree});
+    let mut bounds = scoped_documents(hub, &proof, 4, Some(&checkout)).await;
+    for b in bound(hub).await {
+        if b.stream == "KV_doc_rules" || b.stream == "KV_doc_owner" {
+            bounds.push(json!(b));
+        }
+    }
+    for subject in hgl_ai_forge::receiver::hub::scoped_events() {
+        bounds.push(json!(now(hub, "EVT", subject).await));
+    }
+    let body = json!({"v":6,"receiver":r.receiver,"nonce":hgl_ai_kit::hub::new_id(),
+        "land":{"by":"rules","repo":"diverged","pr":2,"issue":13,"head":head,
+            "base":r.base,"visit":source.visit,"evidence":{"issues":[],"facts":source.facts,
+                "hub":bounds,"settings":hex::encode(<Sha256 as sha2::Digest>::digest(settings.as_bytes()))}}});
+    let next = mark(&r, &body);
+    r.ok(&mut r.landing(&next));
+    r.assert_landed(&next);
 }

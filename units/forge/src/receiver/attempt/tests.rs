@@ -86,7 +86,7 @@ fn the_hook_dispatches_known_versions_and_names_even_a_refused_train() {
         for kind in ["ok", "bad"] {
             for (name, body) in examples(id, kind) {
                 let mut nonce = None;
-                let mark = Mark::read(&format!("lander mark\n\n{body}\n"), |n| {
+                let mark = Mark::read(&format!("lander mark\n\n{body}\n"), |n, _| {
                     nonce = Some(n.to_owned())
                 });
                 assert_eq!(nonce.as_deref(), body["nonce"].as_str(), "{id}/{name}");
@@ -99,7 +99,7 @@ fn the_hook_dispatches_known_versions_and_names_even_a_refused_train() {
 #[test]
 fn a_unit_train_carries_one_bounded_pair_of_places_per_target() {
     use crate::receiver::{Update, train::Landing};
-    let read = |body: &Value| Mark::read(&format!("lander mark\n\n{body}\n"), |_| {});
+    let read = |body: &Value| Mark::read(&format!("lander mark\n\n{body}\n"), |_, _| {});
     let (_, good) = examples("landing-attempt.v4", "ok")
         .into_iter()
         .find(|(name, _)| *name == "units.json")
@@ -164,7 +164,7 @@ fn a_unit_train_carries_one_bounded_pair_of_places_per_target() {
 #[test]
 fn a_train_requires_distinct_members_their_tip_and_receipt_coverage() {
     let (_, good) = examples("landing-attempt.v2", "ok").pop().unwrap();
-    let read = |body: &Value| Mark::read(&format!("lander mark\n\n{body}\n"), |_| {});
+    let read = |body: &Value| Mark::read(&format!("lander mark\n\n{body}\n"), |_, _| {});
     let land = read(&good).unwrap().land.unwrap();
     let inputs = land.inputs();
     assert_eq!(inputs.len(), 2);
@@ -336,7 +336,7 @@ fn unit_train_admission_is_opt_in_and_refuses_a_rules_downgrade() {
         "landing-attempt.v4",
     ] {
         for (name, body) in examples(id, "ok") {
-            let mark = Mark::read(&format!("lander mark\n\n{body}\n"), |_| {}).unwrap();
+            let mark = Mark::read(&format!("lander mark\n\n{body}\n"), |_, _| {}).unwrap();
             let Some(land) = mark.land else {
                 assert_eq!(name, "mark-alone.json");
                 continue;
@@ -354,6 +354,36 @@ fn unit_train_admission_is_opt_in_and_refuses_a_rules_downgrade() {
                 v4 || name == "override.json",
                 "{id}/{name}"
             );
+        }
+    }
+}
+
+#[test]
+fn scoped_marks_need_full_evidence_and_unambiguous_members() {
+    for id in ["landing-attempt.v6", "landing-attempt.v7"] {
+        for kind in ["ok", "bad", "reader-bad"] {
+            for (name, body) in examples(id, kind) {
+                let mut named = None;
+                let mark = Mark::read(&format!("lander mark\n\n{body}"), |nonce, scoped| {
+                    named = Some((nonce.to_owned(), scoped))
+                });
+                assert_eq!(named, body["nonce"].as_str().map(|n| (n.to_owned(), true)));
+                if kind == "ok" && name == "waive-gate.json" {
+                    let Err(err) = mark else {
+                        panic!("unverified waiver accepted");
+                    };
+                    assert_eq!(err.to_string(), "waiver verification is unavailable");
+                    assert!(Refusal::of(&err).hub.is_none());
+                    continue;
+                }
+                let pass = kind == "ok";
+                assert_eq!(mark.is_ok(), pass, "{id}/{name}: {:?}", mark.as_ref().err());
+                if pass {
+                    let mark = mark.unwrap();
+                    assert!(mark.tasks.is_some());
+                    assert!(mark.land.unwrap().evidence().is_some());
+                }
+            }
         }
     }
 }
