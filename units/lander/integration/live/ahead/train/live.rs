@@ -1,5 +1,5 @@
 //! Select trains through the normal service loop and live host settings.
-use super::super::super::queue_renew::held_at;
+use super::super::super::queue_renew::{held_at, owed::tail_barrier};
 use super::*;
 use std::pin::pin;
 
@@ -286,7 +286,9 @@ async fn a_pause_during_isolation_holds_a_new_probe() -> Result<()> {
 }
 
 async fn pause_during_isolation(stale: bool) -> Result<()> {
-    let (run, _) = repository(&["src/a", "src/b"], 2).await?;
+    let (mut run, _) = repository(&["src/a", "src/b"], 2).await?;
+    let arm = tail_barrier(&mut run.fleet);
+    let run = run.restarted().await?;
     enable(&run, 2, 1)?;
     idle(&run).await;
     let original = saved_gate(&run).await?;
@@ -308,9 +310,18 @@ async fn pause_during_isolation(stale: bool) -> Result<()> {
                 let doc = builder.doc_get(&key).await?.unwrap();
                 builder.doc_update(&key, doc.value, doc.revision).await?;
             }
+            batch_rules(&run, json!({"demo":0})).await?;
+            drain.open();
+        } else {
+            let reading = arm();
+            drain.open();
+            let resume = tokio::select! {
+                () = round.as_mut() => panic!("isolation ended before reading the event tail"),
+                resume = reading => resume?,
+            };
+            batch_rules(&run, json!({"demo":0})).await?;
+            resume.notify_one();
         }
-        batch_rules(&run, json!({"demo":0})).await?;
-        drain.open();
         round.await;
     }
     assert_eq!(saved_gate(&run).await?, original);

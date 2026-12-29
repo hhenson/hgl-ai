@@ -204,6 +204,12 @@ impl Lander {
             None => true,
         };
         let restart = !previous_current || !search.current(h).await?;
+        let through = if restart {
+            through
+        } else {
+            self.train_tail(candidates, through).await?.0
+        };
+        // Read the limit after the event tail, just before the journal write.
         // A restart or a new probe gets a fresh gate ID. A final refusal
         // can still retire the failed member while new gates are held.
         if train.live.is_some() && (restart || search.good + 1 != search.bad) {
@@ -218,7 +224,6 @@ impl Lander {
             journal.restart_train(gate).await?;
             return Ok(true);
         }
-        let (through, _) = self.train_tail(candidates, through).await?;
         let decision = if search.good + 1 == search.bad {
             let Candidate { ask, answered, .. } = &candidates[search.good];
             let why = blame(h, gate, &search).await?;
