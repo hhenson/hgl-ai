@@ -155,6 +155,7 @@ struct ActiveTurn {
     seat: String,
     legacy: Option<String>,
     state: String,
+    started: u64,
     reported: Option<ReportedBlock>,
     // The role said that this turn's commit was refused (hgl-ai#4243).
     refused: bool,
@@ -219,7 +220,7 @@ enum NoteState {
 enum Wait {
     Note(String, String),
     Bound(String),
-    Allowance(String),
+    Allowance(String, u64),
     Push {
         turn: String,
         end: String,
@@ -679,19 +680,33 @@ impl Work {
     fn requires_target(&self, kind: &str) -> bool {
         self.had_pr && matches!(kind, "sendback" | "review" | "signoff")
     }
-    fn ready(&mut self, place: u64) {
-        self.unblock(place);
+    fn ready(&mut self, ready: &PendingReady) {
+        self.unblock(ready.place);
         self.fixing = false;
-        for turn in self
-            .turns
-            .values_mut()
-            .filter(|turn| turn.state == "CODING")
+        let mut authors = self.turns.values_mut().filter(|turn| {
+            turn.state == "CODING"
+                && turn.started < ready.place
+                && match &ready.seat {
+                    Some(seat) => seat == &turn.seat,
+                    None => ready
+                        .legacy
+                        .as_ref()
+                        .zip(turn.legacy.as_ref())
+                        .is_none_or(|(a, b)| a == b),
+                }
+        });
+        if let Some(turn) = authors.next()
+            && authors.next().is_none()
         {
             turn.ready = true;
         }
         self.waiting
-            .retain(|key, _| !matches!(key, Wait::Allowance(_)));
+            .retain(|key, _| !matches!(key, Wait::Allowance(_, started) if *started < ready.place));
         self.wait(Wait::Ready, "review", "");
+    }
+    fn clear_allowance(&mut self, seat: &str) {
+        self.waiting
+            .retain(|key, _| !matches!(key, Wait::Allowance(owner, _) if owner == seat));
     }
     fn retire_question_park(&mut self, trigger: u64) {
         self.question_from = self.question_from.max(trigger);
@@ -919,7 +934,7 @@ impl Work {
             "started" => {
                 self.holds.remove(&seat);
                 self.waiting.remove(&Wait::Bound(note_address(&b["seat"])));
-                self.waiting.remove(&Wait::Allowance(seat.clone()));
+                self.clear_allowance(&seat);
                 self.waiting
                     .remove(&Wait::SeatAllowance(note_address(&b["seat"])));
                 if state == "REVIEWING" {
@@ -937,6 +952,7 @@ impl Work {
                         seat,
                         legacy: e.msg.env.seat.clone(),
                         state: state.into(),
+                        started: e.msg.place.seq,
                         reported: None,
                         refused: false,
                         ready: false,
@@ -948,6 +964,7 @@ impl Work {
                 let turn = self.end_turn(&id);
                 let told = turn.as_ref().is_some_and(|turn| turn.refused);
                 let ready = turn.as_ref().is_some_and(|turn| turn.ready);
+                let started = turn.as_ref().map_or(e.msg.place.seq, |turn| turn.started);
                 let reported = turn.and_then(|turn| turn.reported);
                 // A turn that got no further than an earlier owed round end,
                 // or a round end that ran alone, states no `forge_has`.
@@ -1014,7 +1031,7 @@ impl Work {
                 let limited = matches!(text(&b["ending"]["kind"]), "limit" | "allowance-spent");
                 if limited {
                     if !push && current && state == "CODING" && !ready {
-                        self.wait(Wait::Allowance(seat), "allowance", "");
+                        self.wait(Wait::Allowance(seat, started), "allowance", "");
                     }
                 } else if b["outcome"] == "blocked" && !refused {
                     // The end confirms a block already projected during this
@@ -1117,7 +1134,7 @@ impl Work {
                             self.bind(&b["seat"], &binding.row);
                         }
                         self.end_turns_of(&seat);
-                        self.waiting.remove(&Wait::Allowance(seat.clone()));
+                        self.clear_allowance(&seat);
                         self.waiting
                             .entry(Wait::Bound(note_address(&b["seat"])))
                             .or_insert_with(|| {
@@ -1131,7 +1148,7 @@ impl Work {
                     "cleared" => {
                         self.end(&seat);
                         self.waiting.remove(&Wait::Bound(note_address(&b["seat"])));
-                        self.waiting.remove(&Wait::Allowance(seat.clone()));
+                        self.clear_allowance(&seat);
                         self.end_turns_of(&seat);
                     }
                     "limited" if matches!(first_note(b, self.fixing).1, "assign" | "sendback") => {
@@ -1158,7 +1175,7 @@ impl Work {
                 }
             }
             "evt.roles.ready" if self.matches_head(t, table, e.head()) => {
-                self.ready(e.msg.place.seq)
+                self.ready(&PendingReady::from_event(t.clone(), e))
             }
             "evt.roles.blocked" if b["commit_refused"].is_object() => {
                 let refused = &b["commit_refused"];
@@ -1528,7 +1545,7 @@ impl Work {
             && let Some(ready) = &e.confirmed_ready
             && &ready.task == t
         {
-            self.ready(ready.place);
+            self.ready(ready);
         }
         // Occupancy follows NOTE places even if the PR is closed. A
         // completion settles the original work, even after a push or rebind.

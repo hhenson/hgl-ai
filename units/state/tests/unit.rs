@@ -7863,19 +7863,7 @@ async fn a_limited_reviewer_leaves_the_clean_tasks_landing_wait_in_force() {
     apply(&p, &c, limited.clone(), 8).await;
     assert_waits(&get(&c, key).await, "queue", "");
 
-    let [_, mut start, mut end] = worker_turn("assign", "coordinator").map(in_v3);
-    for turn in [&mut start, &mut end] {
-        turn["env"]["about"] = json!({"repo":"demo","issue":17,"pr":18,"head":head});
-        for field in ["seat", "task", "target"] {
-            turn["body"][field]["issue"] = json!(17);
-        }
-        turn["body"]["start_head"] = json!(head);
-    }
-    end["body"]["trigger"][0]["issue"] = json!(17);
-    end["body"]["end_head"] = json!(head);
-    end["body"]["phase"] = json!("failed");
-    end["body"]["outcome"] = json!("failed");
-    end["body"]["ending"] = json!({"kind":"allowance-spent","why":"account spent"});
+    let [start, end] = author_allowance_turn(&head);
     apply(&p, &c, start, 9).await;
     assert_eq!(get(&c, key).await["state"]["name"], "CODING");
     apply(&p, &c, ready(18, &head), 10).await;
@@ -7914,6 +7902,57 @@ async fn a_limited_reviewer_leaves_the_clean_tasks_landing_wait_in_force() {
     assert_waits(&before, "owner", "dependency");
     apply(&Projector::default(), &c, limited, 17).await;
     assert_eq!(get(&c, key).await["state"], before["state"]);
+}
+
+fn author_allowance_turn(head: &str) -> [Value; 2] {
+    let [_, mut start, mut end] = worker_turn("assign", "coordinator").map(in_v3);
+    for turn in [&mut start, &mut end] {
+        turn["env"]["about"] = json!({"repo":"demo","issue":17,"pr":18,"head":head});
+        for field in ["seat", "task", "target"] {
+            turn["body"][field]["issue"] = json!(17);
+        }
+        turn["body"]["start_head"] = json!(head);
+    }
+    end["body"]["trigger"][0]["issue"] = json!(17);
+    end["body"]["end_head"] = json!(head);
+    end["body"]["phase"] = json!("failed");
+    end["body"]["outcome"] = json!("failed");
+    end["body"]["ending"] = json!({"kind":"allowance-spent","why":"account spent"});
+    [start, end]
+}
+
+#[tokio::test]
+async fn a_deferred_ready_does_not_discharge_a_later_author_turn() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let key = "task.demo.17";
+    let (old, head) = ("a".repeat(40), "b".repeat(40));
+    let mut open = forge_pr_at("opened-with-files", &old);
+    open["env"]["about"]["issue"] = json!(17);
+    apply(&p, &c, open, 1).await;
+    let [first, mut first_end] = author_allowance_turn(&old);
+    first_end["body"]["ending"]["kind"] = json!("crashed");
+    apply(&p, &c, first, 2).await;
+    apply(&p, &c, ready(18, &head), 3).await;
+    assert_eq!(get(&c, key).await["pr"]["head"], old);
+    apply(&p, &c, first_end, 4).await;
+
+    let [mut later, mut later_end] = author_allowance_turn(&head);
+    let id = later["body"]["id"]
+        .as_str()
+        .unwrap()
+        .replace("-1-1", "-1-2");
+    later["body"]["id"] = json!(id);
+    later_end["body"]["id"] = json!(id);
+    later["env"]["about"]["head"] = json!(old);
+    apply(&p, &c, later, 5).await;
+    assert_eq!(get(&c, key).await["state"]["name"], "CODING");
+    let mut push = forge_pr_at("synchronized-with-files", &head);
+    push["env"]["about"]["issue"] = json!(17);
+    apply(&p, &c, push, 6).await;
+    assert_eq!(get(&c, key).await["pr"]["head"], head);
+    apply(&Projector::default(), &c, later_end, 7).await;
+    assert_waits(&get(&c, key).await, "allowance", "");
 }
 
 #[tokio::test]
