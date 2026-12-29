@@ -42,7 +42,7 @@ pub(crate) mod fixtures {
 
     #[test]
     fn mac_worker_commands_follow_the_selected_live_image() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = OwnedDir::new("worker-client")?;
         let pair = dir.path();
         let image = |file: &str, version: &str| -> Result<()> {
             let path = pair.join(file);

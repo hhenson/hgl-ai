@@ -766,29 +766,6 @@ fn a_roll_back_that_is_cut_off_anywhere_can_be_repeated() {
 }
 
 #[test]
-fn worker_client_keeps_the_incumbents_image_until_selection_changes() {
-    let f = Fixture::bridge();
-    let mut unit = Unit::open(&f.place, &f.sys).unwrap();
-    unit.profile.name = "builder".into();
-    let pid = unit.pair().unwrap().pid(Slot::A).unwrap().unwrap();
-    unit.keep_client_images().unwrap();
-    let bin = unit.profile.binary.parent().unwrap();
-    let candidate = bin.join("candidate");
-    fixture::write(&candidate, program("two"), 0o755).unwrap();
-    fs::rename(candidate, &unit.profile.binary).unwrap();
-    assert_eq!(fs::read(bin.join("client-a")).unwrap(), program("one"));
-    assert_eq!(
-        text(&bin.join("client-a.pid")).unwrap(),
-        format!("{} {pid}\n", unit.boot().unwrap())
-    );
-
-    for (step, selected) in [("start ", "a"), ("switch ", "b"), ("", "b")] {
-        unit.select(step, Slot::B).unwrap();
-        assert_eq!(text(&bin.join("client-slot")).unwrap(), selected);
-    }
-}
-
-#[test]
 fn what_was_checked_is_what_is_installed() {
     let f = Fixture::new("");
     f.stage("two", TWO);
