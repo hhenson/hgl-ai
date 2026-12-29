@@ -192,7 +192,7 @@ of another way, line 8 names none. `drop` stands for
 | A merge by hand or by another lander cannot be recorded, and those after it wait | the health check `landing`, with the command | [`skip-merge`](#a-merge-event-that-holds-up-the-others) |
 | A message cannot be taken | the kit's health check `messages` | `skip`, then `unskip` |
 | A lease of a lander that stopped | none | it ends by itself. One that the running lander could not let go of is taken again at its next use |
-| [A red train](#a-red-train) sent the change back, and it is asked for again at the same head | `evt.lander.refused`, with the step | a new Ready or push, the operator's `land` step, or `merge` |
+| [A red train](#a-red-train) sent the change back, and it is asked for again at the same head | `evt.lander.refused`, with the step | a new Ready or push, or `merge` |
 | A request of a shared train is itself at fault, or its evidence disagrees | line 5 of each member, and the health check `landing` | once its cause is gone, `drop` of a member: the rest gets a new gate |
 | [A red train](#a-red-train) needs more than `figures.red_builds` | line 5 of each member, and the health check `landing` | `drop` of the member at fault, or a higher figure |
 | The builder did not take a gate request | the health check `landing` | it is sent again by itself, or `merge` |
@@ -856,9 +856,10 @@ the same `main`, passed. For the first member that is its own build.
   is stated, with the place in EVT, also where that ask is dropped before. A later one is
   never replaced by an earlier one. A new ask at that head is refused again with the same
   words, on any `main`, without a build. A Ready at that head after that place, of the author
-  or of a topic of the same task, allows one more try, and so does the operator's
-  `hgl-ai coordinator override step REPO#N land`. The same event once more in EVT is no new
-  one. A new push needs neither. `override merge` lands it past the gate.
+  or of a topic of the same task, allows one more try. So does the operator's
+  `hgl-ai coordinator override step REPO#N land`, but the coordinator still refuses that
+  after a failed gate (#6651). The same event once more in EVT is no new one. A new push
+  needs neither. `override merge` lands it past the gate.
 - **Not run is no failure.** That pair alone is asked for again after
   `figures.retry_seconds`, at the same tip, and nobody goes back. Tests that a role asked for
   itself on the same build do not count. If the builder's record names a build as the gate's
