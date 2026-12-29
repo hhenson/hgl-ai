@@ -1490,13 +1490,18 @@ was not saved, finds another opening, or its own id on record (hgl-ai#6654).
 The end is the event that the decision names in `trigger`, the landing or the forge's closure.
 The decision itself can come after the task was opened again. The builder reads that event at
 its place in EVT, so it consumes `evt.forge.issue` and `evt.forge.pr`, and does nothing when
-one comes. The decision does not say of which EVT the place is. A landing is the right one if
-its PR and head are the decision's. A closure counts only if the task's record has an end of
-the same EVT whose decision has a lower place (`ended_told`): the coordinator tells of each end
-before the task can have another, so this one is of that EVT too. The order of delivery shows
-nothing, as a decision that was set aside comes later. So the first closure of a task without a
-landing is the operator's to clear, and does not stop its builds, until the decision names the
-EVT (hgl-ai#6678).
+one comes. When the decision names `trigger_evt_created`, that instant must match the creation
+time of today's EVT. This proves which EVT holds even a first closure. A landing must still
+match the decision's PR and head. Without the stamp a closure needs a previous end of the same
+task in this EVT whose decision has a lower place (`ended_told`). The coordinator tells of each
+end before the task can have another. Delivery order alone proves nothing. An unproven end
+leaves the checkout to the operator and the builds running.
+
+When resuming cleanup, each builder also looks for missed decisions from the oldest outstanding
+opening on its host. One scan covers all tasks, up to the tail seen at the start of the look.
+After 512 steps the owner yields and schedules another look. A restart can repeat the scan.
+Only an applied decision with a verified trigger goes through the usual cleanup and artifact
+waits. Neither a closed task in State nor a checkout in tree's list proves an end.
 
 The task's record keeps the event's place, its time and the time at which EVT was made
 (`ended_seq`, `ended_at`, `ended_evt`). They bound each retry, that after an override too:

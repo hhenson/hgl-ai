@@ -132,6 +132,18 @@ impl Ended {
         self.worker.resume_landings(self.h.as_ref()).await.unwrap();
     }
 
+    async fn restart(&self) {
+        let lane = Lane::new(self.worker.lane.cfg.clone()).await.unwrap();
+        let worker = Worker::new(lane);
+        worker.resume_landings(self.h.as_ref()).await.unwrap();
+    }
+
+    /// Save a decision in EVT without delivering it to this build home.
+    async fn tell(&self, m: &Message) -> Message {
+        let at = self.memory.inject(EVENT, m.encode());
+        self.h.read_at(&at).await.unwrap().unwrap()
+    }
+
     async fn row(&self) -> Value {
         self.h.doc_get(ROW).await.unwrap().unwrap().value
     }
@@ -151,6 +163,208 @@ impl Ended {
 
 fn stands(opening: &str, removals: usize) -> (Option<String>, usize) {
     (Some(opening.into()), removals)
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_closure_names_its_evt_as_an_instant() {
+    let site = Ended::new().await;
+    site.build(FIRST, "pass", None, Some("first")).await;
+    let mut end = site.end("closed", 50).await;
+    let evt = site.made().await.created;
+    end.body["trigger_evt_created"] = evt
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+        .into();
+    site.handle(&end).await;
+    let row = site.row().await;
+    assert_eq!(row["ended_evt"], json!(evt));
+    assert_eq!(row["ended_seq"], 50);
+    assert_eq!(row["done"], true);
+    site.open("second");
+    site.build(SECOND, "running", Some(52), Some("second"))
+        .await;
+    site.handle(&end).await;
+    assert_eq!(site.row().await, row);
+    assert_eq!(site.place(), stands("second", 1));
+    site.only_first_is_gone().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stamp_cannot_replace_the_trigger_or_fall_back_to_a_previous_end() {
+    for action in ["closed", "landed"] {
+        for bad in ["zero", "wrong", "invalid", "nanosecond"] {
+            let site = Ended::again().await;
+            site.build(FIRST, "running", None, Some("first")).await;
+            let mut end = site.end(action, 50).await;
+            let evt = site.made().await.created;
+            end.body["trigger_evt_created"] = json!(evt);
+            match bad {
+                "zero" => end.body["trigger"] = 0.into(),
+                "wrong" if action == "closed" => end.body["trigger"] = 1.into(),
+                "wrong" => end.env.about.as_mut().unwrap().head = Some("b".repeat(40)),
+                "invalid" => end.body["trigger_evt_created"] = Value::Null,
+                _ => {
+                    end.body["trigger_evt_created"] = json!(evt + chrono::Duration::nanoseconds(1))
+                }
+            }
+            if action == "landed" {
+                site.land(12, 50, json!([])).await;
+            }
+            site.handle(&end).await;
+            assert!(site.row().await["left"].is_string());
+            assert_eq!(site.place(), stands("first", 0));
+            assert_eq!(site.saved(FIRST).await["status"], "running");
+        }
+    }
+}
+
+/// A:50 is told in B, where the issue was closed with a PR open at the same
+/// place. Even a lower ended_told in B cannot validate A's explicit stamp.
+#[tokio::test(start_paused = true)]
+async fn a_replayed_closure_cannot_end_the_reopening_in_another_evt() {
+    for new_bucket in [false, true] {
+        for late in [false, true] {
+            let site = Ended::new().await;
+            let mut old = site.end("closed", 50).await;
+            old.body["trigger_evt_created"] = json!(site.made().await.created);
+            site.memory.remake_stream("EVT");
+            if new_bucket {
+                site.memory.remake_stream("KV_doc_builder");
+            }
+            ended_once((&site.memory, site.h.as_ref()), ("demo", 12)).await;
+            site.build(FIRST, "pass", None, Some("first")).await;
+            let mut correction = site.end("landed", 10).await;
+            correction.body["trigger_evt_created"] = json!(site.made().await.created);
+            site.event(40, "evt.demo.other", Value::Null, json!({}))
+                .await;
+            site.open("second");
+            site.build(SECOND, "running", Some(40), Some("second"))
+                .await;
+            site.end("closed", 50).await;
+            if late {
+                site.event(59, "evt.demo.other", Value::Null, json!({}))
+                    .await;
+            }
+            let replay = site.tell(&old).await;
+            assert_eq!(replay.place.seq, if late { 60 } else { 51 });
+            if !late {
+                site.handle(&replay).await;
+                assert_eq!(site.saved(SECOND).await["status"], "running");
+                site.event(60, "evt.demo.other", Value::Null, json!({}))
+                    .await;
+            }
+            let correction = site.tell(&correction).await;
+            assert_eq!(correction.place.seq, 61);
+            site.handle(&correction).await;
+            site.land(12, 10, json!([])).await;
+            if late {
+                site.handle(&replay).await;
+            }
+            site.restart().await;
+            assert_eq!(site.row().await["ended_seq"], 10);
+            assert_eq!(site.place(), stands("second", 0));
+            site.only_first_is_gone().await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_home_that_missed_the_end_removes_only_the_recorded_opening_once() {
+    for reopen in [false, true] {
+        let site = Ended::new().await;
+        site.build(FIRST, "pass", None, Some("first")).await;
+        let mut end = site.end("closed", 50).await;
+        end.body["trigger_evt_created"] = json!(site.made().await.created);
+        site.tell(&end).await;
+        assert!(site.h.doc_get(ROW).await.unwrap().is_none());
+        if reopen {
+            let script = Arc::downgrade(&site.script);
+            *site.script.remove.lock().unwrap() = Some(Box::new(move || {
+                let script = script.upgrade().unwrap();
+                let mut tree = script.tree.lock().unwrap();
+                tree.place.as_mut().unwrap().opening = Some("second".into());
+            }));
+        }
+        site.restart().await;
+        let row = site.row().await;
+        assert_eq!(row["ended_seq"], 50);
+        assert_eq!(row["ended_by"], end.env.id);
+        assert_eq!(row["done"], true);
+        if !reopen {
+            assert_eq!(site.place(), (None, 1));
+            site.open("second");
+        }
+        site.build(SECOND, "running", Some(52), Some("second"))
+            .await;
+        site.restart().await;
+        assert_eq!(site.row().await, row);
+        assert_eq!(site.place(), stands("second", usize::from(!reopen)));
+        site.only_first_is_gone().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn discovery_scans_once_for_all_tasks_and_skips_gaps() {
+    let site = Ended::new().await;
+    site.build(FIRST, "pass", None, Some("first")).await;
+    site.build(SECOND, "running", None, Some("other")).await;
+    site.change(SECOND, |r| r["issue"] = 13.into()).await;
+    let mut end = site.end("closed", 5).await;
+    end.body["trigger_evt_created"] = json!(site.made().await.created);
+    site.tell(&end).await;
+    for seq in [2, 3] {
+        site.memory.remove(&hgl_ai_kit::Place::new("EVT", seq));
+    }
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let seen = reads.clone();
+    let hub = Faulty::picked(&site.h, move |call, _, value| {
+        if call == "next" {
+            seen.lock().unwrap().push(value.as_u64().unwrap());
+        }
+        Fault::No
+    });
+    for _ in 0..2 {
+        site.worker.resume_landings(hub.as_ref()).await.unwrap();
+    }
+    assert_eq!(*reads.lock().unwrap(), [0, 1, 3, 4, 5]);
+    assert_eq!(site.place(), (None, 1));
+    site.only_first_is_gone().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn discovery_continues_past_a_batch_and_waits_for_the_landing() {
+    let site = Ended::new().await;
+    site.build(FIRST, "pass", None, Some("first")).await;
+    let mut end = site.end("landed", 512).await;
+    end.body["trigger_evt_created"] = json!(site.made().await.created);
+    site.tell(&end).await;
+    site.look().await;
+    assert!(site.h.doc_get(ROW).await.unwrap().is_none());
+    site.look().await;
+    assert_eq!(site.row().await["ended_seq"], 512);
+    assert_eq!(site.place(), stands("first", 0));
+    site.artifact(12).await;
+    site.land(12, 512, json!([THIRD])).await;
+    site.restart().await;
+    assert_eq!(site.place(), stands("first", 0));
+    site.change(THIRD, |r| r["status"] = "pass".into()).await;
+    site.restart().await;
+    assert_eq!(site.place(), (None, 1));
+    assert_eq!(site.row().await["done"], true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_forge_closure_alone_or_a_decision_without_a_trigger_proves_nothing() {
+    let site = Ended::new().await;
+    site.build(FIRST, "running", None, Some("first")).await;
+    let mut end = site.end("closed", 50).await;
+    site.restart().await;
+    end.body["trigger"] = 0.into();
+    end.body["trigger_evt_created"] = json!(site.made().await.created);
+    site.tell(&end).await;
+    site.restart().await;
+    assert_eq!(site.place(), stands("first", 0));
+    assert_eq!(site.saved(FIRST).await["status"], "running");
+    assert!(site.h.doc_get(ROW).await.unwrap().is_none());
 }
 
 /// Case 1: the row is written and the answer lost, so the event comes again. Case 2: the row

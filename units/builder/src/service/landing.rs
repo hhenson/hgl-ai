@@ -140,14 +140,20 @@ impl Ending {
         Some(evt < self.evt || evt == self.evt && earlier)
     }
 
-    /// Whether the opening of a place that a build has on record was there before this end:
-    /// EVT was not so far yet, or was another one, once tree had named the opening.
+    /// Whether the opening on record was there before this end.
     fn follows(&self, opening: &Value) -> bool {
-        let evt = serde_json::from_value::<hgl_ai_kit::Time>(opening["evt"].clone());
-        let seen = opening["seen"].as_u64();
-        evt.is_ok_and(|evt| {
-            evt < self.evt || evt == self.evt && seen.is_some_and(|seen| seen < self.seq)
-        })
+        opening_seen(opening, self.evt).is_some_and(|seen| seen < self.seq)
+    }
+}
+
+/// How far this EVT had come once tree had named the opening. An opening from
+/// an earlier EVT predates every event in this one.
+fn opening_seen(opening: &Value, evt: hgl_ai_kit::Time) -> Option<u64> {
+    let made: hgl_ai_kit::Time = serde_json::from_value(opening["evt"].clone()).ok()?;
+    match made.cmp(&evt) {
+        std::cmp::Ordering::Less => Some(0),
+        std::cmp::Ordering::Equal => opening["seen"].as_u64(),
+        std::cmp::Ordering::Greater => None,
     }
 }
 
@@ -179,7 +185,7 @@ fn is_end(event: &Message, m: &Message, (repo, issue): (&str, u64), pulls: &BTre
     }
 }
 
-/// Whether the closure `end` is the one that its decision means, which names it by its place
+/// Whether the closure `end` is the one that a legacy decision names by its place
 /// alone. A decision that was saved before EVT was made again can come after, when another
 /// closure of the task has the place, which ended nothing while a PR was open. Only an end of
 /// the same EVT that was told before, at a lower place than `told`, shows that this is none: the
@@ -220,6 +226,14 @@ fn has_artifacts(body: &Value) -> bool {
     })
 }
 
+/// Only an applied end decision can authorize cleanup, on replay as on delivery.
+pub(super) fn is_end_decision(m: &Message) -> bool {
+    m.env.kind == EVT
+        && m.env.v == 2
+        && m.body["state"] == "applied"
+        && matches!(m.body["action"].as_str(), Some("landed" | "closed"))
+}
+
 /// What the decision `m` says of the end of its task: the event that it names, read at its
 /// place, with the number under which this builder keeps the artifacts of a landing, or why
 /// nothing proves when the task ended.
@@ -233,6 +247,11 @@ async fn ending(
         return Ok(Err("the decision names no event that ended the task"));
     };
     let evt = evt_made(h).await?;
+    if let Some(stamp) = m.body.get("trigger_evt_created")
+        && serde_json::from_value::<hgl_ai_kit::Time>(stamp.clone()).ok() != Some(evt)
+    {
+        return Ok(Err("the decision names a different or invalid EVT"));
+    }
     let told = m.accepted_at();
     if seq >= m.place.seq || told.is_some_and(|told| told < evt) {
         return Ok(Err("the event that ended the task is of an earlier EVT"));
@@ -1381,6 +1400,7 @@ impl Worker {
         let closed = m.body["action"] == "closed";
         let mut end = ending(h, m, (repo, issue), &pulls).await?;
         if closed
+            && m.body.get("trigger_evt_created").is_none()
             && let Ok((told, _)) = end
             && !is_of_today(row.as_ref(), &told, m.place.seq)
         {
@@ -1445,12 +1465,87 @@ impl Worker {
         }
     }
 
+    /// A build home can have an opening but no delivery of its end. Search from the
+    /// oldest such opening to a fixed tail, once for all tasks. Limit each look so
+    /// long histories yield to the owner's other work. Restarts can repeat the scan.
+    async fn discover_ends(&self, h: &dyn Hub) -> Result<()> {
+        use hgl_ai_kit::{EventStep, Place};
+
+        let mut cursor = self.end_scan.lock().await;
+        let evt = h.stream_state(EVT).await?;
+        let history = self.history(h).await?;
+        let host = self.lane.cfg.host.as_str();
+        let mut tasks = BTreeMap::new();
+        for doc in history.values() {
+            let r = &doc.value;
+            let opening = &r["openings"][host];
+            if !opening["id"].is_string() || (r["gone"] == true && r["host"] == host) {
+                continue;
+            }
+            let (Some(repo), Some(issue)) = (r["repo"].as_str(), task_issue(r)) else {
+                continue;
+            };
+            let Some(seen) = opening_seen(opening, evt.created) else {
+                continue;
+            };
+            let first = tasks.entry((repo, issue)).or_insert(seen);
+            *first = (*first).min(seen);
+        }
+        let Some(mut after) = tasks.values().copied().min() else {
+            *cursor = None;
+            return Ok(());
+        };
+        if let Some((made, seq)) = *cursor
+            && made == evt.created
+        {
+            after = after.max(seq);
+        }
+        let tail = Place::new(&evt.stream, evt.last);
+        let filters = [EVT.to_owned()];
+        for _ in 0..512 {
+            if after >= tail.seq {
+                break;
+            }
+            let at = Place::new(&evt.stream, after);
+            let step = h.event_next(&filters, &at, &tail).await?;
+            let Some(place) = step.place() else {
+                break;
+            };
+            after = place.seq;
+            let EventStep::Event(m) = step else {
+                continue;
+            };
+            if !is_end_decision(&m) {
+                continue;
+            }
+            let Some(task) = &m.env.about else {
+                continue;
+            };
+            let (Some(repo), Some(issue)) = (task.repo.as_deref(), task.issue) else {
+                continue;
+            };
+            let Some(&seen) = tasks.get(&(repo, issue)) else {
+                continue;
+            };
+            if m.body["trigger"].as_u64().is_none_or(|seq| seq <= seen) {
+                continue;
+            }
+            let part = self.end_part(h, &m, repo, issue).await?;
+            self.record_landing(h, repo, issue, part).await?;
+        }
+        *cursor = Some((evt.created, after));
+        if after < tail.seq {
+            self.retry_landing.notify_one();
+        }
+        Ok(())
+    }
+
     pub(super) async fn resume_landings(&self, h: &dyn Hub) -> Result<()> {
         for name in h.doc_keys(&prefix(h)).await? {
             let _lock = self.cleanup.lock().await;
             self.attempt_remove(h, &name).await;
         }
-        Ok(())
+        self.discover_ends(h).await
     }
     pub(super) async fn artifact_ended(&self, h: &dyn Hub, id: &str) -> Result<()> {
         let build = get(h, id).await?;
