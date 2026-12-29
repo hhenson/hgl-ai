@@ -125,6 +125,7 @@ pub(crate) fn summary(id: &str, host: &str, status: BuildStatus, ended: DateTime
         ended_at: Some(utc_stamp(ended)),
         wall_ms: 1_200_000,
         log_dir: format!("logs/{id}"),
+        resources: Vec::new(),
         steps: Vec::new(),
         total_steps: Some(2),
         errors: Vec::new(),

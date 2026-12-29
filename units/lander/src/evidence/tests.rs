@@ -119,6 +119,27 @@ fn hgl_ai_2513_and_hgraph_2215_before_and_across_a_main_move() {
 }
 
 #[test]
+fn a_receiver_move_excludes_its_whole_second_and_keeps_other_bounds() {
+    use hgl_ai_kit::Time;
+
+    let moved = Time::from_timestamp(5, 0).unwrap();
+    let mut same = review(3, false, MAIN);
+    same.place = same
+        .place
+        .with_accepted_at(Time::from_timestamp(5, 999_999_999).unwrap());
+    let mut later = review(4, false, MAIN);
+    later.place = later
+        .place
+        .with_accepted_at(Time::from_timestamp(6, 0).unwrap());
+    let events = [&same, &later];
+    let cutoff = |push, bound| VisitCutoff::for_visit(push, 5, false, bound, &events).after();
+    assert_eq!(cutoff(0, Some((moved, 0))), 3);
+    assert_eq!(cutoff(4, Some((moved, 0))), 4);
+    assert_eq!(cutoff(0, Some((moved, 4))), 4);
+    assert_eq!(cutoff(0, None), 5);
+}
+
+#[test]
 fn status_identifies_the_clean_review_before_the_visit_cutoff() {
     let doc = policy(
         23025,
@@ -982,6 +1003,38 @@ fn only_a_receipt_that_the_rule_lets_count_answers_a_finding() {
         seats.push(seat);
         let at = facts.unanswered_finding(Ok(&doc), Some(&judged));
         assert_eq!(at.map(|o| o.at), Some(41), "{text}");
+    }
+}
+
+#[test]
+fn a_finding_on_the_current_head_needs_an_exact_answer() {
+    let mut finding = sol_or_astra(41, false, "test-first");
+    finding.body["verdict"] = json!("findings");
+    finding.body["findings"] = json!([{"rule":"PC-10"}]);
+    let mut facts = check(
+        &[writer(), finding, sol_or_astra(53, false, "test-first")],
+        false,
+    );
+    let doc = policy(
+        1,
+        r#"
+        [[rule]]
+        id = "r"
+        [[rule.path]]
+        id = "p"
+        [[rule.path.stage]]
+        id = "s"
+        proof = ["bridge"]
+        main = "current"
+        carry = ["merge", "delta"]
+    "#,
+    );
+    for carry in [Carry::Merge, Carry::Delta, Carry::Exact] {
+        facts.receipts[1].carry = carry;
+        let judged = judge(Ok(&doc), &facts.change, &facts.receipts);
+        assert!(judged.holds(), "{judged}");
+        let open = facts.unanswered_finding(Ok(&doc), Some(&judged));
+        assert_eq!(open.map(|o| o.at), (carry != Carry::Exact).then_some(41));
     }
 }
 

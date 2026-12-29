@@ -1,6 +1,19 @@
 use super::*;
 use hgl_ai_kit::hub::memory::MemoryHub;
 
+#[test]
+fn a_refused_push_has_its_own_retry_delay() {
+    let mut lane = Lane::new("demo".into());
+    let mut figures = Figures::default();
+    assert_eq!(lane.retry_delay(&figures), 30);
+    lane.refused_push = true;
+    assert_eq!(lane.retry_delay(&figures), 3);
+    figures.refusal_retry_seconds = 7;
+    assert_eq!(lane.retry_delay(&figures), 7);
+    lane.refused_push = false;
+    assert_eq!(lane.retry_delay(&figures), 30);
+}
+
 #[tokio::test]
 async fn evidence_is_ok_only_where_it_is_known_to_reach_the_newest_place() -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
@@ -205,4 +218,56 @@ fn receiver_identity_error_in_renewal_diagnostic_honors_receiver_error_chars() {
         )),
         "{wide}"
     );
+}
+
+#[test]
+fn only_the_first_request_after_a_landing_measures_the_delay() {
+    let start = Time::UNIX_EPOCH;
+    let mut delay = GateDelay::default();
+    delay.requested("a", start);
+    assert_eq!(delay.last_ms, None);
+    delay.observed("a", start);
+    delay.observed("a", start + seconds(5));
+    assert_eq!(
+        delay.line("demo", start + seconds(6)),
+        "demo: no sample, waiting 6000 ms"
+    );
+    delay.requested("a", start + seconds(9));
+    delay.requested("a", start + seconds(7));
+    delay.requested("a", start + seconds(15));
+    delay.observed("a", start + seconds(16));
+    assert_eq!(delay.line("demo", start + seconds(20)), "demo: 7000 ms");
+    delay.observed("b", start + seconds(18));
+    delay.requested("a", start + seconds(17));
+    assert_eq!(
+        delay.line("demo", start + seconds(20)),
+        "demo: 7000 ms, waiting 2000 ms"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_send_keeps_the_wait_and_a_sent_request_without_a_reply_ends_it() -> Result<()> {
+    let (hub, clock) = MemoryHub::scripted();
+    hub.only("req.builder.run", &["lander"]);
+    let own = hub.connect("lander");
+    let delays = GateDelays::default();
+    let start = own.clock().now();
+    delays
+        .lock()
+        .unwrap()
+        .entry("demo".into())
+        .or_default()
+        .observed("a", start);
+    let request = || Draft::new("req.builder.run", json!({"repo":"demo"})).id("gate");
+    hub.answered_by(&["other".to_owned()]);
+    clock.advance(seconds(2));
+    let failed = request_gate(&own, &delays, request(), own.clock().now()).await;
+    assert!(matches!(failed, Err(HubError::NoRoute(_))));
+    assert!(delays.lock().unwrap()["demo"].waiting);
+    hub.answered_by(&["builder".to_owned()]);
+    clock.advance(seconds(3));
+    let sent = request_gate(&own, &delays, request(), own.clock().now()).await?;
+    assert!(matches!(sent, Answer::NoAnswer { .. }));
+    assert_eq!(delays.lock().unwrap()["demo"].last_ms, Some(5000));
+    Ok(())
 }

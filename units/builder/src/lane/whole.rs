@@ -113,15 +113,15 @@ fn plan(
 }
 
 fn tests_of(text: &str) -> Result<Recipe> {
-    Recipe::parse(text).map_err(|e| match e.told() {
+    Recipe::test_plan(text).map_err(|e| match e.told() {
         RecipeError::Parse(place) => anyhow::anyhow!("tests.toml: {place}"),
         e => anyhow::anyhow!("tests.toml: {e}"),
     })
 }
 
 impl Lane {
-    /// The plan of the prepared checkout by the `landed` recipe. `main` is the fetched
-    /// one. A gate has a prepared base, and Ready starts from where its branch left main.
+    /// Use the landed build recipe and the verified checkout's tests.
+    /// Only a head-only Ready compares from where the branch left main.
     pub(super) fn plan_whole(
         &self,
         ws: &Workspace,
@@ -141,8 +141,6 @@ impl Lane {
                     .is_none_or(|u| Some(u) == landed.unit.as_ref()),
             "tests.toml names another unit or repository"
         );
-        // The candidate's own recipe.toml counts once it has landed. No later gate
-        // could pass with a name in both.
         for recipe in [landed, candidate] {
             distinct(recipe, &tests)?;
         }

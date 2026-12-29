@@ -13,6 +13,7 @@ mod memory;
 pub(crate) mod mounts;
 pub use local::ccache::CxxStore;
 pub mod record;
+pub(crate) mod resource;
 pub use crate::cap::remote_helper;
 pub(crate) mod remote_owner;
 pub mod route;
@@ -451,6 +452,14 @@ pub struct HgraphInventory {
     pub can_provision: bool,
 }
 
+/// One observation for the producer's environment, cache key and read grants.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ResourceSdks {
+    pub prefixes: std::collections::BTreeMap<String, String>,
+    pub commits: Option<std::collections::BTreeMap<String, String>>,
+    pub readable: Vec<PathBuf>,
+}
+
 /// Health of an executor's host, for its builder record.
 #[derive(Debug, Clone, Default)]
 pub struct Probe {
@@ -730,6 +739,20 @@ impl ArtifactTarget<'_> {
 }
 
 const INDEX_TREE: &[&str] = &["--no-replace-objects", "write-tree"];
+
+fn conflict_args<'a>(base: &'a str, head: &'a str) -> [&'a str; 8] {
+    [
+        "--no-replace-objects",
+        "merge-tree",
+        "--write-tree",
+        "--no-messages",
+        "--name-only",
+        "-z",
+        base,
+        head,
+    ]
+}
+
 fn with_merge_tree_args<T>(
     start: &str,
     head: &str,
@@ -775,6 +798,9 @@ pub trait Executor: Send + Sync {
     /// Every SDK configured on the executor's host, by name: steps see them all
     /// (`HGL_SDK_<NAME>`); `needs` only requires one.
     fn sdk_names(&self) -> Vec<String>;
+    fn resource_sdks(&self) -> std::io::Result<ResourceSdks> {
+        Err(std::io::Error::other("no local SDK grants"))
+    }
     fn hgraph_sdks(&self) -> Option<HgraphInventory> {
         None
     }
@@ -823,6 +849,16 @@ pub trait Executor: Send + Sync {
         attributes: Option<&str>,
     ) -> Result<Out, HostError> {
         with_merge_tree_args(start, head, attributes, |args| self.git(src, args))
+    }
+    /// Diagnose a refused merge without parsing Git's human-readable messages.
+    fn conflict_paths(
+        &self,
+        src: &str,
+        _repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Out, HostError> {
+        self.git(src, &conflict_args(base, head))
     }
     /// Update origin/main in a checkout registered by tree.
     fn fetch_main(&self, src: &str, _repo: &str, cancel: &Cancel) -> Result<(), HostError> {

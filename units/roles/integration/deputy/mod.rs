@@ -21,7 +21,7 @@ const REPLY: &str =
 
 /// The contract's request, in a thread about demo#12: a message may link that unread.
 fn request() -> Value {
-    let mut req = contract("roles/cmd.roles.turn.v2.examples/ok/deputy-answers.json");
+    let mut req = contract("roles/cmd.roles.turn.v3.examples/ok/deputy-answers.json");
     let mut req = req["request"].take();
     req["owner_thread"]["record"]["issue"] = json!("demo#12");
     req
@@ -650,6 +650,31 @@ fn a_wake_writes_only_in_a_thread_that_it_found_for_the_subject() {
     });
     assert_eq!(r["outcome"], "clean", "{r}");
     assert_eq!(kinds(&r), [USAGE]);
+}
+
+#[test]
+fn a_wake_writes_in_the_thread_that_its_note_names_where_none_is_of_the_subject() {
+    let named = "c-d775fe92";
+    let mut req = wake(ROLLED_BACK, "https://console.example/deploy");
+    req["notes"][0]["note"]["env"]["about"] = json!({"ask":named});
+    let none = contract("owner/find-result.v1.examples/ok/nothing-found.json");
+    let f = Fixture::deputy();
+    let r = f.while_held_with(&req, &ARGS, not_yet, |held| {
+        search(&held, "lander", &none);
+        assert!(unfound(&held, THREAD).contains("write in c-d775fe92"));
+        let body = json!({"type":"message","text":"Nothing broke.","links":[{"to":"event"}]});
+        let sent = answer(held.ask(json!({"ask":{"thread":named,"body":body}})));
+        assert!(sent.contains(named), "{sent}");
+        assert!(unfound(&held, named).contains("one message"));
+    });
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert_eq!(kinds(&r), [QUESTION, USAGE]);
+    assert_eq!(r["messages"][0]["about"], json!({"ask":named}));
+    let prompt = f.text("prompt");
+    assert!(
+        prompt.contains("write in the thread c-d775fe92"),
+        "{prompt}"
+    );
 }
 
 /// Write in the thread as the run would, where the role first reads its record. The reply.

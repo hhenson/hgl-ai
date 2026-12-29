@@ -9,6 +9,7 @@ use chrono::{NaiveTime, Timelike};
 use hgl_ai_kit::clock::Time;
 use hgl_ai_kit::settings::{HubSettings, expand, load_from};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -75,7 +76,9 @@ pub struct Figures {
     pub lease_refreshes: u32,
     /// How often an ask is tried again under a new lease.
     pub lease_retries: u32,
-    /// The wait after a failed read or push.
+    /// The wait after a push refused by the forge.
+    pub refusal_retry_seconds: u32,
+    /// The wait after other errors.
     pub retry_seconds: u32,
     /// The longest wait between two looks at an open ask.
     pub recheck_seconds: u32,
@@ -87,6 +90,10 @@ pub struct Figures {
     pub batch: u32,
     /// Maximum number of repository trains with a gate in flight.
     pub trains: u32,
+    /// A root recipe edit can wait behind this many other ready changes.
+    pub recipe_min_others: u32,
+    /// How many trains may land ahead of that edit.
+    pub recipe_max_trains: u32,
     /// How long a landed train gives its remaining members to qualify on the new main.
     pub train_recheck_seconds: u32,
     /// How many extra builds a red train may cost on one `main`. What does not fit is not sent,
@@ -163,11 +170,14 @@ impl Default for Figures {
             lease_refreshes: 3,
             lease_retries: 1,
             retry_seconds: 30,
+            refusal_retry_seconds: 3,
             recheck_seconds: 60,
             ask_seconds: 30,
             gates_ahead: 6,
             batch: 16,
             trains: 4,
+            recipe_min_others: 4,
+            recipe_max_trains: 2,
             train_recheck_seconds: 180,
             red_builds: 24,
             stack_ahead: 0,
@@ -238,6 +248,7 @@ impl Figures {
         for (name, value) in [
             ("lease_seconds", self.lease_seconds),
             ("retry_seconds", self.retry_seconds),
+            ("refusal_retry_seconds", self.refusal_retry_seconds),
             ("recheck_seconds", self.recheck_seconds),
             ("ask_seconds", self.ask_seconds),
             ("gates_ahead", self.gates_ahead),
@@ -340,8 +351,9 @@ impl Figures {
     fn line(&self) -> String {
         format!(
             "lease_seconds {}, lease_refreshes {}, lease_retries {}, retry_seconds {}, \
+             refusal_retry_seconds {}, \
              recheck_seconds {}, ask_seconds {}, gates_ahead {}, batch {}, trains {}, red_builds {}, \
-             train_recheck_seconds {}, stack_ahead {}, \
+             recipe_min_others {}, recipe_max_trains {}, train_recheck_seconds {}, stack_ahead {}, \
              risk_seconds {}, \
              git_seconds {}, override_wait_seconds {}, override_judge_seconds {}, \
              override_late_seconds {}, override_merge_tries {}, page_bytes {}, \
@@ -356,12 +368,15 @@ impl Figures {
             self.lease_refreshes,
             self.lease_retries,
             self.retry_seconds,
+            self.refusal_retry_seconds,
             self.recheck_seconds,
             self.ask_seconds,
             self.gates_ahead,
             self.batch,
             self.trains,
             self.red_builds,
+            self.recipe_min_others,
+            self.recipe_max_trains,
             self.train_recheck_seconds,
             self.stack_ahead,
             self.risk_seconds,
@@ -504,9 +519,18 @@ impl Default for Gate {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecipeWait {
+    pub min_others: Option<u32>,
+    pub max_trains: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
+    #[serde(default)]
+    pub recipe_wait: BTreeMap<String, RecipeWait>,
     /// Explicit opt-in. Only repositories with the sole target `repository`.
     #[serde(default)]
     pub train_repositories: std::collections::BTreeSet<String>,
@@ -545,6 +569,13 @@ impl Settings {
         settings.figures.check()?;
         ensure!(
             settings
+                .recipe_wait
+                .keys()
+                .all(|r| hgl_ai_kit::hub::is_repo(r)),
+            "invalid name in recipe_wait"
+        );
+        ensure!(
+            settings
                 .train_repositories
                 .iter()
                 .all(|r| hgl_ai_kit::hub::is_repo(r)),
@@ -575,6 +606,17 @@ impl Settings {
     /// As the forge's evidence writes it.
     pub fn full(&self, repo: &str) -> String {
         self.full_name.replace("{repo}", repo).to_ascii_lowercase()
+    }
+
+    pub(crate) fn recipe_limits(&self, repo: &str) -> (usize, u32) {
+        let local = self.recipe_wait.get(repo);
+        let others = local
+            .and_then(|r| r.min_others)
+            .unwrap_or(self.figures.recipe_min_others);
+        let trains = local
+            .and_then(|r| r.max_trains)
+            .unwrap_or(self.figures.recipe_max_trains);
+        (others as usize, trains)
     }
 }
 
@@ -612,11 +654,12 @@ impl Live {
         let settings = self.current();
         let labels = settings.hold_labels.join(", ");
         let line = format!(
-            "{}, {}, gate.stop_on_failure {}, train_repositories {:?}, hold_labels [{labels}]",
+            "{}, {}, gate.stop_on_failure {}, train_repositories {:?}, recipe_wait {:?}, hold_labels [{labels}]",
             settings.figures.line(),
             settings.wide.line(),
             settings.gate.stop_on_failure,
-            settings.train_repositories
+            settings.train_repositories,
+            settings.recipe_wait
         );
         (line, self.state.lock().expect("settings").1.clone())
     }
@@ -629,6 +672,29 @@ mod tests {
     const FILE: &str = "[lander]\nlanding='landing.toml'\nfull_name='Acme/{repo}'\n\
         hub={url='nats://hub',credential='seed'}\n\
         forge={url='https://forge/{repo}.git'}\nmirror={url='https://second/{repo}.git'}\n";
+
+    #[test]
+    fn recipe_limits_are_live_with_independent_repository_overrides() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), FILE)?;
+        let live = Live::open(file.path())?;
+        assert_eq!(live.current().recipe_limits("demo"), (4, 2));
+        std::fs::write(
+            file.path(),
+            format!(
+                "{FILE}[lander.figures]\nrecipe_min_others=6\nrecipe_max_trains=3\n[lander.recipe_wait.demo]\nmax_trains=0\n"
+            ),
+        )?;
+        assert_eq!(live.current().recipe_limits("demo"), (6, 0));
+        assert_eq!(live.current().recipe_limits("other"), (6, 3));
+        std::fs::write(
+            file.path(),
+            format!("{FILE}[lander.recipe_wait.demo]\nmin_others=-1\n"),
+        )?;
+        assert_eq!(live.current().recipe_limits("demo"), (6, 0));
+        assert!(live.shown().1.is_some());
+        Ok(())
+    }
 
     #[test]
     fn a_change_is_live_and_a_bad_value_keeps_the_last_good_one() -> Result<()> {
@@ -647,6 +713,7 @@ mod tests {
         assert!(live.current().gate.stop_on_failure);
         write("[lander.figures]\nretry_seconds=7\n")?;
         assert_eq!(live.current().figures.retry_seconds, 7);
+        assert_eq!(live.current().figures.refusal_retry_seconds, 3);
         assert_eq!(live.current().figures.batch, 16);
         assert_eq!(live.current().figures.trains, 4);
         assert_eq!(live.current().figures.red_builds, 24);
@@ -661,6 +728,7 @@ mod tests {
         assert!(line.contains("batch 0") && error.is_none());
         for bad in [
             "retry_seconds=0",
+            "refusal_retry_seconds=0",
             "retry_seconds='x'",
             "retry=5",
             "page_bytes=0",
@@ -687,7 +755,8 @@ mod tests {
             assert!(line.contains("retry_seconds 7"), "{line}");
             assert!(why.is_some(), "{bad}");
         }
-        write("[lander.figures]\nretry_seconds=9\n")?;
+        write("[lander.figures]\nretry_seconds=9\nrefusal_retry_seconds=5\n")?;
+        assert_eq!(live.current().figures.refusal_retry_seconds, 5);
         assert_eq!(live.current().figures.retry_seconds, 9);
         assert!(live.shown().1.is_none());
         Ok(())

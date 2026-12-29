@@ -317,10 +317,19 @@ fn tell_push(facts: &mut [Message]) {
     push.body["push"] = json!(71);
 }
 
+fn say_move(fleet: &Fleet) -> Result<()> {
+    let moved = fleet
+        .clock
+        .now()
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    std::fs::write(fleet.rig.primary.path().join("hooks/source-moved"), moved)?;
+    Ok(())
+}
+
 #[tokio::test]
-async fn a_late_first_observation_excludes_the_review_on_either_forge_history() -> Result<()> {
+async fn a_late_first_observation_credits_the_review_with_a_move_time() -> Result<()> {
     // The incident's forge event bodies are unavailable, so replay both histories.
-    for known_push in [false, true] {
+    for (known_push, timed) in [(false, false), (true, false), (false, true), (true, true)] {
         let (fleet, hub, idle) = unseen().await?;
         let rules = fleet.hub("rules");
         let saved = rules.doc_get("doc.rules.rules").await?.unwrap();
@@ -337,6 +346,11 @@ async fn a_late_first_observation_excludes_the_review_on_either_forge_history() 
         if known_push {
             tell_push(&mut facts);
         }
+        let ws = &fleet.rig.primary;
+        if timed {
+            say_move(&fleet)?;
+        }
+        fleet.clock.advance(seconds(2));
         fleet.publish(&facts).await?;
         let receipt = super::stated(&hub, "evt.roles.receipt").pop().unwrap();
         let mut ask = Message::decode(
@@ -352,7 +366,6 @@ async fn a_late_first_observation_excludes_the_review_on_either_forge_history() 
         journal.release().await?;
         assert!(own.doc_get(VISITS).await?.is_none());
 
-        let ws = &fleet.rig.primary;
         let base = &fleet.rig.staged.main;
         let who = CommitIdentity {
             name: "test".into(),
@@ -378,6 +391,12 @@ async fn a_late_first_observation_excludes_the_review_on_either_forge_history() 
         let tail = own.events_tail().await?.seq;
         assert!(receipt.place.seq < tail);
         let (lander, running) = fleet.start(fleet.site()).await?;
+        if timed {
+            past_errors(&fleet, &hub, &idle, &lander, landed).await;
+            assert_eq!(attempts(ws)[0]["land"]["base"], main);
+            running.stop().await?;
+            continue;
+        }
         past_errors(&fleet, &hub, &idle, &lander, lacks_review).await;
         let visits = own.doc_get(VISITS).await?.unwrap();
         let observed = visits.value["seen"]["34"]["after"].as_u64().unwrap();
@@ -412,15 +431,24 @@ async fn a_first_observation_of_an_unannounced_return_needs_a_new_review() -> Re
     fresh.env.id = "fresh-signoff".into();
     fresh.body["evidence"] = json!("Signed after the return.");
     facts.push(old);
+    fleet.clock.advance(seconds(2));
     fleet.publish(&facts).await?;
     let receipt = super::stated(&hub, "evt.roles.receipt").pop().unwrap();
-    // The receiver is now at a different visit of the head than the published push.
+    // The source leaves and returns without either move being published.
     let next = commit(&fleet.rig.primary, &[&fleet.rig.visit], "visit-3").await?;
-    fleet
-        .rig
-        .primary
-        .run_checked(&["update-ref", VISIT, &next], None, None)
-        .await?;
+    for (name, to) in [
+        (SOURCE, &next),
+        (SOURCE, &fleet.rig.staged.head),
+        (VISIT, &next),
+    ] {
+        fleet
+            .rig
+            .primary
+            .run_checked(&["update-ref", name, to], None, None)
+            .await?;
+    }
+    say_move(&fleet)?;
+    fleet.clock.advance(seconds(2));
     let (lander, running) = fleet.start(fleet.site()).await?;
     fleet.ask("coordinator", fleet.landing()).await?;
     past_errors(&fleet, &hub, &idle, &lander, lacks_review).await;
@@ -433,9 +461,9 @@ async fn a_first_observation_of_an_unannounced_return_needs_a_new_review() -> Re
     assert_eq!(visit["visit"], visit_of(&next, 34));
     assert!(receipt.place.seq <= visit["after"].as_u64().unwrap());
     let status = super::stated(&hub, STATUS).pop().unwrap();
-    assert!(row(&status, 2).1.contains("no push bound to this visit"));
+    assert!(row(&status, 2).1.contains("receiver branch move"));
     assert_eq!(row(&status, 3).0, "missing");
-    assert!(row(&status, 3).1.contains("no push bound to this visit"));
+    assert!(row(&status, 3).1.contains("receiver branch move"));
     fleet.publish(&[reviewed_again(&facts), fresh]).await?;
     past_errors(&fleet, &hub, &idle, &lander, landed).await;
     running.stop().await?;

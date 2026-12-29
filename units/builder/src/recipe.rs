@@ -155,6 +155,8 @@ pub struct Recipe {
     pub inert: Option<Vec<String>>,
     #[serde(rename = "step")]
     pub steps: Vec<Step>,
+    #[serde(default, rename = "resource", skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<Resource>,
     /// Pinned archives the dependency fetch stages for steps that need them.
     #[serde(default, rename = "source", skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<Source>,
@@ -167,6 +169,53 @@ pub struct Recipe {
     /// A pull request that cuts a release gates on the nightly's steps (hgl-ai#2441).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<Release>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resource {
+    pub name: String,
+    pub paths: Vec<String>,
+    pub run: Run,
+    pub platforms: Vec<Platform>,
+    pub mode: String,
+    pub output: String,
+}
+
+fn resource_name(name: &str) -> bool {
+    source_name_ok(name) && !name.contains('-')
+}
+
+impl Run {
+    fn validate(&self) -> Result<(), String> {
+        match self {
+            Run::One(r) if r.trim().is_empty() => return Err("empty run".into()),
+            Run::One(_) => {}
+            Run::PerPlatform(m) => {
+                if m.is_empty() {
+                    return Err("empty run table".into());
+                }
+                for (k, v) in m {
+                    if k != "default" && k.parse::<Platform>().is_err() {
+                        return Err(format!(
+                            "run.{k}: use a platform (linux, macos, windows) or default"
+                        ));
+                    }
+                    if v.trim().is_empty() {
+                        return Err(format!("empty run.{k}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn command(&self, p: Platform) -> Option<&str> {
+        match self {
+            Run::One(s) => Some(s),
+            Run::PerPlatform(m) => m.get(p.as_str()).or_else(|| m.get("default")),
+        }
+        .map(String::as_str)
+    }
 }
 
 /// What makes a pull request a release cut, and the steps its passing builds must hold.
@@ -610,11 +659,7 @@ impl Step {
 
     /// The command on `p`, if the step has one there.
     pub fn run_for(&self, p: Platform) -> Option<&str> {
-        match &self.run {
-            Run::One(s) => Some(s),
-            Run::PerPlatform(m) => m.get(p.as_str()).or_else(|| m.get("default")),
-        }
-        .map(String::as_str)
+        self.run.command(p)
     }
 
     /// Runs on `p`: listed (or no list) and a command for it.
@@ -664,10 +709,55 @@ impl Recipe {
         Ok(r)
     }
 
+    /// Resource needs are resolved by the tester. They introduce no edges
+    /// in the builder's joint plan and stay intact in the packed file.
+    #[cfg(unix)]
+    pub(crate) fn test_plan(text: &str) -> Result<Self, RecipeError> {
+        let mut plan: Self = toml::from_str(text).map_err(|e| RecipeError::Parse(e.to_string()))?;
+        for step in &mut plan.steps {
+            let mut names = BTreeSet::new();
+            for need in step
+                .needs
+                .iter()
+                .filter_map(|n| n.strip_prefix("resource:"))
+            {
+                let (name, mode) = need.split_once('/').unwrap_or((need, "plain"));
+                if !resource_name(name) || !name_ok(mode) || !names.insert(name) {
+                    return Err(RecipeError::Invalid(format!(
+                        "invalid or repeated resource need {need}"
+                    )));
+                }
+            }
+            step.needs.retain(|n| !n.starts_with("resource:"));
+        }
+        plan.validate()?;
+        Ok(plan)
+    }
+
     pub fn validate(&self) -> Result<(), RecipeError> {
         let bad = |m: String| Err(RecipeError::Invalid(m));
         if self.unit.as_deref().is_some_and(|s| !unit_ok(s)) {
             return bad("invalid unit".into());
+        }
+        let mut pairs = BTreeSet::new();
+        for r in &self.resources {
+            if !resource_name(&r.name)
+                || !name_ok(&r.mode)
+                || !pairs.insert((&r.name, &r.mode))
+                || r.paths.is_empty()
+                || !r.paths.iter().all(|p| path_pattern_ok(p))
+                || r.platforms.is_empty()
+                || r.output.contains(['\\', ':', '\0'])
+                || r.output.split('/').any(|p| matches!(p, "" | "." | ".."))
+            {
+                return bad(format!(
+                    "invalid or duplicate resource {}/{}",
+                    r.name, r.mode
+                ));
+            }
+            r.run
+                .validate()
+                .map_err(|e| RecipeError::Invalid(format!("resource {}: {e}", r.name)))?;
         }
         for o in &self.left_out {
             let what = o["what"].as_str().unwrap_or_default();
@@ -837,25 +927,7 @@ impl Recipe {
             {
                 return Err(at("cargo_group must be a portable lowercase group name"));
             }
-            match &s.run {
-                Run::One(r) if r.trim().is_empty() => return Err(at("empty run")),
-                Run::One(_) => {}
-                Run::PerPlatform(m) => {
-                    if m.is_empty() {
-                        return Err(at("empty run table"));
-                    }
-                    for (k, v) in m {
-                        if k != "default" && k.parse::<Platform>().is_err() {
-                            return Err(at(&format!(
-                                "run.{k}: use a platform (linux, macos, windows) or default"
-                            )));
-                        }
-                        if v.trim().is_empty() {
-                            return Err(at(&format!("empty run.{k}")));
-                        }
-                    }
-                }
-            }
+            s.run.validate().map_err(|e| at(&e))?;
             if s.cwd.starts_with('/')
                 || s.cwd.contains(':')
                 || s.cwd.split(['/', '\\']).any(|p| p == "..")

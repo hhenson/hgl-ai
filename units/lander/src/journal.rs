@@ -44,6 +44,10 @@ pub(crate) struct Admission {
     /// For v4, the member's own gate followed by the other targets of a wide gate.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<GateUnit>,
+    /// Only a deferred root recipe edit has this. Count landed trains,
+    /// once in the same write that settles the push.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_wait: Option<u32>,
 }
 
 /// The admitted asks that remained open when the last train landed.
@@ -91,6 +95,24 @@ mod train_wait_tests {
         );
         clock.advance(seconds(1));
         assert_eq!(wait.until(clock.now(), 180, &unsettled), None);
+    }
+}
+
+/// The active gate of one repository, as shown by land status.
+#[derive(Debug, Serialize)]
+pub struct TrainStatus {
+    pub repo: String,
+    pub members: Vec<u64>,
+    pub refused_attempts: u64,
+}
+
+impl std::fmt::Display for TrainStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} train", self.repo)?;
+        for pr in &self.members {
+            write!(f, " #{pr}")?;
+        }
+        write!(f, ", refused attempts: {}", self.refused_attempts)
     }
 }
 
@@ -148,14 +170,16 @@ impl Red {
         let mut next: BTreeSet<_> = gate.members.iter().map(|m| m.request.clone()).collect();
         let joined = next.iter().any(|new| !self.members.contains(new));
         let back = self.back.take();
-        let mut left = false;
-        for old in std::mem::take(&mut self.members) {
-            if queue.asks().iter().any(|ask| ask.request == old) {
-                next.insert(old);
-            } else {
-                left |= !next.contains(&old) && Some(&old) != back.as_ref();
+        // Keep prior waiters without treating a later arrival as an old member.
+        for ask in queue.asks() {
+            if self.members.contains(&ask.request) {
+                next.insert(ask.request.clone());
             }
         }
+        let left = self
+            .members
+            .difference(&next)
+            .any(|old| Some(old) != back.as_ref());
         self.charged = !joined && !left;
         self.members = next;
     }
@@ -166,7 +190,7 @@ pub(crate) struct Cost<'a> {
     jobs: &'a TrainJobs,
     /// How many requests of each unit and platform a builder may have worked on.
     taken: BTreeMap<(&'a str, &'a str), usize>,
-    charged: bool,
+    pub(crate) charged: bool,
 }
 
 impl<'a> Cost<'a> {
@@ -191,9 +215,13 @@ impl<'a> Cost<'a> {
         self.taken.values().map(|n| n - free).sum()
     }
 
+    pub(crate) fn saved(&self, job: &Draft) -> bool {
+        job.id.as_ref().is_some_and(|id| self.jobs.contains_key(id))
+    }
+
     /// How many more these would be. One that was saved already is counted.
     pub(crate) fn more(&self, requests: &[Draft]) -> usize {
-        let new = |job: &&Draft| job.id.as_ref().is_none_or(|id| !self.jobs.contains_key(id));
+        let new = |job: &&Draft| !self.saved(job);
         let extra = |job: &&Draft| {
             let platform = crate::builds::platform(&job.body);
             let unit = job.body["unit"].as_str().unwrap_or_default();
@@ -1053,6 +1081,7 @@ struct Kept {
     /// Replies are separate from the membership that determines request IDs.
     train_answers: crate::plan::Asked,
     train_red: Option<Red>,
+    train_refusals: u64,
     train_wait: Option<TrainWait>,
     /// By the request of each `queue-renew` whose answer the kit has not recorded: what
     /// it set aside.
@@ -1080,10 +1109,53 @@ impl Kept {
             train_jobs: TrainJobs::new(),
             train_answers: BTreeMap::new(),
             train_red: None,
+            train_refusals: 0,
             train_wait: None,
             renewed: BTreeMap::new(),
             untold: None,
         })
+    }
+
+    fn pinned(&self) -> BTreeSet<String> {
+        let pinned = self.train_gate.iter().flat_map(|g| &g.members);
+        let prefix = self
+            .attempt
+            .iter()
+            .filter(|r| r.outstanding())
+            .flat_map(Record::prefix);
+        pinned
+            .map(|m| m.request.clone())
+            .chain(prefix.map(|m| m.ask.request.clone()))
+            .collect()
+    }
+
+    // Changing the public flag invalidates an operator's old drop even
+    // though the private push owner stays the same.
+    fn revise_members(&mut self, previous: &Self) -> Result<()> {
+        let old = previous.pinned();
+        let new = self.pinned();
+        for id in old.symmetric_difference(&new) {
+            // A queue renewal installs an already versioned recovery plan
+            // into an empty journal. It does not admit those members again.
+            if !previous.queue.asks().iter().any(|a| a.request == *id) {
+                continue;
+            }
+            let Some(ask) = self.queue.revise_member(id)? else {
+                continue;
+            };
+            if let Some(refusal) = &mut self.refusal
+                && refusal.ask.request == *id
+            {
+                refusal.ask.revision = ask.revision;
+            }
+            if let Some(record) = self.attempt.as_mut().filter(|r| r.outstanding())
+                && let Some(train) = &mut record.train
+                && let Some(member) = train.prefix.iter_mut().find(|p| p.ask.request == *id)
+            {
+                member.ask.revision = ask.revision;
+            }
+        }
+        Ok(())
     }
 
     fn replace_gate(&mut self, gate: Option<TrainGate>) {
@@ -1102,6 +1174,7 @@ impl Kept {
             self.train_wait = None;
         }
         self.train_gate = gate;
+        self.train_refusals = 0;
         self.train_jobs.clear();
         self.train_answers.clear();
     }
@@ -1121,7 +1194,13 @@ impl Kept {
             main: gate.members[0].staged.main.clone(),
             builds: 0,
             charged: false,
-            members: gate.members.iter().map(|m| m.request.clone()).collect(),
+            // The batch limit and conflicts can leave older asks outside this gate.
+            members: gate
+                .members
+                .iter()
+                .map(|m| m.request.clone())
+                .chain(self.queue.asks().iter().map(|a| a.request.clone()))
+                .collect(),
             back: None,
         })
     }
@@ -1159,6 +1238,9 @@ impl Kept {
         }
         if let Some(gate) = &self.train_gate {
             value["train_gate"] = json!(gate);
+            if self.train_refusals > 0 {
+                value["train_refusals"] = json!(self.train_refusals);
+            }
             value["train_jobs"] = json!(self.train_jobs);
             // The send fence survives damage to either queue field. Never
             // release the ahead ref on the strength of an empty default.
@@ -1234,13 +1316,27 @@ impl Kept {
     }
 }
 
+/// Only a failed push gets the short retry, after settlement against Git.
+#[derive(Debug)]
+pub(crate) struct PushRefused(String);
+
+impl std::fmt::Display for PushRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PushRefused {}
+
 /// What this lander knows of its own outstanding push.
 enum Sent {
     /// Nothing: another run of the lander made the attempt.
     Lost,
     /// It stopped before the push.
     No,
-    /// It pushed. The forge's own reason, where one came.
+    /// The push has no answer yet.
+    Pending,
+    /// The push failed. The forge's own reason, where one came.
     Yes(Option<attempt::Refusal>),
 }
 
@@ -1822,6 +1918,7 @@ impl Journal {
             train_jobs,
             train_answers,
             train_red: part(value, "train_red")?,
+            train_refusals: part(value, "train_refusals")?.unwrap_or_default(),
             train_wait: part(value, "train_wait")?,
             renewed: part(value, "renewed")?.unwrap_or_default(),
             untold,
@@ -1931,6 +2028,7 @@ impl Journal {
         match &self.sent {
             Sent::No => None,
             Sent::Lost => Some(Fate::Lost),
+            Sent::Pending => Some(Fate::Unknown),
             Sent::Yes(refusal) => Some(Fate::refused(refusal.clone(), self.reason_chars)),
         }
     }
@@ -1993,6 +2091,23 @@ impl Journal {
         Ok(())
     }
 
+    // The private queue has one push owner. Publish the entire pinned train
+    // before sending its gate, including members waiting through a probe.
+    // A saved stack also owns its prefix until the push is settled.
+    fn public_queue(&self) -> Value {
+        let members = self.kept.pinned();
+        let mut view = self.kept.queue.document();
+        for row in view["asks"].as_array_mut().expect("queue entries") {
+            if row["request"]
+                .as_str()
+                .is_some_and(|id| members.contains(id))
+            {
+                row["under_way"] = json!(true);
+            }
+        }
+        view
+    }
+
     // Read the public revision *before* confirming the private lease. A
     // takeover always replaces that revision, even if the view is unchanged,
     // so a delayed update from the former holder cannot undo it.
@@ -2005,12 +2120,10 @@ impl Journal {
             // Never recreate the journal from a public view.
             ensure!(previous.is_none(), "public queue without dispatch history");
         } else if let Some(doc) = previous {
-            let view = self.kept.queue.document();
+            let view = self.public_queue();
             self.hub.doc_update(&key, view, doc.revision).await?;
         } else {
-            self.hub
-                .doc_create(&key, self.kept.queue.document())
-                .await?;
+            self.hub.doc_create(&key, self.public_queue()).await?;
         }
         self.published = true;
         Ok(())
@@ -2260,6 +2373,7 @@ impl Journal {
 
     /// What a save of `kept` writes. What is moved out of it before that holds already.
     async fn document(&self, kept: &mut Kept) -> Result<Value> {
+        kept.revise_members(&self.kept)?;
         Self::check_front(&kept.queue, kept.attempt.as_ref())?;
         if let Some(record) = &kept.attempt {
             record.check_train_gate(kept.train_gate.as_ref())?;
@@ -2323,6 +2437,10 @@ impl Journal {
 
     pub(crate) fn train(&self) -> &[Admission] {
         &self.kept.train
+    }
+
+    pub(crate) fn train_refusals(&self) -> u64 {
+        self.kept.train_refusals
     }
 
     pub(crate) fn train_wait(&self) -> Option<&TrainWait> {
@@ -3167,7 +3285,7 @@ impl Journal {
         // After the blocking settings read and immediately before the push.
         // A former holder stops here even before a successor advances the mark.
         self.require_held()?;
-        self.sent = Sent::Yes(None);
+        self.sent = Sent::Pending;
         let mut movement = record.staged.clone();
         if let Some(train) = &record.train {
             movement.main.clone_from(&train.attempt.land.base);
@@ -3186,13 +3304,14 @@ impl Journal {
         };
         let why = refusal.as_ref().map(|r| r.reason.clone());
         self.sent = Sent::Yes(refusal);
-        match why {
-            Some(why) => anyhow::bail!("the forge refused attempt {}: {why}", record.nonce),
-            None => anyhow::bail!(
+        let message = match why {
+            Some(why) => format!("the forge refused attempt {}: {why}", record.nonce),
+            None => format!(
                 "the push of attempt {} failed, no reason given",
                 record.nonce
             ),
-        }
+        };
+        Err(PushRefused(message).into())
     }
 
     /// The local deadline, without a read. A takeover still needs the
@@ -3232,6 +3351,12 @@ impl Journal {
                 if landed {
                     record.state = State::Landed;
                 } else {
+                    if record.over.is_none()
+                        && kept.train_gate.is_some()
+                        && matches!(self.sent, Sent::Yes(_))
+                    {
+                        kept.train_refusals = kept.train_refusals.saturating_add(1);
+                    }
                     // A fenced miss settles the push only. Retain the passed
                     // group and its jobs until the next look revalidates them.
                     if record.over.is_none() {
@@ -3307,6 +3432,13 @@ impl Journal {
             kept.queue.settle(&record.ask, true)?;
             if record.train.as_ref().is_some_and(|train| !train.stack) {
                 let open: BTreeSet<_> = kept.queue.asks().iter().map(|ask| &ask.request).collect();
+                for member in &mut kept.train {
+                    if open.contains(&member.request)
+                        && let Some(waited) = &mut member.recipe_wait
+                    {
+                        *waited = waited.saturating_add(1);
+                    }
+                }
                 let requests: BTreeSet<_> = kept
                     .train
                     .iter()

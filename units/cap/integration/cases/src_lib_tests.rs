@@ -192,7 +192,7 @@ mod integration {
 
     #[test]
     fn this_process_is_measured() {
-        let (members, rss) = tree_rss(std::process::id(), false).unwrap();
+        let (members, rss) = tree_rss(std::process::id(), Membership::default()).unwrap();
         assert!(members.contains(&std::process::id()));
         assert!(rss > 0);
         let me = std::process::id();

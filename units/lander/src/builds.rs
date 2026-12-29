@@ -8,6 +8,7 @@ use crate::schema::accepts;
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Hub, Message, Revision, hub};
 pub use repository::Change;
+pub(crate) use repository::changes_recipe;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 pub(crate) use train::one_build;

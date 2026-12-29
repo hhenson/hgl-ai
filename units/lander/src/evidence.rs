@@ -1,6 +1,7 @@
 //! One fact per original authenticated EVT place (#2630). No routed copies.
 pub(crate) mod carry;
 pub use carry::main_carries;
+pub(crate) mod merged;
 mod writers;
 pub use writers::Writers;
 
@@ -112,6 +113,43 @@ pub(crate) fn turn(m: &Message) -> bool {
     bridge(m, "evt.bridge.turn", &[2, 3])
 }
 
+/// Only a known, consistent turn can extend the proof of an unrelated task.
+/// A control seat need not name any task. All task names that are present
+/// must agree, including the checkout target and the stamped sender.
+pub(crate) fn understood_turn(m: &Message) -> bool {
+    if !turn(m) || !stated(m) {
+        return false;
+    }
+    let about = m.env.about.as_ref();
+    let mut repo = about.and_then(|a| a.repo.as_deref());
+    let mut issue = about.and_then(|a| a.issue);
+    for key in ["seat", "task", "target"] {
+        let part = &m.body[key];
+        if let Some(r) = part["repo"].as_str()
+            && repo.replace(r).is_some_and(|old| old != r)
+        {
+            return false;
+        }
+        if let Some(n) = part["issue"].as_u64()
+            && issue.replace(n).is_some_and(|old| old != n)
+        {
+            return false;
+        }
+    }
+    if let Some(
+        Seat::Worker {
+            repo: r, issue: n, ..
+        }
+        | Seat::Topic {
+            repo: r, issue: n, ..
+        },
+    ) = m.env.from_seat()
+    {
+        return repo == Some(r.as_str()) && issue == Some(n);
+    }
+    true
+}
+
 /// Whether a turn's body holds by the schema of its own version.
 fn stated(turn: &Message) -> bool {
     crate::schema::accepts(&format!("evt.bridge.turn.v{}", turn.env.v), &turn.body)
@@ -211,6 +249,9 @@ fn label(names: &[String], scope: &str, allowed: &[&str]) -> Fact<String> {
 pub struct Checked<'a> {
     pub(crate) target: Target<'a>,
     pub change: Change,
+    // The stage cutoff can also include an answered earlier-head finding.
+    // Only this head's own finding still needs an exact answer at dispatch.
+    finding_here: Option<u64>,
     pub receipts: Vec<Receipt>,
     /// Those that cannot be the final review (`contract_read::early`).
     pub(crate) early: BTreeSet<u64>,
@@ -278,18 +319,64 @@ pub(crate) fn earlier(after: u64) -> String {
 pub(crate) enum VisitCutoff {
     ForgePush(u64),
     Receiver { after: u64, first: bool },
+    Move(u64),
+}
+
+pub(crate) fn visit_evidence(m: &Message) -> bool {
+    matches!(
+        m.env.kind.as_str(),
+        "evt.roles.receipt"
+            | "evt.roles.signoff"
+            | "evt.roles.blocked"
+            | "evt.builder.built"
+            | "evt.builder.not_run"
+            | "evt.tester.verdict"
+    )
 }
 
 impl VisitCutoff {
+    pub(crate) fn for_visit(
+        push: u64,
+        observed: u64,
+        first: bool,
+        moved: Option<(hgl_ai_kit::Time, u64)>,
+        originals: &[&Message],
+    ) -> Self {
+        if let Some((moved, floor)) = moved {
+            let after = originals
+                .iter()
+                .filter(|m| match m.accepted_at() {
+                    Some(at) => at.timestamp() <= moved.timestamp(),
+                    // An old evidence page can omit the timestamp. Missing
+                    // proof must not give that event credit on a timed visit.
+                    None => visit_evidence(m),
+                })
+                .map(|m| m.place.seq)
+                .max()
+                .unwrap_or(0)
+                .max(floor);
+            if after >= push {
+                return Self::Move(after);
+            }
+        } else if observed > push {
+            return Self::Receiver {
+                after: observed,
+                first,
+            };
+        }
+        Self::ForgePush(push)
+    }
+
     pub(crate) fn after(self) -> u64 {
         match self {
-            Self::ForgePush(after) | Self::Receiver { after, .. } => after,
+            Self::ForgePush(after) | Self::Receiver { after, .. } | Self::Move(after) => after,
         }
     }
 
     fn reason(self) -> String {
         let source = match self {
             Self::ForgePush(_) => "forge push",
+            Self::Move(_) => "receiver branch move",
             Self::Receiver { first: true, .. } => {
                 "first receiver observation, no push bound to this visit"
             }
@@ -634,14 +721,28 @@ impl<'a> Checked<'a> {
         policy: Result<&PolicyDoc, &str>,
         judged: Option<&Judgement>,
     ) -> Option<Open> {
-        let last = (*self.change.last_finding.known().ok()?)?;
+        self.unanswered_among(
+            policy,
+            judged,
+            self.finding_here?,
+            self.receipts.iter().filter(|r| r.carry != Carry::Merge),
+        )
+    }
+
+    fn unanswered_among<'r>(
+        &self,
+        policy: Result<&PolicyDoc, &str>,
+        judged: Option<&Judgement>,
+        last: u64,
+        receipts: impl Iterator<Item = &'r Receipt>,
+    ) -> Option<Open> {
         let judged = judged.filter(|j| j.rule().is_some());
         let eligible = |r: &Receipt| match judged {
             Some(j) => j.takes(policy, &self.change, r),
             None => !self.by_writer_family(r) && r.main.carries(),
         };
         let mut old_main = false;
-        for r in &self.receipts {
+        for r in receipts {
             if r.verdict != "clean"
                 || r.seq <= last
                 || !matches!(r.proof, ProofFact::Proven { .. })
@@ -650,7 +751,12 @@ impl<'a> Checked<'a> {
                 continue;
             }
             if eligible(r) {
-                return None;
+                // A delta can fill a stage or explain a wait for newer
+                // main, but only a full review settles a finding.
+                if matches!(r.carry, Carry::Exact | Carry::Merge) {
+                    return None;
+                }
+                continue;
             }
             let main = MainFact::Current;
             old_main |= eligible(&Receipt { main, ..r.clone() });
@@ -818,6 +924,7 @@ impl<'a> Checked<'a> {
         Self {
             target: t,
             change,
+            finding_here: last_finding,
             receipts,
             early: BTreeSet::new(),
             excluded: reviews.excluded,

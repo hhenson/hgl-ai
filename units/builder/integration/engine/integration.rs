@@ -749,6 +749,7 @@ async fn tree_free_names_the_build_and_handles_replay_and_refusal() {
     let fixtures = examples::Examples::new();
     let mut contracts = Contracts::open(&fixtures.roots()).unwrap();
     let (examples, _) = contracts.examples("cmd.tree.free.v1").unwrap();
+    let mut in_use = std::collections::BTreeSet::new();
     for ex in examples {
         let mut case = ex.value;
         let request = &mut case["request"];
@@ -773,11 +774,50 @@ async fn tree_free_names_the_build_and_handles_replay_and_refusal() {
         let actual: Value = serde_json::from_slice(&fs::read(root.join("freed")).unwrap()).unwrap();
         fs::remove_file(root.join("freed")).unwrap();
         assert_eq!(actual, case["request"]);
-        if case["exit"] == 0 || case["result"]["code"] == "in-use" {
-            result.unwrap();
+        if case["exit"] == 0 {
+            assert!(result.unwrap(), "{case}");
+        } else if case["result"]["code"] == "in-use" {
+            // Without a holder this build can still have the tree.
+            let named = case["result"]["holder"].is_object();
+            assert_eq!(result.unwrap(), named, "{case}");
+            in_use.insert(named);
         } else {
             assert_eq!(result.unwrap_err().to_string(), case["result"]["error"]);
         }
+    }
+    assert_eq!(in_use.len(), 2, "an example with a holder and one without");
+
+    let (key, id) = ("host-a=demo=12", "20261219-090500-ab12cd");
+    let request = json!({"key":key,"user":{"kind":"build","build":id}});
+    let cfg =
+        json!({"host":"host-a","root":root,"tree":tree,"checks":"unused","toolchain":"example"});
+    let lane = Lane::new(serde_json::from_value(cfg).unwrap())
+        .await
+        .unwrap();
+    let held = |holder: Value| json!({"code":"in-use","error":"held","holder":holder});
+    let seat = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+    let turn = "20261219T090000Z-host-a-impl-demo-12-1-1";
+    let busy = json!({"code":"in-use","error":"another command holds the place lock"});
+    let other = json!({"kind":"build","build":"20261219-085000-4c2a19"});
+    for (exit, reply, freed) in [
+        (1, busy, false),
+        (1, held(json!({"kind":"build","build":id})), false),
+        (1, held(json!({"kind":"build"})), false),
+        // The release was kept, so a retry asks tree again.
+        (0, json!({"key":key,"freed":true}), true),
+        (1, held(other), true),
+        (
+            1,
+            held(json!({"kind":"turn","seat":seat,"turn":turn})),
+            true,
+        ),
+    ] {
+        fs::write(root.join("free.json"), reply.to_string()).unwrap();
+        fs::write(root.join("free.exit"), exit.to_string()).unwrap();
+        assert_eq!(lane.free(key, id).unwrap(), freed, "{reply}");
+        let asked: Value = serde_json::from_slice(&fs::read(root.join("freed")).unwrap()).unwrap();
+        fs::remove_file(root.join("freed")).unwrap();
+        assert_eq!(asked, request);
     }
 }
 
@@ -802,6 +842,14 @@ impl LinkedFixture {
 
     /// `store` names tree's root.
     async fn rooted(store: &str, recipe: &str) -> Self {
+        Self::configured(store, recipe, Default::default()).await
+    }
+
+    async fn configured(
+        store: &str,
+        recipe: &str,
+        sdk: std::collections::BTreeMap<String, String>,
+    ) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let origin = root.join("origin");
@@ -838,7 +886,7 @@ impl LinkedFixture {
         fs::write(root.join("list.json"), "[]").unwrap();
         let checks = Path::new("tests/support/checks").canonicalize().unwrap();
         let mut cfg: crate::lane::Settings = serde_json::from_value(
-            json!({"host":"host-a","root":root.join("service"),"tree":tree,"checks":checks,"toolchain":"fixture"}),
+            json!({"host":"host-a","root":root.join("service"),"tree":tree,"checks":checks,"toolchain":"fixture","sdk":sdk}),
         )
         .unwrap();
         let file = root.join("host.toml");
@@ -1553,6 +1601,129 @@ denied 'cat "$common/../../../secret"'
     let built = Path::new(&job.ws.build).join("out");
     assert_eq!(fs::read_to_string(built).unwrap(), "built\n");
     assert!(!task.join("units/demo/new").exists() && !common.join("new").exists());
+}
+
+/// The producer sees only the selected source. A test may read the
+/// extracted tar, but cannot write to it or reach the supervisor's copy.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn real_cap_keeps_the_resource_outside_author_writes() {
+    let sdk = tempfile::tempdir().unwrap();
+    fs::write(sdk.path().join("version"), "installed").unwrap();
+    let fixture = LinkedFixture::configured(
+        "tree root: shared",
+        r#"repo='hgl-ai'
+unit='demo'
+env={LABEL='demo', VERSION_FILE='$HGL_SDK_EXAMPLE/version'}
+[[step]]
+name='compile'
+run='true'
+[[resource]]
+name='lib'
+mode='plain'
+output='out'
+platforms=['linux']
+paths=['units/demo/unit.toml']
+run="""
+set -eu
+grep -q "$LABEL" unit.toml
+grep -q installed "$VERSION_FILE"
+if (echo no > "$HGL_SDK_EXAMPLE/version") 2>/dev/null; then exit 12; fi
+test ! -f recipe.toml
+if (echo no > new) 2>/dev/null; then exit 11; fi
+mkdir "$HGL_AI_BUILD_DIR/out"
+cp unit.toml "$HGL_AI_BUILD_DIR/out/data"
+"""
+"#,
+        [(
+            "example".into(),
+            sdk.path().canonicalize().unwrap().display().to_string(),
+        )]
+        .into(),
+    )
+    .await;
+    fixture.use_real_cap();
+    let lane = &fixture.lane;
+    fs::copy(
+        fixture.common.join("real-cap"),
+        lane.cfg.root.join("real-cap"),
+    )
+    .unwrap();
+    let task = fixture.linked("task", ".tasks/hgl-ai#12", &fixture.head);
+    fixture.play("make", "host-a=hgl-ai=12", &task);
+    let id = "20261218-163500-4c2a40";
+    let record = json!({"id":id,"repo":"hgl-ai","issue":12,"head":fixture.head,
+        "unit":"demo","purpose":"iterate","asked":{"request":{"body":{"issue":12,
+        "repo":"hgl-ai","head":fixture.head,"unit":"demo","purpose":"iterate"}}}});
+    let cancel = crate::exec::Cancel::default();
+    let job = lane.prepare(&record, &[], &cancel).unwrap();
+    let summary = lane.execute_job(&job, &cancel, &mut |_| {}).unwrap();
+    assert_eq!(
+        summary.status,
+        crate::build::BuildStatus::Pass,
+        "{summary:?}"
+    );
+    let row = &summary.resources[0];
+    assert!(
+        matches!(&row.result, crate::build::ResourceResult::Made { .. }),
+        "{summary:?}"
+    );
+    let tar = lane
+        .cfg
+        .root
+        .join("artifacts")
+        .join(id)
+        .join("@resource/lib/plain.tar");
+    let kept = lane
+        .cfg
+        .root
+        .join("resource-store")
+        .join(&row.key)
+        .join("payload");
+    let bytes = fs::read(&tar).unwrap();
+    let extracted = fixture.root.join("extracted");
+    fs::create_dir(&extracted).unwrap();
+    assert!(
+        Command::new("tar")
+            .current_dir(&extracted)
+            .arg("-xf")
+            .arg(&tar)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let scratch = fixture.root.join("private");
+    fs::create_dir(&scratch).unwrap();
+    let result = Command::new(real_cap())
+        .current_dir(&scratch)
+        .args(["cap", "1G", "--profile", "test", "--writable"])
+        .arg(&scratch)
+        .arg("--readable")
+        .arg(&extracted)
+        .args([
+            "--",
+            "/bin/sh",
+            "-c",
+            r#"
+            grep -q demo "$1/data" || exit 1
+            echo private > fallback || exit 2
+            if (echo no > "$1/data") 2>/dev/null; then exit 3; fi
+            if (echo no > "$1/new") 2>/dev/null; then exit 4; fi
+            if (echo no > "$2") 2>/dev/null; then exit 5; fi
+            exit 0
+        "#,
+            "test",
+        ])
+        .arg(&extracted)
+        .arg(&kept)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(fs::read(&kept).unwrap(), bytes);
+    assert_eq!(
+        fs::read(extracted.join("data")).unwrap(),
+        fs::read(task.join("units/demo/unit.toml")).unwrap()
+    );
 }
 
 /// hgl-ai#4453: under the real cap a step runs the program of `units/checks` that main has,

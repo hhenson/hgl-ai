@@ -83,7 +83,7 @@ impl Bare {
 
     pub fn finish(self, j: &Job, mut result: Value, run: Option<&Run>) -> Value {
         let ran = run.filter(|r| r.launched);
-        result["record"] = self.draft.finish(j, &result, "", &self.cwd, ran);
+        self.draft.finish(j, &mut result, "", &self.cwd, ran);
         result
     }
 }

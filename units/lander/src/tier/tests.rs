@@ -673,6 +673,34 @@ mod visits {
         events.push(snapshot);
     }
 
+    #[test]
+    fn carry_tracks_the_first_observation_and_every_intervening_head() {
+        let (t, mut events) = initial();
+        let b = "b".repeat(40);
+        let c = "c".repeat(40);
+        let x = "d".repeat(40);
+        count(&mut events, &b);
+        push(&mut events, &b, 72);
+        for gap in ["none", "label", "threads", "unknown"] {
+            let mut rows = events.clone();
+            match gap {
+                "label" => next(&mut rows, 1).env.about.as_mut().unwrap().head = Some(x.clone()),
+                "threads" => count(&mut rows, &x),
+                "unknown" => {
+                    push(&mut rows, &x, 73);
+                    rows.last_mut().unwrap().env.about.as_mut().unwrap().head = None;
+                }
+                _ => {}
+            }
+            push(&mut rows, &c, 74);
+            next(&mut rows, 3).env.about.as_mut().unwrap().head = Some(c.clone());
+            let path = [c.as_str(), b.as_str(), t.head];
+            let originals: Vec<_> = rows.iter().collect();
+            let visit = carry_visit(Target { head: &c, ..t }, &originals, &path);
+            assert_eq!(visit, (gap == "none").then_some((3, 5)), "{gap}");
+        }
+    }
+
     fn counted() -> (Target<'static>, Vec<Message>) {
         let (t, mut events) = initial();
         // Deliver the count before the push, retaining the fixture indices.
@@ -946,6 +974,8 @@ mod visits {
             facts: "f".repeat(64),
             issues: vec![],
             after,
+            trail: Vec::new(),
+            moved: None,
             began: if first { 0 } else { after + 1 },
         }
     }

@@ -198,6 +198,20 @@ async fn a_start_that_recovers_a_claim_waits_for_no_removal() {
 /// place still stands as it was, so tree would give it to that build, and then remove it.
 #[tokio::test(start_paused = true)]
 async fn an_end_during_the_first_list_is_carried_out_before_a_build_of_the_next_life() {
+    first_list(false, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_read_at_start_holds_only_the_ended_checkout_until_removal() {
+    for named in [true, false] {
+        first_list(true, named).await;
+    }
+}
+
+async fn first_list(fail: bool, named: bool) {
+    use faulty::{Fault, Faulty};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let (memory, clock) = fleet();
     let site = Site::scripted(&memory, LINUX).await;
     let script = site.worker.lane.cfg.script.clone().unwrap();
@@ -209,7 +223,18 @@ async fn an_end_during_the_first_list_is_carried_out_before_a_build_of_the_next_
     });
     clock.advance(chrono::Duration::seconds(2));
     let (lists, list) = hold(&script.list);
-    let ownership = site.worker.start(site.h.clone()).await.unwrap();
+    let name = landing::landing(h, "demo", 12);
+    let armed = Arc::new(AtomicBool::new(false));
+    let once = armed.clone();
+    let saved = name.clone();
+    let hub = Faulty::picked(&site.h, move |call, key, _| {
+        if call == "get" && key == saved && once.swap(false, Ordering::SeqCst) {
+            Fault::Away
+        } else {
+            Fault::No
+        }
+    });
+    let ownership = site.worker.start(hub).await.unwrap();
     lists.await.unwrap();
 
     let end = decided((&memory, h), "landed", ("demo", 12), 5).await;
@@ -219,19 +244,47 @@ async fn an_end_during_the_first_list_is_carried_out_before_a_build_of_the_next_
     let landed = site.worker.record_landing(h, "demo", 12, part);
     landed.await.unwrap();
     pass_place(&memory);
-    let asked = json!({"request":{"body":{"id":SECOND,"repo":"demo","issue":12,"unit":"demo",
-        "head":"a".repeat(40),"purpose":"ready","platform":"linux","arch":"x86_64","life":6}}});
+    let mut asked = json!({"request":{"body":{"id":SECOND,"repo":"demo","issue":12,"unit":"demo",
+        "head":"a".repeat(40),"purpose":"ready","platform":"linux","arch":"x86_64"}}});
+    if named {
+        asked["request"]["body"]["life"] = 6.into();
+    }
     let mut row = site.worker.initial(h, SECOND, asked);
+    row["ready_placement"] = "room for both queues".into();
     site.worker.stamp(h, &mut row).await.unwrap();
+    assert_eq!(row["admitted"]["seen"], 6);
+    assert!(!site.worker.task_over(h, &row).await.unwrap());
     site.worker.submit(site.h.clone(), row).await.unwrap();
     site.worker.slots.asked().await;
     assert!(script.tree.lock().unwrap().removed.is_empty());
 
     let (removes, remove) = hold(&script.remove);
     let (makes, make) = hold(&script.make);
+    armed.store(fail, Ordering::SeqCst);
+    let retry = fail.then(|| memory.gate(&format!("get:{name}")));
     list.send(()).unwrap();
+    if let Some(retry) = retry {
+        site.worker.slots.first_look().await;
+        assert!(!armed.load(Ordering::SeqCst));
+        // A wake retries the failed read without waiting for the clock.
+        owner::replace(h, landing::WAKE, json!({"repo":"demo","issue":12}))
+            .await
+            .unwrap();
+        retry.reached().await;
+        let mut other = record(THIRD, "queued");
+        other["issue"] = 13.into();
+        let cancel = Cancel::default();
+        let slot = site.worker.slots.for_build(&other, &cancel);
+        let granted = slot.now_or_never().expect("unrelated task can start");
+        let _other = granted.unwrap();
+        assert!(script.make.lock().unwrap().is_some());
+        assert!(script.tree.lock().unwrap().makes.is_empty());
+        let row = get(h, SECOND).await.unwrap().value;
+        assert_eq!(row["status"], "queued", "{row}");
+        retry.open();
+    }
     removes.await.unwrap();
-    assert!(site.worker.slots.awaits_look());
+    assert_eq!(site.worker.slots.awaits_look(), !fail);
     let row = get(h, SECOND).await.unwrap().value;
     assert_eq!(row["status"], "queued", "{row}");
     remove.send(()).unwrap();
@@ -240,6 +293,17 @@ async fn an_end_during_the_first_list_is_carried_out_before_a_build_of_the_next_
     assert_eq!(removed, [format!("{LINUX}=demo=12")]);
     let row = get(h, SECOND).await.unwrap().value;
     assert!(pending(&row) && row["gone"].is_null(), "{row}");
+    if fail {
+        {
+            let mut tree = script.tree.lock().unwrap();
+            tree.place.as_mut().unwrap().opening = Some("second".into());
+        }
+        site.worker.resume_landings(h).await.unwrap();
+        let tree = script.tree.lock().unwrap();
+        assert_eq!(tree.removed.len(), 1);
+        let place = tree.place.as_ref().unwrap();
+        assert_eq!(place.opening.as_deref(), Some("second"));
+    }
     make.send(()).unwrap();
     ownership.abort();
 }

@@ -298,6 +298,16 @@ fn turn(b: &Value, v: u32) -> Result<()> {
             "invalid idle"
         );
     }
+    // Of v3 only, as the refused Ready below. Nothing here reads them.
+    for field in ["summary_truncated", "last_message_parts"] {
+        let place = format!("#/properties/{field}");
+        ensure!(
+            v != 3
+                || b.get(field)
+                    .is_none_or(|x| crate::schema::accepts_at(&schema, &place, x)),
+            "invalid {field}"
+        );
+    }
     // Of v3 only: to a v2 turn it is a field that a reader ignores.
     if let Some(refused) = b.get("ready_refused").filter(|_| v == 3) {
         let pushed = match b.get("end_head") {
@@ -311,6 +321,12 @@ fn turn(b: &Value, v: u32) -> Result<()> {
                 && crate::schema::accepts_at(&schema, "#/properties/ready_refused", refused)
                 && refused.get("head") == pushed,
             "invalid refused Ready"
+        );
+    }
+    if let Some(parts) = b.get("last_message_parts") {
+        ensure!(
+            parts.as_u64().is_some_and(|count| count > 0),
+            "invalid last message part count"
         );
     }
     if b["phase"] == "round-end-done" {
@@ -503,7 +519,7 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             };
             Ok(Fact::Reading(crate::allowance::Reading { login, account }))
         }
-        // Only the triage passes read these two (dispatch/triage.rs).
+        // Only the notes to triage need these two (dispatch/triage.rs, refill.rs).
         ("evt.bridge.note", 1) => {
             ensure!(
                 bridge && crate::schema::accepts("evt.bridge.note.v1", b),
@@ -515,6 +531,14 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             ensure!(
                 m.env.sender == "scheduler" && crate::schema::accepts("evt.scheduler.tick.v1", b),
                 "invalid tick"
+            );
+            Ok(Fact::Other)
+        }
+        // Only the search for more work reads it (dispatch/refill.rs).
+        ("evt.roles.refilled", 1) => {
+            ensure!(
+                bridge && crate::schema::accepts("evt.roles.refilled.v1", b),
+                "invalid answer to a refill"
             );
             Ok(Fact::Other)
         }

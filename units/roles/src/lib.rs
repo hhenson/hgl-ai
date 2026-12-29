@@ -266,7 +266,8 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
     }
     fn words(&self, id: &str) -> Vec<String> {
         match id {
-            "cmd.roles.turn.v2" => vec!["roles".into(), "turn".into()],
+            "cmd.roles.follow.v1" => vec!["roles".into()],
+            "cmd.roles.turn.v3" => vec!["roles".into(), "turn".into()],
             "cmd.roles.note-send.v1" => vec!["note".into(), "send".into()],
             "cmd.roles.ask.v1" => vec!["ask".into()],
             "cmd.roles.ask-reply.v1" => vec!["ask".into(), "reply".into()],
@@ -302,6 +303,20 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             Some((last, words)) if last == prepared::FLAG => (words, true),
             _ => (args, false),
         };
+        // The kit consumed --host-file. Give tree and the other children
+        // the same override, ahead of the inherited file and XDG defaults.
+        let mut host_env = std::borrow::Cow::Borrowed(env);
+        if let Some(path) = &ctx.host_file {
+            host_env.to_mut().insert(
+                hgl_ai_kit::settings::HOST_FILE_ENV.into(),
+                path.as_os_str().to_owned(),
+            );
+        }
+        if args == ["roles", "follow"] || args == ["follow"] {
+            let request = ctx.request.as_ref().context("missing request")?;
+            let result = rt.block_on(turn::follow::run(&host_env, request))?;
+            return Ok(hgl_ai_kit::command::Done::new(result, ""));
+        }
         if words == ["roles", "turn"] || words == ["turn"] {
             let request = ctx.request.as_ref().context("missing request")?;
             // A worker's closing note never reaches a model's turn.
@@ -312,15 +327,7 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
                 .is_none()
                 .then(|| job::Job::parse(request))
                 .transpose()?;
-            // The kit consumed --host-file. Give each child the same
-            // override, ahead of the inherited host file and XDG defaults.
-            let mut env = std::borrow::Cow::Borrowed(env);
-            if let Some(path) = &ctx.host_file {
-                env.to_mut().insert(
-                    hgl_ai_kit::settings::HOST_FILE_ENV.into(),
-                    path.as_os_str().to_owned(),
-                );
-            }
+            let env = host_env;
             // The bridge gives its flag to a bound turn alone. A triage turn is not one, and
             // prepares nothing, but all that it does goes through its bridge.
             let relayed = j.as_ref().is_some_and(|j| j.triage.is_some());
@@ -381,7 +388,7 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             rt.block_on(debug::build_in_turn(env, &args[at + 1..]))
         } else {
             anyhow::bail!(
-                "expected roles turn, roles health, roles merge-again, roles run-tests, roles \
+                "expected roles turn, roles follow, roles health, roles merge-again, roles run-tests, roles \
                  run-build, note send, ask, act, issue new or record"
             )
         }

@@ -21,6 +21,7 @@ if [ -n "${HGL_AI_CHECKS_PROOF_BASE:-}" ]; then
         # This checks the live release workflow in the checkout. Packed tests use fixtures.
         "$checks" units
         "$checks" literals
+        "$checks" skills
     } >&2
 fi
 cat "$work/built" > "$work/messages"
