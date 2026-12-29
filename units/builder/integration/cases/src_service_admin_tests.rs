@@ -75,3 +75,38 @@ async fn removal_records_the_whole_tree_result_or_refuses_with_its_error() {
         }
     }
 }
+
+/// The calls that a tree gets for one list. `refuse` is its test for a call that it refuses.
+#[cfg(feature = "integration")]
+async fn calls_of_a_list(refuse: &str) -> String {
+    use std::{fs, os::unix::fs::PermissionsExt as _};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let tree = root.join("tree");
+    let script = format!(
+        "#!/bin/sh\necho \"$*\" >> '{}'\nif {refuse}; then echo usage >&2; exit 2; fi\n\
+         echo '[{{\"host\":\"host-a\",\"key\":\"host-a=demo=12\",\"user\":{{\"kind\":\"build\",\"build\":\"20261218-163500-4c2a21\"}}}}]'\n",
+        root.join("calls").display()
+    );
+    fs::write(&tree, script).unwrap();
+    fs::set_permissions(&tree, fs::Permissions::from_mode(0o755)).unwrap();
+    let users = worker(&root).await.lane.build_users().unwrap();
+    assert_eq!(users.len(), 1);
+    fs::read_to_string(root.join("calls")).unwrap()
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test]
+async fn tree_is_asked_for_its_list_without_the_sizes() {
+    assert_eq!(calls_of_a_list("false").await, "list --no-size --json\n");
+}
+
+/// hgl-ai#6569: tree is rolled on its own, so it can be from before the option.
+#[cfg(feature = "integration")]
+#[tokio::test]
+async fn a_tree_without_the_option_for_no_sizes_is_asked_without_it() {
+    assert_eq!(
+        calls_of_a_list("[ \"$2\" = --no-size ]").await,
+        "list --no-size --json\nlist --json\n"
+    );
+}
