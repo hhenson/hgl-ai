@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "cmd.lander.status, v1 (hgl-ai#6843, hgl-ai#6853). Level: the task's. An example is one run of `hgl-ai land status`, a read of running landing gates.",
+  "description": "cmd.lander.status, v1 (hgl-ai#6843, hgl-ai#6853). Level: the task's. An example is one run of `hgl-ai land status`, a read of each repository's running train.",
   "properties": {
     "args": {
       "type": "array",
@@ -19,13 +19,12 @@
       "oneOf": [
         {
           "type": "array",
-          "description": "One row per repository with a running gate, sorted by repository name. With REPO, include only its row. Return [] when no running gate matches.",
+          "description": "One row per repository with a saved train gate, sorted by repository name. The row appears from when the lander saves the train gate until the train lands or the gate is replaced or given up. It stays visible after its builds pass and through refused landing attempts. Individual landing gates are excluded. With REPO, include only its row. Return [] when no train gate matches.",
           "items": {
             "type": "object",
             "properties": {
               "repo": {
-                "type": "string",
-                "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$"
+                "$ref": "doc.lander.queue.v1.schema.json#/properties/repo"
               },
               "members": {
                 "type": "array",
@@ -33,12 +32,12 @@
                   "type": "integer",
                   "minimum": 1
                 },
-                "description": "Pull request numbers in landing order."
+                "description": "One or more distinct pull request numbers in landing order (reader check)."
               },
               "refused_attempts": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Number of refused attempts for the current gate. Resets to zero when that gate is replaced."
+                "description": "Count attempts to land the current train gate that were pushed and did not land, with or without a reason from the forge. Count only attempts known to have been pushed. Resets to zero when that gate is replaced."
               }
             },
             "required": [
