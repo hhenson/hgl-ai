@@ -120,7 +120,10 @@ async fn a_pass_on_again_counts_only_when_the_retry_elects_a_builder() {
         let mut retry = away::again(FIRST);
         retry.env.host = mac.worker.route(mac.h.as_ref(), &retry).await.unwrap();
         assert_eq!(retry.env.host.as_deref(), Some(LINUX));
-        let route = format!("doc.builder.request-host.{}.{}", retry.env.kind, retry.env.id);
+        let route = format!(
+            "doc.builder.request-host.{}.{}",
+            retry.env.kind, retry.env.id
+        );
         h.doc_create(&route, json!({"host":LINUX,"passed":true}))
             .await
             .unwrap();
