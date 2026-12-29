@@ -62,7 +62,10 @@ async fn recheck_after_landing(expires: bool) -> Result<()> {
     assert!(saved_gate(&run).await?.is_null());
     let hub = run.fleet.hub("lander");
     let after = hub.doc_get(KEY).await?.unwrap().value;
-    assert_eq!(after["train_wait"]["requests"], json!(["land-36", "land-37"]));
+    assert_eq!(
+        after["train_wait"]["requests"],
+        json!(["land-36", "land-37"])
+    );
 
     ws.run_checked(&["update-ref", first, &first_head], None, None)
         .await?;
