@@ -121,6 +121,8 @@ struct Scene {
     jobs: crate::journal::TrainJobs,
     asked: plan::Asked,
     pairs: Vec<Pair>,
+    /// The wait after work that was not run.
+    again: chrono::Duration,
 }
 
 fn job(draft: &Draft) -> crate::journal::TrainJob {
@@ -163,6 +165,7 @@ impl Scene {
             jobs,
             asked: plan::Asked::new(),
             pairs,
+            again: chrono::Duration::zero(),
         })
     }
 
@@ -199,8 +202,15 @@ impl Scene {
         let originals: Vec<_> = events.iter().collect();
         let lander = hub.connect("lander");
         let saved = (&self.jobs, &self.asked);
-        tip.prove(&lander, &self.gate, &self.planned, saved, &originals)
-            .await
+        tip.prove(
+            &lander,
+            &self.gate,
+            &self.planned,
+            saved,
+            &originals,
+            self.again,
+        )
+        .await
     }
 
     async fn passes(&self) -> Vec<DispatchPass> {
@@ -401,7 +411,7 @@ async fn a_refused_reply_counts_only_while_the_gate_has_no_build_of_it() -> Resu
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_pair_that_failed_or_was_not_run_is_named_and_stops_every_send() -> Result<()> {
+async fn a_failed_pair_is_named_and_one_that_was_not_run_is_asked_for_again() -> Result<()> {
     let mut scene = Scene::new().await?;
     let failed = &mut scene.pairs[0];
     failed.builds("status", json!("fail"));
@@ -413,25 +423,147 @@ async fn a_pair_that_failed_or_was_not_run_is_named_and_stops_every_send() -> Re
     }
     tests.verdict["body"]["word"] = json!("fail");
     let run = tests.run["id"].as_str().unwrap().to_owned();
+    let tests_build = tests.build["id"].as_str().unwrap().to_owned();
     // The request of the middle one is still to be sent.
     scene.pairs.remove(1);
     let waits = scene.waits().await;
     assert!(waits.requests.is_empty());
+    let of = tests_build;
     let why = format!(
-        "bravo linux-x86_64: build failed: {build}; alpha macos-arm64: tests failed: {run}"
+        "bravo linux-x86_64: build failed: {build}; \
+         alpha macos-arm64: tests failed: {run} (build {of})"
     );
     assert_eq!(waits.why, Some(why));
+    let failed: Vec<_> = waits.failures.iter().map(|f| f.failed_id()).collect();
+    assert_eq!(failed, [&*build, &*run]);
 
     let mut scene = Scene::new().await?;
     let pair = &mut scene.pairs[1];
     pair.said = 1;
     pair.built["env"]["kind"] = json!("evt.builder.not_run");
     pair.built["env"]["v"] = json!(1);
+    pair.built["env"]["time"] = json!("19700101T000000Z");
     pair.built["body"]["reason"] = json!("no builder for this platform");
+    // Nobody failed. The next request follows the one that was not run, once its wait is over.
+    let (revision, own) = scene.planned[1].clone();
+    let waits = scene.waits().await;
+    assert_eq!(waits.requests.len(), 1);
+    assert!(waits.failures.is_empty() && waits.why.is_none());
+    assert_ne!(waits.requests[0].id, own.id);
+    let again = waits.requests[0].clone();
+    scene.jobs.insert(again.id.clone().unwrap(), job(&again));
+    scene.again = chrono::Duration::days(100_000);
     let waits = scene.waits().await;
     assert!(waits.requests.is_empty());
+    let why = "alpha linux-x86_64: not run: no builder for this platform";
+    assert_eq!(waits.why.as_deref(), Some(why));
+    // The second try proves the pair.
+    let first = std::mem::replace(
+        &mut scene.pairs[1],
+        Pair::of(&scene.gate.tip().tree, revision, &again),
+    );
+    scene.passes().await;
+
+    // A request that is itself at fault would not run a second time either.
+    scene.pairs[1] = first;
+    scene.again = chrono::Duration::zero();
+    scene.pairs[1].built["body"]["not_run_cause"] = json!("invalid-request");
+    let waits = scene.waits().await;
+    assert!(waits.requests.is_empty() && waits.failures.is_empty());
     let why = "alpha linux-x86_64: build not run: no builder for this platform";
     assert_eq!(waits.why.as_deref(), Some(why));
+    assert!(waits.stuck);
+    Ok(())
+}
+
+/// A failure beside one that needs a person says nothing for sure, and does not hide it.
+#[tokio::test(start_paused = true)]
+async fn a_request_at_fault_or_a_contradiction_comes_before_a_failure() -> Result<()> {
+    type Change = fn(&mut Pair);
+    let each: [(&str, Change); 2] = [
+        (
+            "alpha linux-x86_64: build not run: no such recipe",
+            |pair| {
+                pair.said = 1;
+                pair.built["env"]["kind"] = json!("evt.builder.not_run");
+                pair.built["env"]["v"] = json!(1);
+                pair.built["env"]["time"] = json!("19700101T000000Z");
+                pair.built["body"]["reason"] = json!("no such recipe");
+                pair.built["body"]["not_run_cause"] = json!("invalid-request");
+            },
+        ),
+        ("does not prove this gate", |pair| {
+            pair.builds("tree", json!("d".repeat(40)))
+        }),
+    ];
+    for (why, change) in each {
+        for failed in [0, 2] {
+            let mut scene = Scene::new().await?;
+            change(&mut scene.pairs[1]);
+            scene.pairs[failed].builds("status", json!("fail"));
+            scene.pairs[failed].said = 1;
+            let waits = scene.waits().await;
+            assert!(waits.stuck, "{why}");
+            assert!(waits.requests.is_empty() && waits.failures.is_empty());
+            let said = waits.why.unwrap();
+            let (first, then) = said.split_once("; ").unwrap();
+            assert!(first.contains(why), "{said}");
+            assert!(then.contains(": build failed: "), "{said}");
+        }
+    }
+    Ok(())
+}
+
+/// The passes so far can contradict each other before the gate has them all.
+#[tokio::test(start_paused = true)]
+async fn passes_that_contradict_each_other_come_before_a_failure() -> Result<()> {
+    let mut scene = Scene::new().await?;
+    scene.pairs[2].builds("recipe_rev", json!(40));
+    scene.pairs[0].builds("status", json!("fail"));
+    scene.pairs[0].said = 1;
+    let waits = scene.waits().await;
+    assert!(waits.stuck);
+    assert!(waits.requests.is_empty() && waits.failures.is_empty());
+    let why = waits.why.unwrap();
+    let (first, then) = why.split_once("; ").unwrap();
+    assert!(first.starts_with("alpha: different build recipes"), "{why}");
+    assert!(
+        then.starts_with("bravo linux-x86_64: build failed: "),
+        "{why}"
+    );
+    Ok(())
+}
+
+/// A role can have asked for tests of its own on the build of the gate.
+#[tokio::test(start_paused = true)]
+async fn only_the_tests_of_the_gate_itself_are_asked_for_again() -> Result<()> {
+    let own = |scene: &mut Scene, kind: &str| {
+        let pair = &mut scene.pairs[1];
+        pair.verdict["env"]["kind"] = json!("evt.tester.not_run");
+        pair.verdict["env"]["time"] = json!("19700101T000000Z");
+        for (key, value) in [("status", "stopped"), ("reason", "ended"), ("kind", kind)] {
+            pair.verdict["body"][key] = json!(value);
+        }
+        pair.run["status"] = json!("running");
+    };
+    let mut scene = Scene::new().await?;
+    own(&mut scene, "release");
+    assert_eq!(scene.waits().await.requests.len(), 1);
+
+    // Its record says what it was, whatever the event is of.
+    let asked = scene.pairs[1].run["asked"].clone();
+    scene.pairs[1].run["asked"] = json!({"request":{"env":{"id":"custom-1"}}});
+    scene.pairs[1].run["kind"] = json!("custom");
+    let waits = scene.waits().await;
+    assert!(waits.requests.is_empty() && waits.why.is_none());
+
+    // Of a peer's run there is no record here.
+    scene.pairs[1].run["asked"] = asked;
+    scene.pairs[1].run["id"] = json!("20261219-120000-d10001");
+    for (kind, requests) in [("custom", 0), ("rehearsal", 0), ("release", 1)] {
+        own(&mut scene, kind);
+        assert_eq!(scene.waits().await.requests.len(), requests, "{kind}");
+    }
     Ok(())
 }
 

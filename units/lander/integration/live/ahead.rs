@@ -736,6 +736,7 @@ mod train {
     use super::*;
 
     mod live;
+    mod red;
     mod replay;
     mod trial;
     mod units;

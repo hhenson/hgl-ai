@@ -16,14 +16,22 @@ pub(super) enum Proof {
 /// What a gate without its whole proof waits for.
 #[derive(Default)]
 pub(super) struct Waits {
-    /// Empty while a pair cannot pass: the train then waits for a member to be dropped.
+    /// Empty while a pair cannot pass.
     pub(super) requests: Vec<Draft>,
     pub(super) why: Option<String>,
+    /// The pairs that failed. Empty while something else has to be cleared up first.
+    pub(super) failures: Vec<plan::TrainFailure>,
+    /// `why` is of a request at fault or of evidence that disagrees. Nothing that the train
+    /// does ends that, and a failure beside it says nothing for sure.
+    pub(super) stuck: bool,
+    /// Some work has not ended.
+    pub(super) running: bool,
 }
 
 impl Tip {
     /// `jobs`: what the saved `gate` sent, and `asked` the replies to that. `planned` is
-    /// [Tip::unit_plan] of the same gate.
+    /// [Tip::unit_plan] of the same gate. Work that was not run is asked for once more after
+    /// `again`, each time.
     pub(super) async fn prove(
         self,
         hub: &dyn Hub,
@@ -31,6 +39,7 @@ impl Tip {
         planned: &[(u64, Draft)],
         (jobs, asked): (&crate::journal::TrainJobs, &plan::Asked),
         originals: &[&Message],
+        again: chrono::Duration,
     ) -> Result<Proof> {
         gate.check_jobs(jobs)?;
         let targets = gate.targets()?;
@@ -57,8 +66,8 @@ impl Tip {
             .root
             .map(|(change, _)| change.for_train(plan::ask_tag(&ask, after, None)));
         let (mut found, mut waits) = (Vec::new(), Waits::default());
-        // Each that ended, then the first of what else holds the gate up.
-        let (mut ended, mut stuck, mut held, mut refused) = (Vec::new(), None, None, None);
+        // Each that a person has to see to, then the first of what else holds the gate up.
+        let (mut stuck, mut held, mut refused) = (Vec::new(), None, None);
         for ((target, platform), (test_recipe, _)) in pairs.into_iter().zip(planned) {
             let pair = plan::Gate {
                 ask: &ask,
@@ -86,34 +95,41 @@ impl Tip {
             if let Some((id, why)) = refusals.last_key_value() {
                 refused.get_or_insert(format!("{unit} {platform}: {id}: {why}"));
             }
-            match pair.pending(hub, platform, &refusals, true).await {
+            match pair.pending(hub, platform, &refusals, Some(again)).await {
                 Ok(State::Open(draft) | State::Unheard(draft)) => waits.requests.push(*draft),
                 Ok(State::Held(why)) => {
                     held.get_or_insert(format!("{unit} {platform}: {why}"));
                 }
-                Ok(State::Building(_) | State::Testing(_)) => {}
+                Ok(State::Building(_) | State::Testing(_)) => waits.running = true,
                 Ok(State::Pass(_)) => anyhow::bail!("missing train pass revisions"),
                 Err(e) if e.is::<HubError>() => return Err(e),
                 // Its text begins with the platform.
-                Err(e) if plan::is_end(&e) => ended.push(format!("{unit} {e}")),
-                Err(e) => {
-                    stuck.get_or_insert(format!("{unit} {platform}: {e}"));
-                }
+                Err(e) if plan::is_end(&e) => stuck.push(format!("{unit} {e}")),
+                Err(e) => match e.downcast::<plan::TrainFailure>() {
+                    Ok(failure) => waits.failures.push(failure),
+                    Err(e) => stuck.push(format!("{unit} {platform}: {e}")),
+                },
             }
         }
-        if found.len() < planned.len() {
-            if !ended.is_empty() || stuck.is_some() {
+        // Passes that contradict each other say nothing of any member, so this comes before
+        // each failure beside them.
+        if let Err(why) = distinct(&found) {
+            stuck.insert(0, format!("{why:#}"));
+        }
+        if found.len() < planned.len() || !stuck.is_empty() {
+            waits.stuck = !stuck.is_empty();
+            let failed = waits.failures.iter().map(ToString::to_string);
+            let ended: Vec<_> = stuck.into_iter().chain(failed).collect();
+            if !ended.is_empty() {
                 waits.requests.clear();
+            }
+            if waits.stuck {
+                waits.failures.clear();
             }
             waits.why = (!ended.is_empty())
                 .then(|| ended.join("; "))
-                .or(stuck)
                 .or(held)
                 .or(refused);
-            return Ok(Proof::Waiting(waits));
-        }
-        if let Err(why) = distinct(&found) {
-            waits.why = Some(format!("{why:#}"));
             return Ok(Proof::Waiting(waits));
         }
         Ok(Proof::Passed(

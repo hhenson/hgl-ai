@@ -486,7 +486,7 @@ impl Gate<'_> {
         }
         let tree = base.as_ref().map(|base| base.tree.as_str());
         let at = (&*main, tree);
-        match self.work(hub, platform, at, &refusals, false).await {
+        match self.work(hub, platform, at, &refusals, None).await {
             Err(e) if e.is::<HubError>() || is_end(&e) => Err(e),
             _ => Ok(None),
         }
@@ -496,7 +496,7 @@ impl Gate<'_> {
     pub async fn state(&self, hub: &dyn Hub, platform: &str) -> Result<State> {
         match self.pass(hub, platform, None).await? {
             Ok((work, _)) => Ok(State::Pass(work)),
-            Err(refusals) => self.pending(hub, platform, &refusals, false).await,
+            Err(refusals) => self.pending(hub, platform, &refusals, None).await,
         }
     }
 
@@ -509,7 +509,7 @@ impl Gate<'_> {
         ensure!(self.past.is_none(), "a train needs its own gate");
         match self.pass(hub, platform, None).await? {
             Ok((_, pass)) => Ok(Ok(pass)),
-            Err(refusals) => Ok(Err(self.pending(hub, platform, &refusals, false).await?)),
+            Err(refusals) => Ok(Err(self.pending(hub, platform, &refusals, None).await?)),
         }
     }
 
@@ -524,14 +524,14 @@ impl Gate<'_> {
         self.pass(hub, platform, Some(jobs)).await
     }
 
-    /// What a pair without a pass waits for. `units`: it is of a unit train, which no
-    /// failure narrows.
+    /// What a pair without a pass waits for. `again`: it is of a unit train, which asks for
+    /// work that was not run again after this wait.
     pub(crate) async fn pending(
         &self,
         hub: &dyn Hub,
         platform: &str,
         refusals: &BTreeMap<String, String>,
-        units: bool,
+        again: Option<chrono::Duration>,
     ) -> Result<State> {
         // Asked for on an earlier main, it stays there for as long as that counts.
         let on = |past: &Past<'_>| {
@@ -542,7 +542,7 @@ impl Gate<'_> {
             && let Some(base) = self.earlier_main(&main).await
         {
             let at = (&*base.main, Some(base.tree.as_str()));
-            let state = self.work(hub, platform, at, refusals, units).await;
+            let state = self.work(hub, platform, at, refusals, again).await;
             // What neither proves the gate nor ends the ask is asked for anew.
             let anew = |e: &anyhow::Error| !e.is::<HubError>() && !is_end(e);
             if !state.as_ref().is_err_and(anew) {
@@ -550,7 +550,7 @@ impl Gate<'_> {
             }
         }
         let at = (&*self.staged.main, None);
-        self.work(hub, platform, at, refusals, units).await
+        self.work(hub, platform, at, refusals, again).await
     }
 
     /// Where the work stands that was asked for on this main. `tree`: what a build on an
@@ -561,9 +561,16 @@ impl Gate<'_> {
         platform: &str,
         (main, tree): (&str, Option<&str>),
         refusals: &BTreeMap<String, String>,
-        units: bool,
+        again: Option<chrono::Duration>,
     ) -> Result<State> {
+        let units = again.is_some();
         let train = self.change.is_some_and(Change::is_train);
+        // Not of a request that is itself at fault: that would not run either.
+        let later = |m: &Message| {
+            let wait = again.filter(|_| m.body["not_run_cause"] != "invalid-request")?;
+            let why = m.body["reason"].as_str().unwrap_or("no reason given");
+            Some((m.env.time + wait, format!("not run: {why}")))
+        };
         let mut after = String::new();
         let mut seen = BTreeSet::new();
         let mut refused = false;
@@ -634,18 +641,20 @@ impl Gate<'_> {
             };
             // Of a unit train, an event without a record is not its own either.
             let ours = owned.unwrap_or(!(units && unproved));
-            let matches = |b: &&Value| ours && b["id"] == id;
+            let matches = |b: &Value| ours && b["id"] == id;
             // Completion and handoff compete for the same revision before publication.
             // A peer may report either service's saved not-run (README, #6385).
-            if let Some(b) = self
-                .statements("builder", "evt.builder.not_run")
-                .find(matches)
+            if let Some(m) = self
+                .events("builder", "evt.builder.not_run")
+                .find(|m| matches(&m.body))
             {
-                return Err(not_run("build", platform, b));
+                held = Some(later(m).ok_or_else(|| not_run("build", platform, &m.body))?);
+                after = id;
+                continue;
             }
             let Some(b) = self
                 .statements("builder", "evt.builder.built")
-                .find(matches)
+                .find(|b| matches(b))
             else {
                 if owned == Some(true) && sent.is_some() {
                     return Ok(State::Building(id));
@@ -686,8 +695,9 @@ impl Gate<'_> {
                 continue;
             }
             if b["status"] != "pass" {
-                if train && !units {
-                    return Err(self.failure(hub, platform, &request, b, None).await?.into());
+                if train || units {
+                    let failure = self.failure(hub, platform, &request, b, None, units);
+                    return Err(failure.await?.into());
                 }
                 return Err(failed("build", platform, &id));
             }
@@ -702,22 +712,26 @@ impl Gate<'_> {
                     continue;
                 }
                 if v["word"] != "pass" {
-                    if train && !units {
-                        return Err(self
-                            .failure(hub, platform, &request, b, Some(v))
-                            .await?
-                            .into());
+                    if train || units {
+                        let failure = self.failure(hub, platform, &request, b, Some(v), units);
+                        return Err(failure.await?.into());
                     }
                     return Err(failed("tests", platform, run));
                 }
                 let why = refusals.get(&id).map_or("no reason known", String::as_str);
                 anyhow::bail!("{platform}: the pass {id} does not prove this gate: {why}");
             }
-            if let Some(b) = self
-                .statements("tester", "evt.tester.not_run")
-                .find(|b| b["build"] == id)
-            {
-                return Err(not_run("tests", platform, b));
+            let mut unrun = None;
+            let told = self.events("tester", "evt.tester.not_run");
+            for m in told.filter(|m| m.body["build"] == id) {
+                if unrun.is_none() && tests_of_gate(hub, &m.body).await? {
+                    unrun = Some(m);
+                }
+            }
+            if let Some(m) = unrun {
+                held = Some(later(m).ok_or_else(|| not_run("tests", platform, &m.body))?);
+                after = id;
+                continue;
             }
             return Ok(State::Testing(id));
         }
@@ -726,6 +740,27 @@ impl Gate<'_> {
 
 const BUILD: &str = "doc.builder.build";
 const RUN: &str = "doc.tester.run";
+
+/// Whether this record is of the tests that a build starts by itself, or of a repeat of them
+/// that the tester made. Nobody asked for either.
+pub(crate) fn automatic_release(r: &Value) -> bool {
+    r["kind"] == "release"
+        && r["replaces"].is_null()
+        && r["asked"]["event"]["kind"] == "evt.builder.built"
+        && r["asked"]["event"]["build"] == r["build"]
+        && r["asked"]["request"].is_null()
+        && (r["retry_of"].is_null() || r["automatic_retry"] == true)
+}
+
+/// Whether these tests that were not run are those of the gate. A role can have asked for
+/// tests of its own on the same build. A peer can tell of a run that has no record here.
+async fn tests_of_gate(hub: &dyn Hub, told: &Value) -> Result<bool> {
+    let run = told["id"].as_str().unwrap_or_default();
+    Ok(match hub.doc_get(&format!("{RUN}.{run}")).await? {
+        Some(doc) => automatic_release(&doc.value),
+        None => !matches!(told["kind"].as_str(), Some("custom" | "rehearsal")),
+    })
+}
 
 /// Automatic retries retain the original request and get a new build ID.
 pub(crate) fn owns_gate(
@@ -1905,7 +1940,8 @@ pub(crate) mod tests {
                     .await?;
                 events.push(hub.read_at(&sent.place).await?.unwrap());
                 let run = "20261218-000000-cccccc";
-                let row = json!({"id":run,"build":id,"host":"test-a",
+                let row = json!({"id":run,"build":id,"host":"test-a","kind":"release",
+                    "asked":{"event":{"kind":"evt.builder.built","build":id}},
                     "status":"not-run","reason":"host fault"});
                 memory
                     .connect("tester.test-b")

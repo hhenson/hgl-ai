@@ -7,6 +7,7 @@ use crate::{
     landing::{Allowed, Remotes, Staged},
     overrides::{Aside, Outcome as Said, SET_ASIDE},
     past::AskedOn,
+    plan::Told,
     queue::{self, Accepted, LandAsk, Newest, NotNow, Past, Queue, Spent, Withdrawal, in_part},
     review_judge::{Judgement, Outcome},
     review_policy::{MAX_STAGES, is_id},
@@ -72,6 +73,88 @@ pub(crate) struct Search {
     pub passed: BTreeMap<String, u64>,
 }
 
+/// What a red train has cost on this main, beyond the first build of each unit and platform.
+/// It begins with the first repeat or refusal and stays until main moves, so that neither a
+/// member set aside nor a restart begins the count anew.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Red {
+    pub main: String,
+    /// Without those of the gate of now.
+    pub builds: usize,
+    /// The gate of now follows by itself from one before: a probe, what a refusal left or the
+    /// same members again. So its first builds are extra too.
+    #[serde(default)]
+    pub charged: bool,
+    /// The requests of the last gate and of those that wait beside it, and which of them was
+    /// refused for it.
+    #[serde(default)]
+    pub members: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub back: Option<String>,
+}
+
+impl Red {
+    /// Go on to this gate. It follows by itself if nobody joined and nobody left but by a
+    /// refusal. One that waits beside it, as it conflicts with what is left, has not left.
+    fn go_on(&mut self, gate: &TrainGate, queue: &Queue) {
+        let mut next: BTreeSet<_> = gate.members.iter().map(|m| m.request.clone()).collect();
+        let joined = next.iter().any(|new| !self.members.contains(new));
+        let back = self.back.take();
+        let mut left = false;
+        for old in std::mem::take(&mut self.members) {
+            if queue.asks().iter().any(|ask| ask.request == old) {
+                next.insert(old);
+            } else {
+                left |= !next.contains(&old) && Some(&old) != back.as_ref();
+            }
+        }
+        self.charged = !joined && !left;
+        self.members = next;
+    }
+}
+
+/// The builds that one gate can have cost.
+pub(crate) struct Cost<'a> {
+    jobs: &'a TrainJobs,
+    /// How many requests of each unit and platform a builder may have worked on.
+    taken: BTreeMap<(&'a str, &'a str), usize>,
+    charged: bool,
+}
+
+impl<'a> Cost<'a> {
+    pub(crate) fn of(jobs: &'a TrainJobs, answers: &crate::plan::Asked, charged: bool) -> Self {
+        let mut taken = BTreeMap::new();
+        for (id, job) in jobs {
+            let told = answers.get(id).map(|(_, told)| told);
+            if !matches!(told, Some(Told::Late { .. } | Told::Refused { .. })) {
+                *taken.entry(job.target()).or_default() += 1;
+            }
+        }
+        Self {
+            jobs,
+            taken,
+            charged,
+        }
+    }
+
+    /// How many of them were extra.
+    pub(crate) fn extra(&self) -> usize {
+        let free = usize::from(!self.charged);
+        self.taken.values().map(|n| n - free).sum()
+    }
+
+    /// How many more these would be. One that was saved already is counted.
+    pub(crate) fn more(&self, requests: &[Draft]) -> usize {
+        let new = |job: &&Draft| job.id.as_ref().is_none_or(|id| !self.jobs.contains_key(id));
+        let extra = |job: &&Draft| {
+            let platform = crate::builds::platform(&job.body);
+            let unit = job.body["unit"].as_str().unwrap_or_default();
+            self.charged || self.taken.contains_key(&(unit, &*platform))
+        };
+        requests.iter().filter(new).filter(extra).count()
+    }
+}
+
 impl Search {
     pub(crate) async fn current(&self, h: &dyn Hub) -> Result<bool> {
         if (self.good == 0) != self.passed.is_empty() {
@@ -102,6 +185,15 @@ impl Search {
 }
 
 impl TrainGate {
+    /// The members past `good` and within `bad` that touch this unit, by their places. The
+    /// builder gates a unit only at a tip where a member has it as a target.
+    pub(crate) fn touching(&self, unit: &str, good: usize, bad: usize) -> Vec<usize> {
+        let touches = |i: &usize| self.members[*i].targets.iter().any(|t| t.unit == unit);
+        (good..bad.min(self.members.len()))
+            .filter(touches)
+            .collect()
+    }
+
     pub(crate) fn tip(&self) -> &Staged {
         &self.members[self.width() - 1].staged
     }
@@ -111,10 +203,23 @@ impl TrainGate {
         self.restart = Some(hub::new_id());
     }
 
+    /// How many members the gate of now has. Any member can be at fault, as checks read the
+    /// whole checkout and units read each other. The likely ones are halved first: a probe ends
+    /// at the last member of their first half. Where one is left, a probe ends at it and one
+    /// right below it.
     pub(crate) fn width(&self) -> usize {
-        self.search
-            .as_ref()
-            .map_or(self.members.len(), Search::probe)
+        let Some(search) = &self.search else {
+            return self.members.len();
+        };
+        let Some(unit) = &search.failure.unit else {
+            return search.probe();
+        };
+        match self.touching(unit, search.good, search.bad)[..] {
+            [] => search.probe(),
+            [only] if only + 1 == search.bad => only,
+            [only] => only + 1,
+            ref some => some[some.len() / 2 - 1] + 1,
+        }
     }
 
     pub(crate) fn after(&self) -> u64 {
@@ -140,12 +245,17 @@ impl TrainGate {
         };
         let mut seen = BTreeSet::new();
         let sound = !gate.members.is_empty()
-            && gate.targets().is_ok()
             && gate.search.as_ref().is_none_or(|s| {
                 s.bad <= gate.members.len()
                     && s.good.saturating_add(1) < s.bad
-                    && gate.platforms.contains(&s.failure.platform)
+                    && match &s.failure.unit {
+                        None => gate.platforms.contains(&s.failure.platform),
+                        Some(unit) => {
+                            gate.unit_train() && !gate.touching(unit, 0, s.bad).is_empty()
+                        }
+                    }
             })
+            && gate.targets().is_ok()
             && gate.members.iter().all(|m| seen.insert(&m.request))
             && gate
                 .members
@@ -789,6 +899,27 @@ async fn write_once(hub: &dyn Hub, key: &str, value: Value) -> Result<()> {
 struct Refusal {
     ask: LandAsk,
     body: Value,
+    /// Of a member that a red train sent back: what keeps its visit out from then on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    aside: Option<SetAside>,
+}
+
+/// A document that follows from a decision. It is written once that is saved, by whoever holds
+/// the journal, and before the refusal is stated.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SetAside {
+    pub key: String,
+    pub row: Value,
+}
+
+impl SetAside {
+    /// One that is there says the same or was first.
+    async fn write(&self, hub: &dyn Hub) -> Result<()> {
+        match hub.doc_create(&self.key, self.row.clone()).await {
+            Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
 }
 
 /// A gate request, saved before it leaves (hgl-ai#5798). It stays when its entry leaves: the
@@ -858,6 +989,7 @@ struct Kept {
     train_jobs: TrainJobs,
     /// Replies are separate from the membership that determines request IDs.
     train_answers: crate::plan::Asked,
+    train_red: Option<Red>,
     /// By the request of each `queue-renew` whose answer the kit has not recorded: what
     /// it set aside.
     renewed: BTreeMap<String, Vec<String>>,
@@ -883,15 +1015,47 @@ impl Kept {
             train_gate: None,
             train_jobs: TrainJobs::new(),
             train_answers: BTreeMap::new(),
+            train_red: None,
             renewed: BTreeMap::new(),
             untold: None,
         })
     }
 
     fn replace_gate(&mut self, gate: Option<TrainGate>) {
+        let (_, charged) = self.spent();
+        let extra = Cost::of(&self.train_jobs, &self.train_answers, charged).extra();
+        if let Some(old) = self.train_gate.clone().filter(|_| extra > 0) {
+            self.red(&old).builds += extra;
+        }
+        if let (Some(red), Some(next)) = (&mut self.train_red, &gate) {
+            red.go_on(next, &self.queue);
+        }
+        let moved =
+            |red: &mut Red| matches!(&gate, Some(g) if g.members[0].staged.main != red.main);
+        self.train_red.take_if(moved);
         self.train_gate = gate;
         self.train_jobs.clear();
         self.train_answers.clear();
+    }
+
+    /// The extra builds before the gate of now, and whether all of its own are. Those of a
+    /// search are, also where an earlier lander saved it without a count.
+    fn spent(&self) -> (usize, bool) {
+        let searched = self.train_gate.as_ref().is_some_and(|g| g.search.is_some());
+        let red = self.train_red.as_ref().map(|red| (red.builds, red.charged));
+        let (builds, charged) = red.unwrap_or_default();
+        (builds, charged || searched)
+    }
+
+    /// The count of this gate's main, begun here if there is none.
+    fn red(&mut self, gate: &TrainGate) -> &mut Red {
+        self.train_red.get_or_insert_with(|| Red {
+            main: gate.members[0].staged.main.clone(),
+            builds: 0,
+            charged: false,
+            members: gate.members.iter().map(|m| m.request.clone()).collect(),
+            back: None,
+        })
     }
 
     /// The dispatch document with this in it.
@@ -936,6 +1100,9 @@ impl Kept {
             if !self.train_answers.is_empty() {
                 value["train_answers"] = json!(self.train_answers);
             }
+        }
+        if let Some(red) = &self.train_red {
+            value["train_red"] = json!(red);
         }
         if !self.renewed.is_empty() {
             value["renewed"] = json!(self.renewed);
@@ -1583,6 +1750,7 @@ impl Journal {
             train_gate,
             train_jobs,
             train_answers,
+            train_red: part(value, "train_red")?,
             renewed: part(value, "renewed")?.unwrap_or_default(),
             untold,
         })
@@ -2106,6 +2274,10 @@ impl Journal {
         &self.kept.train_answers
     }
 
+    pub(crate) fn train_spent(&self) -> (usize, bool) {
+        self.kept.spent()
+    }
+
     pub(crate) fn train_jobs(&self) -> &TrainJobs {
         &self.kept.train_jobs
     }
@@ -2317,8 +2489,13 @@ impl Journal {
             return Ok(None);
         };
         let mut kept = self.kept.clone();
-        // Its refusal could not be stated, and is not tried again (#4306).
-        kept.refusal = kept.refusal.filter(|r| r.ask != ask);
+        // Its refusal could not be stated, and is not tried again (#4306). What keeps the
+        // visit out is decided all the same, and the refusal has the only copy.
+        if let Some(refusal) = kept.refusal.take_if(|r| r.ask == ask)
+            && let Some(aside) = &refusal.aside
+        {
+            aside.write(self.hub.as_ref()).await?;
+        }
         if ask.under_way {
             // The operator's record tells of it from now on.
             kept.untold = None;
@@ -2542,6 +2719,7 @@ impl Journal {
         kept.refusal = Some(Refusal {
             ask: ask.clone(),
             body,
+            aside: None,
         });
         self.save(kept).await?;
         self.state_refusal().await
@@ -2552,6 +2730,9 @@ impl Journal {
         let Some(refusal) = self.kept.refusal.clone() else {
             return Ok(());
         };
+        if let Some(aside) = &refusal.aside {
+            aside.write(self.hub.as_ref()).await?;
+        }
         let event = Draft::new("evt.lander.refused", refusal.body)
             .id(crate::standing::refused_id(&refusal.ask.request))
             .about(refusal.ask.about());
