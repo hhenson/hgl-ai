@@ -1,5 +1,7 @@
 //! Run the owning program in place, preserving its streams, signals and exit status.
 
+mod worker_client;
+
 use std::io::{self, Write as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
@@ -71,7 +73,10 @@ fn main() {
         std::process::exit(EXIT_FAIL);
     });
     let reply = match hgl_ai_cli::dispatch(&root, &args, |run| {
-        Err(Command::new(root.join(run.program)).args(run.argv).exec())
+        let installed = root.join(run.program);
+        let mut command = worker_client::command(&root, run.unit, run.group, &installed)
+            .unwrap_or_else(|| Command::new(&installed));
+        Err(command.args(run.argv).exec())
     }) {
         Ok(reply) => reply,
         Err(e) => {

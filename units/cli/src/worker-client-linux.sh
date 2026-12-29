@@ -1,3 +1,7 @@
+set -eu
+program=$1 unit=$2 pair=$3
+shift 3
+
 worker_image() {
     shown=$(/usr/bin/systemctl --user show --property=ActiveState,MainPID "$1") || return
     pid=$(printf '%s\n' "$shown" | /usr/bin/awk -F= '
@@ -30,3 +34,4 @@ if [ -x "$pair/$unit" ]; then
         echo "hgl-ai: cannot find a serving $unit slot, using the last installed program" >&2
     fi
 fi
+exec "$program" "$@"

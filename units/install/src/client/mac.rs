@@ -850,7 +850,7 @@ fn moved(sys: &dyn System, name: &str, files: &[PathBuf], program: &Path, user: 
 }
 
 /// Where launchd finds at boot what `install mac-pairs` and a roll keep there.
-pub(super) fn at_boot(name: &str) -> PathBuf {
+fn at_boot(name: &str) -> PathBuf {
     let daemons = Path::new("/Library").join("LaunchDaemons");
     daemons.join(format!("org.hgl-ai.v3.{name}.plist"))
 }

@@ -1,4 +1,8 @@
 # The paired program and its retained images are in root's directory.
+set -eu
+program=$1 unit=$2 pair=$3 bootstrap=$4 boot_plist=$5
+shift 5
+
 worker_pid() {
     /bin/launchctl print "$1" 2>/dev/null |
         /usr/bin/awk -v program="$2" '
@@ -53,3 +57,4 @@ if [ -x "$pair/$unit" ]; then
 elif [ -n "$bootstrap" ] && [ -z "$(worker_pid "$label" "$bootstrap")" ]; then
     echo "hgl-ai: cannot find a serving $unit, using the last installed program" >&2
 fi
+exec "$program" "$@"

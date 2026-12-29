@@ -57,6 +57,72 @@ fn copy(from: &Path, path: &Path) {
 }
 
 #[test]
+fn mac_worker_client_uses_the_selected_image_and_reports_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let pair = dir.path();
+    script(&pair.join("builder"), r#"printf 'new %s\n' "$*""#);
+    script(&pair.join("client-a"), r#"printf 'old %s\n' "$*""#);
+    fs::write(pair.join("client-a.pid"), "boot 101\n").unwrap();
+    let source = include_str!("../src/worker-client-mac.sh")
+        .replace("/bin/launchctl", "launchctl")
+        .replace("/usr/sbin/sysctl", "sysctl");
+    let script = format!(
+        r#"
+launchctl() {{
+    case "$2" in
+        *-a) pid=101 ;;
+        *-b) pid=102 ;;
+        *) return 1 ;;
+    esac
+    [ "$live" = yes ] || return 1
+    printf '%s\n' 'job = {{' "program = $fixture_pair/builder" "pid = $pid" '}}'
+}}
+sysctl() {{ echo boot; }}
+{source}
+"#
+    );
+    for (slot, live, version) in [("a", "yes", "old"), ("b", "yes", "new"), ("b", "no", "new")] {
+        fs::write(pair.join("client-slot"), slot).unwrap();
+        let output = Command::new("/bin/sh")
+            .args(["-c", &script, "hgl-ai", "installed", "builder"])
+            .arg(pair)
+            .args(["bootstrap", "boot.plist", "build", "status", "ID"])
+            .env("live", live)
+            .env("fixture_pair", pair)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            output.stdout,
+            format!("{version} build status ID\n").as_bytes()
+        );
+        assert_eq!(output.stderr.is_empty(), live == "yes");
+    }
+}
+
+#[test]
+fn managed_worker_dispatch_preserves_the_seat_wrapper() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("seat");
+    let root = home.join(".local/bin/v3");
+    fs::create_dir_all(home.join("queue-bridge")).unwrap();
+    let owner = install(&root, "builder", &["build"]);
+    script(
+        &owner,
+        r#"echo 'Only status and log are available on this seat' >&2; exit 2"#,
+    );
+    let pair = dir.path().join("units/builder/bin");
+    fs::create_dir_all(&pair).unwrap();
+    script(&pair.join("builder"), "exit 0");
+    let output = cli(&root).args(["build", "run"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        output.stderr,
+        b"Only status and log are available on this seat\n"
+    );
+}
+
+#[test]
 fn installed_programs_answer_from_the_examples() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

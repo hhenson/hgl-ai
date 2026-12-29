@@ -463,27 +463,18 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
         let root = host.commands();
         let unit = root.join("units").join(name);
         let exe = unit.join(format!("bin/hgl-ai-{name}"));
-        if crate::requests::WORKERS.contains(&name) && host.role != Role::Single {
+        if host.role == Role::Seat && crate::requests::WORKERS.contains(&name) {
             let program = unit.join("bin").join(name);
             self.program(program.clone(), p)?;
-            let select = worker_client(host, name, &program)?;
-            if host.role != Role::Seat {
-                self.add(
-                    exe.clone(),
-                    Input::Script(format!(
-                        "#!/bin/sh\nset -eu\n{select}exec \"$program\" \"$@\"\n"
-                    )),
-                )?;
+            let groups = if name == "builder" {
+                "build|builder"
             } else {
-                let groups = if name == "builder" {
-                    "build|builder"
-                } else {
-                    "test"
-                };
-                self.add(
-                    exe.clone(),
-                    Input::Script(format!(
-                        r#"#!/bin/sh
+                "test"
+            };
+            self.add(
+                exe.clone(),
+                Input::Script(format!(
+                    r#"#!/bin/sh
 set -eu
 # Find the operation as the kit parser does, then pass through the original arguments.
 group_seen=
@@ -511,15 +502,14 @@ if [ -n "$file_value" ]; then
     exit 2
 fi
 case $operation in
-    status|log)
-{select}        exec "$program" "$@" ;;
+    status|log) exec {} "$@" ;;
     help|-h|--help) echo 'Available on this seat: status ID, log ID [--step STEP]' ;;
     *) echo 'Only status and log are available on this seat' >&2; exit 2 ;;
 esac
-"#
-                    )),
-                )?;
-            }
+"#,
+                    arg(&program)?
+                )),
+            )?;
         } else if name == "tree" && crate::places::shared(host) {
             let program = unit.join("bin/tree");
             self.program(program.clone(), p)?;
@@ -886,38 +876,6 @@ esac
             program_mib: s.limits.program_mib,
         })
     }
-}
-
-const MAC_WORKER_CLIENT: &str = include_str!("worker-client-mac.sh");
-
-fn worker_client(host: &Host, name: &str, installed: &Path) -> Result<String> {
-    let program = arg(installed)?;
-    let mut script = format!("program={program}\n");
-    if host.role == Role::Build {
-        let parent = host.home.parent().context("no parent of this home")?;
-        let bootstrap = arg(&parent.join(format!("launch-{name}")))?;
-        script.push_str(&format!("bootstrap={bootstrap}\n"));
-    } else {
-        script.push_str("bootstrap=\n");
-    }
-    let (pair, select) = match host.role {
-        Role::Build | Role::Seat => {
-            let boot_plist = arg(&mac::at_boot(&format!("{name}-a.pair")))?;
-            script.push_str(&format!("boot_plist={boot_plist}\n"));
-            (
-                mac::units(&host.home)?.join(name).join("bin"),
-                MAC_WORKER_CLIENT,
-            )
-        }
-        Role::Hub => (
-            Path::new(crate::pair::ROOT).join(name).join("bin"),
-            include_str!("worker-client-linux.sh"),
-        ),
-        Role::Single => return Ok(script),
-    };
-    let pair = arg(&pair)?;
-    script.push_str(&format!("pair={pair}\nunit={name}\n{select}"));
-    Ok(script)
 }
 
 // The one permitted change of a pinned file: where a deploy reader finds
