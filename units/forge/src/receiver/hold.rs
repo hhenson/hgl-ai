@@ -37,6 +37,7 @@ pub(super) struct Request {
     /// The identity that the attempt names.
     pub receiver: String,
     pub land: Landing,
+    pub tasks: Option<hub::Tasks>,
     pub all: Vec<Update>,
 }
 
@@ -402,11 +403,20 @@ fn held(place: &Place, text: &str) -> Result<()> {
         ask.receiver == identity(place, &ask.dir, ask.repo)?,
         "the attempt names another receiver"
     );
+    if let Some(tasks) = &ask.tasks {
+        let main = ask
+            .all
+            .iter()
+            .find(|u| u.name == cfg.main())
+            .context("missing main")?;
+        tasks.destination(&ask.dir, cfg, main, land)?;
+        land.verify(main, &ask.dir, cfg)?;
+    }
     // The hub shares no transaction with Git, so it is read last. A write that
     // it stored before this read refuses the attempt; a later one follows it.
     if let (Some((settings, hub)), Some(reader)) = (land.evidence(), reader) {
         settings_unchanged(settings, cfg)?;
-        hub::within(&runtime, hub_wait, reader.unchanged(hub))?;
+        hub::within(&runtime, hub_wait, reader.check(hub, ask.tasks.as_ref()))?;
     }
     drop(runtime);
     let (_dir, path) = socket(place)?;

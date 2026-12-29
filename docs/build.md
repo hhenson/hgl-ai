@@ -319,8 +319,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   Only active-recipe builds qualify. A worktree or `--recipe-rev` run,
   including a review import, cannot contribute a candidate.
   A cache the supervisor does not take stays in the job for ordinary slot cleanup.
-  If a passing build's cache was to be saved and could not be, the summary says
-  `C++ cache not saved: <reason>`.
+  If a passing v3 build's cache was to be saved and could not be, the summary says
+  `C++ cache not saved: <reason>`. In v2, publication errors are logged.
 
   Before steps start, the supervisor fetches forge `main` through the lane's
   checkout transport. A matching tree on its first-parent history advances
