@@ -1570,7 +1570,10 @@ fn printed_objects_in_a_log_are_not_a_broken_report() {
         "<function test.<locals>.<lambda> at 0x7f00>",
         "<tests.Graph object at 0x7f00>",
         "<class 'int'>",
+        "<class 'test.<locals>.Graph'>",
+        "<module 'graphs' from 'tests/graphs.py'>",
         "<Color.RED: 1>",
+        "<Color.RED: 'red'>",
     ] {
         let log = failure(object);
         let p = read(&log);
