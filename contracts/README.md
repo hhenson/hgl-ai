@@ -369,13 +369,21 @@ at 4111–4310 for unrelated tasks allow both refs to advance. Replacing
 one with a turn naming PR 12, conflicting names or an unreadable place
 leaves both refs unchanged. If the first relevant turn is a review for
 `Demo` issue 13 at 4200, it matches `demo` issue 13. The receiver reports
-`after` 4110 and `found` 4200 in `receiver-refusal.v1`.
+`after` 4110 and `found` 4200 in `receiver-refusal.v2`.
+
+Use the line prefix `hgl-refused-v2 ` for refusals of recognized v6 and
+v7 attempts with a readable nonce. Report the first blocking EVT message
+in sequence order, skipping validated unrelated turns. Omit `hub` for a
+gap, unreadable place or lost stream. Keep `hgl-refused ` and
+`receiver-refusal.v1` for earlier marks and unreadable attempts. In v1
+check bounds in attempt order and report the first match after the bound.
 
 ### Rollout and recovery
 
-Deploy Forge receivers (#6845), the install access window reader and
-all recovery readers before enabling
-writers (#6850). Include restart, renewal, set-aside and recognition of
+Deploy readers of both refusal prefixes in the lander and log processing
+before Forge emits v2. Deploy Forge receivers (#6845), the install access
+window reader and all recovery readers before enabling writers (#6850).
+Include restart, renewal, set-aside and recognition of
 earlier landings. Keep those readers through rollback while saved attempts
 or reachable marks can name these versions. Disable writers first.
 

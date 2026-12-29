@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "receiver-refusal.v1: why the receiver refused a landing push (units/forge/README.md, \"Receiver\"; hgl-ai#2962). A part: an example is the value. New in v3; v2 has none. It is one line of the receiver's error output, `hgl-refused ` and this value as JSON. The receiver checks twice. A refusal by the first check reaches the lander in the push's output, where Git puts `remote: ` before the line. A refusal by the second check, while Git holds the refs, is certain only in the forge's log. The lander counts and reports with it and never decides by it: only `main` says whether an attempt landed.",
+  "description": "receiver-refusal.v1: why the receiver refused a push that states a landing-attempt.v1 (units/forge/README.md, \"Receiver\"; hgl-ai#2962). A part: an example is the value. New in v3; v2 has none. It is one line of the receiver's error output, `hgl-refused ` and this value as JSON. The receiver checks twice. A refusal by the first check reaches the lander in the push's output, where Git puts `remote: ` before the line. A refusal by the second check, while Git holds the refs, is certain only in the forge's log. The lander counts and reports with it and never decides by it: only `main` says whether an attempt landed.",
   "type": "object",
   "properties": {
     "nonce": {
@@ -15,13 +15,13 @@
       "minLength": 1
     },
     "hub": {
-      "description": "The first bound violated by a later message. For landing-attempt.v1 through v4 check bounds in the attempt's order. For v6 and v7 check EVT places in sequence order under Scoped landing marks in contracts/README.md. Omit `hub` for all other reasons, including a gap, an unreadable place or a lost stream. Report the failure in `reason`.",
+      "description": "The place in the attempt's evidence that the hub has gone past. Absent for every other reason, also where the hub could not be read. The receiver stops at the first such place in the attempt's order, so there can be more.",
       "type": "object",
       "properties": {
         "stream": {"description": "As the attempt states it.", "type": "string", "pattern": "^[A-Za-z0-9_-]+$"},
         "subject": {"description": "As the attempt states it: it can be a filter.", "type": "string", "pattern": "^[^\\s]+$"},
         "after": {"description": "As the attempt states it.", "type": "integer", "minimum": 0},
-        "found": {"description": "The sequence in `stream` of the first message on `subject` after `after` that causes refusal. For v1 through v4 this is the first match. For v6 and v7 skip any unrelated turns passed under Scoped landing marks.", "type": "integer", "minimum": 1}
+        "found": {"description": "The sequence in `stream` of the first message on `subject` after `after`.", "type": "integer", "minimum": 1}
       },
       "required": ["stream", "subject", "after", "found"]
     }
