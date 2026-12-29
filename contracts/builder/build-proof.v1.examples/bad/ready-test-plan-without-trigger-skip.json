@@ -1,0 +1,9 @@
+{
+  "purpose": "ready",
+  "steps": [
+    {"name": "compile", "status": "pass"}
+  ],
+  "test_plan": [
+    {"name": "slow", "left_for": "train"}
+  ]
+}

@@ -330,11 +330,16 @@ async fn a_landed_stack_stops_the_queued_prefix_test_and_late_build() -> Result<
     tester.doc_create(&key, run).await?;
     let work = Work::default();
     let prefix = [&ask];
-    let cancel = work.covered(&lander, &prefix, &sent, seconds(30));
+    let tip = "e".repeat(40);
+    let cancel = work.covered(&lander, &prefix, &tip, &sent, seconds(30));
     let (_, request) = tokio::try_join!(cancel, receive(&tester, "tester"))?;
+    let reason = format!("ended: replaced by {tip}");
     assert_eq!(request.body["id"], id);
+    assert_eq!(request.body["reason"], reason);
     for row in sent {
-        assert!(is_stopped(&lander, &row.build).await?);
+        let key = format!("doc.lander.cancel.{}", row.build);
+        let stop = lander.doc_get(&key).await?.unwrap();
+        assert_eq!(stop.value["reason"], reason);
     }
     Ok(())
 }

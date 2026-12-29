@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "file.builder.recipe.v2: v1 with each step `step.v2`, whose `on` can name `train` (hgl-ai#6210). It takes each file that v1 takes, so a reader of v2 needs no other; the file does not name its version. `units/<unit>/recipe.toml`, read as JSON: the unit's build recipe (builder card). v2's `Recipe` (crates/build-client/src/recipe.rs), each step `step.v2`; v2's recipes (`recipes/*.toml`) read as it. Added: `unit`, `left_out`. The build steps of v2's one file per repository come here; its test steps go to `tests.toml`. A reader keeps the rest of v2's `Recipe::validate`, which these words cannot say: at least one step, no step name twice, and each step's own checks (`step.v2`). The reserved unit `repository` (contracts/README.md) has its file at the root, `recipe.toml`, which names `unit = \"repository\"`.",
+  "type": "object",
+  "properties": {
+    "repo": {"$ref": "file.builder.recipe.v1.schema.json#/properties/repo"},
+    "unit": {"$ref": "file.builder.recipe.v1.schema.json#/properties/unit"},
+    "flakes": {"$ref": "file.builder.recipe.v1.schema.json#/properties/flakes"},
+    "env": {"$ref": "file.builder.recipe.v1.schema.json#/properties/env"},
+    "inert": {"$ref": "file.builder.recipe.v1.schema.json#/properties/inert"},
+    "step": {"type": "array", "items": {"$ref": "step.v2.schema.json"}},
+    "source": {"$ref": "file.builder.recipe.v1.schema.json#/properties/source"},
+    "git": {"$ref": "file.builder.recipe.v1.schema.json#/properties/git"},
+    "generated": {"$ref": "file.builder.recipe.v1.schema.json#/properties/generated"},
+    "left_out": {"$ref": "file.builder.recipe.v1.schema.json#/properties/left_out"}
+  },
+  "required": ["repo", "step"]
+}

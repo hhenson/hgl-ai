@@ -726,11 +726,14 @@ impl Lander {
         show: impl FnOnce(&Journal),
     ) -> Result<()> {
         if journal.recover(remotes).await?.is_some() {
-            let prefix = journal.record().expect("landed").stack_prefix();
+            let record = journal.record().expect("landed");
+            let prefix = record.stack_prefix();
             if !prefix.is_empty() {
                 let wait = seconds(self.settings.current().figures.ask_seconds);
                 let h = self.hub.as_ref();
-                let stop = self.cancellations.covered(h, &prefix, journal.sent(), wait);
+                let tip = &record.staged.merge;
+                let sent = journal.sent();
+                let stop = self.cancellations.covered(h, &prefix, tip, sent, wait);
                 if let Err(e) = stop.await {
                     tracing::warn!(why = %e, "could not stop a shorter gate");
                 }

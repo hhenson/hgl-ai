@@ -385,13 +385,14 @@ impl Work {
         &self,
         h: &dyn Hub,
         prefix: &[&LandAsk],
+        tip: &str,
         sent: &[SentGate],
         wait: chrono::Duration,
     ) -> Result<()> {
-        let reason = "ended: landed with a longer stack";
+        let reason = format!("ended: replaced by {tip}");
         let unrecorded =
             |row: &SentGate| prefix.iter().any(|a| a.pr == row.pr && a.head == row.head);
-        self.stop_unrecorded(h, sent, reason, unrecorded).await?;
+        self.stop_unrecorded(h, sent, &reason, unrecorded).await?;
         let shorter = |b: &Value| {
             let about = &b["asked"]["request"]["env"]["about"];
             b["purpose"] == "gate"
@@ -399,7 +400,7 @@ impl Work {
                     .iter()
                     .any(|a| b["repo"] == a.repo && about["pr"] == a.pr && b["head"] == a.head)
         };
-        self.stop(h, reason, shorter, wait).await
+        self.stop(h, &reason, shorter, wait).await
     }
 
     /// `sent`: the saved requests of the repository.
