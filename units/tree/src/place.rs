@@ -520,6 +520,8 @@ impl Trees {
                     Ok(place) if place.root == entry.path() && place.suffix.is_none() => {
                         places.push(place)
                     }
+                    // A place that cannot be looked at is not left out of the list.
+                    Err(e @ TreeError::Io { .. }) => return Err(e),
                     _ => tracing::warn!(path = %entry.path().display(), "no place of a task"),
                 }
             }
