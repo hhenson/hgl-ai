@@ -1015,16 +1015,13 @@ fn printed_object(rest: &[u8]) -> Option<usize> {
             _ => end += 1,
         }
     }
-    // The name ends where a tag's name ends: at any white space (see parse_tag) or at '<'.
+    // The name ends where a tag's name ends: at any white space (see parse_tag).
     let object = std::str::from_utf8(&rest[1..end]).ok()?;
-    let (name, _) = object
-        .split_once(|c: char| c.is_whitespace() || c == '<')
-        .unwrap_or((object, ""));
-    let (_, value) = object.split_once(char::is_whitespace)?;
+    let (name, value) = object.split_once(char::is_whitespace)?;
     let is_name = name
         .chars()
         .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':'));
-    if !is_name || report_element(name.trim_end_matches(':').as_bytes()) {
+    if name.is_empty() || !is_name || report_element(name.trim_end_matches(':').as_bytes()) {
         return None;
     }
     let quote = |c| matches!(c, '"' | '\'');
@@ -1074,6 +1071,9 @@ fn text_that_is_no_printed_object_keeps_an_earlier_failure() {
         ("<wrapper: 1oops>", false),
         ("<class 'int' \"unfinished>", false),
         ("<testcase: 1>", false),
+        ("<\u{a0}testcase at 0x7f00>", false),
+        ("<class<lambda>\"unfinished 'int'>", false),
+        ("<function t.<locals>.<lambda> at 0x7f00>", true),
     ] {
         for space in ["", "\n"] {
             let log = format!("{prefix}{space}{passed}");
