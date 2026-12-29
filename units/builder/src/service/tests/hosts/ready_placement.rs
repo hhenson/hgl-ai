@@ -965,6 +965,43 @@ async fn an_operators_retry_of_a_stopped_ready_is_placed() {
     assert!(a.worker.over(a.h.as_ref(), &row).await.unwrap().is_some());
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_ready_without_a_life_is_placed_after_cleanup() {
+    let (memory, _) = setup();
+    let site = Site::scripted(&memory, LINUX).await;
+    let h = site.h.as_ref();
+    enable(&site);
+    site.worker.admit();
+    let _busy = site.worker.slots.acquire().await.unwrap();
+    offer(&memory, LINUX, json!(["demo"]), 0).await;
+    had_place(h, LINUX, "demo", 12).await;
+    let end = decided((&memory, h), "landed", ("demo", 12), 5).await;
+    site.worker.handle(site.h.clone(), &end).await.unwrap();
+    let evt = h.stream_state(landing::EVT).await.unwrap();
+    let part = json!({"builds":[],"landed_seq":5,"landed_evt":evt.created});
+    let landed = site.worker.record_landing(h, "demo", 12, part);
+    landed.await.unwrap();
+    let name = landing::landing(h, "demo", 12);
+    let saved = h.doc_get(&name).await.unwrap().unwrap();
+    assert_eq!(saved.value["done"], true);
+    pass_place(&memory);
+
+    let ask = placement::role_request(SECOND);
+    assert!(ask.body.get("life").is_none());
+    assert_eq!(accept(&site, &ask).await.unwrap(), SECOND);
+    let placement = look(&site, SECOND);
+    tokio::pin!(placement);
+    let placed = tokio::select! {
+        result = &mut placement => result,
+        _ = answer(&memory, LINUX) => placement.await,
+    };
+    assert!(placed.unwrap());
+    let row = get(h, SECOND).await.unwrap().value;
+    assert_eq!(row["status"], "queued", "{row}");
+    assert_eq!(row["ready_placement"], "room for both queues");
+    assert!(row["not_run_cause"].is_null(), "{row}");
+}
+
 /// Only a new build has to know how far EVT is.
 #[tokio::test(start_paused = true)]
 async fn a_request_that_was_accepted_is_answered_again_without_a_look_at_evt() {
