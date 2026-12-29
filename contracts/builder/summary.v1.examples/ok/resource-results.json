@@ -20,7 +20,7 @@
       "mode": "plain",
       "key": "1111111111111111111111111111111111111111111111111111111111111111",
       "status": "made",
-      "artifact": "artifacts/support/plain.tar",
+      "artifact": "artifacts/@resource/support_lib/plain.tar",
       "digest": "2222222222222222222222222222222222222222222222222222222222222222"
     },
     {
@@ -28,7 +28,7 @@
       "mode": "sanitized",
       "key": "3333333333333333333333333333333333333333333333333333333333333333",
       "status": "taken",
-      "artifact": "artifacts/support/sanitized.tar",
+      "artifact": "artifacts/@resource/support_lib/sanitized.tar",
       "digest": "4444444444444444444444444444444444444444444444444444444444444444"
     },
     {

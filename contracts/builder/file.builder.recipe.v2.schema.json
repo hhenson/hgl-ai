@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "file.builder.recipe.v2: v1 with each step `step.v2`, whose `on` can name `train` (hgl-ai#6210). It takes each file that v1 takes, so a reader of v2 needs no other; the file does not name its version. `units/<unit>/recipe.toml`, read as JSON: the unit's build recipe (builder card). v2's `Recipe` (crates/build-client/src/recipe.rs), each step `step.v2`; v2's recipes (`recipes/*.toml`) read as it. Added: `unit`, `left_out`. The build steps of v2's one file per repository come here; its test steps go to `tests.toml`. A reader keeps the rest of v2's `Recipe::validate`, which these words cannot say: at least one step, no step name twice, and each step's own checks (`step.v2`). The reserved unit `repository` (contracts/README.md) has its file at the root, `recipe.toml`, which names `unit = \"repository\"`.",
+  "description": "file.builder.recipe.v2: v1 with each step `step.v2`, whose `on` can name `train` (hgl-ai#6210). It takes each file that v1 takes, so a reader of v2 needs no other; the file does not name its version. `units/<unit>/recipe.toml`, read as JSON: the unit's build recipe (builder card). v2's `Recipe` (crates/build-client/src/recipe.rs), each step `step.v2`; v2's recipes (`recipes/*.toml`) read as it. Added: `unit`, `left_out`, `resource`. The build steps of v2's one file per repository come here; its test steps go to `tests.toml`. A reader keeps the rest of v2's `Recipe::validate`, which these words cannot say: at least one step, no step name twice, and each step's own checks (`step.v2`). The reserved unit `repository` (contracts/README.md) has its file at the root, `recipe.toml`, which names `unit = \"repository\"`.",
   "type": "object",
   "properties": {
     "repo": {"$ref": "file.builder.recipe.v1.schema.json#/properties/repo"},
@@ -10,42 +10,9 @@
     "inert": {"$ref": "file.builder.recipe.v1.schema.json#/properties/inert"},
     "step": {"type": "array", "items": {"$ref": "step.v2.schema.json"}},
     "resource": {
-      "description": "Repository-built directories. Refuse duplicate (name, mode) pairs, empty paths or platforms, and commands and paths that fail the corresponding step checks. Run each producer from the recipe directory under the same execution limits as a step. Output names its one directory relative to that directory and must resolve inside the checkout.",
+      "description": "Repository-built directories. Refuse duplicate (name, mode) pairs, empty paths or platforms, and commands and input paths that fail the corresponding step checks. Run each producer from the recipe directory, with the recipe-level env and the default limits of a step that declares neither time nor memory limits.",
       "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "name": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9_]{0,39}$"
-          },
-          "paths": {
-            "$ref": "step.v1.schema.json#/properties/paths",
-            "description": "All checkout-relative source inputs the producer can read. The key covers the producer command, the contents of every source it can read (including scripts and generated inputs), the platform including architecture, the toolchain, all required SDKs, and the mode. Determine the key from the actual inputs. Publish under it only when that complete input set is established so a change awaiting review cannot publish under the key of different inputs."
-          },
-          "run": {
-            "$ref": "step.v1.schema.json#/properties/run"
-          },
-          "platforms": {
-            "$ref": "step.v1.schema.json#/properties/platforms"
-          },
-          "mode": {
-            "$ref": "step.v1.schema.json#/properties/name"
-          },
-          "output": {
-            "type": "string",
-            "pattern": "^([^./\\\\:][^/\\\\:]*|\\.[^./\\\\:][^/\\\\:]*|\\.\\.[^/\\\\:]+)(/([^./\\\\:][^/\\\\:]*|\\.[^./\\\\:][^/\\\\:]*|\\.\\.[^/\\\\:]+))*$"
-          }
-        },
-        "required": [
-          "name",
-          "paths",
-          "run",
-          "platforms",
-          "mode",
-          "output"
-        ]
-      }
+      "items": {"$ref": "resource.v1.schema.json"}
     },
     "source": {"$ref": "file.builder.recipe.v1.schema.json#/properties/source"},
     "git": {"$ref": "file.builder.recipe.v1.schema.json#/properties/git"},

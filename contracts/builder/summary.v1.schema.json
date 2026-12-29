@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "summary.v1: v2's `Summary` (crates/proto/src/build.rs), whole, with its wire names, its value types and its required fields (those without `serde(default)`). A part, not a message: an example is the value. The one definition of a run's summary: `evt.builder.built`, `evt.builder.not_run`, `doc.builder.build`, `evt.tester.verdict`, `evt.tester.not_run`, `doc.tester.run` and the notes `note.build` and `note.test` take it by `$ref` and add their own fields beside it. Who fills what: the builder the rows of build steps and no `tests`; the tester the rows of test steps, `tests` and the verdict. What names the run is the same in both. Added: `arch`, `usual_ms`, `admission`, and `reserved_bytes`, `peak_at_us` and `left_for` of a step.",
+  "description": "summary.v1: v2's `Summary` (crates/proto/src/build.rs), whole, with its wire names, its value types and its required fields (those without `serde(default)`). A part, not a message: an example is the value. The one definition of a run's summary: `evt.builder.built`, `evt.builder.not_run`, `doc.builder.build`, `evt.tester.verdict`, `evt.tester.not_run`, `doc.tester.run` and the notes `note.build` and `note.test` take it by `$ref` and add their own fields beside it. Who fills what: the builder the rows of build steps and no `tests`; the tester the rows of test steps, `tests` and the verdict. What names the run is the same in both. Added: `arch`, `usual_ms`, `admission`, and `reserved_bytes`, `peak_at_us` and `left_for` of a step, and `resources`.",
   "type": "object",
   "properties": {
     "v": {"description": "v2 `BUILD_VERSION`.", "const": 1},
@@ -197,27 +197,21 @@
       "items": {
         "type": "object",
         "properties": {
-          "name": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9_]{0,39}$"
-          },
-          "mode": {
-            "$ref": "step.v1.schema.json#/properties/name"
-          },
+          "name": {"$ref": "resource.v1.schema.json#/properties/name"},
+          "mode": {"$ref": "resource.v1.schema.json#/properties/mode"},
           "key": {
             "type": "string",
             "pattern": "^[0-9a-f]{64}$",
             "description": "Resource input key (file.builder.recipe.v2)."
           },
           "artifact": {
-            "description": "Reference for fetching the kept bytes of the output directory.",
-            "type": "string",
-            "minLength": 1
+            "$ref": "req.builder.artifact.v1.schema.json#/properties/step",
+            "description": "Reserved path artifacts/@resource/NAME/MODE.tar. Fetch with req.builder.artifact.v1 using this path as step and this build ID for both made and taken. The tar contains the contents of output at its root."
           },
           "digest": {
             "type": "string",
             "pattern": "^[0-9a-f]{64}$",
-            "description": "SHA-256 of the bytes fetched by the artifact reference."
+            "description": "SHA-256 of the complete tar bytes fetched by the artifact reference."
           }
         },
         "required": [

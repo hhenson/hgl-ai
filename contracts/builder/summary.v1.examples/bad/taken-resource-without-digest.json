@@ -20,7 +20,7 @@
       "mode": "plain",
       "key": "1111111111111111111111111111111111111111111111111111111111111111",
       "status": "taken",
-      "artifact": "artifacts/support/plain.tar"
+      "artifact": "artifacts/@resource/support_lib/plain.tar"
     }
   ]
 }
