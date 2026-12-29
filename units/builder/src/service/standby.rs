@@ -241,6 +241,14 @@ impl Hub for Standby {
     async fn read_at(&self, place: &Place) -> Result<Option<Message>> {
         self.hub.read_at(place).await
     }
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+    ) -> Result<hgl_ai_kit::EventStep> {
+        self.hub.event_next(filters, after, through).await
+    }
     async fn stream_state(&self, of: &str) -> Result<hgl_ai_kit::StreamState> {
         self.hub.stream_state(of).await
     }

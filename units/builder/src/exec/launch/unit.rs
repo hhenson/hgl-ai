@@ -119,6 +119,25 @@ mod tests {
     use crate::git::Git;
 
     #[test]
+    fn an_unproven_tree_list_does_not_fence_checkout_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = Local::new(dir.path().into(), Default::default(), Git::default())
+            .recorded_with(Method::Rlimit)
+            .unwrap();
+        let launcher = local.unit_launcher().unwrap();
+        let mut command = launcher.start("tree list", &[], &[]).unwrap();
+        command.open_unit(u32::MAX, 1, &mut Vec::new()).unwrap();
+        assert!(
+            command
+                .finish_unit(&BuildStop::default(), Some(0), || false)
+                .is_err()
+        );
+        assert!(local.sweep_commands().is_err());
+        local.settle(None).unwrap();
+        local.settle_tree().unwrap();
+    }
+
+    #[test]
     fn an_unproven_tree_fences_the_checkout_here_and_after_takeover() {
         for stopped in [false, true] {
             let dir = tempfile::tempdir().unwrap();
