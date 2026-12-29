@@ -24,6 +24,7 @@ use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
 use std::{cell::RefCell, fs::File, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
 
+pub(crate) mod follow;
 pub(crate) mod probe;
 mod test_writer;
 

@@ -535,9 +535,11 @@ offer still stands. A failed or inconclusive check keeps the attempt and
 shows the PR in live health. A closed or landed PR retires its attempt.
 A negative check releases the PR. A new attempt requires a live offer
 and fresh checks. A separate record under the attempt key keeps both
-pinned commits, the observed remote head, the head and revision seen
-in PR state, and the original Ready. A lagging state snapshot or a metadata
-update alone does not trigger another check. Under the work lock the
+pinned commits, the observed remote head, the original Ready, and the PR
+head and revision from before the check. This preserves a push that
+arrives while the checker replies. If PR state was missing, the first
+head that differs from the observed remote head triggers a recheck.
+An unchanged lagging head or a metadata update alone does not. Under the work lock the
 original host selects a pair whose branch moved without another author
 turn and checks once more for a delayed push. Only the merge commit
 proved by the check can receive the Ready, even when the branch has

@@ -248,10 +248,10 @@ published has a number: the next one after the last tag, or the one in the repos
 version file, whose change lands first, as any other. The owner decided on 2026-12-24 that
 a release with every proof there needs no yes (hgl-ai#4341).
 
-**What a gate runs (builder 2 and 9; requirement 3).** `design/`: one recipe for each
-repository; the changed paths choose the steps.
-v3: one short recipe for each unit of hgl-ai; the changed unit chooses; a unit's
-integration tier runs when that unit changes.
+**What a gate runs (builder 2 and 9; requirement 3).** `design/` gives each repository
+one recipe. Changed paths choose the gate steps. In v3 each changed unit of hgl-ai has
+its own short recipe. In both designs hgl-ai runs integration tests outside the gate,
+nightly, for releases and on request. Other repositories keep their path rules.
 Why: the path lists select most steps for most changes and still miss tests (page 1;
 hgl-ai#2356). Given up: choosing steps inside a unit. A repository that is one unit keeps
 its one recipe and its path lists. Requirement 2 holds: an integration step covers one

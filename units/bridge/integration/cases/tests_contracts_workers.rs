@@ -3928,6 +3928,64 @@ async fn an_idle_offer_pushes_once_and_projects_ready_without_a_turn() {
 
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
+async fn a_push_during_a_negative_check_is_rechecked_even_without_prior_state() {
+    use tokio::io::AsyncWriteExt;
+
+    for known in [true, false] {
+        let mut w = W::new().await;
+        let running = w.start().await;
+        w.bind("impl", 1).await;
+        running.stop().await.unwrap();
+
+        let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
+        let state = w.h.p.connect("state");
+        let pr = "doc.state.pr.demo.44";
+        let mut row = json!({"repo":"demo","number":44,"head":H1});
+        let before = if known {
+            Some(state.doc_create(pr, row.clone()).await.unwrap())
+        } else {
+            None
+        };
+        let key = "doc.bridge.following.demo.44";
+        let body = json!({"branch":"topic","text":"Checked"});
+        let flight = json!({"repo":"demo","issue":12,"pr":44,"head":H1,"main":H2,
+            "offer_revision":31,"host":PLAYED_HOST,
+            "ready":{"seat":worker("impl"),"role":"implementor","source":"original-ready",
+                "body":body,"account":"login","model":"model-a"}});
+        bridge.doc_create(key, flight).await.unwrap();
+        w.roles.answer(1, json!({"outcome":"not_pushed","head":H1}));
+        w.roles.answers(json!({"outcome":"pushed","head":H3}));
+        w.roles.gate(1);
+        let running = w.start().await;
+        // The checker has read its negative answer but cannot return it yet.
+        let mut gate = w.roles.at_gate(&w.h.p.hub, 1).await;
+        row["head"] = json!(H3);
+        if let Some(at) = before {
+            state.doc_update(pr, row, at).await.unwrap();
+        } else {
+            state.doc_create(pr, row).await.unwrap();
+        }
+        gate.write_all(b"\n").await.unwrap();
+
+        let journal = "doc.bridge.follow.demo.44";
+        let saved = tokio::select! {
+            row = w.until(journal, |row| row["sent"].is_string()) => row,
+            () = w.beats(120) => panic!("lost delayed push with known state {known}"),
+        };
+        running.stop().await.unwrap();
+        assert_eq!(saved["result"], H3);
+        let calls = std::fs::read_to_string(w.roles.0.join("recovery")).unwrap();
+        assert_eq!(calls.lines().count(), 2);
+        let ready = w.h.events("evt.roles.ready");
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].body, body);
+        assert_eq!(ready[0].env.about.as_ref().unwrap().head.as_deref(), Some(H3));
+        w.check();
+    }
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
 async fn an_uncertain_push_without_an_offer_only_checks_ancestry() {
     let mut w = W::new().await;
     let running = w.start().await;

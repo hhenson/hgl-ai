@@ -784,13 +784,20 @@ impl Input {
 
     // A negative proof ends the attempt. Keep its evidence under a
     // separate key so a fresh offer can compete for the vacant PR slot.
-    async fn remember(&self, bus: &Bus, flight: &str, doc: &Doc, head: &Value) -> Result<()> {
+    async fn remember(
+        &self,
+        bus: &Bus,
+        flight: &str,
+        doc: &Doc,
+        head: &Value,
+        before: Option<&Doc>,
+    ) -> Result<()> {
         let key = format!("{flight}.{}", self.id(false));
         let mut row = doc.value.clone();
         row["observed"] = head.clone();
-        // The forge and state can disagree already at the first check.
-        // Do not spend the recheck on that same disagreement.
-        if let Some(pr) = self.state_pr(bus).await? {
+        // State may already lag the forge. Only the pre-check snapshot
+        // can distinguish that lag from a push arriving during the check.
+        if let Some(pr) = before {
             row["state_head"] = pr.value["head"].clone();
             row["state_revision"] = json!(pr.revision.0);
         }
@@ -832,9 +839,9 @@ impl Input {
             {
                 continue;
             }
-            if pr["head"] == doc.value["observed"] || !doc.value["state_head"].is_string() {
-                // State caught up with the check, or this is the first
-                // state observation. Establish a baseline for later moves.
+            if pr["head"] == doc.value["observed"] {
+                // With no pre-check state, only a first head matching
+                // the remote observation can safely become the baseline.
                 let mut row = doc.value;
                 row["state_head"] = pr["head"].clone();
                 row["state_revision"] = json!(state.revision.0);
@@ -985,7 +992,9 @@ impl Input {
         {
             if doc.value["recheck"] != true {
                 let head = &result["head"];
-                selected.remember(bus, &flight, doc, head).await?;
+                selected
+                    .remember(bus, &flight, doc, head, state.as_ref())
+                    .await?;
             }
             bus.hub.doc_delete(&flight, saved).await?;
             return Ok(());
@@ -1226,12 +1235,15 @@ mod tests {
         let moved = "d".repeat(40);
         let mut pr = json!({"repo":"demo","number":40,"head":intermediate});
         let at = state.doc_create(key, pr.clone()).await?;
+        let before = first.state_pr(&bus).await?;
         for (input, observed) in [(&first, &moved), (&second, &remote)] {
             let mut doc = offer(&bus);
             doc.value = json!(input);
             doc.value["host"] = json!(bus.host()?);
             let head = json!(observed);
-            input.remember(&bus, flight, &doc, &head).await?;
+            input
+                .remember(&bus, flight, &doc, &head, before.as_ref())
+                .await?;
         }
 
         // Neither the stale intermediate head nor a newer revision with

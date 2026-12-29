@@ -292,6 +292,10 @@ impl Script {
     }
     async fn release(&self, hub: &MemoryHub, run: usize) {
         use tokio::io::AsyncWriteExt;
+        let mut stream = self.at_gate(hub, run).await;
+        let _ = stream.write_all(b"\n").await;
+    }
+    async fn at_gate(&self, hub: &MemoryHub, run: usize) -> tokio::net::TcpStream {
         let listener = self
             .1
             .lock()
@@ -301,10 +305,7 @@ impl Script {
         let listener = tokio::net::TcpListener::from_std(listener).unwrap();
         tokio::select! {
             biased;
-            accepted = listener.accept() => {
-                let (mut stream, _) = accepted.unwrap();
-                let _ = stream.write_all(b"\n").await;
-            }
+            accepted = listener.accept() => accepted.unwrap().0,
             () = hub.until(|h| turn_crashed(h).is_some()) => {
                 panic!("{}", turn_crashed(hub).unwrap());
             }

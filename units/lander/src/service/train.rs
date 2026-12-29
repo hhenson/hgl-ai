@@ -9,6 +9,7 @@ mod formation;
 mod isolate;
 mod passed;
 mod proof;
+mod solo;
 use formation::Tip;
 use proof::Proof;
 
@@ -134,6 +135,7 @@ impl Train {
             staged,
             overlaps,
             targets,
+            recipe_wait: None,
         })
     }
 
@@ -671,6 +673,13 @@ impl Lander {
         let mut deferred = BTreeSet::new();
         let mut ready = Vec::new();
         let mut statuses = Vec::new();
+        let limits = s.recipe_limits(&lane.repo);
+        let mut solo: Option<solo::Solo<'_>> = None;
+        let waiting: BTreeMap<_, _> = order
+            .iter()
+            .filter(|m| m.recipe_wait.is_some())
+            .map(|m| (&m.request, m))
+            .collect();
         for entry in ordered {
             let (ask, place) = entry;
             // Give the pinned gate its landing decision before judging another train.
@@ -699,7 +708,16 @@ impl Lander {
                 .await?;
                 continue;
             }
-            let (asked, mut view, mut judged) = self.look(lane, s, ask).await?;
+            let saved_wait = waiting.get(&ask.request).copied();
+            // A parked edit was judged on published main. Keep it out of
+            // the pinned prefix and out of the parents of later admissions.
+            let prefix = (active.is_some() && saved_wait.is_some())
+                .then(|| lane.train.replace(Train::default()));
+            let looked = self.look(lane, s, ask).await;
+            if let Some(prefix) = prefix {
+                lane.train = prefix;
+            }
+            let (asked, mut view, mut judged) = looked?;
             // A prefix can invalidate evidence that still holds on published
             // main. Only a standalone terminal judgement ends an entry.
             if judged.standing.end().is_some() && !ready.is_empty() {
@@ -733,10 +751,37 @@ impl Lander {
                 return Ok(());
             }
             ensure!(!lane.unread, "train waits for the remaining merge events");
-            if judged.stands && judged.standing.only_gate_open() && judged.standing.end().is_none()
+            let eligible = judged.stands && judged.standing.only_gate_open();
+            if let Some(parked) = &mut solo
+                && !parked
+                    .can_pass(
+                        &lane.remotes.as_ref().context("no Git remotes")?.ws,
+                        &lane.gates,
+                        ask,
+                        judged.change.as_ref(),
+                        eligible,
+                    )
+                    .await?
             {
+                let why = if judged
+                    .change
+                    .as_ref()
+                    .is_some_and(|c| crate::builds::changes_recipe(&c.paths))
+                {
+                    "root recipe changes need separate gates"
+                } else {
+                    "waiting for a predecessor behind the root recipe change"
+                };
+                judged.standing.replace(9, on(9, why));
+                statuses.push((ask, *place, judged));
+                continue;
+            }
+            if eligible {
                 let answered = asked.map_err(anyhow::Error::msg)?;
                 let visit = answered.visit.clone();
+                let waited = saved_wait
+                    .filter(|m| m.visit == visit && m.staged.head == ask.head)
+                    .and_then(|m| m.recipe_wait);
                 let units = !plan::whole(&judged.rows);
                 let plan_only = lane.train.as_ref().expect("preview").plan_only;
                 // Also on a later main.
@@ -752,6 +797,13 @@ impl Lander {
                     return Ok(());
                 }
                 let train = lane.train.as_mut().expect("preview");
+                if active.is_some() && waited.is_some() {
+                    let mut member = saved_wait.expect("saved wait").clone();
+                    member.staged = judged.staged.take().context("missing train merge")?;
+                    ready.push(member);
+                    statuses.push((ask, *place, judged));
+                    continue;
+                }
                 if let Some(first) = candidates.first() {
                     ensure!(first.rows == judged.rows, "train gate settings changed");
                 }
@@ -763,16 +815,35 @@ impl Lander {
                     let remote = lane.remotes.as_ref().context("no Git remotes")?;
                     match train.plan(&remote.ws, &judged, ask, plans.last()).await {
                         Ok(next) => {
-                            plans.push(next);
-                            candidates.push(Candidate {
+                            let candidate = Candidate {
                                 ask,
                                 answered,
                                 view,
                                 unit: judged.targets[0].unit.clone(),
                                 scope: judged.scope.clone(),
                                 rows: judged.rows.clone(),
-                            });
-                            ready.push(train.admit(ask, visit, &mut judged)?);
+                            };
+                            let member = train.admit(ask, visit, &mut judged)?;
+                            if active.is_none()
+                                && solo.is_none()
+                                && ready.is_empty()
+                                && asks.len() > limits.0
+                                && waited.unwrap_or(0) < limits.1
+                                && crate::builds::changes_recipe(&train.paths[0])
+                            {
+                                solo = Some(solo::Solo::hold(
+                                    train,
+                                    member,
+                                    next,
+                                    candidate,
+                                    waited.unwrap_or(0),
+                                    limits,
+                                ));
+                            } else {
+                                plans.push(next);
+                                candidates.push(candidate);
+                                ready.push(member);
+                            }
                         }
                         // Close the prefix at a trigger or recipe boundary. Keep
                         // this admission and every later one for the next gate.
@@ -808,6 +879,8 @@ impl Lander {
         }
 
         let train = lane.train.as_mut().expect("preview");
+        let parked =
+            solo.and_then(|edit| edit.select(train, &mut ready, &mut plans, &mut candidates));
         let later = matches!(formation, Formation::Later);
         let mut gate = plans.last().map(|plan| TrainGate {
             members: ready.iter().take(candidates.len()).cloned().collect(),
@@ -919,7 +992,8 @@ impl Lander {
             let current = self.settings.current();
             ensure!(
                 current.train_repositories.contains(&lane.repo)
-                    && current.figures.batch == s.figures.batch,
+                    && current.figures.batch == s.figures.batch
+                    && current.recipe_limits(&lane.repo) == limits,
                 "train admission changed"
             );
             if let Some(recheck) = recheck {
@@ -982,7 +1056,38 @@ impl Lander {
         } else {
             gate.clone()
         };
+        // A denied place gives the proposed prefix no priority. A recheck
+        // may already have restored the edit in the prior admission order.
+        if let Some(edit) = parked
+            && !ready.iter().any(|m| m.request == edit.request)
+        {
+            let at = saved.as_ref().map_or(0, |gate| gate.members.len());
+            ready.insert(at, edit);
+        }
+        let waits: BTreeMap<_, _> = ready
+            .iter()
+            .filter_map(|m| m.recipe_wait.map(|waited| (m.staged.pr, waited)))
+            .collect();
+        // A due edit has the standalone gate's status. Until that gate
+        // pins, keep the count for the same visit in the admission order.
+        if saved.is_none()
+            && let Some(first) = ready.first_mut()
+            && let Some(old) = waiting.get(&first.request)
+            && first.visit == old.visit
+            && first.staged.head == old.staged.head
+        {
+            first.recipe_wait = old.recipe_wait;
+        }
         journal.save_train(ready, saved).await?;
+        // Admission and release changed the revisions of the affected
+        // entries. Keep this fenced snapshot for dispatch and isolation.
+        let revised = journal.queue().asks().to_vec();
+        for c in &mut candidates {
+            c.ask = revised
+                .iter()
+                .find(|a| a.request == c.ask.request)
+                .context("train member left")?;
+        }
         train.refusals = journal.train_refusals();
         let mut failed = None;
         let answers = journal.train_answers().clone();
@@ -1059,6 +1164,11 @@ impl Lander {
         }
         for (ask, place, mut judged) in statuses {
             train.describe(ask.pr, &mut judged);
+            if let Some(waited) = waits.get(&ask.pr) {
+                judged
+                    .standing
+                    .replace(5, on(5, solo::reason(*waited, limits)));
+            }
             let body = judged.status(ask, place)?;
             if lane.told.get(&ask.request) != Some(&body) {
                 self.tell(ask, &body).await?;
