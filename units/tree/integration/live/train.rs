@@ -201,12 +201,12 @@ fn interrupted_train_copy_can_be_replaced_after_ref_cleanup() {
 
 #[test]
 fn a_dirty_train_cannot_be_claimed_by_make() {
-    dirty_train("make", "demo#12");
+    dirty_train("make", "demo-12");
 }
 
 #[test]
 fn a_dirty_train_cannot_be_claimed_by_copy() {
-    dirty_train("copy", "demo#12-gate");
+    dirty_train("copy", "demo-12-gate");
 }
 
 fn dirty_train(word: &str, name: &str) {
@@ -214,7 +214,7 @@ fn dirty_train(word: &str, name: &str) {
     let tip = staged(&f);
     post_merge(&f, "echo changed > ahead");
     f.err(&[word], train(&f, word, &tip), "not-clean");
-    let tree = f.root.join("work/.tasks/demo#12").join(name);
+    let tree = f.root.join("work/.tasks/demo-12").join(name);
     assert!(!tree.join("user.json").exists());
     assert_eq!(f.head(&tree), tip);
     assert_eq!(
@@ -235,7 +235,7 @@ fn a_hook_that_moves_the_train_checkout_cannot_claim_the_proof() {
     f.err(&["remove", KEY], Value::Null, "not-on-forge");
     assert!(
         f.root
-            .join("work/.tasks/demo#12/demo#12/src/private")
+            .join("work/.tasks/demo-12/demo-12/src/private")
             .is_file()
     );
 }

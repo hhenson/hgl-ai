@@ -107,7 +107,7 @@ fn a_removal_of_an_absent_place_ends_its_life_without_lowering_a_later_mark() {
     );
 
     // A mark that does not say which life ended stays unknown.
-    let mark = f.root.join("work/.tasks/.removed-demo#12");
+    let mark = f.root.join("work/.tasks/.removed-demo-12");
     let mut record: Value = serde_json::from_slice(&fs::read(&mark).unwrap()).unwrap();
     record.as_object_mut().unwrap().remove("life");
     fs::write(&mark, record.to_string()).unwrap();
@@ -256,7 +256,7 @@ fn a_cut_short_removal_finishes_on_retry_by_id_and_respects_life() {
     f.free(KEY, turn("impl"));
     let reference = f.root.join("work/clones/demo/refs/heads/q12-fix");
     let blocked = reference.with_extension("lock");
-    let retired = f.root.join("work/.tasks/.retired-demo#12");
+    let retired = f.root.join("work/.tasks/.retired-demo-12");
     fs::write(&blocked, "held").unwrap();
     f.err(
         &["remove", KEY, "--life", "0", "--id", "req-cut"],
@@ -287,7 +287,7 @@ fn a_cut_short_removal_finishes_on_retry_by_id_and_respects_life() {
     f.free(KEY, turn("impl"));
     let reference = f.root.join("work/clones/demo/refs/heads/q12-fix");
     let blocked = reference.with_extension("lock");
-    let retired = f.root.join("work/.tasks/.retired-demo#12");
+    let retired = f.root.join("work/.tasks/.retired-demo-12");
     fs::write(&blocked, "held").unwrap();
     f.err(&["remove", KEY, "--life", "0"], Value::Null, "tree");
     assert!(retired.is_dir());
@@ -303,7 +303,7 @@ fn a_cut_short_removal_finishes_on_retry_by_id_and_respects_life() {
     f.free(KEY, turn("impl"));
     let reference = f.root.join("work/clones/demo/refs/heads/q12-fix");
     let blocked = reference.with_extension("lock");
-    let retired = f.root.join("work/.tasks/.retired-demo#12");
+    let retired = f.root.join("work/.tasks/.retired-demo-12");
     fs::write(&blocked, "held").unwrap();
     f.err(&["remove", KEY, "--life", "70"], Value::Null, "tree");
     assert!(retired.is_dir());
@@ -497,7 +497,7 @@ fn recovery_after_a_lost_patch_preserves_the_recorded_ended_life() {
     f.free(KEY, turn("impl"));
     let reference = f.root.join("work/clones/demo/refs/heads/q12-fix");
     let blocked = reference.with_extension("lock");
-    let retired = f.root.join("work/.tasks/.retired-demo#12");
+    let retired = f.root.join("work/.tasks/.retired-demo-12");
     fs::write(&blocked, "held").unwrap();
     f.err(
         &["remove", KEY, "--salvage", "--life", "80", "--id", "req-80"],
@@ -507,7 +507,7 @@ fn recovery_after_a_lost_patch_preserves_the_recorded_ended_life() {
     assert!(retired.is_dir());
 
     // Move the patch away so `is_whole` fails, then clear the ref lock.
-    let mark_path = f.root.join("work/.tasks/.removed-demo#12");
+    let mark_path = f.root.join("work/.tasks/.removed-demo-12");
     let mark: Value = serde_json::from_slice(&fs::read(&mark_path).unwrap()).unwrap();
     let patch = PathBuf::from(mark["result"]["salvage"].as_str().unwrap());
     fs::rename(&patch, f.root.join("moved.patch")).unwrap();
@@ -634,7 +634,7 @@ fn replaying_id_across_later_lives_keeps_small_kept_files() {
         &["remove", KEY, "--life", "0", "--id", "req-kept"],
         Value::Null,
     );
-    assert_eq!(first["kept"]["files"], json!(["demo#12/measured.txt"]));
+    assert_eq!(first["kept"]["files"], json!(["demo-12/measured.txt"]));
     assert_eq!(first["kept"]["left"], json!([]));
     let immediate = f.ok(
         &["remove", KEY, "--life", "0", "--id", "req-kept"],
@@ -673,7 +673,7 @@ fn a_late_removal_by_opening_leaves_a_place_that_was_opened_since() {
 
     // Another caller removes it.
     assert_eq!(f.ok(&["remove", KEY], Value::Null)["opening"], first);
-    let mark = f.root.join("work/.tasks/.removed-demo#12");
+    let mark = f.root.join("work/.tasks/.removed-demo-12");
     let marked = fs::read(&mark).unwrap();
     let late = ["remove", KEY, "--opening", &first];
     f.err(&late, Value::Null, "gone");
@@ -735,7 +735,7 @@ fn a_removal_by_opening_is_otherwise_as_one_without() {
     fs::remove_file(worker.join("src/draft")).unwrap();
 
     let blocked = f.root.join("work/clones/demo/refs/heads/q12-fix.lock");
-    let retired = f.root.join("work/.tasks/.retired-demo#12");
+    let retired = f.root.join("work/.tasks/.retired-demo-12");
     fs::write(&blocked, "held").unwrap();
     f.err(&ask, Value::Null, "tree");
     fs::remove_file(&blocked).unwrap();

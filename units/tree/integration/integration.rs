@@ -294,7 +294,7 @@ fn one_place_across_turns_and_builds() {
     let first = f.ok(&["make"], make());
     assert_eq!(first["key"], KEY);
     let root = dir(&first);
-    assert_eq!(root.file_name().unwrap(), "demo#12");
+    assert_eq!(root.file_name().unwrap(), "demo-12");
     assert_eq!(first["file"]["notes_stream"], 42);
     assert_eq!(first["file"]["created_stream"], 42);
     assert!(first["file"].get("seat").is_none());
@@ -675,7 +675,7 @@ fn conversion_respects_a_live_branch_and_salvages_a_leftover() {
 #[test]
 fn worker_make_recovers_only_an_interrupted_create() {
     let f = Fixture::new();
-    let dir = f.root.join("work/.tasks/demo#12/demo#12");
+    let dir = f.root.join("work/.tasks/demo-12/demo-12");
     for sub in ["tmp", "build"] {
         fs::create_dir_all(dir.join(sub)).unwrap();
     }
@@ -1290,7 +1290,7 @@ fn ordinary_removal_names_all_work_and_salvage_preserves_it_together() {
     assert_eq!(f.head(&debug), private);
     assert!(worker.join("src/notes").exists());
     assert!(!f.root.join("work/salvage").exists());
-    assert!(!f.root.join("work/.tasks/.removed-demo#12").exists());
+    assert!(!f.root.join("work/.tasks/.removed-demo-12").exists());
     // Failure to write salvage must leave all trees available to retry.
     let blocked = f.root.join("work/salvage");
     fs::write(&blocked, "blocked").unwrap();
@@ -1298,7 +1298,7 @@ fn ordinary_removal_names_all_work_and_salvage_preserves_it_together() {
     assert_eq!(f.head(&test), probe);
     assert_eq!(f.head(&debug), private);
     assert!(worker.join("src/notes").exists());
-    assert!(!f.root.join("work/.tasks/.removed-demo#12").exists());
+    assert!(!f.root.join("work/.tasks/.removed-demo-12").exists());
     fs::remove_file(blocked).unwrap();
     let removed = f.ok(&["remove", KEY, "--salvage"], Value::Null);
     assert!(!worker.parent().unwrap().exists());
@@ -1351,9 +1351,9 @@ fn plain_retry_finishes_stopped_salvage_without_returning_its_path() {
     fs::write(&blocked, "held").unwrap();
     f.err(&["remove", KEY, "--salvage"], Value::Null, "tree");
     assert!(reference.exists() && !worker.parent().unwrap().exists());
-    let retired = f.root.join("work/.tasks/.retired-demo#12");
+    let retired = f.root.join("work/.tasks/.retired-demo-12");
     assert!(retired.is_dir());
-    let mark = f.root.join("work/.tasks/.removed-demo#12");
+    let mark = f.root.join("work/.tasks/.removed-demo-12");
     let journal: Value = serde_json::from_slice(&fs::read(&mark).unwrap()).unwrap();
     let patch = journal["result"]["salvage"].as_str().unwrap();
 
@@ -1474,7 +1474,7 @@ fn legacy_listing_and_removal_are_local() {
 fn interrupted_copy_reseeds_output_and_recovers_an_unrecorded_checkout() {
     let f = Fixture::new();
     let main = dir(&f.ok(&["make"], make()));
-    let copy_dir = main.parent().unwrap().join("demo#12-test");
+    let copy_dir = main.parent().unwrap().join("demo-12-test");
     fs::write(main.join("build/warm"), "complete").unwrap();
     fs::create_dir_all(copy_dir.join("tmp")).unwrap();
     fs::create_dir(copy_dir.join("build")).unwrap();
@@ -1497,7 +1497,7 @@ fn interrupted_copy_reseeds_output_and_recovers_an_unrecorded_checkout() {
 #[test]
 fn interrupted_review_build_and_run_recover_before_reuse() {
     let f = Fixture::new();
-    let path = f.root.join("work/.tasks/demo#12/demo#12");
+    let path = f.root.join("work/.tasks/demo-12/demo-12");
     fs::create_dir_all(path.join("tmp")).unwrap();
     let review = json!({"task":task(),"user":turn("review"),"at":f.head});
     let mut request = make();
@@ -1527,7 +1527,7 @@ fn partial_trees_list_and_retire_without_hiding_or_discarding_work() {
     let debug = dir(&f.ok(&["copy"], copy("debug", &f.head)));
     f.free(&format!("{KEY}=debug"), turn("debug"));
     fs::remove_file(debug.join("task.json")).unwrap();
-    let pending = worker.parent().unwrap().join("demo#12-test");
+    let pending = worker.parent().unwrap().join("demo-12-test");
     fs::create_dir_all(pending.join("tmp")).unwrap();
     let main = f.root.join("work/.main/demo");
     fs::create_dir_all(main.join("build")).unwrap();
@@ -2051,7 +2051,7 @@ fn a_base_that_only_the_clone_has_is_refused() {
     let unknown = "1".repeat(40);
     for base in [&private, &unknown] {
         f.err(&["copy"], onto(&f, "copy", base), "not-clean");
-        assert!(!worker.with_file_name("demo#12-gate").exists());
+        assert!(!worker.with_file_name("demo-12-gate").exists());
         f.err(&["make"], onto(&f, "make", base), "not-clean");
     }
     assert_eq!(f.head(&worker), f.head);
@@ -2147,7 +2147,7 @@ fn a_later_life_finishes_a_removal_that_was_cut_short() {
     f.free(KEY, turn("impl"));
     let reference = f.root.join("work/clones/demo/refs/heads/q12-fix");
     let blocked = reference.with_extension("lock");
-    let retired = f.root.join("work/.tasks/.retired-demo#12");
+    let retired = f.root.join("work/.tasks/.retired-demo-12");
     // The second round has the mark of the first beside it.
     for (life, late) in [(70, make()), (71, of(70))] {
         fs::write(&blocked, "held").unwrap();
@@ -2196,7 +2196,7 @@ fn a_removed_place_is_opened_again_by_hand_and_the_record_stays() {
 
     f.ok(&["remove", KEY], Value::Null);
     f.err(&["make"], make(), "removed");
-    let mark = fs::read(f.root.join("work/.tasks/.removed-demo#12")).unwrap();
+    let mark = fs::read(f.root.join("work/.tasks/.removed-demo-12")).unwrap();
     let mark: Value = serde_json::from_slice(&mark).unwrap();
     let record = &mark["opened"][0];
     assert_eq!(record["reason"], REOPEN[3]);
@@ -2268,7 +2268,7 @@ fn a_place_is_not_opened_by_hand_while_an_earlier_salvage_is_left() {
         assert_eq!(f.ok(&["remove", KEY], Value::Null)["salvage"], Value::Null);
         if !named {
             // The mark of a removal before this change names only the index.
-            let path = f.root.join("work/.tasks/.removed-demo#12");
+            let path = f.root.join("work/.tasks/.removed-demo-12");
             let mut mark: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             let after = mark["opened"][0]["after"].as_object_mut().unwrap();
             after.remove("saved").unwrap();
@@ -2374,7 +2374,7 @@ fn a_place_is_not_opened_by_hand_while_the_forge_lacks_an_earlier_tip() {
 
 /// The mark as a removal before this change wrote it: it names only the first file.
 fn unname_salvage(f: &Fixture) {
-    let path = f.root.join("work/.tasks/.removed-demo#12");
+    let path = f.root.join("work/.tasks/.removed-demo-12");
     let mut mark: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     for list in ["saved", "files"] {
         mark.as_object_mut().unwrap().remove(list).unwrap();
