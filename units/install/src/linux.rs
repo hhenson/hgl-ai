@@ -216,8 +216,7 @@ impl crate::plan::Manager for Host<'_> {
                 "LoadState,FragmentPath,DropInPaths,NeedDaemonReload,ActiveState,MainPID,\
                  UnitFileState,Id",
             ])?;
-            let (running, busy) =
-                manager(&state, &path, &paths.managed, role == HUB, installed)?;
+            let (running, busy) = manager(&state, &path, &paths.managed, role == HUB, installed)?;
             if role == HUB {
                 pid = running;
             } else if busy
