@@ -13,9 +13,9 @@ pub(crate) async fn run(env: &Env, request: &Value) -> Result<Value> {
     let rows = launch::task_trees(env, &offer.repo, &stop).await?;
     let task = json!({"repo":offer.repo,"issue":offer.issue});
     let rows = rows.as_array().context("invalid tree list")?;
-    let mut found = rows.iter().filter(|row| {
-        row["task"] == task && row["kind"] == "task" && row["review"] != true
-    });
+    let mut found = rows
+        .iter()
+        .filter(|row| row["task"] == task && row["kind"] == "task" && row["review"] != true);
     let row = found.next().context("missing task tree")?;
     ensure!(found.next().is_none(), "ambiguous task tree");
     let host = row["host"].as_str().context("missing host")?;
