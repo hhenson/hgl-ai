@@ -966,11 +966,12 @@ fn drop_cmake_trees(layout: &Layout, build: &Path) -> Result<bool> {
     let mut pending = vec![build.to_path_buf()];
     while let Some(dir) = pending.pop() {
         if has_cmake_marker(&dir)? {
-            remove::remove_dir(layout, &dir)?;
             if dir == build {
+                remove::remove_dir(layout, &dir)?;
                 mkdir(build)?;
                 return Ok(false);
             }
+            remove::remove_seeded_child(layout, &dir)?;
             continue;
         }
         let entries = std::fs::read_dir(&dir).map_err(|e| TreeError::io(&dir, e))?;
@@ -1051,6 +1052,27 @@ mod tests {
         );
         assert!(build.join("target/debug/keep").is_file());
         assert!(build.join("native-sdk/linked").is_symlink());
+    }
+
+    #[test]
+    fn a_seeded_build_drops_a_marked_child_under_a_read_only_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = Layout::new(root.path()).unwrap();
+        let build = layout.root().join("build");
+        let parent = build.join("native-sdk");
+        let case = parent.join("case");
+        fs::create_dir_all(&case).unwrap();
+        fs::write(case.join("CMakeCache.txt"), "paths").unwrap();
+        fs::write(parent.join("keep"), "made").unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = drop_cmake_trees(&layout, &build);
+        let mode = fs::metadata(&parent).unwrap().permissions().mode();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.unwrap());
+        assert_eq!(mode & 0o777, 0o555);
+        assert!(!case.try_exists().unwrap());
+        assert!(parent.join("keep").is_file());
     }
 
     #[test]
