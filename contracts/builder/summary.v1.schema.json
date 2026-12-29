@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "summary.v1: v2's `Summary` (crates/proto/src/build.rs), whole, with its wire names, its value types and its required fields (those without `serde(default)`). A part, not a message: an example is the value. The one definition of a run's summary: `evt.builder.built`, `evt.builder.not_run`, `doc.builder.build`, `evt.tester.verdict`, `evt.tester.not_run`, `doc.tester.run` and the notes `note.build` and `note.test` take it by `$ref` and add their own fields beside it. Who fills what: the builder the rows of build steps and no `tests`; the tester the rows of test steps, `tests` and the verdict. What names the run is the same in both. Added: `arch`, `usual_ms`, `admission`, and `reserved_bytes`, `peak_at_us` and `left_for` of a step.",
+  "description": "summary.v1: v2's `Summary` (crates/proto/src/build.rs), whole, with its wire names, its value types and its required fields (those without `serde(default)`). A part, not a message: an example is the value. The one definition of a run's summary: `evt.builder.built`, `evt.builder.not_run`, `doc.builder.build`, `evt.tester.verdict`, `evt.tester.not_run`, `doc.tester.run` and the notes `note.build` and `note.test` take it by `$ref` and add their own fields beside it. Who fills what: the builder the rows of build steps and no `tests`; the tester the rows of test steps, `tests` and the verdict. What names the run is the same in both. Added: `arch`, `usual_ms`, `admission`, and `reserved_bytes`, `peak_at_us` and `left_for` of a step, and `resources`.",
   "type": "object",
   "properties": {
     "v": {"description": "v2 `BUILD_VERSION`.", "const": 1},
@@ -189,6 +189,74 @@
           }
         },
         "required": ["name", "status"]
+      }
+    },
+    "resources": {
+      "description": "Optional rows from the builder, at most one per (name, mode). Made means built for this run, taken means reused for this key, and missing means unavailable.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_]{0,39}$"},
+          "mode": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
+          "key": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Resource input key (resource.v1)."
+          },
+          "artifact": {
+            "type": "string",
+            "pattern": "^artifacts(/([^/.][^/]*|\\.[^/.][^/]*|\\.\\.[^/]+))+$",
+            "description": "Reserved path artifacts/@resource/NAME/MODE.tar. Fetch with req.builder.artifact.v1 using this path as step and this build ID for both made and taken. The tar contains the contents of output at its root."
+          },
+          "digest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "SHA-256 of the complete tar bytes fetched by the artifact reference."
+          }
+        },
+        "required": [
+          "name",
+          "mode",
+          "key",
+          "status"
+        ],
+        "oneOf": [
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "made",
+                  "taken"
+                ]
+              }
+            },
+            "required": [
+              "artifact",
+              "digest"
+            ]
+          },
+          {
+            "properties": {
+              "status": {
+                "const": "missing"
+              }
+            },
+            "oneOf": [
+              {},
+              {
+                "required": [
+                  "artifact"
+                ]
+              },
+              {
+                "required": [
+                  "digest"
+                ]
+              }
+            ]
+          }
+        ]
       }
     },
     "waiting_jobs": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},

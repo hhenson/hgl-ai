@@ -1,0 +1,20 @@
+{
+  "args": [
+    "follow"
+  ],
+  "request": {
+    "repo": "demo",
+    "issue": 39,
+    "pr": 40,
+    "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "main": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "offer_revision": 31
+  },
+  "exit": 0,
+  "result": {
+    "outcome": "conflict",
+    "paths": [
+      "src/lib.rs"
+    ]
+  }
+}
