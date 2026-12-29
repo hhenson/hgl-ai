@@ -12,7 +12,7 @@
     "build": "20261218-164110-a70101",
     "programs": [
       "contract",
-      "recipe",
+      "crate:lists",
       "missing"
     ]
   }

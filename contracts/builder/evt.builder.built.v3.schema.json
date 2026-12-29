@@ -1,6 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "Level: the task's. evt.builder.built, a whole event. Preserve v2's Summary and envelope correlation. An ordinary build keeps v2's handoff. For a compile_only gate emit this event instead of a v2 event. Never start a test run from a compile_only event. The lander checks id, head, unit, platform, arch, tree and base_sha against the requested stack position and the build record before using the proof.",
+  "$ref": "summary.v1.schema.json",
   "type": "object",
   "properties": {
     "compile_only": {"$ref": "req.builder.run.v3.schema.json#/properties/compile_only"},
@@ -18,7 +19,7 @@
       }
     },
     {
-      "$ref": "summary.v1.schema.json",
+      "$ref": "packing.v1.schema.json",
       "required": [
         "compile_only",
         "head",
@@ -43,6 +44,8 @@
         "without": {"type": "null"},
         "unit": {"$ref": "evt.builder.built.v2.schema.json#/properties/unit"},
         "packed": {"$ref": "evt.builder.built.v2.schema.json#/properties/packed"},
+        "replaces": {"$ref": "evt.builder.built.v2.schema.json#/properties/replaces"},
+        "compared": {"$ref": "evt.builder.built.v2.schema.json#/properties/compared"},
         "dirty": {"const": false},
         "test": {"enum": []},
         "tests": {"enum": []},

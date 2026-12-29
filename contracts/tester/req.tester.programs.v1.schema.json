@@ -1,12 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Level: the task's. req.tester.programs, a whole request. Only the lander asks. Unlike v2's BuildJob, this runs named test programs directly from one kept build, with no source checkout, rebuild, release selection or tree verdict. The tester refuses empty or duplicate names and an empty list. Resolve names only within this build's packed test programs. Run each once per envelope id. Reply once with reply.tester.programs.v1. If the build is no longer kept refuse with build_not_kept, never substitute another build or report program outcomes.",
+  "description": "Level: the task's. req.tester.programs, a whole request. Only the lander asks. Unlike v2's BuildJob, this runs named test programs directly from one kept build, with no source checkout, rebuild, release selection or tree verdict. The tester refuses empty or duplicate names and an empty list. Resolve names only within this build's packed test programs. Run each once per envelope id. The tester assigns its own run id and publishes started and ended in evt.tester.run with the same run id, kind named, by lander, build and the requested programs in tests. It writes no doc.tester.run. The operator can stop the run with end RUN. Reply once with reply.tester.programs.v1, even after end RUN. In that case state is done and every unfinished program is not_run. If the build is no longer kept refuse with build_not_kept, never substitute another build or report program outcomes.",
   "type": "object",
   "properties": {
     "build": {"$ref": "../builder/summary.v1.schema.json#/properties/id"},
     "programs": {
+      "description": "Each name identifies a packed test program or is the stable identifier reported by a packed step, such as crate:lists.",
       "type": "array",
-      "items": {"$ref": "req.tester.run.v1.schema.json#/properties/steps/items"}
+      "items": {"type": "string", "pattern": "^[A-Za-z0-9_:.-]{1,128}$"}
     },
     "verdict": {"enum": []},
     "release": {"enum": []}

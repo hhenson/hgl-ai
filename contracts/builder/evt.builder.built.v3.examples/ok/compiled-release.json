@@ -1,0 +1,73 @@
+{
+  "env": {
+    "id": "gate-compiled-1",
+    "kind": "evt.builder.built",
+    "v": 3,
+    "time": "20261218T164400Z",
+    "sender": "builder.lab1",
+    "about": {
+      "repo": "hgl-ai",
+      "pr": 2420,
+      "head": "081758b904176822cd468d609fe391b124fd07d3"
+    }
+  },
+  "body": {
+    "v": 1,
+    "id": "20261218-164110-a70101",
+    "repo": "hgl-ai",
+    "head": "081758b904176822cd468d609fe391b124fd07d3",
+    "host": "lab1",
+    "platform": "linux",
+    "arch": "x86_64",
+    "executor": "local",
+    "purpose": "gate",
+    "unit": "release",
+    "base_sha": "dd89230b3cad6c215c3fa63ace259db25906413a",
+    "tree": "1a2b3c4d1a2b3c4d1a2b3c4d1a2b3c4d1a2b3c4d",
+    "recipe_rev": 41,
+    "started_at": "20261218T164110Z",
+    "log_dir": "",
+    "steps": [
+      {
+        "name": "fmt",
+        "status": "pass"
+      },
+      {
+        "name": "compile",
+        "status": "pass"
+      },
+      {
+        "name": "pack",
+        "status": "pass",
+        "artifacts": [
+          "artifacts/pack/bin/hgl-ai-release",
+          "artifacts/pack/tests/contract",
+          "artifacts/pack/tests/recipe"
+        ]
+      }
+    ],
+    "status": "pass",
+    "compile_only": {
+      "quick_steps": [
+        "fmt"
+      ]
+    },
+    "proof": "compiled",
+    "packed": [
+      {
+        "unit": "builder",
+        "version": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1",
+        "platform": "linux",
+        "arch": "x86_64",
+        "build": "20261218-160500-4c5d6e"
+      },
+      {
+        "unit": "tester",
+        "version": "dd89230b3cad6c215c3fa63ace259db25906413a",
+        "platform": "linux",
+        "arch": "x86_64",
+        "build": "20261218-150101-0a0b0c"
+      }
+    ]
+  }
+}

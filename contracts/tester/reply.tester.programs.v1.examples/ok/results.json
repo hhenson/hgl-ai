@@ -17,7 +17,7 @@
           "status": "passed"
         },
         {
-          "name": "recipe",
+          "name": "crate:lists",
           "status": "failed"
         },
         {
