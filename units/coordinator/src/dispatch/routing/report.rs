@@ -579,7 +579,10 @@ impl Report {
         let Some(order) = row.requests_of(&self.worker).next() else {
             return Ok(false);
         };
-        Ok(self.review_note.as_ref() == Some(&order.note_id()) && !row.answered(hub, order).await?)
+        Ok(
+            self.review_note.as_ref() == Some(&order.note_id())
+                && !row.answered(hub, order).await?,
+        )
     }
 
     fn about(&self) -> About {
