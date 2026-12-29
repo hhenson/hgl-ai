@@ -1095,6 +1095,49 @@ async fn a_move_of_main_alone_needs_no_new_ask_or_review() {
 }
 
 #[tokio::test]
+async fn an_operator_can_repeat_a_cleared_review_after_the_lander_disagrees() {
+    use super::{ask_again, report::seated};
+    use crate::step::{over, refusal, set_aside};
+
+    let (mut p, unit, ctx, answering) = queued(|_| ()).await;
+    let first = asks(&p).pop().unwrap();
+    seated(&p, &first).await;
+    assert!(standing(&ctx).await["routing"]["review"].is_null());
+
+    let take = async |m: &Message| ask_again::take(&lands(), &ctx, m).await;
+    let unrelated = ask_again::step("unrelated-missing-order", |_| ());
+    assert!(refusal(take(&unrelated).await).contains("no review request stands"));
+
+    give(&ctx, &re(&p, stands(43, MAIN, "missing"))).await;
+    assert!(decisions(&p, "escalate").iter().any(|m| {
+        m.body["reason"]
+            .as_str()
+            .is_some_and(|why| why.contains("but the review holds here"))
+    }));
+    let busy = ask_again::step("reviewer-still-busy", |_| ());
+    assert!(refusal(take(&busy).await).contains(&first.env.id));
+    over(&p, &first).await;
+
+    let wrong = ask_again::step("wrong-head", |b| b["item"]["head"] = json!(NEXT));
+    assert!(refusal(take(&wrong).await).contains(HEAD));
+    let ask = ask_again::step("fresh-review", |_| ());
+    for _ in 0..2 {
+        assert!(set_aside(take(&ask).await).is_empty());
+    }
+    let notes = asks(&p);
+    assert_eq!(notes.len(), 2);
+    assert_eq!(on(&notes[1]).1, Some(40));
+    assert_eq!(on(&notes[1]).2.as_deref(), Some(HEAD));
+    assert_eq!(notes[1].env.recipient(), first.env.recipient());
+    assert_eq!(notes[1].body["review"], first.body["review"]);
+    let recorded = decisions(&p, "review").pop().unwrap();
+    assert_eq!(recorded.body["override"], json!({"request":"fresh-review"}));
+    assert_eq!(recorded.body["note"]["id"], notes[1].env.id);
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
 async fn a_missing_review_goes_back_to_review_and_the_answer_asks_again() {
     for refused in [false, true] {
         let (mut p, unit, ctx, _a) = queued(carries).await;

@@ -1,9 +1,10 @@
-//! The review request that stands goes to its reviewer again (#3722): the same
+//! The review request goes to its reviewer again (#3722): the same
 //! worker, binding, head and stamp, under IDs made from the request that asks
 //! for it. The note goes first, then the decision that names it. The new order
 //! takes the old one's place in the row once both are out.
 use super::*;
 use crate::events::AskedBy;
+use hgl_ai_kit::hub::NOTES;
 
 /// Why an order is a repeat of the one that it supersedes.
 #[derive(Clone, Serialize, Deserialize)]
@@ -15,6 +16,9 @@ pub(super) struct Again {
     notes: Vec<u64>,
     /// How many receipts these had when it was asked for. None earned credit.
     answers: usize,
+    /// The lander's rejection and the note recovered from the proof record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rejected: Option<(At, u64)>,
 }
 
 impl Again {
@@ -60,6 +64,13 @@ impl Order {
 }
 
 impl Row {
+    fn review_rejected(&self) -> Option<At> {
+        if self.routing.landed.is_some() {
+            return None;
+        }
+        self.routing.review_rejected(self.review.visit().as_ref())
+    }
+
     /// Whether this is a review request for the change as it is now.
     pub(super) fn reviews_now(&self, order: &Order) -> bool {
         if let Some(landed) = &self.routing.landed {
@@ -123,7 +134,8 @@ impl Handling<'_> {
     pub(in crate::dispatch) fn first_review(row: &Row, request: &str, held: bool) -> bool {
         let order = row.routing.review.as_ref();
         let stands = order.is_some_and(|o| o.sent && row.reviews_now(o));
-        row.routing.review_by(request).is_some() || (held && !stands)
+        row.routing.review_by(request).is_some()
+            || (held && !stands && row.review_rejected().is_none())
     }
 
     /// Ask for that review: the route plans it as any other.
@@ -223,8 +235,14 @@ impl Handling<'_> {
                 return refused(format!("the newest Ready is at another head: {ready}"));
             }
         }
-        let order = row.routing.review.as_ref();
-        let Some(order) = order.filter(|o| row.reviews_now(o)) else {
+        let standing = row.routing.review.as_ref().filter(|o| row.reviews_now(o));
+        let rejection = row.review_rejected().filter(|_| by.seat.is_none());
+        let recovered = match (standing, rejection) {
+            (None, Some(at)) => self.recover_review(hub, row, at).await?,
+            _ => None,
+        };
+        let order = standing.or_else(|| recovered.as_ref().map(|(order, _)| order));
+        let Some(order) = order else {
             return refused("no review request stands for this change".into());
         };
         if !order.sent {
@@ -241,19 +259,9 @@ impl Handling<'_> {
                 "the bridge does not show {name} in the binding that was asked"
             ));
         }
-        // Read the note before the turn: one that starts in between is then
-        // seen by either.
         let note = order.note_id();
-        if crate::dispatch::step::note_open(hub, &note).await? {
-            return refused(format!("the last note of {name} is not over: {note}"));
-        }
-        let doc = closing::worker_doc(hub, worker).await?;
-        let doc = doc.context("the reviewer's document moved")?;
-        if doc["cleared"] == true || doc.get("ended").is_some() {
-            return refused("the task is over".into());
-        }
-        if let Some(id) = doc["turn"]["id"].as_str() {
-            return refused(format!("a turn of {name} runs: {id}"));
+        if let Some(why) = reviewer_busy(hub, worker, &note).await? {
+            return refused(why);
         }
         let mut notes = order.again.as_ref().map_or(Vec::new(), |a| a.notes.clone());
         let sent = hub.fetch(&note).await?.map(|n| n.place.seq).or_else(|| {
@@ -301,7 +309,93 @@ impl Handling<'_> {
             set_aside: held.into_iter().chain(waits).collect(),
             answers,
             notes,
+            rejected: recovered.as_ref().map(|(_, rejected)| *rejected),
         })))
+    }
+
+    /// Recover the exact request from its published note and binding proof.
+    async fn recover_review(
+        &self,
+        hub: &dyn Hub,
+        row: &Row,
+        rejected: At,
+    ) -> Result<Option<(Order, (At, u64))>> {
+        let Some(now) = row.review.visit() else {
+            return Ok(None);
+        };
+        let Some((seq, visit, worker, binding)) = row.proofs.request_for(&now) else {
+            return Ok(None);
+        };
+        let Some(note) = hub.read_at(&Place::new(NOTES, seq)).await? else {
+            return Ok(None);
+        };
+        let Some(about) = &note.env.about else {
+            return Ok(None);
+        };
+        let Some(id) = about.step.as_ref() else {
+            return Ok(None);
+        };
+        let recipient = worker.seat();
+        if note.env.kind != "note.review"
+            || note.env.sender != "coordinator"
+            || note.env.id != format!("note-{id}")
+            || note.env.recipient().as_ref() != Some(&recipient)
+            || about.repo.as_deref() != Some(row.task.repo.as_str())
+            || about.issue != Some(row.task.issue)
+            || about.pr != Some(now.pr)
+            || about.head.as_deref() != Some(now.head.as_str())
+        {
+            return Ok(None);
+        }
+        let rules = rules(hub).await?;
+        let Some(candidate) = row
+            .review
+            .current(&row.task, &rules, &self.landing)
+            .and_then(|s| s.choice.ok())
+            .filter(|c| (c.pr, &c.head) == (now.pr, &now.head))
+        else {
+            return Ok(None);
+        };
+        let Some(decision) = hub.fetch(id).await? else {
+            return Ok(None);
+        };
+        let revision = decision.body["reason"]
+            .as_str()
+            .and_then(|text| text.split_once("rules r").map(|(_, tail)| tail))
+            .and_then(|text| text.split_once(':'))
+            .and_then(|(revision, _)| revision.parse().ok());
+        let Some(revision) = revision else {
+            return Ok(None);
+        };
+        let text = note.body["text"].as_str().unwrap_or_default();
+        let prefix = format!(
+            "[coord] Review {}#{} at {}. ",
+            row.task.repo, now.pr, now.head
+        );
+        let text = text.strip_prefix(&prefix).unwrap_or(text);
+        let (reason, words) = text.split_once('\n').map_or((text, None), |(reason, words)| {
+            (reason, Some(words.to_owned()))
+        });
+        let mut intent = Intent::new(&candidate, "review", Some(recipient), reason.to_owned());
+        intent.reviewer = Some((worker.clone(), binding.clone()));
+        intent.stamp = note.body.get("review").cloned();
+        intent.words = words;
+        let trigger = row.proofs.request_place(seq).unwrap_or(visit);
+        let order = Order {
+            id: id.clone(),
+            trigger: trigger.seq,
+            trigger_origin: trigger.origin,
+            visit: visit.seq,
+            visit_origin: visit.origin,
+            intent,
+            revision: Revision(revision),
+            supersedes: None,
+            bind: false,
+            sent: true,
+            again: None,
+            by: None,
+        };
+        Ok(Some((order, (rejected, seq))))
     }
 
     /// Send such an order, or finish one that was cut. One whose note is out
@@ -320,13 +414,28 @@ impl Handling<'_> {
             .context("missing review note")?;
         let old = row.routing.review.as_ref();
         let stands = old.is_some_and(|o| order.supersedes.as_ref() == Some(&o.id));
+        let has_review = old.is_some_and(|o| row.reviews_now(o));
+        let recovered = order.again.as_ref().and_then(|a| a.rejected);
         if published(hub, &note, i.recipient.as_ref()).await?.is_none() {
             if row.work.ended {
                 return Ok(Handled::Refused("the task is over".into()));
             }
-            if !stands || !row.reviews_now(order) {
+            let recovers = recovered.is_some_and(|(at, seq)| {
+                !has_review
+                    && row.review_rejected().is_some_and(|current| current.is(&at))
+                    && row.review.visit().and_then(|v| row.proofs.request_for(&v))
+                        .is_some_and(|(note, ..)| note == seq)
+            });
+            if !(stands || recovers) || !row.reviews_now(order) {
                 let why = "the review request that it repeats stands no longer";
                 return Ok(Handled::Refused(why.into()));
+            }
+            if recovers {
+                let (worker, _) = i.reviewer.as_ref().context("missing reviewer")?;
+                let previous = order.supersedes.as_ref().context("missing original request")?;
+                if let Some(why) = reviewer_busy(hub, worker, &format!("note-{previous}")).await? {
+                    return Ok(Handled::Refused(why));
+                }
             }
             if let Some(a) = &order.again
                 && !row.one_more.stands(&a.by)
@@ -353,7 +462,7 @@ impl Handling<'_> {
         let (w, b) = i.reviewer.as_ref().context("missing reviewer")?;
         row.proofs
             .sent(seq, order.cause(), &i.head, order.visit(), w, b);
-        if stands {
+        if stands || (recovered.is_some() && row.reviews_now(order) && !has_review) {
             row.routing.review = Some(Order {
                 sent: true,
                 ..order.clone()
@@ -361,4 +470,21 @@ impl Handling<'_> {
         }
         Ok(Handled::Done)
     }
+}
+
+async fn reviewer_busy(hub: &dyn Hub, worker: &Worker, note: &str) -> Result<Option<String>> {
+    // Read the note before the turn so either read sees a turn that starts between them.
+    let name = worker.seat().written();
+    if crate::dispatch::step::note_open(hub, note).await? {
+        return Ok(Some(format!("the last note of {name} is not over: {note}")));
+    }
+    let doc = closing::worker_doc(hub, worker)
+        .await?
+        .context("the reviewer's document moved")?;
+    if doc["cleared"] == true || doc.get("ended").is_some() {
+        return Ok(Some("the task is over".into()));
+    }
+    Ok(doc["turn"]["id"]
+        .as_str()
+        .map(|id| format!("a turn of {name} runs: {id}")))
 }

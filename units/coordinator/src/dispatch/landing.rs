@@ -801,6 +801,19 @@ pub(super) struct Ask<'a> {
 }
 
 impl routing::Routing {
+    /// The current land ask's last rejection of review evidence.
+    pub(super) fn review_rejected(&self, now: Option<&Visit>) -> Option<At> {
+        let land = self.step(now)?;
+        match &land.state {
+            Standing::Queued if land.status.1.is_none() => {
+                let denied = land.denied_through();
+                (denied.seq > 0 && denied.is(&land.status_at())).then_some(denied)
+            }
+            Standing::Refused(r) if r.failure == "review" => Some(r.at()),
+            _ => None,
+        }
+    }
+
     /// Take the lander's word on an ask.
     pub(super) fn answered(&mut self, a: &Said) {
         if let Some(land) = &mut self.land {

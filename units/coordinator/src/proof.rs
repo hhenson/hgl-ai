@@ -838,7 +838,7 @@ impl Proofs {
     }
 
     /// The EVT place that triggered this request NOTE.
-    fn request_place(&self, note: u64) -> Option<At> {
+    pub(crate) fn request_place(&self, note: u64) -> Option<At> {
         let seq = *self.request_at.get(&note)?;
         Some(At::of(seq, self.request_in.get(&note).copied()))
     }
@@ -983,6 +983,15 @@ impl Proofs {
         newest
             .find(|(_, r)| r.worker == *worker && r.head == head && r.visit == visit)
             .map(|(seq, _)| *seq)
+    }
+
+    /// The last review note recorded for the open change.
+    pub fn request_for(&self, visit: &crate::review::Visit) -> Option<(u64, At, &Worker, &Binding)> {
+        self.requests
+            .iter()
+            .rev()
+            .find(|(_, r)| r.head == visit.head && visit.holds(r.visit()))
+            .map(|(&seq, r)| (seq, r.visit(), &r.worker, &r.binding))
     }
 
     /// How many receipts of this reviewer answer the request NOTEs at these
