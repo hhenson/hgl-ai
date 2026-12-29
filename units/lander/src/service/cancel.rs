@@ -237,7 +237,20 @@ impl Work {
             }) else {
                 // IdTaken leaves a foreign record. Never stop that build. The record says
                 // the same as the refusal, where that was lost (#6588).
-                let taken = || doc.is_some_and(|d| foreign(&d.value, &job.build, jobs));
+                let taken = || {
+                    doc.is_some_and(|d| {
+                        let owner = d.value["asked"]["request"]["env"]["id"].as_str();
+                        foreign(&d.value, &job.build, jobs)
+                            || (d.value["id"] == job.build
+                                && owner.filter(|owner| *owner != id.as_str()).is_some_and(
+                                    |owner| {
+                                        jobs.get(owner)
+                                            .is_some_and(|other| other.build == job.build)
+                                            && owns(&d.value)
+                                    },
+                                ))
+                    })
+                };
                 if matches!(reply, Some(Told::Late { .. } | Told::Refused { .. }))
                     || reply.is_none() && taken()
                 {
