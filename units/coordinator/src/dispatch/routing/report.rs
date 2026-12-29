@@ -694,8 +694,10 @@ fn bound_quote(message: &str, limit: usize) -> String {
         return message.to_owned();
     }
     let cut = super::sendback::CUT;
-    let room = limit.saturating_sub(cut.len() + 1);
-    let end = message.floor_char_boundary(room);
+    let mut end = limit.saturating_sub(cut.len() + 1);
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
     let kept = message[..end].trim_end();
     if kept.is_empty() {
         cut.to_owned()
