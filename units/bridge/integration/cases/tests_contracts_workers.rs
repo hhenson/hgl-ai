@@ -3891,12 +3891,21 @@ async fn an_idle_offer_pushes_once_and_projects_ready_without_a_turn() {
     armed["offer_revision"] = json!(at.0);
     bridge.doc_create(flight, armed).await.unwrap();
     w.roles.answer(1, json!({"outcome":"not_pushed","head":H1}));
+    let before_restart = w.h.p.hub.writes().len();
     let running = w.start().await;
+    w.h.p
+        .hub
+        .until(|hub| {
+            hub.writes()
+                .iter()
+                .skip(before_restart)
+                .any(|row| row.name == flight && row.value.is_null())
+        })
+        .await;
+    // An offer seen while recovery holds the tree can wait until the next beat.
+    w.beats(1).await;
     let journal = "doc.bridge.follow.demo.44";
-    let saved = tokio::select! {
-        row = w.until(journal, |row| row["sent"].is_string()) => row,
-        () = w.beats(120) => panic!("no fresh attempt after a negative check"),
-    };
+    let saved = w.until(journal, |row| row["sent"].is_string()).await;
     assert_eq!(saved["result"], H3);
     let ready = w.h.events("evt.roles.ready");
     assert_eq!(ready.len(), 2);
@@ -3905,13 +3914,14 @@ async fn an_idle_offer_pushes_once_and_projects_ready_without_a_turn() {
     coord.doc_update(key, offer, at).await.unwrap();
     running.stop().await.unwrap();
 
-    let running = w.start().await;
-    // A different target establishes that the restarted watcher is serving.
+    // Give the restarted watcher a different target in its initial snapshot.
+    // Otherwise its scan for the old target can still hold the task's cursor.
     let live = coord.doc_get(key).await.unwrap().unwrap();
     let mut newer = live.value;
     newer["landings"][0]["main"] = json!(H0);
     w.roles.answers(json!({"outcome":"current","head":H1}));
     coord.doc_update(key, newer, live.revision).await.unwrap();
+    let running = w.start().await;
     let next = w.until(journal, |row| row["main"] == H0).await;
     assert_eq!(next["last_push"], saved["last_push"]);
     running.stop().await.unwrap();
@@ -3987,6 +3997,22 @@ async fn a_push_during_a_negative_check_is_rechecked_even_without_prior_state() 
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn an_uncertain_push_without_an_offer_only_checks_ancestry() {
+    struct CheckWarnings(std::sync::Arc<tokio::sync::Notify>);
+
+    impl std::io::Write for CheckWarnings {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if String::from_utf8_lossy(bytes).contains("follow deferred: roles follow-check failed")
+            {
+                self.0.notify_one();
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     let mut w = W::new().await;
     let running = w.start().await;
     w.bind("impl", 1).await;
@@ -4016,17 +4042,27 @@ async fn an_uncertain_push_without_an_offer_only_checks_ancestry() {
     let at = state.doc_create(pr, row.clone()).await.unwrap();
     w.roles.answer(1, example("cannot-tell")["result"].clone());
     w.roles.answers(unchanged["result"].clone());
+    let refused = std::sync::Arc::new(tokio::sync::Notify::new());
+    let warnings = refused.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || CheckWarnings(warnings.clone()))
+        .finish();
+    let _trace = tracing::subscriber::set_default(subscriber);
     let running = w.start().await;
-    // The first check exits 1. Only a later beat retries it.
-    let retired = w.h.p.hub.until(|hub| {
-        hub.writes()
-            .iter()
-            .any(|row| row.name == key && row.value.is_null())
-    });
-    tokio::select! {
-        () = retired => {}
-        () = w.beats(120) => panic!("the negative check did not release the PR"),
-    }
+    // Wait for the bridge to process the child exit before advancing its retry clock.
+    refused.notified().await;
+    assert!(bridge.doc_get(key).await.unwrap().is_some());
+    assert_eq!(w.roles.runs(), vec![expected.clone()]);
+    w.beats(1).await;
+    w.h.p
+        .hub
+        .until(|hub| {
+            hub.writes()
+                .iter()
+                .any(|row| row.name == key && row.value.is_null())
+        })
+        .await;
     running.stop().await.unwrap();
     assert!(bridge.doc_get(key).await.unwrap().is_none());
     let prefix = format!("{key}.");
