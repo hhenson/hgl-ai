@@ -1,7 +1,5 @@
 //! Run the owning program in place, preserving its streams, signals and exit status.
 
-mod worker_client;
-
 use std::io::{self, Write as _};
 use std::path::PathBuf;
 
@@ -70,7 +68,9 @@ fn main() {
         let _ = writeln!(io::stderr(), "hgl-ai: {e}");
         std::process::exit(EXIT_FAIL);
     });
-    let reply = match hgl_ai_cli::dispatch(&root, &args, |run| worker_client::execute(&root, run)) {
+    let reply = match hgl_ai_cli::dispatch(&root, &args, |run| {
+        hgl_ai_cli::execute_installed(&root, run)
+    }) {
         Ok(reply) => reply,
         Err(e) => {
             let code = e.exit_code();

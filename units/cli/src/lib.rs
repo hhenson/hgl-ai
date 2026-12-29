@@ -2,6 +2,9 @@
 
 mod installed;
 pub mod output;
+mod worker_client;
+
+pub use worker_client::execute as execute_installed;
 
 use std::ffi::OsString;
 use std::io;

@@ -7,7 +7,7 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use hgl_ai_cli::Invocation;
+use crate::Invocation;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Selection {
