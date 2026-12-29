@@ -3072,18 +3072,16 @@ fn follow_cleans_conflicts_and_names_only_changes_to_the_conflicting_path() {
 }
 
 #[cfg(feature = "integration")]
-#[test]
-fn follow_retries_an_unpublished_merge_and_recognizes_it_after_push() {
-    let e = env();
+fn pruned_follow(e: &Env) -> follow::Offer {
     e.write("ours.txt", "ours\n");
     e.turn_end().unwrap();
     let before = e.head();
-    let current = follow_offer(&e, &e.file.start);
+    let current = follow_offer(e, &e.file.start);
     let run = |offer: &follow::Offer| e.trees.follow(&e.dir, &e.file, offer).now();
     assert_eq!(run(&current).unwrap(), json!({"outcome":"current","head":before}));
     commit(&e.git, &e.seed, "other.txt", "other\n", "on main");
     let main = e.land(&[]);
-    let offer = follow_offer(&e, &main);
+    let offer = follow_offer(e, &main);
     e.flag("push-off", true);
     assert!(run(&offer).is_err());
     assert_eq!(e.head(), before);
@@ -3096,6 +3094,37 @@ fn follow_retries_an_unpublished_merge_and_recognizes_it_after_push() {
     e.git.run(&e.src(), ["prune"]).unwrap();
     assert!(!exists());
     e.flag("push-off", false);
+    offer
+}
+
+#[cfg(feature = "integration")]
+#[test]
+fn follow_reports_a_concurrent_push_after_pruning_the_unpublished_merge() {
+    let e = env();
+    let offer = pruned_follow(&e);
+    let before = e.head();
+    let git = |args: &[&str]| e.git.run(&e.seed, args).unwrap();
+    git(&["fetch", "origin", "topic"]);
+    git(&["checkout", "-qb", "topic", "FETCH_HEAD"]);
+    let other = commit(&e.git, &e.seed, "writer.txt", "another writer\n", "advance");
+    git(&["push", "origin", "topic"]);
+
+    let result = e.trees.follow(&e.dir, &e.file, &offer).now().unwrap();
+    assert_eq!(result, json!({"outcome":"stale_head","head":other}));
+    assert_eq!(e.origin(), Some(other));
+    assert_eq!(e.head(), before);
+    assert_eq!(e.status(), "");
+    assert_eq!(e.pushes(), 1);
+}
+
+#[cfg(feature = "integration")]
+#[test]
+fn follow_retries_an_unpublished_merge_and_recognizes_it_after_push() {
+    let e = env();
+    let offer = pruned_follow(&e);
+    let before = e.head();
+    let main = e.rev(&e.seed, "HEAD");
+    let run = |offer: &follow::Offer| e.trees.follow(&e.dir, &e.file, offer).now();
     let pushed = run(&offer).unwrap();
     let merge = e.origin().unwrap();
     assert_eq!(pushed, json!({"outcome":"pushed","head":merge}));

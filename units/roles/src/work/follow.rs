@@ -119,6 +119,40 @@ impl Trees {
         Ok(())
     }
 
+    /// A pruned attempt need not exist locally. Walk from the observed tip
+    /// alone and drain the output so a later traversal error still counts.
+    fn contains_attempt(&self, tip: &str, merge: &str) -> Result<bool> {
+        valid_sha(merge)?;
+        if tip == merge {
+            return Ok(true);
+        }
+        let walk = args(&["--no-replace-objects", "rev-list", tip, "--"]);
+        let found = self.git.read(&self.checkout, walk, |history| {
+            let mut line = String::new();
+            let mut found = false;
+            let mut first = true;
+            while history.read_line(&mut line)? != 0 {
+                let id = line.trim_end();
+                if (first && id != tip) || valid_sha(id).is_err() {
+                    return Err(std::io::Error::other("invalid follow history"));
+                }
+                first = false;
+                found |= id == merge;
+                line.clear();
+            }
+            if first {
+                return Err(std::io::Error::other("empty follow history"));
+            }
+            Ok(found)
+        })?;
+        if !found {
+            let shallow = args(&["rev-parse", "--is-shallow-repository"]);
+            let answer = self.git.run(&self.checkout, shallow)?;
+            ensure!(answer.trim() == "false", "incomplete follow history");
+        }
+        Ok(found)
+    }
+
     async fn observed(
         &self,
         branch: &str,
@@ -130,8 +164,8 @@ impl Trees {
             && let Some(merge) = merge
         {
             self.fetch_follow(branch).await?;
-            self.check_merge_parents(o, merge)?;
-            if self.holds(&self.checkout, &remote.head, merge)? {
+            if self.contains_attempt(&remote.head, merge)? {
+                self.check_merge_parents(o, merge)?;
                 return Ok(Some(json!({"outcome":"pushed","head":merge})));
             }
         }
@@ -509,23 +543,42 @@ mod tests {
         let o = offer();
         let merge = "c".repeat(40);
         let other = "d".repeat(40);
-        let ancestry = format!("merge-base --is-ancestor {merge} {other}");
-        for status in [0, 1, 128] {
+        let walk = format!("--no-replace-objects rev-list {other} --");
+        let hit = format!("{other}\n{merge}\n");
+        let miss = format!("{other}\n{}\n", o.head);
+        for (status, contains, shallow) in [
+            (0, true, false),
+            (0, false, false),
+            (0, false, true),
+            (128, false, false),
+            (128, true, false),
+        ] {
             let f = fixture();
             interrupted(&f, &o, &merge);
+            let history = if contains { &hit } else { &miss };
             f.script.expect(&[
                 ("ls-remote", 0, &refs(&other, &o.main)),
                 ("fetch", 0, ""),
-                ("show -s --format=%P", 0, &format!("{} {}", o.head, o.main)),
-                (&ancestry, status, ""),
+                (&walk, status, history),
             ]);
+            if status == 0 {
+                if contains {
+                    let parents = format!("{} {}", o.head, o.main);
+                    f.script.expect(&[("show -s --format=%P", 0, &parents)]);
+                } else {
+                    let answer = shallow.to_string();
+                    f.script.expect(&[("--is-shallow-repository", 0, &answer)]);
+                }
+            }
             let result = f.trees.follow(&f.dir, &f.file, &o).await;
             let pushed = json!({"outcome":"pushed","head":merge});
             let stale = json!({"outcome":"stale_head","head":other});
-            match status {
-                0 => assert_eq!(result.unwrap(), pushed),
-                1 => assert_eq!(result.unwrap(), stale),
-                _ => assert!(result.is_err()),
+            if status != 0 || shallow {
+                assert!(result.is_err());
+            } else if contains {
+                assert_eq!(result.unwrap(), pushed);
+            } else {
+                assert_eq!(result.unwrap(), stale);
             }
             f.script.done();
         }

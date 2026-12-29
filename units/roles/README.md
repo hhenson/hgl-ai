@@ -7,7 +7,9 @@ two-parent commit with a lease on the offered head. Tree refreshes the local
 branch on its next use. A retry checks whether the remote contains the
 journaled commit for that target, even after another offer. It ignores local
 Git replacements. If Git pruned an unpublished merge, the role can make it
-again only while both remote refs still match. Conflicts name the paths
+again only while both remote refs still match. When the branch moves, the
+role checks its history for the saved commit ID before reading the commit's
+parents. An incomplete walk cannot prove the merge absent. Conflicts name the paths
 and the first-parent changes on main that touched them. The bridge handles
 delivery and any Ready provenance. Follow emits no turn or build request.
 
