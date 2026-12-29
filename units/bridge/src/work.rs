@@ -1175,7 +1175,10 @@ async fn store_last_message(bus: &Bus, seat: &Value, turn: &Value, out: &TurnOut
         .filter(|s| !s.is_empty())?;
     let mut part = 0;
     while !text.is_empty() {
-        let split = text.floor_char_boundary(65_536);
+        let mut split = text.len().min(65_536);
+        while !text.is_char_boundary(split) {
+            split -= 1;
+        }
         let (chunk, rest) = text.split_at(split);
         let key = format!("doc.bridge.turn-message.{end}.{part}");
         let value = json!({"end":end,"turn":turn["id"],"part":part,"text":chunk});
