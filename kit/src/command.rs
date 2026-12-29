@@ -645,8 +645,44 @@ mod tests {
         tokio::task::spawn_blocking(run).await.unwrap()
     }
 
+    /// A relay that cannot be used, and turns with no relay, given a turn's `env`.
+    async fn assert_only_a_named_relay(env: BTreeMap<OsString, OsString>) {
+        // One that cannot be used is an error, and never the hub.
+        let mut broken = env.clone();
+        broken.insert("HGL_AI_RELAY".into(), "hub:4222".into());
+        let (code, _, err) = reads(broken).await;
+        assert_eq!(code, EXIT_FAIL);
+        assert!(err.contains("HGL_AI_RELAY"), "{err}");
+
+        // Without it, also in a turn of v2, the settings name the hub.
+        let mut v2 = env;
+        let address = v2.remove(&OsString::from("HGL_AI_RELAY")).unwrap();
+        v2.insert("HGL_AI_NOTE_ENDPOINT".into(), address);
+        v2.insert("HGL_AI_TURN".into(), "t".into());
+        for env in [v2, BTreeMap::new()] {
+            let (code, _, err) = reads(env).await;
+            assert_eq!((code, &*err), (EXIT_FAIL, "reads: the settings are read\n"));
+        }
+    }
+
     #[tokio::test]
     async fn a_command_in_a_turn_has_the_relay_and_reads_no_setting() {
+        let env = BTreeMap::from([
+            ("HGL_AI_RELAY".into(), "127.0.0.1:9".into()),
+            ("HGL_AI_NOTE_TOKEN".into(), "t".into()),
+        ]);
+        let mut ctx = parse(&[], &mut io::empty()).unwrap();
+        ctx.env = env.clone();
+        // The relay connects at its first call, and there is none here.
+        let relay = hub(&ctx, || bail!("the settings are read")).await.unwrap();
+        assert_eq!(relay.identity(), crate::hub::relay::IDENTITY);
+        assert_only_a_named_relay(env).await;
+    }
+
+    /// The played relay has a real socket, so in the integration tier.
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn a_command_in_a_turn_reads_through_the_relay() {
         let (memory, _clock) = crate::hub::memory::MemoryHub::scripted();
         let rules = memory.connect("rules");
         rules.doc_create("doc.rules.a", json!(7)).await.unwrap();
@@ -655,23 +691,7 @@ mod tests {
             crate::testing::relay::PlayedRelay::serve(bridge, "desk", "controller", &[]).await;
         let relay = relay.unwrap();
         assert_eq!(reads(relay.env()).await, (0, "7\n".into(), String::new()));
-
-        // One that cannot be used is an error, and never the hub.
-        let mut broken = relay.env();
-        broken.insert("HGL_AI_RELAY".into(), "hub:4222".into());
-        let (code, _, err) = reads(broken).await;
-        assert_eq!(code, EXIT_FAIL);
-        assert!(err.contains("HGL_AI_RELAY"), "{err}");
-
-        // Without it, also in a turn of v2, the settings name the hub.
-        let mut v2 = relay.env();
-        let address = v2.remove(&OsString::from("HGL_AI_RELAY")).unwrap();
-        v2.insert("HGL_AI_NOTE_ENDPOINT".into(), address);
-        v2.insert("HGL_AI_TURN".into(), "t".into());
-        for env in [v2, BTreeMap::new()] {
-            let (code, _, err) = reads(env).await;
-            assert_eq!((code, &*err), (EXIT_FAIL, "reads: the settings are read\n"));
-        }
+        assert_only_a_named_relay(relay.env()).await;
         assert_eq!(relay.exchanges().len(), 1);
     }
 }

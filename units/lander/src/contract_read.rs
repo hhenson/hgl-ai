@@ -888,6 +888,7 @@ mod tests {
             issues: vec![],
             after,
             trail: Vec::new(),
+            moved: None,
             began: if first { 0 } else { after + 1 },
         };
         let run = |p| check(t, &originals, p, Some("designer"), true, |_, _| false);

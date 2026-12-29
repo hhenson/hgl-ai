@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 use crate::build::{
-    AdmissionWait, BuildStatus, SlotUse, StepSelection, StepStatus, Summary, TriggerSkip,
+    AdmissionWait, BuildStatus, LeftFor, SlotUse, StepSelection, StepStatus, Summary, TriggerSkip,
 };
 
 /// Errors and failing tests shown in the text and kept on the hub.
@@ -324,7 +324,9 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
             }
             let _ = write!(line, " in {})", ms(first.wall_ms));
         }
-        if let Some(skip) = st.trigger_skip {
+        if st.left_for == Some(LeftFor::Train) {
+            line.push_str(" (left for the train)");
+        } else if let Some(skip) = st.trigger_skip {
             let _ = write!(line, " ({})", skip.reason());
         } else if let Some(selection) = st.selection {
             let _ = write!(line, " ({})", selection.reason());
@@ -1096,7 +1098,9 @@ fn status_step_line(
         }
         out.push(')');
     }
-    if let Some(skip) = st.get("trigger_skip") {
+    if st.get("left_for").and_then(Value::as_str) == Some("train") {
+        out.push_str("  (left for the train)");
+    } else if let Some(skip) = st.get("trigger_skip") {
         let why = serde_json::from_value::<TriggerSkip>(skip.clone())
             .map(|s| s.reason().to_owned())
             .ok()
@@ -1385,6 +1389,27 @@ pub fn waits(host: &str, doc: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use crate::build::{BuildStatus, Summary};
+
+    #[test]
+    fn a_step_left_for_the_train_is_named_in_both_texts() {
+        let row = serde_json::json!({
+            "v": 1, "id": "20261221-124032-5d415f", "repo": "demo", "host": "lab1",
+            "platform": "linux", "executor": "local", "status": "pass",
+            "started_at": "20261221T124201Z", "log_dir": "",
+            "steps": [{
+                "name": "test-slow", "status": "skipped",
+                "trigger_skip": "trigger-mismatch", "left_for": "train"
+            }]
+        });
+        let summary: Summary = serde_json::from_value(row.clone()).unwrap();
+        for text in [super::render(&summary), super::status(&row)] {
+            let step = text
+                .lines()
+                .find(|line| line.contains("test-slow"))
+                .unwrap();
+            assert!(step.ends_with("(left for the train)"), "{step}");
+        }
+    }
 
     #[test]
     fn a_running_build_names_what_holds_its_next_step() {

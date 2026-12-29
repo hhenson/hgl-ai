@@ -64,6 +64,14 @@ impl Unit for Inbox {
             self.waiting
                 .check_seats(self.bus.host().unwrap_or_default()),
         ];
+        match follow::health(&self.bus.direct()).await {
+            Ok(check) => checks.extend(check),
+            Err(_) => checks.push(Check::warn(
+                "follow-check",
+                "Cannot read outstanding branch checks",
+                "Check access to bridge documents",
+            )),
+        }
         checks.extend(self.accounts.checks());
         checks.extend(self.flow.warning());
         checks.extend(self.rebuilt.as_ref().map(|what| {
