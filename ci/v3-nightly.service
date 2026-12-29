@@ -1,0 +1,32 @@
+# The nightly run of v3 (ci/v3-nightly.sh, hgl-ai#6719), as a user service. To install:
+# 1. Copy ci/v3-nightly.sh to a place of its own: a checkout may change under a run.
+# 2. Copy v3-nightly.service, v3-nightly-failed.service and v3-nightly.timer to the user's
+#    systemd/user directory.
+# 3. Write hgl-ai/v3-nightly.env in the user's configuration directory. Full paths:
+#      HGL_AI_NIGHTLY_SCRIPT=the copy of v3-nightly.sh
+#      HGL_AI_NIGHTLY_DIR=a directory for the run alone, about 25 GB
+#      HGL_AI_NIGHTLY_REPO=the URL that this user clones hgl-ai from
+#      HGL_AI_NIGHTLY_TELL=a command that takes the text of a failed night on its stdin
+#      PATH=where cargo, git, nats-server, forgejo, node, npm, jq, tar and sqlite3 are, and
+#        what the command of HGL_AI_NIGHTLY_TELL needs
+# 4. systemctl --user daemon-reload && systemctl --user enable --now v3-nightly.timer
+#    With no login at night the user also needs `loginctl enable-linger`.
+# To see that a failure arrives: systemctl --user start v3-nightly-failed.service
+# The memory limit is MemoryMax. To set another one: systemctl --user edit v3-nightly.service
+# A run by hand: systemctl --user start --no-block v3-nightly.service
+# The result: the file `result` in HGL_AI_NIGHTLY_DIR.
+[Unit]
+Description=Nightly integration tests of v3
+OnFailure=v3-nightly-failed.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=%E/hgl-ai/v3-nightly.env
+ExecStart=/bin/sh ${HGL_AI_NIGHTLY_SCRIPT} ${HGL_AI_NIGHTLY_DIR}
+MemoryMax=32G
+MemorySwapMax=0
+# A test over the limit fails, and the run goes on to its result.
+OOMPolicy=continue
+# The script answers the stop and still writes its result.
+TimeoutStartSec=5h
+Nice=10

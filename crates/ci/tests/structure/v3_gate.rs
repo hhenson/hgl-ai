@@ -578,7 +578,8 @@ fn a_pass_of_the_unit_tier_is_no_pass_of_the_integration_tier() {
 #[test]
 fn the_landing_test_is_linted_by_the_hub_run_and_has_its_own_integration_run() {
     let gate = Gate::new();
-    let lint = "integration/landing: cargo fmt --check\n";
+    let lint = "integration/landing: cargo fmt --check\n\
+        integration/landing: cargo clippy --all-targets --features integration --locked -- -D warnings\n";
     assert_output(
         gate.run(&["--hub", "landing"]),
         2,

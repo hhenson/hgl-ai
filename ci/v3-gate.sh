@@ -1,8 +1,8 @@
 #!/bin/sh
 # The gate of a v3 change (hgl-ai#2382; hgl-ai#2379, section 3) until v3's own
 # builder and tester gate it. The `v3` and `v3-hub` steps of recipes/hgl-ai.toml
-# run it, for pull requests only: format, clippy, an all-feature compile check for
-# units, and the unit tier. The nightly and the
+# run it, for pull requests only: format, clippy, also of the integration tests, and the
+# unit tier. The nightly and the
 # release run the integration tier, by the steps `v3-integration`, `v3-hub-integration`
 # and `v3-landing-integration` (hgl-ai#3362). units/README.md states the rules it holds.
 #
@@ -13,7 +13,8 @@
 #                                    of one. It judges no change and needs no base.
 #   sh ci/v3-gate.sh --integration --hub landing
 #                                    the real lander with the real receiver (hgl-ai#3358)
-#   sh ci/v3-gate.sh --hub landing   format and shell syntax of that test, which no unit holds
+#   sh ci/v3-gate.sh --hub landing   format, clippy and shell syntax of that test, which no
+#                                    unit holds
 #   sh ci/v3-gate.sh --pack [NAME]   the release tests of every unit, or of one, from its pack
 #                                    and with no checkout, as v3's tester runs them
 #                                    (ci/v3-pack.rs, hgl-ai#3712). It judges no change.
@@ -546,10 +547,15 @@ silent_tests() {
   while IFS= read -r red; do fail "$1: $red"; done <"$scratch/silent-$key"
   rm "$scratch/silent-$key" || die "cannot remove the list of silent tests"
 }
-# The unit tier. A unit runs its lint in recipe.toml.
+# The unit tier. A unit runs the lint of its other targets in recipe.toml. The integration
+# tests, and the programs that they start, are linted here and not at night, where a lint
+# would keep the tests from running (hgl-ai#6719). Not with --all-targets: the feature leaves
+# helpers of the unit tests unused.
 tests() {
   if [ "$1" = kit ]; then
     run "$1" cargo clippy --all-targets --all-features --locked -- -D warnings
+  elif [ -f "$1/integration.toml" ]; then
+    run "$1" cargo clippy --bins --test 'integration*' --all-features --locked -- -D warnings
   else
     run "$1" cargo check --all-targets --all-features --locked
   fi
@@ -603,6 +609,7 @@ integrate_recipe() {
 integrate_target() { integrate "$1" "$1" cargo test --locked --no-fail-fast --features integration; }
 gate_landing() {
   run integration/landing cargo fmt --check
+  run integration/landing cargo clippy --all-targets --features integration --locked -- -D warnings
   run integration/landing sh -n run.sh
 }
 
