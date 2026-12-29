@@ -175,6 +175,42 @@ impl Train {
         })
     }
 
+    /// Keep saved sends and report a hold if the next group exceeds the budget.
+    fn affordable(
+        &mut self,
+        active: &TrainGate,
+        spent: &Cost<'_>,
+        (cost, most): (usize, u32),
+        pending: Vec<Draft>,
+        running: bool,
+    ) -> Vec<Draft> {
+        // One that was saved is counted and goes on, whatever becomes of the rest: it can still
+        // show who is at fault.
+        let (mut requests, fresh): (Vec<_>, Vec<_>) =
+            pending.into_iter().partition(|job| spent.saved(job));
+        let more = spent.more(&fresh);
+        if more == 0 || cost + more <= most as usize {
+            requests.extend(fresh);
+        } else {
+            // Their wait is over, so nothing else names them.
+            if active.search.is_none() && self.refused.is_none() && !spent.charged {
+                let name = |job: &Draft| {
+                    let platform = crate::builds::platform(&job.body);
+                    match job.body["unit"].as_str().filter(|_| active.unit_train()) {
+                        Some(unit) => format!("{unit} {platform}: not run"),
+                        None => format!("{platform}: not run"),
+                    }
+                };
+                self.refused = Some(fresh.iter().map(name).collect::<Vec<_>>().join("; "));
+            }
+            match requests.is_empty() && !running {
+                true => self.hold(active, (cost, more), most),
+                false => self.wait_past(active, (cost, more), most),
+            }
+        }
+        requests
+    }
+
     /// What the next step takes, `more`, does not fit.
     fn past(&mut self, gate: &TrainGate, (cost, more): (usize, usize), most: u32) -> String {
         let searched = gate.search.as_ref().map(|s| s.failure.to_string());
@@ -890,7 +926,7 @@ impl Lander {
         let cost = before + spent.extra();
         let proof = tip
             .prove(
-                self.hub.as_ref(),
+                (self.hub.as_ref(), &self.cancellations),
                 active,
                 &train.planned,
                 (jobs, answers),
@@ -940,31 +976,8 @@ impl Lander {
                 ..Probe::default()
             }));
         }
-        // One that was saved is counted and goes on, whatever becomes of the rest: it can still
-        // show who is at fault.
-        let is_saved = |job: &Draft| job.id.as_ref().is_some_and(|id| jobs.contains_key(id));
-        let (mut requests, fresh): (Vec<_>, Vec<_>) =
-            waits.requests.into_iter().partition(is_saved);
-        let more = spent.more(&fresh);
-        if more == 0 || cost + more <= most as usize {
-            requests.extend(fresh);
-        } else {
-            // Their wait is over, so nothing else names them.
-            if active.search.is_none() && train.refused.is_none() && !charged {
-                let name = |job: &Draft| {
-                    let platform = crate::builds::platform(&job.body);
-                    match job.body["unit"].as_str().filter(|_| active.unit_train()) {
-                        Some(unit) => format!("{unit} {platform}: not run"),
-                        None => format!("{platform}: not run"),
-                    }
-                };
-                train.refused = Some(fresh.iter().map(name).collect::<Vec<_>>().join("; "));
-            }
-            match requests.is_empty() && !waits.running {
-                true => train.hold(active, (cost, more), most),
-                false => train.wait_past(active, (cost, more), most),
-            }
-        }
+        let requests =
+            train.affordable(active, &spent, (cost, most), waits.requests, waits.running);
         if !requests.is_empty() {
             self.send_train(s, r, remote, &repo, active, requests, train.live)
                 .await?;

@@ -148,14 +148,16 @@ impl Red {
         let mut next: BTreeSet<_> = gate.members.iter().map(|m| m.request.clone()).collect();
         let joined = next.iter().any(|new| !self.members.contains(new));
         let back = self.back.take();
-        let mut left = false;
-        for old in std::mem::take(&mut self.members) {
-            if queue.asks().iter().any(|ask| ask.request == old) {
-                next.insert(old);
-            } else {
-                left |= !next.contains(&old) && Some(&old) != back.as_ref();
+        // Keep prior waiters without treating a later arrival as an old member.
+        for ask in queue.asks() {
+            if self.members.contains(&ask.request) {
+                next.insert(ask.request.clone());
             }
         }
+        let left = self
+            .members
+            .difference(&next)
+            .any(|old| Some(old) != back.as_ref());
         self.charged = !joined && !left;
         self.members = next;
     }
@@ -166,7 +168,7 @@ pub(crate) struct Cost<'a> {
     jobs: &'a TrainJobs,
     /// How many requests of each unit and platform a builder may have worked on.
     taken: BTreeMap<(&'a str, &'a str), usize>,
-    charged: bool,
+    pub(crate) charged: bool,
 }
 
 impl<'a> Cost<'a> {
@@ -191,9 +193,13 @@ impl<'a> Cost<'a> {
         self.taken.values().map(|n| n - free).sum()
     }
 
+    pub(crate) fn saved(&self, job: &Draft) -> bool {
+        job.id.as_ref().is_some_and(|id| self.jobs.contains_key(id))
+    }
+
     /// How many more these would be. One that was saved already is counted.
     pub(crate) fn more(&self, requests: &[Draft]) -> usize {
-        let new = |job: &&Draft| job.id.as_ref().is_none_or(|id| !self.jobs.contains_key(id));
+        let new = |job: &&Draft| !self.saved(job);
         let extra = |job: &&Draft| {
             let platform = crate::builds::platform(&job.body);
             let unit = job.body["unit"].as_str().unwrap_or_default();
@@ -1121,7 +1127,13 @@ impl Kept {
             main: gate.members[0].staged.main.clone(),
             builds: 0,
             charged: false,
-            members: gate.members.iter().map(|m| m.request.clone()).collect(),
+            // The batch limit and conflicts can leave older asks outside this gate.
+            members: gate
+                .members
+                .iter()
+                .map(|m| m.request.clone())
+                .chain(self.queue.asks().iter().map(|a| a.request.clone()))
+                .collect(),
             back: None,
         })
     }

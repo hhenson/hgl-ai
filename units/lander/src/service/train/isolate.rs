@@ -92,13 +92,22 @@ impl Lander {
                 journal.train_answers().clone(),
             )
         };
+        let h = self.hub.as_ref();
         for failure in &failures {
-            ensure!(
-                jobs.get(&failure.request).is_some_and(
-                    |job| job.build == failure.build && job.platform == failure.platform
-                ),
-                "failure does not belong to a saved train request"
-            );
+            let job = jobs
+                .get(&failure.request)
+                .filter(|job| job.target() == (failure.unit(), &failure.platform))
+                .context("failure does not belong to a saved train request")?;
+            if job.build != failure.build {
+                let key = format!("doc.builder.build.{}", failure.build);
+                let doc = h.doc_get(&key).await?.context("missing train retry")?;
+                ensure!(
+                    doc.value["id"] == failure.build
+                        && cancel::train_retry(&doc.value, repo, gate, &jobs)
+                            == Some(&failure.request),
+                    "failure does not belong to an automatic train retry"
+                );
+            }
         }
         let reason = failures
             .first()
@@ -107,7 +116,6 @@ impl Lander {
         let stop = reason
             .as_deref()
             .map(|why| (why, seconds(s.figures.ask_seconds)));
-        let h = self.hub.as_ref();
         enabled()?;
         let settled = self
             .cancellations
