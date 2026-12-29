@@ -1,59 +1,17 @@
 {
   "v": 1,
-  "id": "20261229-090000-6210ab",
-  "repo": "hgl_core",
-  "head": "6210f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d9e",
-  "host": "build-a",
+  "id": "20261229-090300-6210ef",
+  "repo": "demo",
+  "host": "test-a",
   "platform": "linux",
-  "arch": "x86_64",
   "executor": "local",
-  "started_at": "20261229T090000Z",
-  "log_dir": "",
-  "purpose": "ready",
-  "unit": "repository",
-  "notify_parts": {
-    "kind": "worker",
-    "role": "impl",
-    "repo": "hgl_core",
-    "issue": 31
-  },
-  "recipe_rev": 3,
   "status": "pass",
-  "steps": [
-    {
-      "name": "compile",
-      "status": "pass"
-    },
-    {
-      "name": "docs",
-      "status": "skipped",
-      "selection": "unrelated"
-    },
-    {
-      "name": "compile-sanitize",
-      "status": "skipped",
-      "trigger_skip": "trigger-mismatch",
-      "left_for": "train"
-    }
-  ],
-  "test": {
-    "release": true
-  },
-  "compared": "2b4d6f8091a3b5c7d9e1f3a5b7c9d0e2f4a6b8ca",
+  "started_at": "20261229T090300Z",
+  "log_dir": "",
+  "steps": [],
   "test_plan": [
     {
-      "name": "test"
-    },
-    {
-      "name": "docs-links",
-      "selection": "unrelated"
-    },
-    {
-      "name": "test-full",
-      "trigger_skip": "trigger-mismatch"
-    },
-    {
-      "name": "sdk-sanitize",
+      "name": "slow",
       "trigger_skip": "trigger-mismatch",
       "left_for": "nightly"
     }
@@ -61,33 +19,29 @@
   "asked": {
     "request": {
       "env": {
-        "id": "ask-ready-step-left-for-train",
+        "id": "ask-ready-slow",
         "kind": "req.builder.run",
         "v": 2,
         "time": "20261229T085955Z",
         "sender": "bridge.host-a",
         "about": {
-          "repo": "hgl_core",
-          "issue": 31,
-          "head": "6210f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d9e"
+          "repo": "demo",
+          "issue": 7,
+          "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
         },
         "seat_parts": {
           "kind": "worker",
           "role": "impl",
-          "repo": "hgl_core",
-          "issue": 31
+          "repo": "demo",
+          "issue": 7
         },
-        "role": "implementor",
-        "account": "worker-a",
-        "model": "vendor/model-1",
-        "until": "20261229T090455Z",
-        "reply": "_INBOX.bridge.host-a.6210"
+        "role": "implementor"
       },
       "body": {
-        "id": "20261229-090000-6210ab",
-        "repo": "hgl_core",
-        "issue": 31,
-        "head": "6210f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d9e",
+        "id": "20261229-090300-6210ef",
+        "repo": "demo",
+        "issue": 7,
+        "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
         "purpose": "ready",
         "unit": "repository",
         "platform": "linux",
@@ -97,5 +51,8 @@
         }
       }
     }
-  }
+  },
+  "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+  "purpose": "ready",
+  "unit": "repository"
 }

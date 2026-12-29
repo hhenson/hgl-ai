@@ -1,0 +1,19 @@
+{
+  "v": 1,
+  "id": "20261229-090300-6210ef",
+  "repo": "demo",
+  "host": "test-a",
+  "platform": "linux",
+  "executor": "local",
+  "status": "pass",
+  "started_at": "20261229T090300Z",
+  "log_dir": "",
+  "steps": [
+    {
+      "name": "slow",
+      "status": "skipped",
+      "trigger_skip": "main-only",
+      "left_for": "train"
+    }
+  ]
+}

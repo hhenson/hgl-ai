@@ -1,30 +1,18 @@
 {
   "v": 1,
-  "id": "20261229-090200-6210cd",
-  "repo": "hgl_core",
-  "head": "6210f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d9e",
+  "id": "20261229-090300-6210ef",
+  "repo": "demo",
   "host": "test-a",
   "platform": "linux",
-  "arch": "x86_64",
   "executor": "local",
   "status": "pass",
-  "started_at": "20261229T090200Z",
+  "started_at": "20261229T090300Z",
   "log_dir": "",
-  "total_steps": 2,
   "steps": [
     {
-      "name": "test",
-      "status": "pass"
-    },
-    {
-      "name": "sdk-sanitize",
+      "name": "slow",
       "status": "skipped",
       "left_for": "train"
     }
-  ],
-  "tests": {
-    "passed": 12,
-    "failed": 0,
-    "skipped": 0
-  }
+  ]
 }

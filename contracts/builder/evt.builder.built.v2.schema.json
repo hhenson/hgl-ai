@@ -102,7 +102,7 @@
     {
       "description": "A gate: the head merged onto `base_sha`. Built, it hands on the unit's `tests.toml` whole.",
       "$ref": "packing.v1.schema.json",
-      "properties": {"purpose": {"const": "gate"}, "notify": {"type": "null"}, "notify_parts": {"type": "null"}, "worktree": {"const": false}, "steps": {"items": {"properties": {"changed_paths": {"type": "null"}}}}, "without": {"type": "null"}},
+      "properties": {"purpose": {"const": "gate"}, "notify": {"type": "null"}, "notify_parts": {"type": "null"}, "worktree": {"const": false}, "steps": {"items": {"properties": {"changed_paths": {"type": "null"}, "left_for": {"type": "null"}}}}, "test_plan": {"items": {"properties": {"left_for": {"type": "null"}}}}, "without": {"type": "null"}},
       "required": ["base_sha"],
       "oneOf": [
         {"properties": {"status": {"const": "fail"}}},

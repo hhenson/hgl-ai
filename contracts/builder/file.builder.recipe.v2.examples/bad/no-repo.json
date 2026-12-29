@@ -1,1 +1,0 @@
-{"step": [{"name": "fmt", "run": "cargo fmt --check"}]}

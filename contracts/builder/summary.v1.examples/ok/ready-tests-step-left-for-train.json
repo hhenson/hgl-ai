@@ -7,14 +7,24 @@
   "platform": "linux",
   "arch": "x86_64",
   "executor": "local",
-  "status": "pass",
+  "recipe_rev": 3,
   "started_at": "20261229T090200Z",
   "log_dir": "",
-  "total_steps": 2,
+  "status": "pass",
   "steps": [
     {
       "name": "test",
       "status": "pass"
+    },
+    {
+      "name": "docs-links",
+      "status": "skipped",
+      "selection": "unrelated"
+    },
+    {
+      "name": "test-full",
+      "status": "skipped",
+      "trigger_skip": "trigger-mismatch"
     },
     {
       "name": "sdk-sanitize",

@@ -1,97 +1,35 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "step.v2: `step.v1` with one more trigger in `on`, `train` (hgl-ai#6210); all else is the same, and it takes each step that `step.v1` takes. v2's `Step` (crates/build-client/src/recipe.rs), one `[[step]]` of `recipe.toml` or of `tests.toml`, read as JSON. A part of a file: an example is the value. Each pattern is v2's check. A reader keeps the rest of v2's check of a step (`Recipe::validate`), which these words cannot say: a nonempty `on` and `paths`, paths and `cwd` that stay inside the checkout, `needs` that name an earlier step, `cxx_cache` with a declared source, and memory limits that fit. Added: `arch`, `target`, `package`, `sockets`, `terminal`.",
+  "description": "step.v2: `step.v1` with one more trigger in `on`, `train` (hgl-ai#6210); each other property is that of `step.v1`, by reference, and it takes each step that `step.v1` takes. v2's `Step` (crates/build-client/src/recipe.rs), one `[[step]]` of `recipe.toml` or of `tests.toml`, read as JSON. A part of a file: an example is the value. Each pattern is v2's check. A reader keeps the rest of v2's check of a step (`Recipe::validate`), which these words cannot say: a nonempty `on` and `paths`, paths and `cwd` that stay inside the checkout, `needs` that name an earlier step, `cxx_cache` with a declared source, and memory limits that fit. Added: `arch`, `target`, `package`, `sockets`, `terminal`.",
   "type": "object",
   "properties": {
-    "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
-    "run": {
-      "description": "v2 `Run`: one command, or a table of platform (or `default`) to command. As v2's check, no command is blank; the reader refuses an empty table and a key other than `linux`, `macos`, `windows` or `default`.",
-      "oneOf": [
-        {"type": "string", "pattern": "\\S"},
-        {"type": "object", "additionalProperties": {"type": "string", "pattern": "\\S"}}
-      ]
-    },
-    "cwd": {
-      "description": "Relative to the unit (build) or the artifact (tests); `.` where absent.",
-      "type": "string"
-    },
-    "env": {"type": "object", "additionalProperties": {"type": "string"}},
-    "platforms": {
-      "description": "v2 `Platform`: the operating systems it runs on; all where absent.",
-      "type": "array",
-      "items": {"enum": ["linux", "macos", "windows"]}
-    },
-    "arch": {
-      "description": "Added (card): the processors it runs on; all where absent.",
-      "type": "array",
-      "items": {"enum": ["x86_64", "aarch64"]}
-    },
-    "on": {
-      "description": "v2 `StepTrigger`: the triggers it runs for; all where absent. `pull-request` is both runs of a change: its own (`ready`) and that of the train (`gate`). Added (hgl-ai#6210): `train` is the `gate` alone. A gate runs a step with `train` where it would run it with `pull-request`: `paths`, `needs` and `[release]` count the same. No other build runs it for `train`, also not one with `worktree_trigger` `pull_request`; `manual` runs it by its name. Where `tests.toml` runs whole, `file.tester.tests.v2` says which runs leave it out. Beside `pull-request` it adds nothing, and each other trigger in the list keeps its meaning. A step that a `ready` leaves to the train is `skipped` in its record with `left_for` (`summary.v1`), which is no pass. A rule that asks for a `pull-request` step is not met by `train`.",
-      "type": "array",
-      "items": {"enum": ["main", "release", "pull-request", "train", "workflow-dispatch", "nightly"]}
-    },
-    "paths": {"type": "array", "items": {"type": "string", "minLength": 1}},
-    "memcap_gb": {"type": "integer", "minimum": 1},
-    "parallel_safe": {"type": "boolean"},
-    "memory_per_job_mib": {"type": "integer", "minimum": 1},
-    "job_budget_mib": {"type": "integer", "minimum": 1},
-    "jobs": {"type": "integer", "minimum": 1, "description": "Job ceiling for this step, subject to a per-step override and clamped to the site processor count when known. Mutually exclusive with legacy min_jobs."},
-    "min_jobs": {
-      "description": "Legacy spelling of the same job ceiling. A reader refuses it alongside `jobs`. As v2's check, the reader refuses it without `memory_per_job_mib`, or where that many jobs do not fit `job_budget_mib` (`memcap_gb` where there is none). It is held in 32 bits: a reader also refuses more than 4294967295, which v1 cannot say as a `maximum` (a contract only grows).",
-      "type": "integer",
-      "minimum": 1
-    },
-    "cargo_group": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$"},
-    "cxx_cache": {
-      "type": "object",
-      "properties": {
-        "source": {"type": "string"},
-        "mode": {"type": "string"},
-        "direct": {"type": "boolean"}
-      },
-      "required": ["source", "mode"]
-    },
-    "address_limit": {"type": "boolean"},
-    "sockets": {
-      "description": "Added (hgl-ai#3463), for a step of `tests.toml`: true where the step needs named Unix sockets. On Linux it may then make and reach them below its own `TMPDIR` and nowhere else (`cmd.cap.run.v1`, `--sockets`). Without it a step has none. A build step has none either way: only the tester reads this.",
-      "type": "boolean"
-    },
-    "terminal": {
-      "description": "Added (hgl-ai#3633), for a step of `tests.toml`: true where the step needs a pseudo-terminal, as a debugger does. On Linux it may then open one, and with it reaches every terminal of the tester's account on that host (`cmd.cap.run.v1`, `--terminal`). Without it a step on Linux has none; on macOS it changes nothing. Unlike `sockets`, a step that sets it may name any platform. Only the tester reads this: on a build step it changes nothing.",
-      "type": "boolean"
-    },
-    "macos_debug": {"type": "boolean"},
-    "time": {
-      "description": "v2 `parse_duration`: one number, with no unit or with `s`, `m`, `h` or `d`; not zero (v2's check).",
-      "type": "string",
-      "pattern": "^\\s*0*[1-9][0-9]*[smhd]?\\s*$"
-    },
-    "parser": {
-      "enum": ["cargo", "gcc", "clang", "msvc", "ctest", "catch2", "junit", "hgl-test", "lines"]
-    },
-    "needs": {
-      "type": "array",
-      "items": {"type": "string", "pattern": "^((sdk|tool|step|source|git):)?[A-Za-z0-9_.+-]+$"}
-    },
-    "artifacts": {"type": "array", "items": {"type": "string", "minLength": 1}},
-    "patterns": {
-      "type": "object",
-      "properties": {
-        "error": {"type": "array", "items": {"type": "string"}},
-        "warning": {"type": "array", "items": {"type": "string"}}
-      }
-    },
-    "target": {
-      "description": "Added (card, `checks units`): the compiler target the step builds, where a release target.",
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_.-]{1,80}$"
-    },
-    "package": {
-      "description": "Added (card): a pack step of the release unit, the package of the release list that it makes.",
-      "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"
-    }
+    "name": {"$ref": "step.v1.schema.json#/properties/name"},
+    "run": {"$ref": "step.v1.schema.json#/properties/run"},
+    "cwd": {"$ref": "step.v1.schema.json#/properties/cwd"},
+    "env": {"$ref": "step.v1.schema.json#/properties/env"},
+    "platforms": {"$ref": "step.v1.schema.json#/properties/platforms"},
+    "arch": {"$ref": "step.v1.schema.json#/properties/arch"},
+    "on": {"description": "v2 `StepTrigger`: the triggers it runs for; all where absent. `pull-request` is both runs of a change: its own (`ready`) and that of the train (`gate`). Added (hgl-ai#6210): `train` is the `gate` alone. A gate runs a step with `train` where it would run it with `pull-request`: `paths`, `needs` and `[release]` count the same. No other build runs it for `train`, also not one with `worktree_trigger` `pull_request`; `manual` runs it by its name. Where `tests.toml` runs whole, `file.tester.tests.v2` says which runs leave it out. Beside `pull-request` it adds nothing, and each other trigger in the list keeps its meaning. A step that a `ready` leaves to the train is `skipped` in its record with `left_for` (`summary.v1`), which is no pass. A rule that asks for a `pull-request` step is not met by `train`.", "type": "array", "items": {"enum": ["main", "release", "pull-request", "train", "workflow-dispatch", "nightly"]}},
+    "paths": {"$ref": "step.v1.schema.json#/properties/paths"},
+    "memcap_gb": {"$ref": "step.v1.schema.json#/properties/memcap_gb"},
+    "parallel_safe": {"$ref": "step.v1.schema.json#/properties/parallel_safe"},
+    "memory_per_job_mib": {"$ref": "step.v1.schema.json#/properties/memory_per_job_mib"},
+    "job_budget_mib": {"$ref": "step.v1.schema.json#/properties/job_budget_mib"},
+    "jobs": {"$ref": "step.v1.schema.json#/properties/jobs"},
+    "min_jobs": {"$ref": "step.v1.schema.json#/properties/min_jobs"},
+    "cargo_group": {"$ref": "step.v1.schema.json#/properties/cargo_group"},
+    "cxx_cache": {"$ref": "step.v1.schema.json#/properties/cxx_cache"},
+    "address_limit": {"$ref": "step.v1.schema.json#/properties/address_limit"},
+    "sockets": {"$ref": "step.v1.schema.json#/properties/sockets"},
+    "terminal": {"$ref": "step.v1.schema.json#/properties/terminal"},
+    "macos_debug": {"$ref": "step.v1.schema.json#/properties/macos_debug"},
+    "time": {"$ref": "step.v1.schema.json#/properties/time"},
+    "parser": {"$ref": "step.v1.schema.json#/properties/parser"},
+    "needs": {"$ref": "step.v1.schema.json#/properties/needs"},
+    "artifacts": {"$ref": "step.v1.schema.json#/properties/artifacts"},
+    "patterns": {"$ref": "step.v1.schema.json#/properties/patterns"},
+    "target": {"$ref": "step.v1.schema.json#/properties/target"},
+    "package": {"$ref": "step.v1.schema.json#/properties/package"}
   },
   "required": ["name", "run"]
 }

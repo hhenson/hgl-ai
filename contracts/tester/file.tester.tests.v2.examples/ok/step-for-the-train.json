@@ -8,7 +8,7 @@
     },
     {
       "name": "sdk-sanitize",
-      "run": "sh ci/sdk.sh --sanitize",
+      "run": "tests/sdk --sanitize",
       "platforms": [
         "linux"
       ],
