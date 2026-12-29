@@ -1774,9 +1774,7 @@ impl Projector {
                 p.publish_summaries()?;
                 Some(p)
             }
-            Some(p)
-                if appends(&p) && msg.place.seq > p.through && disposition(msg).is_none() =>
-            {
+            Some(p) if appends(&p) && msg.place.seq > p.through && disposition(msg).is_none() => {
                 late::relink(hub, p, msg, reading).await?
             }
             _ => None,
