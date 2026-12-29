@@ -240,6 +240,8 @@ impl Fixture {
                 "notifier",
                 "console",
                 "scheduler",
+                "watcher",
+                "owner",
                 "receiver",
             ] {
                 let id = if role == "deploy-agent" {
@@ -1529,8 +1531,10 @@ fn doctor_reads_the_bootstrap_stub_before_the_first_stage() {
     let services = rows
         .iter()
         .filter(|r| r["name"].as_str().unwrap().ends_with(" service"));
-    assert_eq!(services.count(), 14);
-    assert!(rows.iter().any(|r| r["name"] == "scheduler service"));
+    assert_eq!(services.count(), 16);
+    for name in ["scheduler service", "watcher service", "owner service"] {
+        assert!(rows.iter().any(|r| r["name"] == name), "{name}");
+    }
     assert_eq!(fs::read(&f.file).unwrap(), before);
     // Only the stub that apply wrote is read.
     write(&f.file, "[bridge]\nhost = 'one'\n");
