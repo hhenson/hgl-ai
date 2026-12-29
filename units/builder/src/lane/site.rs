@@ -287,6 +287,26 @@ impl Lane {
         if let Some(script) = &self.cfg.script {
             return script.command(cmd, args, input);
         }
+        let mut told = self.tree_output(cmd, args, input)?;
+        if cmd == "list" && told.0 == Some(2) && args.contains(&NO_SIZE) {
+            // A tree from before the option: it is rolled on its own.
+            let rest: Vec<_> = args.iter().copied().filter(|a| *a != NO_SIZE).collect();
+            told = self.tree_output(cmd, &rest, None)?;
+        }
+        let (code, out) = told;
+        Ok((
+            code,
+            serde_json::from_slice(&out).context("unreadable tree reply")?,
+        ))
+    }
+
+    /// The exit and the output of a command of tree.
+    fn tree_output(
+        &self,
+        cmd: &str,
+        args: &[&str],
+        input: Option<Value>,
+    ) -> Result<(Option<i32>, Vec<u8>)> {
         if let Some(ssh) = &self.ssh {
             let remote = self
                 .cfg
@@ -302,10 +322,7 @@ impl Lane {
                     input.as_ref(),
                 )
                 .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-            return Ok((
-                out.code,
-                serde_json::from_str(&out.stdout).context("unreadable remote tree reply")?,
-            ));
+            return Ok((out.code, out.stdout.into_bytes()));
         }
         let mut c = Command::new(&self.cfg.tree);
         c.arg(cmd).args(args).arg("--json");
@@ -329,8 +346,7 @@ impl Lane {
             launcher.unit_output("tree", &[Path::new("/")], &mut c)?
         };
         drop(request);
-        let result: Value = serde_json::from_slice(&out.stdout).context("unreadable tree reply")?;
-        Ok((out.status.code(), result))
+        Ok((out.status.code(), out.stdout))
     }
 
     /// `checks change`, by the program `checks`, on the trees of `request`: its exit and its result. The

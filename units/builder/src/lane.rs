@@ -293,6 +293,9 @@ pub fn digest(input: &[u8]) -> u64 {
 /// numbers are signed 64-bit. Reuse the lowest free number on each host.
 pub(crate) const FIRST_POOL_TREE: u64 = 9_300_000_000_000_000_000;
 
+/// The option of `tree list` that leaves out the sizes.
+const NO_SIZE: &str = "--no-size";
+
 pub(crate) fn pooled(r: &Value) -> bool {
     matches!(r["purpose"].as_str(), Some("artifact" | "release"))
 }
@@ -564,7 +567,7 @@ impl Lane {
             && !users.is_empty()
         {
             let key = format!("{}={repo}", self.cfg.host);
-            let rows = self.tree("list", &[], None)?;
+            let rows = self.listed()?;
             let rows = rows.as_array().context("invalid tree list")?;
             users.retain(|user| {
                 rows.iter().any(|row| {
@@ -605,6 +608,11 @@ impl Lane {
         }
         ensure!(exit == Some(0), "tree {cmd}: {}", field(&result, "error")?);
         Ok(result)
+    }
+    /// Tree's list, without the sizes: their walk of every checkout takes minutes on a host
+    /// with many, and nothing here reads them (hgl-ai#6569).
+    fn listed(&self) -> Result<Value> {
+        self.tree("list", &[NO_SIZE], None)
     }
     /// Keep every other make, copy and removal of this process off the task of `place` until
     /// this goes. Those of other tasks go on.
@@ -804,7 +812,7 @@ impl Lane {
 
     /// The builds that have a checkout on this host, by tree's own list.
     pub(crate) fn build_users(&self) -> Result<std::collections::BTreeSet<String>> {
-        let rows = self.tree("list", &[], None)?;
+        let rows = self.listed()?;
         let users = rows.as_array().context("invalid tree list")?.iter();
         Ok(users
             .filter(|row| row["host"] == self.cfg.host && row["user"]["kind"] == "build")
@@ -833,7 +841,7 @@ impl Lane {
             tracing::warn!(%id, ?error, "a lost command of tree may still take a checkout");
             return Ok(Outcome::Kept);
         }
-        let rows = self.tree("list", &[], None)?;
+        let rows = self.listed()?;
         let rows = rows.as_array().context("invalid tree list")?;
         let mut outcome = self.recover_reader(id, rows)?;
         for row in rows {
@@ -974,7 +982,7 @@ impl Lane {
 
     /// The key and directory of each checkout that tree lists for this host.
     fn checkouts(&self) -> Result<Vec<ListedCheckout>> {
-        let rows = self.tree("list", &[], None)?;
+        let rows = self.listed()?;
         let mut found = Vec::new();
         for row in rows.as_array().context("invalid tree list")? {
             if row["host"] == self.cfg.host {
@@ -1071,7 +1079,7 @@ impl Lane {
                 crate::check_head(base)?;
                 base_sha = Some(base.to_owned());
                 let merge = json!({"head":head,"base":base});
-                let trees = self.tree("list", &[], None)?;
+                let trees = self.listed()?;
                 let worked = trees
                     .as_array()
                     .context("invalid tree list")?
