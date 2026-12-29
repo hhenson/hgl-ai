@@ -1145,6 +1145,35 @@ async fn an_operator_can_repeat_a_cleared_review_after_the_lander_disagrees() {
 }
 
 #[tokio::test]
+async fn a_legacy_row_with_a_cleared_review_backfills_the_order() {
+    use super::{ask_again, report::seated};
+    use crate::step::{over, set_aside};
+
+    let (p, _unit, ctx, answering) = queued(|_| ()).await;
+    let first = asks(&p).pop().unwrap();
+    seated(&p, &first).await;
+    over(&p, &first).await;
+    revise(&p, "coordinator", "doc.coordinator.pool", |d| {
+        let routing = d["row"]["routing"].as_object_mut().unwrap();
+        assert!(routing["review"].is_null());
+        assert!(routing.remove("last_review").is_some());
+    })
+    .await;
+    give(&ctx, &re(&p, stands(43, MAIN, "missing"))).await;
+
+    let ask = ask_again::step("fresh-review", |_| ());
+    assert!(set_aside(ask_again::take(&lands(), &ctx, &ask).await).is_empty());
+    let notes = asks(&p);
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[1].body["review"], first.body["review"]);
+    assert_eq!(
+        standing(&ctx).await["routing"]["last_review"]["id"],
+        first.env.about.unwrap().step.unwrap()
+    );
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
 async fn a_cut_recovery_refuses_a_reviewer_rebound_before_publication() {
     use super::{ask_again, report::seated};
     use crate::step::{CutNote, over, refusal};

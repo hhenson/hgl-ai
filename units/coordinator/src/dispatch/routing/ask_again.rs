@@ -4,6 +4,7 @@
 //! takes the old one's place in the row once both are out.
 use super::*;
 use crate::events::AskedBy;
+use hgl_ai_kit::hub::NOTES;
 
 /// Why an order is a repeat of the one that it supersedes.
 #[derive(Clone, Serialize, Deserialize)]
@@ -207,7 +208,7 @@ impl Handling<'_> {
     pub(in crate::dispatch) async fn again(
         &self,
         hub: &dyn Hub,
-        row: &Row,
+        row: &mut Row,
         s: &Snapshot,
         (pr, head): (u64, &str),
         by: AskedBy,
@@ -234,8 +235,18 @@ impl Handling<'_> {
                 return refused(format!("the newest Ready is at another head: {ready}"));
             }
         }
-        let standing = row.routing.review.as_ref().filter(|o| row.reviews_now(o));
         let rejection = row.review_rejected().filter(|_| by.seat.is_none());
+        if rejection.is_some()
+            && row.routing.last_review.is_none()
+            && !row
+                .routing
+                .review
+                .as_ref()
+                .is_some_and(|o| row.reviews_now(o))
+        {
+            row.routing.last_review = self.legacy_review(hub, row, &by).await?.map(Box::new);
+        }
+        let standing = row.routing.review.as_ref().filter(|o| row.reviews_now(o));
         let recovered = row
             .routing
             .last_review
@@ -311,6 +322,125 @@ impl Handling<'_> {
             notes,
             rejected: recovered.and(rejection),
         })))
+    }
+
+    /// Backfill rows whose review slot was cleared before orders were retained.
+    async fn legacy_review(&self, hub: &dyn Hub, row: &Row, by: &AskedBy) -> Result<Option<Order>> {
+        let Some(now) = row.review.visit() else {
+            return Ok(None);
+        };
+        let Some((seq, visit, worker, binding)) = row.proofs.request_for(&now) else {
+            return Ok(None);
+        };
+        let Some(note) = hub.read_at(&Place::new(NOTES, seq)).await? else {
+            return Ok(None);
+        };
+        let recipient = worker.seat();
+        let Some(about) = &note.env.about else {
+            return Ok(None);
+        };
+        let Some(id) = &about.step else {
+            return Ok(None);
+        };
+        if note.env.kind != "note.review"
+            || note.env.sender != "coordinator"
+            || note.env.id != format!("note-{id}")
+            || note.env.recipient().as_ref() != Some(&recipient)
+            || about.repo.as_deref() != Some(row.task.repo.as_str())
+            || about.issue != Some(row.task.issue)
+            || about.pr != Some(now.pr)
+            || about.head.as_deref() != Some(now.head.as_str())
+        {
+            return Ok(None);
+        }
+        let Some(decision) = hub.fetch(id).await? else {
+            return Ok(None);
+        };
+        if decision.env.sender != "coordinator"
+            || decision.env.kind != "evt.coordinator.decision"
+            || decision.body["action"] != "review"
+            || decision
+                .body
+                .get("note")
+                .is_some_and(|record| record["id"] != note.env.id || record["seq"] != seq)
+        {
+            return Ok(None);
+        }
+        // Old decisions recorded their rules revision only in the reason.
+        let reason = decision.body["reason"].as_str().unwrap_or_default();
+        let reason = reason
+            .strip_prefix("the same reviewer again; ")
+            .unwrap_or(reason);
+        let revision = reason
+            .strip_prefix("rules r")
+            .and_then(|text| text.split_once(':'))
+            .and_then(|(revision, _)| revision.parse().ok());
+        let Some(revision) = revision else {
+            return Ok(None);
+        };
+        let rules = rules(hub).await?;
+        let Some(candidate) = row
+            .review
+            .current(&row.task, &rules, &self.landing)
+            .and_then(|s| s.choice.ok())
+            .filter(|c| (c.pr, &c.head) == (now.pr, &now.head))
+        else {
+            return Ok(None);
+        };
+        let prefix = format!(
+            "[coord] Review {}#{} at {}. ",
+            row.task.repo, now.pr, now.head
+        );
+        let text = note.body["text"].as_str().unwrap_or_default();
+        let text = text.strip_prefix(&prefix).unwrap_or(text);
+        let (reason, words) = text.split_once('\n').unwrap_or((text, ""));
+        let mut intent = Intent::new(&candidate, "review", Some(recipient), reason.to_owned());
+        intent.reviewer = Some((worker.clone(), binding.clone()));
+        intent.stamp = note.body.get("review").cloned();
+        intent.words = (!words.is_empty()).then(|| words.to_owned());
+        let trigger = row.proofs.request_place(seq).unwrap_or(visit);
+        let mut previous = decision;
+        let mut notes = Vec::new();
+        while let Some(id) = previous.body["supersedes"].as_str().filter(|_| {
+            previous.body["trigger"] == 0 && previous.body["override"]["request"].is_string()
+        }) {
+            let Some(ancestor) = hub.fetch(id).await? else {
+                break;
+            };
+            let older = match ancestor.body["note"]["seq"].as_u64() {
+                Some(seq) => Some(seq),
+                None => hub.fetch(&format!("note-{id}")).await?.map(|n| n.place.seq),
+            };
+            let Some(older) = older else {
+                break;
+            };
+            if older >= notes.last().copied().unwrap_or(seq) || older == 0 {
+                break;
+            }
+            notes.push(older);
+            previous = ancestor;
+        }
+        let again = (!notes.is_empty()).then(|| Again {
+            by: by.clone(),
+            set_aside: Vec::new(),
+            answers: 0,
+            notes,
+            rejected: None,
+        });
+        Ok(Some(Order {
+            id: id.clone(),
+            trigger: trigger.seq,
+            trigger_origin: trigger.origin,
+            visit: visit.seq,
+            visit_origin: visit.origin,
+            intent,
+            revision: Revision(revision),
+            supersedes: None,
+            bind: false,
+            sent: true,
+            again,
+            by: None,
+        }))
     }
 
     /// Send such an order, or finish one that was cut. One whose note is out
