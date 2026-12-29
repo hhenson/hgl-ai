@@ -412,10 +412,17 @@ impl Lander {
             .zip(0..)
             .collect();
         asks.sort_by_key(|(ask, _)| places.get(&ask.request).copied().unwrap_or(usize::MAX));
+        let dispatch_pinned = active.is_some() && lane.train.as_ref().expect("preview").dispatch;
+        let mut deferred = Vec::new();
         let mut ready = Vec::new();
         let mut statuses = Vec::new();
         for entry in &asks {
             let (ask, place) = entry;
+            // Give the pinned gate its landing decision before judging another train.
+            if dispatch_pinned && !pinned.contains(&ask.request) {
+                deferred.push(entry.clone());
+                continue;
+            }
             self.keep_lease(&lane.repo, r, s).await?;
             self.same_evt().await?;
             if refused_visits.contains(&ask.pr) {
@@ -618,15 +625,14 @@ impl Lander {
                 "main moved during train formation"
             );
         }
-        // A drop, replacement or lease change while judging invalidates
-        // the whole snapshot. Never publish a partial order.
+        // New asks may follow the snapshot. Every original ask must still
+        // occupy its original queue position, regardless of admission order.
         let mut slot = r.slot.lock().await;
         let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
         journal.refresh().await?;
         let queue = journal.queue().asks();
         ensure!(
             journal.lease_token() == lease
-                && queue.len() == asks.len()
                 && asks.iter().all(|(a, (i, _))| queue.get(i - 1) == Some(a))
                 && journal.train() == order
                 && journal.train_gate() == active.as_ref()
@@ -657,6 +663,15 @@ impl Lander {
             self.check_train_enabled(&lane.repo)?;
         }
         train.again = active.is_some() && gate.is_none() && train.draining.is_none();
+        if dispatch_pinned && gate == active {
+            // Keep the admission order of the deferred asks for the next train.
+            ready.extend(
+                order
+                    .iter()
+                    .filter(|member| deferred.iter().any(|(ask, _)| ask.request == member.request))
+                    .cloned(),
+            );
+        }
         let saved = if train.draining.is_some() {
             active
         } else {
@@ -723,6 +738,10 @@ impl Lander {
                     }
                 }
             }
+        }
+        if !deferred.is_empty() {
+            self.hold_train(lane, &deferred, "waiting for the preceding train to land")
+                .await?;
         }
         for (ask, place, mut judged) in statuses {
             train.describe(ask.pr, &mut judged);

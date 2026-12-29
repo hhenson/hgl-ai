@@ -18,6 +18,48 @@ pub(super) fn enable(run: &Run, batch: u32, trains: u32) -> Result<()> {
 }
 
 #[tokio::test]
+async fn an_ask_appended_during_judgement_does_not_delay_a_passed_train() -> Result<()> {
+    let (run, later) = repository(&["src/a", "src/b", "src/c"], 1).await?;
+    assert!(!run.lander.exercise_train("demo").await?);
+    let tip = saved_tip(&run).await?;
+    pass_tip(&run, &tip).await?;
+    let [waiting, joining] = later.try_into().expect("two more asks");
+    assert_eq!(
+        run.fleet.ask("coordinator", waiting).await?.state,
+        Said::Accepted
+    );
+    caught_up(&run).await?;
+
+    let questions = run.fleet.rig.primary.path().join("hooks/questions");
+    let before = std::fs::read_to_string(&questions)?.len();
+    let judging = run.hub.gate("get:doc.rules.rules");
+    let append = async {
+        judging.reached().await;
+        let reply = run.fleet.ask("coordinator", joining).await;
+        judging.open();
+        assert_eq!(reply?.state, Said::Accepted);
+        Ok::<_, anyhow::Error>(())
+    };
+    let (appended, round) = tokio::join!(append, run.lander.exercise_train("demo"));
+    appended?;
+    assert!(round?);
+    assert_eq!(landings(&run.hub), [34]);
+    assert_eq!(run.fleet.on(MAIN).await?, tip.merge);
+    let queued = run.fleet.asks().await?;
+    let prs: Vec<_> = queued
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|ask| &ask["pr"])
+        .collect();
+    assert_eq!(prs, [&json!(35), &json!(36)]);
+    let asked = std::fs::read_to_string(questions)?;
+    assert!(asked[before..].lines().all(|pr| pr == "34"), "{asked}");
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn normal_loop_limits_the_batch_and_waits_for_a_place() -> Result<()> {
     let work = Work::Planned(TESTS, &[("unit", false)]);
     let (run, _) = repository_play(TESTS, &["src/a", "src/b", "src/c"], 3, work).await?;
