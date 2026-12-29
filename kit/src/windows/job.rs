@@ -19,13 +19,15 @@ use windows_sys::Win32::{
             JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
             QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
         },
-        SystemServices::JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO,
         Threading::{
             GetCurrentProcess, INFINITE, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
             WaitForMultipleObjects,
         },
     },
 };
+
+/// How long to wait for a packet of the job before its count is read again.
+const LOOK_AGAIN_MS: u32 = 1000;
 
 /// Pass a real process handle as the supervisor's stdin. No PID lookup,
 /// named job or inheritable job handle.
@@ -131,33 +133,39 @@ impl Job {
 // Termination requests cancellation of pending writes. The job's active
 // count, not return from TerminateJobObject, proves all members have exited.
 fn drain(job: HANDLE, port: HANDLE) -> Result<()> {
-    let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-    // SAFETY: the caller keeps the private job and port open. The buffers
-    // match their API types. Job packets carry opaque values, never dereferenced.
-    unsafe {
-        if QueryInformationJobObject(
-            job,
-            JobObjectBasicAccountingInformation,
-            ptr::from_mut(&mut accounting).cast(),
-            size_of_val(&accounting) as u32,
-            ptr::null_mut(),
-        ) == 0
-        {
+    let active = || {
+        let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: the caller keeps the private job open. The buffer matches its API type.
+        let known = unsafe {
+            QueryInformationJobObject(
+                job,
+                JobObjectBasicAccountingInformation,
+                ptr::from_mut(&mut accounting).cast(),
+                size_of_val(&accounting) as u32,
+                ptr::null_mut(),
+            )
+        };
+        if known == 0 {
             return Err(io::Error::last_os_error()).context("query remaining step processes");
         }
-        if accounting.ActiveProcesses == 0 {
-            return Ok(());
-        }
+        Ok(accounting.ActiveProcesses)
+    };
+    let wake = || {
         let (mut message, mut key, mut value) = (0, 0, ptr::null_mut());
-        loop {
-            if GetQueuedCompletionStatus(port, &mut message, &mut key, &mut value, INFINITE) == 0 {
-                return Err(io::Error::last_os_error()).context("wait for step descendants");
-            }
-            if message == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO {
-                return Ok(());
+        // SAFETY: the caller keeps the private port open. Job packets carry opaque
+        // values, never dereferenced.
+        let came = unsafe {
+            GetQueuedCompletionStatus(port, &mut message, &mut key, &mut value, LOOK_AGAIN_MS)
+        };
+        if came == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(WAIT_TIMEOUT as i32) {
+                return Err(error).context("wait for step descendants");
             }
         }
-    }
+        Ok(())
+    };
+    crate::drain::until_empty(active, wake)
 }
 
 /// Before releasing a worker, check cancellation and service exit.
