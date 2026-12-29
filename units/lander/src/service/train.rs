@@ -532,21 +532,26 @@ impl Lander {
             ensure!(!lane.unread, "train waits for the remaining merge events");
             let eligible = judged.stands && judged.standing.only_gate_open();
             if let Some(parked) = &mut solo
-                && let Some(change) = &judged.change
                 && !parked
                     .can_pass(
                         &lane.remotes.as_ref().context("no Git remotes")?.ws,
                         &lane.gates,
                         ask,
-                        change,
+                        judged.change.as_ref(),
                         eligible,
                     )
                     .await?
             {
-                judged.standing.replace(
-                    9,
-                    on(9, "waiting for a predecessor behind the root recipe change"),
-                );
+                let why = if judged
+                    .change
+                    .as_ref()
+                    .is_some_and(|c| crate::builds::changes_recipe(&c.paths))
+                {
+                    "root recipe changes need separate gates"
+                } else {
+                    "waiting for a predecessor behind the root recipe change"
+                };
+                judged.standing.replace(9, on(9, why));
                 statuses.push((ask, *place, judged));
                 continue;
             }
@@ -653,9 +658,8 @@ impl Lander {
         }
 
         let train = lane.train.as_mut().expect("preview");
-        if let Some(parked) = solo {
-            parked.select(train, &mut ready, &mut plans, &mut candidates);
-        }
+        let parked =
+            solo.and_then(|edit| edit.select(train, &mut ready, &mut plans, &mut candidates));
         let later = matches!(formation, Formation::Later);
         let mut gate = plans.last().map(|plan| TrainGate {
             members: ready.iter().take(candidates.len()).cloned().collect(),
@@ -831,6 +835,14 @@ impl Lander {
         } else {
             gate.clone()
         };
+        // A denied place gives the proposed prefix no priority. A recheck
+        // may already have restored the edit in the prior admission order.
+        if let Some(edit) = parked
+            && !ready.iter().any(|m| m.request == edit.request)
+        {
+            let at = saved.as_ref().map_or(0, |gate| gate.members.len());
+            ready.insert(at, edit);
+        }
         let waits: BTreeMap<_, _> = ready
             .iter()
             .filter_map(|m| m.recipe_wait.map(|waited| (m.staged.pr, waited)))

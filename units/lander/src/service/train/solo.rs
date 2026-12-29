@@ -57,7 +57,7 @@ impl<'a> Solo<'a> {
         ws: &GitWorkspace,
         gates: &[AskedOn],
         ask: &'a LandAsk,
-        change: &Changes,
+        change: Option<&Changes>,
         eligible: bool,
     ) -> Result<bool> {
         self.queue
@@ -67,23 +67,24 @@ impl<'a> Solo<'a> {
             .await
     }
 
-    /// Keep the edit first among the waiting admissions, just after the
-    /// selected gate. On a short queue use the original standalone plan.
+    /// Keep the edit apart until the alternative gate has a place.
+    /// On a short queue use the original standalone plan.
     pub(super) fn select(
         mut self,
         train: &mut Train,
         ready: &mut Vec<Admission>,
         plans: &mut Vec<Tip>,
         candidates: &mut Vec<Candidate<'a>>,
-    ) {
+    ) -> Option<Admission> {
         if self.queue.should_wait(self.member.recipe_wait.unwrap_or(0)) && !candidates.is_empty() {
-            ready.insert(candidates.len(), self.member);
+            Some(self.member)
         } else {
             self.member.recipe_wait = None;
             *train = self.first;
             ready.insert(0, self.member);
             *plans = vec![self.tip];
             *candidates = vec![self.candidate];
+            None
         }
     }
 }
@@ -101,15 +102,16 @@ impl<'a> Behind<'a> {
         &mut self,
         gates: &[AskedOn],
         ask: &'a LandAsk,
-        change: &Changes,
+        change: Option<&Changes>,
         eligible: bool,
         ancestor: impl AsyncFn(&str) -> Result<bool>,
     ) -> Result<bool> {
-        let mut blocked = !self.paths.is_disjoint(&change.paths)
-            || gates.iter().any(|gate| {
-                gate.request == ask.request
-                    && self.blocked.iter().any(|a| gate.on.contains(&a.request))
-            });
+        // A prefix conflict can leave no comparison for an intermediate
+        // predecessor. Its saved edges still bind later asks.
+        let mut blocked = gates.iter().any(|gate| {
+            gate.request == ask.request && self.blocked.iter().any(|a| gate.on.contains(&a.request))
+        }) || change
+            .is_some_and(|c| changes_recipe(&c.paths) || !self.paths.is_disjoint(&c.paths));
         if !blocked {
             for earlier in &self.blocked {
                 if ancestor(&earlier.head).await? {
@@ -120,8 +122,10 @@ impl<'a> Behind<'a> {
         }
         if blocked {
             self.blocked.push(ask);
-            self.paths.extend(change.paths.iter().cloned());
-        } else if eligible && !changes_recipe(&change.paths) {
+            if let Some(change) = change {
+                self.paths.extend(change.paths.iter().cloned());
+            }
+        } else if eligible {
             self.others += 1;
         }
         Ok(!blocked)
@@ -162,13 +166,7 @@ mod tests {
         for (ask, judged) in &others {
             assert!(
                 queue
-                    .can_pass(
-                        &[],
-                        ask,
-                        judged.change.as_ref().unwrap(),
-                        true,
-                        async |_| Ok(false)
-                    )
+                    .can_pass(&[], ask, judged.change.as_ref(), true, async |_| Ok(false))
                     .await?
             );
             assert_eq!(queue.should_wait(0), ask.pr >= 5);
@@ -201,7 +199,7 @@ mod tests {
                 .can_pass(
                     &[gate],
                     &second,
-                    judged.change.as_ref().unwrap(),
+                    judged.change.as_ref(),
                     true,
                     async |_| unreachable!()
                 )
@@ -210,13 +208,9 @@ mod tests {
         let (third, judged) = member(3, "bravo");
         assert!(
             !queue
-                .can_pass(
-                    &[],
-                    &third,
-                    judged.change.as_ref().unwrap(),
-                    true,
-                    async |head| Ok(head == second.head)
-                )
+                .can_pass(&[], &third, judged.change.as_ref(), true, async |head| Ok(
+                    head == second.head
+                ))
                 .await?
         );
         let (fourth, judged) = member(4, "bravo");
@@ -225,7 +219,7 @@ mod tests {
                 .can_pass(
                     &[],
                     &fourth,
-                    judged.change.as_ref().unwrap(),
+                    judged.change.as_ref(),
                     true,
                     async |_| unreachable!()
                 )

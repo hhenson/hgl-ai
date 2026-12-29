@@ -1,8 +1,9 @@
 //! Real Git and the dispatch journal, with played builder, tester and forge.
 use super::live::{enable, idle, saved_tip};
 use super::*;
+use hgl_ai_lander::past::AskedOn;
 
-async fn queue(others: usize, batch: u32) -> Result<Run> {
+async fn queue(files: &[&str], batch: u32) -> Result<Run> {
     let mut rig =
         super::super::super::repository::change_with(TESTS, "", None, &["tests.toml"]).await?;
     let ws = &rig.primary;
@@ -13,19 +14,17 @@ async fn queue(others: usize, batch: u32) -> Result<Run> {
             .await?;
     }
     rig.staged = rig.remote.stage(34, base, &head, Time::UNIX_EPOCH).await?;
-    let set = set_up(rig, Work::Slow("repository"), 6).await?;
-    Fleet::rows(
-        set.0.dir.path(),
-        "tiers.2.review_receipt=false\n[github.gate.demo.units.repository]\nverdicts=['linux-x86_64','macos-arm64']\n",
-    )?;
+    let (run, _) = repository_rig(rig, files, files.len(), Work::Slow("repository"), None).await?;
+    enable(&run, batch, 4)?;
+    Ok(run)
+}
+
+async fn ordinary(others: usize, batch: u32) -> Result<Run> {
     let paths: Vec<_> = (0..others).map(|n| format!("src/{n}")).collect();
     let files: Vec<_> = std::iter::once("tests.toml")
         .chain(paths.iter().map(String::as_str))
         .collect();
-    let (run, _) = split_asks(set, &files, "", files.len(), None).await?;
-    caught_up(&run).await?;
-    enable(&run, batch, 4)?;
-    Ok(run)
+    queue(&files, batch).await
 }
 
 async fn gate(run: &Run, prs: &[u64]) -> Result<Staged> {
@@ -53,18 +52,9 @@ async fn gate(run: &Run, prs: &[u64]) -> Result<Staged> {
     Ok(tip)
 }
 
-async fn pass(run: &Run, tip: &Staged) -> Result<()> {
-    let jobs: Vec<_> = super::trial::requests(run)
-        .into_iter()
-        .filter(|m| m.body["head"] == tip.merge)
-        .collect();
-    assert_eq!(jobs.len(), 2);
-    answer_jobs(run, &jobs, &tip.tree, PASS).await
-}
-
 #[tokio::test]
 async fn a_recipe_first_in_line_with_seventeen_behind_it_waits_for_one_train() -> Result<()> {
-    let run = queue(17, 16).await?;
+    let run = ordinary(17, 16).await?;
     let first: Vec<_> = (35..=50).collect();
     let tip = gate(&run, &first).await?;
     let status = told(&run.hub, 34).pop().unwrap();
@@ -73,7 +63,7 @@ async fn a_recipe_first_in_line_with_seventeen_behind_it_waits_for_one_train() -
             .1
             .contains("fewer than 4 other ready changes or 2 trains")
     );
-    pass(&run, &tip).await?;
+    pass_tip(&run, &tip).await?;
     gate(&run, &[34]).await?;
     assert_eq!(landings(&run.hub), first);
     run.running.stop().await?;
@@ -82,7 +72,7 @@ async fn a_recipe_first_in_line_with_seventeen_behind_it_waits_for_one_train() -
 
 #[tokio::test]
 async fn a_recipe_first_in_line_with_three_behind_it_keeps_its_gate() -> Result<()> {
-    let run = queue(3, 16).await?;
+    let run = ordinary(3, 16).await?;
     gate(&run, &[34]).await?;
     run.running.stop().await?;
     Ok(())
@@ -90,17 +80,70 @@ async fn a_recipe_first_in_line_with_three_behind_it_keeps_its_gate() -> Result<
 
 #[tokio::test]
 async fn a_recipe_gets_its_gate_after_two_landings_even_across_a_restart() -> Result<()> {
-    let run = queue(8, 2).await?;
+    let run = ordinary(8, 2).await?;
     let tip = gate(&run, &[35, 36]).await?;
-    pass(&run, &tip).await?;
+    enable(&run, 2, 0)?;
+    pass_tip(&run, &tip).await?;
+    idle(&run).await;
+    let doc = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
+    assert!(doc.value["train_gate"].is_null());
+    assert_eq!(doc.value["train"][0]["staged"]["pr"], 34);
+    assert_eq!(doc.value["train"][0]["recipe_wait"], 1);
+    enable(&run, 2, 4)?;
+    let run = run.restarted().await?;
     let next = gate(&run, &[37, 38]).await?;
     let run = run.restarted().await?;
     assert_eq!(gate(&run, &[37, 38]).await?, next);
     let status = told(&run.hub, 34).pop().unwrap();
     assert!(row(&status, 5).1.contains("1 so far"));
-    pass(&run, &next).await?;
+    pass_tip(&run, &next).await?;
     gate(&run, &[34]).await?;
     assert_eq!(landings(&run.hub), [35, 36, 37, 38]);
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn another_edit_and_a_dependency_through_a_conflict_stay_out_of_the_gate() -> Result<()> {
+    // #37 conflicts with #36 before it has paths. Its saved predecessor
+    // is #34, and #38 rests on #37 despite touching a disjoint file.
+    let files = [
+        "tests.toml",
+        "recipe.toml",
+        "src/a",
+        "src/a",
+        "src/b",
+        "src/c",
+        "src/d",
+        "src/e",
+    ];
+    let run = queue(&files, 16).await?;
+    // Intake holds the dispatch lease. Expire it before seeding the
+    // predecessor records, then reopen the service on that journal.
+    run.fleet.clock.advance(seconds(600));
+    let mut journal = Journal::acquire(run.fleet.hub("lander"), "demo", "first", TTL).await?;
+    let edges = [37, 38].into_iter().map(|pr| AskedOn {
+        request: format!("land-{pr}"),
+        unit: "repository".into(),
+        platform: "linux-x86_64".into(),
+        main: run.fleet.rig.staged.main.clone(),
+        on: vec![if pr == 37 { "land-34" } else { "land-37" }.into()],
+        pending: false,
+    });
+    journal.ask_gates(edges.collect()).await?;
+    journal.release().await?;
+    let run = run.restarted().await?;
+    gate(&run, &[36, 39, 40, 41]).await?;
+    assert!(
+        row(told(&run.hub, 37).last().unwrap(), 6)
+            .1
+            .contains("conflicts with #36")
+    );
+    assert!(
+        row(told(&run.hub, 38).last().unwrap(), 9)
+            .1
+            .contains("predecessor")
+    );
     run.running.stop().await?;
     Ok(())
 }
