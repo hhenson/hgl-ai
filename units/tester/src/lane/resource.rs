@@ -18,23 +18,92 @@ type Outcome<T> = std::result::Result<T, Failure>;
 
 /// No persistent lookup by name. Sharing requires both the input key and
 /// the digest of the bytes obtained from this run's build.
-#[derive(Default)]
-pub(super) struct Copies(Mutex<Shared>);
+#[derive(Clone, Default)]
+pub(super) struct Copies(Arc<Mutex<Shared>>);
 
 type Shared = BTreeMap<(String, String), Weak<ResourceDir>>;
 
 impl Copies {
-    fn share(&self, key: String, digest: String, dir: ResourceDir) -> Arc<ResourceDir> {
+    fn share(
+        &self,
+        key: String,
+        digest: String,
+        fresh: ResourceDir,
+        cancel: &Cancel,
+    ) -> Result<Arc<ResourceDir>> {
+        let pair = (key, digest);
+        let fresh = Arc::new(fresh);
         let mut copies = self.0.lock().unwrap();
         copies.retain(|_, dir| dir.strong_count() != 0);
-        let slot = copies.entry((key, digest)).or_default();
-        if let Some(old) = slot.upgrade() {
-            return old;
+        while let Some(old) = copies.get(&pair).and_then(Weak::upgrade) {
+            // Pin this reader's candidate, but never hold the table lock over I/O.
+            drop(copies);
+            if same_tree(fresh.path(), old.path(), cancel).unwrap_or(false) {
+                return Ok(old);
+            }
+            ensure!(!cancel.is_cancelled(), "ended");
+            copies = self.0.lock().unwrap();
+            if copies
+                .get(&pair)
+                .is_some_and(|slot| slot.ptr_eq(&Arc::downgrade(&old)))
+            {
+                // Existing readers own the old directory until they finish.
+                break;
+            }
         }
-        let dir = Arc::new(dir);
-        *slot = Arc::downgrade(&dir);
-        dir
+        copies.insert(pair, Arc::downgrade(&fresh));
+        Ok(fresh)
     }
+}
+
+/// Compare every name, including empty directories, and never accept a link
+/// in place of a regular file. A read error also rules out sharing.
+fn same_tree(fresh: &Path, live: &Path, cancel: &Cancel) -> std::io::Result<bool> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let names = |dir: &Path| {
+        fs::read_dir(dir)?
+            .map(|entry| entry.map(|e| e.file_name()))
+            .collect::<std::io::Result<BTreeSet<_>>>()
+    };
+    let mut pending = vec![(fresh.to_owned(), live.to_owned())];
+    let mut expected = vec![0; 64 << 10];
+    let mut actual = vec![0; expected.len()];
+    while let Some((a, b)) = pending.pop() {
+        let left = a.symlink_metadata()?;
+        let right = b.symlink_metadata()?;
+        if cancel.is_cancelled() || left.mode() != right.mode() {
+            return Ok(false);
+        }
+        if left.is_dir() {
+            let children = names(&a)?;
+            if children != names(&b)? {
+                return Ok(false);
+            }
+            pending.extend(
+                children
+                    .into_iter()
+                    .map(|name| (a.join(&name), b.join(&name))),
+            );
+        } else {
+            if !left.is_file() || left.len() != right.len() || right.nlink() != 1 {
+                return Ok(false);
+            }
+            let mut a = fs::File::open(a)?;
+            let mut b = fs::File::open(b)?;
+            loop {
+                let n = a.read(&mut expected)?;
+                if n == 0 {
+                    break;
+                }
+                b.read_exact(&mut actual[..n])?;
+                if cancel.is_cancelled() || expected[..n] != actual[..n] {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn select<'a>(build: &'a Value, name: &str, mode: Option<&str>) -> Outcome<&'a Value> {
@@ -88,30 +157,13 @@ impl Pieces<'_> {
         mut left: u64,
     ) {
         let platform = Platform::current().unwrap();
+        // The driver reports an invalid plan through its normal not-run path.
+        let Ok(plan) = driver::plan(recipe, platform, opts) else {
+            return;
+        };
         let mut resolved = BTreeMap::<_, Outcome<(String, Arc<ResourceDir>)>>::new();
-        for step in &recipe.steps {
-            if !step.applies(platform)
-                || !step.on_arch(Some(std::env::consts::ARCH))
-                || opts.only.as_ref().is_some_and(|o| !o.contains(&step.name))
-            {
-                continue;
-            }
-            if let Some(plan) = &opts.plan {
-                let selected = plan.iter().any(|r| {
-                    r.name == step.name
-                        && r.trigger_skip.is_none()
-                        && r.selection != Some(crate::build::StepSelection::Unrelated)
-                });
-                if !selected {
-                    continue;
-                }
-            } else if driver::scope_exclusion(step, platform, opts).is_some()
-                || (opts.release
-                    && opts.ready
-                    && opts.only.is_none()
-                    && opts.trigger != driver::Trigger::Nightly
-                    && step.waits_for_train())
-            {
+        for (step, how) in plan.rows {
+            if how.is_skipped() {
                 continue;
             }
             for need in step.needs() {
@@ -205,20 +257,19 @@ impl Pieces<'_> {
         }
         let stop = cancel.clone();
         let guard = progress.clone();
+        let copies = self.lane.resources.clone();
+        let fenced = self.lane.launcher.fenced.clone();
+        let pair = (key.to_owned(), digest.to_owned());
         let dir = tokio::task::spawn_blocking(move || {
             // Handover waits for the last progress sender before cleanup.
             let _guard = guard;
             let _staging = staging;
-            unpack(&root, &file, &stop)
+            let dir = unpack(&root, &file, &stop)?;
+            copies.share(pair.0, pair.1, ResourceDir { dir, fenced }, &stop)
         })
         .await
         .map_err(|_| "unpack failed")?
         .map_err(|_| "damaged archive")?;
-        let dir = ResourceDir {
-            dir,
-            fenced: self.lane.launcher.fenced.clone(),
-        };
-        let dir = self.lane.resources.share(key.into(), digest.into(), dir);
         Ok((key.into(), dir))
     }
 }

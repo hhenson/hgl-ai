@@ -217,11 +217,7 @@ fn elsewhere(step: &Step, platform: Platform) -> Option<&'static str> {
     (!step.on_arch(Some(std::env::consts::ARCH))).then_some("does not run on this processor")
 }
 /// Why the run's scope leaves out a step, whoever named it.
-pub(crate) fn scope_exclusion(
-    step: &Step,
-    platform: Platform,
-    opts: &Options,
-) -> Option<&'static str> {
+fn scope_exclusion(step: &Step, platform: Platform, opts: &Options) -> Option<&'static str> {
     if let Some(why) = elsewhere(step, platform) {
         return Some(why);
     }
@@ -260,6 +256,119 @@ fn read_log(p: &Path) -> Vec<u8> {
         let _ = f.take(PARSE_LIMIT).read_to_end(&mut b);
     }
     b
+}
+
+pub(crate) struct Plan<'a> {
+    pub(crate) rows: Vec<(&'a Step, selection::StepPlan)>,
+    absent: std::collections::HashMap<&'a str, String>,
+}
+
+/// Resource preparation and scheduling must agree on every runnable row.
+pub(crate) fn plan<'a>(
+    recipe: &'a Recipe,
+    platform: Platform,
+    opts: &Options,
+) -> Result<Plan<'a>, String> {
+    let steps = recipe
+        .plan(platform, opts.only.as_deref())
+        .map_err(|e| e.to_string())?;
+    // A plan has a row for each step of this host, so it alone decides there.
+    let by_plan = match &opts.plan {
+        None => None,
+        Some(rows) => {
+            let mut here = steps.clone();
+            here.retain(|step| elsewhere(step, platform).is_none());
+            Some(selection::by_step(
+                rows,
+                &here,
+                opts.ready,
+                opts.train,
+                recipe.release.is_some(),
+            )?)
+        }
+    };
+    let row = |step: &Step| by_plan.as_ref().and_then(|p| p.get(&step.name)).copied();
+    let ready_omission = |step: &Step| {
+        by_plan.is_none()
+            && opts.release
+            && opts.ready
+            && opts.only.is_none()
+            && opts.trigger != Trigger::Nightly
+            && elsewhere(step, platform).is_none()
+            && step.waits_for_train()
+    };
+    let left_out = |step: &Step| match row(step) {
+        Some(plan) => plan
+            .is_skipped()
+            .then_some("the build's test plan leaves out"),
+        None if ready_omission(step) => Some("this run leaves for the train"),
+        None => scope_exclusion(step, platform, opts),
+    };
+    let named = opts.only.is_some();
+    // Whoever names a step is shown what became of it, so the plan keeps one
+    // that its trigger leaves out. A processor is refused, as a platform is.
+    if let Some(step) = steps
+        .iter()
+        .find(|s| named && !s.on_arch(Some(std::env::consts::ARCH)))
+    {
+        let why = format!(
+            "step {:?} does not run on {}",
+            step.name,
+            std::env::consts::ARCH
+        );
+        return Err(why);
+    }
+    let planned: Vec<_> = steps
+        .into_iter()
+        .filter(|step| {
+            named || row(step).is_some() || ready_omission(step) || left_out(step).is_none()
+        })
+        .map(|step| {
+            let left_for = ready_omission(step).then_some(crate::build::LeftFor::Train);
+            let plan = row(step).unwrap_or_else(|| selection::StepPlan {
+                left_for,
+                omitted: opts.without.as_ref() == Some(&step.name),
+                trigger_skip: if left_for.is_some() {
+                    Some(crate::build::TriggerSkip::TriggerMismatch)
+                } else {
+                    left_out(step).and_then(|_| step.trigger_skip(&opts.trigger))
+                },
+                ..Default::default()
+            });
+            (step, plan)
+        })
+        .collect();
+    // A named plan drops a prerequisite by not naming it, and an omission
+    // bypasses it. One that the scope removed is still required.
+    let absent = recipe
+        .steps
+        .iter()
+        .filter(|step| {
+            opts.without.as_ref() != Some(&step.name)
+                && opts.only.as_ref().is_none_or(|o| o.contains(&step.name))
+        })
+        .filter_map(|step| {
+            let why = left_out(step)?;
+            Some((
+                step.name.as_str(),
+                format!("needs step {}, which {why}", step.name),
+            ))
+        })
+        .collect();
+    // A build's plan can leave out every step, and its run passes.
+    let none = match by_plan {
+        Some(_) => planned.is_empty(),
+        None => planned
+            .iter()
+            .all(|(_, plan)| plan.trigger_skip.is_some() && plan.left_for.is_none()),
+    };
+    if none || opts.only.as_ref().is_some_and(|o| o.len() != planned.len()) {
+        return Err("no matching test plan for this platform".into());
+    }
+    Ok(Plan {
+        rows: planned,
+        absent,
+    })
 }
 
 pub fn drive(
@@ -319,107 +428,13 @@ fn drive_at_width<const WIDTH: usize>(
     if let Err(e) = std::fs::create_dir_all(log_dir) {
         return failed(s, e.to_string());
     }
-    let steps = match recipe.plan(exec.platform(), opts.only.as_deref()) {
-        Ok(steps) => steps,
-        Err(e) => return failed(s, e.to_string()),
+    let Plan {
+        rows: planned,
+        absent,
+    } = match plan(recipe, exec.platform(), opts) {
+        Ok(plan) => plan,
+        Err(why) => return failed(s, why),
     };
-    let platform = exec.platform();
-    // A plan has a row for each step of this host, so it alone decides there.
-    let by_plan = match &opts.plan {
-        None => None,
-        Some(rows) => {
-            let mut here = steps.clone();
-            here.retain(|step| elsewhere(step, platform).is_none());
-            match selection::by_step(
-                rows,
-                &here,
-                opts.ready,
-                opts.train,
-                recipe.release.is_some(),
-            ) {
-                Ok(plan) => Some(plan),
-                Err(why) => return failed(s, why),
-            }
-        }
-    };
-    let row = |step: &Step| by_plan.as_ref().and_then(|p| p.get(&step.name)).copied();
-    let ready_omission = |step: &Step| {
-        by_plan.is_none()
-            && opts.release
-            && opts.ready
-            && opts.only.is_none()
-            && opts.trigger != Trigger::Nightly
-            && elsewhere(step, platform).is_none()
-            && step.waits_for_train()
-    };
-    let left_out = |step: &Step| match row(step) {
-        Some(plan) => plan
-            .is_skipped()
-            .then_some("the build's test plan leaves out"),
-        None if ready_omission(step) => Some("this run leaves for the train"),
-        None => scope_exclusion(step, platform, opts),
-    };
-    let named = opts.only.is_some();
-    // Whoever names a step is shown what became of it, so the plan keeps one
-    // that its trigger leaves out. A processor is refused, as a platform is.
-    if let Some(step) = steps
-        .iter()
-        .find(|s| named && !s.on_arch(Some(std::env::consts::ARCH)))
-    {
-        let why = format!(
-            "step {:?} does not run on {}",
-            step.name,
-            std::env::consts::ARCH
-        );
-        return failed(s, why);
-    }
-    let planned: Vec<_> = steps
-        .into_iter()
-        .filter(|step| {
-            named || row(step).is_some() || ready_omission(step) || left_out(step).is_none()
-        })
-        .map(|step| {
-            let left_for = ready_omission(step).then_some(crate::build::LeftFor::Train);
-            let plan = row(step).unwrap_or_else(|| selection::StepPlan {
-                left_for,
-                omitted: opts.without.as_ref() == Some(&step.name),
-                trigger_skip: if left_for.is_some() {
-                    Some(crate::build::TriggerSkip::TriggerMismatch)
-                } else {
-                    left_out(step).and_then(|_| step.trigger_skip(&opts.trigger))
-                },
-                ..Default::default()
-            });
-            (step, plan)
-        })
-        .collect();
-    // A named plan drops a prerequisite by not naming it, and an omission
-    // bypasses it. One that the scope removed is still required.
-    let absent = recipe
-        .steps
-        .iter()
-        .filter(|step| {
-            opts.without.as_ref() != Some(&step.name)
-                && opts.only.as_ref().is_none_or(|o| o.contains(&step.name))
-        })
-        .filter_map(|step| {
-            let why = left_out(step)?;
-            Some((
-                step.name.as_str(),
-                format!("needs step {}, which {why}", step.name),
-            ))
-        })
-        .collect();
-    // A build's plan can leave out every step, and its run passes.
-    let none = match by_plan {
-        Some(_) => planned.is_empty(),
-        None => planned
-            .iter()
-            .all(|(_, plan)| plan.trigger_skip.is_some() && plan.left_for.is_none()),
-    };
-    if none || opts.only.as_ref().is_some_and(|o| o.len() != planned.len()) {
-        return failed(s, "no matching test plan for this platform".into());
-    }
     s.total_steps = Some(planned.len() as u32);
     let indices: Vec<_> = planned
         .iter()
