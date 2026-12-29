@@ -756,6 +756,8 @@ doctor on the hub's host can ask, since the operator's key is there alone.
 | coordinator | The first rules are set, see "First rules". Until then its `pool` row fails. | |
 | forge | The forge answers at `api_base`. | |
 | notifier | The rules' `urgent` has every row that the owner wants, see "The owner's notices". | |
+| watcher | The rules have a schedule named `watch`, and the scheduler runs, see "Words to a seat, and what is stuck". | |
+| owner | The rules name the seats, see "Words to a seat, and what is stuck". | |
 | console | It has a login of its own and a command of its own, see "The owner's page". | |
 | release | The same, see "The release". Stage takes its command alone, without the service, and deploy does not roll it. | |
 
@@ -793,8 +795,8 @@ v3=$HOME/.local/share/hgl-v3
 HGL_AI_HOST_FILE=$v3/operator.toml $v3/bin/hgl-ai rules set KEY JSON --reason TEXT
 ```
 
-It serves `rules`, `hold`, `status`, `usage`, `build`, `test` and, once its command is
-staged (see "The release"), `release`. The lander's
+It serves `rules`, `hold`, `status`, `usage`, `build`, `test` and, once they are staged,
+`thread` of the owner unit, `watcher` and `release` (see "The release"). The lander's
 commands need its own program with the same file:
 `.local/bin/v3/units/lander/bin/hgl-ai-lander pending` or `override`.
 
@@ -851,6 +853,33 @@ HGL_AI_HOST_FILE=$v3/operator.toml $v3/bin/hgl-ai rules set urgent '[
   {"event": "evt.receiver.report"}
 ]' --reason 'escalations, roll-backs and receiver reports reach the owner (#3782)'
 ```
+
+**Words to a seat, and what is stuck.** The owner unit (units/owner) brings the operator's
+`thread start --seat SEAT` to a seat and keeps the threads. The watcher (units/watcher)
+reports what is stuck, which the notifier sends as `urgent` says. One of each runs in the
+fleet, on the hub's host. Both are optional, and neither needs root. Without the watcher
+nothing is reported, and without the owner unit `thread` has no answer.
+
+On a hub that runs they join by "A change of a running hub": `prepare`, `apply`, `verify`,
+then stage and `install start watcher owner`. The watcher has no settings. Those of the owner
+unit can be left out:
+
+```toml
+[program.owner.settings]
+forge_url = "https://forge.example/owner"      # for the links to issues
+console_url = "https://hub.example:HTTPS"      # for the links to threads
+```
+
+- The watcher looks at each tick of a schedule named `watch`, and by itself only for a
+  stopped scheduler. Set `schedules.watch` before its start.
+- Here the key of the owner unit is in the hub's login, as the operator's is: a program there
+  could send what it may, such as `req.rules.set` (units/owner, "The limit").
+- Both keys can read every event, note and document, as each service's can (#2479, hgl-ai#2426).
+- To be without them, stop and disable both services, and leave their keys, files and settings.
+  Downgrades are unsupported. Deleting files in `credentials/` does not revoke the keys on
+  the hub.
+
+First check: `watcher check`, which writes nothing, and `thread list`.
 
 **The owner's page.** The console (units/console) shows the tasks, the health and the
 accounts. One runs in the fleet, on the hub's host, **under a login of its own**: every

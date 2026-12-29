@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. req.tester.programs, a whole request. Only the lander asks. Unlike v2's BuildJob, this runs named test programs directly from one kept build, with no source checkout, rebuild, release selection or tree verdict. The tester refuses empty or duplicate names and an empty list. Resolve names only within this build's packed test programs. Run each once per envelope id. The tester assigns its own run id and publishes started and ended in evt.tester.run with the same run id, kind named, by lander, build and the requested programs in tests. It writes no doc.tester.run. The operator can stop the run with end RUN. Reply once using reply.v1 with programs-answer.v1 as its value. A run returns state done, even after end RUN, with every unfinished program marked not_run. If the build is no longer kept return state refused with a reason and value.kind build_not_kept. Never substitute another build or report program outcomes for that refusal.",
+  "type": "object",
+  "properties": {
+    "build": {"$ref": "../builder/summary.v1.schema.json#/properties/id"},
+    "programs": {
+      "description": "Each name identifies a packed test program or is the stable identifier reported by a packed step, such as crate:lists.",
+      "type": "array",
+      "items": {"type": "string", "pattern": "^[A-Za-z0-9_:.-]{1,128}$"}
+    },
+    "verdict": {"enum": []},
+    "release": {"enum": []}
+  },
+  "required": [
+    "build",
+    "programs"
+  ]
+}

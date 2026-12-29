@@ -554,6 +554,39 @@ mod tests {
         assert_ne!(name(&smaller.conf), name(&other));
     }
 
+    /// hgl-ai#6721: a hub that runs without them takes both keys, and no other line changes.
+    #[test]
+    fn the_owner_and_the_watcher_join_a_running_hub_with_the_contracts_rights_alone() {
+        let layout = contracts().unwrap();
+        let (mut keys, p) = (keys(&layout, &["one"]), profile());
+        let full = render(&keys, &layout, &p);
+        let mine = |id: &String| ["owner", "watcher"].contains(&id.as_str());
+        keys.users.retain(|key| !mine(&key.identity));
+        let old = render(&keys, &layout, &p);
+        let next = next(&old, &full, &[]).unwrap();
+        assert!(next.change.only_adds() && !next.change.any_setting);
+        let name = |conf: &str| crate::hub::checked_name(conf).unwrap();
+        assert_eq!(name(&next.conf), name(&old));
+        let body = |conf: &str| conf.lines().skip(1).map(str::to_owned).collect::<Vec<_>>();
+        let (was, now) = (body(&old), body(&next.conf));
+        let new: Vec<_> = now.iter().filter(|line| !was.contains(line)).collect();
+        assert_eq!((new.len(), now.len()), (2, was.len() + 2), "{new:#?}");
+
+        // Each request that the contracts let the unit send is in its line, and no other.
+        for unit in ["owner", "watcher"] {
+            let end = format!("  # {unit}");
+            let line = new.iter().find(|line| line.ends_with(&end)).unwrap();
+            for row in layout.requests.iter().filter(|r| !r.name.contains('*')) {
+                let sends = row.senders.iter().any(|s| s == unit);
+                let given = line.contains(&format!("\"_{}\"", row.name))
+                    || line.contains(&format!("\"{}\"", row.name));
+                assert_eq!(given, sends, "{unit}: {}", row.name);
+            }
+            // The words of the owner go to a seat as a note. The watcher writes none.
+            assert_eq!(line.contains("\"note.>\""), unit == "owner");
+        }
+    }
+
     #[test]
     fn a_file_that_cannot_be_compared_needs_a_stop_and_no_more() {
         let layout = contracts().unwrap();
