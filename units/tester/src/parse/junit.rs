@@ -1009,7 +1009,10 @@ fn printed_object(rest: &[u8]) -> Option<usize> {
             b'>' => break,
             b'<' => {
                 let local: [&[u8]; 2] = [b"<locals>", b"<lambda>"];
-                end += local.iter().find(|name| rest[end..].starts_with(name))?.len();
+                end += local
+                    .iter()
+                    .find(|name| rest[end..].starts_with(name))?
+                    .len();
             }
             b'\r' | b'\n' | b'=' => return None,
             _ => end += 1,
@@ -1041,11 +1044,13 @@ fn printed_object(rest: &[u8]) -> Option<usize> {
             let digits = value.strip_prefix('-').unwrap_or(value);
             is_quoted(value) || !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
         }
-        _ => object.rsplit_once(" at 0x").is_some_and(|(before, address)| {
-            !before.contains(quote)
-                && !address.is_empty()
-                && address.bytes().all(|b| b.is_ascii_hexdigit())
-        }),
+        _ => object
+            .rsplit_once(" at 0x")
+            .is_some_and(|(before, address)| {
+                !before.contains(quote)
+                    && !address.is_empty()
+                    && address.bytes().all(|b| b.is_ascii_hexdigit())
+            }),
     };
     printed.then_some(end + 1)
 }
