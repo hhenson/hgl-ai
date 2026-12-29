@@ -181,7 +181,11 @@ impl Worker {
             not_run(&mut next, "Ready ended or replaced", Some("ended"));
         } else {
             not_run(&mut next, "Ready tester absent after grace", None);
-            next["ready_rebuild"] = true.into();
+            // Builder requires a history without a verdict. A fresh run and
+            // its retries retain the withdrawn verdict's ID and can be retried.
+            if r["replaces"].is_null() {
+                next["ready_rebuild"] = true.into();
+            }
         }
         next["ended_at"] = utc_stamp(now).into();
         let written = h.doc_update(&d.name, next.clone(), d.revision).await;

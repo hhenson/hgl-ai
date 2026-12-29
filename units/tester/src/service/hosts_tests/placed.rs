@@ -222,18 +222,11 @@ async fn a_placed_ready_fence_excludes_another_retry_of_the_original() {
     let mut two = Two::new();
     let (a, peer) = two.tester("host-a", linux(), &[("host-b", mac())]);
     let (b, owner) = two.tester("host-b", mac(), &[("host-a", linux())]);
-    let (m, id) = placed(&two).await;
-    owner.jobs.handle(b.as_ref(), &m).await.unwrap();
-    amend(b.as_ref(), &id, |r| {
-        r["status"] = "not-run".into();
-        Ok(true)
-    })
-    .await
-    .unwrap();
-    let mut again = two.example("req.tester.again.v1", "coordinator.json");
-    again["body"]["id"] = id.into();
-    let retry = owner.request(&ctx(&b), &message(&again)).await;
-    let next = retry.value.unwrap()["id"].as_str().unwrap().to_owned();
+    let (_, id) = not_run_once(&two, &owner, &b).await;
+    let (request, next) = again(&two, &id, "first-retry");
+    let host = peer.request_host(&ctx(&a), &request).await.unwrap();
+    assert_eq!(host.as_deref(), Some("host-b"));
+    accepts(&owner, &b, &request).await;
     let mut concurrent = get(b.as_ref(), &next).await.unwrap().value;
     concurrent["id"] = OLD.into();
     b.doc_create(&key(OLD), concurrent.clone()).await.unwrap();
@@ -243,9 +236,12 @@ async fn a_placed_ready_fence_excludes_another_retry_of_the_original() {
         get(b.as_ref(), &next).await.unwrap().value["ready_rebuild"],
         true
     );
-    again["env"]["id"] = "later-retry".into();
-    let blocked = owner.request(&ctx(&b), &message(&again)).await;
+    let original = get(a.as_ref(), &id).await.unwrap().value;
+    assert!(original["ready_rebuild"].is_null());
+    let (later, _) = again(&two, &id, "later-retry");
+    let blocked = owner.request(&ctx(&b), &later).await;
     assert_eq!(blocked.state, State::Refused);
+    refuses_here(&peer, &a, &later, "rebuild").await;
     let mut borrower = concurrent.clone();
     borrower["build"] = "20261228-060000-abcdef".into();
     borrower["asked"]["event"]["ask"] = "another-ask".into();
@@ -261,6 +257,42 @@ async fn a_placed_ready_fence_excludes_another_retry_of_the_original() {
         get(b.as_ref(), OLD).await.unwrap().value["status"],
         "not-run"
     );
+    replace_build(&two, &original["build"], "ready_run", &next).await;
+    refuses_here(&peer, &a, &later, "rebuild").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replaced_build_alone_keeps_a_retry_local() {
+    let mut two = Two::new();
+    let (a, peer) = two.tester("host-a", linux(), &[("host-b", mac())]);
+    let (b, owner) = two.tester("host-b", mac(), &[("host-a", linux())]);
+    let (_, id) = not_run_once(&two, &owner, &b).await;
+    let original = get(a.as_ref(), &id).await.unwrap().value;
+    replace_build(&two, &original["build"], "override", "fresh-build").await;
+    let (later, _) = again(&two, &id, "later-retry");
+    refuses_here(&peer, &a, &later, "build replaced").await;
+}
+
+async fn refuses_here(peer: &Tester, h: &Bus, m: &Message, reason: &str) {
+    let before = h.doc_keys(PREFIX).await.unwrap();
+    assert!(m.env.host.is_none());
+    assert_eq!(peer.request_host(&ctx(h), m).await.unwrap(), None);
+    let reply = peer.request(&ctx(h), m).await;
+    assert_eq!(reply.state, State::Refused);
+    let why = reply.reason.unwrap();
+    assert!(why.contains(reason), "{why}");
+    assert_eq!(h.doc_keys(PREFIX).await.unwrap(), before);
+}
+
+async fn replace_build(two: &Two, id: &Value, link: &str, run: &str) {
+    let builder = two.p.connect("builder");
+    let name = format!("{}{}", lane::BUILDS, id.as_str().unwrap());
+    let mut made = builder.doc_get(&name).await.unwrap().unwrap();
+    made.value["replaced"] = json!({"by":"20261228-070000-abcdef",link:run});
+    builder
+        .doc_update(&name, made.value, made.revision)
+        .await
+        .unwrap();
 }
 
 /// Two asks have one pack, and its tester is away. The builder has already put another
@@ -295,12 +327,7 @@ async fn a_build_replaced_for_its_own_ask_alone_does_not_end_the_run_of_a_borrow
             .unwrap();
         let fenced = get(a.as_ref(), &first).await.unwrap().value;
         assert_eq!(fenced["ready_rebuild"], true);
-        let builder = two.p.connect("builder");
-        let name = format!("{}{}", lane::BUILDS, field(&m.body, "id").unwrap());
-        let mut made = builder.doc_get(&name).await.unwrap().unwrap();
-        made.value["replaced"] = json!({"by":"20261228-070000-abcdef",link:first});
-        let at = made.revision;
-        builder.doc_update(&name, made.value, at).await.unwrap();
+        replace_build(&two, &m.body["id"], link, &first).await;
 
         let row = get(b.as_ref(), &second).await.unwrap().value;
         let build = owner.jobs.build_of(b.as_ref(), &row).await;
@@ -321,14 +348,7 @@ const RETRY: &str = "20261218-172241-4b5c6d";
 async fn two_retries(two: &Two, owner: &Tester, h: &Bus) -> Value {
     let (m, id) = placed(two).await;
     owner.jobs.handle(h.as_ref(), &m).await.unwrap();
-    let first = amend(h.as_ref(), &id, |r| {
-        r["status"] = "not-run".into();
-        r["published"] = true.into();
-        Ok(true)
-    })
-    .await
-    .unwrap()
-    .value;
+    let first = end_without_result(h, &id).await;
     for next in [OLD, RETRY] {
         let mut run = plan::repeat(h.as_ref(), "host-b", next, &first);
         run["retry_of"] = first["id"].clone();
@@ -735,40 +755,160 @@ async fn a_claim_made_while_its_task_is_closed_never_starts() {
     assert_eq!(begun(&two), Vec::<String>::new());
 }
 
+async fn queued(two: &Two, owner: &Tester, b: &Bus, reopened: bool) -> String {
+    let (m, id) = placed(two).await;
+    if reopened {
+        let t = closing::decided(&m).unwrap();
+        owner.jobs.close_task(b.as_ref(), &t, 1).await.unwrap();
+        closing::open_again(b.as_ref(), &t, 2).await.unwrap();
+    }
+    owner.jobs.handle(b.as_ref(), &m).await.unwrap();
+    id
+}
+
+async fn lose_owner(two: &Two, peer: &Tester, a: &Bus, id: &str) -> Value {
+    let run = get(a.as_ref(), id).await.unwrap().value;
+    assert_eq!(run["host"], "host-b");
+    assert_eq!(run["status"], "queued");
+    two.p.clock.advance(chrono::Duration::seconds(300));
+    peer.jobs.rescue_one(a.as_ref(), &key(id)).await.unwrap();
+    let saved = get(a.as_ref(), id).await.unwrap().value;
+    assert_eq!(saved["status"], "not-run");
+    saved
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_ready_never_asks_for_a_rebuild() {
+    let mut two = Two::new();
+    let (a, peer) = two.tester("host-a", linux(), &[("host-b", mac())]);
+    let (b, owner) = two.tester("host-b", mac(), &[("host-a", linux())]);
+    let id = queued(&two, &owner, &b, false).await;
+    let run = get(b.as_ref(), &id).await.unwrap().value;
+    let build = field(&run, "build").unwrap();
+    let stop = json!({"id":build,"reason":"ended: the gate failed on linux-x86_64"});
+    two.p
+        .connect("lander")
+        .doc_create(&format!("doc.lander.cancel.{build}"), stop)
+        .await
+        .unwrap();
+    let saved = lose_owner(&two, &peer, &a, &id).await;
+    assert_eq!(saved["not_run_cause"], "ended");
+    assert!(saved["ready_rebuild"].is_null());
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_saved_run_carries_the_task_opening() {
+    for (opening, lost) in [(0, false), (0, true), (2, false), (2, true)] {
+        let mut two = Two::new();
+        let (a, peer) = two.tester("host-a", linux(), &[("host-b", mac())]);
+        let (b, owner) = two.tester("host-b", mac(), &[("host-a", linux())]);
+        let id = queued(&two, &owner, &b, opening == 2).await;
+        let expected = if lost {
+            let saved = lose_owner(&two, &peer, &a, &id).await;
+            assert_eq!(saved["ready_rebuild"], true);
+            vec!["evt.tester.not_run"]
+        } else {
+            passes(&owner, &b, &id).await;
+            vec!["evt.tester.verdict", "note.test"]
+        };
+        let saved = get(b.as_ref(), &id).await.unwrap().value;
+        assert_eq!(saved["opening"], opening);
+        let ask = field(&saved["asked"]["event"], "ask").unwrap();
+        let mut seen = Vec::new();
+        for stored in two.p.hub.stored() {
+            let m = stored.decode().unwrap();
+            if !expected.contains(&m.env.kind.as_str()) {
+                continue;
+            }
+            assert!(m.body.get("opening").is_none());
+            assert_eq!(m.env.about.unwrap().ask.as_deref(), Some(ask));
+            for k in ["id", "build", "status"] {
+                assert_eq!(m.body[k], saved[k]);
+            }
+            seen.push(m.env.kind);
+        }
+        assert_eq!(seen, expected);
+    }
+}
+
+async fn fresh(two: &Two, owner: &Tester, b: &Bus) -> (String, String) {
+    let id = queued(two, owner, b, true).await;
+    passes(owner, b, &id).await;
+    let (m, way) = overriding(two, "fresh", &id);
+    let WayOutcome::Done(change) = owner.way(&ctx(b), &m, &way).await else {
+        panic!("no fresh run")
+    };
+    let next = field(change.after.as_ref().unwrap(), "id").unwrap();
+    (id, next.to_owned())
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_fresh_run_of_a_task_that_was_given_out_again_starts() {
     let mut two = Two::new();
     let (b, owner) = two.tester("host-b", mac(), &[("host-a", linux())]);
-    let (m, id) = placed(&two).await;
-    let t = closing::decided(&m).unwrap();
-    owner.jobs.close_task(b.as_ref(), &t, 1).await.unwrap();
-    closing::open_again(b.as_ref(), &t, 2).await.unwrap();
-    owner.jobs.handle(b.as_ref(), &m).await.unwrap();
-    passes(&owner, &b, &id).await;
-    let (m, way) = overriding(&two, "fresh", &id);
-    let WayOutcome::Done(change) = owner.way(&ctx(&b), &m, &way).await else {
-        panic!("no fresh run")
-    };
-    let next = field(change.after.as_ref().unwrap(), "id")
-        .unwrap()
-        .to_owned();
+    let (_, next) = fresh(&two, &owner, &b).await;
     let start = owner.jobs.begin(b.as_ref(), &next, None).await.unwrap();
     assert_eq!(start.unwrap().value["status"], "running");
     assert_eq!(begun(&two), [next]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fresh_run_and_its_retry_can_be_retried_after_losing_the_owner() {
+    for retry in [false, true] {
+        let mut two = Two::new();
+        let (a, peer) = two.tester("host-a", linux(), &[("host-b", mac())]);
+        let (b, owner) = two.tester("host-b", mac(), &[("host-a", linux())]);
+        let (id, successor) = fresh(&two, &owner, &b).await;
+        let lost = if retry {
+            end_without_result(&b, &successor).await;
+            let (m, next) = again(&two, &successor, "retry-fresh");
+            accepts(&owner, &b, &m).await;
+            next
+        } else {
+            successor.clone()
+        };
+        let saved = lose_owner(&two, &peer, &a, &lost).await;
+        assert!(saved["ready_rebuild"].is_null());
+        assert_eq!(saved["replaces"], id);
+        assert_eq!(saved["opening"], 2);
+        assert_eq!(verdicts(&two), 2);
+
+        let (m, next) = again(&two, &lost, "owner-returned");
+        accepts(&owner, &b, &m).await;
+        passes(&owner, &b, &next).await;
+        let original = get(b.as_ref(), &id).await.unwrap().value;
+        assert_eq!(original["replaced"]["by"], successor);
+        let result = get(b.as_ref(), &next).await.unwrap().value;
+        assert_eq!(result["status"], "pass");
+        assert_eq!(result["retry_of"], lost);
+        assert_eq!(result["replaces"], id);
+        for k in ["asked", "build"] {
+            assert_eq!(result[k], original[k]);
+        }
+        let (extra, _) = again(&two, &lost, "after-result");
+        let reply = owner.request(&ctx(&b), &extra).await;
+        assert_eq!(reply.state, State::Refused);
+        assert_eq!(verdicts(&two), 4);
+    }
 }
 
 /// The placed Ready ended without a run, so that it can be asked for again.
 async fn not_run_once(two: &Two, owner: &Tester, h: &Bus) -> (Value, String) {
     let (m, id) = placed(two).await;
     owner.jobs.handle(h.as_ref(), &m).await.unwrap();
-    amend(h.as_ref(), &id, |r| {
+    end_without_result(h, &id).await;
+    (closing::decided(&m).unwrap(), id)
+}
+
+async fn end_without_result(h: &Bus, id: &str) -> Value {
+    amend(h.as_ref(), id, |r| {
         r["status"] = "not-run".into();
         r["published"] = true.into();
         Ok(true)
     })
     .await
-    .unwrap();
-    (closing::decided(&m).unwrap(), id)
+    .unwrap()
+    .value
 }
 
 /// A retry looked at its task, which is closed and given out again before the retry takes
