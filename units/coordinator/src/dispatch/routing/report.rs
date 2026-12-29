@@ -596,6 +596,15 @@ impl Report {
     }
 
     async fn stop_stands(&self, hub: &dyn Hub, row: &Row) -> Result<bool> {
+        // Ready can be folded before a held or queued stop gets its deadline.
+        // Older versions also kept pin reminders after Ready.
+        if row
+            .review
+            .newest_ready()
+            .is_some_and(|(at, _)| self.resolved_by_ready(at))
+        {
+            return Ok(false);
+        }
         if let Some(ask) = &self.ask
             && hub
                 .doc_get(&format!("doc.owner.thread.{ask}"))

@@ -252,7 +252,15 @@ async fn a_second_stall_at_the_same_head_is_the_owners_and_a_push_the_controller
 /// It speaks while its turn runs, so only the turn's end gives the head.
 #[tokio::test]
 async fn a_blocked_worker_is_judged_at_the_head_where_its_turn_ends() {
-    for end in ["same", "new", "lost", "both lost", "remade", "task over"] {
+    for end in [
+        "same",
+        "ready",
+        "new",
+        "lost",
+        "both lost",
+        "remade",
+        "task over",
+    ] {
         let (p, _, ctx) = coding().await;
         upgrade(&p, 60);
         let play = async |m: &Message| {
@@ -274,6 +282,12 @@ async fn a_blocked_worker_is_judged_at_the_head_where_its_turn_ends() {
         for _ in 0..2 {
             play(&spoke).await;
             assert_eq!(told(&p).len(), 1, "{end}");
+        }
+        if end == "ready" {
+            let mut m = ready(0, HEAD, None);
+            inject(&p, &mut m);
+            play(&m).await;
+            assert_eq!(told(&p).len(), 1);
         }
         revise(&p, "bridge.host-a", IMPL, |d| {
             d.as_object_mut().unwrap().remove("turn");
@@ -309,6 +323,11 @@ async fn a_blocked_worker_is_judged_at_the_head_where_its_turn_ends() {
         }
         assert_eq!(said.len(), 2, "{end}");
         assert_eq!(said[1].body["trigger"], spoke.place.seq);
+        if matches!(end, "same" | "ready") {
+            p.clock.advance(chrono::Duration::days(1));
+            play(&follow_up_tick(&p, end)).await;
+            assert_eq!(reminders(&p).len(), usize::from(end == "same"), "{end}");
+        }
         let notes = all(&p, "note.escalate");
         if end != "new" {
             is_the_owners(&said[1]);

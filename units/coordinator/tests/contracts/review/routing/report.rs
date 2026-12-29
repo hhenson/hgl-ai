@@ -903,6 +903,23 @@ async fn an_override_ready_turn_without_notes_resumes_the_work() {
 }
 
 #[tokio::test]
+async fn ready_before_a_queued_stop_is_judged_prevents_its_reminder() {
+    let (p, _, ctx) = coding().await;
+    revise(&p, "bridge.host-a", IMPL, |d| d["voided"] = json!("none")).await;
+    play(&ctx, &blocked(&p, "queued-stop", worker())).await;
+    let mut m = ready(0, HEAD, None);
+    inject(&p, &mut m);
+    play(&ctx, &m).await;
+    assert!(told(&p).is_empty());
+    revise(&p, "bridge.host-a", IMPL, |d| d["voided"] = json!([])).await;
+    play(&ctx, &turn(&p, "ended", "end", |_| ())).await;
+    assert_eq!(told(&p).len(), 1);
+    p.clock.advance(chrono::Duration::days(1));
+    play(&ctx, &follow_up_tick(&p, "queued")).await;
+    assert!(reminders(&p).is_empty());
+}
+
+#[tokio::test]
 async fn a_pin_ready_resolves_the_pin_stop() {
     let (p, unit, ctx, mut ready) = sendbacks::pin_ready(2).await;
     let _answering = p.answer_requests(&unit).await;
@@ -910,8 +927,20 @@ async fn a_pin_ready_resolves_the_pin_stop() {
     let seat = json!({"kind":"worker","role":"pin","repo":"demo","issue":12});
     play(&ctx, &blocked(&p, "stop", Some(seat))).await;
     assert_eq!(told(&p).len(), 1);
+    let key = "doc.coordinator.pool";
+    let pool = ctx.hub.doc_get(key).await.unwrap().unwrap();
+    let mut reports = pool.value["row"]["reports"].clone();
     inject(&p, &mut ready);
     play(&ctx, &ready).await;
+    // Earlier versions kept pin reminders even after folding Ready.
+    revise(&p, "coordinator", key, |doc| {
+        assert!(doc["row"]["reports"].as_array().is_none_or(Vec::is_empty));
+        let old = reports[0].as_object_mut().unwrap();
+        old.remove("binding");
+        old.remove("reminder_seconds");
+        doc["row"]["reports"] = reports;
+    })
+    .await;
     p.clock.advance(chrono::Duration::days(1));
     play(&ctx, &follow_up_tick(&p, "pin")).await;
     assert!(reminders(&p).is_empty());
