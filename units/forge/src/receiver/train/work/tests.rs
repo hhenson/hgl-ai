@@ -72,6 +72,7 @@ impl Example {
                 tip: tip.clone(),
                 tree,
                 members: vec![Member {
+                    issue: None,
                     pr: 11,
                     merge: tip,
                     visit: String::new(),
@@ -260,6 +261,7 @@ async fn both_platforms_must_prove_the_last_pr_even_if_the_first_passes() {
     e.train.members.insert(
         0,
         Member {
+            issue: None,
             pr: 9,
             head: "a".repeat(40),
             merge: "b".repeat(40),
@@ -471,4 +473,13 @@ async fn agreeing_events_and_documents_cannot_drop_an_actual_step_or_change_the_
             .to_string()
             .contains("wrong release test recipe")
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn consistent_work_still_has_to_name_the_scoped_routing_task() {
+    let mut e = Example::gate();
+    e.train.members[0].issue = Some(7);
+    e.verify().await.unwrap();
+    e.train.members[0].issue = Some(8);
+    assert!(e.verify().await.is_err());
 }

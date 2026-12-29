@@ -1,6 +1,6 @@
 //! What the lander and the receiver say to each other (#2962):
-//! `landing-attempt.v1`, v2 and v4, `receiver-question.v1`, `receiver-answer.v1` and
-//! `receiver-refusal.v1`. A field that is not known here is ignored, so what the
+//! `landing-attempt.v1`, v2, v4, v6 and v7, `receiver-question.v1`, `receiver-answer.v1` and
+//! `receiver-refusal.v1` and v2. A field that is not known here is ignored, so what the
 //! receiver must enforce comes with a new version.
 use super::hub::{Bound, Passed};
 use anyhow::{Context, Result, bail, ensure};
@@ -67,14 +67,15 @@ fn nonce(text: &str) -> bool {
 }
 
 /// Extract the nonce before dispatching on version, even on a refusal.
-pub(super) fn stated(message: &str, named: impl FnOnce(&str)) -> Result<Value> {
+pub(super) fn stated(message: &str, named: impl FnOnce(&str, bool)) -> Result<Value> {
     let body = message
         .strip_prefix(TITLE)
         .and_then(|t| t.strip_prefix("\n\n"))
         .context("the mark states no attempt")?;
+    super::unique::check(body.as_bytes()).context("the mark states no valid attempt")?;
     let stated: Value = serde_json::from_str(body).context("the mark states no valid attempt")?;
     if let Some(text) = stated["nonce"].as_str().filter(|n| nonce(n)) {
-        named(text);
+        named(text, matches!(stated["v"].as_u64(), Some(6 | 7)));
     }
     Ok(stated)
 }
@@ -82,7 +83,7 @@ pub(super) fn stated(message: &str, named: impl FnOnce(&str)) -> Result<Value> {
 impl Attempt {
     /// Read a v1 attempt (single PR or fence).
     pub fn read(message: &str, named: impl FnOnce(&str)) -> Result<Self> {
-        Self::from_body(stated(message, named)?)
+        Self::from_body(stated(message, |nonce, _| named(nonce))?)
     }
 
     pub(super) fn from_body(stated: Value) -> Result<Self> {

@@ -154,6 +154,10 @@ async fn a_later_receipt_bound_cannot_hide_a_change_since_the_first_read() {
 async fn a_last_member_change_after_pre_receive_refuses_the_whole_train() {
     let forge = Forge::start().await;
     for case in ["moved", "returned", "review", "receipt"] {
+        let settings = format!(
+            "[landing]\noverriders=['operator']\n[github.gate.{case}.units.repository]\nverdicts=['linux']\n"
+        );
+        write(&forge.path("landing.toml"), &settings, 0o600);
         let (r, mut body) = train(&forge, case, false).await;
         let head = r.at(LAST);
         let reviews = format!("repos/owner/{case}/pulls/2/reviews");
@@ -343,4 +347,128 @@ async fn a_ready_after_the_train_compares_both_versions_of_the_change() {
     .await
     .unwrap();
     assert_eq!(files, ["landed", "later"]);
+}
+
+/// Stop after pre-receive, then put all 200 places inside the final check.
+#[tokio::test]
+async fn only_unrelated_turns_let_both_refs_advance() {
+    let forge = Forge::start().await;
+    let hub = &forge.hub;
+    let bridge = hub
+        .connect("bridge.host-a", Arc::new(UtcClock))
+        .await
+        .unwrap();
+    for case in ["unrelated", "withdraw", "unreadable", "legacy"] {
+        let settings = format!(
+            "[landing]\noverriders=['operator']\n[github.gate.{case}.units.repository]\nverdicts=['linux']\n"
+        );
+        write(&forge.path("landing.toml"), &settings, 0o600);
+        let (r, mut body) = train(&forge, case, false).await;
+        let land = &mut body["land"];
+        land["repo"] = json!(case);
+        land["members"][0]["issue"] = json!(7);
+        land["members"][1]["issue"] = json!(13);
+        let bounds = land["evidence"]["hub"].as_array_mut().unwrap();
+        for subject in [
+            "evt.bridge.turn",
+            "evt.roles.ready",
+            "evt.roles.signoff",
+            "evt.forge.pr",
+            "evt.forge.issue",
+            "evt.forge.review",
+            "evt.forge.comment",
+            "evt.builder.not_run",
+            "evt.tester.verdict",
+            "evt.tester.not_run",
+        ] {
+            bounds.push(json!(now(hub, "EVT", subject).await));
+        }
+        for pr in [1, 2] {
+            bounds.push(json!(
+                now(
+                    hub,
+                    "KV_doc_forge",
+                    &format!("$KV.doc_forge.risk.{case}.{pr}")
+                )
+                .await
+            ));
+        }
+        bounds.push(json!(
+            now(
+                hub,
+                "KV_doc_tester",
+                "$KV.doc_tester.run.20261222-120000-ab0001"
+            )
+            .await
+        ));
+        if case != "legacy" {
+            land["mode"] = json!("repository");
+            body["v"] = json!(7);
+        }
+        let next = mark(&r, &body);
+        r.arm("before");
+        let mut push = r.spawn("push", &mut r.landing(&next));
+        r.reached("before", &mut push);
+        let mut withdrawal = None;
+        for n in 0..200 {
+            if n == 89 && case == "unreadable" {
+                hub.admin()
+                    .publish("evt.bridge.turn", "broken".into())
+                    .await
+                    .unwrap()
+                    .await
+                    .unwrap();
+                continue;
+            }
+            let withdraw = n == 89 && case == "withdraw";
+            let issue = if withdraw { 13 } else { 100 + n };
+            let turn = json!({
+                "id":format!("20261228T120000Z-host-a-review-{n}"), "host":"host-a",
+                "seat":{"kind":"worker","repo":case.to_ascii_uppercase(),"issue":issue,"role":"review"},
+                "task":{"repo":case,"issue":issue},"role":"reviewer","phase":"ended",
+                "started_at":"20261228T120000Z","ended_at":"20261228T120001Z","duration_ms":1000,
+                "notes":[{"id":"review"}],"family":"gpt","can_write":false,"outcome":"clean",
+                "summary":if withdraw {"I withdraw approval"} else {"Reviewed"}
+            });
+            let sent = bridge
+                .publish(Draft::new("evt.bridge.turn", turn).v(3))
+                .await
+                .unwrap();
+            if withdraw {
+                withdrawal = Some(sent.place.seq);
+            }
+        }
+        r.open("before", &push);
+        let out = r.wait_output("push wait_with_output", push);
+        if case == "unrelated" {
+            assert!(out.status.success(), "{} {}", text(&out), r.refusals());
+            r.assert_landed(&next);
+        } else {
+            assert!(!out.status.success());
+            r.assert_unmoved(case);
+            let log = r.refusals();
+            let prefix = if case == "legacy" {
+                "hgl-refused "
+            } else {
+                "hgl-refused-v2 "
+            };
+            let line = log
+                .lines()
+                .find_map(|line| line.split_once(prefix))
+                .unwrap_or_else(|| panic!("{log}"))
+                .1;
+            let refusal: Refusal = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(refusal.nonce.as_deref(), body["nonce"].as_str());
+            if case != "legacy" {
+                assert_eq!(
+                    refusal.hub.map(|h| h.found),
+                    withdrawal,
+                    "{}",
+                    refusal.reason
+                );
+            } else {
+                assert_eq!(refusal.hub.unwrap().subject, "evt.bridge.turn");
+            }
+        }
+    }
 }

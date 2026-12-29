@@ -7,6 +7,9 @@
 //!
 //! "No" counts only if the stream could still answer. It must be the one that
 //! the lander read, and must have lost nothing that it stored after the place.
+mod scoped;
+pub(super) use scoped::Tasks;
+
 use super::Config;
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::hub::{cred::Credential, nats::API_PREFIX};
@@ -206,7 +209,9 @@ impl Reader {
                     .and_then(Value::as_u64)
             };
             ensure!(
-                created.and_then(|t| t.parse().ok()) == Some(b.created)
+                info.get("error").is_none()
+                    && info["config"]["name"].as_str() == Some(name.as_str())
+                    && created.and_then(|t| t.parse().ok()) == Some(b.created)
                     && state("last_seq").is_some_and(|last| last >= b.after),
                 "stream {name} is not the one that the attempt read"
             );

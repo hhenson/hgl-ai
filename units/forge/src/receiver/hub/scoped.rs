@@ -1,0 +1,405 @@
+//! The event decision point is one leader INFO, after checking documents.
+//! Read by sequence even for subjects the judgement did not depend on.
+use super::{Bound, Passed, Reader, train_bounds};
+use anyhow::{Context, Result, ensure};
+use hgl_ai_kit::{
+    Message, Place,
+    hub::{EVENTS, is_host, key_token, nats::API_PREFIX},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+const TURN: &str = "evt.bridge.turn";
+const REQUIRED: &[&str] = &[
+    "evt.roles.ready",
+    "evt.roles.receipt",
+    "evt.roles.signoff",
+    TURN,
+    "evt.forge.comment",
+    "evt.forge.issue",
+    "evt.forge.pr",
+    "evt.forge.review",
+    "evt.builder.built",
+    "evt.builder.not_run",
+    "evt.tester.verdict",
+    "evt.tester.not_run",
+    "$KV.doc_rules.rules",
+    "$KV.doc_owner.thread.>",
+];
+
+#[derive(Serialize, Deserialize)]
+pub(in crate::receiver) struct Tasks {
+    pub repo: String,
+    numbers: BTreeSet<u64>,
+    prs: BTreeSet<u64>,
+}
+
+impl Tasks {
+    pub fn read(land: &Value, single: bool) -> Result<Self> {
+        let repo = land["repo"].as_str().context("missing repository")?;
+        let members = if single {
+            std::slice::from_ref(land)
+        } else {
+            land["members"]
+                .as_array()
+                .context("missing members")?
+                .as_slice()
+        };
+        let mut numbers = BTreeSet::new();
+        let mut prs = BTreeSet::new();
+        for m in members {
+            ensure!(
+                m.get("repo")
+                    .is_none_or(|r| r.as_str().is_some_and(|s| s.eq_ignore_ascii_case(repo))),
+                "conflicting member repository"
+            );
+            let pr = m["pr"].as_u64().context("missing PR")?;
+            let issue = m["issue"].as_u64().context("missing task")?;
+            ensure!(pr > 0 && issue > 0 && prs.insert(pr), "invalid member");
+            numbers.extend([issue, pr]);
+        }
+        ensure!(!prs.is_empty(), "missing tasks");
+        Ok(Self {
+            repo: repo.into(),
+            numbers,
+            prs,
+        })
+    }
+
+    pub fn check(&self, bounds: &[Bound]) -> Result<()> {
+        train_bounds(bounds)?;
+        let mut streams = BTreeMap::new();
+        let mut subjects = BTreeSet::new();
+        for b in bounds {
+            ensure!(
+                *streams.entry(&b.stream).or_insert(b.created) == b.created,
+                "inconsistent stream creation"
+            );
+            subjects.insert(b.subject.as_str());
+        }
+        for subject in REQUIRED {
+            ensure!(subjects.contains(*subject), "missing bound on {subject}");
+        }
+        if subjects.contains("evt.roles.done") || subjects.contains("evt.coordinator.decision") {
+            for subject in [
+                "evt.roles.done",
+                "evt.roles.blocked",
+                "evt.coordinator.decision",
+            ] {
+                ensure!(subjects.contains(subject), "incomplete designer evidence");
+            }
+        }
+        let token = key_token(&self.repo).map_err(anyhow::Error::msg)?;
+        for pr in &self.prs {
+            ensure!(
+                subjects.contains(format!("$KV.doc_forge.risk.{token}.{pr}").as_str()),
+                "missing member risk"
+            );
+        }
+        for prefix in ["$KV.doc_builder.build.", "$KV.doc_tester.run."] {
+            ensure!(
+                subjects
+                    .iter()
+                    .any(|s| s.starts_with(prefix) && !s.contains(['*', '>'])),
+                "missing work revision"
+            );
+        }
+        Ok(())
+    }
+
+    fn unrelated(&self, wire: &Value) -> bool {
+        let env = &wire["env"];
+        let body = &wire["body"];
+        let schema = match env["v"].as_u64() {
+            Some(2) => "evt.bridge.turn.v2",
+            Some(3) => "evt.bridge.turn.v3",
+            _ => return false,
+        };
+        let sender = env["sender"].as_str().unwrap_or_default();
+        if !(sender == "bridge" || sender.strip_prefix("bridge.").is_some_and(is_host))
+            || env.get("seat").is_some()
+            || !crate::schema::accepts(schema, body)
+        {
+            return false;
+        }
+        let seat = &body["seat"];
+        let (Some(repo), Some(issue)) = (seat["repo"].as_str(), seat["issue"].as_u64()) else {
+            return false;
+        };
+        if !matches!(seat["kind"].as_str(), Some("worker" | "topic")) {
+            return false;
+        }
+        if let Some(stamp) = env.get("seat_parts")
+            && ["kind", "role", "name"]
+                .iter()
+                .any(|k| stamp[*k] != seat[*k])
+        {
+            return false;
+        }
+        if body.get("idle").is_some()
+            && (body["phase"] != "ended"
+                || body["outcome"] != "clean"
+                || seat["kind"] != "worker"
+                || body["notes"].as_array().is_none_or(Vec::is_empty))
+        {
+            return false;
+        }
+        if let Some(refused) = body.get("ready_refused") {
+            let head = body
+                .get("end_head")
+                .or_else(|| (body["can_write"] == false).then_some(&body["start_head"]));
+            if env["v"] != 3
+                || body["phase"] != "failed"
+                || body["outcome"] != "failed"
+                || body["role"] != "implementor"
+                || head != Some(&refused["head"])
+            {
+                return false;
+            }
+        }
+        self.consistent(wire, repo, issue)
+    }
+
+    // Walk the original names, including nested seats and explicit PRs
+    // that a typed reader of an earlier contract might have discarded.
+    fn consistent(&self, value: &Value, repo: &str, issue: u64) -> bool {
+        let check = |child| self.consistent(child, repo, issue);
+        match value {
+            Value::Object(fields) => fields.iter().all(|(key, child)| match key.as_str() {
+                "repo" => child.as_str().is_some_and(|s| s.eq_ignore_ascii_case(repo)),
+                "issue" => child.as_u64() == Some(issue) && self.disjoint(repo, issue),
+                "number" | "pr" => child.as_u64().is_some_and(|n| self.disjoint(repo, n)),
+                _ => check(child),
+            }),
+            Value::Array(items) => items.iter().all(check),
+            _ => true,
+        }
+    }
+
+    fn disjoint(&self, repo: &str, n: u64) -> bool {
+        n > 0 && (!self.repo.eq_ignore_ascii_case(repo) || !self.numbers.contains(&n))
+    }
+}
+
+fn tail(info: &Value, bounds: &[Bound], previous: u64) -> Result<u64> {
+    let state = &info["state"];
+    let last = state["last_seq"].as_u64().context("missing EVT tail")?;
+    let first = state["first_seq"].as_u64().context("missing EVT start")?;
+    let created = info["created"]
+        .as_str()
+        .and_then(|t| t.parse::<chrono::DateTime<chrono::Utc>>().ok());
+    ensure!(
+        info.get("error").is_none()
+            && info["config"]["name"] == EVENTS
+            && last >= previous
+            && bounds
+                .iter()
+                .filter(|b| b.stream == EVENTS)
+                .all(|b| created == Some(b.created)
+                    && last >= b.after
+                    && first <= b.after.saturating_add(1)),
+        "EVT changed or lost coverage"
+    );
+    Ok(last)
+}
+
+fn event(tasks: &Tasks, bounds: &[Bound], seq: u64, subject: &str, data: &[u8]) -> Result<()> {
+    crate::receiver::unique::check(data)?;
+    let message = Message::decode(data, Place::new(EVENTS, seq))
+        .ok()
+        .context("invalid event envelope")?;
+    ensure!(
+        subject.starts_with("evt.") && message.env.kind == subject,
+        "wrong EVT subject"
+    );
+    let Some(bound) = bounds
+        .iter()
+        .filter(|b| b.stream == EVENTS && b.subject == subject && seq > b.after)
+        .min_by_key(|b| b.after)
+    else {
+        return Ok(());
+    };
+    if subject == TURN && tasks.unrelated(&serde_json::from_slice(data)?) {
+        return Ok(());
+    }
+    Err(Passed {
+        stream: EVENTS.into(),
+        subject: subject.into(),
+        after: bound.after,
+        found: seq,
+    }
+    .into())
+}
+
+impl Reader {
+    pub(in crate::receiver) async fn check(
+        &self,
+        bounds: &[Bound],
+        tasks: Option<&Tasks>,
+    ) -> Result<()> {
+        let Some(tasks) = tasks else {
+            return self.unchanged(bounds).await;
+        };
+        for b in bounds.iter().filter(|b| b.stream != EVENTS) {
+            self.unchanged(std::slice::from_ref(b)).await?;
+        }
+        let after = bounds
+            .iter()
+            .filter(|b| b.stream == EVENTS)
+            .map(|b| b.after)
+            .min()
+            .context("missing EVT bounds")?;
+        let info = || self.ask(format!("{API_PREFIX}.STREAM.INFO.{EVENTS}"), json!({}));
+        let end = tail(&info().await?, bounds, after)?;
+        let mut seq = after;
+        while seq < end {
+            seq += 1;
+            let reply = self
+                .ask(
+                    format!("{API_PREFIX}.STREAM.MSG.GET.{EVENTS}"),
+                    json!({"seq":seq}),
+                )
+                .await?;
+            let read = || -> Result<()> {
+                // GET is addressed to the EVT leader. The normal reply
+                // carries only the sequence and subject inside the message.
+                for row in [&reply, &reply["message"]] {
+                    ensure!(
+                        row.get("stream").is_none_or(|s| s == EVENTS),
+                        "wrong stream"
+                    );
+                }
+                let subject = reply["message"]["subject"]
+                    .as_str()
+                    .context("missing subject")?
+                    .to_owned();
+                let data = super::payload(reply, &subject, seq)?;
+                event(tasks, bounds, seq, &subject, &data)
+            };
+            if let Err(error) = read() {
+                if error.is::<Passed>() {
+                    // Do not attribute a blocking place to a replacement stream.
+                    tail(&info().await?, bounds, end)?;
+                    return Err(error);
+                }
+                return Err(error.context(format!("unreadable EVT place {seq}")));
+            }
+        }
+        tail(&info().await?, bounds, end)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn evidence() -> (Tasks, Vec<Bound>) {
+        let mark: Value = serde_json::from_str(include_str!(
+            "../../../../../contracts/lander/landing-attempt.v7.examples/ok/units.json"
+        ))
+        .unwrap();
+        let land = &mark["land"];
+        (
+            Tasks::read(land, false).unwrap(),
+            serde_json::from_value(land["evidence"]["hub"].clone()).unwrap(),
+        )
+    }
+
+    fn turn() -> Value {
+        serde_json::from_str(include_str!(
+            "../../../../../contracts/bridge/evt.bridge.turn.v3.examples/ok/displaced.json"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn every_name_must_agree_and_avoid_both_numbers_of_each_member() {
+        let (tasks, bounds) = evidence();
+        let read = |wire: &Value| {
+            event(
+                &tasks,
+                &bounds,
+                4200,
+                TURN,
+                &serde_json::to_vec(wire).unwrap(),
+            )
+        };
+        let mut wire = turn();
+        wire["body"]["seat"]["repo"] = json!("Demo");
+        read(&wire).unwrap();
+        wire["env"]["v"] = json!(2);
+        read(&wire).unwrap();
+        for number in [7, 12, 13, 14] {
+            let mut named = wire.clone();
+            named["env"]["about"]["pr"] = json!(number);
+            let err = read(&named).unwrap_err();
+            let passed = err.downcast_ref::<Passed>().unwrap();
+            assert_eq!((passed.after, passed.found), (4110, 4200));
+            for key in ["seat", "task", "target"] {
+                named["body"][key]["repo"] = json!("other");
+            }
+            named["env"]["about"]["repo"] = json!("Other");
+            read(&named).unwrap();
+        }
+        for (pointer, bad) in [
+            ("/body/task/issue", json!(99)),
+            ("/body/target/repo", json!("other")),
+            ("/env/about/issue", json!(13)),
+            ("/body/seat/issue", json!(0)),
+            ("/env/sender", json!("forge")),
+            ("/env/v", json!(4)),
+            ("/body/phase", json!("unknown")),
+        ] {
+            let mut changed = wire.clone();
+            *changed.pointer_mut(pointer).unwrap() = bad;
+            assert!(read(&changed).is_err(), "{pointer}");
+        }
+        wire["env"]["role"] = json!("implementor");
+        wire["env"]["seat_parts"] = wire["body"]["seat"].clone();
+        wire["env"]["seat_parts"]["issue"] = json!(13);
+        assert!(read(&wire).is_err());
+    }
+
+    #[test]
+    fn a_later_turn_read_never_moves_the_receipt_bound() {
+        let (tasks, bounds) = evidence();
+        let mut wire = turn();
+        wire["env"]["about"]["pr"] = json!(12);
+        let data = serde_json::to_vec(&wire).unwrap();
+        event(&tasks, &bounds, 4110, TURN, &data).unwrap();
+        assert!(event(&tasks, &bounds, 4111, TURN, &data).is_err());
+        let subject = "evt.roles.receipt";
+        assert!(
+            event(&tasks, &bounds, 4105, subject, &data)
+                .unwrap_err()
+                .downcast_ref::<Passed>()
+                .is_none()
+        );
+        wire["env"]["kind"] = json!(subject);
+        let data = serde_json::to_vec(&wire).unwrap();
+        let err = event(&tasks, &bounds, 4105, subject, &data).unwrap_err();
+        assert_eq!(err.downcast_ref::<Passed>().unwrap().after, 4100);
+        assert!(event(&tasks, &bounds, 4101, "evt.other.event", b"bad").is_err());
+    }
+
+    #[test]
+    fn even_an_empty_interval_requires_the_same_whole_stream() {
+        let (_, mut bounds) = evidence();
+        bounds.retain(|b| b.subject == TURN);
+        let info = json!({"config":{"name":"EVT"},"created":bounds[0].created,"state":{"first_seq":4111,"last_seq":4110}});
+        assert_eq!(tail(&info, &bounds, 4110).unwrap(), 4110);
+        assert!(tail(&info, &bounds, 4111).is_err());
+        for (path, bad) in [
+            ("/created", json!("2026-12-21T00:00:00Z")),
+            ("/config/name", json!("OTHER")),
+            ("/state/first_seq", json!(4112)),
+            ("/state/last_seq", json!(4109)),
+        ] {
+            let mut changed = info.clone();
+            *changed.pointer_mut(path).unwrap() = bad;
+            assert!(tail(&changed, &bounds, 4110).is_err(), "{path}");
+        }
+    }
+}

@@ -195,6 +195,7 @@ fn history(changes: &[&str]) -> (History, Train) {
         src.branch.insert(head.clone(), paths(&[path]));
         src.merged.insert(merge.clone(), paths(&[path]));
         train.members.push(Member {
+            issue: None,
             pr,
             head,
             merge,
@@ -380,7 +381,7 @@ fn a_valid_bound_train_still_needs_its_work_and_plan_verified() {
     ))
     .unwrap();
     example["land"]["evidence"]["settings"] = hex::encode(Sha256::digest(text)).into();
-    let mark = Mark::read(&format!("lander mark\n\n{example}\n"), |_| {}).unwrap();
+    let mark = Mark::read(&format!("lander mark\n\n{example}\n"), |_, _| {}).unwrap();
     let main = Update {
         name: "refs/heads/main".into(),
         old: "a".repeat(40),

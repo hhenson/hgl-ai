@@ -954,6 +954,33 @@ The receiver requires the receipt subject, checks every bound including earlier
 reads of the same subject, and refuses receiver reports and unknown streams.
 Keep v2 writes off until the receiver and every recovery reader have rolled.
 
+### Scoped attempts
+
+Version 6 adds a repository and task to a rules single. Version 7 adds
+them to repository and unit trains. Each PR has its own task. Only these
+versions can pass a later bridge turn. Earlier versions keep the strict
+subject check even with extra fields. The protected landing settings
+must be available locally. The destination, gate mode, settings digest,
+review dependencies and each member's source and merge must still agree.
+
+Under the database and source locks, check documents first. Take one
+EVT tail and read each sequence after the earliest event bound through
+that tail. Apply each subject's own bound. Only a valid v2 or v3 bridge
+turn whose names agree and miss every member's task and PR can pass a
+later match. Recheck stream identity and coverage even for an empty
+interval. A later arrival follows this decision. Refusal leaves both
+refs unchanged. For a readable scoped nonce look for `hgl-refused-v2 `
+and the first blocking event. A gap or unreadable place has no hub row.
+
+Deploy lander and log readers for both refusal prefixes first. Deploy
+this receiver, the install access window reader and all recovery readers
+before enabling scoped writes (#6850). Disable writes first on rollback
+and keep readers while reachable marks or saved attempts use them.
+Leave waiver writes off. The receiver lacks access to waiver documents
+and refuses that mode until it can verify the decision and residual proof.
+
+### Unit trains
+
 `landing-attempt.v4` names one or more PRs and the build and verdict places
 for each unit and platform. The reader checks distinct targets, ordered and
 distinct places and coverage by both event subjects on the same stream.
@@ -986,8 +1013,8 @@ members need different triggers or a root recipe changes in a stack.
 Target and package omissions still need a separate proof.
 
 `[receiver].unit_train_repositories` lists the repositories that require
-v4 on a rules landing. Match names without regard to ASCII case. Elsewhere
-refuse v4. Keep fences and individual overrides available. Leave the list
+v4 or v7 unit evidence on a rules landing. Match names without regard to
+ASCII case. Elsewhere refuse unit mode. Keep fences and individual overrides available. Leave the list
 empty until all readers and the writer are deployed. Drain before changing
 it together with the lander's `train_repositories`. Set `landing_settings`
 and `[receiver.hub]` for the proof. With a nonempty list, set
@@ -1022,9 +1049,9 @@ comes first and refuses both refs, or follows both.
   the issues does not count, nor does a repeat.
 - **Hub places:** stream, its creation time, subject and sequence for each
   document, set of documents and event subject that the lander read. The receiver
-  reads the hub last, under the locks, and refuses if anything is stored there
-  later. It also refuses if the stream was made again, or no longer holds the
-  message after the place (events are kept 14 days). It parses nothing. A
+  reads the hub last, under the locks. A later match refuses the push except
+  for the scoped turn check above. Recreation or lost coverage also refuses
+  the push (events are kept 14 days). A
   write that the hub stores after this read follows the landing. A hub that is
   absent or late refuses.
 - **Settings:** SHA-256 of the landing settings file, compared only where
@@ -1100,9 +1127,9 @@ comes first and refuses both refs, or follows both.
   answer waits until the second of the branch's newest move is over. If the branch
   still moves after `check_limit`, or its newest move is later than the clock, there
   is no answer and the reason says so.
-- **Refusal:** a refused push that moves the mark gets an `hgl-refused` line
-  (`receiver-refusal.v1`) with the attempt's nonce and the reason and, if the hub
-  has gone past a bound place, that place. Without readable settings, or if someone
+- A refusal of a scoped attempt with a readable nonce uses `hgl-refused-v2`
+  (`receiver-refusal.v2`). Other refusals of a mark use `hgl-refused`
+  (`receiver-refusal.v1`). Both report the reason and any blocking place. Without readable settings, or if someone
   other than the lander pushes, the attempt is not read and the line has no nonce.
 
 Set-up for repository ID `N`, as the forge's user. `STATE` is a private (0700)

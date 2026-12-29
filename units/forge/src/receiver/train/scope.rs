@@ -22,7 +22,16 @@ const BOTH: [&str; 2] = ["linux-x86_64", "macos-arm64"];
 pub(super) struct Gate {
     #[serde(default)]
     verdicts: Vec<String>,
+    #[serde(default)]
     units: BTreeMap<String, Row>,
+    #[serde(default)]
+    owner_bar: bool,
+    #[serde(default)]
+    bar: Option<String>,
+    #[serde(default)]
+    signoff_paths: Vec<String>,
+    #[serde(default)]
+    read_paths: Vec<String>,
     #[serde(default)]
     followed: bool,
 }
@@ -92,6 +101,15 @@ pub(super) fn destination(dir: &Path) -> Result<&str> {
 
 impl Gate {
     pub(super) fn read(dir: &Path, file: &Path, digest: &str) -> Result<(String, Self)> {
+        let (repo, gate) = Self::settings(dir, file, digest)?;
+        ensure!(
+            gate.units.keys().any(|u| u != "repository"),
+            "expected a served repository with units"
+        );
+        Ok((repo, gate))
+    }
+
+    fn settings(dir: &Path, file: &Path, digest: &str) -> Result<(String, Self)> {
         let name = destination(dir)?;
         let bytes = super::super::checked_settings(digest, file)?;
         let settings = checked(std::str::from_utf8(&bytes)?, "file.lander.landing.v1")?;
@@ -105,11 +123,65 @@ impl Gate {
         let gate: Gate = serde_json::from_value(row.clone())
             .ok()
             .context("invalid destination gate")?;
-        ensure!(
-            !gate.followed && gate.units.keys().any(|u| u != "repository"),
-            "expected a served repository with units"
-        );
+        ensure!(!gate.followed, "cannot land in a followed repository");
         Ok((repo.clone(), gate))
+    }
+
+    /// Check settings and each merge independently. A later member can
+    /// undo a path change without undoing its review dependencies.
+    pub(super) fn scoped(
+        dir: &Path,
+        cfg: &crate::receiver::Config,
+        main: &crate::receiver::Update,
+        land: &super::Landing,
+    ) -> Result<()> {
+        let (digest, bounds) = land.evidence().context("missing scoped evidence")?;
+        let file = cfg
+            .landing_settings
+            .as_deref()
+            .context("scoped landing requires local settings")?;
+        let (_, gate) = Self::settings(dir, file, digest)?;
+        let units = gate.units.keys().any(|u| u != "repository");
+        ensure!(
+            units == matches!(land, super::Landing::Units(..)),
+            "wrong gate for protected settings"
+        );
+        let architect = gate.owner_bar && gate.bar.as_deref() != Some("owner");
+        let bound = |kind: &str| bounds.iter().any(|b| b.subject == kind);
+        let check = |parent: &str, merge: &str| -> Result<()> {
+            let change = Objects(cfg).paths(parent, merge)?;
+            let touches = |prefixes: &[String]| {
+                change
+                    .paths
+                    .iter()
+                    .any(|p| prefixes.iter().any(|prefix| p.starts_with(prefix)))
+            };
+            let designer = touches(&gate.read_paths)
+                || (units && change.paths.iter().any(|p| p.starts_with("contracts/")));
+            if designer {
+                ensure!(
+                    bound("evt.roles.done") && bound("evt.coordinator.decision"),
+                    "missing designer evidence"
+                );
+            }
+            if designer
+                || (architect && (gate.signoff_paths.is_empty() || touches(&gate.signoff_paths)))
+            {
+                ensure!(bound("evt.roles.blocked"), "missing objection bound");
+            }
+            Ok(())
+        };
+        match land {
+            super::Landing::Single(_) => check(&main.old, &main.new)?,
+            super::Landing::Train(t) | super::Landing::Units(t, _) => {
+                let mut parent = main.old.as_str();
+                for m in &t.members {
+                    check(parent, &m.merge)?;
+                    parent = &m.merge;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// A dependency refresh may also update the lock files of the units.

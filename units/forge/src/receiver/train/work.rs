@@ -54,7 +54,7 @@ async fn verify_all(
         source,
         plans,
         schemas: RefCell::new(Contracts::built().ok().context("missing gate contracts")?),
-        task: Cell::new(None),
+        task: Cell::new(train.members.last().and_then(|m| m.issue)),
         triggers: RefCell::default(),
         revisions: RefCell::default(),
         repo,
