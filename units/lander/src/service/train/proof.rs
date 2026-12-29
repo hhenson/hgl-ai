@@ -89,6 +89,7 @@ impl Tip {
             ensure!(planned.is_empty(), "repository gate has a unit plan");
             repository_pairs(gate, jobs, self.root.as_ref().map(|(_, r)| *r))?
         };
+        let pair_count = planned.len() + repository.len();
         let pairs = planned
             .iter()
             .map(|pair| (&pair.unit, &pair.platform, pair.revision))
@@ -199,7 +200,7 @@ impl Tip {
         if units && let Err(why) = distinct(&found) {
             stuck.insert(0, format!("{why:#}"));
         }
-        if found.len() < pairs.len() || !stuck.is_empty() {
+        if found.len() < pair_count || !stuck.is_empty() {
             waits.stuck = !stuck.is_empty();
             let failed = waits.failures.iter().map(ToString::to_string);
             let ended: Vec<_> = stuck.into_iter().chain(failed).collect();
