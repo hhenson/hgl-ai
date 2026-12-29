@@ -2396,7 +2396,11 @@ mod tests {
                 json!({"end":"t1-end","turn":T1,"part":0,"text":prefix})
             );
 
-            let tail = if conflict { "different" } else { "é\nsecond line\n" };
+            let tail = if conflict {
+                "different"
+            } else {
+                "é\nsecond line\n"
+            };
             let part = json!({"end":"t1-end","turn":T1,"part":1,"text":tail});
             if conflict {
                 bus.hub.doc_create(second, part.clone()).await.unwrap();
