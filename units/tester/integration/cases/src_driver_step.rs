@@ -1187,7 +1187,7 @@ fn packed_reuse_is_private_to_the_opted_in_attempt() {
     let host = dir.path().canonicalize().unwrap();
     let script = r#"#!/bin/sh
 set -eu
-if cat "$STORE/lib" >/dev/null 2>&1; then exit 1; fi
+if test "$REAL_CAP" = yes && cat "$STORE/lib" >/dev/null 2>&1; then exit 1; fi
 if test "$1" = plain; then
     test -z "${HGL_AI_REUSE_DIR+x}"
     test ! -e "$TMPDIR/reuse"
@@ -1217,6 +1217,7 @@ esac
 "#;
     let key = "a".repeat(64);
     let other = "b".repeat(64);
+    let real = std::env::var_os("HGL_AI_TEST_CAP").is_some();
     let serve = |name: &str, repo: &str, purpose: &str| {
         let root = host.join(name);
         let marks = root.join("marks");
@@ -1245,6 +1246,7 @@ esac
                 ("KEY".into(), key.clone()),
                 ("OTHER".into(), other.clone()),
                 ("STORE".into(), stored.display().to_string()),
+                ("REAL_CAP".into(), if real { "yes" } else { "no" }.into()),
                 ("HGL_AI_BUILD_DIR".into(), ws.build.clone()),
             ],
             ..Default::default()
@@ -1264,6 +1266,12 @@ esac
             "{name}: {:?}",
             done.summary
         );
+        if !real {
+            // The cap double records readable grants without enforcing them.
+            for dir in stored.ancestors().take_while(|dir| dir.starts_with(&host)) {
+                assert!(!dir.join("granted").exists(), "{name}: {}", dir.display());
+            }
+        }
         drop(exec);
         crate::lane::cleanup::task(&root).unwrap();
     };

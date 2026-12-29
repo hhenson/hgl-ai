@@ -4,11 +4,12 @@ use crate::{exec::Cancel, lock::FileLock};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{Error, ErrorKind, Result},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, SystemTime},
 };
 
@@ -25,8 +26,23 @@ pub(crate) struct Store {
 pub(crate) struct View {
     store: Store,
     dir: PathBuf,
-    // Hold shared leases through parsing and all retries.
-    entries: BTreeMap<String, FileLock>,
+    entries: BTreeSet<String>,
+    // One lease per first hex digit, shared across steps through all retries.
+    leases: Vec<Arc<FileLock>>,
+}
+
+// The store lock serializes acquisition with eviction, including across
+// processes. Keep at most 16 live shared descriptors per store in this one.
+fn shared(path: &Path) -> Result<Arc<FileLock>> {
+    static LIVE: Mutex<BTreeMap<PathBuf, Weak<FileLock>>> = Mutex::new(BTreeMap::new());
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(lock) = live.get(path).and_then(Weak::upgrade) {
+        return Ok(lock);
+    }
+    live.retain(|_, lock| lock.strong_count() > 0);
+    let lock = Arc::new(FileLock::shared(path)?);
+    live.insert(path.to_owned(), Arc::downgrade(&lock));
+    Ok(lock)
 }
 
 impl std::fmt::Debug for View {
@@ -81,23 +97,34 @@ impl Store {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => directory(&self.root)?,
             other => other?,
         }
-        let lock = self.root.join(".lock");
+        FileLock::lock(&self.lock_path(".lock")?)
+    }
+
+    fn lock_path(&self, name: &str) -> Result<PathBuf> {
+        let lock = self.root.join(name);
         match lock.symlink_metadata() {
             Ok(m) if m.is_file() && m.nlink() == 1 => (),
             Ok(_) => return Err(Error::other("invalid store lock")),
             Err(e) if e.kind() == ErrorKind::NotFound => (),
             Err(e) => return Err(e),
         }
-        FileLock::lock(&lock)
+        Ok(lock)
+    }
+
+    fn shard(&self, digit: char) -> Result<PathBuf> {
+        self.lock_path(&format!(".readers-{digit}"))
     }
 
     pub(crate) fn view(&self, dir: PathBuf, now: SystemTime) -> View {
         let mut view = View {
             store: self.clone(),
             dir,
-            entries: BTreeMap::new(),
+            entries: BTreeSet::new(),
+            leases: Vec::new(),
         };
         if let Err(e) = view.load(now) {
+            view.entries.clear();
+            view.leases.clear();
             tracing::warn!(%e, "could not read reusable test entries");
         }
         view
@@ -110,6 +137,7 @@ impl View {
     fn load(&mut self, now: SystemTime) -> Result<()> {
         let store = &self.store;
         let _guard = store.lock()?;
+        let mut shards = BTreeSet::new();
         for entry in fs::read_dir(&store.root)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -125,19 +153,13 @@ impl View {
             if !key(repo) || !key(id) || !entry.file_type()?.is_dir() {
                 continue;
             }
-            let lease = path.join("lease");
-            if !lease
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_file() && m.nlink() == 1)
-            {
-                continue;
-            }
+            let digit = char::from(id.as_bytes()[0]);
             let expired = now
                 .duration_since(entry.metadata()?.modified()?)
                 .unwrap_or_default()
                 >= store.age;
             if expired {
-                if let Some(_exclusive) = FileLock::try_lock_existing(&lease)? {
+                if let Some(_exclusive) = FileLock::try_lock(&store.shard(digit)?)? {
                     // Interrupted deletion must leave no visible partial entry.
                     let old = store.root.join(".making-expired");
                     cleanup::task(&old)?;
@@ -145,16 +167,20 @@ impl View {
                     cleanup::task(&old)?;
                 }
             } else if repo == store.repo {
-                self.entries
-                    .insert(id.to_owned(), FileLock::shared(&lease)?);
+                self.entries.insert(id.to_owned());
+                shards.insert(digit);
             }
+        }
+        // Sweep first so this view cannot pin expired siblings of its keys.
+        for digit in shards {
+            self.leases.push(shared(&store.shard(digit)?)?);
         }
         Ok(())
     }
 
     pub(crate) fn seed(&self, cancel: &Cancel) -> Result<()> {
         fs::create_dir(&self.dir)?;
-        for id in self.entries.keys() {
+        for id in &self.entries {
             let source = self
                 .store
                 .root
@@ -195,7 +221,7 @@ impl View {
             let Some(id) = name.to_str().filter(|s| key(s)) else {
                 continue;
             };
-            if self.entries.contains_key(id) || !entry.file_type()?.is_dir() {
+            if self.entries.contains(id) || !entry.file_type()?.is_dir() {
                 continue;
             }
             let _guard = self.store.lock()?;
@@ -212,7 +238,6 @@ impl View {
                 tracing::warn!(%e, "discarded incomplete test entry");
                 continue;
             }
-            fs::File::create_new(stage.path().join("lease"))?;
             if cancel.is_cancelled() {
                 break;
             }
@@ -237,18 +262,22 @@ fn copy_tree(from: &Path, to: &Path, cancel: &Cancel, depth: usize) -> Result<()
         if meta.is_dir() {
             copy_tree(&child.path(), &dest, cancel, depth + 1)?;
         } else if meta.is_file() && meta.nlink() == 1 && !cancel.is_cancelled() {
-            if fs::copy(child.path(), &dest)? != meta.len() {
-                return Err(Error::other("short entry copy"));
-            }
-            fs::set_permissions(
-                dest,
-                fs::Permissions::from_mode(0o600 | (meta.mode() & 0o100)),
-            )?;
+            copy_file(&child.path(), &dest, &meta)?;
         } else {
             return Err(Error::other("unsupported test entry"));
         }
     }
     Ok(())
+}
+
+fn copy_file(from: &Path, to: &Path, meta: &fs::Metadata) -> Result<()> {
+    // Scratch and the store may disagree on which names are distinct.
+    let mut input = fs::File::open(from)?;
+    let mut output = fs::File::create_new(to)?;
+    if std::io::copy(&mut input, &mut output)? != meta.len() {
+        return Err(Error::other("short entry copy"));
+    }
+    output.set_permissions(fs::Permissions::from_mode(0o600 | (meta.mode() & 0o100)))
 }
 
 #[cfg(test)]
@@ -268,6 +297,66 @@ mod tests {
         fs::create_dir(&stage).unwrap();
         fs::write(stage.join("lib"), value).unwrap();
         fs::rename(stage, view.dir.join("a".repeat(64))).unwrap();
+    }
+
+    #[test]
+    fn readers_share_bounded_leases_and_drop_partial_acquisitions() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path(), "artifact");
+        let now = SystemTime::UNIX_EPOCH;
+        let view = |name: &str| store.view(root.path().join(name), now);
+        let writer = view("writer");
+        let cancel = Cancel::default();
+        writer.seed(&cancel).unwrap();
+        for digit in "0123456789abcdef".chars() {
+            for n in 0..4 {
+                fs::create_dir(writer.dir.join(format!("{digit}{n:063x}"))).unwrap();
+            }
+        }
+        writer.finish(true, &cancel);
+        let first = view("first");
+        let second = view("second");
+        assert_eq!(first.entries.len(), 64);
+        assert_eq!(first.leases.len(), 16);
+        assert_eq!(second.leases.len(), 16);
+        for (a, b) in first.leases.iter().zip(&second.leases) {
+            assert!(Arc::ptr_eq(a, b));
+        }
+        drop((first, second));
+
+        // Acquisition is in digit order. Refuse the last lock after the
+        // others have been taken, then check the first is already free.
+        let last = store.shard('f').unwrap();
+        fs::remove_file(&last).unwrap();
+        symlink(root.path(), last).unwrap();
+        let failed = view("failed");
+        assert!(failed.entries.is_empty());
+        assert!(failed.leases.is_empty());
+        assert!(
+            FileLock::try_lock_existing(&store.shard('0').unwrap())
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_copy_never_overwrites_an_earlier_name() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        fs::write(&source, "one").unwrap();
+        let meta = source.metadata().unwrap();
+        let dest = root.path().join("Lib");
+        copy_file(&source, &dest, &meta).unwrap();
+        fs::write(&source, "two").unwrap();
+        // Exercise actual case folding where available and simulate the
+        // same destination on case-sensitive hosts.
+        let lower = root.path().join("lib");
+        let alias = if lower.exists() { &lower } else { &dest };
+        assert_eq!(
+            copy_file(&source, alias, &meta).unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read_to_string(dest).unwrap(), "one");
     }
 
     #[test]

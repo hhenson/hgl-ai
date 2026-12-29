@@ -573,6 +573,8 @@ including the toolchain and target. On a miss, populate a directory such as
 `.making-one` in the same directory and rename it to the key when complete.
 Use ordinary directories and regular files without links, at most 64
 directory levels including the key. Files keep owner execute permission.
+If two names coincide on the destination filesystem, Tester discards
+the whole copy of that key.
 Treat any miss as a cold start.
 
 Every opted-in packed run can read. Tester saves new keys from the final
@@ -587,9 +589,10 @@ The host keeps entries under `test-reuse` in the tester root, outside
 task and run cleanup. Set `reuse_seconds` in `[tester]` and restart to
 change the maximum age from seven days (604800 seconds). Zero disables
 reuse and saving. Each opted-in step sweeps abandoned staging directories
-and expired entries across repositories. An active step holds its entries
-through retries. Expired entries miss for new readers and can be removed
-on the next sweep after the last reader finishes.
+and expired entries across repositories. Expired entries miss for new
+readers. To keep at most 16 shared lock files open per store, readers
+hold keys by first hexadecimal digit through retries. Cleanup can remove
+an expired entry when no active reader holds that digit.
 
 ## Retrying failed programs in a packed step
 
