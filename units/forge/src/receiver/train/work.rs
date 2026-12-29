@@ -266,6 +266,9 @@ impl<S: Source> Proof<'_, S> {
             .ok()
             .context("invalid gate record")?;
         self.schema(schema, &doc)?;
+        if kind == Build {
+            self.schema("build-proof.v1", &doc)?;
+        }
         self.summary(pass, kind, &doc)?;
         ensure!(doc["id"] == *key, "different gate record");
         match kind {

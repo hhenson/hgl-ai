@@ -12,8 +12,8 @@ mod reviewed;
 #[cfg(test)]
 pub(super) mod tests;
 
-const BUILD: &str = "file.builder.recipe.v1";
-const TESTS: &str = "file.tester.tests.v1";
+const BUILD: &str = "file.builder.recipe.v2";
+const TESTS: &str = "file.tester.tests.v2";
 const REPOSITORY: &str = "repository";
 
 #[derive(Deserialize)]
@@ -65,7 +65,7 @@ impl Step {
     }
 
     fn skip(&self, trigger: &str) -> Option<&'static str> {
-        if self.selected(trigger) {
+        if self.selected(trigger) || (trigger == "pull-request" && self.selected("train")) {
             return None;
         }
         let on = self.on.as_ref()?;
@@ -431,6 +431,7 @@ fn compare(expected: &Rows<'_>, rows: &Value, plan: bool) -> Result<()> {
         };
         ensure!(
             seen.insert(name)
+                && row.get("left_for").is_none()
                 && row.get("selection").map(Value::as_str) == selection.map(Some)
                 && row.get("trigger_skip").map(Value::as_str) == skip.map(Some)
                 && (plan || row["status"] == if skip.is_some() { "skipped" } else { "pass" })
