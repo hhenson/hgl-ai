@@ -416,15 +416,25 @@ impl Worker {
                 let shells = lane.reclaim_shells(main.as_deref());
                 // A command of no kept checkout must end too.
                 if all {
-                    let ended = lane.exec.settle(None);
+                    let ended = lane.exec.sweep_commands();
                     lane.look_new();
-                    ended.map_err(|e| anyhow::anyhow!("a command may still run: {e:?}"))?;
+                    return shells.and(
+                        ended.map_err(|e| anyhow::anyhow!("a command may still run: {e:?}")),
+                    );
                 }
                 shells
             })
             .await?
         });
-        if let Err(error) = rest.await {
+        let warning = rest.await.err().map(|error| error.to_string());
+        if all {
+            let mut previous = self.cleanup_warning.lock().unwrap();
+            if *previous == warning {
+                return;
+            }
+            previous.clone_from(&warning);
+        }
+        if let Some(error) = warning {
             tracing::warn!(%error, "cannot free all that ended");
         }
     }

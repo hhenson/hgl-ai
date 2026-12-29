@@ -610,6 +610,7 @@ pub struct Worker {
     /// [`Worker::on_checkout`].
     checkouts: Arc<tokio::sync::RwLock<()>>,
     kept: Arc<owner::Kept>,
+    cleanup_warning: Arc<Mutex<Option<String>>>,
     /// The builds that this process runs, for the others of this host.
     live: Arc<crate::live::Live>,
     beside: Arc<beside::Known>,
@@ -681,6 +682,7 @@ impl Worker {
             cleanup: Default::default(),
             checkouts: Default::default(),
             kept: Default::default(),
+            cleanup_warning: Default::default(),
             admits: Default::default(),
             signs: Default::default(),
             sharing: Default::default(),

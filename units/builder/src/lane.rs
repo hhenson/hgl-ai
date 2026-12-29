@@ -583,17 +583,22 @@ impl Lane {
                 })
             });
         }
+        let mut result = Ok(());
         for user in users {
-            let path = self.shell_marker(&user)?;
-            // Another sweep can have removed the file, and its user made it again.
-            if let Some(held) = crate::lock::FileLock::try_lock_existing(&path)?
-                && held.is_at(&path)
-                && self.free_owned(&user)?
-            {
-                fs::remove_file(path)?;
-            }
+            let reclaim = || -> Result<()> {
+                let path = self.shell_marker(&user)?;
+                // Another sweep can have removed the file, and its user made it again.
+                if let Some(held) = crate::lock::FileLock::try_lock_existing(&path)?
+                    && held.is_at(&path)
+                    && self.free_owned(&user)?
+                {
+                    fs::remove_file(path)?;
+                }
+                Ok(())
+            };
+            result = result.and(reclaim());
         }
-        Ok(())
+        result
     }
     pub fn platform(&self) -> String {
         format!(

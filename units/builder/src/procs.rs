@@ -22,6 +22,8 @@ pub struct Proc {
     pub pid: u32,
     pub ppid: u32,
     pub pgid: u32,
+    #[cfg(target_os = "linux")]
+    pub sid: u32,
     /// Exited and not yet reaped.
     pub zombie: bool,
     /// Resident bytes; 0 where they cannot be read (a zombie, another user's process).
@@ -229,6 +231,7 @@ mod imp {
             pid,
             ppid: f.get(1)?.parse().ok()?,
             pgid: f.get(2)?.parse().ok()?,
+            sid: f.get(3)?.parse().ok()?,
             zombie: *state == "Z" || *state == "X",
             rss: f.get(21)?.parse::<u64>().ok()? * page,
         })

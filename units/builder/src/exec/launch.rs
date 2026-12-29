@@ -652,13 +652,23 @@ impl Recorder {
         let mut found = r.kept().clone();
         found.retain(|dead| pick(dead));
         let mut unproven = None;
+        let mut failed = None;
         for dead in &found {
             if r.cgroups.is_some() && !dead.past() {
                 container::kill_carriers(dead.nonce());
             }
-            if !r.settled(dead)? {
-                unproven.get_or_insert(dead);
+            match r.settled(dead) {
+                Ok(true) => {}
+                Ok(false) => {
+                    unproven.get_or_insert(dead);
+                }
+                Err(error) => {
+                    failed.get_or_insert(error);
+                }
             }
+        }
+        if let Some(error) = failed {
+            return Err(error);
         }
         match unproven {
             None => Ok(()),
@@ -689,20 +699,29 @@ impl Recorder {
         if !self.kept().iter().any(|k| k.nonce() == dead.nonce()) {
             return Ok(true);
         }
-        let finished = || {
-            dead.finished(self.cgroups.as_deref())
-                .unwrap_or_else(|error| {
-                    tracing::warn!(%error, "cannot see whether a former command has ended");
-                    false
-                })
+        let finished = || -> io::Result<bool> {
+            let cgroups = self.cgroups.as_deref();
+            if dead.finished(cgroups)? {
+                return Ok(true);
+            }
+            #[cfg(target_os = "linux")]
+            return dead.abandoned_tree_list(cgroups);
+            #[cfg(not(target_os = "linux"))]
+            Ok(false)
         };
-        let carried =
-            || self.cgroups.is_some() && !container::nonce_carriers(dead.nonce()).is_empty();
-        let gone = dead.past() || finished() && !carried();
+        let past = dead.past();
+        let proof = if past { Ok(true) } else { finished() };
+        let gone = past
+            || matches!(proof, Ok(true))
+                && (self.cgroups.is_none() || container::nonce_carriers(dead.nonce()).is_empty());
         if gone {
             self.remove(dead)?;
-        } else {
-            tracing::warn!(record = %dead.path().display(), "a command whose cap is gone may still run");
+        } else if !dead.warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                record = %dead.path().display(),
+                error = ?proof.err(),
+                "a command whose cap is gone may still run"
+            );
         }
         Ok(gone)
     }
@@ -2736,6 +2755,74 @@ mod tests {
         std::fs::remove_dir(&records[1]).unwrap();
         launcher.settle(Some(&place("b"))).unwrap();
         assert!(launcher.settle(Some(&place("a"))).is_err());
+    }
+
+    #[cfg(all(feature = "integration", target_os = "linux"))]
+    #[test]
+    fn a_restarted_builder_settles_only_the_abandoned_read_only_tree_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = || {
+            let mut child = in_own_session(&mut Command::new("/bin/sh"))
+                .args(["-c", "echo up; read -r line || :"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            says_up(&mut child, &dir.path().join("stderr"));
+            child
+        };
+        let mut owner = start();
+        let mut listing = start();
+        let sid = listing.id();
+        let token = leader_token(sid).unwrap();
+        let current_sid = crate::procs::get(std::process::id()).unwrap().sid;
+        let [first, _] = launchers(dir.path());
+        let records = first.records().unwrap();
+        let mut nonces = Vec::new();
+        let mut held = Vec::new();
+        let writer = dir.path().join("writer");
+        for (sid, leader, roots) in [
+            (sid, token, vec![]),
+            (current_sid, 0, vec![]),
+            (sid, token, vec![writer.display().to_string()]),
+        ] {
+            let nonce = new_nonce().unwrap();
+            held.push(
+                records
+                    .create(Record {
+                        nonce: nonce.clone(),
+                        what: "tree list".into(),
+                        owner: owner.id(),
+                        container: Container::Session {
+                            sid: Some(sid),
+                            leader: Some(leader),
+                        },
+                        roots,
+                        boot: Some(crate::procs::boot_id().unwrap()),
+                        slice: Some(SLICE.into()),
+                    })
+                    .unwrap(),
+            );
+            nonces.push(nonce);
+        }
+        drop(owner.stdin.take());
+        assert!(owner.wait().unwrap().success());
+        drop(held);
+        drop(first);
+        drop(listing.stdin.take());
+        assert!(listing.wait().unwrap().success());
+
+        let [next, _] = launchers(dir.path());
+        assert_eq!(next.take_over().unwrap().dead, 3);
+        assert!(next.keeps(&nonces[0]).unwrap(), "slice still exists");
+        std::fs::remove_dir_all(dir.path().join("cgroup/user.slice")).unwrap();
+        assert!(next.settle(None).is_err());
+        assert!(!next.keeps(&nonces[0]).unwrap());
+        assert!(next.keeps(&nonces[1]).unwrap(), "live session");
+        assert!(next.keeps(&nonces[2]).unwrap(), "writable root");
+        assert!(next.settle(Some(writer.to_str().unwrap())).is_err());
+        next.settle(Some(dir.path().join("other").to_str().unwrap()))
+            .unwrap();
     }
 
     #[cfg(all(feature = "integration", target_os = "linux"))]
