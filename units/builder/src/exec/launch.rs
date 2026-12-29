@@ -652,13 +652,23 @@ impl Recorder {
         let mut found = r.kept().clone();
         found.retain(|dead| pick(dead));
         let mut unproven = None;
+        let mut failed = None;
         for dead in &found {
             if r.cgroups.is_some() && !dead.past() {
                 container::kill_carriers(dead.nonce());
             }
-            if !r.settled(dead)? {
-                unproven.get_or_insert(dead);
+            match r.settled(dead) {
+                Ok(true) => {}
+                Ok(false) => {
+                    unproven.get_or_insert(dead);
+                }
+                Err(error) => {
+                    failed.get_or_insert(error);
+                }
             }
+        }
+        if let Some(error) = failed {
+            return Err(error);
         }
         match unproven {
             None => Ok(()),
@@ -689,20 +699,28 @@ impl Recorder {
         if !self.kept().iter().any(|k| k.nonce() == dead.nonce()) {
             return Ok(true);
         }
-        let finished = || {
+        let past = dead.past();
+        let proof = if past {
+            Ok(true)
+        } else {
             dead.finished(self.cgroups.as_deref())
-                .unwrap_or_else(|error| {
-                    tracing::warn!(%error, "cannot see whether a former command has ended");
-                    false
-                })
         };
-        let carried =
-            || self.cgroups.is_some() && !container::nonce_carriers(dead.nonce()).is_empty();
-        let gone = dead.past() || finished() && !carried();
+        let gone = past
+            || matches!(proof, Ok(true))
+                && (self.cgroups.is_none() || container::nonce_carriers(dead.nonce()).is_empty());
         if gone {
             self.remove(dead)?;
         } else {
-            tracing::warn!(record = %dead.path().display(), "a command whose cap is gone may still run");
+            let mut previous = dead.last_warning.lock().unwrap_or_else(|e| e.into_inner());
+            let outcome = proof.map(|_| ()).map_err(|error| error.to_string());
+            if previous.as_ref() != Some(&outcome) {
+                tracing::warn!(
+                    record = %dead.path().display(),
+                    error = ?outcome.as_ref().err(),
+                    "a command whose cap is gone may still run"
+                );
+                *previous = Some(outcome);
+            }
         }
         Ok(gone)
     }

@@ -412,20 +412,42 @@ impl Worker {
                 .releasing("shells")
                 .await
                 .context("shell cleanup busy")?;
-            self.blocking(writing, move || -> Result<()> {
-                let shells = lane.reclaim_shells(main.as_deref());
-                // A command of no kept checkout must end too.
-                if all {
-                    let ended = lane.exec.settle(None);
-                    lane.look_new();
-                    ended.map_err(|e| anyhow::anyhow!("a command may still run: {e:?}"))?;
-                }
-                shells
-            })
-            .await?
+            Ok(self
+                .blocking(writing, move || {
+                    let shells = lane.reclaim_shells(main.as_deref());
+                    let commands = if all {
+                        let ended = lane.exec.sweep_commands();
+                        lane.look_new();
+                        ended.err().map(|error| format!("{error:?}"))
+                    } else {
+                        None
+                    };
+                    [None, shells.err().map(|error| error.to_string()), commands]
+                })
+                .await?)
         });
-        if let Err(error) = rest.await {
-            tracing::warn!(%error, "cannot free all that ended");
+        let observed = match rest.await {
+            Ok(warnings) => warnings.map(Some),
+            // A failed attempt did not tell us whether the shell or command errors cleared.
+            Err(error) => [Some(Some(error.to_string())), None, None],
+        };
+        let mut previous = self.cleanup_warnings.lock().unwrap();
+        for (index, (activity, error)) in ["cleanup", "shells", "commands"]
+            .into_iter()
+            .zip(observed)
+            .enumerate()
+        {
+            let Some(error) = error else {
+                continue;
+            };
+            if !all || previous[index] != error {
+                if let Some(error) = &error {
+                    tracing::warn!(activity, %error, "cannot free all that ended");
+                }
+                if all {
+                    previous[index] = error;
+                }
+            }
         }
     }
 
