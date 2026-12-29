@@ -70,6 +70,15 @@ fn key(id: &str) -> String {
 fn judged(r: &Value) -> bool {
     matches!(r["status"].as_str(), Some("pass" | "fail"))
 }
+fn reusable_result(r: &Value) -> bool {
+    // A failed step can mask a stopped sibling in the overall status.
+    judged(r)
+        && !r["steps"].as_array().is_some_and(|steps| {
+            steps
+                .iter()
+                .any(|step| step["limit"] == "time" || step["status"] == "stopped")
+        })
+}
 fn unstamped(r: &Value) -> Result<bool> {
     Ok(r["status"] == "pass"
         && crate::lane::stamped(field(r, "repo")?, field(r, "purpose")?)
@@ -2070,7 +2079,7 @@ async fn admit_while(
                 }
                 continue;
             }
-            if judged(&d.value)
+            if reusable_result(&d.value)
                 && d.value["fingerprint"] == name
                 && d.value["replaced"].is_null()
                 && r["replaces"].is_null()
