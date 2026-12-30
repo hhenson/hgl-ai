@@ -11,11 +11,12 @@ use hgl_ai_kit::{
 };
 use serde_json::Value;
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::BTreeMap,
     num::NonZeroUsize,
 };
 
+mod kept;
 mod repository;
 pub(super) mod scoped;
 
@@ -97,6 +98,7 @@ struct Proof<'a, S> {
     task: Cell<Option<u64>>,
     triggers: RefCell<BTreeMap<String, String>>,
     revisions: RefCell<BTreeMap<String, u64>>,
+    stack: OnceCell<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -184,6 +186,7 @@ impl<'a, S: Source> Proof<'a, S> {
             schemas: RefCell::new(schemas),
             triggers: RefCell::default(),
             revisions: RefCell::default(),
+            stack: OnceCell::new(),
         }
     }
 
@@ -248,8 +251,9 @@ impl<'a, S: Source> Proof<'a, S> {
         );
         match kind {
             Build => ensure!(
-                row["test"]["release"] == true
-                    && absent(&row["test"], &["steps", "times"])
+                (kept::compile(row)
+                    || (row["test"]["release"] == true
+                        && absent(&row["test"], &["steps", "times"])))
                     && row["packed"].as_array().is_none_or(Vec::is_empty),
                 "wrong gate build"
             ),
@@ -289,10 +293,17 @@ impl<'a, S: Source> Proof<'a, S> {
         let schema = match (kind, env.v) {
             (Build, 1) => "evt.builder.built.v1",
             (Build, 2) => "evt.builder.built.v2",
+            (Build, 3) => "evt.builder.built.v3",
             (Run, 1) => "evt.tester.verdict.v1",
             _ => anyhow::bail!("unknown gate event version"),
         };
         self.schema(schema, &m.body)?;
+        if kind == Build && kept::compile(&m.body) {
+            ensure!(
+                env.v == 3 && m.body["proof"] == "compiled",
+                "wrong kept build event"
+            );
+        }
         self.summary(pass, kind, &m.body)?;
         Ok(m)
     }
@@ -317,7 +328,21 @@ impl<'a, S: Source> Proof<'a, S> {
         let doc: Value = serde_json::from_slice(&data)
             .ok()
             .context("invalid gate record")?;
-        self.schema(schema, &doc)?;
+        if kind == Build && kept::compile(&doc) {
+            self.schema("doc.builder.build.v4", &doc)?;
+            kept::request(&doc)?;
+        } else {
+            self.schema(schema, &doc)?;
+            if kind == Build {
+                ensure!(
+                    absent(&doc, &["gate", "proof"])
+                        && doc["asked"]["request"]["body"]
+                            .get("compile_only")
+                            .is_none(),
+                    "unexpected compile proof"
+                );
+            }
+        }
         if kind == Build {
             self.schema("build-proof.v1", &doc)?;
         }
@@ -352,7 +377,7 @@ impl<'a, S: Source> Proof<'a, S> {
                     stamped.check().is_ok()
                         && env["sender"] == "lander"
                         && env["kind"] == "req.builder.run"
-                        && env["v"] == 2
+                        && env["v"] == (if kept::compile(doc) { 3 } else { 2 })
                         && absent(env, &["seat", "seat_parts"])
                         && about.get("ask").is_none()
                         && (producer || about["pr"] == self.target.pr)
@@ -444,10 +469,10 @@ impl<'a, S: Source> Proof<'a, S> {
                             "full",
                             "packed",
                             "compared",
-                            "test_plan",
                             "tests"
                         ]
                     )
+                    && same_reuse_plan(kind, pass, &row, &original)
                     && steps(&row).eq(steps(&original)),
                 "different work under reuse"
             );
@@ -472,6 +497,21 @@ impl<'a, S: Source> Proof<'a, S> {
     }
 
     fn agree(&self, built: &Message, tested: &Message, build: &Value, run: &Value) -> Result<()> {
+        if kept::compile(build) || kept::compile(&built.body) {
+            ensure!(
+                built.env.v == 3
+                    && same(&built.body, build, &["compile_only", "proof"])
+                    && build["gate"]["event"] == built.env.id,
+                "different kept build event"
+            );
+            let stack = build["compile_only"]["keep"]["stack"]
+                .as_str()
+                .context("missing stack generation")?;
+            ensure!(
+                self.stack.get_or_init(|| stack.to_owned()) == stack,
+                "different stack generations in one gate"
+            );
+        }
         let request = &build["asked"]["request"]["env"];
         for (event, record) in [(built, build), (tested, run)] {
             let about = event.env.about.as_ref().context("missing gate address")?;
@@ -546,7 +586,19 @@ impl Work {
     }
 }
 
+fn same_reuse_plan(kind: Kind, pass: &Pass, row: &Value, producer: &Value) -> bool {
+    if kind == Build && pass.unit == "repository" {
+        // A compile without its own gate proves only the build steps.
+        return (kept::compile(producer) && producer.get("gate").is_none())
+            || repository::test_plan(row) == repository::test_plan(producer);
+    }
+    row["test_plan"] == producer["test_plan"]
+}
+
 fn tested_build(run: &Value, build: &Value) -> Result<()> {
+    if kept::compile(build) {
+        return kept::admission(build, run);
+    }
     ensure!(
         run["build"] == build["id"]
             && run["builder"] == build["host"]
