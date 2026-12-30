@@ -962,6 +962,12 @@ async fn unread() -> (Player, UnitToml, Ctx, Message) {
         assert!(answering.findings().is_empty());
     }
     written(&p).await;
+    // The example holds claude-b, and codex-b alone gives the last review. Without
+    // the hold claude-b has room.
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["dispatch_hold"]["holds"] = json!([]);
+    })
+    .await;
     let note = sent(&p, "note.assign").pop().unwrap();
     (p, unit, ctx, note)
 }
