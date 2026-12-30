@@ -15,7 +15,7 @@ use super::*;
 use accounts::Adaptor;
 use std::{
     fs::{File, TryLockError},
-    io::{ErrorKind, Read as _, Write as _},
+    io::{ErrorKind, Read as _},
     path::Path,
 };
 
@@ -377,15 +377,10 @@ async fn free(
     let mut owner = None;
     for user in &claim.users {
         let request = json!({"key":key,"user":user});
-        let mut file = tempfile::NamedTempFile::new()?;
-        file.write_all(request.to_string().as_bytes())?;
-        let path = file.path().to_str().context("no path for the request")?;
-        let said = tree.ask(&["free", "--request", path, "--json"]).await;
-        let said = said.map_err(|fault| anyhow::anyhow!("tree free {}", fault.why))?;
-        let record = json!({"args":["--request","free.json","--json"],"request":request,
-            "exit":said.exit,"result":said.result});
-        bus.check("cmd.tree.free.v1", &record)
-            .context("tree free gave an invalid answer")?;
+        let said = ways::tree_request(bus, tree, "free", &request, |fault| {
+            anyhow::anyhow!("tree free {}", fault.why)
+        })
+        .await?;
         if said.exit != 0 {
             // Its words can name a path or be masked: only the code and structured
             // `holder` are read.

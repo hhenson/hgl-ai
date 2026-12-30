@@ -10,6 +10,18 @@ by repository. Individual gates have no row.
 A forge without the receiver of #2962 gets no gate and no push. What can stall, and the way past it, is
 [below](#ways-out). See the limits too before live use.
 
+## Recovering flow landings
+
+Deploy v5 readers on every holder before enabling a writer. This version
+still sends v1, v2 and v4. Keep readers installed during rollback while
+any saved attempt or reachable mark can name v5.
+
+Recovery checks the repository, tasks, shared rules revision and complete
+merge chain. Replay uses the accepted needs and exceptions, even after a
+waiver expires. A member that omitted testing and supported another
+member's test waiver reports both exceptions. The original event IDs
+remain tied to the repository, pull request and merge.
+
 ## Plan for changes during a push (#6843)
 
 Use the union of member dependencies from the earliest place per subject

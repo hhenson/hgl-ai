@@ -1,0 +1,9 @@
+{
+  "id": "gate-wrong_scope",
+  "state": "refused",
+  "reason": "The unit differs from the compiled unit.",
+  "value": {
+    "build": "20261218-164114-a70105",
+    "kind": "wrong_scope"
+  }
+}

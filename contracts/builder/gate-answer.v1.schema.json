@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "Level: the task's. The reply.v1 body for req.builder.gate. A part, each example is the body alone. id echoes the request envelope id. A refusal before admission checks carries a reason alone. The builder's admission decision names value.build, with value.kind on refusal or value.id for the accepted run. No reply gives a verdict.",
+  "$ref": "../common/reply.v1.schema.json",
+  "properties": {
+    "value": {
+      "type": "object",
+      "properties": {
+        "build": {
+          "$ref": "summary.v1.schema.json#/properties/id"
+        },
+        "id": {
+          "$ref": "summary.v1.schema.json#/properties/id"
+        },
+        "kind": {
+          "enum": [
+            "wrong_host",
+            "not_compiled",
+            "wrong_scope",
+            "wrong_tree",
+            "wrong_base",
+            "stale_stack",
+            "wrong_platform",
+            "pack_expired",
+            "pack_missing",
+            "wrong_plan"
+          ]
+        }
+      },
+      "required": [
+        "build"
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "required": ["value"],
+      "properties": {
+        "state": {
+          "const": "accepted"
+        },
+        "value": {
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "kind": {
+              "enum": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "required": ["value"],
+      "properties": {
+        "state": {
+          "const": "refused"
+        },
+        "value": {
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "id": {
+              "enum": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "properties": {
+        "state": {"const": "refused"},
+        "value": {"enum": []}
+      }
+    }
+  ]
+}

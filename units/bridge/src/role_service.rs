@@ -133,7 +133,7 @@ impl std::fmt::Display for NotStarted {
 impl std::error::Error for NotStarted {}
 
 pub(super) async fn turn(
-    program: PathBuf,
+    program: Command,
     job: Job,
     handler: Handler,
     rx: mpsc::Receiver<Value>,
@@ -348,7 +348,7 @@ async fn write_control(
 }
 
 async fn run_command(
-    program: PathBuf,
+    mut program: Command,
     job: &Job,
     endpoint: &Endpoint,
     handler: &Handler,
@@ -364,7 +364,7 @@ async fn run_command(
     let file = tempfile::NamedTempFile::new().map_err(|e| NotStarted::new("request file", e))?;
     serde_json::to_writer(file.as_file(), &job.request)
         .map_err(|e| NotStarted::new("write request", e.into()))?;
-    let mut child = Command::new(program)
+    let mut child = program
         .args(["turn", "--request"])
         .arg(file.path())
         .args(flags)

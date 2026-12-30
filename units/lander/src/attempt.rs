@@ -1,5 +1,5 @@
 //! What the lander and the forge's receiver say to each other (#2962):
-//! `landing-attempt.v1`, `landing-attempt.v2`, `landing-attempt.v4`,
+//! `landing-attempt.v1`, `landing-attempt.v2`, `landing-attempt.v4`, `landing-attempt.v5`,
 //! `receiver-question.v1`, `receiver-answer.v1`, `receiver-refusal.v1` and
 //! `receiver-refusal.v2`. A field that is not known here is ignored.
 use crate::schema;
@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+mod flow;
 mod train;
 pub(crate) use train::{Batch, Bounds, GatePass, Mark, Member, Train};
 

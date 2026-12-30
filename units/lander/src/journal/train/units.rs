@@ -141,9 +141,9 @@ impl TrainGate {
 
     pub(super) fn matches_targets(&self, train: &attempt::Train) -> bool {
         let Some(gate) = &train.land.gate else {
-            return train.v == 2 && !self.unit_train();
+            return matches!(train.v, 2 | 5) && train.needs_gate() && !self.unit_train();
         };
-        train.v == 4
+        matches!(train.v, 4 | 5)
             && self.unit_train()
             && self.targets().is_ok_and(|targets| {
                 targets
@@ -211,6 +211,13 @@ impl TrainWork {
 impl SavedTrain {
     pub(super) fn validate_units(&self, record: &Record) -> Result<()> {
         let train = &self.attempt;
+        if !train.needs_gate() {
+            ensure!(
+                record.proofs.is_empty() && train.land.gate.is_none(),
+                "unexpected saved gate proof"
+            );
+            return Ok(());
+        }
         let stack;
         let gate = if self.stack {
             let same = |m: &Reviewed| m.unit.as_ref() == Some(&record.unit);
@@ -227,13 +234,13 @@ impl SavedTrain {
             &stack
         } else if let Some(gate) = &train.land.gate {
             ensure!(
-                train.v == 4 && self.remaining,
+                matches!(train.v, 4 | 5) && self.remaining,
                 "invalid unit train version or suffix"
             );
             gate
         } else {
             ensure!(
-                train.v == 2
+                matches!(train.v, 2 | 5)
                     && self.prefix.iter().all(|m| m.unit.is_none())
                     && record.unit.unit == plan::REPOSITORY
                     && record.proofs.len() == record.unit.platforms.len(),
@@ -320,7 +327,7 @@ impl Record {
     /// union. Check the deployed units against the verified chain as well.
     pub(super) async fn verify_units(&self, remote: &Remotes, saved: &SavedTrain) -> Result<()> {
         let train = &saved.attempt;
-        if train.v == 4 || saved.stack {
+        if train.land.gate.is_some() || saved.stack || !train.needs_gate() {
             for ((base, m), unit) in train.steps().zip(self.member_units()) {
                 let files =
                     crate::evidence::carry::files(&remote.ws, base, &m.merge, false).await?;
@@ -331,6 +338,15 @@ impl Record {
                         "wrong stack unit for #{}",
                         m.pr
                     );
+                    continue;
+                }
+                if !train.needs_gate() {
+                    let names = landed::deployable(&remote.ws, &m.merge, &files).await?;
+                    landed::check_deployment(
+                        m.pr,
+                        &names,
+                        unit.filter(|u| plan::is_unit(&u.unit)),
+                    )?;
                     continue;
                 }
                 let actual = landed::changed(train, &files)?.context("missing gate")?;

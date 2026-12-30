@@ -626,8 +626,31 @@ pub(super) fn played(tree: PlayedTree) -> Arc<dyn Adaptor> {
 pub(super) fn tree(opts: &Options) -> Arc<dyn Adaptor> {
     match &opts.played_tree {
         Some(tree) => played(tree.clone()),
-        None => Arc::new(Program::new("hgl-ai".into(), vec!["tree".into()])),
+        None => Arc::new(Program::tree(opts)),
     }
+}
+
+/// Send a Tree request and validate the command's envelope. Each caller
+/// decides which diagnostics it can expose and checks the returned identity.
+pub(super) async fn tree_request(
+    bus: &Bus,
+    tree: &dyn Adaptor,
+    command: &str,
+    request: &Value,
+    failure: impl FnOnce(Fault) -> anyhow::Error,
+) -> Result<Said> {
+    let file = tempfile::NamedTempFile::new()?;
+    serde_json::to_writer(file.as_file(), request)?;
+    let path = file.path().to_str().context("no path for the request")?;
+    let said = tree
+        .ask(&[command, "--request", path, "--json"])
+        .await
+        .map_err(failure)?;
+    let record = json!({"args":["--request","request.json","--json"],"request":request,
+        "exit":said.exit,"result":said.result});
+    bus.check(&format!("cmd.tree.{command}.v1"), &record)
+        .with_context(|| format!("tree {command} gave an invalid answer"))?;
+    Ok(said)
 }
 
 pub(super) struct Ways {

@@ -104,6 +104,109 @@ macro_rules! example {
 }
 
 #[test]
+fn flow_marks_keep_the_exact_decision_including_supporting_waivers() -> Result<()> {
+    for good in [
+        example!("lander/landing-attempt.v5.examples/ok/flow-with-waiver"),
+        example!("lander/landing-attempt.v5.examples/ok/units-gate"),
+        example!("lander/landing-attempt.v5.examples/ok/train-tested-waiver"),
+    ] {
+        let Mark::Train(train) = Mark::read(&format!("lander mark\n\n{good}\n"))? else {
+            panic!("expected a flow train");
+        };
+        assert_eq!(serde_json::to_value(&train)?, good);
+        for member in &train.land.members {
+            let audit = member.audit()?.unwrap();
+            let event = serde_json::json!({"mark":"rules","units":[],"judged":audit,
+                "merge":{"previous_main":train.land.base,"merge_commit":member.merge,
+                    "resulting_main":train.land.tip}});
+            assert!(schema::accepts("evt.lander.landed.v1", &event));
+            if train.nonce == "flow-waived-train" {
+                let tests: Vec<_> = audit["exceptions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|x| x["proof"] == "tested")
+                    .collect();
+                assert_eq!(tests.len(), if member.pr == 14 { 2 } else { 1 });
+                if member.pr == 14 {
+                    assert_eq!(tests[0]["kind"], "omitted");
+                }
+                let waived = tests.last().unwrap();
+                assert_eq!(waived["kind"], "waived");
+                assert_eq!(waived["by"], "operator");
+                assert!(waived["until"].is_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn earlier_marks_ignore_flow_extensions_and_keep_the_original_gate() -> Result<()> {
+    for old in [
+        example!("lander/landing-attempt.v2.examples/ok/train"),
+        example!("lander/landing-attempt.v4.examples/ok/one-member"),
+    ] {
+        let mut extended = old.clone();
+        extended["land"]["rules_rev"] = "unrelated".into();
+        extended["land"]["repo"] = "other".into();
+        extended["land"]["hold_labels"] = serde_json::json!([]);
+        extended["land"]["members"][0]["issue"] = 123.into();
+        extended["land"]["members"][0]["judged"] = serde_json::json!({"needs":[]});
+        let train = Train::read(extended)?;
+        assert!(train.needs_gate());
+        assert_eq!(serde_json::to_value(train)?, old);
+    }
+    Ok(())
+}
+
+#[test]
+fn flow_risk_uses_the_key_token_but_waivers_name_the_repository() -> Result<()> {
+    let mut mark = example!("lander/landing-attempt.v5.examples/ok/flow-with-waiver");
+    let land = &mut mark["land"];
+    land["repo"] = "demo.one_two".into();
+    land["members"][0]["judged"]["needs"][1]["waiver"]["value"]["repo"] = "demo.one_two".into();
+    land["evidence"]["hub"][3]["subject"] = "$KV.doc_forge.risk.demo_2eone_5ftwo.12".into();
+    let train = Train::read(mark.clone())?;
+    train.check_repo("demo.one_two")?;
+    mark["land"]["evidence"]["hub"][3]["subject"] = "$KV.doc_forge.risk.demo.one_two.12".into();
+    assert!(Train::read(mark).is_err());
+    Ok(())
+}
+
+#[test]
+fn flow_recovery_rejects_mixed_revisions_tasks_and_missing_support() {
+    assert!(
+        Train::read(example!(
+            "lander/landing-attempt.v5.examples/reader-bad/row-revision-mismatch"
+        ))
+        .is_err()
+    );
+    let mut holds = example!("lander/landing-attempt.v5.examples/ok/units-gate");
+    holds["land"]["hold_labels"] = serde_json::json!([]);
+    assert!(Train::read(holds).is_err());
+    let mut omitted = example!("lander/landing-attempt.v5.examples/ok/flow-with-waiver");
+    omitted["land"]["hold_labels"] = serde_json::json!([]);
+    assert!(Train::read(omitted).is_ok_and(|train| !train.needs_gate()));
+    let good = example!("lander/landing-attempt.v5.examples/ok/train-tested-waiver");
+    for path in [
+        "/land/rules_rev",
+        "/land/members/0/issue",
+        "/land/members/1/judged/omitted/0/set/rev",
+    ] {
+        let mut bad = good.clone();
+        *bad.pointer_mut(path).unwrap() = 99.into();
+        assert!(Train::read(bad).is_err(), "{path}");
+    }
+    let mut bad = good;
+    bad["land"]["members"][1]["judged"]
+        .as_object_mut()
+        .unwrap()
+        .remove("tested_waiver");
+    assert!(Train::read(bad).is_err());
+}
+
+#[test]
 fn a_train_never_reads_as_a_single_or_a_fence() -> Result<()> {
     let good = example!("lander/landing-attempt.v2.examples/ok/train");
     let message = |v: &Value| format!("lander mark\n\n{v}\n");

@@ -1182,7 +1182,8 @@ async fn partial_or_misplaced_work_does_not_prove_a_pair() -> Result<()> {
             p.verdict["body"]["test_plan"] = Value::Null
         }),
         ("no full release run", |p| p.run["compared"] = Value::Null),
-        ("no full release run", |p| p.run["test_plan"] = Value::Null),
+        // doc.tester.run.v2 requires an array when test_plan is present.
+        ("invalid run document", |p| p.run["test_plan"] = Value::Null),
         ("no gate of this train's tip", |p| {
             p.built["body"]["checkout_sha"] = json!("c".repeat(40))
         }),
@@ -1299,7 +1300,7 @@ async fn reused_work_counts_only_from_a_gate_of_the_same_tip() -> Result<()> {
         ("no full release run", |p| {
             p.more[1].1["compared"] = Value::Null
         }),
-        ("no full release run", |p| {
+        ("invalid run document", |p| {
             p.more[1].1["test_plan"] = Value::Null
         }),
         ("not built as its request asked", |p| {

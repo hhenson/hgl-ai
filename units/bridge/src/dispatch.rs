@@ -1111,7 +1111,7 @@ impl SeatRt {
             self.desk.started(&cfg.binding);
         }
         let name = self.cfg.name.clone();
-        let program = opts.roles.clone();
+        let program = accounts::Program::roles(opts);
         if let Some(link) = &bus.link {
             link.runs(true);
         }
