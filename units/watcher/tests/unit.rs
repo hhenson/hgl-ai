@@ -1066,14 +1066,15 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
             "folded": { "place": 3, "id": "e3" }
         }),
     ];
-    let ready = check_ready_stalled(&prs, &limits, now);
-    assert_eq!(ready.len(), 2);
+    let ready = check_ready_stalled(&prs, &[], &rules, &limits, now, &mut FirstSeen::new());
+    assert_eq!(ready.len(), 3);
     assert!(
         ready
             .iter()
             .all(|s| schema::accepts("evt.watcher.stall.v2", &s.body))
     );
     assert!(ready.iter().any(|s| s.body["on"] == "landing"));
+    assert!(ready.iter().any(|s| s.summary.contains("the landing gate")));
     assert!(ready.iter().any(|s| s.body.get("on").is_none()));
 
     // 2. not_run_wait: build, run (v2 seat + v3 parts), and gate (ignores gate_held)
@@ -1246,7 +1247,7 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
         rules_val["stall_limits"][k] = json!("10d");
     }
     let raised = Rules::from_value(&rules_val).unwrap().limits();
-    assert!(check_ready_stalled(&prs, &raised, now).is_empty());
+    assert!(check_ready_stalled(&prs, &[], &rules, &raised, now, &mut FirstSeen::new()).is_empty());
     assert!(check_not_run_wait(&seats, &prs, &raised, now).is_empty());
     assert!(check_scheduler_stale(Some(&stale_hb), &raised, now, &mut fs).is_none());
     assert!(check_schedules_missed(&rules, &raised, &BTreeMap::new(), now).is_empty());
@@ -1254,6 +1255,171 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
     assert!(check_forge_aside(Some(&forge), &raised, now, &mut fs).is_empty());
     assert!(check_unread_inbox(&seats, &[], &rules, &raised, now).is_empty());
     assert!(check_v3_workers(&tasks, &seats, &rules, &raised, now, &mut fs).is_empty());
+}
+
+#[test]
+fn landing_limit_uses_the_larger_live_value_only_for_active_waits() {
+    let now = t("20261220T120020Z");
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    let pr = json!({
+        "repo": "demo", "number": 5, "head": head,
+        "waits": { "on": "landing", "since": "20261220T120000Z" }
+    });
+    let mut task = json!({
+        "repo": "demo", "issue": 42, "pr": { "number": 5, "head": head },
+        "open_waits": [{ "on": "turn", "detail": "debug", "since": "20261220T120000Z" }]
+    });
+    let mut rules = Rules::from_value(&json!({
+        "stall_limits": { "operator_silent": "20s" },
+        "lander": { "review_wait": { "demo": 1 } }
+    }))
+    .unwrap();
+    let check = |task: &Value, rules: &Rules, now| {
+        check_ready_stalled(
+            std::slice::from_ref(&pr),
+            std::slice::from_ref(task),
+            rules,
+            &rules.limits(),
+            now,
+            &mut FirstSeen::new(),
+        )
+    };
+    assert_eq!(
+        check(&task, &rules, now)[0].body["limit"]["name"],
+        "operator_silent"
+    );
+
+    task["open_waits"][0]["detail"] = json!("sendback");
+    assert!(check(&task, &rules, now).is_empty());
+    let stall = &check(&task, &rules, t("20261220T120100Z"))[0];
+    assert_eq!(
+        stall.body["limit"],
+        json!({ "name": "review_wait", "seconds": 60 })
+    );
+    assert!(stall.summary.contains("the author's turn"));
+
+    task["open_waits"][0]["on"] = json!("queue");
+    assert!(
+        check(&task, &rules, t("20261220T120100Z"))[0]
+            .summary
+            .contains("the landing queue")
+    );
+
+    rules.lander.review_wait.clear();
+    assert_eq!(
+        check(&task, &rules, now)[0].body["limit"]["name"],
+        "operator_silent"
+    );
+}
+
+#[test]
+fn review_stall_uses_its_own_wait_and_waits_for_the_gate() {
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    let pr = json!({
+        "repo": "demo", "number": 5, "head": head,
+        "waits": { "on": "review", "since": "20261220T110000Z", "queue": { "place": 1 } },
+        "unread_ready": { "head": head, "at": "20261220T105000Z" }
+    });
+    let mut task = json!({
+        "repo": "demo", "issue": 42, "pr": { "number": 5, "head": head },
+        "open_waits": [
+            { "on": "review", "since": "20261220T120000Z" },
+            { "on": "gate", "since": "20261220T115900Z" }
+        ]
+    });
+    let rules = Rules::from_value(&json!({
+        "stall_limits": { "ready_stalled": "15m", "operator_silent": "20m" },
+        "lander": { "review_wait": { "demo": 30 } }
+    }))
+    .unwrap();
+    let mut first_seen = FirstSeen::new();
+    let mut check = |task: &Value, at| {
+        check_ready_stalled(
+            std::slice::from_ref(&pr),
+            std::slice::from_ref(task),
+            &rules,
+            &rules.limits(),
+            t(at),
+            &mut first_seen,
+        )
+    };
+    let gate = check(&task, "20261220T124459Z");
+    assert_eq!(gate.len(), 1);
+    assert_eq!(gate[0].body["on"], "landing");
+    assert_eq!(gate[0].body["since"], "20261220T115900Z");
+    assert!(gate[0].summary.contains("the landing gate"));
+    task["open_waits"].as_array_mut().unwrap().pop();
+    assert!(check(&task, "20261220T124500Z").is_empty());
+    assert!(check(&task, "20261220T131459Z").is_empty());
+    let stalls = check(&task, "20261220T131500Z");
+    assert_eq!(stalls.len(), 1);
+    assert_eq!(stalls[0].body["since"], "20261220T120000Z");
+    assert_eq!(
+        stalls[0].body["limit"],
+        json!({ "name": "review_wait", "seconds": 1800 })
+    );
+    assert!(schema::accepts("evt.watcher.stall.v2", &stalls[0].body));
+
+    task.as_object_mut().unwrap().remove("open_waits");
+    let legacy = check(&task, "20261220T113000Z");
+    assert_eq!(legacy.len(), 1);
+    assert_eq!(legacy[0].body["since"], "20261220T110000Z");
+    assert_eq!(legacy[0].body["limit"], stalls[0].body["limit"]);
+}
+
+#[tokio::test]
+async fn landing_wait_is_reported_at_the_live_limit() {
+    let clock = ScriptedClock::new(t("20261220T120000Z"));
+    let mem = MemoryHub::new(Arc::new(clock.clone()));
+    let rules = mem.connect("rules");
+    let state = mem.connect("state");
+    let watcher = mem.connect("watcher");
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    let since = utc_stamp(clock.now());
+    rules
+        .doc_create(
+            "doc.rules.rules",
+            json!({
+                "stall_limits": { "operator_silent": "20m" },
+                "lander": { "review_wait": { "demo": 45 } }
+            }),
+        )
+        .await
+        .unwrap();
+    state
+        .doc_create(
+            "doc.state.pr.demo.5",
+            json!({
+                "repo": "demo", "number": 5, "head": head,
+                "task": { "repo": "demo", "issue": 42 },
+                "waits": { "on": "landing", "since": since },
+                "folded": { "place": 1, "id": "p5" }
+            }),
+        )
+        .await
+        .unwrap();
+    state
+        .doc_create(
+            "doc.state.task.demo.42",
+            json!({
+                "repo": "demo", "issue": 42, "pr": { "number": 5, "head": head },
+                "state": { "name": "FIXING", "since": since, "place": 2 },
+                "folded": { "place": 2, "id": "t42" }
+            }),
+        )
+        .await
+        .unwrap();
+
+    clock.advance(TimeDelta::minutes(44));
+    assert!(service::check_once(&watcher).await.unwrap().0.is_empty());
+    clock.advance(TimeDelta::minutes(1));
+    let (stalls, _) = service::check_once(&watcher).await.unwrap();
+    assert_eq!(stalls.len(), 1);
+    assert_eq!(stalls[0].body["limit"]["seconds"], 2700);
+    assert!(stalls[0].summary.contains("the author's turn"));
+
+    assert_eq!(stalls[0].body["on"], "landing");
+    assert!(schema::accepts("evt.watcher.stall.v2", &stalls[0].body));
 }
 
 /// The stalls of a pull request whose gate waits for the build work `ids`.

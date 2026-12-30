@@ -2,7 +2,7 @@
 //! is asked for once when either ends, and is no question to the owner (#4138).
 use super::quota::{add_account, binds, reading, resets, waiting};
 use super::*;
-use crate::review::routing::landing::{give, keeps_contracts};
+use crate::review::routing::landing::{asked, give, keeps_contracts};
 use crate::review::routing::sendbacks::{pin_update, started, unconfirmed_pin};
 
 const OTHER: &str = "doc.bridge.seat.worker.review.demo.77";
@@ -99,12 +99,9 @@ async fn a_review_with_a_full_account_is_asked_for_when_the_worker_there_ends() 
     }
 }
 
-#[tokio::test]
-async fn a_review_with_a_full_account_is_asked_for_when_the_worker_there_moves() {
-    let (mut p, unit, ctx, m) = asking(true, |_| ()).await;
-    let answering = p.answer_requests(&unit).await;
-    waits(&p, &ctx, &m, "room").await;
-    revise(&p, "bridge.host-b", OTHER, |d| {
+/// Free codex-b without moving main, which would renew a denied landing.
+async fn move_reviewer(p: &Player) -> Message {
+    revise(p, "bridge.host-b", OTHER, |d| {
         let next = json!({"number":2,"model":"claude-opus-5-5","account":"claude-b",
             "host":"host-b"});
         d["bindings"].as_array_mut().unwrap().push(next);
@@ -116,7 +113,15 @@ async fn a_review_with_a_full_account_is_asked_for_when_the_worker_there_moves()
     moved.body["seat"]["issue"] = json!(77);
     moved.body["task"]["issue"] = json!(77);
     moved.body["role"] = json!("reviewer");
-    let moved = placed(&p, "moved-77", moved);
+    placed(p, "moved-77", moved)
+}
+
+#[tokio::test]
+async fn a_review_with_a_full_account_is_asked_for_when_the_worker_there_moves() {
+    let (mut p, unit, ctx, m) = asking(true, |_| ()).await;
+    let answering = p.answer_requests(&unit).await;
+    waits(&p, &ctx, &m, "room").await;
+    let moved = move_reviewer(&p).await;
     asks_once(&p, &ctx, [&m, &moved], "codex-b").await;
     assert!(answering.findings().is_empty());
     keeps_contracts(&mut p, &unit);
@@ -741,8 +746,13 @@ async fn a_landing_alert_does_not_replace_a_review_waiting_for_room() {
     give(&ctx, &m).await;
     assert_eq!(parks(&p).len(), 1);
     assert_eq!(decisions(&p, "escalate").len(), 1);
-    give(&ctx, &ended(&p, None)).await;
-    assert_eq!(asks(&p).len(), 1);
-    assert_eq!(decisions(&p, "escalate").len(), 1);
+    assert!(asks(&p).is_empty());
+    let moved = move_reviewer(&p).await;
+    for _ in 0..2 {
+        give(&ctx, &moved).await;
+        assert_eq!(asks(&p).len(), 1);
+        assert_eq!(asked(&p).len(), 1);
+        assert_eq!(decisions(&p, "escalate").len(), 1);
+    }
     keeps_contracts(&mut p, &unit);
 }
