@@ -9745,13 +9745,6 @@ async fn a_turn_that_the_provider_refused_is_handled_as_any_failed_end() {
 }
 
 #[tokio::test]
-async fn a_reader_stall_can_pass_the_state_projector() {
-    let (_, ctx) = context();
-    let stall = example("evt.watcher.stall.v4", "reader-stopped");
-    apply(&Projector::default(), &ctx, stall, 1).await;
-}
-
-#[tokio::test]
 async fn a_not_run_stall_that_names_its_seat_by_parts_is_a_row_of_the_task() {
     for name in ["not-run-wait-worker-build", "not-run-wait-worker-run"] {
         let stall = example("evt.watcher.stall.v2", name);

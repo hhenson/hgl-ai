@@ -1326,13 +1326,6 @@ fn seat_parts_display(v: &Value) -> String {
 /// gate stalls key by `(repo, pr, head, main)` and track `named_ids`.
 pub fn key(b: &Value) -> String {
     let raw = match text(b, "kind") {
-        "reader_stopped" => format!(
-            "reader_stopped:{}:{}:{}:{}",
-            text(b, "service"),
-            text(b, "stream"),
-            text(b, "reader"),
-            text(b, "since")
-        ),
         "nightly" => format!(
             "nightly:{}:{}:{}:{}",
             text(b, "repo"),
@@ -1446,12 +1439,6 @@ pub fn title(on: &str, b: &Value, repeat: bool) -> String {
 
 fn detail(on: &str, b: &Value) -> String {
     match text(b, "kind") {
-        "reader_stopped" => format!(
-            "{} has {} events waiting since {}",
-            text(b, "service"),
-            num(b, "waiting"),
-            text(b, "since")
-        ),
         "nightly" => {
             let mut s = format!(
                 "nightly {} {} {}",

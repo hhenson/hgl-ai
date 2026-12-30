@@ -28,9 +28,9 @@ This is a time-out inside a part and no timed job (hgl-ai#999, Q3, option a).
 
 ## Stopped event readers
 
-Set `stall_limits.reader_stopped` in `doc.rules.v2` to enable the check. Deploy State
-and Notifier with v4 support before enabling it. If owner notifications are needed,
-the Notifier urgent rules must match the stall.
+Deploy State (#7003) and Notifier (#7004) with v4 support before setting
+`stall_limits.reader_stopped` in `doc.rules.v2`. That setting enables the check.
+Owner notifications also require a matching Notifier urgent rule.
 
 Watcher checks the standard EVT durables of units listed as installed in
 `doc.deploy.host.*`. A backlog starts aging on the first watch scan that sees it.
