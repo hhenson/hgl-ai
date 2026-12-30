@@ -346,6 +346,16 @@
       },
       "description": "Added (the two events of an assign or sendback can be folded in either order, `pending`): the NOTE places of rows that ended (an end or a closed note, as `pending` has it) before the second of the two events naming the note was folded. That second event, a late decision or a late turn, finds its place here, removes it, and creates no row and takes no slot: a late decision does not put admitted work back in flight or reopen ended work. Every such note gets its decision, also after a restart between the coordinator's two writes (evt.coordinator.decision `note`). The task's closing (closed_at) does not empty it: closing retires every row still in `pending`, each place going here as any ended row's does, and a place stays until its late event removes it, so admission, end, close and then a late decision still find the place. Absent, empty."
     },
+    "labels": {
+      "type": "array",
+      "description": "Issue label names from the latest evt.forge.issue issue-labelled, in names order. Exclude pull request labels. Empty means all removed. Absent means unknown.",
+      "items": {"type": "string", "minLength": 1}
+    },
+    "open_waits": {
+      "type": "array",
+      "description": "Every current wait, including concurrent waits while work runs. Keep each wait's own since. When waits is present it describes the first entry. Empty means none. Absent means only the legacy summary is available.",
+      "items": {"$ref": "#/properties/waits"}
+    },
     "waits": {
       "type": "object",
       "description": "Added (the card: each waiting item says what it waits for).",

@@ -463,6 +463,39 @@ async fn a_sigterm_lets_the_running_build_finish_and_the_standby_runs_the_queued
     site.ended(new).await;
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_restart_keeps_the_record_of_a_real_tree_listing_without_exit_proof() {
+    let mut site = Site::new().await;
+    let hold = site.root.join("hold-list");
+    fs::write(&hold, "").unwrap();
+    let (mut old, _) = site.start().await;
+
+    let mut nonce = String::new();
+    site.reached.0.read_line(&mut nonce).await.unwrap();
+    let nonce = nonce.trim();
+    assert_eq!(nonce.len(), 32);
+    let record = site
+        .root
+        .join("service/records")
+        .join(format!("{nonce}.json"));
+    let row: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    assert_eq!(row["what"], "tree list");
+    assert_eq!(row["owner"], old.0.id());
+    assert_eq!(row["roots"], json!([]));
+    assert!(!record.with_extension("out").exists());
+
+    fs::remove_file(hold).unwrap();
+    old.0.kill().unwrap();
+    assert_eq!(old.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+
+    let (mut next, _) = site.start().await;
+    next.says("a command whose cap is gone may still run").await;
+    assert!(record.is_file());
+    sigterm(&next);
+    site.ended(next).await;
+}
+
 /// A roll that is taken back kills the new program, and not what its cap runs.
 #[tokio::test]
 async fn a_start_after_a_kill_ends_the_command_that_was_left_before_the_next_build() {

@@ -1,0 +1,25 @@
+{
+  "repo": "demo",
+  "issue": 691,
+  "folded": {
+    "place": 201,
+    "id": "stack-692"
+  },
+  "labels": [
+    "urgent-fix",
+    "bug"
+  ],
+  "waits": {
+    "on": "review",
+    "since": "20261229T120000Z"
+  },
+  "open_waits": [
+    {
+      "on": "review",
+      "since": "20261229T120000Z"
+    },
+    {
+      "on": "gate"
+    }
+  ]
+}

@@ -1,0 +1,53 @@
+{
+  "env": {
+    "id": "merged-6b69f86bf7b4c4be8dedb16d",
+    "kind": "evt.lander.landed",
+    "v": 1,
+    "time": "20261229T121000Z",
+    "sender": "lander",
+    "about": {
+      "repo": "demo",
+      "issue": 705,
+      "pr": 706,
+      "head": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
+    }
+  },
+  "body": {
+    "merge": {
+      "previous_main": "9999999999999999999999999999999999999999",
+      "merge_commit": "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7",
+      "resulting_main": "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7"
+    },
+    "units": [],
+    "mark": "rules",
+    "judged": {
+      "rule": {
+        "id": "urgent",
+        "rev": 0,
+        "needs": [
+          "pull-request",
+          "merges",
+          "tested"
+        ]
+      },
+      "exceptions": [
+        {
+          "proof": "reviewed",
+          "kind": "omitted"
+        },
+        {
+          "proof": "signed",
+          "kind": "omitted"
+        },
+        {
+          "proof": "no-finding",
+          "kind": "omitted"
+        },
+        {
+          "proof": "no-hold",
+          "kind": "omitted"
+        }
+      ]
+    }
+  }
+}
