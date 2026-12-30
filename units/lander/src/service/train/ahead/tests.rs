@@ -73,12 +73,14 @@ fn job() -> Job {
 
 #[test]
 fn no_pack_or_missing_builder_is_no_author_failure() -> Result<()> {
-    let clock = ScriptedClock::at_epoch();
     let mut j = job();
+    let clock = ScriptedClock::new(j.sent);
     assert_eq!(j.status(None, clock.now(), 30), Status::Send);
     j.accepted = true;
     assert_eq!(j.status(None, clock.now(), 30), Status::Wait);
-    clock.advance(seconds(30));
+    clock.advance(seconds(29));
+    assert_eq!(j.status(None, clock.now(), 30), Status::Wait);
+    clock.advance(seconds(1));
     assert_eq!(j.status(None, clock.now(), 30), Status::Retry);
     let bad = json!({"status":"fail","reservation_failed":true});
     assert_eq!(j.status(Some(&bad), clock.now(), 30), Status::Retry);
@@ -86,7 +88,10 @@ fn no_pack_or_missing_builder_is_no_author_failure() -> Result<()> {
         j.status(Some(&json!({"status":"fail"})), clock.now(), 30),
         Status::Failed
     );
-    clock.advance(seconds(31));
+    let compiled = json!({"status":"pass"});
+    assert_eq!(j.status(Some(&compiled), clock.now(), 30), Status::Compiled);
+    clock.advance(seconds(30));
+    assert_eq!(j.status(Some(&compiled), clock.now(), 30), Status::Retry);
     let admitted = json!({"status":"pass","gate":{"run":"one"},"reservation_ended":{}});
     assert_eq!(j.status(Some(&admitted), clock.now(), 30), Status::Admitted);
     let mut book = Book::default();
