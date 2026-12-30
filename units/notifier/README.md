@@ -201,8 +201,8 @@ line of its message as the title.
   sends the note again under its id, which the hub stores once within its duplicate window.
 - The unit keeps that record to 1 MiB. The hub takes 64 KiB more and refuses a larger document
   whole, and with it the count. A row of more than `wake_row_bytes` is kept as its event and a
-  digest. Where that setting changes, a row has its new form by its next event, and its counts
-  go on.
+  digest. A changed setting applies to a row by its next event, and its counts go on. Where it
+  is higher, the digests stay as long as the whole rows would bring the record above 512 KiB.
   Where the record would still have more, these give way in turn, and a log line says how many:
   1. Gatherings end early, those whose note still waits last. A later event of such a subject
      counts as a new wake.
@@ -221,7 +221,8 @@ line of its message as the title.
 
 At the stage `instead`, an event that the owner gets waits for `minutes` (at most
 `wake_most_minutes`) from when the hub took it. One that joins a wake waits until the end of
-that wake's first event.
+that wake's first event. Where `wake_most_minutes` is lowered, the waits already given stay, what
+gathers takes no event past the new limit, and one that would wait longer than it goes at once.
 
 - **The note** says `until` when. It goes once the events are gathered, and at the latest after
   half of `minutes`, so that the deputy has the other half. An event that comes after it and
