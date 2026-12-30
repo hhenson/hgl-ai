@@ -370,7 +370,7 @@ impl Source<'_> {
 
     /// The platforms of a gate are those of the owner's row. A manifest can only
     /// show that the row lacks one.
-    fn row(&self, unit: &str) -> Result<GateUnit> {
+    pub(crate) fn row(&self, unit: &str) -> Result<GateUnit> {
         let platforms = platforms(self.file, self.repo, unit)?;
         ensure!(
             platforms.iter().collect::<BTreeSet<_>>().len() == platforms.len(),

@@ -159,3 +159,109 @@ async fn a_lost_acceptance_does_not_block_gate_free_renewal() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_flow_push_saves_each_exception_and_never_requests_omitted_tests() -> Result<()> {
+    for count in [1, 2] {
+        let (run, _) = repository(&["src/a", "src/b"][..count], count).await?;
+        if count == 2 {
+            live::enable(&run, 16, 4)?;
+        }
+        let file = run.fleet.dir.path().join("host.toml");
+        let text = std::fs::read_to_string(&file)?;
+        std::fs::write(
+            file,
+            text.replace("[lander]", "[lander]\nwrite_v5=true\nhold_labels=[]"),
+        )?;
+        let rules = run.fleet.hub("rules");
+        let key = "doc.rules.rules";
+        let mut doc = rules.doc_get(key).await?.unwrap();
+        let until = utc_stamp(run.fleet.clock.now() + seconds(3600));
+        let set = json!({"by":"operator","at":utc_stamp(run.fleet.clock.now()),"rev":1,"reason":"incident"});
+        doc.value["flow"] = json!([{"id":"fast","set":set,"steps":{"join":{"needs":[]},"land":{"needs":["reviewed"]}}}]);
+        doc.value["waivers"] = json!({"first":{"repo":"demo","issue":12,"head":run.fleet.rig.staged.head,
+            "proof":"reviewed","until":until,"set":set}});
+        let revision = rules.doc_update(key, doc.value, doc.revision).await?;
+        run.until(|h| landings(h).len() == count).await?;
+        assert!(stated(&run.hub, GATE).is_empty());
+        let sent = attempts(&run.fleet.rig.primary);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["v"], 5);
+        let land = &sent[0]["land"];
+        assert_eq!(land["rules_rev"], revision.0);
+        assert!(land.get("gate").is_none() && land.get("hold_labels").is_none());
+        let events = stated(&run.hub, LANDED);
+        for (i, event) in events.iter().enumerate() {
+            let member = &land["members"][i];
+            assert_eq!(member["issue"], 12 + i as u64);
+            let review = &member["judged"]["needs"][0];
+            assert_eq!(review.get("waiver").is_some(), i == 0);
+            assert_eq!(review.get("proof").is_some(), i != 0);
+            let audit = &event.body["judged"];
+            assert_eq!(audit["rule"]["needs"], json!(["reviewed"]));
+            let exceptions = audit["exceptions"].as_array().unwrap();
+            assert!(
+                exceptions
+                    .iter()
+                    .any(|e| e["proof"] == "tested" && e["kind"] == "omitted")
+            );
+            assert_eq!(
+                exceptions
+                    .iter()
+                    .any(|e| e["kind"] == "waived" && e["until"] == until),
+                i == 0
+            );
+        }
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn changing_rules_or_expiring_the_waiver_after_saving_prevents_the_push() -> Result<()> {
+    use super::super::super::queue_renew::held_at;
+    for expire in [false, true] {
+        let (run, _) = repository(&["src/a"], 1).await?;
+        let file = run.fleet.dir.path().join("host.toml");
+        let text = std::fs::read_to_string(&file)?;
+        std::fs::write(file, text.replace("[lander]", "[lander]\nwrite_v5=true"))?;
+        let rules = run.fleet.hub("rules");
+        let key = "doc.rules.rules";
+        let mut doc = rules.doc_get(key).await?.unwrap();
+        let now = run.fleet.clock.now();
+        doc.value["flow"] =
+            json!([{"id":"quick","steps":{"join":{"needs":[]},"land":{"needs":["tested"]}}}]);
+        doc.value["waivers"] = json!({"first":{"repo":"demo","issue":12,"head":run.fleet.rig.staged.head,
+            "proof":"tested","until":utc_stamp(now+seconds(1)),
+            "set":{"by":"operator","at":utc_stamp(now),"rev":1,"reason":"incident"}}});
+        let rev = rules
+            .doc_update(key, doc.value.clone(), doc.revision)
+            .await?;
+        {
+            let look = run.lander.exercise_train("demo");
+            tokio::pin!(look);
+            let gate = held_at(
+                &run.hub,
+                look.as_mut(),
+                &format!("wrote:{KEY}"),
+                super::super::super::saved,
+            )
+            .await;
+            if expire {
+                run.fleet.clock.advance(seconds(1));
+            } else {
+                doc.value["waivers"] = json!({});
+                rules.doc_update(key, doc.value, rev).await?;
+            }
+            gate.open();
+            assert!(look.await.is_err());
+        }
+        assert!(attempts(&run.fleet.rig.primary).is_empty());
+        assert!(landings(&run.hub).is_empty());
+        assert!(stated(&run.hub, REFUSED).is_empty());
+        assert!(!run.lander.exercise_train("demo").await?);
+        assert!(!stated(&run.hub, GATE).is_empty());
+        run.running.stop().await?;
+    }
+    Ok(())
+}

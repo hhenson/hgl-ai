@@ -1670,7 +1670,7 @@ impl Lander {
             follow::end(self.hub.as_ref(), &lane.repo).await?;
             lane.served = true;
         }
-        lane.batch = Batch::read(self.hub.as_ref(), &lane.repo, s.figures.batch).await;
+        lane.batch = Batch::for_repo(self.hub.as_ref(), &lane.repo, &s).await?;
         let mut trouble = None;
         lane.stuck = None;
         lane.unread = false;
@@ -1846,7 +1846,7 @@ impl Lander {
         lane.changes.retain(|request, _| open(request));
         lane.asked.retain(|_, (request, _)| open(request));
         // As soon as a head is known: evidence counts only from here on.
-        let selected = s.train_repositories.contains(&lane.repo);
+        let selected = s.train_repositories.contains(&lane.repo) || lane.batch == Batch::Single;
         let enabled = selected && lane.batch.allows_train(pinned_gate.is_some());
         let prioritize = match &lane.train {
             Some(train) => train.dispatches(),
@@ -3183,6 +3183,7 @@ impl Lander {
         held: &'a dyn Fn() -> LocalBoxFuture<'a, Result<()>>,
     ) -> Gate<'a> {
         Gate {
+            write_v5: s.write_v5,
             asked,
             events: &view.events,
             passed: &view.passed,
@@ -3312,12 +3313,12 @@ impl Lander {
             Err(e) => return Err(e),
         };
         let closes = closing::check(&s.full(&ask.repo), ask.task(), &commits);
-        if closes.is_err() {
-            j.standing.take(1, closes);
-            return Ok(j);
-        }
-        let clean = hygiene::check(ws, &staged).await?;
-        if clean.is_err() {
+        let clean = if closes.is_ok() {
+            hygiene::check(ws, &staged).await?
+        } else {
+            closes
+        };
+        if clean.is_err() && !s.write_v5 {
             j.standing.take(1, clean);
             return Ok(j);
         }
@@ -3417,7 +3418,24 @@ impl Lander {
                 stage,
             )
             .await;
-        if let Err(e) = gate {
+        if let Err(e) = clean {
+            j.standing.proof::<()>(1, Err(e));
+        }
+        if !j.standing.needs(5) && lane.train.is_some() {
+            if j.targets.is_empty() {
+                match source.row(&unit) {
+                    Ok(row) => j.targets.push(row),
+                    Err(e) => {
+                        j.standing.take::<()>(1, Err(e));
+                        return Ok(j);
+                    }
+                }
+            }
+            j.stands = true;
+        }
+        if let Err(e) = gate
+            && j.standing.needs(5)
+        {
             j.standing.replace(5, e);
         }
         j.staged = Some(staged);
@@ -3634,6 +3652,10 @@ impl Lander {
             .iter()
             .map(|t| plan::tests_file_at(&ask.repo, &t.unit, main, &staged.merge))
             .collect();
+        if lane.train.is_some() {
+            j.after = after;
+            j.moved = cutoff.timed_bound();
+        }
         let recipes = remotes.ws.texts(&files).await?;
         // Without it no pass of a whole repository counts, so none is asked for.
         let change = match changed.unit.as_str() {

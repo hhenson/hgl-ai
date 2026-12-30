@@ -4,6 +4,8 @@ use crate::review_policy::PolicyDoc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Batch {
+    /// Individual mode uses the train protocol for a single v5 member.
+    Single,
     Host(u32),
     Rules(u32),
     Unavailable,
@@ -33,8 +35,24 @@ impl Batch {
         }
     }
 
+    pub(super) async fn for_repo(hub: &dyn Hub, repo: &str, s: &Settings) -> Result<Self> {
+        let batch = Self::read(hub, repo, s.figures.batch).await;
+        if s.write_v5
+            && !s.train_repositories.contains(repo)
+            && batch.limit() > 0
+            && hub
+                .doc_get(PolicyDoc::RULES)
+                .await?
+                .is_some_and(|d| crate::flow::applies(&d.value, repo))
+        {
+            return Ok(Self::Single);
+        }
+        Ok(batch)
+    }
+
     pub(super) fn limit(self) -> usize {
         match self {
+            Self::Single => 1,
             Self::Host(n) | Self::Rules(n) => n as usize,
             Self::Unavailable => 0,
         }
@@ -52,6 +70,7 @@ impl Batch {
 
     pub(super) fn held(self) -> &'static str {
         match self {
+            Self::Single => "waiting for an individual landing",
             Self::Host(_) => "no build yet: new repository gates are held (figures.batch is 0)",
             Self::Rules(_) => "no build yet: new repository gates are held (lander.batch is 0)",
             Self::Unavailable => "no build yet: lander.batch could not be read",
@@ -60,6 +79,7 @@ impl Batch {
 
     fn label(self) -> String {
         match self {
+            Self::Single => "one member".into(),
             Self::Host(n) => format!("figures.batch {n} (host)"),
             Self::Rules(n) => format!("lander.batch {n} (rules)"),
             Self::Unavailable => "lander.batch unavailable".into(),

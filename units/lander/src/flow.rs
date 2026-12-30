@@ -31,6 +31,9 @@ pub(crate) struct Flow {
     join: Vec<String>,
     land: Vec<String>,
     pub judged: Option<Value>,
+    /// Unindexed member claim. Proof indexes are assigned after combining bounds.
+    pub mark: Option<Value>,
+    pub support: Option<(Time, Value)>,
     pub until: Option<Time>,
     pub minutes: u64,
 }
@@ -115,8 +118,33 @@ fn select<'a>(
     Ok(None)
 }
 
+/// Same destination test as the receiver, before evaluating member conditions.
+pub(crate) fn applies(doc: &Value, repo: &str) -> bool {
+    doc["flow"].as_array().into_iter().flatten().any(|r| {
+        r["steps"].get("land").is_some()
+            && r.pointer("/when/repo").is_none_or(|patterns| {
+                patterns.as_array().into_iter().flatten().any(|p| {
+                    p.as_str()
+                        .is_some_and(|pattern| hgl_ai_kit::glob(pattern, repo))
+                })
+            })
+    })
+}
+
 impl Flow {
+    #[cfg(test)]
     pub fn read(doc: &Value, t: Target<'_>, change: &Change, limits: &Limits, now: Time) -> Self {
+        Self::for_push(doc, t, change, limits, now, false)
+    }
+    pub fn for_push(
+        doc: &Value,
+        t: Target<'_>,
+        change: &Change,
+        limits: &Limits,
+        now: Time,
+        enabled: bool,
+    ) -> Self {
+        let v5 = enabled && applies(doc, t.repo);
         let row = select(doc, change, limits).unwrap_or_default();
         let needs = |step: &str| -> Vec<String> {
             row.and_then(|r| r["steps"][step]["needs"].as_array())
@@ -141,32 +169,62 @@ impl Flow {
         }
         let mut exceptions = vec![];
         let mut until = None;
-        // The receiver still requires the gate, even if absent from the row.
+        let mut mark = v5.then(|| {
+            let needs: Vec<_> = land.iter().map(|name| json!({"name":name})).collect();
+            json!({"needs":needs,"omitted":[]})
+        });
+        if let (Some(m), Some(r)) = (&mut mark, row) {
+            m["row"] = json!({"id":r["id"],"rev":r["set"]["rev"].as_u64().unwrap_or(0)});
+        }
+        let mut support = None;
         for proof in JOIN.into_iter().chain(["tested"]) {
             let waiver = doc["waivers"]
                 .as_object()
                 .into_iter()
-                .flat_map(|w| w.values())
-                .filter(|w| {
-                    proof != "tested"
+                .flat_map(|w| w.iter())
+                .filter(|(_, w)| {
+                    (v5 || proof != "tested")
                         && w["repo"] == t.repo
                         && w["issue"] == t.issue
                         && w["head"] == t.head
                         && w["proof"] == proof
                 })
-                .find_map(|w| {
+                .find_map(|(id, w)| {
                     let end = parse_stamp(w["until"].as_str()?)?;
-                    (now < end).then_some((end, &w["set"]))
+                    (now < end).then_some((end, id, w))
                 });
             if waiver.is_some() {
                 join.retain(|p| p != proof);
             }
-            let (kind, set) = if !land.iter().any(|p| p == proof) {
+            let omitted = !land.iter().any(|p| p == proof);
+            if let Some(m) = &mut mark {
+                if omitted {
+                    let mut entry = json!({"name":proof});
+                    if let Some(set) = row.and_then(|r| r.get("set")) {
+                        entry["set"] = set.clone();
+                    }
+                    m["omitted"].as_array_mut().unwrap().push(entry);
+                }
+                if let Some((end, id, w)) = waiver {
+                    let claim = json!({"id":id,"value":w});
+                    if proof == "tested" {
+                        support = Some((end, claim.clone()));
+                    }
+                    if !omitted {
+                        for n in m["needs"].as_array_mut().unwrap() {
+                            if n["name"] == proof {
+                                n["waiver"] = claim.clone();
+                            }
+                        }
+                    }
+                }
+            }
+            let (kind, set) = if omitted {
                 ("omitted", &row.expect("only a row omits a proof")["set"])
-            } else if let Some((end, set)) = waiver {
+            } else if let Some((end, _, w)) = waiver {
                 until = Some(until.map_or(end, |old: Time| old.min(end)));
                 land.retain(|p| p != proof);
-                ("waived", set)
+                ("waived", &w["set"])
             } else {
                 continue;
             };
@@ -175,21 +233,101 @@ impl Flow {
                 exception["by"] = set["by"].clone();
                 exception["reason"] = set["reason"].clone();
             }
+            if v5
+                && kind == "waived"
+                && let Some((_, _, w)) = waiver
+            {
+                exception["until"] = w["until"].clone();
+            }
             exceptions.push(exception);
         }
-        let report = row.is_some() || !exceptions.is_empty();
+        let report = v5 || row.is_some() || !exceptions.is_empty();
         judged["exceptions"] = json!(exceptions);
         Self {
             join,
             land,
+            mark,
+            support,
             judged: report.then_some(judged),
             until,
             minutes: doc["lander"]["review_wait"][t.repo].as_u64().unwrap_or(20),
         }
     }
     pub fn land(&self, n: usize) -> bool {
-        n == 5 || self.land.iter().any(|p| p == LINES[n - 1])
+        (n == 5 && self.mark.is_none()) || self.land.iter().any(|p| p == LINES[n - 1])
     }
+    pub fn live(&self, now: Time) -> bool {
+        self.until.is_none_or(|end| now < end)
+    }
+    pub fn gate<'a>(members: impl IntoIterator<Item = &'a Self>) -> bool {
+        let mut waived = false;
+        let mut supported = true;
+        for f in members {
+            if f.land(5) {
+                return true;
+            }
+            supported &= f.support.is_some();
+            waived |= f.test_waived();
+        }
+        waived && !supported
+    }
+    pub fn test_waived(&self) -> bool {
+        self.mark.as_ref().is_some_and(|m| {
+            m["needs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|n| n["name"] == "tested" && n.get("waiver").is_some())
+        })
+    }
+    /// Status reflects the whole proposed train. A waiver that cannot
+    /// cover this train does not excuse any of its required test proofs.
+    pub fn describe_testing(&mut self, tested: bool, waived: bool) {
+        let Some((_, claim)) = &self.support else {
+            return;
+        };
+        let Some(entries) = self
+            .judged
+            .as_mut()
+            .and_then(|j| j["exceptions"].as_array_mut())
+        else {
+            return;
+        };
+        if tested {
+            entries.retain(|e| e["proof"] != "tested" || e["kind"] != "waived");
+        } else if waived
+            && entries
+                .iter()
+                .any(|e| e["proof"] == "tested" && e["kind"] == "omitted")
+        {
+            let w = &claim["value"];
+            entries.push(json!({"proof":"tested","kind":"waived","by":w["set"]["by"],"reason":w["set"]["reason"],"until":w["until"]}));
+        }
+    }
+
+    pub fn exception(&self, item: usize) -> Option<String> {
+        self.mark.as_ref()?;
+        let mut lines = Vec::new();
+        for e in self.judged.as_ref()?["exceptions"]
+            .as_array()?
+            .iter()
+            .filter(|e| e["proof"] == LINES[item - 1])
+        {
+            let mut line = format!("{} {}", e["proof"].as_str()?, e["kind"].as_str()?);
+            if let Some(by) = e["by"].as_str() {
+                line += &format!(" by {by}");
+            }
+            if let Some(until) = e["until"].as_str() {
+                line += &format!(" until {until}");
+            }
+            if let Some(reason) = e["reason"].as_str() {
+                line += &format!(" ({reason})");
+            }
+            lines.push(line);
+        }
+        (!lines.is_empty()).then(|| lines.join(". "))
+    }
+
     pub fn join(&self, n: usize) -> bool {
         self.join.iter().any(|p| p == LINES[n - 1])
     }

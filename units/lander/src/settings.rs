@@ -530,6 +530,8 @@ pub struct RecipeWait {
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     #[serde(default)]
+    pub write_v5: bool,
+    #[serde(default)]
     pub recipe_wait: BTreeMap<String, RecipeWait>,
     /// Opt-in for shared repository trains (sole `repository` target) or unit trains.
     /// Unit trains also require the coordinated Forge receiver setting.
@@ -595,9 +597,9 @@ impl Settings {
             settings.checks.as_ref().is_none_or(|p| p.is_absolute()),
             "checks is not an absolute path"
         );
-        // Other names can be set, but no setting lets a held change land.
+        // An empty list cannot prove no-hold, including for legacy repositories.
         ensure!(
-            !settings.hold_labels.is_empty()
+            (settings.write_v5 || !settings.hold_labels.is_empty())
                 && settings.hold_labels.iter().all(|l| !l.trim().is_empty()),
             "hold_labels is empty or has an empty label"
         );
@@ -662,6 +664,11 @@ impl Live {
             settings.train_repositories,
             settings.recipe_wait
         );
+        let line = if settings.write_v5 {
+            format!("{line}, write_v5 true")
+        } else {
+            line
+        };
         (line, self.state.lock().expect("settings").1.clone())
     }
 }
@@ -939,6 +946,17 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn an_empty_hold_list_requires_flow_mode() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(
+            file.path(),
+            format!("{FILE}write_v5=true\nhold_labels=[]\n"),
+        )?;
+        let settings = Settings::read(file.path())?;
+        assert!(settings.write_v5 && settings.hold_labels.is_empty());
+        Ok(())
+    }
     #[test]
     fn the_hold_labels_can_be_renamed_but_not_turned_off() -> Result<()> {
         let file = tempfile::NamedTempFile::new()?;

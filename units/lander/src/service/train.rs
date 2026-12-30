@@ -313,7 +313,7 @@ impl Train {
             );
         } else if let Some(why) = &self.isolating {
             standing.replace(5, on(5, why));
-        } else if self.active > 0 {
+        } else if self.active > 0 && standing.needs(5) {
             let why = if index >= self.active {
                 "waiting for the preceding train to land"
             } else if self.passed && self.dispatch {
@@ -813,7 +813,12 @@ impl Lander {
                 statuses.push((ask, *place, judged));
                 continue;
             }
-            let eligible = judged.stands && judged.standing.join_gate();
+            let flow = judged.standing.flow.as_ref().filter(|f| f.mark.is_some());
+            let alone = flow.is_some()
+                && !judged.standing.can_join()
+                && ready.is_empty()
+                && (judged.standing.holds() || judged.standing.only_gate_open());
+            let eligible = judged.stands && (judged.standing.join_gate() || alone);
             if let Some(parked) = &mut solo
                 && !parked
                     .can_pass(
@@ -847,7 +852,10 @@ impl Lander {
                 let units = !plan::whole(&judged.rows);
                 let plan_only = lane.train.as_ref().expect("preview").plan_only;
                 // Also on a later main.
-                if !plan_only && let Some(why) = self.set_aside_before(ask, &visit, &view).await? {
+                if judged.standing.needs(5)
+                    && !plan_only
+                    && let Some(why) = self.set_aside_before(ask, &visit, &view).await?
+                {
                     if self.fresh_decision(lane, ask, &mut view, &judged).await? {
                         if let Some(batch) = lane.train.as_ref().expect("preview").live {
                             self.check_train_enabled(&lane.repo, batch)?;
@@ -870,13 +878,29 @@ impl Lander {
                     ensure!(first.rows == judged.rows, "train gate settings changed");
                 }
                 let saved = active.as_ref().map(|_| pinned.contains(&ask.request));
-                let limit = lane.batch.fits(saved, candidates.len())
-                    || (saved.is_none() && !units && train.live.is_none());
+                let limit = (lane.batch.fits(saved, candidates.len())
+                    || (saved.is_none() && !units && train.live.is_none()))
+                    && candidates.first().is_none_or(|c| !c.alone);
                 if train.include(units, ready.len(), candidates.len(), limit)? {
                     let remote = lane.remotes.as_ref().context("no Git remotes")?;
-                    match train.plan(&remote.ws, &judged, ask, plans.last()).await {
+                    let skip = !judged.standing.needs(5)
+                        && !crate::flow::Flow::gate(
+                            candidates
+                                .iter()
+                                .filter_map(|c| c.flow.as_ref())
+                                .chain(flow),
+                        );
+                    let plan = if skip {
+                        Tip::new(&judged, ask)
+                    } else {
+                        let previous_root = candidates.iter().any(|c| c.unit == plan::REPOSITORY);
+                        train.plan(&remote.ws, &judged, ask, previous_root).await
+                    };
+                    match plan {
                         Ok(next) => {
                             let candidate = Candidate {
+                                alone,
+                                flow: flow.cloned(),
                                 ask,
                                 answered,
                                 view,
@@ -885,7 +909,8 @@ impl Lander {
                                 rows: judged.rows.clone(),
                             };
                             let member = train.admit(ask, visit, &mut judged)?;
-                            if active.is_none()
+                            if !skip
+                                && active.is_none()
                                 && solo.is_none()
                                 && ready.is_empty()
                                 && asks.len() > limits.0
@@ -949,6 +974,23 @@ impl Lander {
             search: None,
             restart: None,
         });
+        // Keep gate-free membership in memory only. A previous job must
+        // drain before the queue can be dispatched without its gate.
+        let untested = !candidates.is_empty()
+            && candidates.iter().all(|c| c.flow.is_some())
+            && !crate::flow::Flow::gate(candidates.iter().filter_map(|c| c.flow.as_ref()));
+        let waived = untested
+            && candidates
+                .iter()
+                .any(|c| c.flow.as_ref().is_some_and(crate::flow::Flow::test_waived));
+        for (ask, _, judged) in &mut statuses {
+            if candidates.iter().any(|c| c.ask.request == ask.request)
+                && let Some(flow) = &mut judged.standing.flow
+            {
+                flow.describe_testing(!untested, waived);
+            }
+        }
+        let without_gate = if untested { gate.take() } else { None };
         // Rejudge the entire group. Any changed visit, parent, plan or
         // member discards the search once the running work has finished.
         if let (Some(old), Some(next)) = (&active, &mut gate)
@@ -1068,7 +1110,8 @@ impl Lander {
         if train.live.is_some() && active.is_none() && (gate.is_some() || recheck.is_some()) {
             let current = self.settings.current();
             ensure!(
-                current.train_repositories.contains(&lane.repo)
+                (current.train_repositories.contains(&lane.repo)
+                    || (current.write_v5 && lane.batch == Batch::Single))
                     && current.recipe_limits(&lane.repo) == limits,
                 "train admission changed"
             );
@@ -1117,8 +1160,9 @@ impl Lander {
             let replacing = gate.is_some() && gate != active && train.draining.is_none();
             let mut enabled = self.check_train_enabled(&lane.repo, batch);
             if enabled.is_ok() && (replacing || (active.is_none() && recheck.is_some())) {
-                let host = self.settings.current().figures.batch;
-                let current = Batch::read(self.hub.as_ref(), &lane.repo, host).await;
+                let current =
+                    Batch::for_repo(self.hub.as_ref(), &lane.repo, &self.settings.current())
+                        .await?;
                 if current != batch
                     || (active.is_none()
                         && self.settings.current().recipe_limits(&lane.repo) != limits)
@@ -1145,6 +1189,7 @@ impl Lander {
                     .cloned(),
             );
         }
+        let dispatch_free = active.is_none() && !later;
         let saved = if train.draining.is_some() {
             active
         } else {
@@ -1189,6 +1234,43 @@ impl Lander {
         let jobs = journal.train_jobs().clone();
         let spent = journal.train_spent();
         drop(slot);
+        if let Some(group) = without_gate.filter(|_| dispatch_free) {
+            train.active = group.members.len();
+            let mut ready = true;
+            for (ask, place, judged) in &statuses {
+                if group.members.iter().any(|m| m.request == ask.request) {
+                    ready &= judged.standing.holds();
+                    let body = judged.status(ask, *place)?;
+                    if lane.told.get(&ask.request) != Some(&body) {
+                        self.tell(ask, &body).await?;
+                        lane.told.insert(ask.request.clone(), body);
+                    }
+                }
+            }
+            if ready && train.dispatch {
+                let remote = lane.remotes.as_ref().context("no Git remotes")?;
+                let mark = lane.mark.take().context("no train mark")?;
+                let work = TrainWork {
+                    stack: false,
+                    gate: group,
+                    passes: vec![],
+                };
+                let result =
+                    Box::pin(self.land_train(s, r, remote, mark, work, &candidates, train.live))
+                        .await;
+                match result {
+                    Err(e) if e.is::<crate::journal::PushRefused>() => {
+                        lane.refused_push = true;
+                        failed = Some(e);
+                    }
+                    Err(e) => return Err(e),
+                    Ok(()) => {
+                        train.passed = true;
+                        return Ok(());
+                    }
+                }
+            }
+        }
         // Verdicts received since the first decision wake a new round.
         // This pass only updates admissions and statuses.
         if let Some(gate) = gate.filter(|_| !later && !plans.is_empty()) {
@@ -1212,7 +1294,7 @@ impl Lander {
                 if !gate.members.iter().any(|m| m.request == ask.request) {
                     continue;
                 }
-                landable &= judged.standing.only_gate_open();
+                landable &= judged.standing.only_gate_open() || judged.standing.holds();
                 if judged.standing.review_wait().is_some() {
                     missing.insert(ask.request.clone());
                     if let Some(flow) = &judged.standing.flow {
@@ -1270,6 +1352,21 @@ impl Lander {
                         if let Some(batch) = train.live {
                             self.check_train_enabled(&lane.repo, batch)?;
                         }
+                        for (ask, place, judged) in &mut statuses {
+                            if candidates
+                                .iter()
+                                .any(|c| c.ask.request == ask.request && c.flow.is_some())
+                            {
+                                if !untested {
+                                    judged.standing.train_passed();
+                                }
+                                let body = judged.status(ask, *place)?;
+                                if lane.told.get(&ask.request) != Some(&body) {
+                                    self.tell(ask, &body).await?;
+                                    lane.told.insert(ask.request.clone(), body);
+                                }
+                            }
+                        }
                         let mark = lane.mark.take().context("no train mark")?;
                         let result = Box::pin(self.land_train(
                             s,
@@ -1307,6 +1404,16 @@ impl Lander {
         }
         for (ask, place, mut judged) in statuses {
             train.describe(ask.pr, &mut judged);
+            if let Some(e) = &failed
+                && judged
+                    .standing
+                    .flow
+                    .as_ref()
+                    .is_some_and(|f| f.mark.is_some())
+                && candidates.iter().any(|c| c.ask.request == ask.request)
+            {
+                judged.standing.replace(9, on(9, format!("{e:#}")));
+            }
             if let Some(waited) = waits.get(&ask.pr) {
                 judged
                     .standing
@@ -1326,7 +1433,8 @@ impl Lander {
     fn check_train_enabled(&self, repo: &str, batch: Batch) -> Result<()> {
         let current = self.settings.current();
         ensure!(
-            current.train_repositories.contains(repo)
+            (current.train_repositories.contains(repo)
+                || (batch == Batch::Single && current.write_v5))
                 && (!matches!(batch, Batch::Host(_)) || current.figures.batch > 0),
             "train dispatch paused"
         );
@@ -1552,6 +1660,8 @@ impl Lander {
 }
 
 struct Candidate<'a> {
+    alone: bool,
+    flow: Option<crate::flow::Flow>,
     ask: &'a LandAsk,
     answered: Asked,
     view: View,
@@ -1636,6 +1746,7 @@ impl Lander {
             };
             let proof = proving.wait(&gate).await?;
             checks.push(MemberCheck {
+                planned: c.flow.as_ref(),
                 ask: c.ask,
                 gate,
                 proof,
@@ -1654,6 +1765,10 @@ impl Lander {
         *r.heard.lock().expect("heard") = Some(Vec::new());
         let stack = work.stack;
         let allowed = || {
+            ensure!(
+                s.write_v5 == self.settings.current().write_v5,
+                "v5 writer setting changed"
+            );
             if stack {
                 let now = self.settings.current();
                 ensure!(
@@ -1681,7 +1796,14 @@ impl Lander {
                 .iter()
                 .any(|a| a.request == c.ask.request)
         }) {
-            result?;
+            if let Err(e) = result {
+                if e.is::<crate::journal::PushRefused>()
+                    && let Some(action) = journal.flow_retry().await
+                {
+                    return Err(e.context(action));
+                }
+                return Err(e);
+            }
             anyhow::bail!("train did not land");
         }
         Ok(())

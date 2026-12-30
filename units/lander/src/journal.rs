@@ -3166,6 +3166,10 @@ impl Journal {
             )
             .await?;
         let asked = gate.asked.map_err(|why| anyhow::anyhow!("{why}"))?;
+        ensure!(
+            decision.flow.mark.is_none(),
+            "flow rules changed, re-form as a train"
+        );
         let before = decision.before(self.hub.as_ref()).await?;
         self.unspent(&staged, &mark, &primary)?;
         let record = Record {
@@ -3388,6 +3392,31 @@ impl Journal {
         };
         self.sent = Sent::Yes(refusal);
         Err(PushRefused(message).into())
+    }
+
+    /// Only after Git settlement. A new judgement checks the current
+    /// head and all needs again even when Forge supplied no detail.
+    pub(crate) async fn flow_retry(&self) -> Option<&'static str> {
+        let record = self.record()?;
+        let train = &record.train.as_ref()?.attempt;
+        if train.v != 5 {
+            return None;
+        }
+        let Sent::Yes(Some(refusal)) = &self.sent else {
+            return Some("wait, then judge again");
+        };
+        let revision = crate::review_policy::PolicyDoc::current_revision(self.hub.as_ref()).await;
+        let now = self.hub.clock().now();
+        let expired = record
+            .prefix()
+            .map(|m| &m.review)
+            .chain([&record.review])
+            .filter_map(|r| r.judged.as_ref()?.get("exceptions")?.as_array())
+            .flatten()
+            .filter_map(|e| hgl_ai_kit::clock::parse_stamp(e["until"].as_str()?))
+            .any(|end| now >= end);
+        let changed = expired || revision.is_ok_and(|rev| rev != train.land.rules_rev);
+        Some(refusal.action(changed, self.train_refusals() > 1))
     }
 
     /// The local deadline, without a read. A takeover still needs the
