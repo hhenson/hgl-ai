@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-type Reply = (String, i32, String);
+type Reply = (String, i32, String, String);
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Script(Arc<Mutex<VecDeque<Reply>>>);
@@ -14,7 +14,7 @@ pub(crate) struct Script(Arc<Mutex<VecDeque<Reply>>>);
 impl Script {
     pub(crate) fn next(&self, args: &[std::ffi::OsString]) -> std::process::Output {
         let mut script = self.0.lock().unwrap();
-        let (expected, code, out) = script
+        let (expected, code, out, err) = script
             .pop_front()
             .unwrap_or_else(|| panic!("unexpected Git call {args:?}"));
         let actual = args
@@ -29,7 +29,7 @@ impl Script {
         std::process::Output {
             status: std::process::ExitStatus::from_raw(code << 8),
             stdout: out.into(),
-            stderr: vec![],
+            stderr: err.into(),
         }
     }
 
@@ -37,8 +37,17 @@ impl Script {
         self.0.lock().unwrap().extend(
             steps
                 .iter()
-                .map(|(cmd, code, out)| (cmd.to_string(), *code, out.to_string())),
+                .map(|(cmd, code, out)| (cmd.to_string(), *code, out.to_string(), String::new())),
         );
+    }
+
+    fn expect_failure(&self, cmd: &str, code: i32, stderr: &str) {
+        self.0.lock().unwrap().push_back((
+            cmd.to_string(),
+            code,
+            String::new(),
+            stderr.to_string(),
+        ));
     }
 
     pub(crate) fn done(&self) {
@@ -85,6 +94,54 @@ pub(crate) fn fixture() -> Fixture {
         file,
         script,
     }
+}
+
+const FETCH: &str = "fetch --quiet origin";
+const MOVED: &str =
+    "error: cannot lock ref 'refs/remotes/origin/other': is at 2a758d1d but expected 73f904f5";
+
+#[test]
+fn a_fetch_retries_a_moved_ref_and_succeeds() {
+    let f = fixture();
+    let clone = f.trees.layout.clone_dir(&f.file.repo).unwrap();
+    f.script
+        .expect_failure(FETCH, 1, &format!("remote: counting objects\n{MOVED}"));
+    f.script.expect(&[(FETCH, 0, "")]);
+    f.trees.fetch_origin(&clone, None).unwrap();
+    f.script.done();
+}
+
+#[test]
+fn a_fetch_returns_the_fourth_lock_error() {
+    let f = fixture();
+    let clone = f.trees.layout.clone_dir(&f.file.repo).unwrap();
+    let spec = "+refs/heads/topic:refs/remotes/origin/topic";
+    let command = format!("{FETCH} {spec}");
+    for _ in 0..3 {
+        f.script.expect_failure(&command, 1, MOVED);
+    }
+    let held = "error: cannot lock ref 'refs/remotes/origin/topic': File exists";
+    f.script.expect_failure(&command, 1, held);
+    let result = f.trees.fetch_origin(&clone, Some(spec));
+    assert!(matches!(result, Err(TreeError::Git { code: Some(1), stderr, .. }) if stderr == held));
+    f.script.done();
+}
+
+#[test]
+fn a_fetch_returns_other_errors_immediately() {
+    let f = fixture();
+    let clone = f.trees.layout.clone_dir(&f.file.repo).unwrap();
+    for message in [
+        "fatal: couldn't find remote ref refs/heads/topic",
+        "remote: error: cannot lock ref 'refs/heads/topic'\nfatal: remote rejected fetch",
+    ] {
+        f.script.expect_failure(FETCH, 128, message);
+        let result = f.trees.fetch_origin(&clone, None);
+        assert!(
+            matches!(result, Err(TreeError::Git { code: Some(128), stderr, .. }) if stderr == message)
+        );
+    }
+    f.script.done();
 }
 
 #[test]
