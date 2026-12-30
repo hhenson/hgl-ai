@@ -38,8 +38,9 @@ and files.
    read `contracts/` too, some of them in its integration tier. After its first task
    the kit's interface only grows, as a contract does.
 3. **A lock file of the kit or of a unit takes its third-party packages only at the
-   versions that the root `Cargo.lock` names,** from the same source. A package that v2
-   does not have needs a change to v2 first.
+   versions that the root `Cargo.lock` names,** from the same source, while v2 is in the
+   tree. A package that v2 does not have needs a change to v2 first. Without that file it
+   takes them from a registry, never from Git, and `lock-lag` reports the versions behind.
 4. **Contracts come before units and only grow.** One that proves wrong gets a new
    major version beside it; nothing is deployed, so that costs little.
 5. **Code is moved, never linked, and not written again without a reason.** A unit
@@ -67,15 +68,13 @@ and files.
 
 `checks change` counts sleeps, polling loops and time-outs in the test code of the units
 and the kit (`test-sleeps`, `units/checks/README.md`); the rules of `AGENTS.md` on real
-time and real processes in tests hold for v3 by review. v2's counts read `crates/` only, and
-`structure`'s count of `FakeGh` and `deployment-literals` leave the three v3
-directories out: `checks` takes the second over (`literals`) and the first stays open.
+time and real processes in tests hold for v3 by review. v2's counts read `crates/` only.
 
 ## The rest of the repository
 
 In v3 the unit `repository` (`contracts/README.md`) gates paths outside `units/`, `kit/`
-and `contracts/`. The root `recipe.toml` checks test separation, the context layer
-`AGENTS.md`, deployment literals and structure. The root `tests.toml` runs the regression
+and `contracts/`. The root `recipe.toml` checks test separation, scripts, the context layer
+`AGENTS.md` and deployment literals. The root `tests.toml` runs the regression
 tests of the separation check. The landing rehearsal belongs to the root
 `integration.toml`.
 The owner's landing settings, `units.repository.paths`, list what it covers, and v3
@@ -101,12 +100,10 @@ refuses every other path (hgl-ai#3546, hgl-ai#3591):
 - **`ci/v3-*`** stay when v2 goes: the nightly run uses the gate script and its helpers
   (hgl-ai#6719). Their proof, `ci/v3-gate-test.sh`, compiles its fixtures, which v3's tester
   never does. It is v2's nightly step `v3-gate-integration`, and is run by hand after that.
-- **`literals`** needs v2's `ci/deployment-literals.tsv`: a change that must edit that list
-  is v2's to land. The change that retires v2 first extends the rule of `units/checks` to
-  the paths of this list.
-- **`structure`** needs v2's `crates/ci` and `ci/structure-baseline.tsv` (hgl-ai#3653). Its
-  counts are of `crates/` and go with v2. The change that retires v2 first moves its rule on
-  Python, Ruby and Perl files and `scratch-prototypes/` to `units/checks`.
+- **`literals`** reads these paths too, and `ci/v3-literals.tsv` lists what a file here
+  keeps, with the reason. The list lands with the file: it is in the same area.
+- **`script`**, a rule of `checks units`, holds Python, Ruby and Perl files to
+  `scratch-prototypes/`. It took over from v2's `structure`, whose counts were of `crates/`.
 
 Cargo, Clippy and rustup search the parent directories, so `.cargo/`, `clippy.toml` and
 `rust-toolchain.toml` reach the build of every unit, and the gate of `repository` builds no
@@ -128,10 +125,10 @@ it.
   merge base nothing is judged, whatever the working copy holds.
 - **The compiler:** where the tree has `rust-toolchain.toml`, the run states the `rustc` in
   force and refuses one that is not of the series that the file names (hgl-ai#3907).
-- **Lock files:** rule 3, for each package that the run gates, by
-  `hgl-ai-ci v3-locks`. A lock is read as v2's `cargo_gaps` reads one: each entry
-  has a name and a version, and one with a `source` must be in the root lock with
-  that name, version and source.
+- **Lock files:** rule 3, for the kit and each unit, by `checks units` (`lock-source`,
+  `lock-lag`). Each entry has a name and a version. One with a `source` must be in the
+  root lock with that name, version and source while git tracks a root lock, and comes
+  from a registry when it tracks none.
 - **A unit:** in `units/<unit>/`, `cargo fmt --check`,
   `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. The
   script also lints the integration tests, and runs none:
@@ -188,9 +185,9 @@ it.
   in place of the change and lock rules: `change --base BASE` (a run with no base
   judges no change), `contracts --base BASE` (without a base, the contracts' files
   alone), `units` (the units' files and the lock rule) and `literals` (no host name,
-  home path or owner login in the three directories). Exit 0 passes; a finding names
-  the rule and the file. A refused change runs no other command. hgl-ai#2389 moved the
-  two file checks of `crates/ci/src/v3.rs` and v2's `deployment-literals` rule there,
+  home path or owner login in the three directories, nor elsewhere without a row of
+  `ci/v3-literals.tsv`). Exit 0 passes; a finding names the rule and the file. A
+  refused change runs no other command. hgl-ai#2389 moved the two file checks of `crates/ci/src/v3.rs` and v2's `deployment-literals` rule there,
   and hgl-ai#2438 proves from the gate, in fixtures, that each rule rejects its case.
 
 A tool that the run needs and the builder lacks (`cargo`, `nats-server`; for `--hub`

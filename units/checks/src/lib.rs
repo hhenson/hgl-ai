@@ -25,6 +25,7 @@ pub mod recipe;
 mod release_workflow;
 pub mod rust_source;
 pub mod schema;
+mod scripts;
 pub mod skills;
 pub mod source;
 mod test_code;
