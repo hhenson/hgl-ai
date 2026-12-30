@@ -181,10 +181,15 @@ impl Default for Forges {
 struct Snapshot {
     /// Root's own directory, better on another disk. Made if missing.
     dir: PathBuf,
+    /// An earlier after-snapshot generation accepted on runs without a hub upgrade.
+    accept: Option<String>,
 }
 impl Default for Snapshot {
     fn default() -> Self {
-        Self { dir: snapshots() }
+        Self {
+            dir: snapshots(),
+            accept: None,
+        }
     }
 }
 
@@ -1634,8 +1639,22 @@ impl Owner<'_> {
         self.protected(&dir.join("x"))?;
         // Each snapshot stops the hub, which a running service would lose.
         // So one from before a reload is enough where this run does not change the hub.
+        let mut accepted = None;
+        if !upgrade && let Some(generation) = &plan.snapshot.accept {
+            ensure!(
+                generation.len() >= 12 && generation.bytes().all(|b| b.is_ascii_hexdigit()),
+                "snapshot.accept must contain at least 12 hexadecimal digits"
+            );
+            let path = snapshot(dir, "after", generation);
+            ensure!(
+                self.taken(&path),
+                "snapshot.accept names {}, which is not there",
+                path.display()
+            );
+            accepted = Some(path);
+        }
         let after = |generation: &String| self.taken(&snapshot(dir, "after", generation));
-        let copied = !upgrade && generations.iter().any(after);
+        let copied = !upgrade && (accepted.is_some() || generations.iter().any(after));
         if !copied {
             self.install(v3(), &["hub", "free"], String::new(), limit)?;
         }
@@ -1705,7 +1724,9 @@ impl Owner<'_> {
                 report!("v3 hub:");
                 self.install(v3(), &["apply"], hub_text.clone(), limit)?;
             }
-            if copied {
+            if let Some(path) = &accepted {
+                report!("accepted snapshot {}", path.display());
+            } else if copied {
                 report!("the snapshot from after the hub's upgrade is already there");
             } else {
                 let ([now, _], _) = profile()?;
@@ -2658,6 +2679,47 @@ mod tests {
         let ran = host.run().unwrap();
         assert_eq!(copies(&ran), 0);
         assert!(!ran.iter().any(|c| c == "hub free"));
+    }
+
+    #[test]
+    fn an_explicit_snapshot_is_checked_only_without_a_hub_upgrade() {
+        let host = Host::new();
+        host.reloaded.set(true);
+        let accept = |generation: &str| {
+            host.plan(|t| {
+                t["snapshot"]
+                    .as_table_mut()
+                    .unwrap()
+                    .insert("accept".into(), generation.to_owned().into());
+            });
+        };
+
+        // An upgrade ignores the field and takes its own snapshots.
+        accept("malformed");
+        let ran = host.run().unwrap();
+        assert!(ran.iter().any(|step| step == "apply"));
+        assert_eq!(ran.iter().filter(|step| *step == "copy store").count(), 2);
+        let current = host.file("base/backup/v3/after-bbbbbbbbbbbb");
+        assert!(current.join("manifest.json").is_file());
+
+        for malformed in ["abcdef12345", "abcdef12345g"] {
+            accept(malformed);
+            let why = host.run().unwrap_err();
+            assert!(why.contains("at least 12 hexadecimal digits"), "{why}");
+        }
+        accept("eeeeeeeeeeee");
+        let why = host.run().unwrap_err();
+        assert!(why.contains("/backup/v3/after-eeeeeeeeeeee"), "{why}");
+
+        // Only the earlier snapshot is available after further reloads.
+        let earlier = host.file("base/backup/v3/after-dddddddddddd");
+        fs::rename(current, &earlier).unwrap();
+        accept("dddddddddddd");
+        let ran = host.run().unwrap();
+        assert!(
+            !ran.iter()
+                .any(|step| step == "copy store" || step == "hub free")
+        );
     }
 
     #[test]

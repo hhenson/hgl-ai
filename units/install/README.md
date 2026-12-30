@@ -1459,6 +1459,8 @@ answer_mib = 4                      # the largest answer of the forge or its dat
 
 [snapshot]                          # made if missing, better on another disk
 dir = "/var/backups/hgl-v3"         # the default
+# accept = "<generation>"           # use an earlier after-snapshot on runs without a hub upgrade
+#                                   # at least 12 hexadecimal digits
 
 [forge]
 adaptor = "v3-forge"                # the default: the adaptor's user
