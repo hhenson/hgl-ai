@@ -734,7 +734,8 @@ leaves both refs unchanged. If the first relevant turn is a review for
 `Demo` issue 13 at 4200, it matches `demo` issue 13. The receiver reports
 `after` 4110 and `found` 4200 in `receiver-refusal.v2`.
 
-Separately, a later `evt.forge.issue` that passes step 4 does not refuse the push.
+The receipt at 4105 is one for a member, such as PR 12. A later receipt or
+`evt.forge.issue` that passes step 4 does not refuse the push.
 
 Use the line prefix `hgl-refused-v2 ` for refusals of recognized v5, v6 and
 v7 attempts with a readable nonce. Report the first blocking EVT message
