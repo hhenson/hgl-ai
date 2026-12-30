@@ -191,7 +191,7 @@ impl Fixture {
                 r#"
 case "$1" in
 tree)
-    if [ -x bin/tree ]; then
+    if [ -L bin/tree ]; then
         if [ "$2" = make ]; then cp "$4" tree-request; fi
         export GIT_CONFIG_GLOBAL="$PWD/gitconfig" GIT_CONFIG_NOSYSTEM=1
         exec bin/tree "$@"
@@ -751,6 +751,11 @@ impl Fixture {
         let build_dir = std::env::var_os("HGL_AI_BUILD_DIR")
             .expect("run the Roles integration recipe to build Tree");
         let binary = PathBuf::from(build_dir).join("tree/debug/tree");
+        assert!(
+            binary.is_file(),
+            "missing staged Tree at {}",
+            binary.display()
+        );
         std::os::unix::fs::symlink(binary, self.root.join("bin/tree")).unwrap();
         fs::rename(self.root.join("work/demo-12"), self.root.join("seed")).unwrap();
         fs::rename(&self.forge, self.root.join("demo.git")).unwrap();

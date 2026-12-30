@@ -1,12 +1,13 @@
 #!/bin/sh
 set -eu
-# The checkout integration recipe calls this hook without arguments.
-# A builder can also call it without arguments from an earlier recipe.
-if [ "$#" -eq 0 ] && [ -z "${HGL_AI_BUILD_ID:-}" ]; then
-    exec cargo build --locked --manifest-path ../tree/Cargo.toml --bin tree \
+# The shared integration recipe calls this hook without arguments, even with a build ID.
+if [ "$#" -eq 0 ]; then
+    cargo build --locked --manifest-path ../tree/Cargo.toml --bin tree \
         --target-dir "${HGL_AI_BUILD_DIR:?}/tree"
-fi
-if [ "$#" -gt 0 ]; then
+    # An earlier builder recipe also calls this script without arguments and needs
+    # the release pack. The current release recipe passes --release.
+    [ -n "${HGL_AI_BUILD_ID:-}" ] || exit 0
+else
     [ "$#" -eq 1 ] && [ "$1" = --release ] || exit 2
 fi
 
