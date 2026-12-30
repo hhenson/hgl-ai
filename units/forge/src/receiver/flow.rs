@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 mod evidence;
 #[cfg(test)]
 mod tests;
-pub(super) use evidence::verify;
+pub(super) use evidence::{identity, verify};
 
 pub(super) const RULES: &str = "$KV.doc_rules.rules";
 const NEEDS: [&str; 7] = [

@@ -5,10 +5,14 @@ use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
     Message, Place,
     hub::{EVENTS, is_host, key_token, nats::API_PREFIX},
+    testing::player::Contracts,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+
+mod others;
+pub(in crate::receiver) use others::{Related, related};
 
 const TURN: &str = "evt.bridge.turn";
 /// The published single-rules example binds the common event set.
@@ -36,7 +40,14 @@ pub(in crate::receiver) struct Tasks {
     pub flow: Option<Value>,
     pub repo: String,
     numbers: BTreeSet<u64>,
+    /// The heads and merges of the members and the tree under the gate. The
+    /// base is not among them: the gates of other changes name it too.
+    commits: BTreeSet<String>,
     pub members: BTreeMap<u64, u64>,
+    /// What the members rest on beside their own numbers. Each process reads
+    /// it from the bound risk records itself. Without it only turns can pass.
+    #[serde(skip)]
+    pub related: Option<Related>,
 }
 
 impl Tasks {
@@ -52,7 +63,13 @@ impl Tasks {
         };
         let mut numbers = BTreeSet::new();
         let mut tasks = BTreeMap::new();
+        let mut commits = BTreeSet::new();
+        let mut commit = |v: &Value| commits.extend(v.as_str().map(str::to_owned));
+        commit(&land["tip"]);
+        commit(&land["tree"]);
         for m in members {
+            commit(&m["head"]);
+            commit(&m["merge"]);
             ensure!(
                 m.get("repo")
                     .is_none_or(|r| r.as_str().is_some_and(|s| s.eq_ignore_ascii_case(repo))),
@@ -72,7 +89,9 @@ impl Tasks {
             flow: None,
             repo: repo.into(),
             numbers,
+            commits,
             members: tasks,
+            related: None,
         })
     }
 
@@ -234,7 +253,13 @@ fn tail(info: &Value, bounds: &[Bound], previous: u64) -> Result<u64> {
     Ok(last)
 }
 
-fn event(tasks: &Tasks, bounds: &[Bound], seq: u64, subject: &str, data: &[u8]) -> Result<()> {
+fn event(
+    tasks: &Tasks,
+    bounds: &[Bound],
+    seq: u64,
+    (subject, data): (&str, &[u8]),
+    contracts: &mut Option<Contracts>,
+) -> Result<()> {
     crate::receiver::unique::check(data)?;
     let message = Message::decode(data, Place::new(EVENTS, seq))
         .ok()
@@ -250,7 +275,13 @@ fn event(tasks: &Tasks, bounds: &[Bound], seq: u64, subject: &str, data: &[u8]) 
     else {
         return Ok(());
     };
-    if subject == TURN && tasks.unrelated(&serde_json::from_slice(data)?) {
+    let wire = serde_json::from_slice(data)?;
+    let passes = if subject == TURN {
+        tasks.unrelated(&wire)
+    } else {
+        tasks.others(&message, &wire, bounds, contracts)
+    };
+    if passes {
         return Ok(());
     }
     Err(Passed {
@@ -262,13 +293,59 @@ fn event(tasks: &Tasks, bounds: &[Bound], seq: u64, subject: &str, data: &[u8]) 
     .into())
 }
 
+/// What the last check reads of EVT.
+trait Events {
+    async fn info(&self) -> Result<Value>;
+    async fn read(&self, seq: u64) -> Result<(String, Vec<u8>)>;
+}
+
+impl Events for Reader {
+    async fn info(&self) -> Result<Value> {
+        self.ask(format!("{API_PREFIX}.STREAM.INFO.{EVENTS}"), json!({}))
+            .await
+    }
+
+    async fn read(&self, seq: u64) -> Result<(String, Vec<u8>)> {
+        self.event_at(seq).await
+    }
+}
+
+/// Read every place up to one fixed tail. Events that arrive meanwhile do not
+/// move it, so steady traffic cannot keep an attempt here.
+async fn scan(source: &impl Events, bounds: &[Bound], tasks: &Tasks) -> Result<()> {
+    let after = bounds
+        .iter()
+        .filter(|b| b.stream == EVENTS)
+        .map(|b| b.after)
+        .min()
+        .context("missing EVT bounds")?;
+    let end = tail(&source.info().await?, bounds, after)?;
+    let mut contracts = None;
+    let mut seq = after;
+    while seq < end {
+        seq += 1;
+        let read = source.read(seq).await.and_then(|(subject, data)| {
+            let found = (subject.as_str(), data.as_slice());
+            event(tasks, bounds, seq, found, &mut contracts)
+        });
+        if let Err(error) = read {
+            if error.is::<Passed>() {
+                // Do not attribute a blocking place to a replacement stream.
+                tail(&source.info().await?, bounds, end)?;
+                return Err(error);
+            }
+            return Err(error.context(format!("unreadable EVT place {seq}")));
+        }
+    }
+    tail(&source.info().await?, bounds, end)?;
+    Ok(())
+}
+
 impl Reader {
     /// Check the bound and stream identity and return the retained floor.
     /// The floor can advance during a scan as old events expire.
     pub(in crate::receiver) async fn coverage(&self, b: &Bound, previous: u64) -> Result<u64> {
-        let info = self
-            .ask(format!("{API_PREFIX}.STREAM.INFO.{EVENTS}"), json!({}))
-            .await?;
+        let info = self.info().await?;
         tail(&info, std::slice::from_ref(b), previous)?;
         Ok(info["state"]["first_seq"]
             .as_u64()
@@ -287,32 +364,7 @@ impl Reader {
         for b in bounds.iter().filter(|b| b.stream != EVENTS) {
             self.unchanged(std::slice::from_ref(b)).await?;
         }
-        let after = bounds
-            .iter()
-            .filter(|b| b.stream == EVENTS)
-            .map(|b| b.after)
-            .min()
-            .context("missing EVT bounds")?;
-        let info = || self.ask(format!("{API_PREFIX}.STREAM.INFO.{EVENTS}"), json!({}));
-        let end = tail(&info().await?, bounds, after)?;
-        let mut seq = after;
-        while seq < end {
-            seq += 1;
-            let read = self
-                .event_at(seq)
-                .await
-                .and_then(|(subject, data)| event(tasks, bounds, seq, &subject, &data));
-            if let Err(error) = read {
-                if error.is::<Passed>() {
-                    // Do not attribute a blocking place to a replacement stream.
-                    tail(&info().await?, bounds, end)?;
-                    return Err(error);
-                }
-                return Err(error.context(format!("unreadable EVT place {seq}")));
-            }
-        }
-        tail(&info().await?, bounds, end)?;
-        Ok(())
+        scan(self, bounds, tasks).await
     }
 }
 
@@ -343,13 +395,8 @@ mod tests {
     fn every_name_must_agree_and_avoid_both_numbers_of_each_member() {
         let (tasks, bounds) = evidence();
         let read = |wire: &Value| {
-            event(
-                &tasks,
-                &bounds,
-                4200,
-                TURN,
-                &serde_json::to_vec(wire).unwrap(),
-            )
+            let data = serde_json::to_vec(wire).unwrap();
+            event(&tasks, &bounds, 4200, (TURN, data.as_slice()), &mut None)
         };
         let mut wire = turn();
         wire["body"]["seat"]["repo"] = json!("Demo");
@@ -395,23 +442,26 @@ mod tests {
     #[test]
     fn a_later_turn_read_never_moves_the_receipt_bound() {
         let (tasks, bounds) = evidence();
+        let event = |seq, subject: &str, data: &[u8]| {
+            event(&tasks, &bounds, seq, (subject, data), &mut None)
+        };
         let mut wire = turn();
         wire["env"]["about"]["pr"] = json!(12);
         let data = serde_json::to_vec(&wire).unwrap();
-        event(&tasks, &bounds, 4110, TURN, &data).unwrap();
-        assert!(event(&tasks, &bounds, 4111, TURN, &data).is_err());
+        event(4110, TURN, &data).unwrap();
+        assert!(event(4111, TURN, &data).is_err());
         let subject = "evt.roles.receipt";
         assert!(
-            event(&tasks, &bounds, 4105, subject, &data)
+            event(4105, subject, &data)
                 .unwrap_err()
                 .downcast_ref::<Passed>()
                 .is_none()
         );
         wire["env"]["kind"] = json!(subject);
         let data = serde_json::to_vec(&wire).unwrap();
-        let err = event(&tasks, &bounds, 4105, subject, &data).unwrap_err();
+        let err = event(4105, subject, &data).unwrap_err();
         assert_eq!(err.downcast_ref::<Passed>().unwrap().after, 4100);
-        assert!(event(&tasks, &bounds, 4101, "evt.other.event", b"bad").is_err());
+        assert!(event(4101, "evt.other.event", b"bad").is_err());
     }
 
     #[test]
