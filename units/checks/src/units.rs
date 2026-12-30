@@ -1,7 +1,8 @@
 //! The `units` command: each `unit.toml` names contracts that exist; a version that is
 //! consumed and that no unit provides is reported; a lock file takes its third-party
-//! packages only at versions that the root `Cargo.lock` names; third-party versions that
-//! lag are reported; each unit has a `recipe.toml` and a `tests.toml` of the right form,
+//! packages only at versions that the root `Cargo.lock` names, or from any registry where
+//! git tracks no root lock; third-party versions that lag are reported; Python, Ruby and Perl
+//! files stay in `scratch-prototypes/`, which nothing links to and the farm never names; each unit has a `recipe.toml` and a `tests.toml` of the right form,
 //! its recipe builds every platform of its `unit.toml` and of `units/release/release.toml`
 //! (with the release's target and build options) or records each in `left_out`,
 //! `units/release/recipe.toml` builds each package of `units/release/release.toml` or
@@ -9,10 +10,10 @@
 //! of the unit.
 //!
 //! Rules: `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`,
-//! `lock-source`, `lock-lag` and `unit-read`. v2 has no code for the first three,
+//! `lock-source`, `lock-lag`, `script` and `unit-read`. v2 has no code for the first three,
 //! `release-list`, `lock-lag` and `unit-read`: they are new and small. `recipe` and `tests`
 //! are `crate::recipe`, copied from v2's `Recipe`; `lock-source` is `crate::locks`, moved
-//! from v2's `v3-locks`.
+//! from v2's `v3-locks`; `script` is `crate::scripts`, from v2's `structure`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -5941,6 +5942,7 @@ pub fn check(input: &Input) -> Result<Report> {
     let mut out = Report::new("units");
     crate::tiers::check(head, &paths, &mut out)?;
     crate::release_workflow::check(head, &paths, &mut out)?;
+    out.extend(crate::scripts::check(head, &paths)?);
     let tracked: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
     let units: BTreeSet<&str> = paths
         .iter()
@@ -6194,34 +6196,44 @@ pub fn check(input: &Input) -> Result<Report> {
         }
     }
     if !locks_of.is_empty() {
-        let known = match head.read("Cargo.lock")? {
-            None => {
-                out.push(Finding::new(
-                    "lock-source",
-                    "Cargo.lock",
-                    "the root lock is missing",
-                ));
+        // v2's root lock names the versions, as long as git tracks one. Without it the
+        // locks of v3 are compared with each other alone.
+        let rooted = tracked.contains("Cargo.lock");
+        let root = match rooted {
+            false => Ok(BTreeSet::new()),
+            true => match head.read("Cargo.lock")? {
+                None => Err("tracked by git and not on the disk".to_owned()),
+                Some(text) => locks::sourced(&text),
+            },
+        };
+        let mut known = match root {
+            Ok(known) => Some(known),
+            Err(message) => {
+                out.push(Finding::new("lock-source", "Cargo.lock", message));
                 None
             }
-            Some(text) => match locks::sourced(&text) {
-                Ok(known) => Some(known),
-                Err(message) => {
-                    out.push(Finding::new("lock-source", "Cargo.lock", message));
-                    None
-                }
-            },
         };
         let mut read = Vec::new();
         for lock in locks_of {
-            match head.read(&lock)? {
+            let text = match tracked.contains(lock.as_str()) {
+                true => head.read(&lock)?,
+                false => None,
+            };
+            match text {
                 None => out.push(Finding::new(
                     "lock-source",
                     &lock,
                     "missing; a v3 package keeps its own lock file",
                 )),
                 Some(text) => {
-                    if let Some(known) = &known {
-                        out.extend(locks::lock_errors(&lock, &text, known));
+                    if rooted {
+                        if let Some(known) = &known {
+                            out.extend(locks::lock_errors(&lock, &text, known));
+                        }
+                    } else {
+                        let (found, errors) = locks::from_registry(&lock, &text);
+                        out.extend(errors);
+                        known.get_or_insert_default().extend(found);
                     }
                     read.push((lock, text));
                 }
@@ -6633,11 +6645,31 @@ mod tests {
         kit.0
             .insert("kit/Cargo.lock".into(), lock(&[("serde", "1.0.200")]));
         assert_eq!(judged(kit), []);
-        // With no root lock, no lock can be judged.
+    }
+
+    /// v2's root lock goes with v2.
+    #[test]
+    fn with_no_root_lock_the_locks_are_judged_by_each_other() {
+        let at = "units/tree/Cargo.lock";
+        let judged_with = |text: Option<&str>| {
+            let mut tree = with(at, text);
+            tree.0.remove("Cargo.lock");
+            judged(tree)
+        };
+        let source = ("lock-source", at.to_owned());
+        assert_eq!(judged_with(Some(&lock(&[("serde", "1.0.200")]))), []);
+        assert_eq!(judged_with(Some(&lock(&[("anyhow", "1.0.1")]))), []);
         assert_eq!(
-            judged(with("Cargo.lock", None)),
-            [("lock-source", "Cargo.lock".to_owned())]
+            judged_with(Some(&lock(&[("serde", "1.0.199")]))),
+            [("lock-lag", at.to_owned())]
         );
+        // A registry has two spellings in a lock.
+        let sparse = lock(&[("serde", "1.0.200")]).replace("registry+", "sparse+");
+        assert_eq!(judged_with(Some(&sparse)), []);
+        let git = lock(&[("serde", "1.0.200")]).replace("registry+", "git+");
+        for bad in [None, Some("[[package]\n"), Some(git.as_str())] {
+            assert_eq!(judged_with(bad), std::slice::from_ref(&source), "{bad:?}");
+        }
     }
 
     fn findings(tree: Mem) -> Vec<(&'static str, String, String)> {

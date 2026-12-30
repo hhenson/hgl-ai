@@ -1,8 +1,7 @@
 //! A tester runs the test programs from an extracted pack, with no checkout. Embed
 //! what they read from the repository: the contract examples the player reads as a
-//! directory, the repository's recipes, which `integration/git_units.rs` validates, and the
-//! list of default test sources, which `tests/contracts.rs` holds the release
-//! tests to. `src/embed.rs` finds them and refuses a link.
+//! directory, and the list of default test sources, which `tests/contracts.rs` holds the
+//! release tests to. `src/embed.rs` finds them and refuses a link.
 use std::{
     env, fs,
     io::{self, Write},
@@ -44,16 +43,6 @@ fn main() -> io::Result<()> {
         )?);
     }
     list(out, "examples.rs", root, &examples)?;
-
-    // The recipes are the top-level `*.toml` files of `recipes/`, as the test reads them.
-    let root = Path::new("../../recipes");
-    println!("cargo:rerun-if-changed={}", root.display());
-    list(
-        out,
-        "recipes.rs",
-        root,
-        &embed::data_files(root, &["toml"], false)?,
-    )?;
 
     println!("cargo:rerun-if-changed=tests");
     let sources = embed::test_sources(Path::new("tests"))?;

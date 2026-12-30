@@ -1,7 +1,7 @@
 //! The literals command in git fixtures (integration tier): the program, run in a real
 //! repository, reads its tracked files. v2's `crates/ci/tests/deployment.rs`, moved: the
 //! baseline, generated-asset and provenance tests are not carried (v2's, with the baseline
-//! they test); the others are, on the three v3 directories.
+//! they test); the others are. `ci/v3-literals.tsv` is read as git tracks it.
 
 #[path = "../tests/support/mod.rs"]
 mod support;
@@ -49,7 +49,7 @@ host = "git@remote.company.io"
 }
 
 #[test]
-fn reads_tracked_files_of_the_v3_directories_only() {
+fn reads_the_tracked_files_of_v3_and_of_the_repository() {
     let repo = Fixture::new();
     repo.init();
     let source = "const HUB: &str = \"nats://runtime.corp.net\";\n";
@@ -57,6 +57,11 @@ fn reads_tracked_files_of_the_v3_directories_only() {
         "units/demo/src/main.rs",
         "kit/src/lib.rs",
         "contracts/demo/README.md",
+        "README.md",
+        ".github/CODEOWNERS",
+        "ci/test-run.sh",
+        "docs/design.md",
+        "examples/demo.toml",
         "crates/demo/src/lib.rs",
         "unitsx/src/lib.rs",
     ] {
@@ -72,14 +77,32 @@ fn reads_tracked_files_of_the_v3_directories_only() {
             "units/demo/src/main.rs:1",
             "kit/src/lib.rs:1",
             "contracts/demo/README.md:1",
+            "README.md:1",
+            ".github/CODEOWNERS:1",
+            "ci/test-run.sh:1",
+            "docs/design.md:1",
         ],
     );
-    for left in ["crates/", "unitsx/", "untracked"] {
+    for left in ["crates/", "unitsx/", "examples/", "untracked"] {
         assert!(
             !stdout.contains(left) && !stderr.contains(left),
             "{stdout}{stderr}"
         );
     }
+}
+
+#[test]
+fn only_a_tracked_list_exempts_a_literal() {
+    let repo = Fixture::new();
+    repo.init();
+    let list = "ci/v3-literals.tsv";
+    repo.write("docs/a.md", "nats://runtime.corp.net\n");
+    repo.stage();
+    repo.write(list, "docs/a.md\truntime.corp.net\tan example\n");
+    let refused = ["docs/a.md:1: deployment-literal: authority runtime.corp.net"];
+    assert_output(repo.check(COMMAND, &[]), 3, &refused);
+    repo.git(&["add", list]);
+    assert_output(repo.check(COMMAND, &[]), 0, &["literals: pass"]);
 }
 
 #[test]
