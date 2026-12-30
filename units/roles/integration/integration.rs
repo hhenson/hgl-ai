@@ -9,6 +9,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::OnceLock,
 };
 hgl_ai_kit::command_player_test!();
 #[path = "ask/mod.rs"]
@@ -191,7 +192,11 @@ impl Fixture {
                 r#"
 case "$1" in
 tree)
-    if [ "$2" = remove ]; then
+    if [ -L bin/tree ]; then
+        if [ "$2" = make ]; then cp "$4" tree-request; fi
+        export GIT_CONFIG_GLOBAL="$PWD/gitconfig" GIT_CONFIG_NOSYSTEM=1
+        exec bin/tree "$@"
+    elif [ "$2" = remove ]; then
         echo "$*" >>removals
         # Hold tree until roles stops it, or answer outside the examples.
         if [ -p hold ]; then echo held >started; exec cat hold; fi
@@ -740,6 +745,139 @@ fn assert_writer(r: &Value, j: &Value, start: &str) {
     assert_eq!(r["record"]["can_write"], true);
     assert_eq!(r["record"]["family"], j["binding"]["family"]);
     assert_eq!(r["record"]["start_head"], start);
+}
+
+impl Fixture {
+    fn use_real_tree(&mut self) {
+        static TREE: OnceLock<PathBuf> = OnceLock::new();
+        let binary = TREE.get_or_init(|| {
+            let build_dir = std::env::var_os("HGL_AI_BUILD_DIR")
+                .expect("run the Roles integration recipe to build Tree");
+            let target = PathBuf::from(build_dir).join("tree");
+            let status = Command::new(env!("CARGO"))
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .args([
+                    "build",
+                    "--locked",
+                    "--manifest-path",
+                    "../tree/Cargo.toml",
+                    "--bin",
+                    "tree",
+                    "--target-dir",
+                ])
+                .arg(&target)
+                .status()
+                .unwrap();
+            assert!(status.success(), "could not build Tree: {status}");
+            target.join("debug/tree")
+        });
+        assert!(
+            binary.is_file(),
+            "missing staged Tree at {}",
+            binary.display()
+        );
+        std::os::unix::fs::symlink(binary, self.root.join("bin/tree")).unwrap();
+        fs::rename(self.root.join("work/demo-12"), self.root.join("seed")).unwrap();
+        fs::rename(&self.forge, self.root.join("demo.git")).unwrap();
+        self.src = self.root.join("work/.tasks/demo-12/demo-12/src");
+        self.host_file(&format!(
+            "[roles]\n[tree]\nhost='host-a'\nwork_root='{0}/work'\nclone_url='{0}/{{repo}}.git'\n",
+            self.root.display()
+        ));
+    }
+}
+
+#[test]
+fn reassigned_writer_starts_at_the_confirmed_commit_with_normal_create_defaults() {
+    let mut f = Fixture::new();
+    f.git
+        .run(
+            &f.src,
+            ["commit", "-qm", "previous writer", "--allow-empty"],
+        )
+        .unwrap();
+    let head = f.head();
+    f.git
+        .run(&f.src, ["push", "-q", "origin", "HEAD:previous-writer"])
+        .unwrap();
+    f.use_real_tree();
+
+    let mut req = assign();
+    req.as_object_mut().unwrap().remove("create");
+    req["binding"]["number"] = json!(2);
+    req["turn_id"] = json!("20261219T110000Z-host-a-impl-demo-12-2-1");
+    req["target"]["resume_head"] = json!(head);
+    let (result, prepared) = f.bound(&req, prepared::accept);
+    assert_eq!(prepared.unwrap()["start_head"], head);
+    assert_eq!(result["round_end"]["pushed"], true, "{result}");
+    assert_eq!(result["round_end"]["head"], f.head());
+    assert_eq!(
+        f.git.run(&f.src, ["rev-parse", "HEAD^"]).unwrap().trim(),
+        head
+    );
+    let make = read(f.root.join("tree-request"));
+    assert_eq!(
+        make["create"],
+        json!({
+            "kind":"implement", "title":"Fix drain", "head":head,
+            "delivery":{"seq":req["notes"][0]["seq"], "stream_created":req["notes_stream"]}
+        })
+    );
+    assert!(make.get("at").is_none() && make.get("recover").is_none());
+}
+
+#[test]
+fn reassigned_writer_stops_when_tree_cannot_supply_the_confirmed_commit() {
+    let missing = "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f";
+    for legacy in [false, true] {
+        let mut f = Fixture::new();
+        let start = f.head();
+        if !legacy {
+            f.use_real_tree();
+        }
+        let mut req = assign();
+        req["target"]["resume_head"] = json!(missing);
+        let (result, prepared) = f.bound(&req, |_| panic!("unexpected preparation"));
+        assert!(prepared.is_none());
+        assert_eq!(result["outcome"], "prep-failed", "{result}");
+        let why = result["why"].as_str().unwrap();
+        assert!(why.contains(missing), "{result}");
+        let make = if legacy {
+            assert!(why.contains(&start), "{result}");
+            assert_eq!(f.free.runs().len(), 1);
+            assert_eq!(f.head(), start);
+            f.tree.runs()[0]["request"].clone()
+        } else {
+            assert!(
+                why.contains("requested head is not on the forge"),
+                "{result}"
+            );
+            assert!(!f.src.exists());
+            read(f.root.join("tree-request"))
+        };
+        let mut expected = req["create"].clone();
+        expected["head"] = json!(missing);
+        assert_eq!(make["create"], expected);
+        assert!(f.location.runs().is_empty() && f.cap.runs().is_empty() && f.run.runs().is_empty());
+        assert_eq!(result["messages"], json!([]));
+    }
+}
+
+#[test]
+fn reassignment_preserves_tree_busy_and_removed_handling() {
+    for (answer, outcome, why) in [
+        ("in-use.json", "busy", "in-use"),
+        ("removed.json", "prep-failed", "hgl-ai tree reopen"),
+    ] {
+        let f = Fixture::new();
+        f.tree.answer(answer).unwrap();
+        let mut req = assign();
+        req["target"]["resume_head"] = json!(f.head());
+        let result = f.turn(&req);
+        assert_eq!(result["outcome"], outcome, "{result}");
+        assert!(result["why"].as_str().unwrap().contains(why), "{result}");
+        assert!(f.cap.runs().is_empty());
+    }
 }
 
 #[test]

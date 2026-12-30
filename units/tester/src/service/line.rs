@@ -240,6 +240,14 @@ pub(super) struct Turn {
 }
 
 impl Turn {
+    // A finding has no durable run to return on drain and no short-run estimate.
+    pub(super) fn ordinary_only(&mut self) {
+        self.queued = false;
+        self.line.send_modify(|line| {
+            line.learn(&self.id, Usual::Unknown);
+        });
+    }
+
     // The entry holds its place until Drop, even if the live limit falls below usage.
     pub(super) async fn acquire(&self, cancel: &Cancel) -> Result<()> {
         let mut changes = self.line.subscribe();

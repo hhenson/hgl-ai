@@ -7,7 +7,7 @@ use crate::recipe::Need;
 use archive::unpack;
 use std::sync::Weak;
 
-mod archive;
+pub(super) mod archive;
 #[cfg(test)]
 pub(crate) use archive::fixture;
 

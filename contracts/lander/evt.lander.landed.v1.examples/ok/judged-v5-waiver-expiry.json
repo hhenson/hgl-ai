@@ -1,0 +1,68 @@
+{
+  "env": {
+    "id": "merged-5509c4b727819f674b560bed",
+    "kind": "evt.lander.landed",
+    "v": 1,
+    "time": "20261230T040000Z",
+    "sender": "lander",
+    "about": {
+      "repo": "demo",
+      "issue": 7,
+      "pr": 12,
+      "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  },
+  "body": {
+    "merge": {
+      "previous_main": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "merge_commit": "cccccccccccccccccccccccccccccccccccccccc",
+      "resulting_main": "cccccccccccccccccccccccccccccccccccccccc"
+    },
+    "units": [],
+    "mark": "rules",
+    "judged": {
+      "rule": {
+        "id": "restore-service",
+        "rev": 40,
+        "needs": [
+          "pull-request",
+          "reviewed",
+          "merges"
+        ]
+      },
+      "exceptions": [
+        {
+          "proof": "signed",
+          "kind": "omitted",
+          "by": "operator",
+          "reason": "Allow restoration work during the outage"
+        },
+        {
+          "proof": "no-finding",
+          "kind": "omitted",
+          "by": "operator",
+          "reason": "Allow restoration work during the outage"
+        },
+        {
+          "proof": "no-hold",
+          "kind": "omitted",
+          "by": "operator",
+          "reason": "Allow restoration work during the outage"
+        },
+        {
+          "proof": "tested",
+          "kind": "omitted",
+          "by": "operator",
+          "reason": "Allow restoration work during the outage"
+        },
+        {
+          "proof": "reviewed",
+          "kind": "waived",
+          "by": "operator",
+          "reason": "Restore service while the reviewer is offline",
+          "until": "20261230T120000Z"
+        }
+      ]
+    }
+  }
+}

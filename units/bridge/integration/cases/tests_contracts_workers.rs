@@ -1405,7 +1405,13 @@ async fn reassignment_checks_the_pushed_head_before_taking_the_note() {
             }
             no_claims(words)
         }));
-        let (second, theirs) = w.second().await;
+        // B has no checkout from A and its default main has advanced.
+        let head = w.h.opts.data_dir.join("second/head");
+        let (second, theirs) = w.second_with_head(head.clone()).await;
+        std::fs::write(theirs.0.join("main"), H3).unwrap();
+        if available {
+            theirs.gate(1);
+        }
         assert_eq!(w.ask(there("impl", 2)).await["state"], "done");
         let starts = w.turns("started").len();
         w.assign("on-second").await;
@@ -1414,6 +1420,10 @@ async fn reassignment_checks_the_pushed_head_before_taking_the_note() {
             json!({"repo":"demo","head":H1})
         );
         if available {
+            let gate = theirs.at_gate(&w.h.p.hub, 1).await;
+            assert_eq!(std::fs::read_to_string(&head).unwrap().trim(), H1);
+            assert_eq!(theirs.reply(1)["accepted"]["start_head"], H1);
+            drop(gate);
             w.until(DOC, |d| {
                 d["turns"]
                     .as_array()
@@ -1425,8 +1435,19 @@ async fn reassignment_checks_the_pushed_head_before_taking_the_note() {
             let request = &theirs.runs()[0];
             assert_eq!(request["target"]["resume_head"], H1);
             assert!(request.get("create").is_none());
-            assert_eq!(theirs.reply(1)["accepted"]["start_head"], H1);
             assert_eq!(w.turns("started").len(), starts + 1);
+        } else {
+            // Observe a retry so that stopping B cannot preempt processing
+            // the first refusal and make the no-start assertion vacuous.
+            // Allow a reopened inbox its full acknowledgement window.
+            for _ in 0..(kit::hub::nats::ACK_WAIT.as_secs() / 30 + 5) {
+                w.beats(1).await;
+                if !checks.is_empty() {
+                    break;
+                }
+            }
+            assert_eq!(checks.try_recv().unwrap(), json!({"repo":"demo","head":H1}));
+            assert!(!head.exists());
         }
         second.stop().await.unwrap();
         if !available {

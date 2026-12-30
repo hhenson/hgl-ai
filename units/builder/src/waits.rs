@@ -21,6 +21,15 @@ pub enum ReadyMode {
 pub struct Waits {
     /// Recent artifact inventories to retain.
     pub artifact_cache: usize,
+    /// Total room for unique reserved packs on this host. Zero disables new charges.
+    pub kept_bytes: u64,
+    #[serde(with = "text")]
+    pub keep_limit: Duration,
+    #[serde(with = "text")]
+    pub keep_sweep: Duration,
+    /// Grace for an interrupted transfer with no run record.
+    #[serde(with = "text")]
+    pub transfer_idle: Duration,
     /// Non-transient refusals allowed while replacing a piece.
     pub reply_refusals: usize,
     /// Minimum number of taken entries before sweeping expired entries.
@@ -130,6 +139,10 @@ impl Default for Waits {
             absent_for: Duration::from_secs(45 * 60),
             rules_retry: Duration::from_secs(30),
             artifact_cache: 16,
+            kept_bytes: 64 << 30,
+            keep_limit: Duration::from_secs(86400),
+            keep_sweep: Duration::from_secs(60),
+            transfer_idle: Duration::from_secs(300),
             reply_refusals: 5,
             reply_sweep_floor: 1000,
             result_retry: Duration::from_secs(15),
@@ -165,6 +178,13 @@ impl Waits {
                     .ok_or("waits.ready_placement must be a boolean")?;
                 continue;
             }
+            if key == "kept_bytes" {
+                waits.kept_bytes = value
+                    .as_integer()
+                    .and_then(|n| u64::try_from(n).ok())
+                    .ok_or("waits.kept_bytes must be a nonnegative integer")?;
+                continue;
+            }
             let count = match key.as_str() {
                 "artifact_cache" => Some(&mut waits.artifact_cache),
                 "reply_refusals" => Some(&mut waits.reply_refusals),
@@ -179,6 +199,9 @@ impl Waits {
                 continue;
             }
             let field = match key.as_str() {
+                "keep_limit" => &mut waits.keep_limit,
+                "keep_sweep" => &mut waits.keep_sweep,
+                "transfer_idle" => &mut waits.transfer_idle,
                 "ready_ask" => &mut waits.ready_ask,
                 "reread" => &mut waits.reread,
                 "kept_retry" => &mut waits.kept_retry,
@@ -255,6 +278,9 @@ impl Waits {
         within("result_retry", self.result_retry, 1, 3600)?;
         within("reply_kept", self.reply_kept, 1, 3600)?;
         within("look_retry", self.look_retry, 1, 3600)?;
+        within("keep_limit", self.keep_limit, 1, 86400)?;
+        within("keep_sweep", self.keep_sweep, 1, 86400)?;
+        within("transfer_idle", self.transfer_idle, 1, 86400)?;
         within("claim_look", self.claim_look, 1, 3600)?;
         within("claim_late", self.claim_late, 60, 7 * 86400)?;
         within("artifact_copy", self.artifact_copy, 0, 600)?;
@@ -416,6 +442,26 @@ mod tests {
         let text = format!("[builder]\nhost = 'host-a'\n{waits}");
         std::fs::write(&path, text).unwrap();
         path
+    }
+
+    #[test]
+    fn pack_settings_bound_the_lifetime_and_allow_zero_room() {
+        let table = "keep_limit='1h'\nkeep_sweep='15s'\ntransfer_idle='3m'\nkept_bytes=0"
+            .parse()
+            .unwrap();
+        let waits = Waits::of(&table).unwrap();
+        assert_eq!(waits.keep_limit, Duration::from_secs(3600));
+        assert_eq!(waits.keep_sweep, Duration::from_secs(15));
+        assert_eq!(waits.transfer_idle, Duration::from_secs(180));
+        assert_eq!(waits.kept_bytes, 0);
+        for bad in [
+            "keep_limit='25h'",
+            "keep_sweep='0s'",
+            "transfer_idle='0s'",
+            "kept_bytes=-1",
+        ] {
+            assert!(Waits::of(&bad.parse().unwrap()).is_err());
+        }
     }
 
     #[test]

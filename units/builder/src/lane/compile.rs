@@ -1,0 +1,283 @@
+//! Select producers from the landed build recipe only. tests.toml is an
+//! input to packing, never a source of steps for this build.
+use super::*;
+use std::collections::BTreeSet;
+
+enum Command {
+    Check,
+    Build,
+    Suites,
+}
+
+// Only reviewed shell commands and literal Cargo arguments. In particular
+// never accept Cargo aliases or arguments after a test separator.
+fn classify(cmd: &str) -> Option<Command> {
+    match cmd {
+        "sh pack.sh"
+        | "cargo test --locked --manifest-path units/checks/Cargo.toml --lib --no-run --message-format=json"
+        | "cargo build --release --locked --test contracts --message-format=json"
+        | "cargo build --release --locked --tests --features integration --message-format=json" => {
+            return Some(Command::Suites);
+        }
+        "cargo fmt --check"
+        | "cargo fmt --check && rustfmt --edition 2024 --check src/lib.rs"
+        | "cargo fmt --check && rustfmt --edition 2024 --check src/main.rs"
+        | "cargo clippy --all-targets --all-features --locked -- -D warnings"
+        | "cargo clippy"
+        | "cargo clippy --all-targets --locked -- -D warnings" => return Some(Command::Check),
+        _ => (),
+    }
+    let mut words = cmd.split_ascii_whitespace();
+    if cmd.contains(['\n', '\r']) || words.next()? != "cargo" {
+        return None;
+    }
+    let action = words.next()?;
+    let mut no_run = false;
+    let mut suites = action == "test";
+    let mut messages = false;
+    for arg in words {
+        match arg {
+            "--no-run" => no_run = true,
+            "--tests" | "--all-targets" => suites = true,
+            "--message-format=json" | "--message-format=json-render-diagnostics" => messages = true,
+            "--locked" | "--release" | "--bins" | "--all-features" | "--workspace" => (),
+            _ => return None,
+        }
+    }
+    match action {
+        "check" => Some(Command::Check),
+        "test" if !no_run => None,
+        "build" | "test" if suites && messages => Some(Command::Suites),
+        "build" | "test" => Some(Command::Build),
+        _ => None,
+    }
+}
+
+// Execute the reviewed text itself. A checkout can change pack.sh independently
+// of the activated recipe, including between planning and running the step.
+pub(super) fn pin_packers(
+    lane: &Lane,
+    src: &str,
+    unit: &str,
+    recipe: &mut Recipe,
+    platform: Platform,
+) -> Result<&'static [&'static str]> {
+    let mut archived: &[&str] = &[];
+    let mut packers = recipe
+        .steps
+        .iter_mut()
+        .filter(|step| step.run_for(platform) == Some("sh pack.sh"));
+    if let Some(step) = packers.next() {
+        ensure!(packers.next().is_none(), "ambiguous pack scripts");
+        ensure!(
+            matches!(step.cwd.as_str(), "" | "."),
+            "unexpected pack directory"
+        );
+        let path = crate::unit::path(unit, "pack.sh");
+        let script = lane.git(src, &["show", &format!("HEAD:{path}")])?;
+        let digest = hex::encode(Sha256::digest(script.as_bytes()));
+        // SHA-256 of reviewed pack.sh files without trailing whitespace.
+        archived = match (unit, digest.as_str()) {
+            (_, "b959b39c2c692d7a04b12da578ec13eef76d8a6a72f87db3ce26c337784f3f7b")
+            | ("checks", "0b3cd3d05ccf69ebfbe9f5ffb913bddbdbbe0883f403698125ae656b0a6bc493") => &[],
+            ("deploy", "11f2f1f32e00231c1b94b11ad440e865bb637f905af5ca83fbae939e9be1f159") => {
+                &["unit", "agent", "contracts"]
+            }
+            ("install", "7c33dd739445b0fb3f98d86ed5ce449b3073c7d2c0e8005d769a3067eb6c8cd2") => {
+                &["unit", "contracts"]
+            }
+            ("coordinator", "7e08d0bfe3bf62ad0b7c23e5aeb7eccf841d190352901f005077283e50c656c8") => {
+                &["lib", "unit", "contracts"]
+            }
+            ("bridge", "b128922ede791668e7c4f5af774ff99f84556ec5beac6f2c1cede028a03195d0") => {
+                &["lib", "contracts"]
+            }
+            _ => bail!("unreviewed compile-only pack script for {unit}"),
+        };
+        if !archived.is_empty() {
+            // The release recipe unpacks artifacts/compile/<unit>-tests.tar.
+            ensure!(step.name == "compile", "wrong archive output directory");
+        }
+        step.run = crate::recipe::Run::One(script);
+    }
+    Ok(archived)
+}
+
+pub(crate) fn select(recipe: &mut Recipe, b: &Value, platform: Platform) -> Result<()> {
+    ensure!(
+        !recipe
+            .resources
+            .iter()
+            .any(|r| r.platforms.contains(&platform)),
+        "compile-only resource command has not been reviewed"
+    );
+    let quick: Vec<String> = serde_json::from_value(
+        b["compile_only"]
+            .get("quick_steps")
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+    )?;
+    recipe.plan(platform, Some(&quick)).map_err(InvalidSteps)?;
+    let mut names = BTreeSet::new();
+    let trigger = request::trigger(b);
+    let mut suites = false;
+    for s in &recipe.steps {
+        if !s.applies(platform) || s.trigger_skip_for(&trigger, "gate".into()).is_some() {
+            continue;
+        }
+        let cmd = s.run_for(platform).unwrap_or_default();
+        let cargo = s.parser == crate::ParserKind::Cargo;
+        match classify(cmd) {
+            Some(command @ (Command::Suites | Command::Build)) => {
+                suites |= cargo && matches!(command, Command::Suites);
+                names.insert(s.name.clone());
+            }
+            None if cargo || matches!(s.name.as_str(), "compile" | "build" | "pack") => {
+                bail!("unknown compile producer {}", s.name);
+            }
+            _ => (),
+        }
+    }
+    ensure!(suites, "no test executable producer");
+    names.extend(quick);
+    loop {
+        let count = names.len();
+        for step in &recipe.steps {
+            if !names.contains(&step.name) {
+                continue;
+            }
+            ensure!(
+                step.applies(platform) && step.trigger_skip_for(&trigger, "gate".into()).is_none(),
+                "step {} unavailable at gate",
+                step.name
+            );
+            ensure!(
+                classify(step.run_for(platform).unwrap_or_default()).is_some(),
+                "step {} is not a known build command",
+                step.name
+            );
+            for need in step.needs() {
+                if let crate::Need::Step(name) = need {
+                    names.insert(name);
+                }
+            }
+        }
+        if names.len() == count {
+            break;
+        }
+    }
+    recipe.steps.retain(|s| names.contains(&s.name));
+    ensure!(
+        recipe.steps.len() == names.len(),
+        "missing compile prerequisite"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn repository_gate_selects_the_checks_library_on_both_hosts() {
+        for platform in [Platform::Linux, Platform::Macos] {
+            let mut recipe = Recipe::parse(include_str!("../../../../recipe.toml")).unwrap();
+            select(
+                &mut recipe,
+                &json!({"purpose":"gate","compile_only":{}}),
+                platform,
+            )
+            .unwrap();
+            assert_eq!(recipe.steps.len(), 1);
+            assert_eq!(recipe.steps[0].name, "compile");
+        }
+    }
+
+    #[test]
+    fn producers_dependencies_and_requested_checks_only() {
+        let recipe = Recipe::parse(
+            r#"
+repo="demo"
+[[step]]
+name="fmt"
+run="cargo fmt --check"
+[[step]]
+name="generate"
+run="cargo check"
+[[step]]
+name="compile"
+run="cargo test --no-run --message-format=json"
+parser="cargo"
+needs=["step:generate"]
+[[step]]
+name="lint"
+run="cargo clippy"
+[[step]]
+name="suite"
+run="cargo test"
+[[step]]
+name="report"
+run="sh report.sh"
+artifacts=["report.txt"]
+[[step]]
+name="python"
+run="python -m unittest"
+[[step]]
+name="shell"
+run="sh tests/run.sh"
+"#,
+        )
+        .unwrap();
+        let plan = |quick: Value| {
+            let mut r = recipe.clone();
+            select(
+                &mut r,
+                &json!({"purpose":"gate","compile_only":{"quick_steps":quick}}),
+                Platform::Linux,
+            )?;
+            Ok::<_, anyhow::Error>(r.steps.into_iter().map(|s| s.name).collect::<Vec<_>>())
+        };
+        assert_eq!(plan(json!([])).unwrap(), ["generate", "compile"]);
+        assert_eq!(
+            plan(json!(["fmt"])).unwrap(),
+            ["fmt", "generate", "compile"]
+        );
+        assert!(plan(json!(["suite"])).is_err());
+        assert!(plan(json!(["unknown"])).is_err());
+        for name in ["shell", "python"] {
+            assert!(plan(json!([name])).is_err());
+        }
+        let mut renamed = recipe.clone();
+        renamed.steps[1].run = crate::recipe::Run::One("cargo build".into());
+        let mut incomplete = renamed.clone();
+        incomplete.steps.remove(2);
+        assert!(
+            select(
+                &mut incomplete,
+                &json!({"purpose":"gate","compile_only":{}}),
+                Platform::Linux
+            )
+            .is_err()
+        );
+        renamed.steps[2].needs.clear();
+        renamed.steps[2].name = "suites".into();
+        renamed.steps[2].run = crate::recipe::Run::One("sh pack.sh".into());
+        select(
+            &mut renamed,
+            &json!({"purpose":"gate","compile_only":{}}),
+            Platform::Linux,
+        )
+        .unwrap();
+        assert_eq!(renamed.steps[0].name, "generate");
+        assert_eq!(renamed.steps[1].name, "suites");
+        renamed.steps[1].needs.push("step:generate".into());
+        renamed.steps[0].run = crate::recipe::Run::One("sh tests/run.sh".into());
+        assert!(
+            select(
+                &mut renamed,
+                &json!({"purpose":"gate","compile_only":{}}),
+                Platform::Linux
+            )
+            .is_err()
+        );
+    }
+}

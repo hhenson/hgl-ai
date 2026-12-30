@@ -86,7 +86,7 @@ fn took(m: &Message, is: impl Fn(&Value) -> bool) -> bool {
 }
 
 /// A step that the coordinator took for this change at this head.
-fn decided(m: &Message, t: Target<'_>, action: &str) -> bool {
+pub(crate) fn decided(m: &Message, t: Target<'_>, action: &str) -> bool {
     let b = &m.body;
     m.place.stream == hub::EVENTS
         && m.env.kind == "evt.coordinator.decision"

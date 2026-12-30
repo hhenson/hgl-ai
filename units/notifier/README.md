@@ -12,7 +12,7 @@ report ("The report") and times the gates ("Gate speed").
   `override` with `skip` and `unskip`.
 - Consumes `evt.coordinator.decision.v2`, `evt.roles.question.v1`,
   `evt.deploy.rolled_back.v1`, `evt.receiver.report.v1`, `evt.builder.fault.v1`,
-  `evt.release.published.v1`, `evt.release.stopped.v1`, `evt.watcher.stall.v2`,
+  `evt.release.published.v1`, `evt.release.stopped.v1`, `evt.watcher.stall.v2`, `evt.watcher.stall.v4`,
   `evt.scheduler.tick.v1`, `evt.lander.landed.v1`, `evt.owner.answer.v1`, every
   `evt.<unit>.override` (`override-record.v1`), `doc.rules.v2`, `doc.owner.thread.v1`,
   `doc.state.{unit.v1,pr.v1,seat.v2,host.v1,task.v1,day.v1}`, `doc.builder.build.v2`
@@ -43,7 +43,7 @@ without the reason is left out: `hgl-ai release status` shows it.
 
 ### Stalls
 
-An `evt.watcher.stall.v2` that matches an `urgent` row in `doc.rules.v2` (such as a critical
+An `evt.watcher.stall` that matches an `urgent` row in `doc.rules.v2` (such as a critical
 `disk` stall or a `ready_stalled` pull request waiting `on` `landing`) is pushed at once and
 tracked in `doc.notifier.stalls`, this unit's own document, keyed by the stalled subject rather
 than by `env.id` (including `since` for `not_run_wait` build/run stalls and tracking named work

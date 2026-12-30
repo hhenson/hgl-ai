@@ -83,7 +83,17 @@ async fn verify(bus: &Bus, tree: &dyn accounts::Adaptor, request: &Value) -> Res
     let record = json!({"args":["--request","verify.json","--json"],"request":request,
         "exit":said.exit,"result":said.result});
     bus.check("cmd.tree.verify-head.v1", &record)?;
-    ensure!(said.exit == 0, "commit unavailable on origin");
+    if said.exit != 0 {
+        // Only a definitive refusal says anything about availability.
+        // Keep origin diagnostics out of the seat's health report.
+        let reason = match said.result["code"].as_str() {
+            Some("not-on-forge") => "commit unavailable on origin",
+            Some("not-clean") => "could not consult origin",
+            Some("bad-request") => "tree rejected the verification request",
+            _ => "tree could not verify the commit",
+        };
+        anyhow::bail!("{reason}");
+    }
     ensure!(
         said.result["repo"] == request["repo"] && said.result["head"] == request["head"],
         "tree verified another repository or commit"
@@ -94,6 +104,48 @@ async fn verify(bus: &Bus, tree: &dyn accounts::Adaptor, request: &Value) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn only_an_exact_origin_proof_allows_admission() {
+        let bus = Bus::test_bus();
+        let head = "a".repeat(40);
+        let request = json!({"repo":"demo","head":head});
+        for (exit, result, why) in [
+            (
+                0,
+                json!({"repo":"other","head":head}),
+                "another repository or commit",
+            ),
+            (
+                0,
+                json!({"repo":"demo","head":"b".repeat(40)}),
+                "another repository or commit",
+            ),
+            (
+                1,
+                json!({"code":"not-on-forge","error":"private"}),
+                "unavailable on origin",
+            ),
+            (
+                1,
+                json!({"code":"not-clean","error":"private"}),
+                "could not consult origin",
+            ),
+            (
+                1,
+                json!({"code":"other","error":"private"}),
+                "could not verify",
+            ),
+        ] {
+            let tree = ways::played(Arc::new(move |_| (exit, result.clone())));
+            let error = verify(&bus, &*tree, &request)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(why), "{error}");
+            assert!(!error.contains("private"));
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn verification_is_not_reused_after_a_note_or_binding_change() {

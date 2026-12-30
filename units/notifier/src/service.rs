@@ -68,8 +68,9 @@ pub(crate) fn is_override(kind: &str) -> bool {
 }
 
 /// The contract and major version of an event that the unit reads.
-pub(crate) fn contract(kind: &str) -> Option<(String, u32)> {
+pub(crate) fn contract(kind: &str, version: u32) -> Option<(String, u32)> {
     match kind {
+        STALL if version == 4 => Some((format!("{kind}.v4"), 4)),
         DECISION | STALL => Some((format!("{kind}.v2"), 2)),
         QUESTION | ROLLED_BACK | REPORT | FAULT | RELEASE | STOPPED | TICK | LANDED | ANSWER => {
             Some((format!("{kind}.v1"), 1))
@@ -311,21 +312,21 @@ impl Notify {
     /// item, and one that is not delivered is still tried. With `hold` the first attempt is
     /// at its end, unless the deputy answers before.
     async fn tell(&self, hub: &dyn Hub, msg: &Message, hold: Option<Hold>) -> hub::Result<()> {
-        self.tell_with(hub, msg, false, false, &[], hold).await
+        self.tell_with(hub, msg, None, &[], hold).await
     }
 
     async fn tell_with(
         &self,
         hub: &dyn Hub,
         msg: &Message,
-        repeat: bool,
-        state_backed: bool,
+        stall_push: Option<(&str, bool, bool)>,
         rows: &[Row],
         hold: Option<Hold>,
     ) -> hub::Result<()> {
         let now = hub.clock().now();
         let settings = self.live.refresh();
         let item = if msg.env.kind == STALL {
+            let (key, repeat, state_backed) = stall_push.unwrap_or(("", false, false));
             let snap = if repeat {
                 let s = stall::extract_fields(&msg.body, rows);
                 let r = stall::persist_rows(hub, s.packed_rows.as_deref()).await?;
@@ -333,7 +334,11 @@ impl Notify {
             } else {
                 None
             };
-            Item::new_stall(msg, repeat, state_backed, snap, &settings, now)
+            let mut item = Item::new_stall(msg, repeat, state_backed, snap, &settings, now);
+            if let Some(reference) = &mut item.stall {
+                reference.key = key.to_owned();
+            }
+            item
         } else {
             Item::new(msg, &settings, now)
         };
@@ -818,7 +823,7 @@ impl Unit for Notify {
 
     async fn handle(&self, ctx: &Ctx, msg: &Message) -> Handled {
         let kind = msg.env.kind.as_str();
-        let Some((id, v)) = contract(kind) else {
+        let Some((id, v)) = contract(kind, msg.env.v) else {
             return Handled::Refused(format!("{kind} is not read here"));
         };
         if msg.env.v != v || !schema::accepts(&id, &msg.body) {
@@ -893,12 +898,15 @@ impl Unit for Notify {
         let (item, repeat, state_backed, stall_record) = if kind == STALL {
             let at = msg.accepted_at().unwrap_or_else(|| hub.clock().now());
             match stall::decide(hub, msg, urgent, at).await {
-                Ok(stall::Decision::Duplicate) => return Handled::Done,
-                Ok(stall::Decision::Suppress) => (false, false, false, Some((at, false))),
-                Ok(stall::Decision::Push {
-                    repeat,
-                    state_backed,
-                }) => (true, repeat, state_backed, Some((at, true))),
+                Ok((stall::Decision::Duplicate, _)) => return Handled::Done,
+                Ok((stall::Decision::Suppress, key)) => (false, false, false, Some((at, key))),
+                Ok((
+                    stall::Decision::Push {
+                        repeat,
+                        state_backed,
+                    },
+                    key,
+                )) => (true, repeat, state_backed, Some((at, key))),
                 Err(HubError::Invalid(why)) => {
                     tracing::error!("{why}");
                     (urgent, false, false, None)
@@ -913,13 +921,28 @@ impl Unit for Notify {
                 None,
             )
         };
+        let stall_push = stall_record
+            .as_ref()
+            .map(|(_, observation)| (observation.key.as_str(), repeat, state_backed));
+        if let Some((_, observation)) = &stall_record
+            && let Some(superseded) = observation.superseded.as_deref()
+            && let Err(e) = self
+                .reconcile_reminders(
+                    hub,
+                    Reconcile::DropKey(superseded),
+                    &rules,
+                    &rows,
+                    &self.live.refresh(),
+                )
+                .await
+        {
+            return Handled::Stuck(e.to_string());
+        }
         let waits = item && wake::may_wait(&rules, msg);
         // The owner first: a wake holds nothing back, unless a row at `instead` says so.
         if item
             && !waits
-            && let Err(e) = self
-                .tell_with(hub, msg, repeat, state_backed, &rows, None)
-                .await
+            && let Err(e) = self.tell_with(hub, msg, stall_push, &rows, None).await
         {
             return Handled::Stuck(e.to_string());
         }
@@ -938,10 +961,7 @@ impl Unit for Notify {
             // Where the wait could not be recorded, it goes at once.
             let hold = taken.as_ref().ok().cloned().flatten();
             applied_hold = hold.clone();
-            if let Err(e) = self
-                .tell_with(hub, msg, repeat, state_backed, &rows, hold)
-                .await
-            {
+            if let Err(e) = self.tell_with(hub, msg, stall_push, &rows, hold).await {
                 return Handled::Stuck(e.to_string());
             }
             // Its note can be out already, and only now is there an item to name it.
@@ -950,20 +970,20 @@ impl Unit for Notify {
         if let Err(e) = taken {
             return Handled::Stuck(e.to_string());
         }
-        if let Some((at, pushed)) = stall_record {
+        if let Some((at, observation)) = stall_record {
+            let key = &observation.key;
+            let pushed = item;
             let settings = self.live.refresh();
             // Reconcile pending reminders BEFORE committing `seen_events` / ledger removal
             // so a failed reminder update retries cleanly instead of being skipped as Duplicate.
             if !urgent {
-                let k = stall::key(&msg.body);
                 if let Err(e) = self
-                    .reconcile_reminders(hub, Reconcile::DropKey(&k), &rules, &rows, &settings)
+                    .reconcile_reminders(hub, Reconcile::DropKey(key), &rules, &rows, &settings)
                     .await
                 {
                     return Handled::Stuck(e.to_string());
                 }
             } else if !pushed && !stall::state_target(&msg.body).is_gate() {
-                let k = stall::key(&msg.body);
                 let summary = stall::summary_for(msg, settings.tuning.title_chars as usize);
                 let snap = stall::extract_fields(&msg.body, &rows);
                 let rows_ref = match stall::persist_rows(hub, snap.packed_rows.as_deref()).await {
@@ -971,7 +991,7 @@ impl Unit for Notify {
                     Err(e) => return Handled::Stuck(e.to_string()),
                 };
                 let scope = Reconcile::RefreshKey {
-                    key: &k,
+                    key,
                     detail: &summary,
                     obs_id: &msg.env.id,
                     obs_seq: msg.place.seq,
@@ -987,6 +1007,8 @@ impl Unit for Notify {
             }
             let input = stall::RecordInput {
                 msg,
+                key,
+                superseded: observation.superseded.as_deref(),
                 urgent,
                 pushed,
                 repeat,

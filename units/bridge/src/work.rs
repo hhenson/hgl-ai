@@ -416,8 +416,7 @@ impl Order<'_> {
         let mut turn = json!({"id":id,"started_at":at,"notes":[],"end_id":new_id(),"task":task,
             "binding":cfg.binding["number"]});
         if cfg.role == "implementor"
-            && let Some(repo) = task["repo"].as_str()
-            && let Some(rule) = flow::select(&self.document["flow"], repo)
+            && let Some(rule) = flow::for_task(bus, &self.document["flow"], &task).await?
         {
             request["flow"] = rule.clone();
             turn["flow"] = rule;
@@ -463,6 +462,11 @@ impl Order<'_> {
             let by = &row["request"];
             start["override"] = by.clone();
             turn["override"] = by.clone();
+            if row.get("waiver").is_some() {
+                // Never queue this as a manual override. A withdrawn admission
+                // must take a fresh look at the grant and the outstanding ask.
+                turn["waived"] = row.clone();
+            }
             request["override"] = json!({"request":by,"way":ways::READY,"repo":task["repo"],
                 "issue":task["issue"],"head":row["head"]});
         }
@@ -612,7 +616,10 @@ pub(super) async fn begin(
     let host = bus.host()?;
     // The row of a `ready` waits still, at the revision that the start replaces.
     let by = &job.turn["override"];
-    let asked = by.is_null() || ways::readies(&doc.value).is_some_and(|r| r["request"] == *by);
+    let asked = match job.turn.get("waived") {
+        Some(row) => ways::still_waived(&doc.value, row, bus.hub.clock().now()),
+        None => by.is_null() || ways::readies(&doc.value).is_some_and(|r| r["request"] == *by),
+    };
     let ready = asked
         && required_head(&doc.value, &job.turn) == job.request["target"]["resume_head"].as_str()
         && bindings::in_force(&doc.value)
@@ -702,6 +709,7 @@ pub(super) async fn begin(
     if !admission.free_elsewhere(bus).await
         || !dispatch::current(bus, rules).await?
         || accounts::unheard(bus, &job.request["binding"]["account"]).await?
+        || ways::expired(&job.turn, bus.hub.clock().now())
     {
         withdraw(bus, &mut doc, &job.id).await?;
         return Ok(Begun::Not);
@@ -1165,6 +1173,7 @@ pub(super) async fn finish(
     let now = bus.hub.clock().now();
     let turn = finishing_turn(&doc.value);
     let end_id = turn["end_id"].clone();
+    let recovered = ways::recover_waiver(bus, &doc.value, out).await?;
     let parts = store_last_message(bus, &doc.value["seat"], turn, out).await;
     loop {
         let handoff = match out.result.get("handoff") {
@@ -1187,7 +1196,7 @@ pub(super) async fn finish(
                     stale.store(true, std::sync::atomic::Ordering::Relaxed);
                     return Ok(None);
                 }
-                let mut next = ended(value, out, handoff, waits, now)?;
+                let mut next = ended_with_ready(value, out, handoff, waits, now, recovered)?;
                 if let Some(parts) = parts
                     && finishing_turn(value)["end_id"] == end_id
                 {
@@ -1674,6 +1683,17 @@ pub(super) fn ended(
     waits: bool,
     now: Time,
 ) -> Result<Value> {
+    ended_with_ready(value, out, handoff, waits, now, false)
+}
+
+fn ended_with_ready(
+    value: &Value,
+    out: &TurnOut,
+    handoff: Option<Revision>,
+    waits: bool,
+    now: Time,
+    recovered: bool,
+) -> Result<Value> {
     let mut next = value.clone();
     let fields = next.as_object_mut().context("invalid seat")?;
     let mut turn = fields.remove("turn").context("no turn")?;
@@ -1725,7 +1745,7 @@ pub(super) fn ended(
             bound["proven_by"] = end_id.clone();
         }
     }
-    ways::decide_ready(&mut next, &turn, out);
+    ways::decide_ready(&mut next, &turn, out, recovered)?;
     if let Some(seq) = turn.get("ends_task") {
         // A close that was busy, or cut short, comes again: the task is not
         // over until a close has run (roles, close). One whose preparation was

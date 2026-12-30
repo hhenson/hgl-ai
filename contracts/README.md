@@ -177,15 +177,74 @@ tests. A v2 successful gate event requires that handoff.
 The lander sends `compile_only: {}` for compilation and packing alone, or
 names extra build steps in `compile_only.quick_steps`. The initial reply
 acknowledges the build id. The builder records the result in
-`doc.builder.build.v3` and publishes `evt.builder.built.v3`. Only a successful
+`doc.builder.build.v3` for unreserved compile-only work or
+`doc.builder.build.v4` for work with `compile_only.keep`. It publishes
+`evt.builder.built.v3` in either case. Only a successful
 compile-only gate carries `proof` set to `compiled` for its `tree` and
 `base_sha`. Omitting `compile_only` keeps the ordinary gate.
 
-The lander can later send `req.tester.programs.v1` for a kept build.
-The tester answers with `reply.v1`. Its `value` follows `programs-answer.v1`.
-A `done` reply reports each requested program. If the build has gone, the
-tester replies `refused` with a reason and `value.kind` set to `build_not_kept`.
-Neither compilation nor program results count as a verdict on the tree.
+For stack work, the lander supplies `compile_only.keep` with a unique stack
+generation id and a UTC deadline. The first member starts a fresh
+generation. When a member joins at the end, build it under the current
+tip's generation and keep all earlier packs. When
+a member leaves or its head changes, assign a fresh generation from that
+position up. A move of the base gives every position a fresh generation.
+Prefixes below a change keep their generations and packs.
+The deadline must be after acceptance and at most 24 hours from it.
+Before reporting `compiled`, the builder durably reserves
+the test pack under its build id through that deadline. If it cannot reserve
+the full pack, the build fails. The event and record copy the reservation
+scope. The builder preserves the reservation across restarts and ordinary
+artifact pruning. For `reused.from`, reserve the bytes of the build that
+did the work until the last reservation on those bytes ends. Builds without
+`keep` use ordinary artifact retention.
+
+When a reservation loses its last live stack, including when the stack
+lands or is discarded, the lander sends `req.builder.release-pack.v1`.
+The lander sets `env.host` to the owning builder's host from the build
+record. The builder refuses a release without that target.
+The reservation ends on release or at the deadline, whichever comes first.
+The builder records the first end in `doc.builder.build.v4.reservation_ended`
+even if the build is still in progress, and preserves it on every later write.
+Release is idempotent. Return `done` once the end is durable, including on
+repeats. If the build record is already gone, return `done` only when that
+reservation can no longer take effect. Refuse a known build and stack
+mismatch. An ended reservation cannot be revived by retry or by late build
+completion. An early release ends retention without changing the build's
+compile result. After the end, ordinary pruning can reclaim unreserved bytes.
+
+For stack diagnosis, send `req.tester.programs.v2` with the build id,
+exact checkout root tree, program names and the generation recorded for
+that build. The tester checks the build record and compiled proof before
+obtaining the pack. A reservation is live while `compile_only.keep.until`
+is in the future and `reservation_ended` is absent.
+A tree or stack mismatch is refused with a reason. If the reservation
+has ended or the pack is gone, reply `refused` with a reason and
+`value.kind` set to `build_not_kept`. Verify the requested pack before
+starting any program. Once the tester has copied it, the run can finish
+even if the reservation ends. The v1 request remains available to its
+existing callers. Both versions answer with `reply.v1` and
+`programs-answer.v1` as its value for a completed run. Each requested
+name gets one result.
+
+After a stack test fails, the lander requests the failed programs in
+parallel at every member's kept prefix.
+It matches answers by request id and build and compares each program at
+adjacent positions in merge order. A pass immediately below a failure
+identifies the member that introduced that failure. At the first member,
+a failure on its own build identifies that member. One round finds every
+visible pass-to-fail transition, including multiple transitions for the
+same program. A fail-to-fail pair leaves the later member unresolved:
+an earlier failure can mask an independent failure in that member.
+To resolve it, rebuild the remaining stack after removing the identified
+changes and run the gate again. Missing packs, missing results and
+`not_run` also leave comparisons unresolved. The results are findings.
+Neither the compile proof nor the named results
+satisfy `tested` or authorize landing.
+
+Enable scoped requests only after the builder honors reservations and
+release and the tester checks v2 scope. Keep legacy readers and their
+examples through rollout.
 
 ## Ready on current main
 
@@ -229,6 +288,106 @@ and both task versions. These unit contract tests also replay examples.
 | `doc.rules.v2` | console, deploy, rules, scheduler, slack, state, tester, watcher |
 | `doc.state.task.v1` | console, notifier, watcher |
 | `evt.lander.landed.v1` | builder, coordinator, deploy, forge, install, notifier, owner, release, state, usage |
+
+### Flow landing marks
+
+`landing-attempt.v5` covers a rules landing of one or more members. The
+lander saves the final mark and its evidence before pushing. The receiver
+checks the destination and receiver identity, the exact task, PR, head,
+visit and facts of every member, and the clean merge chain from current
+`main` to the marked tip and tree. Use the PR number as the task only
+when the PR itself is the task. The facts list of linked issues alone
+cannot establish the task. These checks always apply.
+
+While holding the landing locks, fetch the exact `rules_rev` from the hub.
+The stated row is the lander's choice of the first matching row. For
+each member, find that row by id, check `when.repo` against the destination
+and compare its own revision (`set.rev`, or 0 without `set`).
+Take the remaining matching conditions from the lander's judgement.
+With no row or no `land` step, require `pull-request`, `reviewed`, `signed`,
+`no-finding`, `merges`, `no-hold` and `tested`. An explicit empty list
+requires no proofs. Compare the complete needs and omissions by name and
+each omission's `set`. Without a row, require no omissions. Reject
+duplicates and unknown needs.
+
+Check each required proof or waiver. Bind the evidence actually read
+using the v7 hub bounds, including supporting records and absences.
+Always bind `evt.forge.pr`, `$KV.doc_rules.rules` at `rules_rev` and each
+member's `$KV.doc_forge.risk.<repo>.<pr>`, whatever the needs.
+The other subjects under Evidence in Scoped landing marks, including
+`evt.bridge.turn`, are due for the needs that use them. For `pull-request`
+and `merges`, use the locked PR and merge chain. For `reviewed`, `signed`
+and the findings part of `no-finding`, check that the subjects used are
+bound and each cited place is covered by its bound and holds a readable
+event of the right kind for the repository and PR. The lander judges
+sufficiency, carry, whether a proof is due and whether a finding blocks.
+For the blocking-thread part of `no-finding`, cite the latest original
+Forge review or thread snapshot of the current visit at the exact PR and
+head. The receiver checks the bound `evt.forge.review` place for a valid
+Forge event with `blocking: 0` and uses the bound PR and review inputs
+to rule out a superseding snapshot or a move to another visit.
+For a `no-hold` proof, the receiver takes the lander's final
+`hold_labels` list from the mark. Refuse an absent or empty list, or a
+blank entry. Check the current PR labels from the bound Forge risk record
+and locked Forge facts against that list, trimming whitespace and ignoring
+ASCII case. Check the destination for an active repository freeze in the
+bound rules document at the final decision. Read the bound owner thread
+set and refuse an open question on the PR, its task or any issue it
+closes, using the bound risk record for those identities. Split the
+thread's issue reference at the last `#`. Compare the numeric issue
+number and the ASCII-lowercased last slash-separated component of the
+repository name on both sides. For example, `DEMO#12` and `team/demo#12`
+both match `demo#12`. Compare their current labels to the destination's
+`owner_question_labels` without regard to ASCII case, using the
+landing settings identified by `evidence.settings`. The default is
+`["needs-owner"]`. An empty list disables only the question label check.
+Refuse when any check fails or its inputs cannot be verified.
+For `tested`, verify the repository gate as in v2 or the complete
+unit/platform gate as in v4, covering the exact train and tree. Cite
+the places of the build and release verdicts and bind their supporting
+records, including originals behind reuse. A need that is omitted or
+waived takes no ordinary proof. Shared inputs still apply where another
+member or need uses them.
+
+For a waiver, compare its id and full value with the named entry at
+`rules_rev`. Check its repository, task, head and proof, and verify
+that its UTC deadline is still in the future at the final decision.
+A train can waive `tested` only with a live matching waiver for every
+member, even one whose row omits it. When such a train has an omitted
+`tested` need, put that member's supporting waiver in
+`judged.tested_waiver`; its omission stays in `judged.omitted`.
+Omissions derive their authority and lifetime from the row in force.
+
+Apply Last check before the atomic update under Scoped landing marks
+to the combined evidence. Compare the current rules revision last under
+the locks. Refuse both refs if the hub is unavailable, a bound is stale,
+or the latest rules revision differs. Use `hgl-refused-v2 ` with
+`receiver-refusal.v2` for recognized v5 marks. Name the differing field,
+expected and received values where available, and the affected PR and need when
+applicable. For example, with rules revision 43 and row revision 40,
+`reader-bad/row-revision-mismatch.json` refuses PR 12 with row revision
+41. Keep the exact saved decision through restart and reconcile both
+refs and the full chain before reporting success.
+
+After success, copy the saved row and exceptions to each member's
+`evt.lander.landed.v1.judged` and its PR comment. Include the setter,
+reason and waiver deadline. For a member with `judged.tested_waiver`
+in the mark, report both an `omitted` exception from the row and a
+separate `waived` exception from the supporting waiver for `tested`.
+The latter carries the waiver's setter, reason and deadline in both
+the event and comment. Use the original event IDs on recovery.
+
+Deploy v5 readers in the Forge receiver, the install access window and
+the lander's recovery paths for restart, renewal, set-aside and
+recognition of earlier landings. Keep v4 and the other existing mark
+readers. Enable the v5 lander writer only after those readers are live
+everywhere. Activate rows
+with a `land` step only after both deployments. Once any such row
+can apply to a repository, refuse every other mark with `by: rules` there
+(v1, v2, v4, v6 and v7). Existing override and fence paths retain their
+own checks. For rollback, remove those
+land steps through the rules first, then disable v5 writes. Retain v5
+readers while saved attempts or reachable marks can still name v5.
 
 ## Rights follow the names
 
@@ -305,7 +464,8 @@ when it is empty. In order:
 ## Scoped landing marks
 
 These rules are part of `landing-attempt.v6` and `landing-attempt.v7`
-(#6844). Version 5 is left for the rules and waiver proposal (#6891).
+(#6844). Version 5 uses the last check and refusal format below, with
+the evidence requirements under Flow landing marks above.
 Dispatch by `v` alone. Refuse unknown versions. For v1 through v4 every
 later matching message still refuses the push, even with extra scope fields.
 
@@ -388,7 +548,7 @@ leaves both refs unchanged. If the first relevant turn is a review for
 `Demo` issue 13 at 4200, it matches `demo` issue 13. The receiver reports
 `after` 4110 and `found` 4200 in `receiver-refusal.v2`.
 
-Use the line prefix `hgl-refused-v2 ` for refusals of recognized v6 and
+Use the line prefix `hgl-refused-v2 ` for refusals of recognized v5, v6 and
 v7 attempts with a readable nonce. Report the first blocking EVT message
 in sequence order, skipping validated unrelated turns. Omit `hub` for a
 gap, unreadable place or lost stream. Keep `hgl-refused ` and
