@@ -61,8 +61,8 @@ fn probe(program: impl AsRef<std::ffi::OsStr>) -> Command {
 /// locking or unwinding.
 #[cfg(target_os = "linux")]
 pub(super) unsafe fn trial_mounts(
-    mut trial: impl FnMut() -> i32 + Send + Sync + 'static,
-) -> io::Result<Option<i32>> {
+    mut trial: impl FnMut() -> io::Result<i32> + Send + Sync + 'static,
+) -> io::Result<std::process::ExitStatus> {
     use std::os::unix::process::CommandExt;
 
     let mut command = Command::new("/");
@@ -73,9 +73,10 @@ pub(super) unsafe fn trial_mounts(
     // SAFETY: the caller guarantees the callback is safe here. _exit is
     // async-signal-safe and prevents the child from executing a program.
     unsafe {
-        command.pre_exec(move || libc::_exit(trial()));
+        // Return unexpected setup errors through the command errno pipe.
+        command.pre_exec(move || libc::_exit(trial()?));
     }
-    Ok(command.status()?.code())
+    command.status()
 }
 
 /// Tells cap that the pool holds the memory of this step (units/cap, `POOLED_ENV`).

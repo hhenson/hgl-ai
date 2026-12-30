@@ -2020,9 +2020,7 @@ cargo fetch --offline --locked --target "$host""#;
                 let mapped = {
                     let mounts = super::mounts::Mounts::for_job(ws, self)?;
                     let mut mapped = step.clone();
-                    for (_, value) in &mut mapped.env {
-                        *value = mounts.translate(value);
-                    }
+                    mounts.map_environment(&mut mapped.env);
                     // task_environment appends the supervisor's Cargo home
                     // after all recipe variables. Keep the host grant above.
                     if let Some(CargoPaths::Task { home }) = &mut mapped.cargo {

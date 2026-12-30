@@ -700,7 +700,10 @@ async fn a_later_turn_ending_during_the_rest_check_refuses_again() {
         gate.reached().await;
         revise(&p, "bridge.host-a", IMPL, |d| {
             d.as_object_mut().unwrap().remove("turn");
-            d["turns"].as_array_mut().unwrap().push(json!({"body":later}));
+            d["turns"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"body":later}));
         })
         .await;
         gate.open();
@@ -716,9 +719,11 @@ async fn a_later_turn_ending_during_the_rest_check_refuses_again() {
         "{why}"
     );
     assert_eq!(assigns(&p).len(), 1);
-    assert!(!decisions(&p, "assign").iter().any(|d| {
-        d.body["state"] == "applied" && d.body["asked"]["request"] == again.env.id
-    }));
+    assert!(
+        !decisions(&p, "assign").iter().any(|d| {
+            d.body["state"] == "applied" && d.body["asked"]["request"] == again.env.id
+        })
+    );
 }
 
 #[tokio::test]
