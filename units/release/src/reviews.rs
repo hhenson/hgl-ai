@@ -4,6 +4,8 @@
 //! no pull request has a row by its commit, for that issue alone. The hub keeps events for 14
 //! days, and a release can be older, so the rows are written as the events come. No other unit
 //! reads them. The request to the coordinator for the review is [`request`]'s (hgl-ai#4639).
+//! A row that cannot be read whole is no evidence of anything: the operator replaces it
+//! ([`renew()`], hgl-ai#5029).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,10 +19,18 @@ use hgl_ai_kit::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{redact::redact, revoked::Revoked, run::Change, sources::Landing, waits};
+use crate::{
+    redact::{line, redact},
+    revoked::Revoked,
+    run::Change,
+    sources::Landing,
+    waits,
+};
 
+mod renew;
 mod request;
 
+pub use renew::{MAX_ID, Renew, Renewed, renew};
 use request::Request;
 pub use request::{Follow, follow};
 
@@ -52,7 +62,39 @@ struct Row {
     /// The last request for the review.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request: Option<Request>,
+    /// The operator's request that put this row in the place of one that could not be read. What
+    /// was known before is lost, so only a receipt for an issue that is filed since passes the
+    /// landing, and never the lander's word, also where that comes again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    renewed: Option<String>,
 }
+
+/// Rows that cannot be read whole, each at its revision. Nothing in one counts, however sound
+/// it looks, and trying again does not mend it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Unread {
+    pub rows: Vec<(String, Revision)>,
+}
+
+impl Unread {
+    pub fn join(&mut self, other: Self) {
+        for row in other.rows {
+            if !self.rows.contains(&row) {
+                self.rows.push(row);
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let rows = self.rows.iter().map(|(key, at)| format!("{key} at {at}"));
+        let rows = rows.collect::<Vec<_>>().join(", ");
+        write!(f, "what is known of a landing cannot be read: {rows}")
+    }
+}
+
+impl std::error::Error for Unread {}
 
 /// The issue of a landing as it was first asked of the forge adaptor. Its reply can be lost
 /// and the run withdrawn: another run then has to make the same write, not a second issue.
@@ -141,7 +183,8 @@ pub struct Reviewed {
     pub review: Review,
     /// The issue that asks for it.
     pub issue: Option<u64>,
-    /// The lander has said what the landing was, or never will: it has no pull request.
+    /// The lander has said what the landing was, or never will: it has no pull request, or its
+    /// row was replaced, and the word is lost with the old one.
     pub heard: bool,
 }
 
@@ -198,7 +241,8 @@ impl Row {
 
     fn review(&self, commit: &str, second: Option<&String>, revoked: &Revoked) -> Review {
         let landed = self.landed.as_ref();
-        if landed.is_some_and(|l| l.commit == commit && l.reviewed) {
+        let by_word = self.renewed.is_none();
+        if by_word && landed.is_some_and(|l| l.commit == commit && l.reviewed) {
             return Review::Clean;
         }
         let Some(head) = self.head(commit, second) else {
@@ -214,9 +258,13 @@ impl Row {
     }
 }
 
-fn asked_key(repo: &str, issue: u64) -> Result<String> {
+fn asked_prefix(repo: &str) -> Result<String> {
     let repo = key_token(repo).map_err(anyhow::Error::msg)?;
-    Ok(format!("{ASKED}{repo}.{issue}"))
+    Ok(format!("{ASKED}{repo}."))
+}
+
+fn asked_key(repo: &str, issue: u64) -> Result<String> {
+    Ok(format!("{}{issue}", asked_prefix(repo)?))
 }
 
 fn prefix(repo: &str) -> Result<String> {
@@ -228,40 +276,87 @@ fn key(repo: &str, row: impl std::fmt::Display) -> Result<String> {
     Ok(format!("{}{row}", prefix(repo)?))
 }
 
+/// What the operator names a row by: the last part of its document's name, which is the pull
+/// request's number or the commit.
+pub fn name_of(key: &str) -> &str {
+    key.rsplit('.').next().unwrap_or(key)
+}
+
+/// The row of a landing.
+struct Found {
+    key: String,
+    /// As it is to begin, where there is none.
+    row: Row,
+    /// `None`: there is none yet.
+    revision: Option<Revision>,
+}
+
+impl Found {
+    fn new(key: String, saved: Option<(Row, Revision)>) -> Self {
+        let (row, revision) = saved.unzip();
+        Self {
+            key,
+            row: row.unwrap_or_default(),
+            revision,
+        }
+    }
+}
+
 /// Keep the original PR row, including receipts from before the landing. Historical
 /// subjects can repeat its number. Give each additional merge a row of its own, even
 /// after the first row is pruned.
-async fn select(
-    hub: &dyn Hub,
-    repo: &str,
-    pr: Option<u64>,
-    commit: &str,
-) -> Result<(String, Option<(Row, Revision)>)> {
+async fn select(hub: &dyn Hub, repo: &str, pr: Option<u64>, commit: &str) -> Result<Found> {
     let Some(pr) = pr else {
         let name = key(repo, commit)?;
         let saved = read(hub, &name).await?;
-        return Ok((name, saved));
+        return Ok(Found::new(name, saved));
     };
     let primary = key(repo, pr)?;
     let separate = format!("{primary}.{commit}");
     if let Some(saved) = read(hub, &separate).await? {
-        return Ok((separate, Some(saved)));
+        return Ok(Found::new(separate, Some(saved)));
     }
     let saved = read(hub, &primary).await?;
     if let Some((row, _)) = &saved
         && row.commit().is_some_and(|other| other != commit)
     {
-        return Ok((separate, None));
+        // The row that was lost can have been this landing's, and another merge took its place.
+        let row = Row {
+            renewed: row.renewed.clone(),
+            ..Row::default()
+        };
+        return Ok(Found {
+            key: separate,
+            row,
+            revision: None,
+        });
     }
-    Ok((primary, saved))
+    Ok(Found::new(primary, saved))
 }
 
 async fn read(hub: &dyn Hub, key: &str) -> Result<Option<(Row, Revision)>> {
     let Some(doc) = hub.doc_get(key).await? else {
         return Ok(None);
     };
-    let row = serde_json::from_value(doc.value).with_context(|| format!("{key} is no row"))?;
-    Ok(Some((row, doc.revision)))
+    match serde_json::from_value(doc.value) {
+        Ok(row) => Ok(Some((row, doc.revision))),
+        Err(e) => {
+            tracing::warn!(%key, why = %line(&e.to_string()), "it is no row");
+            let rows = vec![(key.to_owned(), doc.revision)];
+            Err(Unread { rows }.into())
+        }
+    }
+}
+
+/// Those of the rows of these landings that cannot be read.
+pub async fn unread(hub: &dyn Hub, repo: &str, landings: &[(Option<u64>, &str)]) -> Result<Unread> {
+    let mut all = Unread::default();
+    for (pr, commit) in landings {
+        if let Err(e) = select(hub, repo, *pr, commit).await {
+            all.join(e.downcast()?);
+        }
+    }
+    Ok(all)
 }
 
 /// A landing event or a filing can be the first to claim a PR row. Check ownership
@@ -274,16 +369,19 @@ async fn claim<T>(
     with: impl Fn(&mut Row) -> T,
 ) -> Result<T> {
     loop {
-        let (key, saved) = select(hub, repo, pr, commit).await?;
-        let (old, revision) = saved.unzip();
-        let mut row = old.clone().unwrap_or_default();
+        let Found {
+            key,
+            row: old,
+            revision,
+        } = select(hub, repo, pr, commit).await?;
+        let mut row = old.clone();
         if row.commit().is_some_and(|other| other != commit) {
             anyhow::bail!("{key} belongs to another landing");
         }
         let result = with(&mut row);
         let saved = match revision {
             None => hub.doc_create(&key, json!(row)).await,
-            Some(_) if old.as_ref() == Some(&row) => return Ok(result),
+            Some(_) if old == row => return Ok(result),
             Some(rev) => hub.doc_update(&key, json!(row), rev).await,
         };
         match saved {
@@ -344,10 +442,20 @@ pub async fn landed(hub: &dyn Hub, msg: &Message) -> Result<()> {
 }
 
 /// Keep what is to be filed for a landing, before it is asked. What an earlier try kept stays:
-/// that one is to be asked.
+/// that one is to be asked. The key for a row that was replaced is its own, so the forge adaptor
+/// cannot answer with the issue from before. It is short: a key has at most 128 characters.
 pub async fn filing(hub: &dyn Hub, repo: &str, pr: Option<u64>, new: Filing) -> Result<Filing> {
     claim(hub, repo, pr, &new.commit, |row| {
-        row.filing.get_or_insert_with(|| new.clone()).clone()
+        let renewed = row.renewed.clone();
+        let first = || {
+            let mut new = new.clone();
+            if let Some(id) = &renewed {
+                let commit = new.commit.get(..12).unwrap_or(&new.commit);
+                new.issue.key = format!("review:{commit}:{id}");
+            }
+            new
+        };
+        row.filing.get_or_insert_with(first).clone()
     })
     .await
 }
@@ -360,8 +468,12 @@ pub async fn asked(
     (commit, head): (&str, Option<&String>),
     issue: u64,
 ) -> Result<()> {
-    let (key, saved) = select(hub, repo, pr, commit).await?;
-    let (mut row, revision) = saved.context("the landing has no filing")?;
+    let Found {
+        key,
+        mut row,
+        revision,
+    } = select(hub, repo, pr, commit).await?;
+    let revision = revision.context("the landing has no filing")?;
     anyhow::ensure!(row.commit() == Some(commit), "another landing owns {key}");
     let of = asked_key(repo, issue)?;
     if let Some(doc) = hub.doc_get(&of).await? {
@@ -557,8 +669,7 @@ pub async fn review(
     landing: &Landing,
     revoked: &Revoked,
 ) -> Result<Reviewed> {
-    let (_, row) = select(hub, repo, pr, &landing.commit).await?;
-    let row = row.map(|(row, _)| row).unwrap_or_default();
+    let row = select(hub, repo, pr, &landing.commit).await?.row;
     let landed = row.landed.as_ref();
     Ok(Reviewed {
         review: match pr {
@@ -566,7 +677,9 @@ pub async fn review(
             None => Review::Never,
         },
         issue: row.issue(&landing.commit),
-        heard: pr.is_none() || landed.is_some_and(|l| l.commit == landing.commit),
+        heard: pr.is_none()
+            || row.renewed.is_some()
+            || landed.is_some_and(|l| l.commit == landing.commit),
     })
 }
 
@@ -581,8 +694,8 @@ pub async fn mended(
 ) -> Result<bool> {
     for change in changes {
         let Some(pr) = change.pr else { continue };
-        let (_, row) = select(hub, repo, Some(pr), &change.commit).await?;
-        let landed = row.and_then(|(row, _)| row.landed);
+        let row = select(hub, repo, Some(pr), &change.commit).await?.row;
+        let landed = row.landed;
         if landed
             .is_some_and(|l| l.commit == change.commit && l.issue == Some(issue) && l.seq > found)
         {
@@ -602,11 +715,12 @@ pub async fn stand(
 ) -> Result<bool> {
     for change in changes {
         let Some(pr) = change.pr else { continue };
-        let (_, saved) = select(hub, repo, Some(pr), &change.commit).await?;
-        let Some((row, _)) = saved else {
-            continue;
-        };
+        let row = select(hub, repo, Some(pr), &change.commit).await?.row;
         let Some(asked) = row.asked.as_ref().filter(|a| a.commit == change.commit) else {
+            // One that was replaced has no review until its new issue has one.
+            if row.renewed.is_some() {
+                return Ok(false);
+            }
             continue;
         };
         let stands = match row.review(&change.commit, asked.head.as_ref(), revoked) {
@@ -642,8 +756,7 @@ pub async fn closed(
     let Some(pr) = pr else {
         return Ok(Closed::Unknown);
     };
-    let (_, row) = select(hub, repo, Some(pr), commit).await?;
-    let landed = row.and_then(|(row, _)| row.landed);
+    let landed = select(hub, repo, Some(pr), commit).await?.row.landed;
     Ok(match landed.filter(|l| l.commit == commit) {
         None => Closed::Unheard,
         Some(l) if l.issue == Some(issue) => Closed::Yes,
@@ -653,11 +766,19 @@ pub async fn closed(
 }
 
 /// Take away the rows that no later release needs: of the landings that are `out`, and of
-/// what has not landed and got no receipt since `before`.
+/// what has not landed and got no receipt since `before`. One that cannot be read stays, for the
+/// operator. So does one that was replaced, while its landing is not known to be out: without it
+/// the lander's word would count again.
 pub async fn prune(hub: &dyn Hub, repo: &str, out: &BTreeSet<&str>, before: Time) -> Result<()> {
     for key in hub.doc_keys(&prefix(repo)?).await? {
-        let Some((row, revision)) = read(hub, &key).await? else {
-            continue;
+        let (row, revision) = match read(hub, &key).await {
+            Ok(Some(saved)) => saved,
+            Ok(None) => continue,
+            Err(e) => {
+                let unread: Unread = e.downcast()?;
+                tracing::warn!(%repo, why = %unread, "a row is left");
+                continue;
+            }
         };
         let old = |r: &Receipt| parse_stamp(&r.at).is_none_or(|at| at < before);
         let landed = row.landed.as_ref().map(|landed| &landed.commit);
@@ -665,6 +786,7 @@ pub async fn prune(hub: &dyn Hub, repo: &str, out: &BTreeSet<&str>, before: Time
         let filing = row.filing.as_ref().map(|filing| &filing.commit);
         let gone = match landed.or(asked).or(filing) {
             Some(commit) => out.contains(commit.as_str()),
+            None if row.renewed.is_some() => out.contains(name_of(&key)),
             None => row.verdicts.iter().all(old),
         };
         if gone {

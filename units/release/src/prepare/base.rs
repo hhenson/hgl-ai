@@ -1,4 +1,4 @@
-//! `base REPO COMMIT TAG` of `override.release.v3` (hgl-ai#4985): the operator says which landing
+//! `base REPO COMMIT TAG` of `override.release.v4` (hgl-ai#4985): the operator says which landing
 //! GitHub's last tag stands for, where the unit does not guess.
 //!
 //! `doc.release.base.REPO` has the word in force, the landing that the open run counts from, and

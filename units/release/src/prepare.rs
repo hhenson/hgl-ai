@@ -32,7 +32,7 @@ use crate::{
     list::{Entry, List, Names, Next, Prepare},
     proof::Records,
     redact::line,
-    reviews,
+    reviews::{self, Unread},
     revoked::{Revoked, Rules},
     run::{self, Need, Run, State, StepState},
     sources::{Forge, Github, Wrong, wrong},
@@ -47,6 +47,7 @@ mod past;
 mod prove;
 mod question;
 mod rehearse;
+mod renew;
 
 pub use base::{Stands, Word};
 pub use past::{Act, Asked};
@@ -992,7 +993,8 @@ impl Preparer {
     }
 
     /// The step could not be done. It is tried again until its limit; then, and at once
-    /// where trying again mends nothing, the run stops with the reason.
+    /// where trying again mends nothing, the run stops with the reason. A row of a landing that
+    /// cannot be read is of the reviews, whichever look met it.
     async fn failed(
         &self,
         held: &mut Held,
@@ -1001,6 +1003,8 @@ impl Preparer {
         figures: &Figures,
     ) -> Result<Option<Time>> {
         let (now, repo) = (self.now(), held.run.repo.clone());
+        let unread = error.downcast_ref::<Unread>();
+        let name = if unread.is_some() { "reviews" } else { name };
         // Never overwrite an explicit `set_aside` waiver with a transient retry/stop; track
         // retries on `recheck` instead.
         let name = match held
@@ -1017,9 +1021,12 @@ impl Preparer {
         let until = step.filter(|s| s.tries.is_some());
         let until = until.and_then(|s| parse_stamp(s.until.as_deref()?));
         let until = until.unwrap_or_else(|| whole_second_up(now + figures.retry_for));
-        let mut reason = line(&format!("{error:#}"));
+        let mut reason = match unread {
+            Some(unread) => self.past_unread(held, unread).await?,
+            None => line(&format!("{error:#}")),
+        };
         let at = utc_stamp(now);
-        let command = match error.is::<Wrong>() {
+        let command = match unread.is_some() || error.is::<Wrong>() {
             true => {
                 let entry = self.list.release(&repo).filter(|_| name == "needs");
                 if let Some(then) = entry.and_then(cut::moves) {

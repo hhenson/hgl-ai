@@ -1,5 +1,5 @@
 //! The `release` service: the kit's `health`, `up` and `override` with `skip` and
-//! `unskip`, and with the unit's own `base`; `req.release.run`; and the events that start a run or
+//! `unskip`, and with the unit's own `base` and `review-renew`; `req.release.run`; and the events that start a run or
 //! move one on, or start the sync and the intake. An event of a landing or a review is kept, and one of a
 //! build, a test run or an issue makes the runs be looked at. The runs themselves are
 //! [`Preparer`]'s, the sync is [`Syncer`]'s and what comes in from GitHub is [`Intake`]'s, and all
@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use hgl_ai_kit::{
     Ctx, Handled, Hub, HubError, Message, Reply, Running, Service, Time, Unit,
     clock::parse_stamp,
-    hub,
+    hub::{self, Revision},
     way::{Changed, Check, Override, WayOutcome},
 };
 
@@ -24,6 +24,7 @@ use crate::{
     prepare::{Act, Asked, Preparer, Started, Word},
     proof,
     redact::line,
+    reviews::Renew,
     schema,
     sync::Syncer,
     way,
@@ -231,10 +232,36 @@ impl Unit for Release {
 
     async fn way_or_later(&self, _ctx: &Ctx, req: &Message, ov: &Override) -> Option<WayOutcome> {
         let refused = |why: &str| Some(WayOutcome::Refused(line(why)));
-        if ov.way != way::BASE || req.env.v != way::VERSION || !way::accepts(&req.body) {
+        if !way::serves(&ov.way, req.env.v) || !way::accepts(&req.body) {
             return refused("the override does not match its contract");
         }
-        let word = |key: &str| req.body["item"][key].as_str().unwrap_or_default();
+        let item = &req.body["item"];
+        let word = |key: &str| item[key].as_str().unwrap_or_default();
+        // A refusal would be the last word on it, and it may have been done.
+        let later = |e: anyhow::Error| {
+            tracing::warn!(id = %req.env.id, why = %line(&format!("{e:#}")), "tried again");
+            None
+        };
+        if ov.way == way::RENEW {
+            let asked = Renew {
+                id: &req.env.id,
+                repo: word("repo"),
+                row: word("row"),
+                at: Revision(item["at"].as_u64().unwrap_or_default()),
+            };
+            return match self.preparer.renew(&asked).await {
+                Ok(Ok(done)) => {
+                    let of = |issue| format!("the review that {}#{issue} asked for", asked.repo);
+                    Some(WayOutcome::Done(Changed {
+                        set_aside: done.issues.iter().map(of).collect(),
+                        revision: Some(done.revision.0),
+                        ..Changed::default()
+                    }))
+                }
+                Ok(Err(why)) => refused(&why),
+                Err(e) => later(e),
+            };
+        }
         let said = Word {
             id: &req.env.id,
             seq: req.place.seq,
@@ -245,11 +272,7 @@ impl Unit for Release {
         match self.preparer.base(&said).await {
             Ok(Ok(())) => Some(WayOutcome::Done(Changed::default())),
             Ok(Err(why)) => refused(&why),
-            // A refusal would be the last word on it, and it may have been taken.
-            Err(e) => {
-                tracing::warn!(id = %req.env.id, why = %line(&format!("{e:#}")), "tried again");
-                None
-            }
+            Err(e) => later(e),
         }
     }
 }
@@ -290,7 +313,7 @@ pub async fn start(
             "evt.tester.verdict",
             "evt.tester.not_run",
         ])
-        .ways(&[way::BASE])
+        .ways(&[way::BASE, way::RENEW])
         .override_versions(&way::READS)
         .start(unit)
         .await

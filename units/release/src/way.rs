@@ -10,32 +10,55 @@ use hgl_ai_kit::{
     Answer, Draft, Hub, Reply,
     clock::whole_second_up,
     command::{Done, Usage, WithValue},
-    hub::{is_head, is_id, is_repo},
-    way::{SKIP, State, UNSKIP},
+    hub::{Revision, is_head, is_id, is_repo},
+    way::{Record, SKIP, State, UNSKIP},
 };
 use serde_json::{Value, json};
 
-use crate::{command::duration, schema};
+use crate::{command::duration, reviews::MAX_ID, schema};
 
-/// The major version of `override.release` that the command sends, and that has `base`.
-pub const VERSION: u32 = 3;
+/// The major version of `override.release` that the command sends, and that has `review-renew`.
+pub const VERSION: u32 = 4;
 /// Those that it reads. One of an earlier version of the unit can be cut off half done, and is
-/// finished only under its own number: `skip` and `unskip` are the same in both.
-pub const READS: [u32; 2] = [2, VERSION];
+/// finished only under its own number: `skip` and `unskip` are the same in all, and `base` since
+/// it came with v3.
+pub const READS: [u32; 3] = [2, 3, VERSION];
 /// Which landing GitHub's last tag stands for, where the unit does not guess.
 pub const BASE: &str = "base";
-const WAYS: [&str; 3] = [BASE, SKIP, UNSKIP];
+/// A new row for a landing whose own cannot be read (hgl-ai#5029).
+pub const RENEW: &str = "review-renew";
+const WAYS: [&str; 4] = [BASE, RENEW, SKIP, UNSKIP];
 /// Those that need the question to the owner, or a check after publication.
 const LATER: [&str; 2] = ["publish", "settle"];
 
-const TEXT: &str = "usage: hgl-ai release override <base REPO COMMIT TAG|skip MESSAGE\
-|unskip MESSAGE> --reason REASON [--thread ID] [--id ID] [--wait 5m]\n\
-Without --wait, base waits 15m for its answer, and skip and unskip 5m.\n\
+const TEXT: &str = "usage: hgl-ai release override <base REPO COMMIT TAG\
+|review-renew REPO ROW --at REVISION|skip MESSAGE|unskip MESSAGE> --reason REASON [--thread ID] [--id ID] [--wait 5m]\n\
+Without --wait, base waits 15m for its answer, and the others 5m.\n\
+ROW is the last part of the document's name: the pull request's number, or the commit.\n\
 A message whose id begins with -- is written --message=ID.";
 
-/// Whether the body is one that the contract has.
+/// Whether the body is one that the contract has, with what it leaves to the reader.
 pub fn accepts(body: &Value) -> bool {
-    schema::accepts(&format!("override.release.v{VERSION}"), body)
+    let row = body["item"]["row"].as_str();
+    schema::accepts(&format!("override.release.v{VERSION}"), body) && row.is_none_or(is_row)
+}
+
+/// Whether that version of the contract has the unit's own way.
+pub fn serves(way: &str, version: u32) -> bool {
+    match way {
+        BASE => (3..=VERSION).contains(&version),
+        RENEW => version == VERSION,
+        _ => false,
+    }
+}
+
+fn is_row(row: &str) -> bool {
+    is_head(row) || row.parse::<u64>().is_ok_and(|pr| pr > 0)
+}
+
+/// The command that replaces the row, at the revision that it was read at.
+pub fn renewing(repo: &str, row: &str, at: Revision) -> String {
+    format!("hgl-ai release override {RENEW} {repo} {row} --at {at} --reason REASON")
 }
 
 /// Names a message whatever its id. The kit takes `--json` and its other options out wherever
@@ -81,7 +104,7 @@ pub fn parse(words: &[&str]) -> Result<Order> {
     if !WAYS.contains(way) {
         return Err(usage(format!("{way:?} is not a way of release")));
     }
-    let (item, options) = match (*way, rest) {
+    let (mut item, options) = match (*way, rest) {
         (BASE, [repo, commit, tag, options @ ..])
             if ![commit, tag].iter().any(|word| word.starts_with("--")) =>
         {
@@ -98,6 +121,18 @@ pub fn parse(words: &[&str]) -> Result<Order> {
             (item, options)
         }
         (BASE, _) => return Err(usage("base needs a repository, a commit and a tag")),
+        (RENEW, [repo, row, options @ ..]) if !row.starts_with("--") => {
+            if !is_repo(repo) {
+                return Err(usage(format!("{repo:?} is not a repository name")));
+            }
+            if !is_row(row) {
+                return Err(usage(format!(
+                    "{row:?} is neither the number of a pull request nor a full commit"
+                )));
+            }
+            (json!({ "repo": repo, "row": row }), options)
+        }
+        (RENEW, _) => return Err(usage("review-renew needs a repository and a row")),
         (_, [message, options @ ..]) => {
             let message = message.strip_prefix(LITERAL).unwrap_or(message);
             if !is_id(message) {
@@ -108,6 +143,7 @@ pub fn parse(words: &[&str]) -> Result<Order> {
         (_, []) => return Err(usage(format!("{way} needs a message"))),
     };
     let (mut reason, mut thread, mut id, mut wait) = (None, None, None, None);
+    let mut at = None;
     let mut options = options.iter();
     while let Some(flag) = options.next() {
         let slot = match *flag {
@@ -115,6 +151,7 @@ pub fn parse(words: &[&str]) -> Result<Order> {
             "--thread" => &mut thread,
             "--id" => &mut id,
             "--wait" => &mut wait,
+            "--at" if *way == RENEW => &mut at,
             _ => return Err(usage(format!("unexpected argument {flag:?}"))),
         };
         let value = options.next();
@@ -127,6 +164,15 @@ pub fn parse(words: &[&str]) -> Result<Order> {
     let reason = reason.ok_or_else(|| usage("an override needs --reason"))?;
     if let Some(id) = id.filter(|id| !is_id(id)) {
         return Err(usage(format!("--id {id:?} is not a request id")));
+    }
+    if *way == RENEW {
+        let at = at.ok_or_else(|| usage("review-renew needs --at, the revision of the row"))?;
+        let revision = at.parse::<u64>().ok().filter(|at| *at > 0);
+        let revision = revision.ok_or_else(|| usage(format!("--at {at:?} is not a revision")))?;
+        item["at"] = json!(revision);
+        if id.is_some_and(|id| id.len() > MAX_ID) {
+            return Err(usage(format!("--id has at most {MAX_ID} characters here")));
+        }
     }
     let wait = match wait {
         // The first look at a repository copies it.
@@ -161,10 +207,14 @@ pub async fn send(hub: &dyn Hub, order: &Order) -> Result<Done> {
         }
     };
     let (way, item) = (&order.body["way"], &order.body["item"]);
-    let words = [way, &item["id"], &item["repo"], &item["head"], &item["tag"]];
-    let words: Vec<&str> = words.into_iter().filter_map(Value::as_str).collect();
+    let words = ["id", "repo", "row", "head", "tag"].map(|key| &item[key]);
+    let words: Vec<&str> = [way]
+        .into_iter()
+        .chain(words)
+        .filter_map(Value::as_str)
+        .collect();
     let what = words.join(" ");
-    let value = reply.body(&id);
+    let mut value = reply.body(&id);
     let state = match reply.state {
         State::Refused => {
             let reason = reply.with_reason().reason.unwrap_or_default();
@@ -183,6 +233,28 @@ pub async fn send(hub: &dyn Hub, order: &Order) -> Result<Done> {
             "The word was taken. With no run open, `hgl-ai release prepare {repo}` starts one"
         )
         .unwrap();
+    }
+    if way == RENEW
+        && let Some(repo) = item["repo"].as_str()
+    {
+        writeln!(
+            text,
+            "`hgl-ai release prepare {repo}` files a new issue for the review. No receipt from \
+             before counts"
+        )
+        .unwrap();
+        // The reply has no room for it, and the record is written before the reply is.
+        let name = format!("doc.release.override.{id}");
+        let doc = hub.doc_get(&name).await.ok().flatten();
+        match doc.and_then(|doc| serde_json::from_value::<Record>(doc.value).ok()) {
+            Some(record) => {
+                for old in &record.changed.set_aside {
+                    writeln!(text, "Set aside: {old}. That issue can be closed").unwrap();
+                }
+                value["set_aside"] = json!(record.changed.set_aside);
+            }
+            None => writeln!(text, "The old issues are in {name}, which was not read").unwrap(),
+        }
     }
     Ok(Done::new(value, text))
 }
