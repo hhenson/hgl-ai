@@ -1846,28 +1846,9 @@ async fn artifact_reads_and_replies_leave_the_builder_responsive() {
     site.memory.only("req.builder.health", &["operator"]);
     let hold_piece = |n| {
         let id = format!("piece-{n}");
-        let mut pending = Box::pin(
-            operator.request(
-                Draft::new(
-                    "req.builder.artifact",
-                    json!({"id":FIRST,"step":ARTIFACT_PATH}),
-                )
-                .id(id.clone()),
-                until,
-            ),
-        );
-        // The current-thread executor has not polled Builder since this request was stored.
-        assert!(pending.as_mut().now_or_never().is_none());
-        let subject = site
-            .memory
-            .stored()
-            .into_iter()
-            .filter_map(|entry| entry.decode().ok())
-            .find(|m| m.env.id == id)
-            .unwrap()
-            .env
-            .reply
-            .unwrap();
+        // No other task is polled between storing the request and arming the gate.
+        let (pending, request) = start_artifact_request(&site.memory, &operator, &id, None, until);
+        let subject = request.env.reply.expect("artifact reply inbox");
         let gate = site.memory.gate(&format!("answer:{subject}"));
         (subject, gate, pending)
     };
@@ -1906,7 +1887,6 @@ async fn artifact_reads_and_replies_leave_the_builder_responsive() {
             }
         }
     }
-    eprintln!("artifact read entered the blocking worker");
     log().await;
     finish.send(()).unwrap();
     // Each request is stored and its gate armed in one poll of this task.
@@ -1915,7 +1895,6 @@ async fn artifact_reads_and_replies_leave_the_builder_responsive() {
     for (_, gate, _) in &pieces {
         gate.reached().await;
     }
-    eprintln!("all sixteen artifact replies reached their inbox gates");
     log().await;
     let status = crate::cli::client(&operator, "status", &args, None)
         .await
@@ -1959,7 +1938,6 @@ async fn artifact_reads_and_replies_leave_the_builder_responsive() {
     };
     assert_eq!(reply.body["state"], "accepted", "{}", reply.body);
     assert_eq!(reply.body["value"]["id"], SECOND);
-    eprintln!("control requests finished and the gate was admitted");
     assert!(
         pieces
             .iter()
@@ -2068,20 +2046,21 @@ async fn serve_artifact_fixture(
     service
 }
 
-async fn take_artifact_piece(
-    service: &mut hgl_ai_kit::Running,
+fn start_artifact_request<'a>(
     memory: &MemoryHub,
-    h: &dyn Hub,
+    h: &'a dyn Hub,
     id: &str,
     taken: Option<&str>,
-    seconds: i64,
+    until: hgl_ai_kit::Time,
+) -> (
+    futures::future::BoxFuture<'a, hgl_ai_kit::hub::Result<hgl_ai_kit::Answer>>,
+    Message,
 ) {
     let mut body = json!({"id":FIRST,"step":ARTIFACT_PATH});
     if let Some(taken) = taken {
         body["taken"] = taken.into();
     }
-    let until = h.clock().now() + chrono::Duration::seconds(seconds);
-    let mut pending = Box::pin(h.request(Draft::new("req.builder.artifact", body).id(id), until));
+    let mut pending = h.request(Draft::new("req.builder.artifact", body).id(id), until);
     if let Some(answer) = pending.as_mut().now_or_never() {
         panic!("request {id} ended before delivery: {answer:?}");
     }
@@ -2093,6 +2072,19 @@ async fn take_artifact_piece(
         .expect("stored artifact request");
     assert_eq!(request.env.sender, h.identity());
     assert_eq!(request.body["taken"].as_str(), taken);
+    (pending, request)
+}
+
+async fn take_artifact_piece(
+    service: &mut hgl_ai_kit::Running,
+    memory: &MemoryHub,
+    h: &dyn Hub,
+    id: &str,
+    taken: Option<&str>,
+    seconds: i64,
+) {
+    let until = h.clock().now() + chrono::Duration::seconds(seconds);
+    let (pending, request) = start_artifact_request(memory, h, id, taken, until);
     let place = request.place;
     let status = service
         .wait(|status| {
@@ -2207,9 +2199,6 @@ async fn taking_artifacts_counts_refusals_and_retries_outages() {
         )
         .await;
         assert_eq!(worker.replies.tracked_taken("operator"), ["retry-a"]);
-        eprintln!(
-            "artifact take registered with refusal limit {limit}, live reduction {lower_live}"
-        );
         let armed = &mut site.armed;
         let mut next_retry = async || {
             while armed.recv().await.unwrap() != retry {}
@@ -2223,7 +2212,6 @@ async fn taking_artifacts_counts_refusals_and_retries_outages() {
                 set_limit(2);
             }
             assert_eq!(calls.load(Ordering::SeqCst), completed);
-            eprintln!("cleanup retry armed after call {completed}");
             site.clock.advance(retry);
         }
         tokio::select! {
