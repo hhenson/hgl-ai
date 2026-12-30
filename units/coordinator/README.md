@@ -2007,6 +2007,16 @@ event or the timer. If the note is not out by then, and the request it repeats
 is gone, or a receipt for any of its notes has come since, nothing is sent, and
 one `park` decision says so.
 
+### Set aside a detached writer line
+
+If `why` reports a gap in the writer chain, an operator can allow review of
+the current head with
+`hgl-ai coordinator override step REPO#N review --pr N --head HEAD --set-aside COMMIT --reason TEXT`.
+Use the detached tip named in the gap. The override covers one detached line
+for that PR and head. The decision records the operator's reason and names
+the tip in `detached_writer_head`. Review routing still counts the families
+of all the writers, including those on the detached line.
+
 ## Why a task stands where it does
 
 `hgl-ai coordinator why REPO#N [--json]` shows a task's decisions as they were

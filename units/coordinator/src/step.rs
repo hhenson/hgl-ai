@@ -17,7 +17,7 @@ pub const USAGE: &str = "usage: hgl-ai coordinator override step REPO#N assign -
     [--wait SECONDS] \
     | hgl-ai coordinator override step REPO#N closed --reason TEXT [--thread ID] [--id ID] \
     [--wait SECONDS] \
-    | hgl-ai coordinator override step REPO#N review --pr N --head HEAD --reason TEXT \
+    | hgl-ai coordinator override step REPO#N review --pr N --head HEAD --reason TEXT [--set-aside COMMIT] \
     [--thread ID] [--id ID] [--wait SECONDS] \
     | hgl-ai coordinator override skip|unskip MESSAGE --reason TEXT [--thread ID] [--id ID] \
     [--wait SECONDS]; without --wait it is override_request_seconds of [coordinator.tuning], \
@@ -94,6 +94,10 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Asked>> {
                     .unwrap()
                     .insert("pr".into(), json!(number))
             }
+            "--set-aside" if review && hgl_ai_kit::hub::is_head(text) => value
+                .as_object_mut()
+                .unwrap()
+                .insert("set_aside".into(), json!(text)),
             "--head" if review => {
                 if !hgl_ai_kit::hub::is_head(text) {
                     return Err(usage(format!("--head {text:?} is no full commit")));
