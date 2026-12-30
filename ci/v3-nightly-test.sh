@@ -32,6 +32,8 @@ cat >"$work/bin/cargo" <<'STUB'
 #!/bin/sh
 if [ "$1" = check ]; then
   echo "$* cc=$CC_x86_64_unknown_linux_musl target=${CARGO_TARGET_DIR#"$work/dir/"}" >>"$MUSL_LOG"
+  # It starts a compiler, and both stay.
+  [ -z "${HOLDS:-}" ] || { cat "$MEET.never" >"$MEET.compiler" & echo ready >"$MEET"; wait; }
   for bad in ${NO_MUSL:-}; do [ "${*##* }" != "$bad/Cargo.toml" ] || exit 101; done
   exit 0
 fi
@@ -210,6 +212,22 @@ wait "$night" || status=$?
 test "$status" -eq 1
 has 'FAIL  units/a  (pack not run)'
 has 'FAIL  units/hub  (hub not run, pack not run)'
+has 'the run was stopped'
+
+# A stop in the musl step ends the compilers that Cargo started too. The reader ends with the
+# last of them.
+passes
+mkfifo "$MEET.compiler"
+timeout 60 cat "$MEET.compiler" &
+reader=$!
+HOLDS=1 sh "$root/ci/v3-nightly.sh" "$work/dir" >"$work/out" 2>&1 &
+night=$!
+read -r _ <"$MEET"
+kill "$night"
+status=0
+wait "$night" || status=$?
+test "$status" -eq 1
+wait "$reader"
 has 'the run was stopped'
 
 # No copy, no pass. A directory of something else is left alone.

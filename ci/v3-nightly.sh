@@ -189,7 +189,15 @@ musl() {
   goals=
   red=
   check=
-  trap '[ -z "$check" ] || { kill "$check"; wait "$check"; }; exit 143' HUP INT TERM
+  trap '[ -z "$check" ] || { kill -- "-$check" || kill "$check"; wait "$check"; }; exit 143' HUP INT TERM
+  # One command in a process group of its own, so that a stop ends the compilers it started too.
+  apart() {
+    setsid "$@" &
+    check=$!
+    wait "$check" && set -- 0 || set -- "$?"
+    check=
+    return "$1"
+  }
   . ci/unit-platforms.sh
   for manifest in units/*/unit.toml; do
     goal=${manifest%/unit.toml}
@@ -203,21 +211,20 @@ musl() {
   done
   echo "v3-gate: gates:$goals"
   lacks=
-  command -v musl-gcc || lacks="missing tool musl-gcc, which the musl step needs"
-  rustup target add "$target" || lacks="rustup cannot add the target $target"
+  command -v musl-gcc || lacks="
+  missing tool musl-gcc, which the musl step needs"
+  apart rustup target add "$target" || lacks="$lacks
+  rustup cannot add the target $target"
   if [ -n "$lacks" ]; then
-    printf 'v3-gate: failed:\n  %s\n' "$lacks"
+    printf 'v3-gate: failed:%s\n' "$lacks$red"
     exit 1
   fi
   # One directory for all units, so that what they share is checked once.
   export CC_x86_64_unknown_linux_musl=musl-gcc CARGO_TARGET_DIR="$dir/target/musl"
   for goal in $goals; do
     echo "v3-nightly: musl: $goal"
-    cargo check --bins --locked --target "$target" --manifest-path "$goal/Cargo.toml" &
-    check=$!
-    wait "$check" || red="$red
+    apart cargo check --bins --locked --target "$target" --manifest-path "$goal/Cargo.toml" || red="$red
   $goal: does not compile for $target"
-    check=
   done
   if [ -n "$red" ]; then
     printf 'v3-gate: failed:%s\n' "$red"
