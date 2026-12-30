@@ -834,7 +834,9 @@ impl Handling<'_> {
             .is_some_and(|aside| aside.asked.request == asked.request);
         if !already_saved {
             let Some(now) = review.visit() else {
-                return Ok(Err("the task has no open pull request with a known head".into()));
+                return Ok(Err(
+                    "the task has no open pull request with a known head".into()
+                ));
             };
             if (now.pr, now.head.as_str()) != (pr, head) || review.awaits_push() {
                 return Ok(Err("the pull request or head is no longer current".into()));
