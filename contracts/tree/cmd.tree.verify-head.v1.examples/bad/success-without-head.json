@@ -10,8 +10,6 @@
   },
   "exit": 0,
   "result": {
-    "repo": "demo",
-    "head": "9a6a93c155a02ac30de48b72b874f1d7576236d9",
-    "verified": true
+    "repo": "demo"
   }
 }

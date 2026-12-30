@@ -5,23 +5,29 @@
   "properties": {
     "args": {
       "type": "array",
-      "prefixItems": [
-        {
-          "const": "--request"
-        },
-        {
-          "type": "string",
-          "minLength": 1
-        },
-        {
-          "const": "--json"
-        }
-      ],
-      "minItems": 3,
-      "items": false
+      "items": {
+        "type": "string"
+      },
+      "description": "The arguments after the command name: --request FILE --json."
     },
     "request": {
-      "$ref": "#/$defs/commit"
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+          "description": "The task repository's configured name."
+        },
+        "head": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "The full commit ID."
+        }
+      },
+      "required": [
+        "repo",
+        "head"
+      ]
     },
     "exit": {
       "enum": [
@@ -38,7 +44,6 @@
     "exit",
     "result"
   ],
-  "additionalProperties": false,
   "oneOf": [
     {
       "properties": {
@@ -46,7 +51,23 @@
           "const": 0
         },
         "result": {
-          "$ref": "#/$defs/commit"
+          "type": "object",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "The task repository's configured name."
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "The full commit ID."
+            }
+          },
+          "required": [
+            "repo",
+            "head"
+          ]
         }
       },
       "required": [
@@ -75,32 +96,9 @@
           "required": [
             "code",
             "error"
-          ],
-          "additionalProperties": false
+          ]
         }
       }
     }
-  ],
-  "$defs": {
-    "commit": {
-      "type": "object",
-      "properties": {
-        "repo": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
-          "description": "The task repository's configured name."
-        },
-        "head": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{40}$",
-          "description": "The full commit ID."
-        }
-      },
-      "required": [
-        "repo",
-        "head"
-      ],
-      "additionalProperties": false
-    }
-  }
+  ]
 }
