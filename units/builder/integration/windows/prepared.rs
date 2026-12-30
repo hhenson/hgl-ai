@@ -405,7 +405,11 @@ repo = "demo"
 unit = "sample"
 [[step]]
 name = "prepare"
-run.windows = "Write-Output 'first output'"
+env = { CACHE = "$HGL_AI_BUILD_DIR/cache" }
+run.windows = '''
+if ($env:CACHE -ne ($env:HGL_AI_BUILD_DIR + '/cache')) { exit 9 }
+Write-Output 'first output'
+'''
 [[step]]
 name = "pack"
 run.windows = '''

@@ -4,6 +4,7 @@ use super::{BuilderRoot, Checkout, Directory, Inspect, Outcome, execute};
 use crate::{
     Need, Recipe, Step,
     build::{BuildStatus, Platform},
+    pieces::stream,
     recipe::{ARTIFACT_FILES, ARTIFACT_LIMIT, wildcard},
     revision::check_head,
 };
@@ -16,7 +17,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Seek, Write},
     os::windows::io::OwnedHandle,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
 };
 
@@ -59,6 +60,8 @@ struct Build<'a> {
     head: &'a str,
     src: Directory,
     output: Directory,
+    /// Where a step's artifacts are copied, outside what is published.
+    collected: Directory,
     artifacts: Directory,
     log: File,
     verified: bool,
@@ -214,14 +217,28 @@ impl Build<'_> {
         Ok(())
     }
 
+    /// Publish and record a step's artifacts once all of them are copied, and else none.
     fn collect(&mut self, step: &Step) -> Result<()> {
         if step.artifacts.is_empty() {
             return Ok(());
         }
+        let selected = self.select(step)?;
+        // A refused copy stays in the workspace, as all else there does.
+        let dest = fresh(&self.collected, &step.name)?;
+        let files = copy_all(&dest, &step.name, selected)?;
+        let from = dest.path().to_owned();
+        drop(dest); // Its pins refuse the move.
+        fs::rename(from, self.artifacts.path().join(&step.name))?;
+        self.files.extend(files);
+        Ok(())
+    }
+
+    /// Check every declared path and pin its files. Nothing is copied yet.
+    fn select(&self, step: &Step) -> Result<Vec<Selected>> {
         let cwd = Path::new(&step.cwd);
         validate(cwd)?;
         ensure!(cwd.is_relative(), "invalid artifact working directory");
-        let dest = fresh(&self.artifacts, &step.name)?;
+        let mut selected = Vec::new();
         let mut seen = BTreeSet::new();
         let mut left = ARTIFACT_LIMIT;
         for spec in &step.artifacts {
@@ -289,25 +306,45 @@ impl Build<'_> {
                             std::path::Component::Normal(name) => Some(name.to_owned()),
                             _ => None, // validate() above rejects everything except a leading dot.
                         })
-                        .collect::<std::path::PathBuf>()
+                        .collect::<PathBuf>()
                 } else {
                     Path::new(&name).to_owned()
                 };
-                let target = dest.path().join(&relative);
-                let _pin = Directory::open(target.parent().unwrap(), true)?;
-                copy_file(file, size, &target)?;
                 left -= size;
-                let path = relative
-                    .iter()
-                    .map(|s| s.to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                self.files.push(format!("artifacts/{}/{path}", step.name));
+                selected.push(Selected {
+                    file,
+                    size,
+                    relative,
+                });
             }
             ensure!(matched, "no match for {spec}");
         }
-        Ok(())
+        Ok(selected)
     }
+}
+
+/// An artifact that passed its checks, held open against writes.
+struct Selected {
+    file: File,
+    size: u64,
+    relative: PathBuf,
+}
+
+fn copy_all(dest: &Directory, step: &str, selected: Vec<Selected>) -> Result<Vec<String>> {
+    let mut files = Vec::with_capacity(selected.len());
+    for artifact in selected {
+        let target = dest.path().join(&artifact.relative);
+        let _pin = Directory::open(target.parent().unwrap(), true)?;
+        copy_file(artifact.file, artifact.size, &target)?;
+        let path = artifact
+            .relative
+            .iter()
+            .map(|s| s.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        files.push(format!("artifacts/{step}/{path}"));
+    }
+    Ok(files)
 }
 
 fn copy_file(file: File, size: u64, path: &Path) -> Result<()> {
@@ -324,6 +361,23 @@ fn copy_file(file: File, size: u64, path: &Path) -> Result<()> {
         fs::remove_file(path)?;
     }
     copied
+}
+
+/// Mask the build's log and each step's part of it in one pass, so a secret across two
+/// steps is masked in both.
+fn publish_logs(log: &mut File, steps: &[std::ops::Range<u64>], stage: &Directory) -> Result<()> {
+    let len = log.metadata()?.len();
+    log.rewind()?;
+    let create = |name: &str| File::create_new(stage.path().join(name));
+    let mut outputs = vec![(0..len, create("build.log")?)];
+    for (i, range) in steps.iter().enumerate() {
+        outputs.push((range.clone(), create(&format!("step-{i}.log"))?));
+    }
+    stream::mask_ranges(log.take(len), stream::WINDOW, &mut outputs)?;
+    for (_, file) in outputs {
+        file.sync_all()?;
+    }
+    Ok(())
 }
 
 pub(super) fn build(
@@ -375,6 +429,7 @@ fn publish(
         head,
         src: fresh(&work, "src")?,
         output: fresh(&work, "build")?,
+        collected: fresh(&work, "collected")?,
         artifacts: fresh(&stage, "artifacts")?,
         log: File::options()
             .read(true)
@@ -402,25 +457,7 @@ fn publish(
             }
         }
     };
-    build.log.rewind()?;
-    // Redaction needs the entire input, including multiline secrets.
-    let mut bytes = Vec::new();
-    const LOG_LIMIT: u64 = 16 << 20;
-    (&build.log).take(LOG_LIMIT + 1).read_to_end(&mut bytes)?;
-    let withheld = b"log withheld: invalid encoding or redaction size limit\n";
-    let log = std::str::from_utf8(&bytes)
-        .ok()
-        .filter(|_| bytes.len() as u64 <= LOG_LIMIT)
-        .map(crate::pieces::masked);
-    let render = |range: std::ops::Range<usize>| match &log {
-        Some(log) if range.end <= bytes.len() => log.excerpt(range),
-        _ => withheld.to_vec(),
-    };
-    save(&stage.path().join("build.log"), &render(0..bytes.len()))?;
-    for (i, range) in build.ranges.iter().enumerate() {
-        let data = render(range.start as usize..range.end as usize);
-        save(&stage.path().join(format!("step-{i}.log")), &data)?;
-    }
+    publish_logs(&mut build.log, &build.ranges, &stage)?;
     build.files.sort();
     let result = json!({
         "id":id, "head":head, "verified":build.verified,"version":build.version, "status":outcome.status,
@@ -521,14 +558,91 @@ fn wait_and_restarted_status_keep_an_inventory_too_large_for_the_hub() -> Result
     assert!(inspect(&root, id, Inspect::Status)? == result);
     assert_eq!(
         inspect(&root, id, Inspect::Hub).unwrap_err().to_string(),
-        "invalid result manifest"
+        "result manifest exceeds the hub limit"
     );
     let backend = hub::Native::new("unused".into(), root, dir.path().as_os_str())?;
     let row = json!({"id":id,"head":head,"repo":"demo","unit":"sample",
         "recipe_rev":1,"version":head,"steps":result["steps"]});
     assert_eq!(
         backend.read(&row, "step-0.log").unwrap_err().to_string(),
-        "invalid result manifest"
+        "result manifest exceeds the hub limit"
     );
+    Ok(())
+}
+
+#[test]
+fn a_large_log_is_published_and_a_rejected_collection_leaves_no_artifact() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let id = "20261227-010203-abcdef";
+    let root = BuilderRoot::open(dir.path())?;
+    let recipe = Recipe::parse(
+        r#"
+repo = "demo"
+[[step]]
+name = "early"
+run = "exit 0"
+artifacts = ["one.txt"]
+[[step]]
+name = "missing"
+run = "exit 0"
+artifacts = ["one.txt", "absent.txt"]
+[[step]]
+name = "colliding"
+run = "exit 0"
+artifacts = ["one.txt", "$HGL_AI_BUILD_DIR/one.txt"]
+"#,
+    )?;
+    publish(
+        &root,
+        id,
+        &"a".repeat(40),
+        |_| Ok(()),
+        |build, _| {
+            for tree in [&build.src, &build.output] {
+                fs::write(tree.path().join("one.txt"), "one")?;
+            }
+            let line = format!("{}\n", "x".repeat(1023));
+            for step in recipe.plan(Platform::Windows, None)? {
+                let (begin, first) = (build.log.stream_position()?, build.files.len());
+                assert_eq!(build.collect(step).is_ok(), step.name == "early");
+                if step.name == "early" {
+                    build.log.write_all(line.repeat(17 << 10).as_bytes())?;
+                    writeln!(build.log, "-----BEGIN PRIVATE KEY-----\nSAMPLE_ONE")?;
+                } else if step.name == "missing" {
+                    writeln!(
+                        build.log,
+                        "SAMPLE_TWO\n-----END PRIVATE KEY-----\nlast line"
+                    )?;
+                }
+                let pass = Outcome {
+                    status: BuildStatus::Pass,
+                    code: Some(0),
+                };
+                build.record_step(&step.name, begin, first, &pass)?;
+            }
+            Ok(Outcome {
+                status: BuildStatus::Fail,
+                code: None,
+            })
+        },
+    )?;
+    let result = root.root.path().join("results").join(id);
+    let manifest: Value = serde_json::from_slice(&fs::read(result.join("result.json"))?)?;
+    assert_eq!(manifest["artifacts"], json!(["artifacts/early/one.txt"]));
+    assert_eq!(manifest["steps"][0]["artifacts"], manifest["artifacts"]);
+    for step in [1, 2] {
+        assert_eq!(manifest["steps"][step]["artifacts"], json!([]));
+    }
+    // The first of the colliding copies was made, but never in the published tree.
+    let work = root.root.path().join("jobs").join(id);
+    assert!(work.join("collected/colliding/one.txt").is_file());
+    assert_eq!(fs::read_dir(result.join("artifacts"))?.count(), 1);
+    let whole = fs::read_to_string(result.join("build.log"))?;
+    let early = fs::read_to_string(result.join("step-0.log"))?;
+    let next = fs::read_to_string(result.join("step-1.log"))?;
+    assert!(early.len() > 17 << 20);
+    assert!(early.ends_with("x\n[redacted]"));
+    assert_eq!(next, "[redacted]\nlast line\n");
+    assert!(whole.starts_with(&early) && whole.ends_with("[redacted]\nlast line\n"));
     Ok(())
 }
