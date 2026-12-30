@@ -96,6 +96,57 @@ async fn each_check_refuses_with_its_reason() {
 }
 
 #[tokio::test]
+async fn a_row_of_the_menu_has_a_name_that_a_note_can_state() {
+    let ctx = farm().await;
+    let row = json!({"model":"m","accounts":["a"]});
+    let named = |name: &str| {
+        let mut section = section();
+        section["models"][name] = row.clone();
+        section
+    };
+    let long = "x".repeat(101);
+    for (i, name) in ["", ".x", "=x", "a b", "a/b", "a:b", "é", "x\n", &long]
+        .into_iter()
+        .enumerate()
+    {
+        let bad = set(&format!("bad{i}"), "deputy", named(name));
+        refused(&ctx, &bad, "deputy.models has a row with an invalid name").await;
+    }
+    for (i, name) in ["x", "-x", "_x", "A.b_c=d-9", &long[..100]]
+        .into_iter()
+        .enumerate()
+    {
+        ok(&ctx, &set(&format!("good{i}"), "deputy", named(name))).await;
+    }
+}
+
+/// Earlier versions stored such a name.
+#[tokio::test]
+async fn a_stored_row_with_an_invalid_name_blocks_nothing_else() {
+    let (_, ctx) = fixture();
+    let row = json!({"model":"m","accounts":["a"]});
+    let stored = json!({
+        "accounts":{"a":{"host":"host-a","user":"hgl","runtime":"claude"}},
+        "models":{"m":{"family":"claude"}},
+        "deputy":{
+            "host":"host-a",
+            "models":{"quick":row,"a b":row},
+            "default":"quick",
+        },
+    });
+    ctx.hub.doc_create(RULES, stored.clone()).await.unwrap();
+
+    ok(&ctx, &set("other", "tasks_in_hand", json!(2))).await;
+    assert_eq!(current(&ctx).await["deputy"], stored["deputy"]);
+    let limit = set("limit", "deputy.limits.task", json!(5));
+    refused(&ctx, &limit, "an invalid name: a b").await;
+    let mut right = stored["deputy"].clone();
+    right["models"].as_object_mut().unwrap().remove("a b");
+    ok(&ctx, &set("right", "deputy", right.clone())).await;
+    assert_eq!(current(&ctx).await["deputy"], right);
+}
+
+#[tokio::test]
 async fn its_name_is_no_other_seats() {
     let ctx = farm().await;
     let why = "deputy.name is the name of another seat";

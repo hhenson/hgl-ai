@@ -143,6 +143,9 @@ fn deputy_faults(doc: &Value) -> Vec<String> {
     }
     let mut runtimes = BTreeMap::new();
     for (row, offer) in map(&deputy["models"]) {
+        if !ways::is_id(row) {
+            faults.push(format!("deputy.models has a row with an invalid name: {row}"));
+        }
         let at = format!("deputy.models.{row} names an");
         let model = text(&offer["model"]);
         if doc["models"].get(model).is_none() {
