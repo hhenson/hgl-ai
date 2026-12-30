@@ -337,21 +337,21 @@ impl Train {
             standing.replace(5, on(5, why));
         }
         let mut line = format!(
-            "{name} member {} of {} on {}, tip {tip}",
+            "{name} member {} of {}",
             index + 1 - start,
-            end - start,
-            member.main
+            end - start
         );
+        let note = self.notes.get(&pr);
+        if note.is_none() {
+            line += &format!(" on {}", member.main);
+        }
         if index < self.active {
             line += &format!(", refused attempts: {}", self.refusals);
         }
-        if let Some(note) = self.notes.get(&pr) {
-            line = format!(
-                "{name} member {} of {}, {note}, tip {tip}",
-                index + 1 - start,
-                end - start
-            );
+        if let Some(note) = note {
+            line += &format!(", {note}");
         }
+        line += &format!(", tip {tip}");
         standing.take(9, Ok(()));
         standing.says(9, &line);
     }

@@ -7,6 +7,36 @@ fn restart(book: &Book) -> Result<Book> {
 }
 
 #[test]
+fn long_compile_note_keeps_gate_and_refusal_count_on_line_nine() {
+    let (active, mut active_judged) = formation::tests::member(1, "bravo");
+    let (next, mut next_judged) = formation::tests::member(2, "bravo");
+    let gate = "test run-1 build gate-1";
+    let note = format!("{gate}, compiled: {}", "build-20261230, ".repeat(50));
+    let train = Train {
+        members: vec![
+            active_judged.staged.clone().unwrap(),
+            next_judged.staged.clone().unwrap(),
+        ],
+        active: 1,
+        refusals: 2,
+        notes: BTreeMap::from([(active.pr, note.clone()), (next.pr, note)]),
+        ..Default::default()
+    };
+
+    train.describe(active.pr, &mut active_judged);
+    let status = active_judged.standing.status(&active, None, &[], (1, 2));
+    let record = status["lines"][8]["record"].as_str().unwrap();
+    assert_eq!(record.len(), crate::standing::LINE);
+    assert!(record.contains(&format!("refused attempts: 2, {gate}")), "{record}");
+
+    train.describe(next.pr, &mut next_judged);
+    let status = next_judged.standing.status(&next, None, &[], (2, 2));
+    let record = status["lines"][8]["record"].as_str().unwrap();
+    assert!(record.contains(gate), "{record}");
+    assert!(!record.contains("refused attempts:"), "{record}");
+}
+
+#[test]
 fn middle_failure_and_head_move_keep_the_good_prefix() -> Result<()> {
     let gate = formation::tests::whole(3)?;
     let mut book = Book::default();
