@@ -89,6 +89,7 @@ impl Build<'_> {
         remote: &OsStr,
         stop: &OwnedHandle,
         expected: Option<(&str, &str)>,
+        width: &mut super::hub::LiveStepWidth,
     ) -> Result<Outcome> {
         let mut fetch = self.worker("__fetch-revision")?;
         fetch.arg(remote).arg(self.head);
@@ -158,6 +159,7 @@ impl Build<'_> {
             let mut worker = self.worker("__prepared-step")?;
             worker
                 .arg(&step.name)
+                .arg(width.reread().to_string())
                 .env("HGL_AI_BUILD_ID", self.id)
                 .env("HGL_AI_SRC", self.src.path())
                 .env("HGL_AI_BUILD_DIR", self.output.path())
@@ -331,11 +333,22 @@ pub(super) fn build(
     head: &str,
     stop: &OwnedHandle,
     admit: impl FnOnce(&[u8]) -> Result<()>,
-    expected: Option<(&str, &str)>,
-) -> Result<()> {
+    expected: Option<(&str, &str, usize)>,
+) -> Result<usize> {
+    let mut width = expected.map_or_else(super::hub::LiveStepWidth::new, |(_, _, jobs)| {
+        super::hub::LiveStepWidth::seeded(jobs)
+    });
+    width.reread();
     publish(root, id, head, admit, |build, checkout| {
-        build.run(checkout, remote, stop, expected)
-    })
+        build.run(
+            checkout,
+            remote,
+            stop,
+            expected.map(|(repo, unit, _)| (repo, unit)),
+            &mut width,
+        )
+    })?;
+    Ok(width.jobs())
 }
 
 fn publish(

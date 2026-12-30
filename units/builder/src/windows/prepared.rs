@@ -16,7 +16,7 @@ use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     os::windows::process::CommandExt,
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdout, Command, Stdio},
     ptr,
 };
 use windows_sys::Win32::{
@@ -111,7 +111,7 @@ pub fn serve(root: &Path, flag: &OsStr, path: &OsStr) -> Result<()> {
                 head,
                 None,
             )
-            .map(|(owner, value)| {
+            .map(|(owner, value, _)| {
                 owners.push(owner);
                 value
             }),
@@ -152,8 +152,8 @@ fn start(
     id: &str,
     step: Option<String>,
     head: Option<String>,
-    expected: Option<(&str, &str)>,
-) -> Result<(Child, Value)> {
+    expected: Option<(&str, &str, usize)>,
+) -> Result<(Child, Value, io::BufReader<ChildStdout>)> {
     check_build_id(id)?;
     let (command, location, target) = match (source, step, head) {
         (Source::Prepared(tree), Some(step), None) => {
@@ -166,25 +166,30 @@ fn start(
         }
         _ => bail!("prepared runs require only step, fetch runs require only head"),
     };
-    let mut owner = Command::new(program)
+    let mut launch = Command::new(program);
+    launch
         // A Ctrl+Break targeted at intake must not interrupt admitted work.
         .creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP)
         .arg(command)
         .arg(root)
         .arg(location)
-        .args([id, &target])
-        .args(expected.into_iter().flat_map(|(repo, unit)| [repo, unit]))
+        .args([id, &target]);
+    if let Some((repo, unit, jobs)) = expected {
+        launch.args([repo, unit]).arg(jobs.to_string());
+    }
+    let mut owner = launch
         .stdin(job::service_input()?)
         .stdout(Stdio::piped())
         .spawn()?;
     let mut line = String::new();
-    io::BufReader::new(owner.stdout.take().unwrap()).read_line(&mut line)?;
+    let mut output = io::BufReader::new(owner.stdout.take().unwrap());
+    output.read_line(&mut line)?;
     let value: Value = serde_json::from_str(&line).context("owner failed before admission")?;
     if value["status"] != "running" {
         owner.wait()?;
         bail!("{}", value["reason"].as_str().unwrap_or("build refused"));
     }
-    Ok((owner, value))
+    Ok((owner, value, output))
 }
 
 // The cancellation address follows the locked file even when two starts
@@ -289,7 +294,7 @@ pub fn own(
     id: &OsStr,
     target: &OsStr,
     fetch: bool,
-    expected: Option<(&str, &str)>,
+    expected: Option<(&str, &str, usize)>,
 ) -> Result<()> {
     let mut accepted = false;
     let mut run = || -> Result<()> {
@@ -308,7 +313,11 @@ pub fn own(
         };
         if fetch {
             let head = target.to_str().context("invalid revision")?;
-            return fetch::build(&root, id, location, head, &stop, admit, expected);
+            let jobs = fetch::build(&root, id, location, head, &stop, admit, expected)?;
+            if expected.is_some() {
+                reply(json!(jobs))?;
+            }
+            return Ok(());
         }
         let tree = Path::new(location);
         let mut checkout = Checkout::try_open(tree)?.context("checkout in use")?;
@@ -317,6 +326,7 @@ pub fn own(
             .arg("__prepared-step")
             .arg(tree)
             .arg(target)
+            .arg(hub::LiveStepWidth::new().reread().to_string())
             .stdout(Stdio::null());
         let name = target.to_str().context("invalid step")?;
         let outcome = checkout.with_step(name, |held, bytes| {
