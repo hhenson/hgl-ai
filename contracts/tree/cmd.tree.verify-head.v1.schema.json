@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "cmd.tree.verify-head (hgl-ai#7016). Bridge runs `hgl-ai tree verify-head --request FILE --json` before admitting a reassignment that names a resume head. Tree resolves the task repository's origin from configuration and checks that origin can supply the exact requested object as a commit, including when it is served only by object ID. Exit 0 returns the request's repo and head unchanged. A local object alone is insufficient. The check creates or changes no task checkout and takes no tree user claim. Exit 1 returns a code and error if verification fails, including when origin cannot be consulted, the object is unavailable on origin, or the object is not a commit. Tree make independently verifies the head when preparing the checkout (hgl-ai#7013). Level: the task's.",
+  "type": "object",
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The arguments after the command name: --request FILE --json."
+    },
+    "exit": {
+      "enum": [
+        0,
+        1
+      ]
+    },
+    "result": {
+      "type": "object"
+    }
+  },
+  "required": [
+    "args",
+    "exit",
+    "result"
+  ],
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "const": 0
+        },
+        "request": {
+          "type": "object",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "The task repository's configured name."
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "The full commit ID."
+            }
+          },
+          "required": [
+            "repo",
+            "head"
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "The task repository's configured name."
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "The full commit ID."
+            }
+          },
+          "required": [
+            "repo",
+            "head"
+          ]
+        }
+      },
+      "required": [
+        "request"
+      ]
+    },
+    {
+      "properties": {
+        "exit": {
+          "const": 1
+        },
+        "request": {
+          "description": "The decoded request file, if available. It may contain an invalid request."
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "description": "A short stable reason: `not-on-forge` (origin answered and cannot supply `head`, or `head` is not a commit), `not-clean` (origin could not be consulted: ask again), `bad-request` (the request is invalid). An unknown code conveys no verification or origin availability. Open list: `not-on-forge`, `not-clean`, `bad-request`; a reader takes any other as \"other\".",
+              "pattern": "^[a-z][a-z0-9-]*$"
+            },
+            "error": {
+              "type": "string",
+              "minLength": 1,
+              "description": "What prevented verification."
+            }
+          },
+          "required": [
+            "code",
+            "error"
+          ]
+        }
+      }
+    }
+  ]
+}
