@@ -48,9 +48,7 @@ async fn a_command_in_a_turn_gives_the_output_of_the_hub() {
         "status":"pass","started_at":"20261218T160000Z","log_dir":"","steps":[]});
     let name = format!("doc.builder.build.{BUILT}");
     builder.doc_create(&name, row).await.unwrap();
-    let claim = json!({"host":"host-a","asked":{"event":{"body":{"unit":"release"}}}});
-    let untaken = claim_doc("20261218-160000-7a6b5d");
-    builder.doc_create(&untaken, claim).await.unwrap();
+    // Compare public builds only. The operator also sees private claims (hgl-ai#6767).
     for args in [
         &["status", BUILT][..],
         &["list"],
@@ -158,9 +156,10 @@ async fn list_renders_a_table_without_json_and_preserves_json_array() {
         .unwrap();
     builder
         .doc_create(
-            &claim_doc(third),
-            json!({"host":"host-a","asked":{"event":{"body":{
-                "repo":"demo","unit":"release","platform":"linux"}}}}),
+            &format!("doc.builder.build.{third}"),
+            json!({"v":1,"id":third,"repo":"demo","unit":"release","purpose":"artifact",
+                "host":"host-a","platform":"linux","arch":"x86_64","executor":"local",
+                "status":"queued","started_at":"20261218T160002Z","log_dir":"","steps":[]}),
         )
         .await
         .unwrap();
@@ -174,7 +173,7 @@ async fn list_renders_a_table_without_json_and_preserves_json_array() {
     let purpose_col = lines[0].find("PURPOSE").unwrap();
     let started_col = lines[0].find("STARTED").unwrap();
     assert!(lines[1].starts_with(third), "{out}");
-    assert_eq!(&lines[1][started_col..], "-", "{out}");
+    assert_eq!(&lines[1][started_col..], "20261218T160002Z", "{out}");
     assert!(lines[2].starts_with(second), "{out}");
     assert_eq!(lines[2].find("host-b"), Some(host_col), "{out}");
     assert_eq!(lines[2].find("gate"), Some(purpose_col), "{out}");
@@ -192,6 +191,7 @@ async fn list_renders_a_table_without_json_and_preserves_json_array() {
     let rows = parsed.as_array().unwrap();
     let ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
     assert_eq!(ids, [third, second, first]);
+    assert_eq!(rows[0]["status"], "queued");
     assert!(rows.iter().all(|r| r["files"].is_null()));
 
     let (code, out, err) = run(&["build", "list", "--host", "host-z"]).await;
