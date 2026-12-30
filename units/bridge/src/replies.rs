@@ -1682,7 +1682,10 @@ pub(super) async fn ready_recorded(bus: &Bus, seat: &Value, ask: &Value) -> Resu
 
 /// The display fields of a verified build or test record.
 fn result_fields(record: &Value) -> Value {
-    let mut fields = accounts::picked(record, &["id", "head", "platform", "arch", "host", "status"]);
+    let mut fields = accounts::picked(
+        record,
+        &["id", "head", "platform", "arch", "host", "status"],
+    );
     if let Some(steps) = record["steps"].as_array() {
         let rows = steps
             .iter()
@@ -2047,9 +2050,7 @@ pub(super) fn claim(
         } else {
             fits
         };
-        if !fits
-            && let Some(matched) = value["turn"]["claim"]["match"].as_object_mut()
-        {
+        if !fits && let Some(matched) = value["turn"]["claim"]["match"].as_object_mut() {
             matched.remove("result");
         }
     }
