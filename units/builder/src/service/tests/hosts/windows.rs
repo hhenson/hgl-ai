@@ -78,10 +78,11 @@ async fn windows_leaves_a_shared_linux_build_to_the_unix_builder() {
     }
 }
 
-/// The controls: what names the Windows builder is still its own beside a Unix one.
+/// The controls: what names the Windows builder is still its own beside a Unix one. A read
+/// that names no host comes to it through the Unix one while it is up (hgl-ai#6397).
 #[tokio::test(start_paused = true)]
-async fn named_windows_builds_and_reads_work_beside_the_unix_builder() {
-    let (memory, _) = fleet();
+async fn windows_builds_and_reads_work_beside_the_unix_builder() {
+    let (memory, clock) = fleet();
     memory.only(HEALTH, &["operator"]);
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir_all(dir.path().join("artifacts/pack")).unwrap();
@@ -108,22 +109,56 @@ async fn named_windows_builds_and_reads_work_beside_the_unix_builder() {
         .until(|m| m.stored().iter().any(|s| s.subject == "evt.builder.built"))
         .await;
     assert_eq!(ask(HEALTH, 1, json!({})).await["state"], "done");
-    for (kind, body, text) in [
+    let reads = [
         ("req.builder.log", json!({"id":FIRST,"bytes":"0-9"}), "log"),
         (
             "req.builder.artifact",
             json!({"id":FIRST,"step":PACK,"bytes":"0-9"}),
             "pack",
         ),
-    ] {
+    ];
+    for (kind, body, text) in reads.clone() {
         let got = ask(kind, 1, body).await;
         assert_eq!(got["state"], "done", "{got}");
         assert_eq!(got["value"]["data"], STANDARD.encode(text));
     }
     let row = get(linux.h.as_ref(), FIRST).await.unwrap().value;
     assert_eq!(row["host"], WINDOWS);
+
+    let alive = hgl_ai_kit::way::Alive::name("builder", WINDOWS).unwrap();
+    memory
+        .until(|m| m.writes().iter().any(|w| w.name == alive))
+        .await;
+    let unnamed = async |kind: &str, body: Value, id: &str| {
+        let until = operator.clock().now() + chrono::Duration::seconds(30);
+        let answer = reply(operator.request(Draft::new(kind, body).id(id), until).await);
+        let answers = memory.replies().into_iter();
+        let answers = answers.filter(|(_, m)| m.body["id"] == id).count();
+        assert_eq!(answers, 1, "{kind}");
+        answer
+    };
+    for (kind, body, text) in reads.clone() {
+        let got = unnamed(kind, body, &format!("up-{text}")).await;
+        assert_eq!(got.env.sender, format!("builder.{WINDOWS}"), "{kind}");
+        assert_eq!(got.body["state"], "done", "{}", got.body);
+        assert_eq!(got.body["value"]["data"], STANDARD.encode(text));
+    }
+    // It gives no sign by which it would be offered shared builds.
+    let sign = format!("doc.builder.sign.{WINDOWS}");
+    assert!(memory.writes().iter().all(|w| w.name != sign));
+
     windows.stop().await.unwrap();
     task.await.unwrap().unwrap();
+    // Its last sign holds for three beats of a minute.
+    clock.advance(chrono::Duration::seconds(181));
+    for (kind, body, text) in reads {
+        let got = unnamed(kind, body, &format!("away-{text}")).await;
+        assert_eq!(got.env.sender, "builder.host-a", "{kind}");
+        assert_eq!(got.body["state"], "refused", "{}", got.body);
+        let why = got.body["reason"].as_str().unwrap();
+        let away = format!("the builder of {WINDOWS} is away: last seen ");
+        assert!(why.starts_with(&away), "{kind}: {why}");
+    }
     service.stop().await.unwrap();
     linux.worker.quiesce();
     linux.worker.drained().await;

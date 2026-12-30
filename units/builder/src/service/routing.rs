@@ -923,7 +923,8 @@ impl Worker {
             }
         }
         // Its builder cannot answer: refuse it here, with the reason.
-        if self.owner_away(h, id).await?.is_some() {
+        let reads = alive::only_reads(&m.env.kind);
+        if self.owner_away(h, id, reads).await?.is_some() {
             return Ok(None);
         }
         Ok(Some(saved_host(h, id, true).await?))

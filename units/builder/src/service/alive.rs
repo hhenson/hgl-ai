@@ -62,13 +62,20 @@ pub(crate) async fn windows_away(h: &dyn Hub, host: &str) -> Result<Option<Strin
         now = now.max(h.doc_get(&other).await?.map(|sign| sign.created));
     }
     // Read last: a sign that it gave during the reads above is no older than they are.
-    let Some(sign) = h.doc_get(&name).await? else {
+    let sign = h.doc_get(&name).await?;
+    silent(host, sign.as_ref(), now)
+}
+
+/// Why the Windows builder of `host` cannot answer, by `sign`, its `alive.v1`. `now` is a time
+/// of the hub, or `None` where no other sign gives one.
+fn silent(host: &str, sign: Option<&Doc>, now: Option<Time>) -> Result<Option<String>> {
+    let Some(sign) = sign else {
         return Ok(Some(format!(
             "the builder of {host} has given no sign of life"
         )));
     };
     let now = now.unwrap_or(sign.created);
-    Ok((!holds("builder", &sign, now)?).then(|| {
+    Ok((!holds("builder", sign, now)?).then(|| {
         let seen = hgl_ai_kit::clock::utc_stamp(sign.created);
         format!("the builder of {host} is away: last seen {seen}")
     }))
@@ -396,6 +403,11 @@ pub(super) async fn is_absent(
     Ok(seen(h, host, now).await?.absent(now, grace))
 }
 
+/// Whether a request of `kind` only reads what a build left.
+pub(super) fn only_reads(kind: &str) -> bool {
+    matches!(kind, "req.builder.log" | "req.builder.artifact")
+}
+
 impl Worker {
     /// The consumer of this builder's requests has started: give signs of life.
     pub fn admit(&self) {
@@ -641,24 +653,42 @@ impl Worker {
     }
 
     pub(super) async fn owner_here(&self, h: &dyn Hub, m: &Message) -> Result<()> {
-        match self.owner_away(h, field(&m.body, "id")?).await? {
+        let id = field(&m.body, "id")?;
+        match self.owner_away(h, id, only_reads(&m.env.kind)).await? {
             Some(reason) => bail!(reason),
             None => Ok(()),
         }
     }
 
-    /// Why the builder that has the build `id` cannot answer for it, if it is away.
-    pub(super) async fn owner_away(&self, h: &dyn Hub, id: &str) -> Result<Option<String>> {
-        let host = saved_host(h, id, true).await?;
+    /// Why the builder that has the build `id` cannot answer for it, if it is away. `reads`:
+    /// it is asked for a log or an artifact only. A Windows builder answers these, but gives
+    /// the kit's sign of life and none of its own, which would offer it shared builds
+    /// (hgl-ai#6397).
+    pub(super) async fn owner_away(
+        &self,
+        h: &dyn Hub,
+        id: &str,
+        reads: bool,
+    ) -> Result<Option<String>> {
+        let row = saved_work(h, id).await?.value;
+        let host = field(&row, "host")?;
         if h.host().is_none() || host == self.lane.cfg.host {
             return Ok(None);
         }
-        let seen = seen(h, &host, hub_now(h, &self.lane.cfg.host).await?).await?;
+        let now = hub_now(h, &self.lane.cfg.host).await?;
+        let seen = seen(h, host, now).await?;
+        // Another builder can have the record of a Windows build that none could run. It
+        // gives a sign of its own.
+        if reads && row["platform"] == "windows" && seen.last.is_none() {
+            let name = Alive::name("builder", host).map_err(anyhow::Error::msg)?;
+            let why = silent(host, h.doc_get(&name).await?.as_ref(), Some(now))?;
+            return Ok(why.map(|why| format!("{why}; restart it")));
+        }
         Ok((!seen.answers).then(|| {
             format!(
                 "{}; restart it, or, if it will not come back, `hgl-ai build override retire \
                  {host} --reason TEXT`",
-                seen.reason(&host)
+                seen.reason(host)
             )
         }))
     }
