@@ -39,9 +39,10 @@ struct StepWidth {
 
 impl StepWidth {
     fn jobs(&self) -> usize {
-        self.step_jobs.map_or(crate::powershell::DEFAULT_STEP_JOBS, |jobs| {
-            jobs.get() as usize
-        })
+        self.step_jobs
+            .map_or(crate::powershell::DEFAULT_STEP_JOBS, |jobs| {
+                jobs.get() as usize
+            })
     }
 }
 
