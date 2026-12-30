@@ -7815,12 +7815,14 @@ fn landing_status(outcome: &str, lines: &[(&str, &str, &str)]) -> Value {
 
 #[tokio::test]
 async fn default_rules_keep_review_and_landing_waits_with_independent_times() {
+    use hgl_ai_kit::Hub;
+
     let (bus, clock) = MemoryHub::scripted();
     let c = Ctx {
         unit: "state".into(),
         hub: Arc::new(bus.connect("state")),
     };
-    c.hub
+    bus.connect("rules")
         .doc_create("doc.rules.rules", json!({}))
         .await
         .unwrap();
