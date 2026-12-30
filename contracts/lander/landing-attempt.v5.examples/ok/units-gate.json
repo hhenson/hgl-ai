@@ -1,0 +1,402 @@
+{
+  "v": 5,
+  "receiver": "454349e422f05297191ead13e21d3db5",
+  "nonce": "flow-gate-train",
+  "land": {
+    "repo": "demo",
+    "by": "rules",
+    "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "tip": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "tree": "ffffffffffffffffffffffffffffffffffffffff",
+    "members": [
+      {
+        "pr": 12,
+        "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "visit": "1111111111111111111111111111111111111111111111111111111111111111",
+        "merge": "cccccccccccccccccccccccccccccccccccccccc",
+        "issues": [
+          7
+        ],
+        "facts": "2222222222222222222222222222222222222222222222222222222222222222",
+        "issue": 7,
+        "judged": {
+          "needs": [
+            {
+              "name": "pull-request",
+              "proof": {
+                "places": [],
+                "bounds": [
+                  6
+                ]
+              }
+            },
+            {
+              "name": "reviewed",
+              "proof": {
+                "places": [
+                  4010
+                ],
+                "bounds": [
+                  0,
+                  1,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  12,
+                  13
+                ]
+              }
+            },
+            {
+              "name": "signed",
+              "proof": {
+                "places": [
+                  4020
+                ],
+                "bounds": [
+                  0,
+                  2,
+                  3,
+                  6,
+                  12,
+                  13
+                ]
+              }
+            },
+            {
+              "name": "no-finding",
+              "proof": {
+                "places": [],
+                "bounds": [
+                  3,
+                  4,
+                  5,
+                  6
+                ]
+              }
+            },
+            {
+              "name": "merges",
+              "proof": {
+                "places": [],
+                "bounds": []
+              }
+            },
+            {
+              "name": "no-hold",
+              "proof": {
+                "places": [],
+                "bounds": [
+                  5,
+                  6,
+                  12,
+                  15
+                ]
+              }
+            },
+            {
+              "name": "tested",
+              "proof": {
+                "places": [
+                  4001,
+                  4002,
+                  4003,
+                  4004,
+                  4005,
+                  4006
+                ],
+                "bounds": [
+                  8,
+                  9,
+                  10,
+                  11,
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21
+                ]
+              }
+            }
+          ],
+          "omitted": []
+        }
+      },
+      {
+        "pr": 14,
+        "head": "dddddddddddddddddddddddddddddddddddddddd",
+        "visit": "3333333333333333333333333333333333333333333333333333333333333333",
+        "merge": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "issues": [],
+        "facts": "4444444444444444444444444444444444444444444444444444444444444444",
+        "issue": 13,
+        "judged": {
+          "needs": [
+            {
+              "name": "pull-request",
+              "proof": {
+                "places": [],
+                "bounds": [
+                  6
+                ]
+              }
+            },
+            {
+              "name": "reviewed",
+              "proof": {
+                "places": [
+                  4011
+                ],
+                "bounds": [
+                  0,
+                  1,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  12,
+                  14
+                ]
+              }
+            },
+            {
+              "name": "signed",
+              "proof": {
+                "places": [
+                  4021
+                ],
+                "bounds": [
+                  0,
+                  2,
+                  3,
+                  6,
+                  12,
+                  14
+                ]
+              }
+            },
+            {
+              "name": "no-finding",
+              "proof": {
+                "places": [],
+                "bounds": [
+                  3,
+                  4,
+                  5,
+                  6
+                ]
+              }
+            },
+            {
+              "name": "merges",
+              "proof": {
+                "places": [],
+                "bounds": []
+              }
+            },
+            {
+              "name": "no-hold",
+              "proof": {
+                "places": [],
+                "bounds": [
+                  5,
+                  6,
+                  12,
+                  15
+                ]
+              }
+            },
+            {
+              "name": "tested",
+              "proof": {
+                "places": [
+                  4001,
+                  4002,
+                  4003,
+                  4004,
+                  4005,
+                  4006
+                ],
+                "bounds": [
+                  8,
+                  9,
+                  10,
+                  11,
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21
+                ]
+              }
+            }
+          ],
+          "omitted": []
+        }
+      }
+    ],
+    "gate": [
+      {
+        "unit": "alpha",
+        "platform": "linux-x86_64",
+        "build": 4001,
+        "verdict": 4002
+      },
+      {
+        "unit": "alpha",
+        "platform": "macos-arm64",
+        "build": 4003,
+        "verdict": 4004
+      },
+      {
+        "unit": "bravo",
+        "platform": "linux-x86_64",
+        "build": 4005,
+        "verdict": 4006
+      }
+    ],
+    "evidence": {
+      "settings": "5555555555555555555555555555555555555555555555555555555555555555",
+      "hub": [
+        {
+          "stream": "EVT",
+          "subject": "evt.roles.ready",
+          "after": 4100,
+          "created": "2026-12-20T04:15:30.123456789Z"
+        },
+        {
+          "stream": "EVT",
+          "subject": "evt.roles.receipt",
+          "after": 4100,
+          "created": "2026-12-20T04:15:30.123456789Z"
+        },
+        {
+          "stream": "EVT",
+          "subject": "evt.roles.signoff",
+          "after": 4100,
+          "created": "2026-12-20T04:15:30.123456789Z"
+        },
+        {
+          "stream": "EVT",
+          "subject": "evt.bridge.turn",
+          "after": 4110,
+          "created": "2026-12-20T04:15:30.123456789Z"
+        },
+        {
+          "stream": "EVT",
+          "subject": "evt.forge.comment",
+          "after": 4100,
+          "created": "2026-12-20T04:15:30.123456789Z"
+        },
+        {
+          "stream": "EVT",
+          "subject": "evt.forge.issue",
+          "after": 4100,
+          "created": "2026-12-20T04:15:30.123456789Z"
+        },
+        {
+          "stream": "EVT",
+          "subject": "evt.forge.pr",
+          "after": 4100,
+          "created": "2026-12-20T04:15:30.123456789Z"
+        },
+        {
+          "stream": "EVT",
+          "subject": "evt.forge.review",
+          "after": 4100,
+          "created": "2026-12-20T04:15:30.123456789Z"
+        },
+        {
+          "stream": "EVT",
+          "subject": "evt.builder.built",
+          "after": 4100,
+          "created": "2026-12-20T04:15:30.123456789Z"
+        },
+        {
+          "stream": "EVT",
+          "subject": "evt.builder.not_run",
+          "after": 4100,
+          "created": "2026-12-20T04:15:30.123456789Z"
+        },
+        {
+          "stream": "EVT",
+          "subject": "evt.tester.verdict",
+          "after": 4100,
+          "created": "2026-12-20T04:15:30.123456789Z"
+        },
+        {
+          "stream": "EVT",
+          "subject": "evt.tester.not_run",
+          "after": 4100,
+          "created": "2026-12-20T04:15:30.123456789Z"
+        },
+        {
+          "stream": "KV_doc_rules",
+          "subject": "$KV.doc_rules.rules",
+          "after": 43,
+          "created": "2026-12-20T04:15:30.123456789Z"
+        },
+        {
+          "stream": "KV_doc_forge",
+          "subject": "$KV.doc_forge.risk.demo.12",
+          "after": 95,
+          "created": "2026-12-20T04:15:30.123456789Z"
+        },
+        {
+          "stream": "KV_doc_forge",
+          "subject": "$KV.doc_forge.risk.demo.14",
+          "after": 96,
+          "created": "2026-12-20T04:15:30.123456789Z"
+        },
+        {
+          "stream": "KV_doc_owner",
+          "subject": "$KV.doc_owner.thread.>",
+          "after": 44,
+          "created": "2026-12-20T04:15:30.123456789Z"
+        },
+        {
+          "stream": "KV_doc_builder",
+          "subject": "$KV.doc_builder.build.20261222-120000-ab0001",
+          "after": 871,
+          "created": "2026-12-20T04:15:30.123456789Z"
+        },
+        {
+          "stream": "KV_doc_tester",
+          "subject": "$KV.doc_tester.run.20261222-120000-cd0001",
+          "after": 513,
+          "created": "2026-12-20T04:15:30.123456789Z"
+        },
+        {
+          "stream": "KV_doc_builder",
+          "subject": "$KV.doc_builder.build.20261222-120000-ab0002",
+          "after": 872,
+          "created": "2026-12-20T04:15:30.123456789Z"
+        },
+        {
+          "stream": "KV_doc_tester",
+          "subject": "$KV.doc_tester.run.20261222-120000-cd0002",
+          "after": 514,
+          "created": "2026-12-20T04:15:30.123456789Z"
+        },
+        {
+          "stream": "KV_doc_builder",
+          "subject": "$KV.doc_builder.build.20261222-120000-ab0003",
+          "after": 873,
+          "created": "2026-12-20T04:15:30.123456789Z"
+        },
+        {
+          "stream": "KV_doc_tester",
+          "subject": "$KV.doc_tester.run.20261222-120000-cd0003",
+          "after": 515,
+          "created": "2026-12-20T04:15:30.123456789Z"
+        }
+      ]
+    },
+    "rules_rev": 43
+  }
+}

@@ -79,7 +79,7 @@
                       "id",
                       "rev"
                     ],
-                    "description": "The first matching row, even if it has no land step. Omit when no row matches. Use rev 0 for an unstamped row."
+                    "description": "The lander selects the first matching row, even if it has no land step. Omit when no row matches, the row is unreadable or a condition is unknown. Use rev 0 for an unstamped row."
                   },
                   "needs": {
                     "type": "array",
@@ -87,16 +87,7 @@
                       "type": "object",
                       "properties": {
                         "name": {
-                          "type": "string",
-                          "enum": [
-                            "pull-request",
-                            "reviewed",
-                            "signed",
-                            "no-finding",
-                            "merges",
-                            "no-hold",
-                            "tested"
-                          ]
+                          "$ref": "evt.lander.landed.v1.schema.json#/properties/judged/properties/exceptions/items/properties/proof"
                         },
                         "proof": {
                           "type": "object",
@@ -158,26 +149,17 @@
                     },
                     "description": "The complete effective land list before waivers. One entry per proof name."
                   },
-              "tested_waiver": {
-                "$ref": "#/properties/land/properties/members/items/properties/judged/properties/needs/items/properties/waiver",
-                "description": "Supporting waiver when this member omits tested and the train waives tested for another member."
-              },
-              "omitted": {
+                  "tested_waiver": {
+                    "$ref": "#/properties/land/properties/members/items/properties/judged/properties/needs/items/properties/waiver",
+                    "description": "Supporting waiver when this member omits tested and the train waives tested for another member."
+                  },
+                  "omitted": {
                     "type": "array",
                     "items": {
                       "type": "object",
                       "properties": {
                         "name": {
-                          "type": "string",
-                          "enum": [
-                            "pull-request",
-                            "reviewed",
-                            "signed",
-                            "no-finding",
-                            "merges",
-                            "no-hold",
-                            "tested"
-                          ]
+                          "$ref": "evt.lander.landed.v1.schema.json#/properties/judged/properties/exceptions/items/properties/proof"
                         },
                         "set": {
                           "$ref": "../rules/doc.rules.v2.schema.json#/properties/flow/items/properties/set"
@@ -221,7 +203,8 @@
           "description": "Required for a repository with units when a member requires tested and the train cannot waive it. Omit otherwise."
         },
         "evidence": {
-          "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/evidence"
+          "$ref": "landing-attempt.v7.schema.json#/properties/land/properties/evidence",
+          "description": "Apply the scoped last check with bounds for the needs used. Always bind evt.forge.pr and the exact rules_rev of $KV.doc_rules.rules."
         }
       },
       "required": [

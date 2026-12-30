@@ -1,0 +1,134 @@
+{
+  "v": 5,
+  "receiver": "454349e422f05297191ead13e21d3db5",
+  "nonce": "flow-train-1",
+  "land": {
+    "by": "rules",
+    "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "tip": "cccccccccccccccccccccccccccccccccccccccc",
+    "tree": "ffffffffffffffffffffffffffffffffffffffff",
+    "members": [
+      {
+        "pr": 12,
+        "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "visit": "1111111111111111111111111111111111111111111111111111111111111111",
+        "merge": "cccccccccccccccccccccccccccccccccccccccc",
+        "issues": [
+          7
+        ],
+        "facts": "2222222222222222222222222222222222222222222222222222222222222222",
+        "issue": 7,
+        "judged": {
+          "row": {
+            "id": "restore-service",
+            "rev": 40
+          },
+          "needs": [
+            {
+              "name": "pull-request",
+              "proof": {
+                "places": [],
+                "bounds": [
+                  1
+                ]
+              }
+            },
+            {
+              "name": "reviewed",
+              "waiver": {
+                "id": "restore",
+                "value": {
+                  "repo": "demo",
+                  "issue": 7,
+                  "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "proof": "reviewed",
+                  "until": "20261230T120000Z",
+                  "set": {
+                    "rev": 42,
+                    "at": "20261229T110000Z",
+                    "by": "operator",
+                    "reason": "Restore service while the reviewer is offline"
+                  }
+                }
+              },
+              "proof": {
+                "places": [],
+                "bounds": []
+              }
+            },
+            {
+              "name": "merges",
+              "proof": {
+                "places": [],
+                "bounds": []
+              }
+            }
+          ],
+          "omitted": [
+            {
+              "name": "signed",
+              "set": {
+                "rev": 40,
+                "at": "20261229T110000Z",
+                "by": "operator",
+                "reason": "Allow restoration work during the outage"
+              }
+            },
+            {
+              "name": "no-finding",
+              "set": {
+                "rev": 40,
+                "at": "20261229T110000Z",
+                "by": "operator",
+                "reason": "Allow restoration work during the outage"
+              }
+            },
+            {
+              "name": "no-hold",
+              "set": {
+                "rev": 40,
+                "at": "20261229T110000Z",
+                "by": "operator",
+                "reason": "Allow restoration work during the outage"
+              }
+            },
+            {
+              "name": "tested",
+              "set": {
+                "rev": 40,
+                "at": "20261229T110000Z",
+                "by": "operator",
+                "reason": "Allow restoration work during the outage"
+              }
+            }
+          ]
+        }
+      }
+    ],
+    "evidence": {
+      "settings": "5555555555555555555555555555555555555555555555555555555555555555",
+      "hub": [
+        {
+          "stream": "EVT",
+          "subject": "evt.forge.issue",
+          "after": 4100,
+          "created": "2026-12-20T04:15:30.123456789Z"
+        },
+        {
+          "stream": "EVT",
+          "subject": "evt.forge.pr",
+          "after": 4100,
+          "created": "2026-12-20T04:15:30.123456789Z"
+        },
+        {
+          "stream": "KV_doc_rules",
+          "subject": "$KV.doc_rules.rules",
+          "after": 43,
+          "created": "2026-12-20T04:15:30.123456789Z"
+        }
+      ]
+    },
+    "repo": "demo",
+    "rules_rev": 43
+  }
+}
