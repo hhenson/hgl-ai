@@ -889,13 +889,13 @@ impl MemoryHub {
     /// How often `reader` was given the message at `place`.
     pub fn given(&self, reader: &NoteReader, place: &Place) -> u64 {
         let state = self.lock();
-        if place.stream != NOTES {
-            return 0;
-        }
-        let order = state.orders.get(&(NOTES, place.seq));
+        let order = state.orders.get(&(place.stream.as_str(), place.seq));
         let given = order
             .zip(state.consumers.get(&reader.consumer))
             .and_then(|(order, c)| {
+                if place.stream != NOTES {
+                    return c.delivered.get(order);
+                }
                 if c.readers
                     .get(NOTES)
                     .is_some_and(|r| r.created == reader.created)
@@ -2781,7 +2781,15 @@ mod tests {
         let mut filters = seat.note_filters().unwrap();
         filters.reverse();
         filters.push("evt.reader.>".into());
-        drop(reader.consume("desk", &filters).await.unwrap());
+        let mut mixed = reader.consume("desk", &filters).await.unwrap();
+        let event = reader
+            .publish(Draft::new("evt.reader.x", json!({})))
+            .await
+            .unwrap();
+        mixed.next().await.unwrap().unwrap().ack().await.unwrap();
+        let desk = &hub.note_readers("reader")[0];
+        assert_eq!(hub.given(desk, &event.place), 1);
+        drop(mixed);
         let other = Seat::from_key("control.other").unwrap();
         assert!(matches!(
             reader.note_inbox("desk", &other).await,
