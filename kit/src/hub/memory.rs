@@ -956,13 +956,19 @@ impl MemoryHub {
                                 if c.taken.contains(&m.order) {
                                     return false;
                                 }
+                                // A raw handle keeps its own filters even when another
+                                // handle updates the durable. Only an inbox must inspect
+                                // inherited pending notes outside its filters.
+                                let inherited =
+                                    inbox.is_some() && c.pending_notes.contains(&m.order);
+                                if !inherited && !filters.iter().any(|f| matches(f, &m.subject)) {
+                                    return false;
+                                }
                                 let stream = m.place.stream.as_str();
                                 if stream == REQUESTS {
-                                    return !c.acked.contains(&m.order)
-                                        && filters.iter().any(|f| matches(f, &m.subject));
+                                    return !c.acked.contains(&m.order);
                                 }
-                                filters.iter().any(|f| stream_of(f) == Some(stream))
-                                    && c.readers.get(stream).is_some_and(|r| c.waiting(r, m))
+                                c.readers.get(stream).is_some_and(|r| c.waiting(r, m))
                             })
                             .cloned();
                         found.map(|m| {
@@ -2209,6 +2215,46 @@ mod tests {
         ));
         event.place = Place::new(REQUESTS, 1);
         assert!(matches!(event.reply_target(), Err(HubError::Invalid(_))));
+    }
+
+    #[tokio::test]
+    async fn raw_handles_keep_their_filters_when_a_returned_event_is_pending() {
+        let (hub, _) = MemoryHub::scripted();
+        let state = hub.connect("state");
+        let mut a = state.consume("d", &["evt.state.a".into()]).await.unwrap();
+        let first = state
+            .publish(Draft::new("evt.state.a", json!(1)))
+            .await
+            .unwrap();
+        let returned = a.next().await.unwrap().unwrap();
+        assert_eq!(returned.place(), &first.place);
+        returned.nak(Duration::ZERO).await.unwrap();
+
+        let mut b = state.consume("d", &["evt.state.b".into()]).await.unwrap();
+        let waiting = async || {
+            state
+                .reader_state("state", "d", EVENTS)
+                .await
+                .unwrap()
+                .unwrap()
+                .waiting
+        };
+        assert_eq!(waiting().await, 1);
+        assert!(futures::poll!(b.next()).is_pending());
+        let second = state
+            .publish(Draft::new("evt.state.b", json!(2)))
+            .await
+            .unwrap();
+        assert_eq!(waiting().await, 2);
+        let again = a.next().await.unwrap().unwrap();
+        assert_eq!((again.place(), again.delivered), (&first.place, 2));
+        again.ack().await.unwrap();
+        assert_eq!(waiting().await, 1);
+        assert!(futures::poll!(a.next()).is_pending());
+        let matching = b.next().await.unwrap().unwrap();
+        assert_eq!(matching.place(), &second.place);
+        matching.ack().await.unwrap();
+        assert_eq!(waiting().await, 0);
     }
 
     #[tokio::test]
