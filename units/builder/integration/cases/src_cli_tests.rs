@@ -38,6 +38,7 @@ async fn turn() -> (
 /// hgl-ai#3674
 #[tokio::test]
 async fn a_command_in_a_turn_gives_the_output_of_the_hub() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     use futures::StreamExt;
     let (hub, _, relay) = turn().await;
     let builder = hub.connect("builder");
