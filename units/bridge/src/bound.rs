@@ -1140,15 +1140,12 @@ impl Bound {
         }
         let now = bus.hub.clock().now();
         let cut = self.seen.get("turn").is_some();
-        // The worker's own waits hold its tree from every turn of it: no
+        // Except for a waived Ready, the worker's waits hold its tree: no
         // round end runs, and no answered wait's note starts one, while
         // another build or test run of it is awaited. Once the answer of each
         // or the task's closure is here the waits are over. An ask stays
         // until its note's admission, so every other note waits behind it.
         self.judge(bus).await;
-        if self.awaits() {
-            return Ok(());
-        }
         // A closure waits for every round end owed here: removing the place
         // would lose that work (roles, close). Its debt is tried each hour.
         let closes = |d: &Delivery| {
@@ -1157,6 +1154,17 @@ impl Bound {
                 .is_ok_and(|m| work::ends_task(m, &self.seat))
         };
         let closing = self.seen.get("closing").is_some() || self.pending.iter().any(closes);
+        let waived = if self.awaits() {
+            if closing || cut || tree != Tree::Free {
+                return Ok(());
+            }
+            let Some(row) = ways::waiver(bus, &self.seen, &state.rules["waivers"]).await? else {
+                return Ok(());
+            };
+            Some(row)
+        } else {
+            None
+        };
         // A `ready` comes after neither: it would pass a hold that keeps them back, or
         // wait for them behind it.
         if ways::readies(&self.seen).is_some() {
@@ -1175,10 +1183,15 @@ impl Bound {
         // end that must run before it.
         self.known.confirm(bus, &self.name).await?;
         // So does the turn of a `ready`, which runs no model.
-        let mut ready = ways::readies(&self.seen).filter(|_| !cut && tree == Tree::Free);
+        let mut ready = ways::readies(&self.seen)
+            .or(waived.as_ref())
+            .filter(|_| !cut && tree == Tree::Free);
         // Let the conflict reach the note loop even if an override is queued.
         // Recheck under the tree reservation after preparing the override.
         if ready.is_some() && follow::blocked(bus, &self.seat, None).await? {
+            if waived.is_some() {
+                return Ok(());
+            }
             ready = None;
         }
         let passes = ready.is_some() || self.waiting_here().any(|msg| self.known.delivers(msg));

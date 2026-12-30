@@ -406,6 +406,10 @@ impl Handler {
                 continue;
             }
             let ready = draft.clone().expected_events_tail(tail);
+            ensure!(
+                !ways::expired(&doc.value["turn"], self.bus.hub.clock().now()),
+                "the Ready waiver expired"
+            );
             match self.bus.hub.publish(ready).await {
                 // Another event took the place. Check ownership again before
                 // reserving another, keeping the original message id.
