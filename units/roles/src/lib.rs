@@ -249,6 +249,18 @@ pub struct Roles<'a> {
     pub input_fd: Option<std::os::fd::BorrowedFd<'a>>,
 }
 
+fn parse_turn(
+    request: &serde_json::Value,
+) -> anyhow::Result<(Option<close::Closing>, Option<job::Job>)> {
+    replies::check_matches(request)?;
+    // A worker's closing note never reaches a model's turn.
+    if close::is_closing(request) {
+        Ok((Some(close::Closing::parse(request)?), None))
+    } else {
+        Ok((None, Some(job::Job::parse(request)?)))
+    }
+}
+
 impl hgl_ai_kit::command::Command for Roles<'_> {
     fn unit(&self) -> &str {
         "roles"
@@ -324,14 +336,7 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
         }
         if words == ["roles", "turn"] || words == ["turn"] {
             let request = ctx.request.as_ref().context("missing request")?;
-            // A worker's closing note never reaches a model's turn.
-            let closing = close::is_closing(request)
-                .then(|| close::Closing::parse(request))
-                .transpose()?;
-            let j = closing
-                .is_none()
-                .then(|| job::Job::parse(request))
-                .transpose()?;
+            let (closing, j) = parse_turn(request)?;
             let env = host_env;
             // The bridge gives its flag to a bound turn alone. A triage turn is not one, and
             // prepares nothing, but all that it does goes through its bridge.

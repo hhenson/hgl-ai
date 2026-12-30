@@ -182,19 +182,6 @@ fn flow(row: &Value) -> bool {
 impl Job {
     pub fn parse(v: &Value) -> Result<Self> {
         let mut j: Self = serde_json::from_value(v.clone()).context("invalid worker request")?;
-        if let Some(notes) = &j.notes {
-            for (index, item) in notes.iter().enumerate() {
-                if let Some(wait) = &item.matched
-                    && wait.get("result").is_some()
-                {
-                    let kind = &wait["kind"];
-                    ensure!(
-                        matches!(kind.as_str(), Some("build" | "test")),
-                        "notes[{index}].matched.result is not allowed for match kind {kind}"
-                    );
-                }
-            }
-        }
         let reviewer = j.role == "reviewer";
         let triage = j.role == "triage";
         let deputy = j.deputy();
@@ -971,21 +958,6 @@ mod tests {
             }
             let why = stale(&bad, head).unwrap();
             assert!(why.contains(part), "{path}: {why}");
-        }
-    }
-
-    #[test]
-    fn a_turn_refuses_a_result_on_a_match_that_cannot_carry_one() {
-        let mut turn = example("matched-debug-report");
-        assert!(Job::parse(&turn).is_ok());
-        let result = example("matched-release-result")["notes"][0]["matched"]["result"].clone();
-        for kind in ["debug", "tests", "question"] {
-            turn["notes"][0]["matched"]["kind"] = json!(kind);
-            turn["notes"][0]["matched"]["result"] = result.clone();
-            assert_eq!(
-                Job::parse(&turn).err().unwrap().to_string(),
-                format!("notes[0].matched.result is not allowed for match kind \"{kind}\"")
-            );
         }
     }
 
