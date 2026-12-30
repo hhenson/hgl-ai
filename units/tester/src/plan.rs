@@ -6,6 +6,8 @@ use hgl_ai_kit::{Hub, Message, clock::utc_stamp, hub::Seat};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+mod kept;
+pub(crate) use kept::{check_pack, check_result, gate_stamp};
 mod rehearsal;
 
 pub fn selectors(r: &Value) -> Result<Option<Vec<String>>> {
@@ -41,6 +43,9 @@ pub fn times(v: &Value) -> Result<u32> {
 /// A night and named tests have their own scope.
 pub fn test_plan<'a>(r: &Value, b: &'a Value) -> Option<&'a Value> {
     let whole = r["kind"] == "release" && r["worktree_trigger"] != "nightly";
+    if whole && r["purpose"] == "gate" && b["unit"] == "repository" && b["gate"].is_object() {
+        return b["gate"]["request"]["body"].get("plan");
+    }
     b.get("test_plan").filter(|plan| whole && !plan.is_null())
 }
 
@@ -80,6 +85,9 @@ pub fn check_plan(r: &Value, b: &Value) -> Result<()> {
 /// The event and the record must leave out the same steps for the same reasons,
 /// or both have no plan. The run follows the record and holds the event's plan.
 pub fn same_plan(r: &Value, b: &Value) -> Result<()> {
+    if r["kept_gate"].is_string() || (crate::lane::landing(r) && b["compile_only"].is_object()) {
+        return kept::same(r, b);
+    }
     let rows = |v| -> Result<Option<Vec<PlanRow>>> {
         let Some(plan) = test_plan(r, v) else {
             return Ok(None);
@@ -151,14 +159,27 @@ pub(crate) fn placed_ready(r: &Value, build: &Value) -> bool {
 }
 
 pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Result<Value> {
-    let night = m.env.kind == "evt.scheduler.tick";
+    from_event(h, host, id, &m.env.kind, &m.env.id, m.env.about.as_ref(), b)
+}
+
+/// The event link also survives in a kept handoff after event retention ends.
+pub(crate) fn from_event(
+    h: &dyn Hub,
+    host: &str,
+    id: &str,
+    kind: &str,
+    event_id: &str,
+    about: Option<&hgl_ai_kit::About>,
+    b: &Value,
+) -> Result<Value> {
+    let night = kind == "evt.scheduler.tick";
     let purpose = if night {
         "nightly"
     } else {
         field(b, "purpose")?
     };
     let mut event =
-        json!({"kind":m.env.kind,"id":m.env.id,"purpose":purpose,"unit":b["unit"],"build":b["id"]});
+        json!({"kind":kind,"id":event_id,"purpose":purpose,"unit":b["unit"],"build":b["id"]});
     let custom = named_tests(purpose);
     if custom {
         event["steps"] = b["test"]["steps"].clone();
@@ -177,10 +198,7 @@ pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Resul
                 event[k] = v.clone()
             }
         }
-        event["ask"] = m
-            .env
-            .about
-            .as_ref()
+        event["ask"] = about
             .and_then(|a| a.ask.clone())
             .context("missing original ask")?
             .into();
@@ -210,7 +228,7 @@ pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Resul
         }
     }
     freeze_plan(&mut r, b);
-    if let Some(a) = &m.env.about {
+    if let Some(a) = about {
         r["about"] = json!(a)
     }
     selectors(&r)?;

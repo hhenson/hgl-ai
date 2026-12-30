@@ -115,6 +115,7 @@ pub(super) async fn withheld(worker: &Worker, h: &dyn Hub, r: &Value) -> Result<
         && r["purpose"] == "gate"
         && r["asked"]["event"]["kind"] == "evt.builder.built"
         && r["asked"]["event"]["build"] == r["build"]
+        && !kept::handed(h, r).await?
     {
         retry_gate(worker, h, r, id).await?;
     }
