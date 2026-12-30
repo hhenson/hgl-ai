@@ -18,6 +18,8 @@ async fn service() {
         let path = root.path().to_path_buf();
         let manifest = path.join("unit.toml");
         let mut unit: toml::Table = include_str!("../unit.toml").parse().unwrap();
+        // Split only the request examples. Both services subscribe to the
+        // same events and the player grants read access from `consumes`.
         unit.get_mut("provides")
             .unwrap()
             .as_array_mut()
@@ -30,13 +32,6 @@ async fn service() {
                 }
                 true
             });
-        if stack {
-            unit.get_mut("consumes")
-                .unwrap()
-                .as_array_mut()
-                .unwrap()
-                .retain(|v| !v.as_str().unwrap().starts_with("evt."));
-        }
         std::fs::write(&manifest, toml::to_string(&unit).unwrap()).unwrap();
         contract::service_with(
             &e.roots(),
