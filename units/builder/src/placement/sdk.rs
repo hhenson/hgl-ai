@@ -201,13 +201,17 @@ pub(super) enum Coverage {
     Unknown,
 }
 
-/// How much of `needs` `b` covers; `None` for a builder known to lack a hard key.
-pub(super) fn classify(b: &BuilderRecord, needs: &SdkNeeds) -> Option<Coverage> {
-    let all = needs.all();
-    if all.is_empty() || serves(b, &all) == Some(true) {
+/// How much `b` covers of the keys `hard` and of `all`, the [`SdkNeeds::all`] with them;
+/// `None` for a builder known to lack a hard key.
+pub(super) fn classify(
+    b: &BuilderRecord,
+    hard: &BTreeSet<String>,
+    all: &BTreeSet<String>,
+) -> Option<Coverage> {
+    if all.is_empty() || serves(b, all) == Some(true) {
         return Some(Coverage::All);
     }
-    match serves(b, &needs.hard) {
+    match serves(b, hard) {
         Some(true) => Some(Coverage::Hard),
         None => Some(Coverage::Unknown),
         Some(false) => None,
@@ -220,7 +224,8 @@ fn coverage(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> Option<Coverage> 
     }
     let mut plan = job.clone();
     plan.arch.clone_from(&b.arch);
-    classify(b, &sdk_needs(recipe, b.platform, &plan))
+    let needs = sdk_needs(recipe, b.platform, &plan);
+    classify(b, &needs.hard, &needs.all())
 }
 
 /// Only re-offer a queued request to a peer known to cover all its SDKs.

@@ -197,19 +197,34 @@ pub fn choose_serving(
     if c.is_empty() {
         return Ok(None);
     }
+    let all = needs.all();
     let served: Vec<_> = c
         .into_iter()
-        .filter_map(|b| Some((b, classify(b, needs)?)))
+        .filter_map(|b| Some((b, classify(b, &needs.hard, &all)?)))
         .collect();
-    let ready = served
-        .iter()
-        .filter(|(b, sdk)| label.is_none() && b.ready() && *sdk != Coverage::Unknown)
-        .min_by_key(|(b, sdk)| (b.load_key(), *sdk, rank(b, change)));
-    let chosen = ready.or_else(|| {
+    let chosen = if label.is_some() {
+        // The first row of each tier in the order given, and of those one that is not
+        // draining. A row with every key is in the tier of the hard keys too.
+        let first = |tier: &[Coverage]| served.iter().find(|(_, sdk)| tier.contains(sdk));
+        [
+            first(&[Coverage::All]),
+            first(&[Coverage::All, Coverage::Hard]),
+            first(&[Coverage::Unknown]),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by_key(|(b, _)| b.state == "draining")
+    } else {
         served
             .iter()
-            .min_by_key(|(b, sdk)| (b.state == "draining", *sdk, rank(b, change)))
-    });
+            .filter(|(b, sdk)| b.ready() && *sdk != Coverage::Unknown)
+            .min_by_key(|(b, sdk)| (b.load_key(), *sdk, rank(b, change)))
+            .or_else(|| {
+                served
+                    .iter()
+                    .min_by_key(|(b, sdk)| (b.state == "draining", *sdk, rank(b, change)))
+            })
+    };
     if let Some((b, _)) = chosen {
         return Ok(Some((*b).clone()));
     }
@@ -467,6 +482,29 @@ mod tests {
         assert_eq!(pick(&rows, None, &soft), Ok(Some("full".into())));
         rows[2].state = "active".into();
         assert_eq!(pick(&rows, None, &soft), Ok(Some("unknown".into())));
+    }
+
+    #[test]
+    fn rows_of_one_label_keep_their_order_within_a_tier() {
+        let pick = |rows: &[BuilderRecord], n: &SdkNeeds| {
+            choose_serving(rows, Platform::Macos, Some("same"), None, n)
+                .unwrap()
+                .unwrap()
+                .busy
+        };
+        let hard = needs(&["a"], &[]);
+        let mut rows = [
+            builder("same", 4, Some(&["a"])),
+            builder("same", 0, Some(&["a"])),
+        ];
+        assert_eq!(pick(&rows, &hard), 4);
+        assert_eq!(pick(&rows, &SdkNeeds::default()), 4);
+        rows[0].state = "draining".into();
+        assert_eq!(pick(&rows, &hard), 4);
+        // A better tier comes before the order.
+        rows[0].state = "active".into();
+        rows[1].sdks = Some(keys(&["a", "b"]));
+        assert_eq!(pick(&rows, &needs(&["a"], &["b"])), 0);
     }
 
     /// hgl-ai#1690 r25: soft keys never refuse a job; a builder that has them is preferred.

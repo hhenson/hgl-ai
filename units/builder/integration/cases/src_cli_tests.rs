@@ -37,29 +37,13 @@ async fn turn() -> (
 
 /// The exit code, stdout and stderr of the command line `args` in the turn of `relay`.
 async fn relayed(relay: &PlayedRelay, args: &[&str]) -> (i32, String, String) {
-    use hgl_ai_kit::command;
-
     let env = relay.env();
     let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
     tokio::task::spawn_blocking(move || {
-        let mut ctx = command::parse(&args, &mut std::io::empty()).unwrap();
-        ctx.host_file = Some("no-such-host-file.toml".into());
-        ctx.env = env;
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let code = command::run_parsed(
-            &Build,
-            &args,
-            Ok(ctx),
-            &mut std::io::empty(),
-            &mut out,
-            &mut err,
-        );
-        (
-            code,
-            String::from_utf8(out).unwrap(),
-            String::from_utf8(err).unwrap(),
-        )
+        captured(&Build, &args, |ctx| {
+            ctx.host_file = Some("no-such-host-file.toml".into());
+            ctx.env = env;
+        })
     })
     .await
     .unwrap()

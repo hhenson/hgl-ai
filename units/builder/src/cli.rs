@@ -1582,6 +1582,35 @@ mod tests {
             .unwrap()
     }
 
+    /// The exit code, stdout and stderr of `cmd` for the command line `args`, in the
+    /// context that `setup` makes of the parsed one.
+    fn captured(
+        cmd: &dyn Command,
+        args: &[impl AsRef<str>],
+        setup: impl FnOnce(&mut Ctx),
+    ) -> (i32, String, String) {
+        use hgl_ai_kit::command;
+
+        let args: Vec<String> = args.iter().map(|a| a.as_ref().to_owned()).collect();
+        let mut ctx = command::parse(&args, &mut std::io::empty()).unwrap();
+        setup(&mut ctx);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = command::run_parsed(
+            cmd,
+            &args,
+            Ok(ctx),
+            &mut std::io::empty(),
+            &mut out,
+            &mut err,
+        );
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
     const BUILT: &str = "20261218-160000-7a6b5c";
 
     #[tokio::test]
@@ -3094,25 +3123,7 @@ mod tests {
             }
         }
 
-        let run = |done: &Done, args: &[&str]| {
-            let raw: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
-            let ctx = command::parse(&raw, &mut std::io::empty()).unwrap();
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            let code = command::run_parsed(
-                &Fixed(done.clone()),
-                &raw,
-                Ok(ctx),
-                &mut std::io::empty(),
-                &mut out,
-                &mut err,
-            );
-            (
-                code,
-                String::from_utf8(out).unwrap(),
-                String::from_utf8(err).unwrap(),
-            )
-        };
+        let run = |done: &Done, args: &[&str]| captured(&Fixed(done.clone()), args, |_| ());
 
         let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
         hub.rights(&crate::rights(false));

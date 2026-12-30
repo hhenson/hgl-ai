@@ -148,33 +148,41 @@ async fn the_operator_gives_the_author_one_more_turn_when_the_send_back_is_over(
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
-/// Its worker is idle after the send-back, and `main` may have moved on.
+/// A change that went back for a conflict, with that note, and the operator's `assign` for
+/// it. With `account` that names claude-b, which the mix then offers.
+async fn conflicting(account: bool) -> (Player, UnitToml, Ctx, Answering, Message, Message) {
+    use crate::step::{assign, request};
+    let (p, unit, ctx, m) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    play(&ctx, &receipt(&asks(&p)[0], 10, NEON, "clean")).await;
+    play(&ctx, &refused(11, "CONFLICT", "blocked")).await;
+    let (_, back) = sent_back(&p, ["note", "decision"]);
+    let mut value = assign();
+    if account {
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["mix"].as_array_mut().unwrap().push(json!({"role":"impl",
+                "class":"complex","models":[{"model":OPUS,"accounts":["claude-b"]}]}));
+        })
+        .await;
+        value["account"] = json!("claude-b");
+    }
+    let mut ask = request("ov-1", 12, value);
+    ask.body["item"]["repo"] = json!("demo");
+    (p, unit, ctx, answering, back, ask)
+}
+
+/// Its worker is idle after the send-back, and `main` may have moved on. One that is
+/// bound again has this as its first note.
 #[tokio::test]
 async fn the_operators_assign_names_the_main_that_the_head_conflicts_with() {
-    use crate::step::{assign, over, request, set_aside, take};
+    use crate::step::{over, set_aside, take};
     for (account, moved) in [(false, false), (false, true), (true, false)] {
-        let (mut p, unit, ctx, m) = setup_route(19, true, false).await;
-        let answering = p.answer_requests(&unit).await;
-        play(&ctx, &m).await;
-        play(&ctx, &receipt(&asks(&p)[0], 10, NEON, "clean")).await;
-        play(&ctx, &refused(11, "CONFLICT", "blocked")).await;
-        let (_, back) = sent_back(&p, ["note", "decision"]);
+        let (mut p, unit, ctx, answering, back, ask) = conflicting(account).await;
         over(&p, &back).await;
         if moved {
             play(&ctx, &status(12, NEXT)).await;
         }
-        let mut value = assign();
-        if account {
-            // The worker is bound again, and its first note is this one.
-            revise(&p, "rules", "doc.rules.rules", |r| {
-                r["mix"].as_array_mut().unwrap().push(json!({"role":"impl",
-                    "class":"complex","models":[{"model":OPUS,"accounts":["claude-b"]}]}));
-            })
-            .await;
-            value["account"] = json!("claude-b");
-        }
-        let mut ask = request("ov-1", 12, value);
-        ask.body["item"]["repo"] = json!("demo");
         set_aside(take(&ctx, &ask).await);
         set_aside(take(&ctx, &ask).await);
 
@@ -193,6 +201,23 @@ async fn the_operators_assign_names_the_main_that_the_head_conflicts_with() {
         assert!(answering.findings().is_empty());
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
+}
+
+/// The note that waits goes with the worker, and no send-back goes out beside it.
+#[tokio::test]
+async fn a_conflict_that_an_assign_does_not_send_is_in_its_decision() {
+    use crate::step::{set_aside, take};
+    let (mut p, unit, ctx, answering, back, ask) = conflicting(true).await;
+    set_aside(take(&ctx, &ask).await);
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    assert!(all(&p, "note.assign").is_empty());
+    let decision = decisions(&p, "assign").pop().unwrap();
+    let why = decision.body["reason"].as_str().unwrap();
+    assert!(why.contains(&back.env.id), "{why}");
+    let conflict = format!("the merge conflict of {HEAD} with {MAIN}");
+    assert!(why.contains(&conflict), "{why}");
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
 #[tokio::test]
