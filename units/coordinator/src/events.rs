@@ -552,9 +552,7 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                         .is_none_or(|id| id.as_str().is_some_and(is_id))
                     // The row of `flow` it went by (hgl-ai#6694).
                     && b.get("rule").is_none_or(|row| {
-                        row["id"].as_str().is_some_and(|id| !id.is_empty())
-                            && row["rev"].is_u64()
-                            && row["needs"].is_array()
+                        crate::schema::accepts_at("evt.roles.ready.v1", "#/properties/rule", row)
                     }),
                 "invalid Ready"
             );
@@ -1390,6 +1388,42 @@ impl Bind<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hgl_ai_kit::Place;
+
+    #[test]
+    fn ready_rule_is_checked_against_the_contract() {
+        let example: Value = serde_json::from_str(include_str!(
+            "../../../contracts/roles/evt.roles.ready.v1.examples/ok/rule-no-tests.json"
+        ))
+        .unwrap();
+        let decode = |event: &Value| {
+            let bytes = serde_json::to_vec(event).unwrap();
+            let message = Message::decode(&bytes, Place::new("EVT", 1)).unwrap();
+            fact(&message)
+        };
+
+        assert!(matches!(decode(&example), Ok(Fact::Ready(_))));
+        for (field, invalid) in [
+            ("id", json!("bad id")),
+            ("needs", json!([false])),
+            ("needs", json!(["tested-alone", "Bad"])),
+        ] {
+            let mut event = example.clone();
+            event["body"]["rule"][field] = invalid;
+            assert!(
+                decode(&event).is_err(),
+                "accepted {}",
+                event["body"]["rule"]
+            );
+        }
+
+        let mut event = example;
+        event["body"]["rule"]["rev"] = json!(0);
+        event["body"]["rule"]["needs"] = json!(["future-proof"]);
+        assert!(matches!(decode(&event), Ok(Fact::Ready(_))));
+        event["body"].as_object_mut().unwrap().remove("rule");
+        assert!(matches!(decode(&event), Ok(Fact::Ready(_))));
+    }
 
     fn assigned(at: At, mark: Option<String>) -> Step {
         let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
