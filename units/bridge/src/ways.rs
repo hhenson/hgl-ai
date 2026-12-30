@@ -2321,7 +2321,7 @@ mod tests {
     }
 
     fn waiting_build(seat: &mut Value) {
-        seat["asks"] = json!([{"id":"ask-0","turn":"before","ref":build_of(0),
+        seat["asks"] = json!([{"id":"ask-0","turn":TURN,"ref":build_of(0),
             "kind":"build","purpose":"ready","expected":"release","head":HEAD,
             "task":{"repo":"demo","issue":12}}]);
     }
