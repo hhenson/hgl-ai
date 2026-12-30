@@ -1837,7 +1837,7 @@ impl Worker {
         let replaced = match result {
             Ok(s) if matches!(s.status, BuildStatus::Pass | BuildStatus::Fail) => {
                 let from = json!(s.reused.as_ref().map(|reused| &reused.from));
-                let other = if r["kept_gate"].is_string() {
+                let other = if kept::handed(h, &r).await? {
                     self.kept_error(h, &r, s).await?
                 } else if self.placement(h, &r).await?.is_some() {
                     self.claim_ready(h, &r).await?

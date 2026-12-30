@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    build::{Platform, StepStatus, Summary, Trigger},
+    build::{BuildStatus, Platform, StepStatus, Summary, Trigger},
     driver,
     recipe::Recipe,
 };
@@ -121,13 +121,27 @@ pub(crate) fn check_result(r: &Value, b: &Value, s: &Summary) -> Result<()> {
     let rows: Vec<PlanRow> = serde_json::from_value(scope["plan"].clone())?;
     ensure!(
         s.recipe_rev == scope["test_rev"].as_u64()
+            && (s.status != BuildStatus::Fail
+                || s.steps.iter().any(|step| step.status == StepStatus::Fail))
             && s.steps.len() == rows.len()
             && s.steps
                 .iter()
                 .zip(rows)
                 .all(|(step, row)| step.name == row.name
                     && step.trigger_skip == row.trigger_skip
-                    && (row.trigger_skip.is_none() || step.status == StepStatus::Skipped)),
+                    && step.selection.is_none()
+                    && step.changed_paths.is_none()
+                    && step.left_for.is_none()
+                    && row.selection.is_none()
+                    && row.left_for.is_none()
+                    && match row.trigger_skip {
+                        Some(_) => step.status == StepStatus::Skipped,
+                        None if s.status == BuildStatus::Pass => step.status == StepStatus::Pass,
+                        // An earlier failure may stop the rest of an ordinary gate.
+                        None =>
+                            step.status != StepStatus::Running
+                                && (step.status != StepStatus::Skipped || step.reason.is_some()),
+                    }),
         "result differs from the admitted plan"
     );
     Ok(())

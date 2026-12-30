@@ -333,3 +333,157 @@ fn packed_recipe_must_match_revision_and_order() {
         .reverse();
     assert!(plan::check_pack(&r, &b, &recipe, 7, &opts).is_err());
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_builder_can_correlate_the_event_only_to_the_compile_request() {
+    let mut two = Two::new();
+    let (h, t) = two.tester("test-a", linux(), &[]);
+    let (b, mut m) = admission(&two, true).await;
+    let ask = field(&b["asked"]["request"]["env"], "id").unwrap();
+    m.env.about.as_mut().unwrap().ask = Some(ask.into());
+    let run = t.jobs.kept_run(h.as_ref(), &b, &m).unwrap();
+    Worker::check_submission(&run).unwrap();
+    m.env.about.as_mut().unwrap().ask = Some("other".into());
+    assert!(t.jobs.kept_run(h.as_ref(), &b, &m).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_must_trace_to_the_compile_that_was_asked_for() {
+    let mut two = Two::new();
+    let (h, t) = two.tester("test-a", linux(), &[]);
+    let mut child = two.example("doc.builder.build.v4", "gate-accepted.json");
+    let mut event = message(&two.example("evt.builder.built.v3", "compiled-kept.json"));
+    two.p.clock.set(event.env.time);
+    let mut first = child.clone();
+    first.as_object_mut().unwrap().remove("gate");
+    two.p
+        .connect("builder")
+        .doc_create(
+            &format!("{}{}", lane::BUILDS, field(&first, "id").unwrap()),
+            first,
+        )
+        .await
+        .unwrap();
+    let parent = child["id"].clone();
+    let id = "20261218-164115-a70107";
+    child["id"] = id.into();
+    child["gate"]["request"]["body"]["build"] = id.into();
+    child["gate"]["event"] = "retry-compiled".into();
+    event.body["id"] = id.into();
+    let builder = two.p.connect("builder");
+    builder
+        .publish(
+            Draft::new(event.env.kind, event.body)
+                .v(3)
+                .id("retry-compiled")
+                .about(event.env.about.unwrap()),
+        )
+        .await
+        .unwrap();
+    let name = format!("{}{id}", lane::BUILDS);
+    builder.doc_create(&name, child).await.unwrap();
+    let mut d = h.doc_get(&name).await.unwrap().unwrap();
+    for wrong in [Value::Null, json!(id), json!(OLD)] {
+        d.value["reservation_parent"] = wrong;
+        assert!(t.jobs.take_kept(h.as_ref(), &d).await.is_err());
+        assert!(records(h.as_ref()).await.unwrap().is_empty());
+    }
+    d.value["reservation_parent"] = parent;
+    builder
+        .doc_update(&name, d.value, d.revision)
+        .await
+        .unwrap();
+    let d = h.doc_get(&name).await.unwrap().unwrap();
+    t.jobs.take_kept(h.as_ref(), &d).await.unwrap();
+    let run = get(h.as_ref(), field(&d.value["gate"], "run").unwrap())
+        .await
+        .unwrap()
+        .value;
+    assert_eq!(run["build"], id);
+    assert_eq!(run["asked"]["event"]["id"], "retry-compiled");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_event_ends_the_named_run_without_queueing_work() {
+    let mut two = Two::new();
+    let (h, t) = two.tester("test-a", linux(), &[]);
+    let b = two.example("doc.builder.build.v4", "kept-repository.json");
+    let name = format!("{}{}", lane::BUILDS, field(&b, "id").unwrap());
+    let id = field(&b["gate"], "run").unwrap();
+    two.p
+        .connect("builder")
+        .doc_create(&name, b.clone())
+        .await
+        .unwrap();
+    let d = h.doc_get(&name).await.unwrap().unwrap();
+    for _ in 0..2 {
+        t.jobs.take_kept(h.as_ref(), &d).await.unwrap();
+    }
+    let r = get(h.as_ref(), id).await.unwrap().value;
+    assert_eq!(r["status"], "not-run");
+    assert_eq!(r["published"], true);
+    assert_eq!(r["asked"]["event"]["id"], b["gate"]["event"]);
+    assert_eq!(r["test_plan"], b["gate"]["request"]["body"]["plan"]);
+    assert!(r["starting"].is_null());
+    assert!(h.fetch(&format!("run-{id}-n")).await.unwrap().is_some());
+    assert_eq!(records(h.as_ref()).await.unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_saved_pass_needs_the_public_runs_frozen_plan() {
+    let mut two = Two::new();
+    let (h, t) = two.tester("test-a", linux(), &[]);
+    let (b, _) = admission(&two, true).await;
+    let id = field(&b["gate"], "run").unwrap();
+    let mut r = two.example("doc.tester.run.v2", "kept-repository.json");
+    let pass: Summary = serde_json::from_value(r.clone()).unwrap();
+    r["taking"] = true.into();
+    r["status"] = "running".into();
+    r.as_object_mut().unwrap().remove("test_plan");
+    let dir = t.jobs.lane.take(&r).unwrap();
+    crate::store::write_final(&dir, &pass).unwrap();
+    assert!(t.jobs.lane.saved_result(&r).unwrap().is_some());
+    h.doc_create(&key(id), r).await.unwrap();
+    t.jobs.recover(h.as_ref(), id).await.unwrap();
+    let saved = get(h.as_ref(), id).await.unwrap().value;
+    assert_eq!(saved["status"], "not-run");
+    assert_ne!(saved["sent_verdict"], true);
+}
+
+#[test]
+fn a_pass_cannot_omit_or_defer_admitted_work() {
+    let two = Two::new();
+    let b = two.example("doc.builder.build.v4", "kept-repository.json");
+    let r = two.example("doc.tester.run.v2", "kept-repository.json");
+    let pass: Summary = serde_json::from_value(r.clone()).unwrap();
+    plan::check_result(&r, &b, &pass).unwrap();
+    for (index, key, value) in [
+        (0usize, "status", "skipped"),
+        (0, "status", "fail"),
+        (0, "selection", "unrelated"),
+        (1, "left_for", "train"),
+    ] {
+        let mut bad = r.clone();
+        bad["steps"][index][key] = value.into();
+        let result = serde_json::from_value(bad).unwrap();
+        assert!(
+            plan::check_result(&r, &b, &result).is_err(),
+            "{key} {value}"
+        );
+    }
+}
+
+#[test]
+fn a_real_failure_can_stop_an_admitted_sibling() {
+    let two = Two::new();
+    let b = two.example("doc.builder.build.v4", "gate-accepted.json");
+    let r = two.example("doc.tester.run.v2", "kept-gate.json");
+    let mut s: Summary = serde_json::from_value(r.clone()).unwrap();
+    s.status = BuildStatus::Fail;
+    s.steps[0].status = StepStatus::Fail;
+    s.steps[1].status = StepStatus::NotRun;
+    plan::check_result(&r, &b, &s).unwrap();
+    s.steps[1].status = StepStatus::Skipped;
+    s.steps[1].reason = Some("needs step contract, which did not pass".into());
+    plan::check_result(&r, &b, &s).unwrap();
+}

@@ -74,20 +74,29 @@ impl Worker {
     }
 
     pub(super) async fn watch_claims(&self, h: &Bus) {
+        self.watch_until_quiet(h, "tester claims", || self.follow_once(h))
+            .await;
+    }
+
+    pub(super) async fn watch_until_quiet<F: Future<Output = Result<()>>>(
+        &self,
+        h: &Bus,
+        watch: &'static str,
+        open: impl Fn() -> F,
+    ) {
+        let follow = async {
+            let clock = h.clock();
+            loop {
+                if let Err(e) = open().await {
+                    tracing::warn!(%e,watch,"reopening watch");
+                }
+                clock.until(clock.now() + Duration::seconds(1)).await;
+            }
+        };
         tokio::select! {
             biased;
             _ = self.quieted() => {}
-            _ = self.follow_claims(h) => {}
-        }
-    }
-
-    async fn follow_claims(&self, h: &Bus) {
-        let clock = h.clock();
-        loop {
-            if let Err(e) = self.follow_once(h).await {
-                tracing::warn!(%e, "reopening tester claim watches");
-            }
-            clock.until(clock.now() + Duration::seconds(1)).await;
+            _ = follow => {}
         }
     }
 

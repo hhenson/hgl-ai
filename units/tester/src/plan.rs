@@ -159,14 +159,27 @@ pub(crate) fn placed_ready(r: &Value, build: &Value) -> bool {
 }
 
 pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Result<Value> {
-    let night = m.env.kind == "evt.scheduler.tick";
+    from_event(h, host, id, &m.env.kind, &m.env.id, m.env.about.as_ref(), b)
+}
+
+/// The event link also survives in a kept handoff after event retention ends.
+pub(crate) fn from_event(
+    h: &dyn Hub,
+    host: &str,
+    id: &str,
+    kind: &str,
+    event_id: &str,
+    about: Option<&hgl_ai_kit::About>,
+    b: &Value,
+) -> Result<Value> {
+    let night = kind == "evt.scheduler.tick";
     let purpose = if night {
         "nightly"
     } else {
         field(b, "purpose")?
     };
     let mut event =
-        json!({"kind":m.env.kind,"id":m.env.id,"purpose":purpose,"unit":b["unit"],"build":b["id"]});
+        json!({"kind":kind,"id":event_id,"purpose":purpose,"unit":b["unit"],"build":b["id"]});
     let custom = named_tests(purpose);
     if custom {
         event["steps"] = b["test"]["steps"].clone();
@@ -185,10 +198,7 @@ pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Resul
                 event[k] = v.clone()
             }
         }
-        event["ask"] = m
-            .env
-            .about
-            .as_ref()
+        event["ask"] = about
             .and_then(|a| a.ask.clone())
             .context("missing original ask")?
             .into();
@@ -218,7 +228,7 @@ pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Resul
         }
     }
     freeze_plan(&mut r, b);
-    if let Some(a) = &m.env.about {
+    if let Some(a) = about {
         r["about"] = json!(a)
     }
     selectors(&r)?;

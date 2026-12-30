@@ -63,21 +63,8 @@ impl Worker {
     }
 
     pub(super) async fn watch_kept(&self, h: &Bus) {
-        let follow = async {
-            let clock = h.clock();
-            loop {
-                if let Err(e) = self.kept_once(h.as_ref()).await {
-                    tracing::warn!(%e,"reopening kept build watch");
-                }
-                clock
-                    .until(clock.now() + chrono::Duration::seconds(1))
-                    .await;
-            }
-        };
-        tokio::select! {
-            _ = self.quieted() => {}
-            _ = follow => {}
-        }
+        self.watch_until_quiet(h, "kept builds", || self.kept_once(h.as_ref()))
+            .await;
     }
 
     async fn kept_once(&self, h: &dyn Hub) -> Result<()> {
@@ -107,6 +94,14 @@ impl Worker {
         let id = field(&b["gate"], "run")?;
         crate::build::check_build_id(id)?;
         if let Some(existing) = self.existing_or_peer_claim(h, &key(id), b).await? {
+            if self.owns(&existing.value)
+                && existing.value["status"] == "not-run"
+                && existing.value["published"] != true
+                && existing.value["build"] == b["id"]
+                && existing.value["asked"]["event"]["id"] == b["gate"]["event"]
+            {
+                return self.complete(h, id).await;
+            }
             // Also reconcile a create whose reply was lost on this host.
             if self.owns(&existing.value)
                 && existing.value["status"] == "queued"
@@ -121,10 +116,31 @@ impl Worker {
             }
             return Ok(());
         }
-        let event = h
-            .fetch(field(&b["gate"], "event")?)
-            .await?
-            .context("missing compiled event")?;
+        self.check_lineage(h, b).await?;
+        let event_id = field(&b["gate"], "event")?;
+        let event = retry_unreachable(h, id, || async {
+            match h.fetch(event_id).await {
+                // A tester writes notes but cannot read them. After an event
+                // miss the kit refuses the fallback lookup in the note stream.
+                Err(HubError::Denied { subject, .. }) if subject == "note.>" => Ok(None),
+                result => Ok(result?),
+            }
+        })
+        .await?;
+        let Some(event) = event else {
+            // Create the terminal record in one write. Even a restart between
+            // this claim and publication must never see runnable work.
+            let about = serde_json::from_value(b["gate"]["request"]["env"]["about"].clone())?;
+            let mut r = self.admitted_run(h, b, &about)?;
+            not_run(&mut r, "compiled event is no longer available", None);
+            r["ended_at"] = utc_stamp(h.clock().now()).into();
+            Self::check_submission(&r)?;
+            match h.doc_create(&key(id), r).await {
+                Ok(_) => return self.complete(h, id).await,
+                Err(HubError::Conflict { .. }) => return Ok(()),
+                Err(e) => return Err(e.into()),
+            }
+        };
         let r = self.kept_run(h, b, &event)?;
         Self::check_submission(&r)?;
         self.note_gate(h, &r).await?;
@@ -132,49 +148,60 @@ impl Worker {
         self.drop_replaced(h, &r).await
     }
 
+    // A retry changes the executing build ID but inherits the first request.
+    // Only a chain of records for that same reservation can bridge the IDs.
+    async fn check_lineage(&self, h: &dyn Hub, b: &Value) -> Result<()> {
+        let original = field(&b["asked"]["request"]["body"], "id")?;
+        let mut id = field(b, "id")?.to_owned();
+        let mut parent = b["reservation_parent"].clone();
+        let mut seen = BTreeSet::new();
+        while !parent.is_null() {
+            ensure!(
+                seen.insert(id) && !seen.contains(original),
+                "cyclic or extended compile lineage"
+            );
+            id = parent
+                .as_str()
+                .context("invalid reservation parent")?
+                .to_owned();
+            crate::build::check_build_id(&id)?;
+            let name = format!("{}{id}", lane::BUILDS);
+            let old = h
+                .doc_get(&name)
+                .await?
+                .context("missing reservation parent")?
+                .value;
+            self.lane.check_build(&name, &old)?;
+            ensure!(
+                old["asked"]["request"] == b["asked"]["request"]
+                    && old["compile_only"] == b["compile_only"],
+                "different reservation parent"
+            );
+            parent = old["reservation_parent"].clone();
+        }
+        ensure!(id == original, "different original compile");
+        Ok(())
+    }
+
     pub(super) fn kept_run(&self, h: &dyn Hub, b: &Value, m: &Message) -> Result<Value> {
         let gate = &b["gate"];
-        let request = &gate["request"];
-        let scope = &request["body"];
-        let compile = &b["asked"]["request"];
-        let original = &compile["body"];
-        let about = &request["env"]["about"];
         let host = field(b, "host")?;
         self.lane.check_compiled_event(m)?;
+        let about = m
+            .env
+            .about
+            .as_ref()
+            .context("missing compiled event scope")?;
+        let expected = &gate["request"]["env"]["about"];
+        let mut correlated = expected.clone();
+        correlated["ask"] = b["asked"]["request"]["env"]["id"].clone();
+        let actual = json!(about);
         ensure!(
             gate["event"] == m.env.id
                 && m.env.kind == "evt.builder.built"
                 && m.env.v == 3
                 && (m.env.sender == "builder" || m.env.sender == format!("builder.{host}"))
-                && json!(m.env.about) == *about
-                && compile["env"]["about"] == *about
-                && about["repo"] == b["repo"]
-                && about["head"] == b["head"]
-                && about["pr"].is_u64()
-                && request["env"]["host"] == b["host"]
-                && compile["env"]["sender"] == "lander"
-                && compile["env"]["v"] == 3
-                && original["full"] == true
-                && original["issue"] == about["pr"]
-                && original["base"] == b["base_sha"]
-                && [
-                    "id",
-                    "head",
-                    "repo",
-                    "purpose",
-                    "unit",
-                    "platform",
-                    "arch",
-                    "compile_only"
-                ]
-                .iter()
-                .all(|k| original[k] == b[k]),
-            "different compile request"
-        );
-        ensure!(
-            b["status"] == "pass"
-                && b["purpose"] == "gate"
-                && b["proof"] == "compiled"
+                && (actual == *expected || actual == correlated)
                 && [
                     "id",
                     "head",
@@ -199,8 +226,45 @@ impl Worker {
                 .all(|k| m.body[k] == b[k]),
             "different compiled event"
         );
+        self.admitted_run(h, b, about)
+    }
+
+    fn admitted_run(&self, h: &dyn Hub, b: &Value, event_about: &About) -> Result<Value> {
+        let gate = &b["gate"];
+        let request = &gate["request"];
+        let scope = &request["body"];
+        let compile = &b["asked"]["request"];
+        let original = &compile["body"];
+        let about = &request["env"]["about"];
         ensure!(
-            scope["build"] == b["id"]
+            compile["env"]["about"] == *about
+                && about["repo"] == b["repo"]
+                && about["head"] == b["head"]
+                && about["pr"].is_u64()
+                && request["env"]["host"] == b["host"]
+                && compile["env"]["sender"] == "lander"
+                && compile["env"]["v"] == 3
+                && original["full"] == true
+                && original["issue"] == about["pr"]
+                && original["base"] == b["base_sha"]
+                && [
+                    "head",
+                    "repo",
+                    "purpose",
+                    "unit",
+                    "platform",
+                    "arch",
+                    "compile_only"
+                ]
+                .iter()
+                .all(|k| original[k] == b[k]),
+            "different compile request"
+        );
+        ensure!(
+            b["status"] == "pass"
+                && b["purpose"] == "gate"
+                && b["proof"] == "compiled"
+                && scope["build"] == b["id"]
                 && scope["stack"] == b["compile_only"]["keep"]["stack"]
                 && ["tree", "base_sha", "unit", "platform", "arch", "recipe_rev"]
                     .iter()
@@ -212,7 +276,15 @@ impl Worker {
             "different gate scope"
         );
         let id = field(gate, "run")?;
-        let mut r = plan::event(h, &self.lane.cfg.host, id, m, b)?;
+        let mut r = plan::from_event(
+            h,
+            &self.lane.cfg.host,
+            id,
+            "evt.builder.built",
+            field(gate, "event")?,
+            Some(event_about),
+            b,
+        )?;
         r["kept_gate"] = plan::gate_stamp(b).into();
         plan::same_plan(&r, b)?;
         Ok(r)
