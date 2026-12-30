@@ -1,5 +1,6 @@
 //! Print the package's part of a stage profile without opening a host.
 use super::{Program, digest, mac, unit_manifest};
+use crate::hub::{AGENT, DEPLOY};
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::hub::is_host;
 use std::{
@@ -121,6 +122,7 @@ fn program(root: &Path, role: &str, replace: bool) -> Result<Program> {
             && host.is_none_or(is_host),
         "invalid role {role}"
     );
+    let unit = if unit == AGENT { DEPLOY } else { unit };
     let dir = root.join("units").join(unit);
     let source = dir.join("unit.toml");
     let manifest = file(root, &source)?;
@@ -161,7 +163,7 @@ mod tests {
         let dir = OwnedDir::new("programs")?;
         let root = dir.path();
         fs::create_dir_all(root.join("bin"))?;
-        for name in ["cli", "bridge"] {
+        for name in ["cli", "bridge", "deploy"] {
             let unit = root.join("units").join(name);
             fs::create_dir_all(&unit)?;
             fs::write(
@@ -169,9 +171,12 @@ mod tests {
                 format!("name='{name}'\njob='fixture'\nplatforms=['linux-x86_64']\n"),
             )?;
         }
-        fs::create_dir(root.join("units/bridge/bin"))?;
+        for name in ["bridge", "deploy"] {
+            let bin = root.join("units").join(name).join("bin");
+            fs::create_dir(&bin)?;
+            fs::write(bin.join(format!("hgl-ai-{name}")), name)?;
+        }
         fs::write(root.join("bin/hgl-ai"), b"front")?;
-        fs::write(root.join("units/bridge/bin/hgl-ai-bridge"), b"worker")?;
         Ok(dir)
     }
 
@@ -186,11 +191,12 @@ mod tests {
         let root = dir.path().canonicalize()?;
         let path = root.to_str().unwrap();
         let all = stage(&["--root", path])?;
-        assert_eq!(all.program.len(), 2);
+        assert_eq!(all.program.len(), 3);
         assert!(all.contracts.is_none());
         for (role, binary) in [
             ("cli", "bin/hgl-ai"),
             ("bridge", "units/bridge/bin/hgl-ai-bridge"),
+            ("deploy", "units/deploy/bin/hgl-ai-deploy"),
         ] {
             let entry = &all.program[role];
             assert_eq!(entry.path, root.join(binary));
@@ -221,6 +227,26 @@ mod tests {
             contracts.sha256,
             "8252ebb8baccc2d91edabed2c1a56034ba4f0d9d6253943af1d0b73a5639aed5"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn both_agent_roles_use_the_deploy_unit() -> Result<()> {
+        let dir = package()?;
+        let root = dir.path().canonicalize()?;
+        let selected = stage(&[
+            "--root",
+            root.to_str().unwrap(),
+            "deploy-agent",
+            "deploy-agent.one",
+        ])?;
+        assert_eq!(selected.program.len(), 2);
+        for role in ["deploy-agent", "deploy-agent.one"] {
+            let entry = &selected.program[role];
+            assert_eq!(entry.manifest, root.join("units/deploy/unit.toml"));
+            assert_eq!(entry.path, root.join("units/deploy/bin/hgl-ai-deploy"));
+            assert_eq!(entry.sha256, format!("{:x}", Sha256::digest(b"deploy")));
+        }
         Ok(())
     }
 

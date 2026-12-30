@@ -276,7 +276,8 @@ bin/hgl-ai install programs cli install bridge.one > programs.toml
 ```
 
 Use the assigned host label in place of `one`. Without roles the command
-lists every unit under its plain name. The running installer finds the root
+lists every unit under its plain name. Both `deploy-agent` and
+`deploy-agent.<host>` use the `deploy` unit. The running installer finds the root
 above `units/`. To read another package, pass `--root DIR`. The paths point
 to the resolved files. Add `--contracts` for the build home's contract tree
 and `--replace` to mark each program for replacement.
