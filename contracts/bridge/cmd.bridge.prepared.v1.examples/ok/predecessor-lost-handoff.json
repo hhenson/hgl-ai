@@ -6,7 +6,7 @@
       "binding": 1,
       "writes": true,
       "start_head": "45cc88374bb7b42f8303f5d3a0e31e3b830dc46f",
-      "session": "resume",
+      "session": "new",
       "checkpoint": {
         "turn": "evt-3301-7c1e",
         "head": "45cc88374bb7b42f8303f5d3a0e31e3b830dc46f",
@@ -34,7 +34,7 @@
       "binding": 1,
       "writes": true,
       "start_head": "45cc88374bb7b42f8303f5d3a0e31e3b830dc46f",
-      "session": "resume",
+      "session": "new",
       "start": "20261222T090000Z-host-a-impl-demo-33-1-2",
       "repeat": false
     }

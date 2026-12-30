@@ -22,8 +22,7 @@
       "model": "claude-opus-5-5",
       "number": 1,
       "host": "host-a",
-      "account": "claude-b",
-      "session": "claude-opus-5-5-[impl-demo#33]"
+      "account": "claude-b"
     },
     "target": {
       "kind": "tree",
@@ -58,15 +57,17 @@
         }
       }
     ],
-    "layers": {
-      "core": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
-      "project": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e",
-      "role": "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f"
-    },
     "owed": {
       "turn": "evt-3301-7c1e",
-      "writer": "evt-3301-7c1e",
-      "committed": "45cc88374bb7b42f8303f5d3a0e31e3b830dc46f"
+      "writer": "evt-3301-7c1e"
+    },
+    "thread": {
+      "revision": 2,
+      "text": {
+        "issue": {
+          "title": "Test the retry"
+        }
+      }
     }
   },
   "result": {

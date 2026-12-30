@@ -163,6 +163,8 @@ pub(crate) enum Fact {
     Bound(Task, Seat),
     // A bridge cleared a worker that is no reviewer.
     Cleared(Worker),
+    /// A bridge starts no turn of an implementor, whose account is spent.
+    Limited(Worker),
     Turn(Task),
     // A worker says that it cannot go on.
     Blocked(Worker),
@@ -222,6 +224,7 @@ impl Fact {
             Self::NotRun(n) => Some(&n.worker.task),
             Self::HelperAsked(a) => Some(&a.task),
             Self::Rules
+            | Self::Limited(_)
             | Self::Allowance
             | Self::Reading(_)
             | Self::Other
@@ -483,6 +486,16 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                     let w: Worker = serde_json::from_value(b["seat"].clone())?;
                     ensure!(b["task"] == json!(w.task), "wrong seat task");
                     return Ok(Fact::Cleared(w));
+                }
+                if b["state"] == "limited"
+                    && let Ok(w) = serde_json::from_value::<Worker>(b["seat"].clone())
+                    && w.role == "impl"
+                {
+                    ensure!(
+                        b.get("task").is_none_or(|t| *t == json!(w.task)),
+                        "wrong seat task"
+                    );
+                    return Ok(Fact::Limited(w));
                 }
                 return Ok(Fact::Other);
             }
@@ -873,12 +886,28 @@ pub(crate) struct Step {
     // The request of a turn that ran out of allowance, for another account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resent: Option<Box<Resent>>,
+    // Its note waits for the account that it had, and follows it to this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved: Option<Box<Moved>>,
     pub worker: Worker,
     pub class: Complexity,
     pub choice: Result<Recommendation, Refusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offer_revision: Option<OfferRevision>,
 }
+
+/// A worker that is bound anew for a note that waits (#7128). The bridge gives the
+/// note under the new binding, so none goes out with it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Moved {
+    pub note: String,
+    /// The decision that bound the worker before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
+}
+
+/// The rule of such a bind.
+const ACCOUNT_WAIT: &str = "account-wait";
 
 /// What the implementor was asked when its turn ended on a spent allowance
 /// (#4135) or failed (#3645), or the send-back of a refused commit (#4243). Its
@@ -1061,6 +1090,10 @@ pub(crate) struct AskedBy {
     /// is written over the turn, or the owed round end, that is shown there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub over: bool,
+    /// A note that waits for the worker as it is bound anew. It follows the worker,
+    /// so the step sends none of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keeps: Option<String>,
 }
 
 impl AskedBy {
@@ -1147,6 +1180,29 @@ impl AskedBy {
 }
 
 impl Step {
+    /// A bind of the task's worker to another account, for the event at this place.
+    /// The caller adds what it is for.
+    pub fn rebind(at: At, worker: Worker, class: Complexity, pick: Recommendation) -> Self {
+        Self {
+            trigger: at.seq,
+            trigger_in: at.origin,
+            mark: None,
+            completed: None,
+            completed_in: None,
+            incomplete_labels: false,
+            replay: None,
+            delivered_in: None,
+            scope: None,
+            asked: None,
+            resent: None,
+            moved: None,
+            worker,
+            class,
+            choice: Ok(pick),
+            offer_revision: None,
+        }
+    }
+
     /// The place of the event that it is made for.
     pub fn at(&self) -> At {
         At {
@@ -1231,6 +1287,20 @@ impl Step {
     pub fn id(&self) -> String {
         format!("route-{}", self.key())
     }
+
+    /// The note that waits for the worker and follows it to this binding. The step
+    /// then has none of its own.
+    pub fn keeps(&self) -> Option<&str> {
+        let asked = self.asked.as_ref().and_then(|a| a.keeps.as_deref());
+        asked.or(self.moved.as_deref().map(|m| m.note.as_str()))
+    }
+
+    /// Whether it is for a task that has its worker, by no event of its own that
+    /// could make it anew.
+    pub fn in_place(&self) -> bool {
+        self.resent.is_some() || self.moved.is_some()
+    }
+
     fn about(&self) -> About {
         About {
             repo: Some(self.worker.task.repo.clone()),
@@ -1274,6 +1344,12 @@ impl Step {
         if let Some(resent) = &self.resent {
             event["rule"] = json!(resent.rule());
             if let Some(old) = &resent.supersedes {
+                event["supersedes"] = json!(old);
+            }
+        }
+        if let Some(moved) = &self.moved {
+            event["rule"] = json!(ACCOUNT_WAIT);
+            if let Some(old) = &moved.supersedes {
                 event["supersedes"] = json!(old);
             }
         }
