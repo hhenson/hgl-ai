@@ -61,9 +61,6 @@ fn task_from_parts(parts: &Value) -> Option<Value> {
 
 fn review_since(pr: &Value, task: &Value, head: &str, in_flight: bool) -> Option<DateTime<Utc>> {
     if let Some(waits) = task["open_waits"].as_array() {
-        if waits.iter().any(|wait| wait["on"] == "gate") {
-            return None;
-        }
         return waits.iter().find(|wait| wait["on"] == "review")?["since"]
             .as_str()
             .and_then(parse_stamp);
@@ -110,6 +107,9 @@ fn landing_wait_reason(pr: &Value, task: &Value) -> Option<&'static str> {
     }
 }
 
+// The task can keep the same review timestamp after a concurrent gate clears.
+const REVIEW_GATE_PREFIX: &str = "ready-review-gate:";
+
 /// Check current review and landing waits against the live rules.
 pub fn check_ready_stalled(
     prs: &[Value],
@@ -117,6 +117,7 @@ pub fn check_ready_stalled(
     rules: &Rules,
     limits: &Limits,
     now: DateTime<Utc>,
+    first_seen: &mut FirstSeen,
 ) -> Vec<Stall> {
     let tasks: BTreeMap<_, _> = tasks
         .iter()
@@ -129,6 +130,7 @@ pub fn check_ready_stalled(
         })
         .collect();
     let mut stalls = Vec::new();
+    let mut review_gate_keys = BTreeSet::new();
     for pr in prs {
         if pr["draft"].as_bool() == Some(true) {
             continue;
@@ -173,9 +175,33 @@ pub fn check_ready_stalled(
         } else {
             limits.ready_stalled.map(|limit| ("ready_stalled", limit))
         };
+        let task_gate = task["open_waits"]
+            .as_array()
+            .and_then(|waits| waits.iter().find(|wait| wait["on"] == "gate"));
+        let review = review_since(pr, task, head, reason.is_some()).and_then(|since| {
+            if task["open_waits"].is_null() {
+                return Some((since, since));
+            }
+            let key = format!(
+                "{REVIEW_GATE_PREFIX}{repo}#{number}:{head}:{}",
+                utc_stamp(since)
+            );
+            review_gate_keys.insert(key.clone());
+            if task_gate.is_some() {
+                first_seen.insert(key, "gate".to_owned());
+                return None;
+            }
+            let budget_start = first_seen.get_mut(&key).map_or(since, |stamp| {
+                if stamp == "gate" {
+                    *stamp = utc_stamp(now);
+                }
+                parse_stamp(stamp).unwrap_or(now).max(since)
+            });
+            Some((since, budget_start))
+        });
         if let Some((name, limit)) = review_limit
-            && let Some(since) = review_since(pr, task, head, reason.is_some())
-            && now - since >= limit
+            && let Some((since, budget_start)) = review
+            && now - budget_start >= limit
         {
             let stamp = utc_stamp(since);
             let body = json!({
@@ -197,9 +223,12 @@ pub fn check_ready_stalled(
                 summary,
             ));
         }
-        if matches!(waits_on, Some("landing" | "gate"))
-            && let Some((name, limit)) = landing_limit
-            && let Some(since) = pr["waits"]["since"].as_str().and_then(parse_stamp)
+        let landing_wait = task_gate
+            .or_else(|| matches!(waits_on, Some("landing" | "gate")).then_some(&pr["waits"]));
+        if let Some((name, limit)) = landing_limit
+            && let Some(since) = landing_wait
+                .and_then(|wait| wait["since"].as_str())
+                .and_then(parse_stamp)
             && now - since >= limit
         {
             let stamp = utc_stamp(since);
@@ -225,6 +254,8 @@ pub fn check_ready_stalled(
             ));
         }
     }
+    first_seen
+        .retain(|key, _| !key.starts_with(REVIEW_GATE_PREFIX) || review_gate_keys.contains(key));
     stalls
 }
 

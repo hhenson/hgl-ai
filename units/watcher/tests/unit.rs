@@ -1066,7 +1066,7 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
             "folded": { "place": 3, "id": "e3" }
         }),
     ];
-    let ready = check_ready_stalled(&prs, &[], &rules, &limits, now);
+    let ready = check_ready_stalled(&prs, &[], &rules, &limits, now, &mut FirstSeen::new());
     assert_eq!(ready.len(), 3);
     assert!(
         ready
@@ -1247,7 +1247,7 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
         rules_val["stall_limits"][k] = json!("10d");
     }
     let raised = Rules::from_value(&rules_val).unwrap().limits();
-    assert!(check_ready_stalled(&prs, &[], &rules, &raised, now).is_empty());
+    assert!(check_ready_stalled(&prs, &[], &rules, &raised, now, &mut FirstSeen::new()).is_empty());
     assert!(check_not_run_wait(&seats, &prs, &raised, now).is_empty());
     assert!(check_scheduler_stale(Some(&stale_hb), &raised, now, &mut fs).is_none());
     assert!(check_schedules_missed(&rules, &raised, &BTreeMap::new(), now).is_empty());
@@ -1281,6 +1281,7 @@ fn landing_limit_uses_the_larger_live_value_only_for_active_waits() {
             rules,
             &rules.limits(),
             now,
+            &mut FirstSeen::new(),
         )
     };
     assert_eq!(
@@ -1331,19 +1332,26 @@ fn review_stall_uses_its_own_wait_and_waits_for_the_gate() {
         "lander": { "review_wait": { "demo": 30 } }
     }))
     .unwrap();
-    let check = |task: &Value, at| {
+    let mut first_seen = FirstSeen::new();
+    let mut check = |task: &Value, at| {
         check_ready_stalled(
             std::slice::from_ref(&pr),
             std::slice::from_ref(task),
             &rules,
             &rules.limits(),
             t(at),
+            &mut first_seen,
         )
     };
-    assert!(check(&task, "20261220T123000Z").is_empty());
+    let gate = check(&task, "20261220T124459Z");
+    assert_eq!(gate.len(), 1);
+    assert_eq!(gate[0].body["on"], "landing");
+    assert_eq!(gate[0].body["since"], "20261220T115900Z");
+    assert!(gate[0].summary.contains("the landing gate"));
     task["open_waits"].as_array_mut().unwrap().pop();
-    assert!(check(&task, "20261220T122959Z").is_empty());
-    let stalls = check(&task, "20261220T123000Z");
+    assert!(check(&task, "20261220T124500Z").is_empty());
+    assert!(check(&task, "20261220T131459Z").is_empty());
+    let stalls = check(&task, "20261220T131500Z");
     assert_eq!(stalls.len(), 1);
     assert_eq!(stalls[0].body["since"], "20261220T120000Z");
     assert_eq!(

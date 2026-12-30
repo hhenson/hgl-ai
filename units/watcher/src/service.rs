@@ -115,6 +115,7 @@ pub fn evaluate_picture(picture: &Picture, ledger: &mut Ledger, now: DateTime<Ut
         &picture.rules,
         &limits,
         now,
+        &mut ledger.first_seen,
     ));
     stalls.extend(check_not_run_wait(
         &picture.seats,
