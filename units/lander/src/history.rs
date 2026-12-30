@@ -66,7 +66,7 @@ const READS: [&str; 3] = ["evt.roles.done", OBJECTION, DECISION];
 const OBJECTION: &str = "evt.roles.blocked";
 const DECISION: &str = "evt.coordinator.decision";
 /// The rule of the request for the designer's read. That, each request for a
-/// review and an operator's step to land are the decisions that are facts. The
+/// review and operator steps to land or set aside a writer line are facts. The
 /// others follow what the lander says, and would wake it for nothing.
 pub(crate) const READ_RULE: &str = "contract-read";
 
@@ -85,6 +85,7 @@ pub fn is_fact(m: &Message) -> bool {
         let b = &m.body;
         return b["rule"] == READ_RULE
             || b["action"] == "review"
+            || (b["action"] == "superseded" && b["detached_writer_head"].is_string())
             || (b["action"] == "land" && b["override"].is_object());
     }
     FACTS.contains(&kind) || kind == NOT_RUN || READS.contains(&kind)
