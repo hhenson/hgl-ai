@@ -261,6 +261,76 @@ impl Scene {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_oversized_late_arrival_leaves_an_independent_green_gate_intact() -> Result<()> {
+    use crate::journal::ReviewWait;
+    use crate::service::train::review::Scan;
+
+    let scene = Scene::of(&["bravo"]).await?;
+    let pinned = member(1, "bravo").0;
+    let root = member(2, "alpha").0;
+    let oversized = member(3, "alpha").0;
+    let later = member(4, "alpha").0;
+    let queued = [&pinned, &root, &oversized, &later];
+    let mut merges = BTreeMap::new();
+    for ask in queued {
+        merges.insert(
+            ask.request.clone(),
+            Merges {
+                main: scene.gate.tip().main.clone(),
+                head: ask.head.clone(),
+                tree: format!("{:040x}", ask.pr + 200),
+                staged: None,
+                paths: None,
+            },
+        );
+    }
+    let mut wait = ReviewWait::default();
+    wait.exclude(BTreeSet::from([root.request.clone()]));
+    let mut cache = BTreeMap::new();
+    let mut scan = Scan::new(&mut cache, &queued);
+    let failures = scan
+        .paths(&mut merges, &async || Ok(()), async |merge: &Merges| {
+            if merge.head == oversized.head {
+                return Err(crate::standing::fails(
+                    1,
+                    "path list exceeds the byte limit",
+                ));
+            }
+            let path = if merge.head == pinned.head {
+                "bravo"
+            } else {
+                "alpha"
+            };
+            Ok(BTreeSet::from([path.into()]))
+        })
+        .await?;
+    assert_eq!(failures.len(), 1);
+    assert!(failures[&oversized.request].1.is::<Unmet>());
+    wait.extend(
+        &queued,
+        &scene.gate.members,
+        &[],
+        &mut scan,
+        async || Ok(()),
+        async |_, _, _| Ok(false),
+    )
+    .await?;
+    assert!(wait.excluded.contains_key(&later.request));
+    let eligible: Vec<_> = queued
+        .iter()
+        .filter(|ask| {
+            !failures.contains_key(&ask.request) && !wait.excluded.contains_key(&ask.request)
+        })
+        .map(|ask| &ask.request)
+        .collect();
+    assert_eq!(eligible, [&scene.gate.members[0].request]);
+    assert!(!scene.passes().await.is_empty());
+    wait.release(&root.request);
+    assert!(wait.excluded.is_empty());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn two_units_on_one_platform_and_one_on_two_are_each_proved_in_order() -> Result<()> {
     let mut scene = Scene::new().await?;
     let passes = scene.passes().await;

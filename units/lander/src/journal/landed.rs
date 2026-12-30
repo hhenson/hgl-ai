@@ -86,6 +86,9 @@ impl Record {
             if let Some(review) = Self::landed_review(&member.ask, &member.review)? {
                 body["review"] = review;
             }
+            if let Some(j) = &member.review.judged {
+                body["judged"] = j.clone();
+            }
             events.push(self.event(&member.ask, &member.staged, body)?);
         }
         events.push(self.landed()?);
@@ -131,6 +134,9 @@ impl Record {
         if let Some(review) = review {
             body["review"] = review;
         }
+        if let Some(j) = &self.review.judged {
+            body["judged"] = j.clone();
+        }
         self.stated(body)
     }
 
@@ -158,7 +164,7 @@ impl Record {
     fn landed_review(ask: &super::LandAsk, review: &super::Judgement) -> Result<Option<Value>> {
         let (rule, path, stages) = match &review.outcome {
             Outcome::Holds { rule, path, stages } => (rule, path, stages),
-            Outcome::Waived { .. } => return Ok(None),
+            Outcome::Skipped | Outcome::Waived { .. } => return Ok(None),
             _ => anyhow::bail!("missing saved judgement"),
         };
         let mut taken = Vec::with_capacity(stages.len());
@@ -270,6 +276,7 @@ mod tests {
             read: None,
             over: None,
             review: Judgement {
+                judged: None,
                 revision: None,
                 outcome: Outcome::Waived { tier: 1 },
             },
@@ -347,6 +354,7 @@ mod tests {
             read: None,
             over: None,
             review: Judgement {
+                judged: None,
                 revision: Some(17),
                 outcome: Outcome::Holds {
                     rule: "gpt-only".into(),
@@ -413,6 +421,16 @@ mod tests {
         assert_eq!(restored, record);
         restored.validate("demo")?;
         assert!(restored.landed()?.body.get("review").is_none());
+        // The saved decision supplies the audit even after rules have changed.
+        let audit =
+            fixture!("lander/evt.lander.landed.v1.examples/ok/judged")["body"]["judged"].clone();
+        record.review.judged = Some(audit.clone());
+        record.review.outcome = Outcome::Skipped;
+        let replay: Record = serde_json::from_value(serde_json::to_value(&record)?)?;
+        replay.validate("demo")?;
+        assert_eq!(replay.landed()?.body["judged"], audit);
+        assert!(replay.landed()?.body.get("review").is_none());
+        record.review = judged.clone().waived(2);
         // An override has its own mark and record, and no review.
         let mut forced = record.clone();
         let line = json!({"item":5,"name":"gate","status":"missing","record":"no build yet"});

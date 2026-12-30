@@ -315,6 +315,11 @@ impl GitWorkspace {
         if !self.commit_exists(ancestor).await? || !self.commit_exists(descendant).await? {
             return Ok(false);
         }
+        self.known_ancestor(ancestor, descendant).await
+    }
+
+    /// For verified commits, missing objects are errors, never cacheable negatives.
+    pub(crate) async fn known_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
         let out = self
             .run_raw(
                 &["merge-base", "--is-ancestor", ancestor, descendant],

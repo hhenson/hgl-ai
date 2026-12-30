@@ -197,7 +197,7 @@ impl<'a> Pull<'a> {
         self.observe(m)
     }
 
-    fn eligible(self, t: Target<'_>) -> Result<()> {
+    fn draft(self, t: Target<'_>) -> Result<bool> {
         if self.visit == Visit::Closed {
             return Err(standing::gone("BLOCKED", "PR closed"));
         }
@@ -223,8 +223,9 @@ impl<'a> Pull<'a> {
                 && schema::accepts("evt.forge.pr.v1", &read.body),
             "invalid PR read"
         );
-        ensure!(read.body["draft"] == false, "draft PR");
-        Ok(())
+        read.body["draft"]
+            .as_bool()
+            .context("missing PR draft state")
     }
 }
 
@@ -244,6 +245,19 @@ pub(super) fn seen(t: Target<'_>, events: &[Message]) -> Result<Seen> {
 }
 
 pub(crate) fn from_originals(t: Target<'_>, originals: &[&Message]) -> Result<Seen> {
+    let (seen, draft) = bound(t, originals)?;
+    require_ready(draft)?;
+    Ok(seen)
+}
+
+pub(crate) fn require_ready(draft: bool) -> Result<()> {
+    ensure!(!draft, "draft PR");
+    Ok(())
+}
+
+/// Only draft eligibility is optional. Always prove the live head, task,
+/// current comparison and read before consulting the matching flow row.
+pub(crate) fn bound(t: Target<'_>, originals: &[&Message]) -> Result<(Seen, bool)> {
     let mut high = Issues::new();
     let mut note = |repo: &str, number: u64, names: Vec<String>| {
         if super::has_label(&names, "risk-high") {
@@ -280,8 +294,7 @@ pub(crate) fn from_originals(t: Target<'_>, originals: &[&Message]) -> Result<Se
         0 => Stay::Opened,
         push => Stay::Push(push),
     };
-    pull.eligible(t)?;
-    Ok(Seen { high, stay, after })
+    Ok((Seen { high, stay, after }, pull.draft(t)?))
 }
 
 // Reuse the same head observations as the tier check. A read or label can

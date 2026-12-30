@@ -162,6 +162,7 @@ struct Lane {
     train: Option<train::Train>,
     batch: Batch,
     merges: BTreeMap<String, train::Merges>,
+    review_ancestry: BTreeMap<(String, String), bool>,
     /// Conflicts that cannot be decided on this look's view of main.
     main_wait: BTreeMap<String, (String, String)>,
     train_recheck_at: Option<Time>,
@@ -208,6 +209,7 @@ impl Lane {
             train: None,
             batch: Batch::Unavailable,
             merges: BTreeMap::new(),
+            review_ancestry: BTreeMap::new(),
             main_wait: BTreeMap::new(),
             train_recheck_at: None,
             refused_push: false,
@@ -388,6 +390,29 @@ impl Asking {
 }
 
 impl Judged {
+    /// A scan failure describes the queued head on one published main.
+    /// Check the live pull ref first, even when its merge was cached.
+    fn check_head(
+        &mut self,
+        ask: &LandAsk,
+        head: Option<&str>,
+        path_failure: Option<(String, anyhow::Error)>,
+    ) -> bool {
+        let why = match head {
+            None => anyhow::anyhow!("missing pull request head ref"),
+            Some(head) if head != ask.head => {
+                gone("BLOCKED", format!("the pull request head moved to {head}"))
+            }
+            Some(_) => match path_failure {
+                None => return true,
+                Some((main, why)) if self.main.as_ref() == Some(&main) => why,
+                Some(_) => on(1, "main changed during the train path scan"),
+            },
+        };
+        self.standing.take::<()>(1, Err(why));
+        false
+    }
+
     /// Where the gate of `on` stands. What line 5 says of it, unless it passed.
     fn note(&mut self, key: (&str, &str), on: &str, state: State, more: &str) -> Option<String> {
         Some(match state {
@@ -2301,7 +2326,7 @@ impl Lander {
             let Ok(originals) = complete_originals(&view.events, &view.passed) else {
                 continue;
             };
-            let Ok(tier) = crate::tier::from_originals(target, &originals) else {
+            let Ok((tier, _)) = crate::tier::bound(target, &originals) else {
                 continue;
             };
             let cutoff =
@@ -2661,6 +2686,7 @@ impl Lander {
         lane: &mut Lane,
         s: &Settings,
         ask: &LandAsk,
+        path_failure: Option<(String, anyhow::Error)>,
     ) -> Result<(Result<Asked, String>, View, Judged)> {
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
         // The task and the closing issues, whose labels and state count. The
@@ -2690,7 +2716,9 @@ impl Lander {
         let timed = asked.as_ref().is_ok_and(|a| a.moved.is_some());
         let (view, task) = self.read_change(lane, s, ask, issues, timed).await?;
         let said = asked.as_ref().map_err(String::as_str);
-        let mut judged = self.judge(lane, s, ask, said, &view, task).await?;
+        let mut judged = self
+            .judge(lane, s, ask, said, (&view, task), path_failure)
+            .await?;
         judged.batch = Some(lane.batch);
         Ok((asked, view, judged))
     }
@@ -2824,7 +2852,7 @@ impl Lander {
         ahead: &mut Ahead,
     ) -> Result<Next> {
         self.same_evt().await?;
-        let (asked, mut view, mut judged) = self.look(lane, s, ask).await?;
+        let (asked, mut view, mut judged) = self.look(lane, s, ask, None).await?;
         if let Some(why) = self.unsure(lane, ask, &judged).await? {
             judged = Judged {
                 batch: judged.batch,
@@ -2861,7 +2889,7 @@ impl Lander {
         if wide && judged.standing.end().is_none() && !begun && judged.gating {
             let wide_cfg = self.settings.current().wide;
             let now = self.now();
-            let only_gate_pre = !judged.standing.holds() && judged.standing.only_gate_open();
+            let only_gate_pre = !judged.standing.holds() && judged.standing.join_gate();
             let defer = if wide_cfg.at_once == 0 {
                 Some(WIDE_HELD.into())
             } else if let Some(until) = wide_cfg.next_open(now) {
@@ -2905,7 +2933,7 @@ impl Lander {
         let end = judged.standing.end();
         let waits = end.is_none() && !judged.standing.holds();
         let news = lane.told.get(&ask.request) != Some(&body);
-        let only_gate = waits && judged.standing.only_gate_open();
+        let only_gate = waits && judged.standing.join_gate();
         let lacks_gate = only_gate && judged.gating;
         // One that no builder takes is asked for again when that is due, and has no place: it
         // would keep that from those behind it for as long as its builder is away.
@@ -2939,7 +2967,7 @@ impl Lander {
         }
         let change = judged.change.take();
         if let Some(change) = &change {
-            let ready = judged.standing.holds() || judged.standing.only_gate_open();
+            let ready = judged.standing.can_join();
             if end.is_none() && ready && judged.stands && !untaken {
                 if lane.stack.most > 0 {
                     ahead.eligible.insert(ask.request.clone(), ask.clone());
@@ -3183,8 +3211,8 @@ impl Lander {
         s: &Settings,
         ask: &LandAsk,
         asked: Result<&Asked, &str>,
-        view: &View,
-        task: Option<u64>,
+        (view, task): (&View, Option<u64>),
+        path_failure: Option<(String, anyhow::Error)>,
     ) -> Result<Judged> {
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
         let (ws, forge) = (&remotes.ws, &remotes.forge);
@@ -3205,12 +3233,7 @@ impl Lander {
             main: Some(main.clone()),
             ..Default::default()
         };
-        if head.as_ref() != Some(&ask.head) {
-            let e = match head {
-                Some(head) => gone("BLOCKED", format!("the pull request head moved to {head}")),
-                None => anyhow::anyhow!("missing pull request head ref"),
-            };
-            j.standing.take::<()>(1, Err(e));
+        if !j.check_head(ask, head.as_deref(), path_failure) {
             return Ok(j);
         }
         let cached = lane.train.is_some()
@@ -3600,7 +3623,7 @@ impl Lander {
         };
         let originals =
             complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
-        let after = crate::tier::from_originals(target, &originals)?.after;
+        let after = crate::tier::bound(target, &originals)?.0.after;
         let cutoff = Asked::cutoff(asked.ok(), after);
         let after = cutoff.request_after(&originals);
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
@@ -4615,6 +4638,7 @@ impl Unit for Front {
         checks.push(caught_up(lander.hub.as_ref(), history, tail).await);
         let figures = lander.settings.current().figures;
         checks.push(Batch::health(lander.hub.as_ref(), figures.batch).await);
+        checks.push(crate::flow::health(lander.hub.as_ref(), &figures.review()).await);
         let (first, most) = (figures.attempts_counted, figures.attempts_hub_percent);
         let counted = lander.counted.lock().expect("attempts").clone();
         let lines: Vec<_> = counted

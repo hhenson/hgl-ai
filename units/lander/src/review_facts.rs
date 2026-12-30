@@ -29,6 +29,8 @@ impl<T> Fact<T> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Change {
     pub repo: Fact<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
     /// Author families from the bound ledger.
     pub authors: Fact<Vec<String>>,
     /// The authors' seats.
