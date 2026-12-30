@@ -2,7 +2,7 @@
 //! Only runs that are not producers may establish platform coverage.
 use super::*;
 use crate::receiver::train::{plan::ReleaseGate, scope::RepositoryGate};
-use hgl_ai_kit::hub::{Envelope, is_head};
+use hgl_ai_kit::{hub::is_head, ready};
 use std::collections::BTreeSet;
 
 type Records = BTreeMap<String, Value>;
@@ -130,62 +130,15 @@ fn plan_agrees(run: &Value, build: &Value) -> Result<()> {
 }
 
 pub(super) fn ready_request(doc: &Value) -> Result<()> {
-    let request = &doc["asked"]["request"];
-    let env = &request["env"];
-    let job = &request["body"];
-    let about = &env["about"];
-    let stamp: Envelope = serde_json::from_value(env.clone())
-        .ok()
-        .context("invalid Ready envelope")?;
+    ready::check_target(doc)?;
+    let job = &doc["asked"]["request"]["body"];
     ensure!(
-        stamp.check().is_ok()
-            && stamp.sender.strip_prefix("bridge.").is_some_and(is_host)
-            && stamp.role.is_some()
-            && stamp.kind == "req.builder.run"
-            && stamp.v == 2
-            && about["repo"] == job["repo"]
-            && about["issue"] == job["issue"]
-            && about.get("head").is_none_or(|h| h == &job["head"])
-            && job.get("notify_parts").is_none()
-            && same(job, doc, &["repo", "unit", "purpose", "head"])
+        same(job, doc, &["repo", "unit", "purpose", "head"])
             && ["platform", "arch", "host"]
                 .iter()
                 .all(|k| job.get(*k).is_none_or(|v| v == &doc[*k])),
         "wrong Ready request"
     );
-    if let Some(hgl_ai_kit::hub::Seat::Worker { role, .. }) = stamp.from_seat() {
-        let expected = match role.as_str() {
-            "impl" => "implementor",
-            "debug" => "debugger",
-            "test" => "test-writer",
-            "pin" => "pin-updater",
-            "review" => "reviewer",
-            s if s.starts_with("review-") => "reviewer",
-            _ => anyhow::bail!("unknown Ready role"),
-        };
-        ensure!(
-            stamp.role.as_deref() == Some(expected) && (role == "pin" || stamp.account.is_some()),
-            "wrong Ready role"
-        );
-    }
-    if let Some(name) = stamp.seat {
-        ensure!(
-            doc["notify"] == name
-                && doc.get("notify_parts").is_none()
-                && job.get("notify").is_none_or(|v| v == &name),
-            "wrong control target"
-        );
-    } else {
-        let parts = &env["seat_parts"];
-        ensure!(
-            stamp.seat_parts.is_some()
-                && same(parts, job, &["repo", "issue"])
-                && doc["notify_parts"] == *parts
-                && doc.get("notify").is_none()
-                && job.get("notify").is_none(),
-            "wrong worker target"
-        );
-    }
     Ok(())
 }
 

@@ -648,6 +648,47 @@ async fn every_planned_test_has_one_matching_result_even_under_reuse() {
     assert!(e.repository(LINUX).await.is_err());
 }
 
+#[test]
+fn ready_request_binds_the_task_recipient_and_build_scope() {
+    use super::repository::ready_request;
+
+    let worker = fixture!("builder/doc.builder.build.v2.examples/ok/ready-worker");
+    ready_request(&worker).unwrap();
+    let mut other = worker.clone();
+    other["asked"]["request"]["env"]["about"]["issue"] = json!(8);
+    assert!(ready_request(&other).is_err());
+    other["asked"]["request"]["body"]["issue"] = json!(8);
+    assert!(ready_request(&other).is_err());
+
+    for key in ["repo", "unit", "purpose", "head", "platform", "arch", "host"] {
+        let mut other = worker.clone();
+        other["asked"]["request"]["body"][key] = json!("other");
+        assert!(ready_request(&other).is_err(), "{key}");
+    }
+
+    let mut pin = worker.clone();
+    let env = pin["asked"]["request"]["env"].as_object_mut().unwrap();
+    env.remove("account");
+    env.remove("model");
+    assert!(ready_request(&pin).is_err());
+    pin["asked"]["request"]["env"]["role"] = json!("pin-updater");
+    pin["asked"]["request"]["env"]["seat_parts"]["role"] = json!("pin");
+    pin["notify_parts"]["role"] = json!("pin");
+    ready_request(&pin).unwrap();
+
+    let mut control = worker;
+    control["notify"] = json!("designer");
+    assert!(ready_request(&control).is_err());
+    let env = &mut control["asked"]["request"]["env"];
+    env.as_object_mut().unwrap().remove("seat_parts");
+    env["seat"] = json!("designer");
+    env["role"] = json!("designer");
+    assert!(ready_request(&control).is_err());
+    control.as_object_mut().unwrap().remove("notify_parts");
+    control["asked"]["request"]["body"]["notify"] = json!("designer");
+    ready_request(&control).unwrap();
+}
+
 fn ready_whole() -> Example {
     let mut e = whole();
     let mut maker = fixture!("builder/doc.builder.build.v2.examples/ok/ready-worker");

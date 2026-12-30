@@ -18,7 +18,7 @@ use crate::{
     http::{Method, Request, unwritten},
     sha_at,
 };
-use hgl_ai_kit::{Check, Handled, Hub, Message, Place, Time};
+use hgl_ai_kit::{Check, Handled, Hub, Message, Place, Time, landing::ExceptionStyle};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1006,18 +1006,7 @@ fn judgement(j: &Value) -> String {
         ));
     }
     for exception in j["exceptions"].as_array().into_iter().flatten() {
-        let field = |k: &str| exception[k].as_str().unwrap_or_default();
-        let mut line = format!("{} {}", field("kind"), field("proof"));
-        if let Some(by) = exception["by"].as_str() {
-            line += &format!(" by {by}")
-        }
-        if let Some(until) = exception["until"].as_str() {
-            line += &format!(" until {until}")
-        }
-        if let Some(reason) = exception["reason"].as_str() {
-            line += &format!(" — {reason}")
-        }
-        lines.push(line);
+        lines.extend(ExceptionStyle::Comment.line(exception));
     }
     if lines.is_empty() {
         String::new()
@@ -1031,14 +1020,14 @@ fn reports_both_exceptions_for_a_supporting_waiver() {
     let j = json!({"rule":{"id":"urgent","rev":40},"exceptions":[
  {"kind":"omitted","proof":"tested","by":"owner","reason":"restoration"},
  {"kind":"waived","proof":"tested","by":"operator","reason":"offline","until":"20261230T120000Z"}]});
-    let text = judgement(&j);
-    for fact in [
-        "urgent",
-        "omitted tested by owner",
-        "restoration",
-        "waived tested by operator until 20261230T120000Z",
-        "offline",
-    ] {
-        assert!(text.contains(fact), "{text}");
-    }
+    assert_eq!(
+        judgement(&j),
+        concat!(
+            "\n\n```text\n",
+            "Landing rule urgent at revision 40\n",
+            "omitted tested by owner — restoration\n",
+            "waived tested by operator until 20261230T120000Z — offline\n",
+            "```"
+        )
+    );
 }
