@@ -35,6 +35,36 @@ async fn turn() -> (
     (hub, clock, relay)
 }
 
+/// The exit code, stdout and stderr of the command line `args` in the turn of `relay`.
+async fn relayed(relay: &PlayedRelay, args: &[&str]) -> (i32, String, String) {
+    use hgl_ai_kit::command;
+
+    let env = relay.env();
+    let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+    tokio::task::spawn_blocking(move || {
+        let mut ctx = command::parse(&args, &mut std::io::empty()).unwrap();
+        ctx.host_file = Some("no-such-host-file.toml".into());
+        ctx.env = env;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = command::run_parsed(
+            &Build,
+            &args,
+            Ok(ctx),
+            &mut std::io::empty(),
+            &mut out,
+            &mut err,
+        );
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    })
+    .await
+    .unwrap()
+}
+
 /// hgl-ai#3674
 #[tokio::test]
 async fn a_command_in_a_turn_gives_the_output_of_the_hub() {
@@ -100,31 +130,7 @@ async fn a_command_in_a_turn_gives_the_output_of_the_hub() {
 async fn list_renders_a_table_without_json_and_preserves_json_array() {
     let (hub, _, relay) = turn().await;
     let builder = hub.connect("builder");
-    let run = async |args: &[&str]| {
-        let raw: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-        let env = relay.env();
-        tokio::task::spawn_blocking(move || {
-            let mut stdin: &[u8] = &[];
-            let mut ctx = hgl_ai_kit::command::parse(&raw, &mut stdin).unwrap();
-            ctx.host_file = Some("no-such-host-file.toml".into());
-            ctx.env = env;
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            let code = hgl_ai_kit::command::run_parsed(
-                &Build,
-                &raw,
-                Ok(ctx),
-                &mut stdin,
-                &mut out,
-                &mut err,
-            );
-            let out = String::from_utf8(out).unwrap();
-            let err = String::from_utf8(err).unwrap();
-            (code, out, err)
-        })
-        .await
-        .unwrap()
-    };
+    let run = async |args: &[&str]| relayed(&relay, args).await;
     let (code, out, err) = run(&["build", "list"]).await;
     assert_eq!((code, err.as_str()), (0, ""));
     assert_eq!(out.trim(), "no matching builds");
@@ -228,32 +234,7 @@ async fn speed_and_resources_distinguish_text_and_json_output() {
         .await
         .unwrap();
 
-    let run = async |args: &[&str]| {
-        let env = relay.env();
-        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
-        tokio::task::spawn_blocking(move || {
-            let mut ctx = command::parse(&args, &mut std::io::empty()).unwrap();
-            ctx.host_file = Some("no-such-host-file.toml".into());
-            ctx.env = env;
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            let code = command::run_parsed(
-                &Build,
-                &args,
-                Ok(ctx),
-                &mut std::io::empty(),
-                &mut out,
-                &mut err,
-            );
-            (
-                code,
-                String::from_utf8(out).unwrap(),
-                String::from_utf8(err).unwrap(),
-            )
-        })
-        .await
-        .unwrap()
-    };
+    let run = async |args: &[&str]| relayed(&relay, args).await;
 
     let (code, text, err) = run(&["build", "speed"]).await;
     assert_eq!(code, command::EXIT_OK, "{err}");
@@ -580,32 +561,7 @@ async fn status_renders_human_summary_without_json_and_preserves_json_output() {
 
     let (hub, _, relay) = turn().await;
     let builder = hub.connect("builder");
-    let run = async |args: &[&str]| {
-        let env = relay.env();
-        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
-        tokio::task::spawn_blocking(move || {
-            let mut ctx = command::parse(&args, &mut std::io::empty()).unwrap();
-            ctx.host_file = Some("no-such-host-file.toml".into());
-            ctx.env = env;
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            let code = command::run_parsed(
-                &Build,
-                &args,
-                Ok(ctx),
-                &mut std::io::empty(),
-                &mut out,
-                &mut err,
-            );
-            (
-                code,
-                String::from_utf8(out).unwrap(),
-                String::from_utf8(err).unwrap(),
-            )
-        })
-        .await
-        .unwrap()
-    };
+    let run = async |args: &[&str]| relayed(&relay, args).await;
 
     let cases = [
         (

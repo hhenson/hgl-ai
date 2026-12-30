@@ -4,6 +4,7 @@ pub mod sdk;
 mod sdk_tests;
 
 use crate::build::Platform;
+use sdk::{Coverage, classify};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +84,40 @@ impl BuilderRecord {
             && self.busy < self.slots
     }
 }
+/// The builders of `platform` that [`choose`] can take, or those named `label`.
+fn candidates<'a>(
+    builders: &'a [BuilderRecord],
+    platform: Platform,
+    label: Option<&str>,
+) -> impl Iterator<Item = &'a BuilderRecord> {
+    builders.iter().filter(move |b| {
+        b.power.awake()
+            && b.platform == platform
+            && match label {
+                Some(label) => b.label == label && b.state != "retired",
+                // A drain can mask a comparison lane's state. It still requires an
+                // explicit label.
+                None => b.state == "active" || (b.state == "draining" && b.image_digest.is_none()),
+            }
+    })
+}
+
+/// The order of [`choose`]: the least comes first.
+fn rank<'a>(
+    b: &'a BuilderRecord,
+    change: Option<&ChangeSlot>,
+) -> (bool, bool, bool, u64, bool, u64, &'a str) {
+    (
+        b.state == "draining",
+        !b.ready(),
+        !b.reachable,
+        b.load_key(),
+        !change.is_some_and(|slot| b.change_slots.contains(slot)),
+        u64::from(b.busy) * 1000 / u64::from(b.slots.max(1)),
+        &b.label,
+    )
+}
+
 /// A named builder, or a ready builder by load. Cache affinity breaks ties.
 pub fn choose(
     builders: &[BuilderRecord],
@@ -90,28 +125,11 @@ pub fn choose(
     label: Option<&str>,
     change: Option<&ChangeSlot>,
 ) -> Option<BuilderRecord> {
-    let mut c: Vec<&BuilderRecord> = builders
-        .iter()
-        .filter(|b| b.power.awake() && b.platform == platform && b.state != "retired")
-        .filter(|b| label.is_none_or(|l| b.label == l))
-        .collect();
+    let mut c = candidates(builders, platform, label);
     if label.is_some() {
-        return c.first().map(|b| (*b).clone());
+        return c.next().cloned();
     }
-    // A drain can mask a comparison lane's state. It still requires an explicit label.
-    c.retain(|b| b.state == "active" || (b.state == "draining" && b.image_digest.is_none()));
-    c.sort_by_key(|b| {
-        (
-            b.state == "draining",
-            !b.ready(),
-            !b.reachable,
-            b.load_key(),
-            !change.is_some_and(|slot| b.change_slots.contains(slot)),
-            u64::from(b.busy) * 1000 / u64::from(b.slots.max(1)),
-            b.label.clone(),
-        )
-    });
-    c.first().map(|b| (*b).clone())
+    c.min_by_key(|b| rank(b, change)).cloned()
 }
 
 /// Why `chosen` of `builders` was given a job, for the submitter to print (hgl-ai#1928).
@@ -175,44 +193,25 @@ pub fn choose_serving(
     change: Option<&ChangeSlot>,
     needs: &SdkNeeds,
 ) -> Result<Option<BuilderRecord>, String> {
-    let all = needs.all();
-    if all.is_empty() {
-        return Ok(choose(builders, platform, label, change));
-    }
-    let tiers: [&dyn Fn(&BuilderRecord) -> bool; 3] = [
-        &|b| serves(b, &all) == Some(true),
-        &|b| serves(b, &needs.hard) == Some(true),
-        &|b| b.sdks.is_none(),
-    ];
-    if label.is_none() {
-        let mut ready: Vec<_> = builders
-            .iter()
-            .filter(|b| b.platform == platform && b.ready() && tiers[1](b))
-            .cloned()
-            .collect();
-        if let Some(load) = ready.iter().map(BuilderRecord::load_key).min() {
-            ready.retain(|b| b.load_key() == load);
-            if ready.iter().any(tiers[0]) {
-                ready.retain(tiers[0]);
-            }
-            return Ok(choose(&ready, platform, None, change));
-        }
-    }
-    let mut draining = None;
-    for tier in tiers {
-        let c: Vec<_> = builders.iter().filter(|b| tier(b)).cloned().collect();
-        if let Some(b) = choose(&c, platform, label, change) {
-            if b.state != "draining" {
-                return Ok(Some(b));
-            }
-            draining.get_or_insert(b);
-        }
-    }
-    if draining.is_some() {
-        return Ok(draining);
-    }
-    if choose(builders, platform, label, change).is_none() {
+    let c: Vec<_> = candidates(builders, platform, label).collect();
+    if c.is_empty() {
         return Ok(None);
+    }
+    let served: Vec<_> = c
+        .into_iter()
+        .filter_map(|b| Some((b, classify(b, needs)?)))
+        .collect();
+    let ready = served
+        .iter()
+        .filter(|(b, sdk)| label.is_none() && b.ready() && *sdk != Coverage::Unknown)
+        .min_by_key(|(b, sdk)| (b.load_key(), *sdk, rank(b, change)));
+    let chosen = ready.or_else(|| {
+        served
+            .iter()
+            .min_by_key(|(b, sdk)| (b.state == "draining", *sdk, rank(b, change)))
+    });
+    if let Some((b, _)) = chosen {
+        return Ok(Some((*b).clone()));
     }
     Err(sdk_refusal(builders, platform, label, &needs.hard))
 }
@@ -439,6 +438,35 @@ mod tests {
         lane.image_digest = None;
         lane.state = "retired".into();
         assert_eq!(pick(&[lane], &plain), Ok(None));
+    }
+
+    #[test]
+    fn draining_builders_rank_by_coverage_then_load() {
+        let draining = |label: &str, busy, sdks| {
+            let mut b = builder(label, busy, sdks);
+            b.state = "draining".into();
+            b
+        };
+        let pick = |bs: &[BuilderRecord], label: Option<&str>, n: &SdkNeeds| {
+            choose_serving(bs, Platform::Macos, label, None, n).map(|b| b.map(|b| b.label))
+        };
+        let mut rows = [
+            draining("full", 4, Some(&["a"])),
+            draining("free", 1, Some(&["a"])),
+            draining("unknown", 0, None),
+        ];
+        let hard = needs(&["a"], &[]);
+        assert_eq!(pick(&rows, None, &hard), Ok(Some("free".into())));
+        for label in ["full", "unknown"] {
+            assert_eq!(pick(&rows, Some(label), &hard), Ok(Some(label.into())));
+        }
+        assert_eq!(pick(&rows, Some("absent"), &hard), Ok(None));
+        // Every key comes before a free slot, and an active builder before both.
+        rows[0].sdks = Some(keys(&["a", "b"]));
+        let soft = needs(&["a"], &["b"]);
+        assert_eq!(pick(&rows, None, &soft), Ok(Some("full".into())));
+        rows[2].state = "active".into();
+        assert_eq!(pick(&rows, None, &soft), Ok(Some("unknown".into())));
     }
 
     /// hgl-ai#1690 r25: soft keys never refuse a job; a builder that has them is preferred.

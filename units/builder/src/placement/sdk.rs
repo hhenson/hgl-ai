@@ -195,19 +195,14 @@ pub(crate) fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Coverage {
+pub(super) enum Coverage {
     All,
     Hard,
     Unknown,
 }
 
-fn coverage(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> Option<Coverage> {
-    if !runnable(recipe, job, b) {
-        return None;
-    }
-    let mut plan = job.clone();
-    plan.arch.clone_from(&b.arch);
-    let needs = sdk_needs(recipe, b.platform, &plan);
+/// How much of `needs` `b` covers; `None` for a builder known to lack a hard key.
+pub(super) fn classify(b: &BuilderRecord, needs: &SdkNeeds) -> Option<Coverage> {
     let all = needs.all();
     if all.is_empty() || serves(b, &all) == Some(true) {
         return Some(Coverage::All);
@@ -217,6 +212,15 @@ fn coverage(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> Option<Coverage> 
         None => Some(Coverage::Unknown),
         Some(false) => None,
     }
+}
+
+fn coverage(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> Option<Coverage> {
+    if !runnable(recipe, job, b) {
+        return None;
+    }
+    let mut plan = job.clone();
+    plan.arch.clone_from(&b.arch);
+    classify(b, &sdk_needs(recipe, b.platform, &plan))
 }
 
 /// Only re-offer a queued request to a peer known to cover all its SDKs.
