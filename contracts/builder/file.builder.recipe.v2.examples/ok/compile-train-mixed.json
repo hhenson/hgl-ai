@@ -1,0 +1,17 @@
+{
+  "repo": "demo",
+  "unit": "demo",
+  "step": [
+    {
+      "name": "fmt",
+      "run": "cargo fmt --all -- --check"
+    },
+    {
+      "name": "compile-tests",
+      "run": "cargo test --locked --no-run --message-format=json",
+      "parser": "cargo",
+      "on": ["train"],
+      "compile": "suites"
+    }
+  ]
+}
