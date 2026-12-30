@@ -920,6 +920,49 @@ function landedView() {
     : h("p", { class: "empty card" }, "Nothing has landed lately.")];
 }
 
+/** So many tasks of each kind are listed in a theme. */
+const MOST_OF_THEME = 20;
+
+/** One kind of a theme's tasks, as `show` lists them, with the number of those left out. */
+const themePart = (id, name, rows, show) => (rows.length
+  ? h("div", { "data-part": id }, h("h3", null, name, " ", h("small", null, String(rows.length))),
+    show(rows.slice(0, MOST_OF_THEME)),
+    rows.length > MOST_OF_THEME ? h("p", { class: "quiet" }, h("small", null, `And ${rows.length - MOST_OF_THEME} more.`)) : null)
+  : null);
+
+const taskLink = (r) => h("a", { href: `#task/${r.key}` }, prose(r.title));
+
+const themeRow = (repo, x, span) => {
+  const count = (n, says, more) => h("span", null, figure("b", String(n)), ` ${says}`, more ? h("small", null, more) : null);
+  // No label is "none": those of the themes have their prefix here.
+  return h("li", { "data-row": x.id === null ? "none" : `theme:${x.id}` }, fold(`theme/${repo}/${x.id ?? ""}`,
+    [h("span", { class: "name" }, x.name, x.nobody ? [" ", badge("warn", "Nobody on it")] : null),
+      count(x.active.length, "in work"),
+      count(x.queue.length, "in the queue"),
+      count(x.open.length, "not started", x.blocked ? `${x.blocked} blocked` : ""),
+      count(x.landed.length, `landed in ${span}`, x.lately ? `${x.lately} in 24 hours` : "")],
+    themePart("active", "In work", x.active, (rows) => activeList(rows, "")),
+    themePart("landed", "Landed", x.landed, (rows) => h("ul", { class: "list" }, rows.map((r) =>
+      h("li", { "data-row": r.key }, a(r.pr?.url ?? r.issue, prose(r.title)), " ", h("small", null, clock(r.since)))))),
+    themePart("queue", "In the queue", x.queue, (rows) => h("ol", { class: "list" }, rows.map((r) =>
+      h("li", { "data-row": r.key }, taskLink(r), " ", h("small", null, queued(r)))))),
+    themePart("open", "Not started", x.open, (rows) => h("ul", { class: "list" }, rows.map((r) =>
+      h("li", { "data-row": r.key }, taskLink(r), " ", h("small", null, r.area), r.stopped ? [" ", badge("warn", "blocked")] : null))))));
+};
+
+function themesView() {
+  const { hours, repos } = model.themes(state.docs, state.status, now());
+  const span = hours % 24 ? some(hours, "hour") : some(hours / 24, "day");
+  if (!repos.length) return [back(), h("p", { class: "empty card" }, "No task is known.")];
+  return [
+    back(),
+    h("ul", { class: "card list" }, repos.map((r) => h("li", { "data-row": r.repo }, h("b", null, r.repo), ": ",
+      `${r.working} in work, ${some(r.nobody, "theme has nobody on it", "themes have nobody on them")}.`))),
+    repos.map((r) => h("section", { "data-part": r.repo }, h("h2", null, r.repo),
+      h("ol", { class: "card list themes" }, r.themes.map((x) => themeRow(r.repo, x, span))))),
+  ];
+}
+
 /** The timeline is read again when the task's document changes: state writes both. */
 async function readTimeline(key) {
   const held = model.taskTimeline(state.docs, key, state.timeline);
@@ -1537,7 +1580,7 @@ function threadView({ thread: id, message: goal }) {
 }
 
 const VIEWS = {
-  "#threads": threadsView,
+  "#themes": themesView, "#threads": threadsView,
   "#questions": questionsView, "#active": activeView, "#queue": queueView, "#landed": landedView, "#health": healthView, "#accounts": accountsView, "#rules": rulesView, "#ways": waysView, "#deputy": deputyView,
 };
 
@@ -1600,7 +1643,7 @@ function draw(own = false, ms = glide()) {
   const warned = above.textContent === wrong.join("");
   const warn = () => { if (!warned) above.replaceChildren(...wrong.map((text) => h("p", null, text))); };
   const page = threads.addressed(location.hash) ? "#threads"
-    : ["#questions", "#threads", "#landed", "#health", "#accounts", "#rules", "#ways", "#deputy"].includes(location.hash) ? location.hash : "#";
+    : ["#themes", "#questions", "#threads", "#landed", "#health", "#accounts", "#rules", "#ways", "#deputy"].includes(location.hash) ? location.hash : "#";
   for (const link of document.querySelectorAll("nav a")) {
     if (link.getAttribute("href") === page) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");

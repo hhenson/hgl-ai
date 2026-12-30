@@ -1831,3 +1831,82 @@ test("machines show both queues during a slot decrease, even without load", () =
   assert.deepEqual(m.resources, ["builder","tester"].map(unit => ({unit, slots:2, used:3, waiting:1, jobs:8})));
   assert.equal(m.loads, "");
 });
+
+const WEEK = { ...STATUS, landed_hours: 168 };
+const QUEUE = { priority: false, created_at: "2026-12-20T00:00:00Z" };
+const idle = (issue, labels, more = {}) => task(issue, { name: "QUEUED" }, { ...(labels && { labels }), ...more });
+const works = (issue, labels) => task(issue, { name: "CODING", since: "20261223T100000Z" }, labels && { labels });
+const lands = (issue, since, labels, more = {}) => task(issue, { name: "DONE", since }, { landed: { place: issue }, ...(labels && { labels }), ...more });
+/** Each theme by its name: in work, in the queue, not started, blocked, landed, of these in a day, and the mark. */
+const counted = ({ themes }) => themes.map((x) => [x.name, x.active.length, x.queue.length, x.open.length, x.blocked, x.landed.length, x.lately, x.nobody]);
+
+test("a theme with nobody on it stands first, then those with the most in work", () => {
+  const all = docs(
+    works(1, ["theme:feature-a"]),
+    works(2, ["theme:refactor"]), works(3, ["theme:refactor"]),
+    idle(5, ["blocked", "theme:rust-runtime"]), idle(4, ["theme:rust-runtime"]),
+    idle(6, ["ready", "theme:waits"], { queue: QUEUE }), idle(7, ["theme:waits"]),
+  );
+  const { hours, repos: [demo, ...others] } = model.themes(all, WEEK, NOW);
+  assert.deepEqual([hours, others], [168, []]);
+  assert.deepEqual(counted(demo), [
+    ["Rust runtime", 0, 0, 2, 1, 0, 0, true],
+    ["Refactor", 2, 0, 0, 0, 0, 0, false],
+    ["Feature a", 1, 0, 0, 0, 0, 0, false],
+    ["Waits", 0, 1, 1, 0, 0, 0, false],
+  ]);
+  assert.deepEqual([demo.repo, demo.working, demo.nobody], ["demo", 3, 1]);
+  // The oldest first.
+  assert.deepEqual(demo.themes[0].open.map((r) => [r.name, r.stopped]), [["demo#4", false], ["demo#5", true]]);
+});
+
+test("a landing counts for its theme for 7 days, and apart for 24 hours", () => {
+  const all = docs(
+    lands(1, "20261223T110000Z", ["theme:kit"], { headline: "A clock no longer stops." }),
+    lands(2, "20261222T120000Z", ["theme:kit"]),
+    lands(3, "20261216T120001Z", ["theme:kit"]),
+    lands(4, "20261216T120000Z", ["theme:kit"]),
+    idle(5, ["theme:kit"]),
+    lands(6, "20261215T120000Z", ["theme:old"]), idle(7, ["theme:old"]),
+  );
+  all["doc.state.thread.demo.2"] = { issue_text: { title: "[P2] v3 kit: a bell is late" } };
+  const { repos: [demo] } = model.themes(all, WEEK, NOW);
+  assert.deepEqual(counted(demo), [["Old", 0, 0, 1, 0, 0, 0, true], ["Kit", 0, 0, 1, 0, 3, 1, false]]);
+  assert.deepEqual(demo.themes[1].landed.map((r) => r.title), ["A clock no longer stops.", "Fixed: A bell is late", "demo#3"]);
+  // The page is not told of older ones, so it says for how long it counts.
+  const short = model.themes(all, { ...STATUS, landed_hours: 48 }, NOW);
+  assert.deepEqual([short.hours, counted(short.repos[0])[1][5]], [48, 2]);
+  assert.equal(model.themes(all, { ...STATUS, landed_hours: 720 }, NOW).hours, 168);
+});
+
+test("what has no theme is in the last row, and an issue of unknown labels only while it moves", () => {
+  const all = docs(
+    idle(1, []), idle(2, ["bug", "theme:"]), idle(3),
+    works(4), idle(5, null, { queue: QUEUE }), lands(6, "20261223T110000Z"), lands(7, "20261201T110000Z"),
+    works(8, ["theme:zoo"]),
+  );
+  const { repos: [demo] } = model.themes(all, WEEK, NOW);
+  assert.deepEqual(counted(demo), [["Zoo", 1, 0, 0, 0, 0, 0, false], ["No theme yet", 1, 1, 2, 0, 1, 1, false]]);
+  assert.deepEqual(demo.themes[1].open.map((r) => r.name), ["demo#1", "demo#2"]);
+  // It is no theme, so nobody is missed there.
+  const { repos: [alone] } = model.themes(docs(idle(1, [])), WEEK, NOW);
+  assert.deepEqual([counted(alone), alone.nobody], [[["No theme yet", 0, 0, 1, 0, 0, 0, false]], 0]);
+  assert.deepEqual(model.themes(docs(idle(3)), WEEK, NOW).repos, []);
+});
+
+test("an issue with two themes counts in the first by name, and a closed one that did not land in none", () => {
+  const closed = { closed_at: "2026-12-23T10:00:00Z" };
+  const all = docs(
+    works(1, ["theme:zoo", "bug", "theme:ant"]),
+    task(2, { name: "DONE", since: "20261223T100000Z" }, { labels: ["theme:gone"], ...closed }),
+    idle(3, ["theme:gone"], closed), idle(4, ["theme:gone"], { ...closed, queue: QUEUE }),
+  );
+  assert.deepEqual(counted(model.themes(all, WEEK, NOW).repos[0]), [["Ant", 1, 0, 0, 0, 0, 0, false]]);
+});
+
+test("the repositories of the themes are in the order of their newest landing, then by name", () => {
+  const of = (repo, t) => ({ ...t, repo });
+  const all = docs(of("alpha", idle(1, ["theme:a"])), of("beta", works(1, ["theme:a"])),
+    of("gamma", lands(1, "20261222T100000Z", ["theme:a"])), of("omega", lands(1, "20261223T100000Z", ["theme:a"])));
+  assert.deepEqual(model.themes(all, WEEK, NOW).repos.map((r) => r.repo), ["omega", "gamma", "alpha", "beta"]);
+});
