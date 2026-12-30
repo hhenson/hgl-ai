@@ -1370,6 +1370,32 @@ mod flow_tests {
     }
 
     #[test]
+    fn a_required_draft_waits_before_threads_can_end_its_ask() {
+        let mut s = Standing::default();
+        s.apply(read(&json!({}), "head", Time::UNIX_EPOCH));
+        use crate::standing::{Status, ends};
+        let blocking = || {
+            Err(ends(
+                Status::Fails,
+                "unresolved",
+                "BLOCKED",
+                "one blocking thread",
+            ))
+        };
+        assert!(s.wait_for_draft(true, blocking));
+        assert!(s.end().is_none() && !s.can_join());
+        let mut ready = Standing::default();
+        assert!(!ready.wait_for_draft(false, blocking));
+        assert!(ready.end().is_some());
+        for step in ["join", "land"] {
+            let doc = json!({"flow":[{"id":"fast","steps":{(step):{"needs":[]}}}]});
+            let mut s = Standing::default();
+            s.apply(read(&doc, "head", Time::UNIX_EPOCH));
+            assert!(!s.wait_for_draft(true, || Ok(())));
+        }
+    }
+
+    #[test]
     fn draft_and_question_waivers_do_not_skip_signoff_or_receiver_coverage() {
         let clock = ScriptedClock::at_epoch();
         let head = "a".repeat(40);
@@ -1379,7 +1405,7 @@ mod flow_tests {
             "waivers":{}});
         let check = |doc: &Value| {
             let mut s = pending(read(doc, &head, clock.now()));
-            s.proof(1, crate::tier::require_ready(true));
+            s.wait_for_draft(true, || Ok(()));
             s.proof::<()>(7, Err(on(7, "owner-question label")));
             s
         };

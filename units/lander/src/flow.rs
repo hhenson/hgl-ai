@@ -48,11 +48,27 @@ fn condition(index: usize, row: &Value) -> Result<When, String> {
     }
 }
 
+fn readable_rows(flow: &Value) -> Option<&[Value]> {
+    let rows = flow.as_array()?;
+    let mut ids = std::collections::BTreeSet::new();
+    (rows.len() <= 64
+        && crate::schema::flow_rules(flow)
+        && rows.iter().all(|row| ids.insert(row["id"].as_str())))
+    .then_some(rows.as_slice())
+}
+
 pub(crate) async fn health(hub: &dyn Hub) -> Check {
     let Ok(doc) = hub.doc_get(PolicyDoc::RULES).await else {
         return Check::warn("flow", "cannot read flow rules", "check the rules document");
     };
-    if let Some(rows) = doc.as_ref().and_then(|d| d.value["flow"].as_array()) {
+    if let Some(flow) = doc.as_ref().and_then(|d| d.value.get("flow")) {
+        let Some(rows) = readable_rows(flow) else {
+            return Check::warn(
+                "flow",
+                "unreadable flow list or row. Changes use default needs",
+                "check flow rows against doc.rules.v2",
+            );
+        };
         for (i, row) in rows.iter().enumerate() {
             if let Err(why) = condition(i, row) {
                 return Check::warn(
@@ -71,7 +87,7 @@ fn select<'a>(
     change: &Change,
     limits: &Limits,
 ) -> Result<Option<&'a Value>, String> {
-    let Some(rows) = doc["flow"].as_array() else {
+    let Some(rows) = readable_rows(&doc["flow"]) else {
         return Ok(None);
     };
     for (i, row) in rows.iter().enumerate() {
@@ -180,13 +196,24 @@ mod tests {
         let lander = hub.connect("lander");
         let mut doc = json!({"flow":[{"id":"fast","when":{"future-condition":["urgent"]},
             "steps":{"join":{"needs":[]}}}]});
-        let revision = rules.doc_create(PolicyDoc::RULES, doc.clone()).await?;
+        let mut revision = rules.doc_create(PolicyDoc::RULES, doc.clone()).await?;
         let warning = health(&lander).await.line();
         assert!(
             warning.contains("flow row 1") && warning.contains("default needs"),
             "{warning}"
         );
         doc["flow"][0]["when"] = json!({"labels":["urgent"]});
+        for flow in [
+            json!({}),
+            json!([{"id":"fast"}]),
+            json!([{"id":"fast","steps":{"join":{"needs":"invalid"}}}]),
+            json!([doc["flow"][0], doc["flow"][0]]),
+        ] {
+            revision = rules
+                .doc_update(PolicyDoc::RULES, json!({"flow":flow}), revision)
+                .await?;
+            assert!(health(&lander).await.line().contains("unreadable flow"));
+        }
         rules.doc_update(PolicyDoc::RULES, doc, revision).await?;
         assert!(
             health(&lander)

@@ -327,6 +327,21 @@ impl Standing {
         None
     }
 
+    /// When both steps require a ready PR, leave the draft pending before
+    /// judging anything that could end the ask, including unresolved threads.
+    pub(crate) fn wait_for_draft(
+        &mut self,
+        draft: bool,
+        threads: impl FnOnce() -> anyhow::Result<()>,
+    ) -> bool {
+        self.proof(1, crate::tier::require_ready(draft));
+        if draft && self.needs(1) && self.flow.as_ref().is_none_or(|f| f.join(1)) {
+            return true;
+        }
+        self.proof(4, threads());
+        false
+    }
+
     /// The receiver must have been asked about every issue in the refreshed
     /// evidence, even when the row omits merges.
     pub(crate) fn receiver_coverage(&mut self, risk: &crate::risk::At, asked: &[u64]) {

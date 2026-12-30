@@ -50,6 +50,7 @@ pub(super) struct Merges {
     head: String,
     tree: String,
     staged: Option<Staged>,
+    paths: Option<BTreeSet<String>>,
 }
 
 impl Merges {
@@ -409,6 +410,7 @@ impl Lander {
                         head: ask.head.clone(),
                         tree,
                         staged: None,
+                        paths: None,
                     },
                 );
                 continue;
@@ -685,11 +687,28 @@ impl Lander {
         if !reviews.excluded.is_empty() {
             let ws = &lane.remotes.as_ref().context("no Git remotes")?.ws;
             let queued: Vec<_> = ordered.iter().map(|(ask, _)| ask).collect();
+            let repo = &lane.repo;
+            let renew = async || self.keep_lease(repo, r, s).await;
+            let mut scan = review::Scan::new(&mut lane.review_ancestry, &queued);
+            scan.paths(&mut lane.merges, ws, &renew).await?;
             reviews
-                .extend(&queued, &order, &lane.gates, async |a, b| {
-                    ws.is_ancestor(a, b).await
-                })
+                .extend(
+                    &queued,
+                    &order,
+                    &lane.gates,
+                    &mut scan,
+                    renew,
+                    async |a, b, known| {
+                        if known {
+                            ws.known_ancestor(a, b).await
+                        } else {
+                            ws.is_ancestor(a, b).await
+                        }
+                    },
+                )
                 .await?;
+        } else {
+            lane.review_ancestry.clear();
         }
         let mut deferred = BTreeSet::new();
         let mut ready = Vec::new();

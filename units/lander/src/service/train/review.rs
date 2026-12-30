@@ -3,6 +3,77 @@
 use super::*;
 use crate::journal::ReviewWait;
 
+/// Paths belong to a particular merge on published main. Ancestry depends
+/// only on the two commits and can survive a change of main.
+pub(super) struct Scan<'a> {
+    ancestry: &'a mut BTreeMap<(String, String), bool>,
+    paths: BTreeMap<String, &'a BTreeSet<String>>,
+}
+
+impl<'a> Scan<'a> {
+    pub(super) fn new(
+        ancestry: &'a mut BTreeMap<(String, String), bool>,
+        queued: &[&LandAsk],
+    ) -> Self {
+        let heads: BTreeSet<_> = queued.iter().map(|a| &a.head).collect();
+        ancestry.retain(|(a, b), _| heads.contains(a) && heads.contains(b));
+        Self {
+            ancestry,
+            paths: BTreeMap::new(),
+        }
+    }
+
+    pub(super) async fn paths(
+        &mut self,
+        merges: &'a mut BTreeMap<String, Merges>,
+        ws: &GitWorkspace,
+        renew: &impl AsyncFn() -> Result<()>,
+    ) -> Result<()> {
+        use crate::evidence::carry;
+        for (request, merge) in merges {
+            if merge.paths.is_none() {
+                renew().await?;
+                let (_, mut paths) = carry::comparison(ws, &merge.main, &merge.head).await?;
+                paths.extend(carry::files(ws, &merge.main, &merge.tree, false).await?);
+                merge.paths = Some(paths);
+            }
+            self.paths.insert(
+                request.clone(),
+                merge.paths.as_ref().expect("computed paths"),
+            );
+        }
+        Ok(())
+    }
+
+    async fn depends(
+        &mut self,
+        parent: &LandAsk,
+        child: &LandAsk,
+        later: bool,
+        ancestor: &impl AsyncFn(&str, &str, bool) -> Result<bool>,
+    ) -> Result<bool> {
+        let paths = self
+            .paths
+            .get(&parent.request)
+            .zip(self.paths.get(&child.request));
+        if later && paths.is_some_and(|(a, b)| !a.is_disjoint(b)) {
+            return Ok(true);
+        }
+        let pair = (parent.head.clone(), child.head.clone());
+        if let Some(&answer) = self.ancestry.get(&pair) {
+            return Ok(answer);
+        }
+        // Pinned looks can precede the fetch of a late arrival. Absence
+        // in this workspace does not prove two commits unrelated.
+        let known = paths.is_some();
+        let answer = ancestor(&pair.0, &pair.1, known).await?;
+        if known || answer {
+            self.ancestry.insert(pair, answer);
+        }
+        Ok(answer)
+    }
+}
+
 impl ReviewWait {
     /// Start at the first green observation, even while old jobs drain.
     pub(super) fn observe(&mut self, now: Time, green_and_missing: bool) {
@@ -47,7 +118,9 @@ impl ReviewWait {
         queued: &[&LandAsk],
         order: &[Admission],
         gates: &[AskedOn],
-        ancestor: impl AsyncFn(&str, &str) -> Result<bool>,
+        scan: &mut Scan<'_>,
+        renew: impl AsyncFn() -> Result<()>,
+        ancestor: impl AsyncFn(&str, &str, bool) -> Result<bool>,
     ) -> Result<()> {
         let mut pending: Vec<_> = queued
             .iter()
@@ -55,8 +128,14 @@ impl ReviewWait {
             .filter(|a| self.excluded.contains_key(&a.request))
             .collect();
         while let Some(parent) = pending.pop() {
+            renew().await?;
             let roots = self.excluded[&parent.request].clone();
+            let mut later = false;
             for &child in queued {
+                if child.request == parent.request {
+                    later = true;
+                    continue;
+                }
                 let id = &child.request;
                 if self
                     .excluded
@@ -65,13 +144,14 @@ impl ReviewWait {
                 {
                     continue;
                 }
+                renew().await?;
                 if gates
                     .iter()
                     .any(|g| g.request == *id && g.on.contains(&parent.request))
                     || order
                         .iter()
                         .any(|m| m.request == *id && m.overlaps.contains(&parent.pr))
-                    || ancestor(&parent.head, &child.head).await?
+                    || scan.depends(parent, child, later, &ancestor).await?
                 {
                     self.excluded
                         .entry(id.clone())
@@ -89,6 +169,25 @@ impl ReviewWait {
 mod tests {
     use super::*;
     use hgl_ai_kit::clock::{Clock, ScriptedClock};
+
+    async fn extend(
+        wait: &mut ReviewWait,
+        queued: &[&LandAsk],
+        order: &[Admission],
+        gates: &[AskedOn],
+        ancestor: impl AsyncFn(&str, &str) -> Result<bool>,
+    ) -> Result<()> {
+        let mut cache = BTreeMap::new();
+        wait.extend(
+            queued,
+            order,
+            gates,
+            &mut Scan::new(&mut cache, queued),
+            async || Ok(()),
+            async |a, b, _| ancestor(a, b).await,
+        )
+        .await
+    }
 
     #[test]
     fn draining_jobs_do_not_restart_the_green_clock() -> Result<()> {
@@ -109,12 +208,110 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn late_path_overlaps_chain_forward_across_distinct_branches() -> Result<()> {
+        let asks: Vec<_> = (1..=5)
+            .map(|pr| formation::tests::member(pr, "alpha").0)
+            .collect();
+        let queued: Vec<_> = asks.iter().collect();
+        let paths = [
+            BTreeSet::from(["x".into()]),
+            BTreeSet::from(["x".into()]),
+            BTreeSet::from(["x".into(), "y".into()]),
+            BTreeSet::from(["y".into()]),
+            BTreeSet::from(["z".into()]),
+        ];
+        let mut wait = ReviewWait::default();
+        wait.exclude(BTreeSet::from([asks[1].request.clone()]));
+        let mut cache = BTreeMap::new();
+        let mut scan = Scan::new(&mut cache, &queued);
+        for (ask, files) in asks.iter().zip(&paths) {
+            scan.paths.insert(ask.request.clone(), files);
+        }
+        wait.extend(
+            &queued,
+            &[],
+            &[],
+            &mut scan,
+            async || Ok(()),
+            async |_, _, _| Ok(false),
+        )
+        .await?;
+        assert_eq!(
+            wait.excluded.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["ask-2", "ask-3", "ask-4"]
+        );
+        wait.release("ask-2");
+        assert!(wait.excluded.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn independent_roots_renew_between_probes_and_reuse_negative_answers() -> Result<()> {
+        use std::cell::Cell;
+        let clock = ScriptedClock::at_epoch();
+        let renewed = Cell::new(clock.now());
+        let probes = Cell::new(0);
+        let asks: Vec<_> = (1..=8)
+            .map(|pr| formation::tests::member(pr, "alpha").0)
+            .collect();
+        let queued: Vec<_> = asks.iter().collect();
+        let mut wait = ReviewWait::default();
+        wait.exclude(asks.iter().map(|a| a.request.clone()).collect());
+        let paths = BTreeSet::new();
+        let mut cache = BTreeMap::new();
+        for _ in 0..2 {
+            let mut scan = Scan::new(&mut cache, &queued);
+            for ask in &asks {
+                scan.paths.insert(ask.request.clone(), &paths);
+            }
+            wait.extend(
+                &queued,
+                &[],
+                &[],
+                &mut scan,
+                async || {
+                    renewed.set(clock.now());
+                    Ok(())
+                },
+                async |_, _, known| {
+                    assert!(known);
+                    assert_eq!(renewed.get(), clock.now());
+                    clock.advance(seconds(1));
+                    probes.set(probes.get() + 1);
+                    Ok(false)
+                },
+            )
+            .await?;
+            assert_eq!(probes.get(), 8 * 7);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unfetched_head_does_not_cache_a_negative_answer() -> Result<()> {
+        let a = formation::tests::member(1, "alpha").0;
+        let b = formation::tests::member(2, "alpha").0;
+        let mut cache = BTreeMap::new();
+        let mut scan = Scan::new(&mut cache, &[&a, &b]);
+        assert!(
+            !scan
+                .depends(&a, &b, true, &async |_, _, _| Ok(false))
+                .await?
+        );
+        assert!(
+            scan.depends(&a, &b, true, &async |_, _, _| Ok(true))
+                .await?
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_singleton_timeout_keeps_queued_and_later_dependants_out() -> Result<()> {
         let member = |pr| formation::tests::member(pr, "alpha").0;
         let (a, b, c, d, free) = (member(1), member(2), member(3), member(4), member(5));
         let mut wait = ReviewWait::default();
         wait.exclude(BTreeSet::from([a.request.clone()]));
-        wait.extend(&[&a, &b, &free], &[], &[], async |x, y| {
+        extend(&mut wait, &[&a, &b, &free], &[], &[], async |x, y| {
             Ok(x == a.head && y == b.head)
         })
         .await?;
@@ -128,9 +325,13 @@ mod tests {
             pending: false,
         };
         let mut wait: ReviewWait = serde_json::from_value(json!(wait))?;
-        wait.extend(&[&d, &c, &b, &a, &free], &[], &[gate], async |x, y| {
-            Ok(x == c.head && y == d.head)
-        })
+        extend(
+            &mut wait,
+            &[&d, &c, &b, &a, &free],
+            &[],
+            &[gate],
+            async |x, y| Ok(x == c.head && y == d.head),
+        )
         .await?;
         assert!(wait.excluded.contains_key(&c.request));
         assert!(wait.excluded.contains_key(&d.request));
@@ -160,7 +361,8 @@ mod tests {
             .map(|pr| formation::tests::member(pr, "alpha").0)
             .collect();
         wait.exclude(missing);
-        wait.extend(
+        extend(
+            &mut wait,
             &asks.iter().collect::<Vec<_>>(),
             &gate.members,
             &[],

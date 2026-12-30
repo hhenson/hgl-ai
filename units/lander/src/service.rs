@@ -162,6 +162,7 @@ struct Lane {
     train: Option<train::Train>,
     batch: Batch,
     merges: BTreeMap<String, train::Merges>,
+    review_ancestry: BTreeMap<(String, String), bool>,
     /// Conflicts that cannot be decided on this look's view of main.
     main_wait: BTreeMap<String, (String, String)>,
     train_recheck_at: Option<Time>,
@@ -208,6 +209,7 @@ impl Lane {
             train: None,
             batch: Batch::Unavailable,
             merges: BTreeMap::new(),
+            review_ancestry: BTreeMap::new(),
             main_wait: BTreeMap::new(),
             train_recheck_at: None,
             refused_push: false,

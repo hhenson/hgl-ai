@@ -616,8 +616,9 @@ impl Gate<'_> {
             );
             st.apply(flow);
         }
-        st.proof(1, crate::tier::require_ready(draft));
-        st.proof(4, require_clear_threads(target, &originals));
+        if st.wait_for_draft(draft, || require_clear_threads(target, &originals)) {
+            return (st, None);
+        }
         if let Some((at, labels)) = &risk {
             st.proof(1, at.closes_only_the_task());
             st.proof(7, require_unheld(&labels.pr.current, &holds));
