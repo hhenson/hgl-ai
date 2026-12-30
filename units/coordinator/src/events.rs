@@ -1180,6 +1180,29 @@ impl AskedBy {
 }
 
 impl Step {
+    /// A bind of the task's worker to another account, for the event at this place.
+    /// The caller adds what it is for.
+    pub fn rebind(at: At, worker: Worker, class: Complexity, pick: Recommendation) -> Self {
+        Self {
+            trigger: at.seq,
+            trigger_in: at.origin,
+            mark: None,
+            completed: None,
+            completed_in: None,
+            incomplete_labels: false,
+            replay: None,
+            delivered_in: None,
+            scope: None,
+            asked: None,
+            resent: None,
+            moved: None,
+            worker,
+            class,
+            choice: Ok(pick),
+            offer_revision: None,
+        }
+    }
+
     /// The place of the event that it is made for.
     pub fn at(&self) -> At {
         At {

@@ -14,6 +14,7 @@ use crate::{
     dispatch::step::{bound_by, noted},
     events::{FAILURE_LOG_OFFSET, Resent, lead_with},
 };
+use anyhow::anyhow;
 use hgl_ai_kit::{Place, hub::NOTES};
 
 /// A review request that its reviewer's turn left without an answer.
@@ -563,20 +564,14 @@ impl Handling<'_> {
         let Some(current) = history.and_then(|h| h.current.clone()) else {
             return Ok(());
         };
-        s.tasks.insert(task.clone(), j.row.work.clone());
         let rules = rules(hub).await?;
-        self.reading
-            .restore(
-                hub,
-                &task,
-                &mut s,
-                Some((&rules, &self.landing, self.tuning.get())),
-            )
-            .await?;
-        let usage = self.reading.usage(hub).await?;
-        let (signed_out, waiting) = allowance::state(hub).await?;
-        s.waiting_offers = waiting;
-        let now = hub.clock().now();
+        let accounts = self.accounts(hub, rules, &j.row, &mut s).await?;
+        let Accounts {
+            rules,
+            usage,
+            signed_out,
+            now,
+        } = &accounts;
         let own = current.account.clone().zip(current.model.clone());
         // A reading for a login that moved cannot revive the old binding.
         let own = own.filter(|(login, _)| {
@@ -592,7 +587,7 @@ impl Handling<'_> {
         if direct
             || own
                 .as_ref()
-                .is_some_and(|o| rules.usable(o, &usage, &signed_out, now))
+                .is_some_and(|o| rules.usable(o, usage, signed_out, *now))
         {
             if !j.fresh() {
                 return self.fail_over_anew(hub, j, rev, trigger).await;
@@ -606,45 +601,23 @@ impl Handling<'_> {
         let Some(class) = j.row.work.class else {
             return Ok(());
         };
-        let pool = Pool {
-            rules: &rules,
-            snapshot: &s,
-            usage: &usage,
-            signed_out: &signed_out,
-            now,
-        };
+        let pool = accounts.pool(&s);
         let first = spent.tried == 0;
         spent.tried = trigger;
         spent.tried_in = from.origin;
         // Also for a pick: the bridge can refuse its bind.
-        let mut stopped = rules.spent(&usage, &signed_out, now);
+        let mut stopped = rules.spent(usage, signed_out, *now);
         stopped.extend(own);
         spent.short = listed(trigger, stopped, BTreeMap::new());
         match pool.recommend(&worker, class, Request::Failover, None) {
             Ok(_) if !j.fresh() => self.fail_over_anew(hub, j, rev, trigger).await,
             Ok(pick) => {
-                j.reserve(&worker, &pick.binding)?;
-                j.row.pending = Some(Step {
-                    trigger,
-                    trigger_in: from.origin,
-                    mark: None,
-                    completed: None,
-                    completed_in: None,
-                    incomplete_labels: false,
-                    replay: None,
-                    delivered_in: None,
-                    scope: None,
-                    asked: None,
+                let step = Step {
                     resent: Some(Box::new(spent.request.clone())),
-                    moved: None,
-                    worker,
-                    class,
-                    choice: Ok(pick),
-                    offer_revision: None,
-                });
+                    ..Step::rebind(from, worker, class, pick)
+                };
                 j.row.spent = Some(spent);
-                *rev = j.save(hub, Some(*rev)).await?;
-                self.bind_next(hub, j, rev, trigger, false).await
+                self.bind_elsewhere(hub, j, rev, step).await
             }
             Err(why) => {
                 // The row keeps one refusal, so an older one goes first.
@@ -672,6 +645,23 @@ impl Handling<'_> {
         self.reading.end();
         self.see_held(hub, j, rev, trigger).await?;
         Box::pin(self.fail_over(hub, j, rev, trigger)).await
+    }
+
+    /// Bind the worker as this step has it. The caller has put what the row keeps of
+    /// it in place.
+    pub(super) async fn bind_elsewhere(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+        step: Step,
+    ) -> Result<()> {
+        let trigger = step.trigger;
+        let pick = step.choice.as_ref().map_err(|why| anyhow!("{why}"))?;
+        j.reserve(&step.worker, &pick.binding)?;
+        j.row.pending = Some(step);
+        *rev = j.save(hub, Some(*rev)).await?;
+        self.bind_next(hub, j, rev, trigger, false).await
     }
 
     /// The bind, its decision, then the note. A refusal leaves the request for

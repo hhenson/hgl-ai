@@ -195,6 +195,37 @@ async fn the_operators_assign_names_the_main_that_the_head_conflicts_with() {
     }
 }
 
+/// The note that waits goes with the worker, and no send-back goes out beside it.
+#[tokio::test]
+async fn a_conflict_that_an_assign_does_not_send_is_in_its_decision() {
+    use crate::step::{assign, request, set_aside, take};
+    let (mut p, unit, ctx, m) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    play(&ctx, &receipt(&asks(&p)[0], 10, NEON, "clean")).await;
+    play(&ctx, &refused(11, "CONFLICT", "blocked")).await;
+    let (_, back) = sent_back(&p, ["note", "decision"]);
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["mix"].as_array_mut().unwrap().push(json!({"role":"impl",
+            "class":"complex","models":[{"model":OPUS,"accounts":["claude-b"]}]}));
+    })
+    .await;
+    let mut value = assign();
+    value["account"] = json!("claude-b");
+    let mut ask = request("ov-1", 12, value);
+    ask.body["item"]["repo"] = json!("demo");
+    set_aside(take(&ctx, &ask).await);
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    assert!(all(&p, "note.assign").is_empty());
+    let decision = decisions(&p, "assign").pop().unwrap();
+    let why = decision.body["reason"].as_str().unwrap();
+    assert!(why.contains(&back.env.id), "{why}");
+    let conflict = format!("the merge conflict of {HEAD} with {MAIN}");
+    assert!(why.contains(&conflict), "{why}");
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn a_wait_a_hold_a_moved_main_or_another_visit_is_no_send_back() {
     let (p, unit, ctx, m) = setup_route(19, true, false).await;

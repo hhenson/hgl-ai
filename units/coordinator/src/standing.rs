@@ -74,9 +74,10 @@ impl Against {
         Self { window, ..self }
     }
 
-    /// When it ends by itself, if that is stated.
-    pub(crate) fn ends(&self) -> Option<Time> {
-        self.until
+    /// When the window that is spent, or at the rules' stop, resets, if that is stated.
+    pub(crate) fn resets(&self) -> Option<Time> {
+        let window = matches!(self.refusal.cause, Some(Cause::Spent | Cause::Stop));
+        self.until.filter(|_| window)
     }
 
     pub(crate) fn is_spent(&self) -> bool {

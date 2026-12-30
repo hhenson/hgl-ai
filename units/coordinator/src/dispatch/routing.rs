@@ -41,7 +41,6 @@ mod unserved;
 pub(super) use commit::RefusedCommit;
 pub(super) use failed::Failures;
 pub(super) use landed::{Landed, Said};
-pub(super) use moved::note_taken;
 pub(super) use one_more::{GONE, OneMore};
 pub(super) use quota::Spent;
 pub(super) use report::Report;

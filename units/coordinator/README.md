@@ -315,10 +315,12 @@ minutes (`state_beats` of the bridge). At each of these the coordinator binds th
 worker anew, by the rule `account-wait`, if
 
 - a note waits: the coordinator's last one, or a result, an answer or a report that
-  a bridge took. `doc.coordinator.notes.<seat>` keeps the latter from
-  `evt.bridge.note`, and the end in `doc.bridge.note.*` decides;
+  a bridge took or that was moved to the worker. The latter are found in the task's
+  timeline, and the seat and the end in `doc.bridge.note.*` decide;
 - the stated end of the wait is more than `account_wait_seconds` away. Of several
-  windows the last end counts. A wait with no stated end is left alone;
+  windows that hold the task the last end counts. A reservation does not count, nor a
+  stop that a waiver sets aside for the task: the bridge starts a turn past both. A
+  wait with no stated end is left alone;
 - the mix offers an account with room, picked as after a turn that ran out. A push
   that is owed keeps the worker on its host.
 
@@ -1967,8 +1969,8 @@ An `assign` is refused, with what stands in the way, while a turn of the worker
 runs, while its last note is not over (`doc.bridge.note.*` has no end) and no
 `--account` is given, and once the task is over. With `--account` such a note needs
 no `drop` before (#7128): it keeps its findings or results, and the decision names
-it. The operator's reason is then in the decision alone, and so is a merge conflict
-that the step would have sent back. A bind that the bridge refuses refuses the step
+it. The operator's reason is then in the decision alone, and so are the head and the
+base of a merge conflict that the step would have sent back. A bind that the bridge refuses refuses the step
 too, and the task waits on as before. The row keeps the refused request and reason
 so that recovering its wake gives the same answer without another bind.
 

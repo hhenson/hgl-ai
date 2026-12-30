@@ -7,73 +7,29 @@
 //! No note goes out for it. A note is its worker's and not its account's, so the
 //! bridge of the new binding gives all that waits, with its findings and results.
 //!
-//! `doc.coordinator.notes.<seat>` holds the notes that a bridge took for an
-//! implementor and that have no end, so that a result of the builder or the tester
-//! counts as well as this unit's own notes.
+//! Which notes wait is read from the task's timeline, which state keeps, so a result
+//! of the builder or the tester counts as well as this unit's own notes, also one from
+//! before this unit started. The bridge's document of each note then decides.
 use super::*;
-use crate::{allowance::Offered, dispatch::step::note_open, events::Moved};
+use crate::{allowance::Offered, events::Moved};
 use hgl_ai_kit::clock::utc_stamp;
 
-const NOTES: &str = "doc.coordinator.notes.";
-
-/// What a bridge took for a worker and has not ended.
-#[derive(Default, Serialize, Deserialize)]
-struct Taken {
-    notes: BTreeSet<String>,
-}
-
-fn key(w: &Worker) -> Result<String> {
-    let seat = w.seat().key().map_err(anyhow::Error::msg)?;
-    Ok(format!("{NOTES}{seat}"))
-}
-
-/// Keep that a bridge took this note for an implementor, or that it ended. The end
-/// of a task is no work, and no account holds it up.
-pub(in crate::dispatch) async fn note_taken(hub: &dyn Hub, m: &Message) -> Result<()> {
-    let b = &m.body;
-    let Ok(worker) = Worker::deserialize(&b["seat"]) else {
-        return Ok(());
-    };
-    let taken = b["state"] == "taken";
-    let ends = matches!(b["kind"].as_str(), Some("note.landed" | "note.closed"));
-    if worker.role != "impl" || (taken && ends) {
-        return Ok(());
-    }
-    let id = b["note"].as_str().context("missing note")?;
-    let key = key(&worker)?;
-    let old = hub.doc_get(&key).await?;
-    let mut now: Taken = match &old {
-        Some(doc) => serde_json::from_value(doc.value.clone())?,
-        None => Taken::default(),
-    };
-    let changed = if taken {
-        now.notes.insert(id.to_owned())
-    } else {
-        now.notes.remove(id)
-    };
-    if !changed {
-        return Ok(());
-    }
-    match old {
-        Some(doc) if now.notes.is_empty() => hub.doc_delete(&key, doc.revision).await?,
-        Some(doc) => {
-            hub.doc_update(&key, json!(now), doc.revision).await?;
-        }
-        None => {
-            hub.doc_create(&key, json!(now)).await?;
-        }
-    }
-    Ok(())
-}
-
-/// A note that a bridge took for this worker and that is still not over. The
-/// bridge's record of each decides, as an event can come again.
+/// A note for this worker that a bridge took and that is still not over, or that was
+/// moved here. The end of a task is no work, and no account holds it up.
 async fn still_taken(hub: &dyn Hub, worker: &Worker) -> Result<Option<String>> {
-    let Some(doc) = hub.doc_get(&key(worker)?).await? else {
-        return Ok(None);
-    };
-    for id in serde_json::from_value::<Taken>(doc.value)?.notes {
-        if note_open(hub, &id).await? {
+    let is_worker = |seat: &Value| Worker::deserialize(seat).is_ok_and(|w| w == *worker);
+    for (id, note) in crate::timeline::open_notes(hub, &worker.task).await? {
+        if matches!(note["kind"].as_str(), Some("note.landed" | "note.closed")) {
+            continue;
+        }
+        let doc = hub.doc_get(&format!("doc.bridge.note.{id}")).await?;
+        let here = match &doc {
+            Some(doc) if doc.value["end"].is_object() => false,
+            // A move writes the seat here. The timeline names the first one alone.
+            Some(doc) => is_worker(&doc.value["seat"]),
+            None => is_worker(&note["seat"]),
+        };
+        if here && hub.fetch(&id).await?.is_some() {
             return Ok(Some(id));
         }
     }
@@ -179,20 +135,9 @@ impl Handling<'_> {
         let Some(class) = j.row.work.class else {
             return Ok(());
         };
-        s.tasks.insert(task.clone(), j.row.work.clone());
         let rules = rules(hub).await?;
-        let review = Some((&rules, &self.landing, self.tuning.get()));
-        self.reading.restore(hub, task, &mut s, review).await?;
-        let usage = self.reading.usage(hub).await?;
-        let (signed_out, waiting) = allowance::state(hub).await?;
-        s.waiting_offers = waiting;
-        let pool = Pool {
-            rules: &rules,
-            snapshot: &s,
-            usage: &usage,
-            signed_out: &signed_out,
-            now: hub.clock().now(),
-        };
+        let accounts = self.accounts(hub, rules, &j.row, &mut s).await?;
+        let pool = accounts.pool(&s);
         // With no room elsewhere the note waits where it is.
         let Ok(mut pick) = pool.recommend(worker, class, Request::Failover, None) else {
             return Ok(());
@@ -211,30 +156,16 @@ impl Handling<'_> {
             utc_stamp(until)
         );
         let from = self.place_of(hub, trigger).await?;
-        j.reserve(worker, &pick.binding)?;
-        j.row.pending = Some(Step {
-            trigger,
-            trigger_in: from.origin,
+        let mut rev = rev;
+        let step = Step {
             mark: Step::new_mark(from, false),
-            completed: None,
-            completed_in: None,
-            incomplete_labels: false,
-            replay: None,
-            delivered_in: None,
-            scope: None,
-            asked: None,
-            resent: None,
             moved: Some(Box::new(Moved {
                 note,
                 supersedes: crate::dispatch::step::bound_by(&doc).map(str::to_owned),
             })),
-            worker: worker.clone(),
-            class,
-            choice: Ok(pick),
-            offer_revision: None,
-        });
-        let mut rev = j.save(hub, Some(rev)).await?;
-        self.bind_next(hub, &mut j, &mut rev, trigger, false).await
+            ..Step::rebind(from, worker.clone(), class, pick)
+        };
+        self.bind_elsewhere(hub, &mut j, &mut rev, step).await
     }
 
     /// The implementor's note that waits longer for its account than the setting
@@ -244,22 +175,11 @@ impl Handling<'_> {
         if !row.can_move() || unread_worker(hub, worker).await?.is_some() {
             return Ok(None);
         }
-        // The note is read before the turn: one that starts in between is then seen
-        // by either.
         let Some(doc) = closing::worker_doc(hub, worker).await? else {
             return Ok(None);
         };
-        let Some(note) = row.waiting_work(hub, &doc).await? else {
-            return Ok(None);
-        };
-        let Some(doc) = closing::worker_doc(hub, worker).await? else {
-            return Ok(None);
-        };
-        if doc["cleared"] == true || doc.get("ended").is_some() || doc["turn"]["id"].is_string() {
-            return Ok(None);
-        }
         let mut seats = Snapshot::default();
-        seats.seat(doc)?;
+        seats.seat(doc.clone())?;
         seats.set_aside(&row.task, &row.work.prior, row.reopened());
         let history = seats.workers.get(worker).filter(|h| !h.cleared);
         let Some(binding) = history.and_then(|h| h.current.clone()) else {
@@ -276,8 +196,22 @@ impl Handling<'_> {
             model,
         };
         let limit = chrono::Duration::seconds(self.tuning.get().account_wait_seconds as i64);
-        let until = rules.spent_until(&offered, &binding.host, &usage, now);
-        Ok(until.filter(|at| *at > now + limit).map(|until| Wait {
+        let until = rules.spent_until(&row.task, &offered, &binding.host, &usage, now);
+        let Some(until) = until.filter(|at| *at > now + limit) else {
+            return Ok(None);
+        };
+        // The note is read before the turn: one that starts in between is then seen
+        // by either.
+        let Some(note) = row.waiting_work(hub, &doc).await? else {
+            return Ok(None);
+        };
+        let Some(doc) = closing::worker_doc(hub, worker).await? else {
+            return Ok(None);
+        };
+        if doc["cleared"] == true || doc.get("ended").is_some() || doc["turn"]["id"].is_string() {
+            return Ok(None);
+        }
+        Ok(Some(Wait {
             note,
             binding,
             account,

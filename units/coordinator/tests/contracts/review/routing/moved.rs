@@ -5,10 +5,12 @@ use super::*;
 use crate::review::routing::landing::{asked, give};
 use crate::step::{full_for, limited};
 
-const NOTES: &str = "doc.coordinator.notes.worker.impl.demo.12";
+const TIMELINE: &str = "doc.state.timeline.demo.12";
+const DESK: &str = "controller";
 
-/// A failed test run comes to the implementor, and its bridge takes the note.
-async fn result(p: &Player, ctx: &Ctx) -> String {
+/// A failed test run is sent to the implementor. State's timeline has that its bridge
+/// took the note, and the coordinator itself is told nothing, as before a start.
+async fn result(p: &Player) -> String {
     let fail = event("roles/note.test.v1.examples/ok/fail", 0);
     let seat: Seat = serde_json::from_value(worker().unwrap()).unwrap();
     let note = Draft::new("note.test", fail.body)
@@ -16,22 +18,38 @@ async fn result(p: &Player, ctx: &Ctx) -> String {
         .about(fail.env.about.unwrap());
     let tester = p.connect("tester.tester-a");
     tester.send_note_to(&seat, note).await.unwrap();
-    give(ctx, &told_of(p, "taken", |_| ())).await;
+    row(p, json!({"state":"taken","seat":worker().unwrap()})).await;
     "test-result".into()
 }
 
-/// What the bridge says of that note.
-fn told_of(p: &Player, state: &str, edit: impl FnOnce(&mut Value)) -> Message {
-    let mut m = event("bridge/evt.bridge.note.v1.examples/ok/taken", 0);
-    m.env.id = format!("result-{state}");
-    m.body["note"] = json!("test-result");
-    m.body["kind"] = json!("note.test");
-    m.body["sender"] = json!("tester.tester-a");
-    m.body["seat"] = worker().unwrap();
-    m.body["state"] = json!(state);
-    edit(&mut m.body);
-    inject(p, &mut m);
-    m
+/// The next row of the timeline says this of that note.
+async fn row(p: &Player, says: Value) {
+    caught_up(p, 0).await;
+    revise(p, "state", TIMELINE, |doc| {
+        let rows = doc["rows"].as_array_mut().unwrap();
+        let place = rows.len() + 1;
+        let mut note = json!({"id":"test-result","kind":"note.test","sender":"tester.tester-a"});
+        note.as_object_mut()
+            .unwrap()
+            .extend(says.as_object().unwrap().clone());
+        rows.push(
+            json!({"place":place,"id":format!("said-{place}"),"kind":"evt.bridge.note",
+            "sender":"bridge.host-a","at":"20261218T000000Z","state":"CODING","note":note}),
+        );
+    })
+    .await;
+}
+
+/// The bridge's document of the note names this seat.
+async fn seat_is(p: &Player, seat: Value) {
+    let doc = json!({"note":"test-result","seq":1,"seat":seat});
+    let key = "doc.bridge.note.test-result";
+    let bridge = p.connect("bridge.host-a");
+    if bridge.doc_get(key).await.unwrap().is_some() {
+        revise(p, "bridge.host-a", key, |d| *d = doc).await;
+    } else {
+        bridge.doc_create(key, doc).await.unwrap();
+    }
 }
 
 async fn says(p: &Player, ctx: &Ctx, id: &str) {
@@ -48,7 +66,7 @@ async fn a_result_goes_with_the_implementor_and_no_note_goes_out() {
     full_for(&p, &ctx, "claude-a", 480).await;
     says(&p, &ctx, "limited-1").await;
     assert!(binds(&p).is_empty(), "nothing waits");
-    let id = result(&p, &ctx).await;
+    let id = result(&p).await;
     says(&p, &ctx, "limited-2").await;
     let bound = binds(&p);
     assert_eq!(bound.len(), 1);
@@ -69,16 +87,61 @@ async fn a_result_that_a_turn_took_holds_no_account() {
     let (p, unit, ctx) = writing(&["claude-a", "claude-b"]).await;
     let answering = p.answer_requests(&unit).await;
     full_for(&p, &ctx, "claude-a", 480).await;
-    result(&p, &ctx).await;
-    assert!(ctx.hub.doc_get(NOTES).await.unwrap().is_some());
-    let ended = told_of(&p, "ended", |b| {
-        b["end"] = json!("turn");
-        b["turn"] = json!("20261218T170000Z-host-a-impl-demo-12-1-1");
-    });
-    for _ in 0..2 {
-        give(&ctx, &ended).await;
-        assert!(ctx.hub.doc_get(NOTES).await.unwrap().is_none());
-    }
+    result(&p).await;
+    row(
+        &p,
+        json!({"state":"ended","end":"turn","seat":worker().unwrap()}),
+    )
+    .await;
+    says(&p, &ctx, "limited-1").await;
+    assert!(binds(&p).is_empty());
+    assert!(answering.findings().is_empty());
+}
+
+/// A note that was moved waits at the seat that its document names. A bridge tells of
+/// each seat once, so one that comes back has no second row.
+#[tokio::test]
+async fn a_result_that_was_moved_counts_where_it_is_now() {
+    let (p, unit, ctx) = writing(&["claude-a", "claude-b"]).await;
+    let answering = p.answer_requests(&unit).await;
+    full_for(&p, &ctx, "claude-a", 480).await;
+    result(&p).await;
+    let desk = json!({"kind":"control","name":DESK});
+    seat_is(&p, desk.clone()).await;
+    // State has yet to fold the move, and then it has.
+    says(&p, &ctx, "limited-1").await;
+    assert!(binds(&p).is_empty());
+    row(
+        &p,
+        json!({"state":"ended","end":"move","seat":worker().unwrap()}),
+    )
+    .await;
+    says(&p, &ctx, "limited-2").await;
+    assert!(binds(&p).is_empty());
+
+    row(&p, json!({"state":"ended","end":"move","seat":desk})).await;
+    seat_is(&p, worker().unwrap()).await;
+    says(&p, &ctx, "limited-3").await;
+    let bound = binds(&p);
+    assert_eq!(bound.len(), 1);
+    assert_eq!(bound[0].body["account"], "claude-b");
+    assert!(answering.findings().is_empty());
+}
+
+/// The bridge goes by no reservation, so the worker goes on in five minutes.
+#[tokio::test]
+async fn a_long_reservation_moves_no_worker_whose_window_ends_soon() {
+    let (p, unit, ctx) = writing(&["claude-a", "claude-b"]).await;
+    let answering = p.answer_requests(&unit).await;
+    full_for(&p, &ctx, "claude-a", 5).await;
+    let (_, reading) = super::quota::reading(&ctx, "claude-a").await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["usage_dispatch"] = json!({"guards":{},"reservations":[{"id":"r-1","seat":DESK,
+            "runtime":reading["runtime"],"account":reading["account"],
+            "since":"20261217T000000Z","until":"20261219T000000Z"}]});
+    })
+    .await;
+    result(&p).await;
     says(&p, &ctx, "limited-1").await;
     assert!(binds(&p).is_empty());
     assert!(answering.findings().is_empty());
@@ -91,7 +154,7 @@ async fn a_change_that_waits_for_review_or_landing_keeps_its_author_where_it_is(
         offered(&p, &["claude-a", "claude-b"]).await;
         let answering = p.answer_requests(&unit).await;
         full_for(&p, &ctx, "claude-a", 480).await;
-        result(&p, &ctx).await;
+        result(&p).await;
         // The one bind is the reviewer's.
         says(&p, &ctx, "limited-1").await;
         assert_eq!(binds(&p).len(), 1, "{verdict}");

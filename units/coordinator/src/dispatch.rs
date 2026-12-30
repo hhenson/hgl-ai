@@ -1168,6 +1168,26 @@ pub(crate) async fn holding(
     Ok(found)
 }
 
+/// What says which account can take a worker, as one step reads it.
+struct Accounts {
+    rules: Rules,
+    usage: Vec<crate::UsageRecord>,
+    signed_out: BTreeSet<allowance::Login>,
+    now: Time,
+}
+
+impl Accounts {
+    fn pool<'a>(&'a self, snapshot: &'a Snapshot) -> Pool<'a> {
+        Pool {
+            rules: &self.rules,
+            snapshot,
+            usage: &self.usage,
+            signed_out: &self.signed_out,
+            now: self.now,
+        }
+    }
+}
+
 /// A bridge gave no answer to a bind, or to its void. The outcome is not known,
 /// so the task keeps its place, and no other task waits for it (#4239).
 #[derive(Debug)]
@@ -2060,6 +2080,29 @@ impl Handling<'_> {
         Ok(())
     }
 
+    /// The accounts as a worker that is bound already is picked for by them, with
+    /// the task's own work and its ends in the snapshot.
+    async fn accounts(
+        &self,
+        hub: &dyn Hub,
+        rules: Rules,
+        row: &Row,
+        s: &mut Snapshot,
+    ) -> Result<Accounts> {
+        s.tasks.insert(row.task.clone(), row.work.clone());
+        let review = Some((&rules, &self.landing, self.tuning.get()));
+        self.reading.restore(hub, &row.task, s, review).await?;
+        let usage = self.reading.usage(hub).await?;
+        let (signed_out, waiting) = allowance::state(hub).await?;
+        s.waiting_offers = waiting;
+        Ok(Accounts {
+            rules,
+            usage,
+            signed_out,
+            now: hub.clock().now(),
+        })
+    }
+
     async fn recommend(
         &self,
         hub: &dyn Hub,
@@ -2844,9 +2887,6 @@ impl Handling<'_> {
         {
             Box::pin(self.offer_room(hub, m.place.seq, true, Some(m))).await?;
             return Ok(Handled::Done);
-        }
-        if m.env.kind == "evt.bridge.note" {
-            routing::note_taken(hub, m).await?;
         }
         if let Fact::Limited(worker) = &fact {
             Box::pin(self.move_worker(hub, worker, m.place.seq)).await?;

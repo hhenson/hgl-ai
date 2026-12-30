@@ -724,6 +724,7 @@ impl Handling<'_> {
         }
         let history = history.filter(|h| !h.cleared);
         let bound = history.is_some_and(|h| h.current.is_some());
+        let mut unsent = None;
         if bound {
             let found = if ask.account.is_some() {
                 // What waits for the worker goes with it, and is the turn that the
@@ -736,8 +737,8 @@ impl Handling<'_> {
                 at_rest(hub, &j.row, &worker, ask.over).await?
             };
             if asked.keeps.is_some() {
-                // These are for a note of the step's own.
-                (asked.conflict, asked.failed) = (None, None);
+                // These are for a note of the step's own. The decision has the first.
+                (unsent, asked.failed) = (asked.conflict.take(), None);
             }
             let doc = match found {
                 Ok(doc) => doc,
@@ -780,20 +781,8 @@ impl Handling<'_> {
                     set_aside.push("start_labels has none of its labels alone".into());
                 }
             }
-            s.tasks.insert(task.clone(), j.row.work.clone());
-            self.reading
-                .restore(hub, task, &mut s, Some((&rules, &self.landing, tuning)))
-                .await?;
-            let usage = self.reading.usage(hub).await?;
-            let (signed_out, waiting) = allowance::state(hub).await?;
-            s.waiting_offers = waiting;
-            let pool = Pool {
-                rules: &rules,
-                snapshot: &s,
-                usage: &usage,
-                signed_out: &signed_out,
-                now: hub.clock().now(),
-            };
+            let accounts = self.accounts(hub, rules, &j.row, &mut s).await?;
+            let pool = accounts.pool(&s);
             let named = Named {
                 account: ask.account.as_deref(),
                 model: ask.model.as_deref(),
@@ -812,6 +801,12 @@ impl Handling<'_> {
             }
             if let Some(note) = &asked.keeps {
                 pick.reason += &format!("; {note} waits, and goes with the worker");
+            }
+            if let Some(c) = &unsent {
+                pick.reason += &format!(
+                    "; not sent back: the merge conflict of {} with {}",
+                    c.head, c.base
+                );
             }
             pick.reason += &format!("; the operator: {}", asked.reason);
             j.reserve(&worker, &pick.binding)?;

@@ -8,6 +8,8 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::Hub;
 use serde::Deserialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
 struct Part {
@@ -71,6 +73,30 @@ struct Event {
     place: u64,
     id: String,
     kind: String,
+    /// What a bridge said of a note.
+    #[serde(default)]
+    note: Option<Value>,
+}
+
+/// The notes of the task that a bridge took and that no turn or drop ended, each as
+/// its last row tells of it. One that was moved is among them, with the seat that it
+/// left.
+pub(crate) async fn open_notes(hub: &dyn Hub, task: &Task) -> Result<BTreeMap<String, Value>> {
+    let parts = read_parts(hub, task).await?.unwrap_or_default();
+    let mut rows: Vec<_> = parts.into_iter().flat_map(|p| p.rows).collect();
+    rows.sort_by_key(|row| row.place);
+    let mut open = BTreeMap::new();
+    for note in rows.into_iter().filter_map(|row| row.note) {
+        let Some(id) = note["id"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        if matches!(note["end"].as_str(), Some("turn" | "drop")) {
+            open.remove(&id);
+        } else {
+            open.insert(id, note);
+        }
+    }
+    Ok(open)
 }
 
 /// The task's retained events of one kind in EVT order, and the place
