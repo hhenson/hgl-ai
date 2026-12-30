@@ -342,7 +342,7 @@ pub(in crate::receiver::train) fn kept(repository: bool) -> Plans {
         let mut root = Root::repository(KEPT_TESTS, false).unwrap();
         root.observe(&BTreeSet::new()).unwrap();
         return root
-            .full_repository("demo-whole", KEPT_BUILD, false)
+            .full_repository("demo-whole", KEPT_BUILD, KEPT_BUILD, false)
             .unwrap();
     }
     let plan = Unit {

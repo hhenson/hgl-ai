@@ -25,7 +25,8 @@ impl Source for Example {
 macro_rules! fixture {
     ($name:literal) => {
         serde_json::from_str::<Value>(include_str!(concat!(
-            "../../../../../../contracts/",
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../contracts/",
             $name,
             ".json"
         )))

@@ -382,12 +382,10 @@ impl<S: Source> Proof<'_, S> {
                     "wrong train base"
                 );
                 if kept::compile(b) {
-                    plans.as_ref().context("missing repository plan")?.check(
-                        &pass,
-                        Build,
-                        b,
-                        self.target.base,
-                    )?;
+                    plans
+                        .as_ref()
+                        .context("missing repository plan")?
+                        .check_kept_build(&pass, b, maker, self.target.base)?;
                     // A pack producer with no run has no test plan. The
                     // cited admission already covers the release cut.
                     if b.get("gate").is_none() {

@@ -159,6 +159,22 @@ pub(super) enum ReleaseGate<'a> {
     Cut(Vec<&'a str>),
 }
 
+fn validate_repository(repo: &str, build: &Recipe, tests: &Recipe, candidate: &str) -> Result<()> {
+    let candidate = Recipe::parse(candidate, BUILD)?;
+    ensure!(
+        candidate.repo == repo && candidate.unit.as_deref() == Some(REPOSITORY),
+        "wrong candidate recipe owner"
+    );
+    let names: BTreeSet<_> = tests.step.iter().map(|s| &s.name).collect();
+    ensure!(
+        [build, &candidate]
+            .iter()
+            .all(|r| r.step.iter().all(|s| !names.contains(&s.name))),
+        "repository build and test steps share a name"
+    );
+    Ok(())
+}
+
 impl Root {
     pub(super) fn read(src: &impl Source, train: &Train, gate: &[Pass]) -> Result<Self> {
         if gate.iter().any(|p| p.unit == REPOSITORY) {
@@ -178,9 +194,16 @@ impl Root {
 
     // Repository-only landings normally rely on the persisted plan. A
     // kept gate needs the same independent reconstruction as a unit train.
-    pub(super) fn full_repository(&self, repo: &str, text: &str, judged: bool) -> Result<Plans> {
+    pub(super) fn full_repository(
+        &self,
+        repo: &str,
+        text: &str,
+        candidate: &str,
+        judged: bool,
+    ) -> Result<Plans> {
         let (tests, test_rev) = self.tests.as_ref().context("missing repository tests")?;
         let build = Recipe::parse(text, BUILD)?;
+        validate_repository(repo, &build, tests, candidate)?;
         ensure!(
             [&build, tests]
                 .iter()
@@ -291,18 +314,7 @@ impl Plans {
             };
             let build = Recipe::parse(&build, BUILD)?;
             if whole {
-                let candidate = Recipe::parse(&src.file(&train.tip, "recipe.toml")?, BUILD)?;
-                ensure!(
-                    candidate.repo == repo && candidate.unit.as_deref() == Some(unit),
-                    "wrong candidate recipe owner"
-                );
-                let names: BTreeSet<_> = tests.step.iter().map(|s| &s.name).collect();
-                ensure!(
-                    [&build, &candidate]
-                        .iter()
-                        .all(|r| r.step.iter().all(|s| !names.contains(&s.name))),
-                    "repository build and test steps share a name"
-                );
+                validate_repository(repo, &build, &tests, &src.file(&train.tip, "recipe.toml")?)?;
             }
             for (recipe, optional_unit) in [(&build, false), (&tests, !whole && !reviewed)] {
                 ensure!(
@@ -340,6 +352,19 @@ impl Plans {
         Ok(Self(plans))
     }
 
+    pub(super) fn check_kept_build(
+        &self,
+        pass: &Pass,
+        build: &Value,
+        maker: &Value,
+        base: &str,
+    ) -> Result<()> {
+        self.0
+            .get(&pass.unit)
+            .context("missing unit plan")?
+            .check_with_pack(pass, Kind::Build, build, base, Some(maker))
+    }
+
     pub(super) fn check(&self, pass: &Pass, kind: Kind, doc: &Value, base: &str) -> Result<()> {
         self.0
             .get(&pass.unit)
@@ -359,6 +384,18 @@ type Rows<'a> = BTreeMap<&'a str, Expected>;
 
 impl Unit {
     fn check(&self, pass: &Pass, kind: Kind, doc: &Value, base: &str) -> Result<()> {
+        let maker = doc.get("reused").is_none().then_some(doc);
+        self.check_with_pack(pass, kind, doc, base, maker)
+    }
+
+    fn check_with_pack(
+        &self,
+        pass: &Pass,
+        kind: Kind,
+        doc: &Value,
+        base: &str,
+        maker: Option<&Value>,
+    ) -> Result<()> {
         let (os, arch) = pass
             .platform
             .split_once('-')
@@ -487,8 +524,8 @@ impl Unit {
         if kept {
             quick_steps(&builds, &doc["compile_only"])?;
         }
-        if doc.get("reused").is_none() {
-            let pack = doc["steps"]
+        if let Some(maker) = maker {
+            let pack = maker["steps"]
                 .as_array()
                 .and_then(|steps| steps.iter().find(|s| s["name"] == "pack"))
                 .context("missing packing result")?;

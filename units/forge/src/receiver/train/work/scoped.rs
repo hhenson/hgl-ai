@@ -118,9 +118,11 @@ pub(in crate::receiver::train) fn verify(
             .repository_cited(gate, Some(ids), || {
                 use crate::receiver::train::scope::{Objects, Source as _};
                 let recipe = Objects(cfg).file(proof.target.base, "recipe.toml")?;
+                let candidate = Objects(cfg).file(proof.target.tree, "recipe.toml")?;
                 gate.root.full_repository(
                     &tasks.repo,
                     &recipe,
+                    &candidate,
                     cfg.judge_repository.as_deref() == Some(tasks.repo.as_str()),
                 )
             })

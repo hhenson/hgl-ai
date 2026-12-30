@@ -4,32 +4,21 @@ use crate::receiver::train::{
     scope::RepositoryGate,
 };
 
-macro_rules! kept_fixture {
-    ($name:literal) => {
-        serde_json::from_str::<Value>(include_str!(concat!(
-            "../../../../../../../contracts/",
-            $name,
-            ".json"
-        )))
-        .unwrap()
-    };
-}
-
 fn example(repository: bool) -> Example {
     let mut e = Example::gate();
     let (mut build, mut run, built, verdict) = if repository {
         (
-            kept_fixture!("builder/doc.builder.build.v4.examples/ok/kept-repository"),
-            kept_fixture!("tester/doc.tester.run.v2.examples/ok/kept-repository"),
-            kept_fixture!("builder/evt.builder.built.v3.examples/ok/kept-repository"),
-            kept_fixture!("tester/evt.tester.verdict.v1.examples/ok/kept-repository"),
+            fixture!("builder/doc.builder.build.v4.examples/ok/kept-repository"),
+            fixture!("tester/doc.tester.run.v2.examples/ok/kept-repository"),
+            fixture!("builder/evt.builder.built.v3.examples/ok/kept-repository"),
+            fixture!("tester/evt.tester.verdict.v1.examples/ok/kept-repository"),
         )
     } else {
         (
-            kept_fixture!("builder/doc.builder.build.v4.examples/ok/gate-accepted"),
-            kept_fixture!("tester/doc.tester.run.v2.examples/ok/kept-gate"),
-            kept_fixture!("builder/evt.builder.built.v3.examples/ok/compiled-kept"),
-            kept_fixture!("tester/evt.tester.verdict.v1.examples/ok/kept-gate"),
+            fixture!("builder/doc.builder.build.v4.examples/ok/gate-accepted"),
+            fixture!("tester/doc.tester.run.v2.examples/ok/kept-gate"),
+            fixture!("builder/evt.builder.built.v3.examples/ok/compiled-kept"),
+            fixture!("tester/evt.tester.verdict.v1.examples/ok/kept-gate"),
         )
     };
     e.train.tip = build["head"].as_str().unwrap().into();
@@ -137,6 +126,10 @@ async fn repository_keeps_recipe_order_exact_skips_and_all_results() {
 }
 
 async fn cited(e: &Example) -> Result<()> {
+    cited_with_recipes(e, KEPT_BUILD, KEPT_BUILD).await
+}
+
+async fn cited_with_recipes(e: &Example, base: &str, candidate: &str) -> Result<()> {
     let mut root = Root::repository(KEPT_TESTS, false)?;
     root.observe(&Default::default())?;
     let gate = RepositoryGate {
@@ -164,7 +157,8 @@ async fn cited(e: &Example) -> Result<()> {
     });
     proof
         .repository_cited(&gate, Some(places.into()), || {
-            gate.root.full_repository("demo-whole", KEPT_BUILD, false)
+            gate.root
+                .full_repository("demo-whole", base, candidate, false)
         })
         .await
 }
@@ -242,4 +236,89 @@ async fn ordinary_v3_event_keeps_the_v2_request_and_release_handoff() {
         e.verify().await.unwrap_err().to_string(),
         "wrong gate request"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cited_gate_checks_the_merged_build_recipe_against_tests() {
+    let e = example(true);
+    for candidate in [
+        KEPT_BUILD.replace("demo-whole", "other"),
+        KEPT_BUILD.replace("repository", "other"),
+        KEPT_BUILD.replace("lint", "night"),
+    ] {
+        assert!(
+            cited_with_recipes(&e, KEPT_BUILD, &candidate)
+                .await
+                .is_err()
+        );
+    }
+}
+
+fn mixed_pack(ready: bool) -> Example {
+    let mut e = example(true);
+    let build = e.at(11);
+    let mut maker = if ready {
+        let mut doc = ready_whole().at(21).clone();
+        for path in [
+            "/repo",
+            "/notify_parts/repo",
+            "/asked/request/env/about/repo",
+            "/asked/request/env/seat_parts/repo",
+            "/asked/request/body/repo",
+        ] {
+            *doc.pointer_mut(path).unwrap() = build["repo"].clone();
+        }
+        for key in ["tree", "compared", "steps", "recipe_rev"] {
+            doc[key] = build[key].clone();
+        }
+        doc
+    } else {
+        let mut doc = build.clone();
+        for key in ["gate", "compile_only", "proof"] {
+            doc.as_object_mut().unwrap().remove(key);
+        }
+        doc["id"] = json!("20261218-164100-ab0006");
+        doc["asked"]["request"]["env"]["id"] = json!("ordinary-gate");
+        doc["asked"]["request"]["env"]["v"] = json!(2);
+        doc["asked"]["request"]["body"]["id"] = doc["id"].clone();
+        doc["asked"]["request"]["body"]
+            .as_object_mut()
+            .unwrap()
+            .remove("compile_only");
+        doc["test"] = json!({"release":true});
+        doc
+    };
+    maker["test_plan"] = build["gate"]["request"]["body"]["plan"].clone();
+    let reuse = json!({"from":maker["id"],"host":maker["host"],"how":"pass"});
+    build["reused"] = reuse.clone();
+    e.at(101)["body"]["reused"] = reuse;
+    e.save(21, Build, maker);
+    e
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kept_restatement_cannot_supply_the_pack_index_for_its_maker() {
+    for ready in [false, true] {
+        let mut e = mixed_pack(ready);
+        cited(&e).await.unwrap();
+        e.at(21)["steps"][3]
+            .as_object_mut()
+            .unwrap()
+            .remove("index");
+        assert_eq!(
+            cited(&e).await.unwrap_err().to_string(),
+            "wrong scheduled or synthetic pack result"
+        );
+        let synthetic = format!("{KEPT_BUILD}\non=['nightly']");
+        cited_with_recipes(&e, &synthetic, &synthetic)
+            .await
+            .unwrap();
+        e.at(21)["steps"][3]["index"] = json!(3);
+        assert!(
+            cited_with_recipes(&e, &synthetic, &synthetic)
+                .await
+                .is_err()
+        );
+        assert!(cited(&e).await.is_err());
+    }
 }
