@@ -63,6 +63,12 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::faulty::{Fault, Faulty};
 type Bus = Arc<dyn Hub>;
+
+enum OutputCleanup {
+    Prune,
+    Retain,
+    Salvage,
+}
 pub(crate) const PREFIX: &str = "doc.builder.build.";
 /// What a record says of the plan of a whole repository (hgl-ai#3548).
 const PLAN: [&str; 2] = ["compared", "test_plan"];
@@ -3219,9 +3225,19 @@ impl Worker {
         Ok(())
     }
     async fn mark_gone(&self, h: &dyn Hub, id: &str, retained: bool) -> Result<()> {
+        let cleanup = if retained {
+            OutputCleanup::Retain
+        } else {
+            OutputCleanup::Prune
+        };
+        self.clear_outputs(h, id, cleanup).await
+    }
+
+    async fn clear_outputs(&self, h: &dyn Hub, id: &str, cleanup: OutputCleanup) -> Result<()> {
         crate::build::check_build_id(id)?;
         let _access = self.pack_access.write().await;
         let _changes = self.pack_changes.lock().await;
+        let retained = !matches!(cleanup, OutputCleanup::Prune);
         let deferred = !retained && self.protected(h, id).await?;
         let retained = retained || deferred;
         if !retained {
@@ -3233,6 +3249,12 @@ impl Worker {
         // Publishing the final result can still advance the same record.
         loop {
             let mut d = get(h, id).await?;
+            // Automatic cleanup may have deferred pruning until a reservation
+            // ends. An older salvage must not change that decision, even on a
+            // retry after a revision conflict.
+            if matches!(cleanup, OutputCleanup::Salvage) && d.value["gone"] == true {
+                break;
+            }
             d.value["gone"] = true.into();
             if deferred {
                 d.value["prune_pending"] = true.into();

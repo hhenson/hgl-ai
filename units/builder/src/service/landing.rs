@@ -311,7 +311,10 @@ fn salvage_of(row: &Value) -> Value {
     if row["waiting_for_salvage"] != true && !row["left"].is_string() {
         return Value::Null;
     }
-    json!({"evt":row["ended_evt"],"seq":row["ended_seq"],"by":row["ended_by"],
+    // Only a proven end can select builds by EVT. Keep this decision in
+    // the plan because journalling the removal clears left_by.
+    let known = row["left_by"].is_null() && Ending::of(row).is_some();
+    json!({"known":known,"evt":row["ended_evt"],"seq":row["ended_seq"],"by":row["ended_by"],
         "left":row["left"],"left_by":row["left_by"],"waiting":row["waiting_for_salvage"]})
 }
 
@@ -1693,6 +1696,7 @@ impl Worker {
         repo: &str,
         issue: u64,
         target: &Value,
+        request: &str,
     ) -> Result<bool> {
         if target.is_null() {
             return Ok(false);
@@ -1702,18 +1706,23 @@ impl Worker {
             let Some(mut row) = h.doc_get(&name).await? else {
                 return Ok(true);
             };
+            if row.value["salvaged_by"] == request {
+                // This request wrote the journal but may not have updated
+                // even the first build from its snapshot.
+                break target["known"] == true;
+            }
             if salvage_of(&row.value) != *target {
                 // Never attribute an old removal to a different end or its builds.
                 return Ok(true);
             }
             keep_date(&mut row);
-            // A decision that proved no end left no end to clean up by.
-            let known = row.value["left_by"].is_null() && Ending::of(&row.value).is_some();
+            let known = target["known"] == true;
             let fields = row.value.as_object_mut().context("bad landing record")?;
             for key in ["left", "left_by", "waiting_for_salvage"] {
                 fields.remove(key);
             }
             fields.insert("salvaged".into(), true.into());
+            fields.insert("salvaged_by".into(), request.into());
             if !known {
                 fields.insert("done".into(), true.into());
             }

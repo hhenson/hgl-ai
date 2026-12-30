@@ -256,13 +256,19 @@ impl Worker {
             })
             .await?;
         if let Some(issue) = issue {
-            let handled = self.finish_salvage(h, repo, issue, &plan["target"]).await?;
+            let handled = self
+                .finish_salvage(h, repo, issue, &plan["target"], id)
+                .await?;
             if !handled {
                 // A receipt proves removal, not the completion of these writes.
                 // Never add builds that came after the original request.
                 for build in plan["builds"].as_array().into_iter().flatten() {
-                    self.mark_gone(h, build.as_str().context("invalid salvage build")?, true)
-                        .await?;
+                    self.clear_outputs(
+                        h,
+                        build.as_str().context("invalid salvage build")?,
+                        OutputCleanup::Salvage,
+                    )
+                    .await?;
                 }
             }
         }

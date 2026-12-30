@@ -745,10 +745,25 @@ async fn a_plan_without_a_receipt_cannot_remove_a_manual_reopening() {
 /// leaves tree's receipt and the original set of builds to finish.
 #[tokio::test(start_paused = true)]
 async fn an_override_replayed_by_a_successor_keeps_the_reopened_place() {
-    for (lost, listed) in [(false, true), (true, true), (true, false)] {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Stop {
+        Graceful,
+        BeforeMark,
+        Unlisted,
+        UnprovenEnd,
+        PendingPrune,
+    }
+    use Stop::*;
+    for stop in [Graceful, BeforeMark, Unlisted, UnprovenEnd, PendingPrune] {
+        let lost = stop != Graceful;
+        let listed = stop != Unlisted;
         let site = Ended::new().await;
         let (ask, ov) = salvage_request(&site);
         site.build(FIRST, "pass", None, Some("first")).await;
+        if stop == UnprovenEnd {
+            let row = json!({"repo":"demo","issue":12,"left":"unproven","left_by":"decision"});
+            site.h.doc_create(ROW, row).await.unwrap();
+        }
         if !listed {
             // A retired place can still have work for tree to save.
             site.script.tree.lock().unwrap().list = Some(json!([]));
@@ -770,6 +785,20 @@ async fn an_override_replayed_by_a_successor_keeps_the_reopened_place() {
         }
         site.worker.finish_tree_overrides().await;
         assert_eq!(site.saved(FIRST).await["gone"] == true, !before_mark);
+        if stop == UnprovenEnd {
+            let row = site.row().await;
+            assert_eq!(row["done"], true);
+            assert_eq!(row["salvaged_by"], ask.env.id);
+            assert!(row["left_by"].is_null());
+        }
+        if stop == PendingPrune {
+            site.change(FIRST, |row| {
+                row["gone"] = true.into();
+                row["prune_pending"] = true.into();
+            })
+            .await;
+        }
+        let original = get(site.h.as_ref(), FIRST).await.unwrap();
         site.open("second");
         {
             let mut tree = site.script.tree.lock().unwrap();
@@ -791,6 +820,11 @@ async fn an_override_replayed_by_a_successor_keeps_the_reopened_place() {
             assert_eq!(change.after.unwrap()["repeated"] == true, lost);
         }
         assert_eq!(site.saved(FIRST).await["gone"], true);
+        if stop == PendingPrune {
+            let after = get(site.h.as_ref(), FIRST).await.unwrap();
+            assert_eq!(after.revision, original.revision);
+            assert_eq!(after.value["prune_pending"], true);
+        }
         assert!(site.saved(SECOND).await["gone"].is_null());
         let tree = site.script.tree.lock().unwrap();
         let life = if listed { " --life 7" } else { "" };
@@ -867,7 +901,7 @@ async fn a_salvage_that_is_finished_late_clears_no_later_build() {
         .unwrap();
     let salvaged = site
         .worker
-        .finish_salvage(away.as_ref(), "demo", 12, &target);
+        .finish_salvage(away.as_ref(), "demo", 12, &target, "salvage");
     salvaged.await.unwrap_err();
     assert!(site.row().await["done"].is_null());
     tree(false);
@@ -937,7 +971,7 @@ async fn a_place_without_a_proven_opening_is_left_until_the_operator_has_it_remo
         let target = site.worker.salvage_target(h, "demo", 12).await.unwrap();
         assert!(
             site.worker
-                .finish_salvage(h, "demo", 12, &target)
+                .finish_salvage(h, "demo", 12, &target, "salvage")
                 .await
                 .unwrap()
         );
