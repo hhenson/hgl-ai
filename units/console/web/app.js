@@ -958,7 +958,7 @@ function themesView() {
     back(),
     h("ul", { class: "card list" }, repos.map((r) => h("li", { "data-row": r.repo }, h("b", null, r.repo), ": ",
       `${r.working} in work${r.nobody === null ? "" : `, ${some(r.nobody, "theme has nobody on it", "themes have nobody on them")}`}.`))),
-    repos.some((r) => r.nobody === null) ? h("p", { class: "quiet" }, `Landings are shown for ${span} only, so this page cannot say which themes have had nobody on them for 7 days.`) : null,
+    repos.some((r) => r.nobody === null) ? h("p", { class: "quiet" }, `“Nobody on it” is not shown: it needs the landings of 7 days, and this page has those of ${span} only.`) : null,
     repos.map((r) => h("section", { "data-part": r.repo }, h("h2", null, r.repo),
       r.themes.length
         ? h("ol", { class: "card list themes" }, r.themes.map((x) => themeRow(r.repo, x, span)))
