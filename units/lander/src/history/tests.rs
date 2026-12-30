@@ -92,6 +92,19 @@ async fn a_reload_has_each_fact_once_at_its_place_over_several_pages() {
 
 #[tokio::test]
 async fn upgrade_recovers_an_acknowledged_writer_decision_at_its_original_place() -> Result<()> {
+    upgrade_with_decision(None).await
+}
+
+#[tokio::test]
+async fn unavailable_evt_allows_startup_but_a_fresh_view_must_retry_the_upgrade() -> Result<()> {
+    // Fail either the first stream check or the one after reading the decision.
+    for after in [0, 1] {
+        upgrade_with_decision(Some(after)).await?;
+    }
+    Ok(())
+}
+
+async fn upgrade_with_decision(cut: Option<usize>) -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
     let own = hub.connect("lander");
     let mut history = load(&hub).await;
@@ -112,21 +125,37 @@ async fn upgrade_recovers_an_acknowledged_writer_decision_at_its_original_place(
     let mut legacy = json!(history.head);
     legacy["through"] = json!(place.seq);
     legacy.as_object_mut().unwrap().remove("writer_decisions");
-    own.doc_update(HEAD, legacy, history.head_revision).await?;
+    let revision = own.doc_update(HEAD, legacy, history.head_revision).await?;
     let mut given = own.consume("lander", &["evt.>".to_owned()]).await?;
     for _ in 0..2 {
         given.next().await.unwrap()?.ack().await?;
     }
     assert!(own.settled("lander", "lander", &place).await?);
+    if let Some(after) = cut {
+        hub.cut("stream:EVT", 0); // History::open cannot confirm the saved EVT.
+        hub.cut("stream:EVT", after);
+    }
     let mut upgraded = load(&hub).await;
     assert!(upgraded.mended().is_none());
-    assert!(!upgraded.take(&decision, &page(1)).await?);
-    hub.remove(&place);
-    let mut reopened = load(&hub).await;
     let t = Target {
         head: &head,
         ..target(1)
     };
+    if cut.is_some() {
+        assert!(!upgraded.head.writer_decisions);
+        assert_eq!(upgraded.through(), place.seq);
+        assert_eq!(upgraded.of_pull("demo", 1).await?, [first.clone()]);
+        hub.cut("stream:EVT", 0);
+        let failed = upgraded.view_past(t, Issues::new(), None).await;
+        assert!(failed.is_err_and(|e| e.is::<NotNow>()));
+        assert_eq!(own.doc_get(HEAD).await?.unwrap().revision, revision);
+        let view = upgraded.view_past(t, Issues::new(), None).await?;
+        assert_eq!(view.events, [first.clone(), decision.clone()]);
+    }
+    assert!(upgraded.head.writer_decisions);
+    assert!(!upgraded.take(&decision, &page(1)).await?);
+    hub.remove(&place);
+    let mut reopened = load(&hub).await;
     for h in [&mut upgraded, &mut reopened] {
         let view = h.view(t, Issues::new()).await?;
         assert_eq!(view.through, place.seq);

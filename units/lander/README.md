@@ -1512,7 +1512,9 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   count. A carried root on that line cannot prove the reviewed line's root.
   On upgrade the lander scans retained EVT once through its saved cursor
   for decisions that older versions acknowledged without saving. It keeps
-  their original places and leaves recorded gaps unchanged.
+  their original places and leaves recorded gaps unchanged. If EVT is
+  unavailable, earlier pushes can still settle. A fresh landing retries
+  the scan before judging the change.
   Carried authors count even after their base reaches main. Exclude writers' own
   signoffs before reading delta bases. The lander has no family rule of its
   own: a stage of the review policy refuses a writer-family review unless it

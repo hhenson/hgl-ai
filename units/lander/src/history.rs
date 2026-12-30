@@ -593,6 +593,8 @@ pub struct History {
     index: Index,
     /// How many pages the head names itself before they move into the index.
     listed: usize,
+    /// Page size for a deferred upgrade on the first landing view.
+    page_bytes: usize,
     /// The facts of the pages that the head names, each with its page.
     recent: BTreeMap<u64, (String, Message)>,
     /// The last page: its revision and its rows.
@@ -675,6 +677,7 @@ impl History {
     /// Apply live figure updates for inline head pages, index fanout and caches.
     pub fn configure(&mut self, figures: &Figures) {
         self.listed = figures.evidence_head_pages.max(1);
+        self.page_bytes = figures.page_bytes;
         self.index
             .configure(figures.evidence_index_rows, figures.evidence_index_cache);
         self.read.resize(figures.evidence_page_cache);
@@ -781,9 +784,15 @@ impl History {
         loop {
             let mut history = Self::saved(hub.clone(), figures).await?;
             if !history.head.writer_decisions {
-                match Box::pin(history.recover_decisions(figures)).await {
+                match Box::pin(history.recover_decisions()).await {
                     Err(e) if matches!(e.downcast_ref(), Some(HubError::Conflict { .. })) => {
                         continue;
+                    }
+                    // A readable copy still lets the journal settle a previous
+                    // push. No landing view may pass the pending upgrade.
+                    Err(e) if e.is::<NotNow>() && e.is::<HubError>() => {
+                        let why = crate::redact::redact(&e.to_string());
+                        tracing::warn!(%why, "writer decision recovery deferred");
                     }
                     result => result?,
                 }
@@ -792,11 +801,10 @@ impl History {
         }
     }
 
-    /// Acknowledged decisions will not come again. Add only previously passed
-    /// places to the index, leaving the cursor, losses and writable page alone.
-    /// The new root and the upgrade marker become visible in one head update.
-    async fn recover_decisions(&mut self, figures: &Figures) -> Result<()> {
-        let mut head = self.head.clone();
+    /// Acknowledged decisions will not come again. Scan only through the
+    /// saved cursor and discard the entire read if EVT changes underneath it.
+    async fn retained_decisions(&mut self) -> Result<BTreeMap<u64, Message>> {
+        let head = &self.head;
         same_evt(self.hub.as_ref(), head.made).await?;
         let mut tail = self.hub.events_tail().await?;
         tail.seq = tail.seq.min(head.through);
@@ -820,13 +828,24 @@ impl History {
             }
         }
         same_evt(self.hub.as_ref(), head.made).await?;
+        Ok(found)
+    }
+
+    /// Add previously passed places to the index, leaving the cursor, losses
+    /// and writable page alone. Publish the root and marker in one update.
+    async fn recover_decisions(&mut self) -> Result<()> {
+        let found = self
+            .retained_decisions()
+            .await
+            .context(NotNow("cannot read retained writer decisions"))?;
+        let mut head = self.head.clone();
         let mut old = Old::new();
         if !found.is_empty() {
             let pages = mend::write_pages(
                 self.hub.as_ref(),
                 head.made,
                 found.values().collect(),
-                figures.page_bytes,
+                self.page_bytes,
             )
             .await?;
             let rows = pages.iter().flat_map(|(id, places)| {
@@ -888,6 +907,7 @@ impl History {
                 figures.evidence_index_cache,
             ),
             listed: figures.evidence_head_pages.max(1),
+            page_bytes: figures.page_bytes,
             hub,
             head,
             head_revision: saved.revision,
@@ -1159,6 +1179,9 @@ impl History {
     /// `issues`: what the forge's risk evidence names beside the task. Their
     /// own events count too, in any repository.
     pub async fn view(&mut self, t: Target<'_>, issues: Issues) -> Result<View> {
+        if !self.head.writer_decisions {
+            Box::pin(self.recover_decisions()).await?;
+        }
         let mut wanted: BTreeSet<_> = issues
             .iter()
             .map(|(repo, n)| subject(Some(repo), Some(*n)))
