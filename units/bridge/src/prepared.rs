@@ -1534,4 +1534,231 @@ mod tests {
             assert!(doc(&handler).await["turn"]["round"] == false);
         }
     }
+
+    /// The turn T2, begun and admitted by its note: what a restart finds.
+    async fn left(owed: Option<Value>) -> (Player, Handler) {
+        let (p, handler) = begun("impl", owed).await;
+        let end = json!({"kind":"turn","turn":T2,"at":"20261218T000100Z"});
+        let note = json!({"seat":doc(&handler).await["seat"],"note":"one","end":end});
+        let hub = &handler.bus.hub;
+        hub.doc_create(&dispatch::note_key("one"), note)
+            .await
+            .unwrap();
+        (p, handler)
+    }
+
+    async fn restart(handler: &Handler) -> Result<()> {
+        work::recover(&handler.bus, &handler.doc, &json!({})).await
+    }
+
+    /// The start of T2 as a writer's, at H1.
+    fn writes(value: &Value) -> Value {
+        let mut start = value["turn"]["start"].clone();
+        for (key, value) in [
+            ("can_write", json!(true)),
+            ("start_head", json!(H1)),
+            ("family", json!("gpt")),
+        ] {
+            start[key] = value;
+        }
+        start
+    }
+
+    async fn publish(p: &Player, kind: &str, body: &Value) {
+        let draft = Draft::new(kind, body.clone()).v(3).id(T2);
+        p.connect(&p.identity("bridge"))
+            .publish(draft)
+            .await
+            .unwrap();
+    }
+
+    /// T1 pushed, and its handoff was lost: the next turn is told who wrote it.
+    #[tokio::test(start_paused = true)]
+    async fn a_debt_names_its_writer_beside_its_end() {
+        let (_p, handler) = begun("impl", Some(json!({"host":PLAYED_HOST,"committed":H2}))).await;
+        let value = doc(&handler).await;
+        let document = Value::Null;
+        let order = work::Order {
+            cfg: &handler.cfg,
+            value: &value,
+            control: None,
+            note: None,
+            owing: Some(&value["turns"][0]),
+            ready: None,
+            again: false,
+            rules: 1,
+            document: &document,
+        };
+        let job = order.job(&handler.bus).await.unwrap().unwrap();
+        let owed = json!({"turn":"e1","writer":T1,"committed":H2});
+        assert_eq!(job.request["owed"], owed);
+        assert_eq!(job.turn["owed"], "e1");
+        assert_eq!(job.turn["start"]["from_turn"], "e1");
+        // The handoff is taken under that name alone.
+        let mut wrong = after(H2, true);
+        for other in [&owed["turn"], &json!(T2)] {
+            wrong["checkpoint"]["handoff"]["role"]["turn"] = other.clone();
+            let reply = handler.prepared(&line(&wrong)).await;
+            assert!(reply.get("accepted").is_none(), "{reply}");
+        }
+        let mut right = after(H2, true);
+        right["checkpoint"]["handoff"]["role"]["turn"] = owed["writer"].clone();
+        let reply = handler.prepared(&line(&right)).await;
+        assert!(reply["accepted"].is_object(), "{reply}");
+        let done = &doc(&handler).await["turns"][0]["owed"]["done"]["body"];
+        assert_eq!(
+            (&done["from_turn"], &done["id"]),
+            (&json!("e1"), &json!(T1))
+        );
+    }
+
+    /// The start that the hub has is the turn's, though the document has no word of it: it
+    /// is a writer's, whose round end runs alone first.
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_takes_the_retained_start_and_names_the_cut_writer() {
+        let (p, handler) = left(None).await;
+        let start = writes(&doc(&handler).await);
+        publish(&p, "evt.bridge.turn", &start).await;
+        for _ in 0..2 {
+            restart(&handler).await.unwrap();
+            let turn = doc(&handler).await["turn"].clone();
+            assert_eq!(
+                (&turn["retained"], &turn["round"]),
+                (&json!(true), &json!(true))
+            );
+            assert_eq!(turn["start"], start);
+            assert_eq!(turns(&p).len(), 1);
+        }
+        let (cfg, free) = (&handler.cfg, Default::default());
+        let first = work::first(&handler.bus, &handler.doc, cfg, 1, &free).await;
+        let (id, job) = first.unwrap().unwrap();
+        assert_eq!(id, T2);
+        assert_eq!(job.request["owed"], json!({"turn":"e2","writer":T2}));
+        assert_eq!(job.turn["start"]["from_turn"], "e2");
+        assert_ne!(job.id, T2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_stops_at_a_message_that_is_not_the_turns_start() {
+        let debt = || Some(json!({"host":PLAYED_HOST,"committed":H2}));
+        let edits: [(&str, Value); 7] = [
+            ("phase", json!("ended")),
+            ("binding", json!(2)),
+            ("id", json!(T1)),
+            (
+                "seat",
+                json!({"kind":"worker","role":"impl","repo":"demo","issue":13}),
+            ),
+            ("notes", json!([])),
+            ("notes", json!([{"id":"other"}])),
+            ("notes", json!([{"id":"one"},{"id":"two"}])),
+        ];
+        let mut cases = Vec::new();
+        for (key, value) in edits {
+            cases.push(("evt.bridge.turn", Some((key, value)), false));
+        }
+        cases.push(("evt.bridge.note", None, false));
+        // A saved preparation is of its own start alone.
+        let other = Some(("start_head", json!(H2)));
+        cases.push(("evt.bridge.turn", other, true));
+        for (kind, edit, prepared) in cases {
+            let (p, handler) = left(debt()).await;
+            let mut value = doc(&handler).await;
+            let mut start = writes(&value);
+            if prepared {
+                value["turn"]["start"] = start.clone();
+                value["turn"]["prepared"] = says(true, Some(H1), "new");
+                let key = seat::document(&handler.cfg.name);
+                let hub = &handler.bus.hub;
+                let at = hub.doc_get(&key).await.unwrap().unwrap().revision;
+                hub.doc_update(&key, value.clone(), at).await.unwrap();
+            }
+            if let Some((key, value)) = &edit {
+                start[*key] = value.clone();
+            }
+            publish(&p, kind, &start).await;
+            let events = p.hub.stored().len();
+            for _ in 0..2 {
+                let error = restart(&handler).await.unwrap_err();
+                let held = seat::Unread::of(&error).expect("a conflict");
+                assert!(held.conflicts() && held.name == handler.cfg.name, "{held}");
+            }
+            // Nor does a bind from another host decide the turn.
+            let cut = work::cut(&handler.bus, &value, &json!({}), false).await;
+            assert!(cut.is_err(), "{kind} {edit:?}");
+            assert_eq!(doc(&handler).await, value, "{kind} {edit:?}");
+            assert_eq!(p.hub.stored().len(), events);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_notes_of_a_retained_start_are_the_turns_in_their_order() {
+        let (p, handler) = left(None).await;
+        let mut value = doc(&handler).await;
+        let mut start = writes(&value);
+        start["notes"] = json!([{"id":"one"},{"id":"two"}]);
+        publish(&p, "evt.bridge.turn", &start).await;
+        for (notes, ours) in [
+            (json!(["one", "two"]), true),
+            (json!(["two", "one"]), false),
+            (json!(["one"]), false),
+        ] {
+            // The first note's end names the turn in either order.
+            let first = notes[0].as_str().unwrap().to_owned();
+            if first == "two" {
+                let end = json!({"kind":"turn","turn":T2,"at":"20261218T000100Z"});
+                let note = json!({"seat":value["seat"],"note":"two","end":end});
+                let key = dispatch::note_key("two");
+                handler.bus.hub.doc_create(&key, note).await.unwrap();
+            }
+            value["turn"]["notes"] = notes;
+            let cut = work::cut(&handler.bus, &value, &json!({}), false).await;
+            assert_eq!(cut.is_ok(), ours, "{}", value["turn"]["notes"]);
+        }
+    }
+
+    /// The restart comes between the save and the statement, and roles asks for nothing
+    /// again. Without a saved or a stated start the turn did nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_states_the_saved_start_before_the_end() {
+        for saves in [false, true] {
+            let (p, handler) = left(None).await;
+            let mut value = doc(&handler).await;
+            if saves {
+                let says = says(false, None, "none");
+                value = saved(&value, &handler.cfg, &says, None, false).unwrap();
+                let key = seat::document(&handler.cfg.name);
+                let hub = &handler.bus.hub;
+                let at = hub.doc_get(&key).await.unwrap().unwrap().revision;
+                hub.doc_update(&key, value.clone(), at).await.unwrap();
+            }
+            for _ in 0..2 {
+                restart(&handler).await.unwrap();
+            }
+            let halves = turns(&p);
+            let ids: Vec<_> = halves.iter().map(|m| m.env.id.as_str()).collect();
+            assert_eq!(ids, [T2, "e2"]);
+            assert_eq!(halves[0].body, value["turn"]["start"]);
+            assert_eq!(halves[1].body["ending"]["kind"], "restart");
+            assert_eq!(halves[1].body["can_write"], false);
+            assert!(halves[1].body["family"].is_null());
+            assert!(doc(&handler).await["turns"][0].get("owed").is_none());
+        }
+    }
+
+    /// A topic whose turn conflicts is held alone, and its control seat goes on.
+    #[test]
+    fn a_conflict_holds_the_topic_and_not_its_seat() {
+        let name = "topic.desk.demo.12";
+        let seat = json!(seat::parts(name).unwrap());
+        let error = seat::Unread::conflict(&seat, T2).unwrap();
+        let mut held = BTreeMap::new();
+        topics::hold(&mut held, error).unwrap();
+        assert!(held[name].conflicts());
+        let check = json!(seat::health(&[held[name].clone()], "one")).to_string();
+        assert!(
+            check.contains(T2) && !check.contains("seat renew"),
+            "{check}"
+        );
+    }
 }

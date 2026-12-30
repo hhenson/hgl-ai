@@ -441,6 +441,7 @@ without its group is one of these.
 | A tree outlived its task, or stands at the wrong branch | `hgl-ai tree list` | `tree remove` (its work is saved first), `tree set-branch`. Neither goes under a turn |
 | A reader's chain of a task's turns has a gap | the lander's status | `turns` |
 | A seat's document cannot be read | `seat-documents`, with its revision and the command | `seat renew` |
+| The hub has another message under the id of a seat's turn | `seat-documents`, with the turn | None ends the turn while the hub has that message |
 | The drain record cannot be read | the check `drains` | None is needed: the start writes it again |
 | A message cannot be taken | the kit's check `messages` | `skip`, then `unskip` |
 | The hub cannot be reached | exit 10, `health` | None here: each way needs the hub |
@@ -1004,6 +1005,12 @@ its start; `closing.message`; `cleared_by.revision`, the clearing that is
 published, and `cleared_by.drained`; a topic's `life`
 and `before`; `ways` in a running turn and in a binding. The deputy's: `waits`, `sessions`, `again`, `undecided`, in a turn `spoke` and
 `again`, and in a decided one `died` and `untold`.
+
+A message on the hub under the id of a worker's or a topic's turn is its start only where a
+bridge sent it, it is valid, and it has the turn's seat, binding and notes in their order;
+beside a saved preparation it equals the saved start. Any other is a conflict (hgl-ai#2977):
+no bridge states an end of the turn or takes it out of the document, and `seat-documents`
+names it. The seat alone is held, and is looked at again at each beat.
 
 Not here yet: `full` and `replay`.
 

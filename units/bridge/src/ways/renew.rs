@@ -799,6 +799,10 @@ impl<'a> Draw<'a> {
             let rules = rules.map_or(Value::Null, |rules| rules.value);
             match work::cut(self.bus, &with, &rules, true).await {
                 Err(error) if outage::away(&error) => return Err(error),
+                // The turn stays, so the document does too.
+                Err(error) if seat::Unread::of(&error).is_some_and(|u| u.conflicts()) => {
+                    return Err(error);
+                }
                 // It never ran, and its note starts another.
                 Ok(Some(work::Cut::Not)) => {
                     self.lose("turn".into());
@@ -1074,7 +1078,12 @@ impl Ways {
             // A try before this can have kept it: it had the same revision, so one value.
             self.keep(&copy, doc.value.clone()).await?;
             let draw = Draw::new(&self.bus, &seat, &doc.value)?;
-            let next = draw.finish(at, request).await?;
+            let next = match draw.finish(at, request).await {
+                Err(error) if seat::Unread::of(&error).is_some() => {
+                    return refused(format!("{error}, so nothing is renewed"));
+                }
+                next => next?,
+            };
             self.bus.check("doc.bridge.seat.v3", &next)?;
             match self.bus.put(&key, next, Some(at)).await {
                 Ok(revision) => wrote = Some(revision),
@@ -1606,6 +1615,35 @@ mod tests {
             assert_eq!(doc["turns"][0]["published"], true);
             assert_eq!(doc["renewed"][0]["turns_whole"], false);
         }
+    }
+
+    /// Every binding would be void, so the way would end the turn: not where the hub has
+    /// another start under its id.
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_with_a_conflicting_start_is_not_renewed_away() {
+        let r = R::new();
+        let mut start = began(T2);
+        start["binding"] = json!(2);
+        r.state(T2, start).await;
+        let end = json!({"kind":"turn","turn":T2,"at":"20261219T120000Z"});
+        let note = json!({"seat":worker(),"note":"gone","end":end});
+        let hub = &r.ways.bus.hub;
+        hub.doc_create(&dispatch::note_key("gone"), note)
+            .await
+            .unwrap();
+        let mut raw = bad();
+        raw["asks"] = json!([]);
+        raw["voided"] = json!("2");
+        raw["turn"] = json!({"id":T2,"end_id":"end-2","notes":["gone"],"binding":1,
+            "started_at":"20261219T120000Z"});
+        let at = r.write(&raw).await;
+        let outcome = r.go(at).await;
+        let Some(WayOutcome::Refused(why)) = outcome else {
+            panic!("{outcome:?}")
+        };
+        assert!(why.contains(T2), "{why}");
+        assert_eq!(r.doc().await, raw);
+        assert!(r.ends(T2).is_empty());
     }
 
     /// The document is older than the end of its turn, which went out.
