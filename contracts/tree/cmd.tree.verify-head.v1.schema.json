@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "cmd.tree.verify-head (hgl-ai#7016). Bridge runs `hgl-ai tree verify-head --request FILE --json` before admitting a reassignment that names a resume head. Tree resolves the task repository's origin from configuration and checks that origin can supply the exact requested object as a commit, including when it is served only by object ID. Exit 0 returns the request's repo and head unchanged. A local object alone is insufficient. The check creates or changes no task checkout and takes no tree user claim. Exit 1 returns a code and error if verification fails, including when origin cannot be consulted, the object is unavailable on origin, or the object is not a commit. Tree make independently verifies the head when preparing the checkout (hgl-ai#7013).",
+  "type": "object",
+  "properties": {
+    "args": {
+      "type": "array",
+      "prefixItems": [
+        {
+          "const": "--request"
+        },
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "const": "--json"
+        }
+      ],
+      "minItems": 3,
+      "items": false
+    },
+    "request": {
+      "$ref": "#/$defs/commit"
+    },
+    "exit": {
+      "enum": [
+        0,
+        1
+      ]
+    },
+    "result": {
+      "type": "object"
+    }
+  },
+  "required": [
+    "args",
+    "exit",
+    "result"
+  ],
+  "additionalProperties": false,
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "const": 0
+        },
+        "result": {
+          "$ref": "#/$defs/commit"
+        }
+      },
+      "required": [
+        "request"
+      ]
+    },
+    {
+      "properties": {
+        "exit": {
+          "const": 1
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "minLength": 1,
+              "description": "A short machine-readable reason."
+            },
+            "error": {
+              "type": "string",
+              "minLength": 1,
+              "description": "What prevented verification."
+            }
+          },
+          "required": [
+            "code",
+            "error"
+          ],
+          "additionalProperties": false
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "commit": {
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+          "description": "The task repository's configured name."
+        },
+        "head": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "The full commit ID."
+        }
+      },
+      "required": [
+        "repo",
+        "head"
+      ],
+      "additionalProperties": false
+    }
+  }
+}
