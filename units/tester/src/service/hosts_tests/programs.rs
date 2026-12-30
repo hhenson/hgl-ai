@@ -273,7 +273,7 @@ async fn only_a_scoped_lander_request_can_reach_the_pack() {
             .contains("tree")
     );
     let mut bad = m;
-    bad.env.sender = "fixture-sender".into();
+    bad.env.sender = h.identity().to_owned();
     let reply = tester.request(&ctx(&h), &bad).await;
     assert_eq!(reply.state, State::Refused);
     assert!(reply.reason.unwrap().contains("only the lander"));
