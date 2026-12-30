@@ -8,7 +8,7 @@ use hgl_ai_kit::{
     hub::{is_head, is_repo, key_token},
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 // Add a proof once every service enforcing it reads task waivers.
 pub(crate) const READABLE_PROOFS: &[&str] = &[];
@@ -74,15 +74,15 @@ pub fn unexpired(waivers: &Value, now: Time) -> Value {
 }
 
 pub fn prune(doc: &mut Value, now: Time) -> bool {
-    retain(doc, |waiver| end(waiver).is_none_or(|until| until > now))
+    retain(doc, |_, waiver| end(waiver).is_none_or(|until| until > now))
 }
 
-fn retain(doc: &mut Value, mut keep: impl FnMut(&Value) -> bool) -> bool {
+fn retain(doc: &mut Value, mut keep: impl FnMut(&str, &Value) -> bool) -> bool {
     let Some(waivers) = doc.get_mut("waivers").and_then(Value::as_object_mut) else {
         return false;
     };
     let before = waivers.len();
-    waivers.retain(|_, waiver| keep(waiver));
+    waivers.retain(|id, waiver| keep(id, waiver));
     let removed = waivers.len() != before;
     if removed && waivers.is_empty() {
         doc.as_object_mut().unwrap().remove("waivers");
@@ -98,88 +98,116 @@ fn push_key(token: &str, pr: u64) -> String {
     format!("doc.rules.waiver-push.{token}.{pr}")
 }
 
-/// Keep the first observation of a push. A repeated delivery or a late
-/// comparison for an older push must not refresh its time or move the head.
-pub async fn record_push(h: &dyn Hub, event: &Message) -> Result<()> {
+fn head_key(token: &str, pr: u64, head: &str) -> String {
+    format!("doc.rules.waiver-head.{token}.{pr}.{head}")
+}
+
+/// Record that this PR carried the head and keep the two highest distinct
+/// push heads. Keeping both preserves the evidence across a return push.
+pub async fn record_head(h: &dyn Hub, event: &Message) -> Result<()> {
     let Some(about) = &event.env.about else {
         return Ok(());
     };
-    let (Some(repo), Some(pr), Some(head), Some(push)) = (
+    let (Some(repo), Some(pr), Some(head)) = (
         about.repo.as_deref().filter(|repo| is_repo(repo)),
         about.pr.filter(|pr| *pr > 0),
         about.head.as_deref().filter(|head| is_head(head)),
-        event.body["push"].as_u64().filter(|push| *push > 0),
     ) else {
         return Ok(());
     };
     let token = key_token(repo).map_err(anyhow::Error::msg)?;
+    let at = utc_stamp(event.env.time);
+    let seen = head_key(&token, pr, head);
+    if h.doc_get(&seen).await?.is_none() {
+        store::cas(h, &seen, json!({"at":at}), None).await?;
+    }
+    let Some(push) = event.body["push"].as_u64().filter(|push| *push > 0) else {
+        return Ok(());
+    };
     let key = push_key(&token, pr);
-    let value = json!({"push":push,"head":head,"at":utc_stamp(event.env.time)});
+    let incoming = json!({"push":push,"head":head,"at":at});
     for _ in 0..ATTEMPTS {
         let old = h.doc_get(&key).await?;
-        if old.as_ref().and_then(|doc| doc.value["push"].as_u64()) >= Some(push)
-            || store::cas(h, &key, value.clone(), old.as_ref())
-                .await?
-                .is_some()
-        {
+        // Also read the former single-push format during upgrade.
+        let prior = old.as_ref().map(|doc| &doc.value);
+        let mut visits = match prior {
+            Some(value) if value.is_array() => value.as_array().unwrap().clone(),
+            Some(value) => vec![value.clone()],
+            None => Vec::new(),
+        };
+        if visits.iter().any(|visit| visit["push"] == push) {
+            return Ok(());
+        }
+        visits.push(incoming.clone());
+        visits.sort_by_key(|visit| std::cmp::Reverse(visit["push"].as_u64()));
+        let latest = visits[0]["head"].clone();
+        let other = visits.iter().skip(1).find(|visit| visit["head"] != latest);
+        let mut kept = vec![&visits[0]];
+        kept.extend(other);
+        let value = json!(kept);
+        if prior == Some(&value) || store::cas(h, &key, value, old.as_ref()).await?.is_some() {
             return Ok(());
         }
     }
     bail!("waiver push kept changing")
 }
 
-/// State supplies only the task-to-PR link. The durable push observation
-/// can be used even after the PR's projection folds another event.
 pub async fn prune_superseded(h: &dyn Hub, doc: &mut Value) -> Result<bool> {
-    let mut tasks = BTreeMap::new();
-    for (_, waiver) in map(&doc["waivers"]) {
-        if let Some((repo, issue)) = task(waiver)
-            && !tasks.contains_key(&(repo.to_owned(), issue))
-        {
-            let head = observed_head(h, repo, issue).await?;
-            tasks.insert((repo.to_owned(), issue), head);
+    let mut ended = BTreeSet::new();
+    for (id, waiver) in map(&doc["waivers"]) {
+        if superseded(h, waiver).await? {
+            ended.insert(id.clone());
         }
     }
-    Ok(retain(doc, |waiver| {
-        let Some((repo, issue)) = task(waiver) else {
-            return true;
-        };
-        let Some(Some((head, observed))) = tasks.get(&(repo.to_owned(), issue)) else {
-            return true;
-        };
-        let Some(at) = waiver["set"]["at"].as_str().and_then(parse_stamp) else {
-            return true;
-        };
-        *observed < at + Duration::seconds(1) || waiver["head"] == head.as_str()
-    }))
+    Ok(retain(doc, |id, _| !ended.contains(id)))
 }
 
-async fn observed_head(h: &dyn Hub, repo: &str, issue: u64) -> Result<Option<(String, Time)>> {
+async fn superseded(h: &dyn Hub, waiver: &Value) -> Result<bool> {
+    let (Some((repo, issue)), Some(head), Some(at)) = (
+        task(waiver),
+        waiver["head"].as_str().filter(|head| is_head(head)),
+        waiver["set"]["at"].as_str().and_then(parse_stamp),
+    ) else {
+        return Ok(false);
+    };
     let Ok(token) = key_token(repo) else {
-        return Ok(None);
+        return Ok(false);
     };
     let Some(task) = h
         .doc_get(&format!("doc.state.task.{token}.{issue}"))
         .await?
     else {
-        return Ok(None);
+        return Ok(false);
     };
     let Some(pr) = task.value["pr"]["number"].as_u64() else {
-        return Ok(None);
+        return Ok(false);
     };
     if task.value["repo"] != repo || task.value["issue"] != issue {
-        return Ok(None);
+        return Ok(false);
     }
     let Some(doc) = h.doc_get(&push_key(&token, pr)).await? else {
-        return Ok(None);
+        return Ok(false);
     };
-    let Some(head) = doc.value["head"].as_str().filter(|head| is_head(head)) else {
-        return Ok(None);
-    };
-    Ok(doc.value["at"]
-        .as_str()
-        .and_then(parse_stamp)
-        .map(|at| (head.to_owned(), at)))
+    let visits = doc
+        .value
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(&doc.value));
+    let changed = visits.iter().any(|visit| {
+        visit["head"].as_str().is_some_and(|other| other != head)
+            && visit["at"]
+                .as_str()
+                .and_then(parse_stamp)
+                .is_some_and(|observed| observed >= at + Duration::seconds(1))
+    });
+    if !changed {
+        return Ok(false);
+    }
+    // A stale task link cannot establish the identity of the waived head.
+    let seen = h.doc_get(&head_key(&token, pr, head)).await?;
+    Ok(seen
+        .and_then(|doc| parse_stamp(doc.value["at"].as_str()?))
+        .is_some_and(|observed| observed <= at))
 }
 
 fn describe(id: &str, waiver: &Value, status: &str) -> String {

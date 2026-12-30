@@ -115,16 +115,14 @@ impl Unit for Rules {
             "evt.scheduler.tick" if m.env.sender == "scheduler" => {
                 store::expire(h, m.env.time).await
             }
-            "evt.forge.pr" if m.env.sender == "forge" => {
-                if m.body["kind"] == "pull-request-synchronized" {
-                    match waiver::record_push(h, m).await {
-                        Ok(()) => store::apply(h, store::Input::HeadChanged).await.map(|_| ()),
-                        Err(err) => Err(err),
-                    }
-                } else {
-                    Ok(())
-                }
-            }
+            "evt.forge.pr" if m.env.sender == "forge" => match m.body["kind"].as_str() {
+                Some("pull-request-opened") => waiver::record_head(h, m).await,
+                Some("pull-request-synchronized") => match waiver::record_head(h, m).await {
+                    Ok(()) => store::apply(h, store::Input::HeadChanged).await.map(|_| ()),
+                    Err(err) => Err(err),
+                },
+                _ => Ok(()),
+            },
             _ => return Handled::Refused("unexpected sender or event".into()),
         };
         match result {
