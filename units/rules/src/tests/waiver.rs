@@ -128,10 +128,12 @@ async fn no_waivers_or_flow_keeps_an_ordinary_edit_and_show() {
 #[tokio::test]
 async fn head_cleanup_works_on_either_side_of_state_folding() {
     for (state_first, stale_link, legacy) in [
-        (false, false, false),
-        (true, false, false),
-        (true, true, false),
-        (true, false, true),
+        (false, false, ""),
+        (true, false, ""),
+        (true, true, ""),
+        (true, true, "replacement-open"),
+        (true, false, "push"),
+        (true, false, "open"),
     ] {
         let (hub, clock) = MemoryHub::scripted();
         let ctx = context(&hub);
@@ -172,7 +174,7 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
         };
         clock.advance(Duration::seconds(2));
         ctx.hub.doc_create(RULES, stored()).await.unwrap();
-        if legacy {
+        if legacy == "push" {
             ctx.hub
                 .doc_create(
                     "doc.rules.waiver-push.demo.12",
@@ -180,10 +182,22 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
                 )
                 .await
                 .unwrap();
+        } else if legacy == "open" {
+            let key = format!("doc.rules.waiver-head.demo.12.{waived_head}");
+            ctx.hub
+                .doc_create(&key, json!({"at":"20261229T115959Z"}))
+                .await
+                .unwrap();
         } else {
             assert_eq!(Rules.handle(&ctx, &older).await, Handled::Done);
         }
-        if let Some(replacement) = replacement {
+        if legacy == "replacement-open" {
+            let key = format!("doc.rules.waiver-head.demo.13.{waived_head}");
+            ctx.hub
+                .doc_create(&key, json!({"at":"20261229T120000Z"}))
+                .await
+                .unwrap();
+        } else if let Some(replacement) = replacement {
             assert_eq!(Rules.handle(&ctx, &replacement).await, Handled::Done);
         }
         let archived = ok(&ctx, &set("archive", "tasks_in_hand", json!(2))).await;
@@ -206,6 +220,23 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
             // insufficient to attribute the subsequent push to this waiver.
             ok(&ctx, &set("next", "tasks_in_hand", json!(4))).await;
             assert_eq!(current(&ctx).await["waivers"], stored()["waivers"]);
+            let task_doc = state.doc_get(task).await.unwrap().unwrap();
+            state
+                .doc_update(
+                    task,
+                    json!({"repo":"demo","issue":691,"pr":{"number":13,"head":waived_head}}),
+                    task_doc.revision,
+                )
+                .await
+                .unwrap();
+            clock.advance(Duration::seconds(1));
+            let moved = forge
+                .publish(push("replacement-moved", 2, 13, "d".repeat(40)))
+                .await
+                .unwrap();
+            let moved = forge.read_at(&moved.place).await.unwrap().unwrap();
+            assert_eq!(Rules.handle(&ctx, &moved).await, Handled::Done);
+            assert!(current(&ctx).await.get("waivers").is_none());
         } else if state_first {
             assert!(current(&ctx).await.get("waivers").is_none());
         } else {

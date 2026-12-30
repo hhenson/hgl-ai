@@ -8,7 +8,7 @@ use hgl_ai_kit::{
     hub::{is_head, is_repo, key_token},
 };
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 // Add a proof once every service enforcing it reads task waivers.
 pub(crate) const READABLE_PROOFS: &[&str] = &[];
@@ -102,23 +102,118 @@ fn head_key(token: &str, head: &str) -> String {
     format!("doc.rules.waiver-head-link.{token}.{head}")
 }
 
-async fn remember_head(h: &dyn Hub, token: &str, pr: u64, head: &str, at: &str) -> Result<()> {
+type Bindings = BTreeMap<u64, (Time, u64)>;
+
+async fn remember_head(
+    h: &dyn Hub,
+    token: &str,
+    pr: u64,
+    head: &str,
+    at: Time,
+    place: u64,
+) -> Result<()> {
     let key = head_key(token, head);
     for _ in 0..ATTEMPTS {
         let old = h.doc_get(&key).await?;
-        let value = match old.as_ref().map(|doc| &doc.value) {
-            Some(value) if value["ambiguous"] == true => return Ok(()),
-            Some(value) if value["pr"] != pr => json!({"ambiguous":true}),
-            Some(value) if value["at"].as_str().is_some_and(|first| first <= at) => {
-                return Ok(());
-            }
-            _ => json!({"pr":pr,"at":at}),
-        };
+        let mut bindings = old
+            .as_ref()
+            .map_or_else(Bindings::new, |doc| head_bindings(&doc.value));
+        let observed = (at, place);
+        if bindings.get(&pr).is_some_and(|first| *first <= observed) {
+            return Ok(());
+        }
+        bindings.insert(pr, observed);
+        let value = json!({"bindings":bindings});
         if store::cas(h, &key, value, old.as_ref()).await?.is_some() {
             return Ok(());
         }
     }
     bail!("waiver head link kept changing")
+}
+
+fn head_bindings(value: &Value) -> Bindings {
+    if let Some(bindings) = value.get("bindings") {
+        return serde_json::from_value(bindings.clone()).unwrap_or_default();
+    }
+    let mut bindings = Bindings::new();
+    if let (Some(pr), Some(at)) = (
+        value["pr"].as_u64(),
+        value["at"].as_str().and_then(parse_stamp),
+    ) {
+        bindings.insert(pr, (at, 0));
+    }
+    bindings
+}
+
+fn include_binding(bindings: &mut Bindings, pr: u64, observed: (Time, u64)) {
+    bindings
+        .entry(pr)
+        .and_modify(|first| *first = (*first).min(observed))
+        .or_insert(observed);
+}
+
+async fn bindings_at(h: &dyn Hub, token: &str, head: &str, at: Time) -> Result<Option<u64>> {
+    let mut bindings = h
+        .doc_get(&head_key(token, head))
+        .await?
+        .map_or_else(Bindings::new, |doc| head_bindings(&doc.value));
+    // Prior releases stored open observations under each PR and could
+    // also have a push visit without a corresponding head record.
+    let prefix = format!("doc.rules.waiver-head.{token}.");
+    for key in h.doc_keys(&prefix).await? {
+        let Some((pr, sha)) = key
+            .strip_prefix(&prefix)
+            .and_then(|key| key.split_once('.'))
+        else {
+            continue;
+        };
+        if sha == head
+            && let Ok(pr) = pr.parse()
+            && let Some(doc) = h.doc_get(&key).await?
+            && let Some(when) = doc.value["at"].as_str().and_then(parse_stamp)
+        {
+            include_binding(&mut bindings, pr, (when, 0));
+        }
+    }
+    let prefix = format!("doc.rules.waiver-push.{token}.");
+    for key in h.doc_keys(&prefix).await? {
+        let Some(pr) = key.strip_prefix(&prefix).and_then(|pr| pr.parse().ok()) else {
+            continue;
+        };
+        if bindings.contains_key(&pr) {
+            continue;
+        }
+        if let Some(doc) = h.doc_get(&key).await? {
+            for visit in push_visits(&doc.value) {
+                if visit["head"] == head
+                    && let Some(when) = visit["at"].as_str().and_then(parse_stamp)
+                {
+                    include_binding(
+                        &mut bindings,
+                        pr,
+                        (when, visit["place"].as_u64().unwrap_or(0)),
+                    );
+                }
+            }
+        }
+    }
+    let mut candidates: Vec<_> = bindings
+        .into_iter()
+        .filter(|(_, (when, _))| *when <= at)
+        .collect();
+    candidates.sort_by_key(|(_, observed)| std::cmp::Reverse(*observed));
+    let Some(&(pr, (when, place))) = candidates.first() else {
+        return Ok(None);
+    };
+    if candidates[1..]
+        .iter()
+        .any(|(_, (other_when, other_place))| {
+            *other_when == when && (*other_place == place || *other_place == 0 || place == 0)
+        })
+    {
+        return Ok(None);
+    }
+    Ok(Some(pr))
 }
 
 fn push_visits(value: &Value) -> &[Value] {
@@ -146,12 +241,12 @@ pub async fn record_head(h: &dyn Hub, event: &Message) -> Result<()> {
     };
     let token = key_token(repo).map_err(anyhow::Error::msg)?;
     let at = utc_stamp(event.env.time);
-    remember_head(h, &token, pr, head, &at).await?;
+    remember_head(h, &token, pr, head, event.env.time, event.place.seq).await?;
     let Some(push) = event.body["push"].as_u64().filter(|push| *push > 0) else {
         return Ok(());
     };
     let key = push_key(&token, pr);
-    let incoming = json!({"push":push,"head":head,"at":at});
+    let incoming = json!({"push":push,"head":head,"at":at,"place":event.place.seq});
     for _ in 0..ATTEMPTS {
         let old = h.doc_get(&key).await?;
         // Read both older formats during upgrade.
@@ -161,9 +256,17 @@ pub async fn record_head(h: &dyn Hub, event: &Message) -> Result<()> {
         for visit in &visits {
             if let (Some(head), Some(at)) = (
                 visit["head"].as_str().filter(|head| is_head(head)),
-                visit["at"].as_str().filter(|at| parse_stamp(at).is_some()),
+                visit["at"].as_str().and_then(parse_stamp),
             ) {
-                remember_head(h, &token, pr, head, at).await?;
+                remember_head(
+                    h,
+                    &token,
+                    pr,
+                    head,
+                    at,
+                    visit["place"].as_u64().unwrap_or(0),
+                )
+                .await?;
             }
         }
         if visits.iter().any(|visit| visit["push"] == push) {
@@ -229,12 +332,9 @@ async fn superseded(h: &dyn Hub, waiver: &Value) -> Result<bool> {
     if !changed {
         return Ok(false);
     }
-    // A stale task link cannot establish the identity of the waived head.
-    let seen = h.doc_get(&head_key(&token, head)).await?;
-    Ok(seen
-        .filter(|doc| doc.value["pr"] == pr && doc.value["ambiguous"] != true)
-        .and_then(|doc| parse_stamp(doc.value["at"].as_str()?))
-        .is_some_and(|observed| observed <= at))
+    // Compare the task link with the most recent PR association known
+    // when the waiver was set, rather than a later projection alone.
+    Ok(bindings_at(h, &token, head, at).await? == Some(pr))
 }
 
 fn describe(id: &str, waiver: &Value, status: &str) -> String {
