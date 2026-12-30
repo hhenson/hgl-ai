@@ -1070,6 +1070,8 @@ fn a_pin_with_merge_loss_reports_the_pushed_head_for_an_implementor() {
 
     let result = f.turn(&super::pin::pin());
     assert_eq!(result["outcome"], "blocked", "{result}");
+    let why = result["why"].as_str().unwrap();
+    assert!(why.contains("lost 29 lines"), "{result}");
     assert_eq!(result["round_end"]["pushed"], true, "{result}");
     assert!(find(&result, "evt.roles.ready").is_none(), "{result}");
     let blocked = find(&result, "evt.roles.blocked").unwrap();
