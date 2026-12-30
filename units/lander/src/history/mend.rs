@@ -248,7 +248,7 @@ fn within(all: &[(u64, u64)], seq: u64) -> bool {
 
 /// Write these facts of the EVT made at `made` into new pages. Returns the id and the
 /// places of each.
-async fn write_pages(
+pub(super) async fn write_pages(
     hub: &dyn Hub,
     made: Time,
     facts: Vec<&Message>,

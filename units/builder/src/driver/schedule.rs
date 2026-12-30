@@ -282,7 +282,7 @@ impl<'a> Schedule<'a> {
         st.time_limit_secs = Some(spec.time.as_secs());
         if let Some(permit) = &permit {
             st.admission_wait_ms = Some(permit.waited.as_millis() as u64);
-            let cmake = super::capacity::bound_jobs(permit.jobs, &mut spec.env);
+            let cmake = crate::step_width::bound_jobs(permit.jobs, &mut spec.env);
             st.jobs = Some(permit.jobs);
             st.reserved_bytes = Some(permit.reserved);
             st.cmake_jobs = (cmake < permit.jobs).then_some(cmake);
