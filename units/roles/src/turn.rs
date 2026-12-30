@@ -805,6 +805,43 @@ pub(crate) fn fail(j: &Job, result: &mut Value, why: &str, ending: Option<Value>
     }
 }
 
+/// The work is pushed at `head`, and its Ready was refused or could not be asked for. It
+/// ends as a crash does, and `ready_refused` alone tells the two apart (hgl-ai#6699).
+fn refuse_ready(j: &Job, result: &mut Value, head: &str, why: &str) {
+    fail(j, result, why, None);
+    // The contract's limit is in characters, so as many bytes always fit.
+    result["failure"]["ready_refused"] = json!({"head":head,"reason":single_line(why, 4096)});
+}
+
+#[cfg(test)]
+#[test]
+fn a_refused_ready_has_its_reason_redacted_on_one_line_and_bounded() {
+    let job = Job::parse(&crate::job::example("assign")).unwrap();
+    let head = "a".repeat(40);
+    let token = "synthetic".repeat(4);
+    let tail = "é".repeat(4096);
+    let why = format!("Ready refused:\n Bearer {token} {tail}");
+    let mut result = json!({"outcome":"clean","messages":[]});
+    refuse_ready(&job, &mut result, &head, &why);
+
+    let refused = &result["failure"]["ready_refused"];
+    assert_eq!(refused["head"], head);
+    let reason = refused["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with(r"Ready refused:\n [redacted] é"),
+        "{reason}"
+    );
+    assert!(!reason.contains(&token) && !reason.contains('\n'));
+    assert!(reason.len() > 4000 && reason.len() <= 4096);
+
+    // The rest is as for any other failure.
+    let failure = result["failure"].as_object_mut().unwrap();
+    failure.remove("ready_refused");
+    let mut plain = json!({"outcome":"clean","messages":[]});
+    fail(&job, &mut plain, &why, None);
+    assert_eq!(result, plain);
+}
+
 pub async fn turn(
     env: &Env,
     j: &Job,
@@ -1444,7 +1481,7 @@ async fn run_held(
         }
     } else {
         match ready {
-            Some(Err(why)) => fail(j, &mut result, &why, None),
+            Some(Err(why)) => refuse_ready(j, &mut result, head, &why),
             Some(Ok(message)) => events.messages.push(message),
             None => {}
         }
@@ -1491,7 +1528,7 @@ async fn unsent_turn(
     draft.round_end(&end, true);
     match ck.send_ready(j, &start, ready, unsent.said) {
         Ok(message) => result["messages"] = json!([message]),
-        Err(e) => fail(j, &mut result, &e.to_string(), None),
+        Err(e) => refuse_ready(j, &mut result, &start, &e.to_string()),
     }
     result["handoff"] = ck.handoff(j, &end, json!(j.waits()));
     result["round_end"] = end;

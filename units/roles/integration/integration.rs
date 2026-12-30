@@ -512,6 +512,18 @@ impl Fixture {
     }
 }
 
+/// The work of the turn is pushed, and its Ready was refused for `reason` (hgl-ai#6699).
+fn refused_ready(f: &Fixture, r: &Value, reason: &str) {
+    assert_eq!(r["outcome"], "failed", "{r}");
+    assert_eq!(r["failure"]["ending"]["kind"], "crashed", "{r}");
+    assert_eq!(r["round_end"]["pushed"], true, "{r}");
+    assert!(find(r, "req.builder.run").is_none(), "{r}");
+    let refused = &r["failure"]["ready_refused"];
+    assert_eq!(refused["head"], f.head(), "{r}");
+    let why = refused["reason"].as_str().unwrap_or_default();
+    assert!(why.contains(reason), "{reason}: {r}");
+}
+
 /// The turn failed for `reason`, and its text gives the operator each of `ways`.
 fn names(result: &Value, reason: &str, ways: &[&str]) {
     let why = result["failure"]["why"].as_str().or(result["why"].as_str());
@@ -1241,6 +1253,7 @@ fn only_a_release_pass_at_the_clean_pushed_head_makes_ready_without_a_model() {
         .unwrap();
     let no_recovery = |r: &Value| {
         assert!(find(r, "evt.roles.ready").is_none());
+        assert!(r["failure"].get("ready_refused").is_none(), "{r}");
         assert!(r.get("round_end").is_none(), "{r}");
         assert_ne!(r["handoff"]["role"]["owed"], true);
         assert!(r["record"].get("owed_host").is_none());
@@ -1876,6 +1889,8 @@ fn a_crash_before_any_valid_line_keeps_the_writer_without_usage_or_proof() {
         f.pushed(&r);
         assert_ne!(f.head(), start);
         assert_eq!(r["failure"]["ending"]["kind"], "crashed");
+        // It had asked for a Ready, and the run is what failed.
+        assert!(r["failure"].get("ready_refused").is_none(), "{r}");
         assert_writer(&r, &j, &start);
         assert!(find(&r, "evt.roles.run").is_none());
         assert!(r.get("run").is_none());

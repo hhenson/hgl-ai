@@ -107,6 +107,7 @@ impl Fixture {
         let git = self.other_git();
         let r = self.prepared(&assign(), true);
         assert!(find(&r, "req.builder.run").is_none(), "{r}");
+        assert!(r["failure"].get("ready_refused").is_none(), "{r}");
         assert_eq!(r["round_end"]["pushed"], false);
         (r, git)
     }
@@ -157,6 +158,24 @@ fn the_ready_build_follows_a_round_end_that_is_paid_late() {
     assert!(!f.journal_has("unsent"));
     f.prepared(&again(&assign(), 5), true);
     assert_eq!(f.run.runs().len(), 2);
+}
+
+/// hgl-ai#6699: the kept Ready was checked, and then its build cannot be asked for.
+#[test]
+fn a_kept_ready_whose_build_cannot_be_asked_for_is_stated_as_refused() {
+    let f = Fixture::new();
+    let (first, git) = f.held_up();
+    finish(git);
+    assert_eq!(f.unprepared(&alone(&first, 2))["outcome"], "clean");
+    assert!(f.journal_has("unsent"));
+    let journal = f.src.parent().unwrap().join("work.json");
+    let (r, p) = f.bound(&again(&assign(), 3), |p| {
+        fs::write(&journal, "{").unwrap();
+        prepared::accept(p)
+    });
+    assert_eq!(p.expect("a request")["writes"], false, "{r}");
+    refused_ready(&f, &r, "EOF while parsing");
+    assert_eq!(f.run.runs().len(), 1);
 }
 
 /// The repeated note can come before the round end was paid: its turn pays, and sends.
