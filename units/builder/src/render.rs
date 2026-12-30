@@ -39,7 +39,8 @@ fn size(bytes: u64) -> String {
     crate::cap::format_size(bytes)
 }
 
-fn cut(s: &str, width: usize) -> String {
+/// One line of at most `width` bytes: newlines become ` | `.
+pub(crate) fn cut(s: &str, width: usize) -> String {
     let flat: String = s
         .lines()
         .map(str::trim)

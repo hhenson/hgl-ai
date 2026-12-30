@@ -141,13 +141,21 @@ pub(crate) fn readable(data: &mut [u8]) -> &str {
 }
 
 pub(crate) fn masked(source: &str) -> Masked<'_> {
-    let Cow::Owned(decoded) = xml::unescape(source) else {
+    masked_view(source, 0, source, 0)
+}
+
+/// Mask `source` by its own text and by that of `view` with its XML decoded. Both end in the
+/// same text, each after a prefix of the given length.
+fn masked_view<'a>(source: &'a str, before: usize, view: &str, view_before: usize) -> Masked<'a> {
+    let decoded = xml::unescape(view);
+    if matches!(decoded, Cow::Borrowed(_)) && view == source {
         return Masked::new(source, std::iter::empty());
-    };
-    let mut offset = xml::original_offsets(source);
+    }
+    let mut offset = xml::original_offsets(view);
+    let mut at = |n| before + offset(n).saturating_sub(view_before);
     Masked::new(
         source,
-        sensitive_ranges(&decoded).map(|m| offset(m.start)..offset(m.end)),
+        sensitive_ranges(&decoded).map(|m| at(m.start)..at(m.end)),
     )
 }
 

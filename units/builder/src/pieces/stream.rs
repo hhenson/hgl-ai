@@ -1,10 +1,9 @@
 //! Mask a log of any length in bounded memory. Only a private key can reach over a line
 //! end, so whole lines are masked at a time and an open key is carried to the next ones.
-use super::{readable, xml};
-use crate::redact::{Masked, sensitive_ranges};
+use super::{masked, masked_view, readable, xml};
+use crate::redact::Masked;
 use regex::Regex;
 use std::{
-    borrow::Cow,
     io::{self, Read, Write},
     ops::Range,
     sync::LazyLock,
@@ -103,18 +102,12 @@ impl Keys {
     /// The masks of whole lines, as the text before them leaves the two views.
     /// `source` is the text after [`Key::before`] of the raw view.
     fn masks<'a>(&self, source: &'a str, text: &str) -> Masked<'a> {
-        let view = format!("{}{text}", self.decoded.before());
-        let decoded = xml::unescape(&view);
-        if matches!(decoded, Cow::Borrowed(_)) && self.raw.open == self.decoded.open {
-            return Masked::new(source, std::iter::empty());
+        if self.raw.open == self.decoded.open {
+            return masked(source);
         }
-        let mut offset = xml::original_offsets(&view);
-        let start = source.len() - text.len();
-        let mut at = |n| start + offset(n).saturating_sub(view.len() - text.len());
-        Masked::new(
-            source,
-            sensitive_ranges(&decoded).map(|m| at(m.start)..at(m.end)),
-        )
+        let before = self.decoded.before();
+        let view = format!("{before}{text}");
+        masked_view(source, source.len() - text.len(), &view, before.len())
     }
 }
 
@@ -211,7 +204,6 @@ pub(crate) fn mask_ranges(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pieces::masked;
 
     fn stream<const N: usize>(
         text: &[u8],

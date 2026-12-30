@@ -18,8 +18,8 @@ mod tree;
 
 use super::launch::Launcher;
 use super::{
-    Cancel, CargoPaths, Checkout, Executor, FetchInputs, HostError, HostOps, Out, Prep, Probe,
-    StepRun, StepSpec, Takeover, Unremoved, Workspace, checkout, expand_vars, remove_job, wildcard,
+    Cancel, CargoPaths, Checkout, Executor, FetchInputs, HostError, Out, Prep, Probe, StepRun,
+    StepSpec, Takeover, Unremoved, Workspace, checkout, expand_vars, remove_job, wildcard,
 };
 
 pub struct Local {
@@ -1395,44 +1395,35 @@ fn artifact_directory(ws: &Workspace, dir: &Path) -> std::io::Result<std::os::fd
     Ok(fd)
 }
 
-impl HostOps for Local {
-    fn clones_dir(&self, _root: &str) -> String {
-        Local::clones_dir(self).display().to_string()
-    }
-
-    fn jobs_dir(&self, _root: &str) -> String {
-        Local::jobs_dir(self).display().to_string()
-    }
-
-    fn lock_clone(&self, clone: &str) -> Result<super::CloneGuard, HostError> {
+/// File operations and clone locks for [`checkout`] and [`remove_job`].
+impl Local {
+    /// Exclusive use of the shared clone `clone` (its config, refs and worktrees) for a
+    /// checkout or a removal, until the lock is dropped.
+    pub(super) fn lock_clone(&self, clone: &str) -> Result<crate::lock::FileLock, HostError> {
         // A file beside the clone: across processes (a builder and `build shell`).
-        let l = crate::lock::FileLock::lock(Path::new(&format!("{clone}.lock")))
-            .map_err(|e| HostError::Failed(format!("locking {clone}: {e}")))?;
-        Ok(Box::new(l))
+        crate::lock::FileLock::lock(Path::new(&format!("{clone}.lock")))
+            .map_err(|e| HostError::Failed(format!("locking {clone}: {e}")))
     }
-    fn try_lock_clone(&self, clone: &str) -> Result<Option<super::CloneGuard>, HostError> {
-        let l = crate::lock::FileLock::try_lock(Path::new(&format!("{clone}.lock")))
-            .map_err(|e| HostError::Failed(format!("locking {clone}: {e}")))?;
-        Ok(l.map(|l| Box::new(l) as super::CloneGuard))
+    /// [`Self::lock_clone`] without waiting: `None` while another holds it.
+    fn try_lock_clone(&self, clone: &str) -> Result<Option<crate::lock::FileLock>, HostError> {
+        crate::lock::FileLock::try_lock(Path::new(&format!("{clone}.lock")))
+            .map_err(|e| HostError::Failed(format!("locking {clone}: {e}")))
     }
 
-    fn exists(&self, path: &str) -> Result<bool, HostError> {
+    pub(super) fn exists(&self, path: &str) -> Result<bool, HostError> {
         Ok(std::fs::symlink_metadata(path).is_ok())
     }
-    fn is_dir(&self, path: &str) -> Result<bool, HostError> {
-        // Match the SSH executor by checking the directory itself.
+    /// `path` is a directory itself, not a link to one.
+    pub(super) fn is_dir(&self, path: &str) -> Result<bool, HostError> {
         Ok(
             std::fs::symlink_metadata(path)
                 .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()),
         )
     }
-    fn mkdirs(&self, path: &str) -> Result<(), HostError> {
+    pub(super) fn mkdirs(&self, path: &str) -> Result<(), HostError> {
         std::fs::create_dir_all(path).map_err(|e| HostError::Failed(format!("{path}: {e}")))
     }
-    fn worktree_source(&self, source: &str) -> Result<String, HostError> {
-        worktree_source(source).map_err(HostError::Failed)
-    }
-    fn remove(&self, path: &str) -> Result<(), HostError> {
+    pub(super) fn remove(&self, path: &str) -> Result<(), HostError> {
         match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(HostError::Failed(format!("reading {path}: {e}"))),
