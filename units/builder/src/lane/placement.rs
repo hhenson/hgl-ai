@@ -91,6 +91,7 @@ impl Lane {
         head: &str,
         unit: &str,
         kept_repository: bool,
+        compiling: bool,
     ) -> Result<(Recipe, Value, Option<bool>)> {
         crate::check_head(base)?;
         crate::check_head(head)?;
@@ -108,7 +109,12 @@ impl Lane {
             } else {
                 None
             };
-            Ok((Recipe::parse(&text)?, packages, cut))
+            let candidate = if compiling {
+                Recipe::compile_candidate(&text)?
+            } else {
+                Recipe::parse(&text)?
+            };
+            Ok((candidate, packages, cut))
         };
         let ancestor = self.git(src, &["merge-base", base, head])?;
         if ancestor == base {
