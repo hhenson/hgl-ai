@@ -16,10 +16,6 @@ static SECTION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^_+ (?:ERROR (?:at (?:setup|teardown) of|collecting) )?(?P<name>.*[^_ ].*?) _+$")
         .unwrap()
 });
-/// A line of the summary: the node id, and why if there is room for it.
-static NAMED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:FAILED|ERROR) (?P<id>[^\[]+?(?:\[.*?\])?)(?: - (?P<why>.*))?$").unwrap()
-});
 /// `=== 2 failed, 1 passed, 1 error in 0.02s ===`, with `-q` without the frame.
 static TOTAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:=+ )?(?P<counts>\d+ [a-z]+(?:, \d+ [a-z]+)*) in \d[\d.]*s\b.*$").unwrap()
@@ -29,7 +25,7 @@ static TOTAL: LazyLock<Regex> = LazyLock::new(|| {
 enum Part {
     #[default]
     Other,
-    Sections,
+    Sections(bool, usize),
     Summary,
 }
 
@@ -38,9 +34,9 @@ enum Part {
 struct Session {
     part: Part,
     /// By heading. Two files can have a test of one name.
-    sections: Vec<(String, u64, u64)>,
+    sections: Vec<(String, u64, u64, bool)>,
     /// By node id, with why.
-    named: Vec<(String, String, u64, u64)>,
+    named: Vec<(String, String, u64, u64, bool)>,
 }
 
 impl Session {
@@ -48,18 +44,23 @@ impl Session {
     /// that no summary names.
     fn failures(mut self) -> Vec<TestCase> {
         let mut tests = Vec::new();
-        for (id, why, mut start, mut end) in self.named {
-            let heading = match id.split_once("::") {
-                Some((_, name)) => name.replace("::", "."),
+        for (id, why, mut start, mut end, error) in self.named {
+            let (node, parameter) = id.find('[').map_or((id.as_str(), ""), |i| id.split_at(i));
+            let heading = match node.split_once("::") {
+                Some((_, name)) => name.replace("::", ".") + parameter,
                 None => id.clone(),
             };
-            if let Some(i) = self.sections.iter().position(|s| s.0 == heading) {
-                (_, start, end) = self.sections.remove(i);
+            if let Some(i) = self
+                .sections
+                .iter()
+                .position(|s| s.0 == heading && s.3 == error)
+            {
+                (_, start, end, _) = self.sections.remove(i);
             }
             tests.push((id, why, start, end));
         }
         let rest = self.sections.into_iter();
-        tests.extend(rest.map(|(name, start, end)| (name, String::new(), start, end)));
+        tests.extend(rest.map(|(name, start, end, _)| (name, String::new(), start, end)));
         let failed = |(name, why, start, end): (String, String, u64, u64)| TestCase {
             xml_id: None,
             name,
@@ -96,22 +97,36 @@ pub fn parse(log: &[u8]) -> Parsed {
             p.tests.extend(tests);
         } else if let Some(c) = PART.captures(t) {
             now.part = match &c["title"] {
-                "FAILURES" | "ERRORS" => Part::Sections,
+                "FAILURES" => Part::Sections(false, now.sections.len()),
+                "ERRORS" => Part::Sections(true, now.sections.len()),
                 "short test summary info" => Part::Summary,
                 _ => Part::Other,
             };
-        } else if now.part == Part::Sections {
+        } else if let Part::Sections(error, first) = now.part {
             if let Some(c) = SECTION.captures(t) {
-                now.sections.push((c["name"].to_owned(), l.start, l.end));
-            } else if let Some(open) = now.sections.last_mut() {
+                now.sections
+                    .push((c["name"].to_owned(), l.start, l.end, error));
+            } else if let Some(open) = now.sections[first..].last_mut() {
                 open.2 = l.end;
             }
         } else if now.part == Part::Summary
-            && let Some(c) = NAMED.captures(t)
+            && let Some((kind @ ("FAILED" | "ERROR"), text)) = t.split_once(' ')
+            && !text.is_empty()
         {
-            let why = c.name("why").map_or("", |w| w.as_str());
-            now.named
-                .push((c["id"].to_owned(), why.to_owned(), l.start, l.end));
+            let (id, why) = match text.split_once(" - ") {
+                Some((first, _)) if first.contains('[') => text
+                    .rfind("] - ")
+                    .map_or((text, ""), |i| (&text[..i + 1], &text[i + 4..])),
+                Some(pair) => pair,
+                None => (text, ""),
+            };
+            now.named.push((
+                id.to_owned(),
+                why.to_owned(),
+                l.start,
+                l.end,
+                kind == "ERROR",
+            ));
         }
     }
     // One that was cut off has no total.
@@ -161,6 +176,65 @@ mod tests {
         assert!(text(1).ends_with("test_demo.py:12: ValueError"));
         assert!(text(2).contains("ERROR at setup of test_setup"));
         assert!(text(2).ends_with("test_demo.py:14: RuntimeError"));
+    }
+
+    #[test]
+    fn parameterized_ids_keep_their_separators_and_ranges() {
+        let log = b"=== FAILURES ===\n___ TestGroup.test_x[a::b] ___\nE   boom\n\
+            === short test summary info ===\nFAILED a.py::TestGroup::test_x[a::b] - boom\n\
+            === 1 failed, 1 passed in 0.01s ===\n";
+        let p = parse(log);
+        assert_eq!(named(&p), [("a.py::TestGroup::test_x[a::b]", "boom")]);
+        assert_eq!(p.unnamed, (1, 0, 0));
+        let t = &p.tests[0];
+        assert_eq!(
+            &log[t.start as usize..t.end as usize],
+            b"___ TestGroup.test_x[a::b] ___\nE   boom"
+        );
+
+        let log = b"=== short test summary info ===\nFAILED a.py::test_x[a] - b] - boom\n\
+            === 1 failed, 1 passed in 0.01s ===\n";
+        let p = parse(log);
+        assert_eq!(named(&p), [("a.py::test_x[a] - b]", "boom")]);
+        assert_eq!(p.unnamed, (1, 0, 0));
+        let t = &p.tests[0];
+        assert_eq!(
+            &log[t.start as usize..t.end as usize],
+            b"FAILED a.py::test_x[a] - b] - boom"
+        );
+    }
+
+    #[test]
+    fn equal_headings_match_by_kind_in_either_summary_order() {
+        let failed = "FAILED b.py::test_x - failure\n";
+        let error = "ERROR a.py::test_x - setup\n";
+        for summary in [[failed, error], [error, failed]] {
+            let log = format!(
+                "=== ERRORS ===\n___ ERROR at setup of test_x ___\nE   setup trace\n\
+                 === FAILURES ===\n___ test_x ___\nE   failure trace\n\
+                 === short test summary info ===\n{}{}=== 1 failed, 1 error in 0.01s ===\n",
+                summary[0], summary[1],
+            );
+            let p = parse(log.as_bytes());
+            assert_eq!(p.tests.len(), 2);
+            assert_eq!(p.unnamed, (0, 0, 0));
+            for (name, message, section) in [
+                (
+                    "a.py::test_x",
+                    "setup",
+                    "___ ERROR at setup of test_x ___\nE   setup trace",
+                ),
+                (
+                    "b.py::test_x",
+                    "failure",
+                    "___ test_x ___\nE   failure trace",
+                ),
+            ] {
+                let t = p.tests.iter().find(|t| t.name == name).unwrap();
+                assert_eq!(t.message, message);
+                assert_eq!(&log[t.start as usize..t.end as usize], section);
+            }
+        }
     }
 
     #[test]

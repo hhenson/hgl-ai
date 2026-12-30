@@ -77,6 +77,13 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
     let mut parents = Vec::new();
     let mut case: Option<Case> = None;
     while let Some(tok) = r.next(None) {
+        p.incomplete_xml |= matches!(
+            &tok,
+            Tok::Open {
+                malformed: true,
+                ..
+            }
+        );
         // An artifact must be a single document. Only the log can carry
         // unrelated text or multiple independent suite roots.
         if source.is_some() && elements.is_empty() {
@@ -165,6 +172,7 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
                 attrs,
                 start,
                 empty,
+                ..
             } => match name.as_str() {
                 "testsuite" | "testsuites" if !empty => {
                     let suite_name = attr(&attrs, "name").unwrap_or_default();
@@ -323,6 +331,7 @@ enum Tok {
         attrs: Vec<(String, String)>,
         start: u64,
         empty: bool,
+        malformed: bool,
     },
     Close {
         name: String,
@@ -467,8 +476,13 @@ impl<'a> Reader<'a> {
     /// independent evidence, even when the opening '>' is missing.
     fn skip_diagnostic(&mut self, token: Tok, incomplete: &mut bool) -> bool {
         let root = match token {
-            Tok::Open { name, empty, .. } => {
-                *incomplete |= name == "testcase";
+            Tok::Open {
+                name,
+                empty,
+                malformed,
+                ..
+            } => {
+                *incomplete |= malformed || name == "testcase";
                 if empty {
                     return true;
                 }
@@ -519,8 +533,14 @@ impl<'a> Reader<'a> {
             nearest: &nearest,
         })) {
             let child = match token {
-                Tok::Open { name, empty, .. } => {
-                    *incomplete |= matches!(name.as_str(), "testsuite" | "testsuites" | "testcase");
+                Tok::Open {
+                    name,
+                    empty,
+                    malformed,
+                    ..
+                } => {
+                    *incomplete |= malformed
+                        || matches!(name.as_str(), "testsuite" | "testsuites" | "testcase");
                     if empty {
                         continue;
                     }
@@ -704,12 +724,13 @@ impl<'a> Reader<'a> {
                     inner
                 };
                 let text = String::from_utf8_lossy(inner);
-                let (name, attrs) = parse_tag(&text);
+                let (name, attrs, malformed) = parse_tag(&text);
                 return Some(Tok::Open {
                     name,
                     attrs,
                     start: start as u64,
                     empty,
+                    malformed,
                 });
             }
             let e = find(rest, b"<").map_or(self.b.len(), |i| self.pos + i);
@@ -838,6 +859,9 @@ impl<'a> Reader<'a> {
         let mut elements = Vec::new();
         while let Some(token) = self.next(None) {
             match token {
+                Tok::Open {
+                    malformed: true, ..
+                } => return false,
                 Tok::Open { name, empty, .. } => {
                     saw_element = true;
                     if !empty {
@@ -1145,6 +1169,39 @@ fn text_that_is_no_printed_object_keeps_an_earlier_failure() {
 }
 
 #[test]
+fn malformed_attributes_cannot_clear_a_failed_case() {
+    let first = br#"<testsuite><testcase name="x"><failure/></testcase></testsuite>"#;
+    for source in [None, Some("artifacts/junit.xml")] {
+        let failed = parse(first, source);
+        assert!(failed.has_failed());
+        assert!(!failed.incomplete_xml);
+
+        for input in [
+            br#"<testsuite><testcase name="x" status=skipped/></testsuite>"#.as_slice(),
+            br#"<failure 'int'/><testsuite><testcase name="x"/></testsuite>"#,
+        ] {
+            let retry = parse(input, source);
+            assert!(retry.incomplete_xml);
+            assert!(retry.tests.is_empty());
+            assert!(!failed.xml_failures_covered_by(&retry));
+        }
+
+        let skipped = parse(
+            br#"<testsuite><testcase name="x" status="skipped"/></testsuite>"#,
+            source,
+        );
+        assert!(!skipped.incomplete_xml);
+        assert_eq!(skipped.tests.len(), 1);
+        assert_eq!(skipped.tests[0].outcome, Outcome::Skip);
+        assert!(!failed.xml_failures_covered_by(&skipped));
+
+        let passed = parse(br#"<testsuite><testcase name="x"/></testsuite>"#, source);
+        assert!(!passed.incomplete_xml);
+        assert!(failed.xml_failures_covered_by(&passed));
+    }
+}
+
+#[test]
 fn quotes_between_objects_hide_the_retry_report() {
     let failed = parse(
         br#"<testsuite><testcase name="x"><failure/></testcase></testsuite>"#,
@@ -1169,24 +1226,29 @@ fn suite_root(rest: &[u8]) -> bool {
         .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))
 }
 
-fn parse_tag(t: &str) -> (String, Vec<(String, String)>) {
+fn parse_tag(t: &str) -> (String, Vec<(String, String)>, bool) {
     let t = t.trim();
     let (name, mut rest) = t.split_once(|c: char| c.is_whitespace()).unwrap_or((t, ""));
     let mut attrs = Vec::new();
     loop {
         rest = rest.trim_start();
         let Some(eq) = rest.find('=') else { break };
-        let key = rest[..eq].trim().to_string();
+        let key = rest[..eq].trim_end();
+        if key.is_empty()
+            || key.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '/' | '>'))
+        {
+            break;
+        }
         let after = rest[eq + 1..].trim_start();
         let Some(q) = after.chars().next().filter(|c| *c == '"' || *c == '\'') else {
             break;
         };
         let body = &after[1..];
         let Some(close) = body.find(q) else { break };
-        attrs.push((key, attribute_value(&body[..close])));
+        attrs.push((key.to_owned(), attribute_value(&body[..close])));
         rest = &body[close + 1..];
     }
-    (name.to_string(), attrs)
+    (name.to_string(), attrs, !rest.is_empty())
 }
 
 /// XML 1.0 normalizes line endings first, then replaces each literal
