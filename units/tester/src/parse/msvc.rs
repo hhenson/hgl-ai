@@ -9,11 +9,14 @@ use regex::Regex;
 use super::{Found, Parsed, Severity, cmake, lines};
 
 static DIAG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*(?:\d+>)?(?P<file>[^()\s][^()]*?)\((?P<line>\d+)(?:,(?P<col>\d+))?(?:,\d+,\d+)?\)\s*:\s*(?P<sev>fatal error|error|warning)\s+(?P<code>[A-Z]+\d+)\s*:\s*(?P<msg>.*?)(?:\s+\[[^\]]+\])?\s*$").unwrap()
+    Regex::new(r"^\s*(?:\d+>)?(?P<file>(?:[A-Za-z]:)?[^:\s][^:]*?)\((?P<line>\d+)(?:,(?P<col>\d+))?(?:,\d+,\d+)?\)\s*:\s*(?P<sev>fatal error|error|warning)\s+(?P<code>[A-Z]+\d+)\s*:\s*(?P<msg>.*)$").unwrap()
 });
 static TOOL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*(?:\d+>)?(?P<file>[^:()]+?)\s*:\s*(?:command line )?(?P<sev>fatal error|error|warning)\s+(?P<code>[A-Z]+\d+)\s*:\s*(?P<msg>.*?)(?:\s+\[[^\]]+\])?\s*$").unwrap()
+    Regex::new(r"^\s*(?:\d+>)?(?P<file>(?:[A-Za-z]:)?[^:]+?)\s*:\s*(?:command line )?(?P<sev>fatal error|error|warning)\s+(?P<code>[A-Z]+\d+)\s*:\s*(?P<msg>.*)$").unwrap()
 });
+
+static PROJECT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\s+\[[^\[\]]+\.[a-z]*proj\]\s*$").unwrap());
 
 pub fn parse(log: &[u8]) -> Parsed {
     let all = lines(log);
@@ -29,7 +32,11 @@ pub fn parse(log: &[u8]) -> Parsed {
             } else {
                 Severity::Error
             };
-            let mut f = Found::new(sev, &c["msg"], l.start, l.end);
+            let message = &c["msg"];
+            let message = PROJECT
+                .find(message)
+                .map_or(message, |m| &message[..m.start()]);
+            let mut f = Found::new(sev, message, l.start, l.end);
             let file = c["file"].trim();
             if !matches!(file, "LINK" | "cl" | "lib" | "link" | "CL") {
                 f.file = Some(file.to_string());
