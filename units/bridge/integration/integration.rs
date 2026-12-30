@@ -582,6 +582,81 @@ async fn next(events: &mut Deliveries, wanted: impl Fn(&Value) -> bool) -> Messa
 }
 
 #[tokio::test]
+async fn cli_and_live_health_report_the_formatter_of_the_bridge_login() {
+    const SERIES: &str = env!("HGL_AI_RUST_SERIES");
+
+    let rig = Rig::new().await;
+    let bin = rig.dir.path().join("bin");
+    let distribution = rig.dir.path().join("toolchain/bin");
+    fs::create_dir_all(&distribution).unwrap();
+    let script = |file: &Path, body: &str| {
+        fs::write(file, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    script(
+        &distribution.join("rustc"),
+        &format!("[ \"$*\" = '--version' ] && echo 'rustc {SERIES}.2'"),
+    );
+    script(&distribution.join("rustfmt"), "[ \"$*\" = '--version' ]");
+    let rustup = bin.join("rustup");
+    let path = std::env::join_paths([
+        distribution.as_path(),
+        bin.as_path(),
+        Path::new("/usr/bin"),
+        Path::new("/bin"),
+    ])
+    .unwrap();
+    let command = || {
+        let mut command = rig.command();
+        command.env("PATH", &path);
+        command
+    };
+
+    let mut ups = rig.events("formatter-ups", "evt.bridge.up").await;
+    let running = Program(command().spawn().unwrap());
+    let up = next(&mut ups, |_| true).await;
+    let id = &up.body["id"];
+
+    let check_both = async |level, detail| {
+        let cli = command().args(["health", "--json"]).output().unwrap();
+        assert!(cli.status.success(), "{cli:?}");
+        let cli: Value = serde_json::from_slice(&cli.stdout).unwrap();
+        for health in [cli, rig.health(id).await] {
+            let row = health["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|check| check["name"] == "rustfmt")
+                .unwrap();
+            assert_eq!(row["level"], level, "{health}");
+            assert!(row["detail"].as_str().unwrap().contains(detail), "{health}");
+            if level == "warn" {
+                let fix = row["fix"].as_str().unwrap();
+                assert!(fix.contains("bridge login"), "{health}");
+                assert!(
+                    fix.contains(&format!(
+                        "rustup toolchain install {SERIES} --component rustfmt"
+                    )),
+                    "{health}"
+                );
+            }
+        }
+    };
+    check_both("ok", "toolchain/bin").await;
+
+    fs::remove_file(distribution.join("rustfmt")).unwrap();
+    script(
+        &rustup,
+        &format!("[ \"$*\" = 'run {SERIES} rustfmt --version' ]"),
+    );
+    check_both("ok", "through rustup").await;
+
+    script(&rustup, "exit 1");
+    check_both("warn", SERIES).await;
+    assert!(running.stop().success());
+}
+
+#[tokio::test]
 async fn the_program_answers_health_and_serves_a_bound_worker_across_a_restart() {
     let rig = Rig::new().await;
     let mut ups = rig.events("ups", "evt.bridge.up").await;
