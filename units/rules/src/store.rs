@@ -27,6 +27,7 @@ pub enum Input<'a> {
     Initialize,
     Request(&'a Message),
     Tick(Time),
+    HeadChanged,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -454,6 +455,20 @@ pub(crate) async fn apply_with_waiver_readers(
                     json!({"verb":"ended","keys":[format!("dispatch_hold.{id}")],"by":"rules","reason":reason}),
                 ))
             }
+            Input::HeadChanged => {
+                let mut next = old.clone();
+                if !waiver::prune_superseded(h, &mut next).await? {
+                    return Ok(Reply::done());
+                }
+                ensure!(
+                    !legacy,
+                    "waiver cleanup needs owner repair of legacy review"
+                );
+                Ok((
+                    next,
+                    json!({"verb":"ended","keys":["waivers"],"by":"rules","reason":"pull request head changed"}),
+                ))
+            }
             Input::Request(m) => 'edit: {
                 if legacy && !(edit::owner(m) && m.body["key"] == "review") {
                     break 'edit Err(anyhow::anyhow!(
@@ -541,7 +556,9 @@ pub(crate) async fn apply_with_waiver_readers(
         let prepared = async {
             let (mut document, mut event) = planned?;
             let expired = waiver::prune(&mut document, now);
-            let superseded = if matches!(input, Input::Request(_)) && event["verb"] == "revert" {
+            let superseded = if matches!(input, Input::HeadChanged)
+                || matches!(input, Input::Request(_)) && event["verb"] == "revert"
+            {
                 false // Already normalized before authorization and comparison.
             } else {
                 waiver::prune_superseded(h, &mut document).await?

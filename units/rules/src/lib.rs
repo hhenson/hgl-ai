@@ -115,6 +115,13 @@ impl Unit for Rules {
             "evt.scheduler.tick" if m.env.sender == "scheduler" => {
                 store::expire(h, m.env.time).await
             }
+            "evt.forge.pr" if m.env.sender == "forge" => {
+                if m.body["kind"] == "pull-request-synchronized" {
+                    store::apply(h, store::Input::HeadChanged).await.map(|_| ())
+                } else {
+                    Ok(())
+                }
+            }
             _ => return Handled::Refused("unexpected sender or event".into()),
         };
         match result {
@@ -133,7 +140,7 @@ pub async fn start(h: Arc<dyn Hub>) -> hub::Result<Running> {
         }
     }
     Service::new("rules", env!("CARGO_PKG_VERSION"), h)
-        .consume(&["evt.scheduler.tick", "evt.bridge.account"])
+        .consume(&["evt.scheduler.tick", "evt.bridge.account", "evt.forge.pr"])
         .start(Rules)
         .await
 }
