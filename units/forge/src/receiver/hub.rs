@@ -8,8 +8,8 @@
 //! "No" counts only if the stream could still answer. It must be the one that
 //! the lander read, and must have lost nothing that it stored after the place.
 mod scoped;
-pub(super) use scoped::Tasks;
 pub use scoped::scoped_events;
+pub(super) use scoped::{Related, Tasks, related};
 
 use super::Config;
 use anyhow::{Context, Result, bail, ensure};
