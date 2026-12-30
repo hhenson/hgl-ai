@@ -23,6 +23,9 @@ pub(crate) struct Position {
     pub stack: String,
     pub jobs: Vec<Job>,
     pub compiled: bool,
+    /// A finished position whose replacement has not yet acquired a slot.
+    #[serde(default)]
+    pub waiting_slot: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -39,6 +42,8 @@ pub(crate) struct Job {
     #[serde(default)]
     pub hold: Option<String>,
     pub retry: Option<Time>,
+    #[serde(default)]
+    pub retry_run: Option<Time>,
     pub gate: Option<Handoff>,
 }
 
@@ -101,7 +106,7 @@ impl Book {
     pub fn running(&self) -> usize {
         self.rows
             .iter()
-            .filter(|r| !r.compiled && !r.jobs.is_empty())
+            .filter(|r| !r.compiled && !r.waiting_slot && !r.jobs.is_empty())
             .count()
     }
 
@@ -178,7 +183,7 @@ impl Book {
             let was = self.retired.len();
             self.retired
                 .extend(self.rows.drain(cut..).flat_map(|p| p.jobs));
-            self.fresh = true;
+            self.fresh = cut != 0;
             self.fences
                 .extend(self.retired[was..].iter().map(|job| job.id.clone()));
         }
@@ -191,6 +196,7 @@ impl Book {
         if let Some(last) = self.rows.iter().position(|r| r.member.staged.merge == tip) {
             self.retired
                 .extend(self.rows.drain(..=last).flat_map(|r| r.jobs));
+            self.fresh &= !self.rows.is_empty();
         }
     }
 
@@ -213,8 +219,8 @@ impl Book {
         let changed = same < self.rows.len();
         self.retired
             .extend(self.rows.drain(same..).flat_map(|r| r.jobs));
-        if changed {
-            self.fresh = true;
+        if same == 0 || changed {
+            self.fresh = same != 0;
         }
         if same == members.len() {
             return;
@@ -229,6 +235,7 @@ impl Book {
             stack: stack.clone(),
             jobs: Vec::new(),
             compiled: false,
+            waiting_slot: false,
         }));
     }
 }

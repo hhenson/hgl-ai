@@ -171,6 +171,9 @@ pub(crate) struct Red {
     pub members: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub back: Option<String>,
+    /// Successor requests whose saved compiles stood above a refusal on this main.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub restack: BTreeSet<String>,
 }
 
 impl Red {
@@ -191,6 +194,8 @@ impl Red {
             .difference(&next)
             .any(|old| Some(old) != back.as_ref());
         self.charged = !joined && !left;
+        self.restack
+            .retain(|id| queue.asks().iter().any(|a| &a.request == id));
         self.members = next;
     }
 }
@@ -1193,6 +1198,13 @@ impl Kept {
         Ok(())
     }
 
+    fn settle_tip(&mut self, tip: &str, ask: &LandAsk) -> Result<()> {
+        self.ahead.landed(tip);
+        self.replace_gate(None);
+        self.queue.settle(ask, true)?;
+        Ok(())
+    }
+
     fn replace_gate(&mut self, gate: Option<TrainGate>) {
         let (_, charged) = self.spent();
         let extra = Cost::of(&self.train_jobs, &self.train_answers, charged).extra();
@@ -1227,6 +1239,7 @@ impl Kept {
     /// The count of this gate's main, begun here if there is none.
     fn red(&mut self, gate: &TrainGate) -> &mut Red {
         self.train_red.get_or_insert_with(|| Red {
+            restack: BTreeSet::new(),
             main: gate.members[0].staged.main.clone(),
             builds: 0,
             charged: false,
@@ -2483,6 +2496,13 @@ impl Journal {
         &self.kept.ahead
     }
 
+    pub(crate) fn restacking(&self, request: &str) -> bool {
+        self.kept
+            .train_red
+            .as_ref()
+            .is_some_and(|red| red.restack.contains(request))
+    }
+
     /// Charge once, in the same revision as the first durable send intent.
     pub(crate) async fn pin_ahead(
         &mut self,
@@ -2512,10 +2532,22 @@ impl Journal {
         );
         self.queue().refusable(ask)?;
         let mut kept = self.kept.clone();
-        if let Some(gate) = self.train_gate()
-            && gate.members.iter().any(|m| m.request == ask.request)
-        {
-            kept.red(gate).back = Some(ask.request.clone());
+        if let Some(gate) = self.train_gate() {
+            let red = kept.red(gate);
+            if gate.members.iter().any(|m| m.request == ask.request) {
+                red.back = Some(ask.request.clone());
+            }
+            let above = self
+                .ahead()
+                .rows
+                .iter()
+                .skip_while(|p| p.member.request != ask.request)
+                .skip(1);
+            red.restack.extend(
+                above
+                    .filter(|p| !p.jobs.is_empty())
+                    .map(|p| p.member.request.clone()),
+            );
         }
         kept.refusal = Some(Refusal {
             ask: ask.clone(),
@@ -3522,6 +3554,14 @@ impl Journal {
         Ok(self.record().filter(|r| r.state == State::Landed))
     }
 
+    #[cfg(test)]
+    pub(crate) async fn confirmed_tip(&mut self, tip: &str, ask: &LandAsk) -> Result<()> {
+        let mut kept = self.kept.clone();
+        let active = kept.queue.begin(ask)?;
+        kept.settle_tip(tip, &active)?;
+        self.save(kept).await
+    }
+
     pub async fn finish(&mut self, remote: &Remotes) -> Result<()> {
         let mut record = self
             .recover(remote)
@@ -3566,9 +3606,7 @@ impl Journal {
                 }
                 record.archive_overlaps(self.hub.as_ref()).await?;
             }
-            kept.ahead.landed(&record.staged.merge);
-            kept.replace_gate(None);
-            kept.queue.settle(&record.ask, true)?;
+            kept.settle_tip(&record.staged.merge, &record.ask)?;
             if record.train.as_ref().is_some_and(|train| !train.stack) {
                 let open: BTreeSet<_> = kept.queue.asks().iter().map(|ask| &ask.request).collect();
                 for member in &mut kept.train {

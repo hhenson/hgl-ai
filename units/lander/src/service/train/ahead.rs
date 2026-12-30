@@ -210,6 +210,7 @@ impl Lander {
                 refusal: None,
                 hold: None,
                 retry: None,
+                retry_run: None,
                 gate: None,
             });
         }
@@ -342,6 +343,61 @@ impl CompileSource for Remotes {
     }
 }
 
+fn work_at<'a>(
+    j: &'a Journal,
+    members: &[Admission],
+    gate: &TrainGate,
+    later: bool,
+    i: usize,
+) -> Result<(TrainGate, &'a LandAsk)> {
+    let start = if later { gate.members.len() } else { 0 };
+    let member = &members[i];
+    let ask = j
+        .queue()
+        .asks()
+        .iter()
+        .find(|a| a.request == member.request && a.head == member.staged.head)
+        .context("missing compile ask")?;
+    Ok((
+        TrainGate {
+            members: members[start..=i].to_vec(),
+            platforms: gate.platforms.clone(),
+            search: None,
+            restart: None,
+        },
+        ask,
+    ))
+}
+
+/// A tester can claim a run between our read and cancellation. It reads
+/// the durable build mark at admission, including after a takeover.
+async fn stop_siblings(
+    h: &dyn Hub,
+    jobs: &[Job],
+    runs: &[Value],
+    failures: &[plan::TrainFailure],
+    reason: &str,
+    until: Time,
+) -> Result<()> {
+    let mut marked = BTreeMap::new();
+    for job in jobs {
+        if job.gate.is_some() && !failures.iter().any(|f| f.build == job.build()) {
+            let why = cancel::mark(h, job.build(), reason).await?;
+            marked.insert(job.build(), why);
+        }
+    }
+    let mut stops = Vec::new();
+    for run in runs {
+        let build = run["build"].as_str().context("missing sibling build")?;
+        let why = marked.get(build).context("unowned sibling run")?;
+        stops.push(cancel::interrupt(h, "tester", run, why, until));
+    }
+    for result in join_all(stops).await {
+        result?;
+    }
+    Ok(())
+}
+
 pub(super) struct Look<'a, R> {
     pub config: CompileAhead,
     pub settings: &'a Settings,
@@ -378,7 +434,8 @@ impl Lander {
         } = look;
         let n = gate.members.len();
         let mut book = j.ahead().clone();
-        let limit = cfg.length.min(batch.limit()).min(successor);
+        // Formation already applied both limits and revalidated the pinned suffix.
+        let limit = successor;
         let end = if later {
             j.train().len().min(n.saturating_add(limit))
         } else {
@@ -453,21 +510,9 @@ impl Lander {
                     .insert(row.member.staged.pr, format!("compiled: {ids}"));
                 continue;
             }
-            let start = if later { n } else { 0 };
-            let prefix = TrainGate {
-                members: members[start..=i].to_vec(),
-                platforms: gate.platforms.clone(),
-                search: None,
-                restart: None,
-            };
-            let member = prefix.tip();
             let row = &mut book.rows[i];
-            let ask = j
-                .queue()
-                .asks()
-                .iter()
-                .find(|a| a.request == row.member.request)
-                .context("missing compile ask")?;
+            let (prefix, ask) = work_at(j, &members, gate, later, i)?;
+            let member = prefix.tip();
             if row.jobs.is_empty() {
                 if busy >= cfg.at_once {
                     train
@@ -479,7 +524,7 @@ impl Lander {
                 row.jobs = self
                     .prepare_jobs(remote, &prefix, ask, &row.stack, cfg, None)
                     .await?;
-                if charged && !later {
+                if (charged && !later) || j.restacking(&ask.request) {
                     extra += row.jobs.len();
                 }
                 busy += 1;
@@ -596,10 +641,13 @@ impl Lander {
                 }
                 return Ok(Progress::Waiting);
             }
-            if compiled && !row.compiled {
-                busy = busy.saturating_sub(1);
-            } else if !compiled && row.compiled {
-                busy += 1;
+            if compiled {
+                if !row.compiled && !row.waiting_slot {
+                    busy = busy.saturating_sub(1);
+                }
+                row.waiting_slot = false;
+            } else if row.compiled {
+                row.waiting_slot = true;
             }
             row.compiled = compiled;
             ready &= compiled;
@@ -702,7 +750,18 @@ impl Lander {
                     || (r.value["reused"].is_object()
                         && plan::run_replaced(self.hub.as_ref(), run).await?)
                 {
-                    replacements.insert((n - 1, k));
+                    let retry = job
+                        .retry_run
+                        .get_or_insert_with(|| self.now() + seconds(s.figures.retry_seconds));
+                    if self.now() >= *retry {
+                        replacements.insert((n - 1, k));
+                    } else {
+                        train
+                            .notes
+                            .entry(row.member.staged.pr)
+                            .or_default()
+                            .push_str(", waiting to retry stopped test");
+                    }
                     continue;
                 }
                 if !matches!(r.value["status"].as_str(), Some("pass" | "fail")) {
@@ -763,13 +822,15 @@ impl Lander {
                     let reason = format!("ended: the gate failed on {}", failures[0].platform);
                     let until = self.now() + seconds(s.figures.ask_seconds);
                     j.refresh().await?;
-                    for result in join_all(runs.iter().map(|run| {
-                        cancel::interrupt(self.hub.as_ref(), "tester", run, &reason, until)
-                    }))
-                    .await
-                    {
-                        result?;
-                    }
+                    stop_siblings(
+                        self.hub.as_ref(),
+                        &row.jobs,
+                        &runs,
+                        &failures,
+                        &reason,
+                        until,
+                    )
+                    .await?;
                 }
                 // Every admission without a visible run must be fenced
                 // before isolation. A concurrent admission wins the lock.
@@ -802,30 +863,19 @@ impl Lander {
             if cfg.at_once == 0 {
                 continue;
             }
-            if book.rows[i].compiled {
-                if busy >= cfg.at_once {
-                    continue;
-                }
-                busy += 1;
-            }
             let row = &mut book.rows[i];
+            let needs_slot = row.compiled || row.waiting_slot;
+            if needs_slot && busy >= cfg.at_once {
+                train
+                    .notes
+                    .insert(row.member.staged.pr, "waiting for a retry slot".into());
+                continue;
+            }
             let job = &row.jobs[k];
             if !self.ended_before_retry(job, &s.figures).await? {
                 continue;
             }
-            let start = if later { n } else { 0 };
-            let prefix = TrainGate {
-                members: members[start..=i].to_vec(),
-                platforms: gate.platforms.clone(),
-                search: None,
-                restart: None,
-            };
-            let ask = j
-                .queue()
-                .asks()
-                .iter()
-                .find(|a| a.request == row.member.request)
-                .context("missing retry ask")?;
+            let (prefix, ask) = work_at(j, &members, gate, later, i)?;
             let mut replacement = self
                 .prepare_jobs(remote, &prefix, ask, &row.stack, cfg, Some(k))
                 .await?
@@ -835,6 +885,10 @@ impl Lander {
                 extra += 1;
             }
             replacement.refusal.clone_from(&job.refusal);
+            if needs_slot {
+                busy += 1;
+            }
+            row.waiting_slot = false;
             row.jobs[k] = replacement;
             row.compiled = false;
             pending.push((i, k));

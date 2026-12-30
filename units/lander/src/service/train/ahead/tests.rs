@@ -65,6 +65,7 @@ fn job() -> Job {
         until: Time::UNIX_EPOCH + seconds(60),
         sent: Time::UNIX_EPOCH,
         retry: None,
+        retry_run: None,
         gate: None,
         accepted: false,
         declined: false,
@@ -320,46 +321,125 @@ async fn record_compile(
     Ok(msg)
 }
 
+struct Peer {
+    memory: hub::memory::MemoryHub,
+    clock: ScriptedClock,
+    lander: Arc<Lander>,
+    settings: Settings,
+    _files: [tempfile::NamedTempFile; 2],
+}
+
+impl Peer {
+    async fn open() -> Result<Self> {
+        use hgl_ai_kit::hub::memory::MemoryHub;
+        let (memory, clock) = MemoryHub::scripted();
+        memory.only("req.>", &["lander"]);
+        memory.unit("builder", "builder", true);
+        memory.unit("tester", "tester", true);
+        let h: Arc<dyn Hub> = Arc::new(memory.connect("lander"));
+        let file = tempfile::NamedTempFile::new()?;
+        let rules = tempfile::NamedTempFile::new()?;
+        std::fs::write(
+            rules.path(),
+            toml::to_string(&fixture!(
+                "lander/file.lander.landing.v1.examples/ok/repository-only"
+            ))?,
+        )?;
+        std::fs::write(
+            file.path(),
+            format!(
+                "[lander]\nlanding='{}'\nfull_name='Acme/{{repo}}'\nhub={{url='nats://hub',credential='seed'}}\nforge={{url='https://forge/{{repo}}.git'}}\nmirror={{url='https://second/{{repo}}.git'}}\ntrain_repositories=['demo']\n[lander.compile_ahead.demo]\nat_once=3\n",
+                rules.path().display()
+            ),
+        )?;
+        let lander = Lander::open(h, Box::new(Hosts), Live::open(file.path())?).await?;
+        let mut settings = lander.settings.current();
+        settings.figures.ask_seconds = 0;
+
+        Ok(Self {
+            memory,
+            clock,
+            lander,
+            settings,
+            _files: [file, rules],
+        })
+    }
+
+    async fn take(&self, holder: &str) -> Result<Journal> {
+        Journal::acquire(self.lander.hub.clone(), "demo", holder, seconds(60)).await
+    }
+
+    async fn step(
+        &self,
+        j: &mut Journal,
+        later: bool,
+        proof: &BTreeMap<String, Message>,
+        events: &[&Message],
+    ) -> Result<Progress> {
+        self.drive(j, &mut Train::default(), later, proof, events)
+            .await
+    }
+    async fn drive(
+        &self,
+        j: &mut Journal,
+        train: &mut Train,
+        later: bool,
+        proof: &BTreeMap<String, Message>,
+        events: &[&Message],
+    ) -> Result<Progress> {
+        let gate = j.train_gate().unwrap().clone();
+        let look = Look {
+            config: self.settings.compile_ahead["demo"],
+            settings: &self.settings,
+            remote: &StagedSource,
+            gate: &gate,
+            later,
+            successor: j.train().len() - gate.members.len(),
+            pinned: !later,
+            batch: Batch::Rules(3),
+            events,
+            compiled_events: proof,
+        };
+        Box::pin(self.lander.ahead(j, look, train)).await
+    }
+
+    fn sent(&self, kind: &str) -> usize {
+        self.memory
+            .sent_calls()
+            .iter()
+            .filter(|(subject, _)| subject.ends_with(kind))
+            .count()
+    }
+}
+
+async fn enqueue(j: &mut Journal, m: &Admission, seq: u64, clock: &ScriptedClock) -> Result<()> {
+    let mut value = fixture!("lander/req.lander.land.v1.examples/ok/reopened-task");
+    value["env"]["id"] = json!(m.request);
+    value["env"]["about"] =
+        json!({"pr":m.staged.pr,"issue":100+m.staged.pr,"repo":"demo","head":m.staged.head});
+    let msg = Message::decode(
+        value.to_string().as_bytes(),
+        Place::new(hub::memory::REQUESTS, seq),
+    )
+    .map_err(anyhow::Error::msg)?;
+    j.enqueue(&msg, clock.now()).await?;
+
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn takeover_during_successor_failure_and_release() -> Result<()> {
-    use hgl_ai_kit::hub::memory::MemoryHub;
-    let (memory, clock) = MemoryHub::scripted();
-    memory.only("req.>", &["lander"]);
-    memory.unit("builder", "builder", true);
-    let h: Arc<dyn Hub> = Arc::new(memory.connect("lander"));
-    let file = tempfile::NamedTempFile::new()?;
-    let rules = tempfile::NamedTempFile::new()?;
-    std::fs::write(
-        rules.path(),
-        toml::to_string(&fixture!(
-            "lander/file.lander.landing.v1.examples/ok/repository-only"
-        ))?,
-    )?;
-    std::fs::write(
-        file.path(),
-        format!(
-            "[lander]\nlanding='{}'\nfull_name='Acme/{{repo}}'\nhub={{url='nats://hub',credential='seed'}}\nforge={{url='https://forge/{{repo}}.git'}}\nmirror={{url='https://second/{{repo}}.git'}}\ntrain_repositories=['demo']\n[lander.compile_ahead.demo]\nat_once=3\n",
-            rules.path().display()
-        ),
-    )?;
-    let lander = Lander::open(h.clone(), Box::new(Hosts), Live::open(file.path())?).await?;
-    let mut settings = lander.settings.current();
-    settings.figures.ask_seconds = 0;
-    let take = |who| Journal::acquire(h.clone(), "demo", who, seconds(60));
+    let peer = Peer::open().await?;
+    let memory = &peer.memory;
+    let lander = &peer.lander;
+    let settings = &peer.settings;
+    let clock = &peer.clock;
+    let take = |holder| peer.take(holder);
     let mut j = take("first").await?;
     let (_, _, mut gate) = formation::tests::gated(&["bravo"; 3])?;
     let all = gate.members.clone();
     for m in &all {
-        let mut value = fixture!("lander/req.lander.land.v1.examples/ok/reopened-task");
-        value["env"]["id"] = json!(m.request);
-        value["env"]["about"] =
-            json!({"pr":m.staged.pr,"issue":100+m.staged.pr,"repo":"demo","head":m.staged.head});
-        let msg = Message::decode(
-            value.to_string().as_bytes(),
-            Place::new(hub::memory::REQUESTS, m.staged.pr),
-        )
-        .map_err(anyhow::Error::msg)?;
-        j.enqueue(&msg, clock.now()).await?;
+        enqueue(&mut j, m, m.staged.pr, clock).await?;
     }
     gate.members.truncate(1);
     j.save_train(all.clone(), Some(gate.clone()), Default::default())
@@ -370,27 +450,9 @@ async fn takeover_during_successor_failure_and_release() -> Result<()> {
                        t: &mut Train,
                        later: bool,
                        proof: &BTreeMap<String, Message>| {
-        let look = Look {
-            config: settings.compile_ahead["demo"],
-            settings: &settings,
-            remote: &StagedSource,
-            gate: &gate,
-            later,
-            successor: 2,
-            pinned: !later,
-            batch: Batch::Rules(3),
-            events: &[],
-            compiled_events: proof,
-        };
-        Box::pin(lander.ahead(journal, look, t)).await
+        peer.drive(journal, t, later, proof, &[]).await
     };
-    let count = || {
-        memory
-            .sent_calls()
-            .iter()
-            .filter(|(kind, _)| kind == "req.builder.run")
-            .count()
-    };
+    let count = || peer.sent("req.builder.run");
     drive(&mut j, &mut train, false, &events).await?;
     drive(&mut j, &mut train, true, &events).await?;
     assert_eq!(count(), 3);
@@ -500,7 +562,7 @@ async fn takeover_during_successor_failure_and_release() -> Result<()> {
         drive(&mut j, &mut train, true, &events).await?;
         assert_ne!(j.ahead().rows[1].jobs[0].id, old.id);
         assert_eq!(j.ahead().rows[0].jobs[0].id, tip.id);
-        assert_eq!(j.train_spent().0, step + 1);
+        assert_eq!(j.train_spent().0, step + 2);
         assert_eq!(count(), 5 + step);
         assert!(train.failed_compile.is_none());
     }
@@ -538,5 +600,278 @@ fn changing_platform_or_checks_retires_once_and_keeps_the_release_fence() -> Res
         book.reconcile(&gate.members, 1, false, next, !change_platform);
         assert_ne!(book.rows[0].stack, generation);
     }
+    Ok(())
+}
+
+async fn staged_pair(peer: &Peer) -> Result<(Journal, TrainGate)> {
+    let mut j = peer.take("initial").await?;
+    let (_, _, all) = formation::tests::gated(&["bravo"; 2])?;
+    for m in &all.members {
+        enqueue(&mut j, m, m.staged.pr, &peer.clock).await?;
+    }
+    let mut first = all.clone();
+    first.members.truncate(1);
+    j.save_train(all.members.clone(), Some(first), Default::default())
+        .await?;
+    for later in [false, true] {
+        peer.step(&mut j, later, &BTreeMap::new(), &[]).await?;
+    }
+    assert_eq!(peer.sent("req.builder.run"), 2);
+    Ok((j, all))
+}
+
+async fn finish_run(peer: &Peer, job: &Job) -> Result<Message> {
+    let builder = peer.memory.connect("builder.lab1");
+    let key = format!("doc.builder.build.{}", job.build());
+    let mut doc = builder.doc_get(&key).await?.unwrap();
+    let mut admission =
+        fixture!("builder/doc.builder.build.v4.examples/ok/gate-accepted")["gate"].clone();
+    let gate = job.gate.as_ref().unwrap();
+    admission["request"]["body"] = gate.body.clone();
+    admission["request"]["env"]["id"] = json!(gate.id);
+    admission["request"]["env"]["about"] = json!(job.about);
+    doc.value["gate"] = admission;
+    let mut run = fixture!("tester/doc.tester.run.v2.examples/ok/kept-gate");
+    for key in ["unit", "head", "base_sha", "tree"] {
+        run[key] = doc.value[key].clone();
+    }
+    run["asked"]["event"]["unit"] = job.body["unit"].clone();
+    run["asked"]["event"]["build"] = json!(job.build());
+    run["build"] = json!(job.build());
+    run["steps"] = json!([{"name":"unit","status":"pass"}]);
+    run["recipe_rev"] = gate.body["test_rev"].clone();
+    builder.doc_update(&key, doc.value, doc.revision).await?;
+    let mut event = fixture!("tester/evt.tester.verdict.v1.examples/ok/kept-gate");
+    event["env"]["about"] = json!(job.about);
+    event["body"] = run.clone();
+    event["body"].as_object_mut().unwrap().remove("asked");
+    event["body"]["word"] = json!("pass");
+    let id = run["id"].as_str().unwrap();
+    peer.memory
+        .connect("tester.test-a")
+        .doc_create(&format!("doc.tester.run.{id}"), run)
+        .await?;
+    Message::decode(event.to_string().as_bytes(), Place::new("EVT", 120))
+        .map_err(anyhow::Error::msg)
+}
+
+#[tokio::test(start_paused = true)]
+async fn landing_promotes_only_the_predicted_base_and_takeover_recovers_the_gate() -> Result<()> {
+    for matches in [true, false] {
+        let peer = Peer::open().await?;
+        let (mut j, mut next) = staged_pair(&peer).await?;
+        let front = next.members.remove(0);
+        let mut proofs = BTreeMap::new();
+        let row = &j.ahead().rows[1];
+        let id = row.jobs[0].build().to_owned();
+        let built = record_compile(&peer.memory.connect("builder.lab1"), row, false).await?;
+        proofs.insert(id.clone(), built.clone());
+        peer.step(&mut j, true, &proofs, &[]).await?;
+        assert!(j.ahead().rows[1].compiled);
+        let ask = j.queue().asks()[0].clone();
+        let landed = if matches {
+            front.staged.merge
+        } else {
+            "a".repeat(40)
+        };
+        j.confirmed_tip(&landed, &ask).await?;
+        j.release().await?;
+        let mut j = peer.take("after-landing").await?;
+        next.members[0].overlaps.clear();
+        if !matches {
+            next.members[0].staged.main = landed;
+            next.members[0].staged.merge = "b".repeat(40);
+            next.members[0].staged.tree = "c".repeat(40);
+        }
+        j.save_train(next.members.clone(), Some(next), Default::default())
+            .await?;
+        peer.step(&mut j, false, &proofs, &[&built]).await?;
+        if !matches {
+            assert!(j.ahead().rows.is_empty());
+            assert_eq!(peer.sent("ask.gate"), 0);
+            let builder = peer.memory.connect("builder.lab1");
+            let key = format!("doc.builder.build.{id}");
+            let mut old = builder.doc_get(&key).await?.unwrap();
+            old.value["reservation_ended"] = json!({"reason":"release","at":"20261218T164530Z"});
+            builder.doc_update(&key, old.value, old.revision).await?;
+            peer.lander
+                .clean_ahead(&mut j, &peer.settings.figures, false)
+                .await?;
+            peer.step(&mut j, false, &proofs, &[]).await?;
+            assert_eq!(peer.sent("req.builder.run"), 3);
+            assert_ne!(j.ahead().rows[0].jobs[0].build(), id);
+            continue;
+        }
+        assert_eq!(peer.sent("ask.gate"), 1);
+        let verdict = finish_run(&peer, &j.ahead().rows[0].jobs[0]).await?;
+        j.release().await?;
+        let mut j = peer.take("after-verdict").await?;
+        let progress = peer
+            .step(&mut j, false, &proofs, &[&built, &verdict])
+            .await?;
+        assert!(matches!(progress, Progress::Passed(_)));
+        assert_eq!(peer.sent("req.builder.run"), 2);
+        assert_eq!(peer.sent("ask.gate"), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn moved_head_fences_only_the_suffix_and_a_conflict_ends_only_its_ask() -> Result<()> {
+    let peer = Peer::open().await?;
+    let (mut j, mut all) = staged_pair(&peer).await?;
+    let first = j.ahead().rows[0].clone();
+    let old = j.ahead().rows[1].jobs[0].clone();
+    let moved = &mut all.members[1];
+    moved.request = "ask-moved".into();
+    moved.visit = "visit-moved".into();
+    moved.staged.head = "f".repeat(40);
+    moved.staged.merge = "e".repeat(40);
+    enqueue(&mut j, moved, 3, &peer.clock).await?;
+    let gate = j.train_gate().cloned();
+    j.save_train(all.members, gate, Default::default()).await?;
+    peer.step(&mut j, true, &BTreeMap::new(), &[]).await?;
+    assert_eq!(j.ahead().retired, [old]);
+    j.release().await?;
+    let mut j = peer.take("restack").await?;
+    peer.lander
+        .clean_ahead(&mut j, &peer.settings.figures, false)
+        .await?;
+    peer.step(&mut j, true, &BTreeMap::new(), &[]).await?;
+    assert_eq!(peer.sent("req.builder.run"), 3);
+    assert_eq!(j.ahead().rows[0], first);
+    let ask = j.queue().asks()[1].clone();
+    j.release().await?;
+    let repo = peer.lander.repo("demo");
+    let mut judged = Judged {
+        main: Some(first.member.staged.main.clone()),
+        prefix_conflict: true,
+        ..Default::default()
+    };
+    judged
+        .standing
+        .take::<()>(6, Err(conflict(true, "conflicts with #1")));
+    let (end, why) = judged.standing.end().context("missing conflict decision")?;
+    peer.lander
+        .terminal(&repo, &peer.settings, &ask, &judged, end, &why)
+        .await?;
+    let mut slot = repo.slot.lock().await;
+    peer.lander.let_go("demo", &mut slot).await;
+    drop(slot);
+    let j = peer.take("after-conflict").await?;
+    assert_eq!(j.queue().asks().len(), 1);
+    assert_eq!(j.queue().asks()[0].pr, 1);
+    assert_eq!(peer.sent("evt.lander.refused"), 1);
+    assert_eq!(peer.sent("req.builder.run"), 3);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopped_test_waits_through_takeover_before_retrying() -> Result<()> {
+    let peer = Peer::open().await?;
+    let (mut j, _) = staged_pair(&peer).await?;
+    let builder = peer.memory.connect("builder.lab1");
+    let built = record_compile(&builder, &j.ahead().rows[0], false).await?;
+    let id = j.ahead().rows[0].jobs[0].build().to_owned();
+    let proofs = BTreeMap::from([(id.clone(), built)]);
+    peer.step(&mut j, false, &proofs, &[]).await?;
+    let verdict = finish_run(&peer, &j.ahead().rows[0].jobs[0]).await?;
+    let tester = peer.memory.connect("tester.test-a");
+    let key = format!("doc.tester.run.{}", verdict.body["id"].as_str().unwrap());
+    let mut doc = tester.doc_get(&key).await?.unwrap();
+    doc.value["status"] = json!("stopped");
+    tester.doc_update(&key, doc.value, doc.revision).await?;
+    let key = format!("doc.builder.build.{id}");
+    let mut build = builder.doc_get(&key).await?.unwrap();
+    build.value["reservation_ended"] = json!({"reason":"release","at":"20261218T164530Z"});
+    builder
+        .doc_update(&key, build.value, build.revision)
+        .await?;
+    peer.step(&mut j, false, &proofs, &[]).await?;
+    let deadline = peer.clock.now() + seconds(peer.settings.figures.retry_seconds);
+    assert_eq!(j.ahead().rows[0].jobs[0].retry_run, Some(deadline));
+    j.release().await?;
+    let mut j = peer.take("before-retry").await?;
+    peer.clock.set(deadline - seconds(1));
+    peer.step(&mut j, false, &proofs, &[]).await?;
+    assert_eq!(peer.sent("req.builder.run"), 2);
+    peer.clock.set(deadline);
+    peer.step(&mut j, false, &proofs, &[]).await?;
+    assert_eq!(peer.sent("req.builder.run"), 3);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_marks_a_claim_in_flight_and_uses_the_first_reason() -> Result<()> {
+    let peer = Peer::open().await?;
+    let h = peer.lander.hub.as_ref();
+    let mut first = job();
+    first.gate = Some(Handoff {
+        id: "gate".into(),
+        host: "lab1".into(),
+        body: json!({}),
+    });
+    let mut second = first.clone();
+    second.body["id"] = json!("20261218-164114-a70107");
+    let prior = "ended: the gate failed on linux-x86_64";
+    cancel::mark(h, first.build(), prior).await?;
+    let run = json!({"build":first.build(),"id":"20261218-164510-a70106","host":"test-a"});
+    let jobs = [first, second];
+    let reason = "ended: the gate failed on macos-arm64";
+    // No tester replies. The durable marks must already cover both builds.
+    assert!(
+        stop_siblings(h, &jobs, &[run], &[], reason, peer.clock.now())
+            .await
+            .is_err()
+    );
+    assert!(cancel::is_stopped(h, jobs[1].build()).await?);
+    let sent = peer
+        .memory
+        .stored()
+        .into_iter()
+        .find(|m| m.subject.ends_with("ask.cancel"))
+        .unwrap()
+        .decode()
+        .unwrap();
+    assert_eq!(sent.body["reason"], prior);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn expiry_cannot_take_a_slot_already_used_by_the_successor() -> Result<()> {
+    let mut peer = Peer::open().await?;
+    let (mut j, _) = staged_pair(&peer).await?;
+    let builder = peer.memory.connect("builder.lab1");
+    let built = record_compile(&builder, &j.ahead().rows[0], false).await?;
+    let id = j.ahead().rows[0].jobs[0].build().to_owned();
+    let proofs = BTreeMap::from([(id.clone(), built)]);
+    peer.step(&mut j, false, &proofs, &[]).await?;
+    let key = format!("doc.builder.build.{id}");
+    let mut doc = builder.doc_get(&key).await?.unwrap();
+    doc.value["reservation_ended"] = json!({"reason":"release","at":"20261218T164530Z"});
+    builder.doc_update(&key, doc.value, doc.revision).await?;
+    let path = peer._files[0].path();
+    std::fs::write(
+        path,
+        std::fs::read_to_string(path)?.replace("at_once=3", "at_once=1"),
+    )?;
+    peer.settings = peer.lander.settings.current();
+    peer.settings.figures.ask_seconds = 0;
+    j.release().await?;
+    peer.clock
+        .advance(seconds(peer.settings.figures.retry_seconds));
+    for holder in ["expired", "waiting"] {
+        let mut j = peer.take(holder).await?;
+        peer.step(&mut j, false, &proofs, &[]).await?;
+        assert_eq!(j.ahead().running(), 1);
+        assert!(j.ahead().rows[0].waiting_slot);
+        assert_eq!(peer.sent("req.builder.run"), 2);
+        j.release().await?;
+    }
+    let mut j = peer.take("drain").await?;
+    peer.lander
+        .clean_ahead(&mut j, &peer.settings.figures, true)
+        .await?;
+    assert_eq!(j.ahead(), &Book::default());
     Ok(())
 }

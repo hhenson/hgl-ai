@@ -659,7 +659,17 @@ impl Lander {
         refused_visits: &BTreeSet<u64>,
         formation: Formation<'_>,
     ) -> Result<()> {
-        let (lease, order, active, jobs, mut answers, recheck, mut reviews, build_ids) = {
+        let (
+            lease,
+            order,
+            active,
+            jobs,
+            mut answers,
+            recheck,
+            mut reviews,
+            build_ids,
+            saved_positions,
+        ) = {
             let mut slot = r.slot.lock().await;
             let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
             (
@@ -676,6 +686,13 @@ impl Lander {
                     .iter()
                     .flat_map(|p| p.jobs.iter().map(|j| j.build().to_owned()))
                     .collect::<BTreeSet<_>>(),
+                journal
+                    .ahead()
+                    .rows
+                    .iter()
+                    .take_while(|p| !p.jobs.is_empty())
+                    .map(|p| p.member.clone())
+                    .collect::<Vec<_>>(),
             )
         };
         let pinned_first = if let Formation::Pinned(first) = formation {
@@ -691,7 +708,8 @@ impl Lander {
         });
         lane.train.as_mut().expect("train").compiling = cfg.is_some();
         let mut compiled_events = BTreeMap::new();
-        let mut origins = BTreeMap::new();
+        let mut following = Vec::new();
+        let mut unchanged = true;
         let mut successor = Train::default();
         let mut predicted = None;
         let mut plans = Vec::new();
@@ -891,9 +909,6 @@ impl Lander {
             if eligible {
                 let answered = asked.map_err(anyhow::Error::msg)?;
                 let visit = answered.visit.clone();
-                if cfg.is_some() {
-                    origins.insert(ask.request.clone(), (answered.clone(), view.through));
-                }
                 let waited = saved_wait
                     .filter(|m| m.visit == visit && m.staged.head == ask.head)
                     .and_then(|m| m.recipe_wait);
@@ -930,14 +945,7 @@ impl Lander {
                     let remote = lane.remotes.as_ref().context("no Git remotes")?;
                     match train.plan(&remote.ws, &judged, ask, plans.last()).await {
                         Ok(next) => {
-                            let candidate = Candidate {
-                                ask,
-                                answered,
-                                view,
-                                unit: judged.targets[0].unit.clone(),
-                                scope: judged.scope.clone(),
-                                rows: judged.rows.clone(),
-                            };
+                            let candidate = Candidate::new(ask, answered, view, &judged);
                             let member = train.admit(ask, visit, &mut judged)?;
                             if active.is_none()
                                 && solo.is_none()
@@ -969,11 +977,17 @@ impl Lander {
                         Err(e) => return Err(e),
                     }
                 } else {
+                    unchanged &= saved_positions.get(ready.len()).is_some_and(|p| {
+                        p.request == ask.request
+                            && p.visit == visit
+                            && Some(&p.staged) == judged.staged.as_ref()
+                            && (!units || p.targets == judged.targets)
+                    });
                     if matches!(formation, Formation::Later)
                         && let Some(c) = cfg
                         && !candidates.is_empty()
                         && ready.len() == candidates.len() + successor.paths.len()
-                        && successor.paths.len() < c.length.min(lane.batch.limit())
+                        && (unchanged || successor.paths.len() < c.length.min(lane.batch.limit()))
                     {
                         let ws = &lane.remotes.as_ref().context("no Git remotes")?.ws;
                         let published = judged
@@ -983,6 +997,7 @@ impl Lander {
                         judged.main = published;
                         match next {
                             Ok(tip) if tip.platforms == plans[0].platforms => {
+                                following.push(Candidate::new(ask, answered, view, &judged));
                                 predicted = Some(tip);
                                 successor.paths.push(
                                     judged
@@ -1317,11 +1332,17 @@ impl Lander {
                 .context("lost failed prefix")?
                 .to_vec();
             drop(slot);
+            candidates.extend(following);
+            let contributing = candidates.get(..=index).context("missing compile visits")?;
             let mut through = u64::MAX;
-            for row in &prefix {
+            for (row, candidate) in prefix.iter().zip(contributing) {
                 let m = &row.member;
-                let (answered, at) = origins.get(&m.request).context("missing compile visit")?;
-                through = through.min(*at);
+                ensure!(
+                    candidate.ask.request == m.request,
+                    "compile visit order changed"
+                );
+                let answered = &candidate.answered;
+                through = through.min(candidate.view.through);
                 let fresh = remote.ask(Some((m.staged.pr, &answered.issues))).await?;
                 if fresh.receiver != answered.receiver
                     || !fresh.source.is_some_and(|v| {
@@ -1370,6 +1391,11 @@ impl Lander {
                 .find(|a| a.request == member.request)
                 .context("failed member left")?;
             let why = format!("{failure}: {}", failure.told(&record));
+            let (through, _) = self.train_tail(contributing, through).await?;
+            ensure!(
+                contributing.iter().all(|c| c.view.through <= through),
+                "compile history moved back"
+            );
             let aside = aside::set_aside(ask, &member.visit, (through, made), &why)?;
             self.check_train_figures(s, &lane.repo, lane.batch)?;
             journal
@@ -1755,6 +1781,19 @@ struct Candidate<'a> {
     unit: String,
     scope: Vec<String>,
     rows: Value,
+}
+
+impl<'a> Candidate<'a> {
+    fn new(ask: &'a LandAsk, answered: Asked, view: View, judged: &Judged) -> Self {
+        Self {
+            ask,
+            answered,
+            view,
+            unit: judged.targets[0].unit.clone(),
+            scope: judged.scope.clone(),
+            rows: judged.rows.clone(),
+        }
+    }
 }
 
 fn concerns(candidates: &[Candidate<'_>], m: &Message) -> bool {
