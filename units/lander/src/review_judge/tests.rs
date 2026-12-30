@@ -1372,7 +1372,10 @@ mod flow_tests {
         assert!(!Flow::gate([&one, &support]));
         support.describe_testing(false, true);
         let why = support.exception(5).unwrap();
-        assert!(why.contains("omitted") && why.contains("waived") && why.contains(until.as_str()));
+        assert_eq!(
+            why,
+            format!("omitted tested. waived tested by owner until {until} - incident")
+        );
         assert!(one.live(clock.now()));
         clock.advance(minute);
         assert!(!one.live(clock.now()));

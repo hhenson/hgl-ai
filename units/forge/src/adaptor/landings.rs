@@ -1006,7 +1006,18 @@ fn judgement(j: &Value) -> String {
         ));
     }
     for exception in j["exceptions"].as_array().into_iter().flatten() {
-        lines.push(hgl_ai_kit::landing::exception(exception));
+        let field = |k: &str| exception[k].as_str().unwrap_or_default();
+        let mut line = format!("{} {}", field("kind"), field("proof"));
+        if let Some(by) = exception["by"].as_str() {
+            line += &format!(" by {by}")
+        }
+        if let Some(until) = exception["until"].as_str() {
+            line += &format!(" until {until}")
+        }
+        if let Some(reason) = exception["reason"].as_str() {
+            line += &format!(" — {reason}")
+        }
+        lines.push(line);
     }
     if lines.is_empty() {
         String::new()

@@ -309,7 +309,17 @@ impl Flow {
             .iter()
             .filter(|e| e["proof"] == LINES[item - 1])
         {
-            lines.push(hgl_ai_kit::landing::exception(e));
+            // Status is limited to printable ASCII. Keep the order of
+            // the fields in the landed comment, including both exceptions
+            // when a member supports another member's test waiver.
+            let mut line = format!("{} {}", e["kind"].as_str()?, LINES[item - 1]);
+            for (field, prefix) in [("by", " by "), ("until", " until "), ("reason", " - ")] {
+                if let Some(value) = e[field].as_str() {
+                    line.push_str(prefix);
+                    line.push_str(value);
+                }
+            }
+            lines.push(line);
         }
         (!lines.is_empty()).then(|| lines.join(". "))
     }
