@@ -634,6 +634,7 @@ pub struct Lander {
     settings: Live,
     holder: String,
     history: Mutex<History>,
+    evidence_health: watch::Receiver<history::EvidenceHealth>,
     /// EVT was made again. The next start begins a copy of the new one.
     remade: Notify,
     repos: std::sync::Mutex<BTreeMap<String, Arc<Repo>>>,
@@ -875,7 +876,7 @@ impl Lander {
     pub async fn open(hub: Arc<dyn Hub>, site: Box<dyn Site>, settings: Live) -> Result<Arc<Self>> {
         ensure!(hub.identity() == "lander", "requires lander identity");
         let figures = settings.current().figures;
-        let history = History::open(hub.clone(), &figures).await?;
+        let mut history = History::open(hub.clone(), &figures).await?;
         let mended = Arc::new(Mended::default());
         if let Some((name, how)) = history.mended() {
             mended.add(name, how);
@@ -891,6 +892,7 @@ impl Lander {
             jobs,
             merging: Mutex::new(merging),
             late: Default::default(),
+            evidence_health: history.observe(),
             history: Mutex::new(history),
             remade: Notify::new(),
             // Envelopes carry whole seconds.
@@ -1539,6 +1541,18 @@ impl Lander {
             }
             self.save_seats().await;
             let figures = self.settings.current().figures;
+            {
+                let mut history = self.history.lock().await;
+                if history.recovery_pending() {
+                    history.configure(&figures);
+                    if let Err(e) = history.try_recovery().await {
+                        if e.is::<Remade>() {
+                            return Err(e);
+                        }
+                        tracing::warn!(why = %redact(&e.to_string()), "writer decision recovery failed");
+                    }
+                }
+            }
             let again = self.now() + seconds(figures.recheck_seconds);
             let clock = self.hub.clock();
             tokio::select! {
@@ -4647,12 +4661,16 @@ impl Unit for Front {
             None => Check::ok("settings", line),
             Some(why) => Check::warn("settings", format!("last good in force: {line}"), why),
         }];
-        let history = {
-            let history = lander.history.lock().await;
-            (history.made(), history.through(), history.lost())
-        };
+        let history = lander.evidence_health.borrow().clone();
+        if history.pending {
+            checks.push(Check::warn(
+                "writer_decisions",
+                "writer decision recovery deferred, new landings wait for the evidence upgrade",
+                "retries automatically when the other writer stops",
+            ));
+        }
         let tail = lander.tail.load(Ordering::Relaxed);
-        checks.push(caught_up(lander.hub.as_ref(), history, tail).await);
+        checks.push(caught_up(lander.hub.as_ref(), history.progress, tail).await);
         let figures = lander.settings.current().figures;
         checks.push(Batch::health(lander.hub.as_ref(), figures.batch).await);
         checks.push(crate::flow::health(lander.hub.as_ref(), &figures.review()).await);
@@ -4714,18 +4732,11 @@ impl Unit for Front {
         let mut taken = history.take(msg, &figures).await;
         if taken.is_err() {
             // Another instance wrote first, or the write's outcome is lost.
-            match History::reload(lander.hub.clone(), &figures).await {
-                Ok(saved) if saved.made() == history.made() => {
-                    if let Some((name, how)) = saved.mended() {
-                        lander.mended.add(name, how);
-                    }
-                    *history = saved;
-                }
-                Ok(_) => {
-                    lander.remade.notify_one();
-                    return Handled::Stuck("another lander began a new copy of the events".into());
-                }
-                Err(e) => return Handled::Stuck(redact(&e.to_string())),
+            if let Err(e) = lander.of_evt(history.refresh(&figures).await) {
+                return Handled::Stuck(redact(&e.to_string()));
+            }
+            if let Some((name, how)) = history.mended() {
+                lander.mended.add(name, how);
             }
             taken = history.take(msg, &figures).await;
         }
