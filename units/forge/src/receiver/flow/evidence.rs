@@ -400,17 +400,18 @@ async fn threads(
             schemas.check_value("doc.owner.thread.v1", &row).is_empty(),
             "invalid owner thread {key}"
         );
-        if row["kind"] == "question" && row["state"] == "open" {
-            if let Some(s) = row.get("issue") {
-                let (repo, n) = s
-                    .as_str()
-                    .and_then(|s| s.rsplit_once('#'))
-                    .context("invalid owner issue")?;
-                ensure!(
-                    !wanted.contains(&identity(repo, n.parse()?)),
-                    "open owner question on {repo}#{n}"
-                );
-            }
+        if row["kind"] == "question"
+            && row["state"] == "open"
+            && let Some(s) = row.get("issue")
+        {
+            let (repo, n) = s
+                .as_str()
+                .and_then(|s| s.rsplit_once('#'))
+                .context("invalid owner issue")?;
+            ensure!(
+                !wanted.contains(&identity(repo, n.parse()?)),
+                "open owner question on {repo}#{n}"
+            );
         }
     }
     Ok(())

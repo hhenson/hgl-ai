@@ -259,26 +259,6 @@ pub(super) fn runtime() -> Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_bucket_sequence_must_hold_the_requested_key_and_a_value() {
-        let subject = "$KV.doc_builder.build.one";
-        let mut reply = json!({"message":{"subject":subject,"seq":17,"data":"e30=","time":"2026-12-21T01:00:00Z"}});
-        assert_eq!(payload(reply.clone(), subject, 17).unwrap(), b"{}");
-        assert!(payload(reply.clone(), subject, 18).is_err());
-        assert!(payload(reply.clone(), "$KV.doc_builder.build.two", 17).is_err());
-        // NATS/1.0 with KV-Operation: DEL. Even a nonempty payload is no value.
-        reply["message"]["hdrs"] = "TkFUUy8xLjANCktWLU9wZXJhdGlvbjogREVMDQoNCg==".into();
-        assert!(payload(reply, subject, 17).is_err());
-        for bad in [json!(true), json!({}), json!({"error":{"err_code":10037}})] {
-            assert!(payload(bad, subject, 17).is_err());
-        }
-    }
-}
-
 // All reads use the receiver's existing leader MSG.GET right. In particular
 // listing a set needs neither a consumer nor a subscription to the bucket.
 impl Reader {
@@ -360,6 +340,26 @@ impl Reader {
             flow::final_rules(land, &rules, rev)
         } else {
             flow::legacy(&rules, repo)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bucket_sequence_must_hold_the_requested_key_and_a_value() {
+        let subject = "$KV.doc_builder.build.one";
+        let mut reply = json!({"message":{"subject":subject,"seq":17,"data":"e30=","time":"2026-12-21T01:00:00Z"}});
+        assert_eq!(payload(reply.clone(), subject, 17).unwrap(), b"{}");
+        assert!(payload(reply.clone(), subject, 18).is_err());
+        assert!(payload(reply.clone(), "$KV.doc_builder.build.two", 17).is_err());
+        // NATS/1.0 with KV-Operation: DEL. Even a nonempty payload is no value.
+        reply["message"]["hdrs"] = "TkFUUy8xLjANCktWLU9wZXJhdGlvbjogREVMDQoNCg==".into();
+        assert!(payload(reply, subject, 17).is_err());
+        for bad in [json!(true), json!({}), json!({"error":{"err_code":10037}})] {
+            assert!(payload(bad, subject, 17).is_err());
         }
     }
 }
