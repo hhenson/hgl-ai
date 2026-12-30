@@ -1586,19 +1586,18 @@ mod tests {
     /// context that `setup` makes of the parsed one.
     fn captured(
         cmd: &dyn Command,
-        args: &[impl AsRef<str>],
+        args: &[String],
         setup: impl FnOnce(&mut Ctx),
     ) -> (i32, String, String) {
         use hgl_ai_kit::command;
 
-        let args: Vec<String> = args.iter().map(|a| a.as_ref().to_owned()).collect();
-        let mut ctx = command::parse(&args, &mut std::io::empty()).unwrap();
+        let mut ctx = command::parse(args, &mut std::io::empty()).unwrap();
         setup(&mut ctx);
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = command::run_parsed(
             cmd,
-            &args,
+            args,
             Ok(ctx),
             &mut std::io::empty(),
             &mut out,
@@ -3123,7 +3122,10 @@ mod tests {
             }
         }
 
-        let run = |done: &Done, args: &[&str]| captured(&Fixed(done.clone()), args, |_| ());
+        let run = |done: &Done, args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            captured(&Fixed(done.clone()), &args, |_| ())
+        };
 
         let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
         hub.rights(&crate::rights(false));
