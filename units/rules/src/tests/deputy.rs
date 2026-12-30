@@ -96,6 +96,43 @@ async fn each_check_refuses_with_its_reason() {
 }
 
 #[tokio::test]
+async fn a_row_of_the_menu_has_a_name_that_a_note_can_state() {
+    let ctx = farm().await;
+    let row = json!({"model":"m","accounts":["a"]});
+    let named = |name: &str| {
+        let mut section = section();
+        section["models"][name] = row.clone();
+        section
+    };
+    let long = "x".repeat(101);
+    for (i, (name, shown)) in [
+        ("", "``"),
+        (" x", "` x`"),
+        ("x ", "`x `"),
+        (".x", "`.x`"),
+        ("=x", "`=x`"),
+        ("a/b", "`a/b`"),
+        ("a:b", "`a:b`"),
+        ("é", "`"),
+        ("x\n", "`x"),
+        (long.as_str(), "`"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bad = set(&format!("bad{i}"), "deputy", named(name));
+        let why = format!("deputy.models has a row with an invalid name: {shown}");
+        refused(&ctx, &bad, &why).await;
+    }
+    for (i, name) in ["x", "-x", "_x", "A.b_c=d-9", &long[..100]]
+        .into_iter()
+        .enumerate()
+    {
+        ok(&ctx, &set(&format!("good{i}"), "deputy", named(name))).await;
+    }
+}
+
+#[tokio::test]
 async fn its_name_is_no_other_seats() {
     let ctx = farm().await;
     let why = "deputy.name is the name of another seat";
@@ -180,6 +217,28 @@ async fn the_first_document_has_no_deputy() {
 /// Earlier versions stored the section unchecked.
 #[tokio::test]
 async fn a_stored_faulty_section_blocks_nothing_else() {
+    let row = json!({"model":"m","accounts":["a"]});
+    for (menu, fault, key, right) in [
+        (
+            json!({"quick":{"model":"m","accounts":["gone","a"]}}),
+            "names an unknown account: gone",
+            "deputy.models.quick",
+            row.clone(),
+        ),
+        // No key of a set can name such a row, so the whole section is set.
+        (
+            json!({"quick":row,"a b":row}),
+            "an invalid name: `a b`",
+            "deputy",
+            json!({"host":"host-a","models":{"quick":row},"default":"quick"}),
+        ),
+    ] {
+        stored_fault(menu, fault, set("settle", key, right)).await;
+    }
+}
+
+/// With `menu` stored, only a change of the section meets its `fault`, until `settle`.
+async fn stored_fault(menu: Value, fault: &str, settle: Message) {
     let (_, ctx) = fixture();
     let h = ctx.hub.as_ref();
     let stored = json!({
@@ -187,7 +246,7 @@ async fn a_stored_faulty_section_blocks_nothing_else() {
         "models":{"m":{"family":"claude"}},
         "deputy":{
             "host":"host-a",
-            "models":{"quick":{"model":"m","accounts":["gone","a"]}},
+            "models":menu,
             "default":"quick",
         },
         "dispatch_hold":fleet()["dispatch_hold"],
@@ -205,12 +264,10 @@ async fn a_stored_faulty_section_blocks_nothing_else() {
     // Another change may not add a fault, and a change of the section must leave none.
     let drop = set("drop", "accounts.a", Value::Null);
     refused(&ctx, &drop, "names an unknown account: a").await;
-    let gone = "names an unknown account: gone";
     let limit = set("limit", "deputy.limits.task", json!(5));
-    refused(&ctx, &limit, gone).await;
-    let row = json!({"model":"m","accounts":["a"]});
-    ok(&ctx, &set("settle", "deputy.models.quick", row)).await;
+    refused(&ctx, &limit, fault).await;
+    ok(&ctx, &settle).await;
     // A revert may not bring the fault back.
-    refused(&ctx, &revert("back", &kept["revision"]), gone).await;
+    refused(&ctx, &revert("back", &kept["revision"]), fault).await;
     ok(&ctx, &set("none", "deputy", Value::Null)).await;
 }

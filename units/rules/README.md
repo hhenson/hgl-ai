@@ -166,6 +166,7 @@ Resolve discrepancies and verify the pending orders clear. Corrected edits need 
 Null removes it. Every edit and revert checks it against the whole document:
 
 - `default` is a row of its `models`.
+- The name of each row of `models` matches `^[A-Za-z0-9_-][A-Za-z0-9_.=-]{0,99}$`.
 - Each model has a row in the top-level `models`, each account one in
   `accounts`, on the deputy's `host`.
 - The accounts that the menu gives one model are all of one runtime. No row

@@ -221,7 +221,13 @@ async fn show_views_escape_terminal_control_sequences() {
         },
         "default": "quick"
     });
-    ok(&ctx, &set("deputy", "deputy", deputy)).await;
+    // Earlier versions stored such a name. A set refuses it now.
+    let mut stored = ctx.hub.doc_get(RULES).await.unwrap().unwrap();
+    stored.value["deputy"] = deputy;
+    ctx.hub
+        .doc_update(RULES, stored.value, stored.revision)
+        .await
+        .unwrap();
 
     let screen = cmd(&ctx, &["rules", "show", "screen"]).await.unwrap();
     assert!(!screen.text.contains('\x1b'), "{:?}", screen.text);
