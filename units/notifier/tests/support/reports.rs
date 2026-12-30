@@ -19,10 +19,9 @@ async fn report_replay_recognizes_set_aside_reader_stalls() {
         let mut event: Value = serde_json::from_str(&CONTRACTS[&path]).unwrap();
         event["env"]["id"] = json!(id);
         event["env"]["v"] = json!(version);
-        fleet.bus.inject(
-            "evt.watcher.stall",
-            serde_json::to_vec(&event).unwrap(),
-        );
+        fleet
+            .bus
+            .inject("evt.watcher.stall", serde_json::to_vec(&event).unwrap());
         fleet
             .overridden("watcher", &format!("skip-{id}"), "skip", id, false)
             .await;

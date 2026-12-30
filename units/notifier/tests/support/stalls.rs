@@ -149,10 +149,9 @@ async fn reader_stopped_examples_name_the_wait_and_group_replays() {
             assert_ne!(stall::key(&other), original);
         }
 
-        for (id, waiting, makes_item) in [
-            ("reader-wait", 12, true),
-            ("reader-wait-replay", 13, false),
-        ] {
+        for (id, waiting, makes_item) in
+            [("reader-wait", 12, true), ("reader-wait-replay", 13, false)]
+        {
             event["env"]["id"] = json!(id);
             event["body"]["waiting"] = json!(waiting);
             assert_eq!(stall::key(&event["body"]), original);
