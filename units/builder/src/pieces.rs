@@ -127,6 +127,19 @@ pub(crate) fn reply(
     Ok(reply)
 }
 
+/// Put `?` for each byte that is not UTF-8, as a tool in another code page writes them.
+/// The offsets stay.
+pub(crate) fn readable(data: &mut [u8]) -> &str {
+    let mut at = 0;
+    while let Err(e) = std::str::from_utf8(&data[at..]) {
+        at += e.valid_up_to();
+        let count = e.error_len().unwrap_or(data.len() - at);
+        data[at..at + count].fill(b'?');
+        at += count;
+    }
+    std::str::from_utf8(data).expect("invalid bytes were replaced")
+}
+
 pub(crate) fn masked(source: &str) -> Masked<'_> {
     let Cow::Owned(decoded) = xml::unescape(source) else {
         return Masked::new(source, std::iter::empty());

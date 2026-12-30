@@ -60,6 +60,8 @@ struct Build<'a> {
     head: &'a str,
     src: Directory,
     output: Directory,
+    /// Where a step's artifacts are copied, outside what is published.
+    collected: Directory,
     artifacts: Directory,
     log: File,
     verified: bool,
@@ -215,24 +217,19 @@ impl Build<'_> {
         Ok(())
     }
 
-    /// Record a step's artifacts once all of them are copied, and else none.
+    /// Publish and record a step's artifacts once all of them are copied, and else none.
     fn collect(&mut self, step: &Step) -> Result<()> {
         if step.artifacts.is_empty() {
             return Ok(());
         }
         let selected = self.select(step)?;
-        let dest = fresh(&self.artifacts, &step.name)?;
-        match copy_all(&dest, &step.name, selected) {
-            Ok(files) => self.files.extend(files),
-            Err(error) => {
-                let path = dest.path().to_owned();
-                drop(dest); // Its pins refuse the removal.
-                if let Err(left) = fs::remove_dir_all(path) {
-                    writeln!(self.log, "rejected artifacts not removed: {left}")?;
-                }
-                return Err(error);
-            }
-        }
+        // A refused copy stays in the workspace, as all else there does.
+        let dest = fresh(&self.collected, &step.name)?;
+        let files = copy_all(&dest, &step.name, selected)?;
+        let from = dest.path().to_owned();
+        drop(dest); // Its pins refuse the move.
+        fs::rename(from, self.artifacts.path().join(&step.name))?;
+        self.files.extend(files);
         Ok(())
     }
 
@@ -432,6 +429,7 @@ fn publish(
         head,
         src: fresh(&work, "src")?,
         output: fresh(&work, "build")?,
+        collected: fresh(&work, "collected")?,
         artifacts: fresh(&stage, "artifacts")?,
         log: File::options()
             .read(true)
@@ -635,6 +633,9 @@ artifacts = ["one.txt", "$HGL_AI_BUILD_DIR/one.txt"]
     for step in [1, 2] {
         assert_eq!(manifest["steps"][step]["artifacts"], json!([]));
     }
+    // The first of the colliding copies was made, but never in the published tree.
+    let work = root.root.path().join("jobs").join(id);
+    assert!(work.join("collected/colliding/one.txt").is_file());
     assert_eq!(fs::read_dir(result.join("artifacts"))?.count(), 1);
     let whole = fs::read_to_string(result.join("build.log"))?;
     let early = fs::read_to_string(result.join("step-0.log"))?;

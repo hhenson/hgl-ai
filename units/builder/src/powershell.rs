@@ -1,5 +1,5 @@
 //! PowerShell payload shared by SSH and a single local step on a prepared tree.
-use crate::{Recipe, RecipeError, build::Platform, recipe::expand_vars};
+use crate::{Recipe, RecipeError, build::Platform, recipe::expand_windows_vars};
 pub use hgl_ai_kit::powershell::encode_ps;
 pub(crate) use hgl_ai_kit::powershell::step_script;
 use std::{path::Path, process::Command};
@@ -46,7 +46,7 @@ pub(crate) fn plan_with_jobs(
         .expect("planned Windows step");
     let mut env = known;
     for (key, value) in recipe.env.iter().chain(&step.env) {
-        env.push((key.clone(), expand_vars(value, &env)));
+        env.push((key.clone(), expand_windows_vars(value, &env)));
     }
     let jobs = step
         .jobs
@@ -124,6 +124,28 @@ run.windows = "cargo build"
             ("TARGET", "target/own"),
             ("OTHER", "$UNKNOWN"),
         ] {
+            assert_eq!(
+                env[std::ffi::OsStr::new(key)],
+                Some(std::ffi::OsStr::new(value))
+            );
+        }
+    }
+
+    #[test]
+    fn a_reference_finds_the_last_override_in_any_case() {
+        let recipe = r#"
+repo = "sample"
+env = { hgl_ai_build_dir = "recipe" }
+[[step]]
+name = "compile"
+env = { CACHE = "$HGL_AI_BUILD_DIR/cache", Hgl_Ai_Build_Dir = "step", NESTED = "${hgl_ai_BUILD_dir}/two" }
+run.windows = "cargo build"
+"#;
+        let known = vec![("HGL_AI_BUILD_DIR".to_owned(), "build".to_owned())];
+        let cmd = plan_with_jobs(Path::new("tree"), recipe, "compile", 8, known).unwrap();
+        let env = cmd.get_envs().collect::<std::collections::BTreeMap<_, _>>();
+        // A step's variables apply in the order of their names.
+        for (key, value) in [("CACHE", "recipe/cache"), ("NESTED", "step/two")] {
             assert_eq!(
                 env[std::ffi::OsStr::new(key)],
                 Some(std::ffi::OsStr::new(value))

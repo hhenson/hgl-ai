@@ -54,10 +54,19 @@ use serde::{Deserialize, Serialize};
 
 /// Expand `$VAR` and `${VAR}` from `env` (others are left as written).
 pub fn expand_vars(s: &str, env: &[(String, String)]) -> String {
+    expand(s, env, |a, b| a == b)
+}
+
+/// As [`expand_vars`], with names that differ only in case as one, as Windows has them.
+pub(crate) fn expand_windows_vars(s: &str, env: &[(String, String)]) -> String {
+    expand(s, env, str::eq_ignore_ascii_case)
+}
+
+fn expand(s: &str, env: &[(String, String)], same: impl Fn(&str, &str) -> bool) -> String {
     let get = |k: &str| {
         env.iter()
             .rev()
-            .find(|(n, _)| n == k)
+            .find(|(n, _)| same(n, k))
             .map(|(_, v)| v.clone())
     };
     let mut out = String::new();
