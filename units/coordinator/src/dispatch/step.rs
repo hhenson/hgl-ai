@@ -204,6 +204,7 @@ fn asked_by(request: &str, ask: &Ask, max_bytes: usize) -> AskedBy {
         conflict: None,
         failed: None,
         over: ask.over,
+        keeps: None,
     }
 }
 
@@ -306,6 +307,11 @@ pub(super) async fn at_rest(
     if let Some(id) = row.open_note(hub, &doc).await? {
         return Ok(Err(format!("its worker's last note is not over: {id}")));
     }
+    no_turn(hub, worker, over).await
+}
+
+/// The same, whatever note waits.
+async fn no_turn(hub: &dyn Hub, worker: &Worker, over: bool) -> Result<Result<Value, String>> {
     let doc = closing::worker_doc(hub, worker).await?;
     let doc = doc.context("the worker's document moved")?;
     if doc["cleared"] == true || doc.get("ended").is_some() {
@@ -718,8 +724,23 @@ impl Handling<'_> {
         }
         let history = history.filter(|h| !h.cleared);
         let bound = history.is_some_and(|h| h.current.is_some());
+        let mut unsent = None;
         if bound {
-            let doc = match at_rest(hub, &j.row, &worker, ask.over).await? {
+            let found = if ask.account.is_some() {
+                // What waits for the worker goes with it, and is the turn that the
+                // step gives. As in `at_rest`, it is read before the turn.
+                let doc = closing::worker_doc(hub, &worker).await?;
+                let doc = doc.context("the worker's document moved")?;
+                asked.keeps = j.row.waiting_note(hub, &doc, tuning.history_reads).await?;
+                no_turn(hub, &worker, ask.over).await?
+            } else {
+                at_rest(hub, &j.row, &worker, ask.over).await?
+            };
+            if asked.keeps.is_some() {
+                // These are for a note of the step's own. The decision has the first.
+                (unsent, asked.failed) = (asked.conflict.take(), None);
+            }
+            let doc = match found {
                 Ok(doc) => doc,
                 Err(why) => return refused(why),
             };
@@ -760,20 +781,8 @@ impl Handling<'_> {
                     set_aside.push("start_labels has none of its labels alone".into());
                 }
             }
-            s.tasks.insert(task.clone(), j.row.work.clone());
-            self.reading
-                .restore(hub, task, &mut s, Some((&rules, &self.landing, tuning)))
-                .await?;
-            let usage = self.reading.usage(hub).await?;
-            let (signed_out, waiting) = allowance::state(hub).await?;
-            s.waiting_offers = waiting;
-            let pool = Pool {
-                rules: &rules,
-                snapshot: &s,
-                usage: &usage,
-                signed_out: &signed_out,
-                now: hub.clock().now(),
-            };
+            let accounts = self.accounts(hub, rules, &j.row, &mut s).await?;
+            let pool = accounts.pool(&s);
             let named = Named {
                 account: ask.account.as_deref(),
                 model: ask.model.as_deref(),
@@ -790,6 +799,15 @@ impl Handling<'_> {
             if !set_aside.is_empty() {
                 pick.reason += &format!("; set aside: {}", set_aside.join("; "));
             }
+            if let Some(note) = &asked.keeps {
+                pick.reason += &format!("; {note} waits, and goes with the worker");
+            }
+            if let Some(c) = &unsent {
+                pick.reason += &format!(
+                    "; not sent back: the merge conflict of {} with {}",
+                    c.head, c.base
+                );
+            }
             pick.reason += &format!("; the operator: {}", asked.reason);
             j.reserve(&worker, &pick.binding)?;
             j.row.pending = Some(Step {
@@ -804,6 +822,7 @@ impl Handling<'_> {
                 scope: None,
                 asked: Some(asked.clone()),
                 resent: None,
+                moved: None,
                 worker,
                 class,
                 choice: Ok(pick),
@@ -920,14 +939,14 @@ impl Handling<'_> {
             binding.number, binding.host
         );
         *voided = Some(what.clone());
-        let (asked, resent) = (step.asked.is_some(), step.resent.is_some());
-        let incomplete = step.incomplete_labels && !resent;
+        let (asked, in_place) = (step.asked.is_some(), step.in_place());
+        let incomplete = step.incomplete_labels && !in_place;
         j.reservations
             .retain(|(w, b)| *w != worker || *b != binding);
         if incomplete {
             j.row.work.class = None;
         }
-        if !asked && !resent {
+        if !asked && !in_place {
             // If this step is refused, the task waits on for a place.
             j.row.wants_room = true;
         }
