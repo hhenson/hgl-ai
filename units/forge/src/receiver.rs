@@ -20,6 +20,7 @@ use std::{
 
 mod attempt;
 mod facts;
+mod flow;
 mod hold;
 pub mod hub;
 mod record;
@@ -519,7 +520,7 @@ fn admit(place: &Place, cfg: &Config, all: &[Update]) -> Result<Option<hold::Req
         all.len() == 1 + usize::from(to_main.is_some()) && !none(&mark.new),
         "the lander moves main and its mark, and nothing else"
     );
-    let stated = stated?;
+    let mut stated = stated?;
     let previous = parents(&mark.new)?;
     ensure!(
         if none(&mark.old) {
@@ -545,10 +546,11 @@ fn admit(place: &Place, cfg: &Config, all: &[Update]) -> Result<Option<hold::Req
             "the attempt binds no events"
         );
     }
-    if let Some(tasks) = &stated.tasks {
+    if let Some(tasks) = &mut stated.tasks {
+        tasks.history = place.state.join("forge-history-v2.sqlite");
         tasks.destination(&dir, cfg, main, &land)?;
     }
-    land.verify(main, &dir, cfg)?;
+    land.verify_for(main, &dir, cfg, stated.tasks.as_ref())?;
     let cfg = cfg.clone();
     Ok(Some(hold::Request {
         cfg,
@@ -728,7 +730,7 @@ fn pre_receive(place: &Place, all: &[Update]) -> Result<()> {
                 let runtime = hub::runtime()?;
                 hub::within(&runtime, wait(&cfg.hub_wait)?, async {
                     let reader = hub::Reader::open(&cfg).await?;
-                    reader.check(hub, ask.tasks.as_ref()).await
+                    reader.finish(hub, ask.tasks.as_ref(), &ask.dir).await
                 })?;
             }
         }

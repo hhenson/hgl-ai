@@ -1,5 +1,5 @@
-//! Repository marks bind records without identifying the gate by event
-//! number. Only runs that are not producers may establish platform coverage.
+//! Repository gates bind work records. Flow marks also cite their events.
+//! Only runs that are not producers may establish platform coverage.
 use super::*;
 use crate::receiver::train::{plan::ReleaseGate, scope::RepositoryGate};
 use hgl_ai_kit::hub::{Envelope, is_head};
@@ -248,6 +248,14 @@ impl<S: Source> Proof<'_, S> {
     }
 
     pub(super) async fn repository(&self, gate: &RepositoryGate) -> Result<()> {
+        self.repository_cited(gate, None).await
+    }
+
+    pub(super) async fn repository_cited(
+        &self,
+        gate: &RepositoryGate,
+        mut places: Option<BTreeMap<(String, String), u64>>,
+    ) -> Result<()> {
         let required = &gate.platforms;
         let mut builds = Records::new();
         let mut runs = Records::new();
@@ -287,6 +295,21 @@ impl<S: Source> Proof<'_, S> {
                 "unexpected gate platform"
             );
             let build = lookup(&builds, &run["build"])?;
+            if let Some(at) = &mut places {
+                let mut take = |kind: Kind, row: &Value| {
+                    at.remove(&(
+                        kind.event().1.to_owned(),
+                        row["id"].as_str().context("missing gate id")?.to_owned(),
+                    ))
+                    .context("missing tested event")
+                };
+                let first = take(Build, build)?;
+                let last = take(Run, run)?;
+                ensure!(first < last, "unordered tested events");
+                let built = self.event(&pass, Build, first).await?;
+                let tested = self.event(&pass, Run, last).await?;
+                self.agree(&built, &tested, build, run)?;
+            }
             self.repository_record(&pass, Run, run, false)?;
             self.repository_record(&pass, Build, build, false)?;
             tested(run, build)?;
@@ -342,7 +365,8 @@ impl<S: Source> Proof<'_, S> {
             covered.insert(pass.platform);
         }
         ensure!(
-            !covered.is_empty()
+            places.is_none_or(|p| p.is_empty())
+                && !covered.is_empty()
                 && &covered == required
                 && used_runs.len() == runs.len()
                 && used_builds.len() == builds.len(),

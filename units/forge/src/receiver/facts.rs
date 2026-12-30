@@ -29,20 +29,24 @@ impl Database {
     pub fn open(cfg: &Config, begin: &str) -> Result<Self> {
         // The program would make an empty file in place of a missing one.
         ensure!(cfg.database.is_file(), "the forge's database is missing");
+        Self::at(&cfg.database, begin, wait(&cfg.database_wait)?)
+    }
+
+    pub(super) fn at(path: &Path, begin: &str, timeout: Duration) -> Result<Self> {
         let program = Locker::start(
             Command::new("sqlite3")
                 .args(["-batch", "-bail", "-init", "/dev/null"])
-                .arg(&cfg.database),
+                .arg(path),
         );
         let mut db = Self(program.context("cannot run sqlite3")?);
-        let ms = wait(&cfg.database_wait)?.as_millis();
+        let ms = timeout.as_millis();
         db.text(&format!(".mode json\n.timeout {ms}\n{begin};"))
             .context("the forge's database is in use")?;
         Ok(db)
     }
 
     /// The rows as the program's own JSON; empty without a row.
-    fn text(&mut self, sql: &str) -> Result<String> {
+    pub(super) fn text(&mut self, sql: &str) -> Result<String> {
         let ask = self.0.ask.as_mut().context("no pipe")?;
         writeln!(ask, "{sql}\n.print \"{END}\"")?;
         ask.flush()?;
@@ -67,7 +71,7 @@ impl Database {
         Ok(rows.pop())
     }
 
-    fn rows<T: DeserializeOwned>(&mut self, sql: &str) -> Result<Vec<T>> {
+    pub(super) fn rows<T: DeserializeOwned>(&mut self, sql: &str) -> Result<Vec<T>> {
         let text = self.text(sql)?;
         if text.is_empty() {
             return Ok(Vec::new());
@@ -435,6 +439,32 @@ impl Source {
             land.facts.is_none_or(|facts| facts == self.facts),
             "reviews, threads or labels changed on the forge"
         );
+        Ok(())
+    }
+}
+
+impl Binding {
+    /// The digest binds the labels, but cannot tell whether one is a hold.
+    pub(super) fn check_holds(
+        &self,
+        db: &mut Database,
+        land: &serde_json::Value,
+        pr: u64,
+    ) -> Result<()> {
+        let member = land["members"]
+            .as_array()
+            .and_then(|ms| ms.iter().find(|m| m["pr"] == pr))
+            .context("missing member")?;
+        if super::flow::needs(member, "no-hold") {
+            #[derive(serde::Deserialize)]
+            struct Label {
+                name: String,
+            }
+            let labels:Vec<Label>=db.rows(&format!("SELECT l.name FROM issue_label i JOIN label l ON l.id=i.label_id WHERE i.issue_id={};",self.issue))?;
+            for label in labels {
+                super::flow::unheld(land, &label.name).with_context(|| format!("PR {pr}"))?
+            }
+        }
         Ok(())
     }
 }
