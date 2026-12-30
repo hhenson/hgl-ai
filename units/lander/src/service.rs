@@ -1869,7 +1869,12 @@ impl Lander {
             Some(train) => train.dispatches(),
             None => enabled,
         };
-        let pinned_gate = pinned_gate.as_ref().filter(|_| prioritize);
+        // A pinned head can contain a queued ancestor whose own flow
+        // proofs are still missing. Check the full queue before dispatch.
+        // Formation still takes gate membership from the saved admissions.
+        let pinned_gate = pinned_gate
+            .as_ref()
+            .filter(|_| prioritize && !lane.flow_destination);
         let pinned_pulls = pinned_gate.map(|gate| {
             gate.members
                 .iter()

@@ -774,15 +774,20 @@ impl Lander {
                 lane.train = prefix;
             }
             let (asked, mut view, mut judged) = looked?;
-            // A prefix can invalidate evidence that still holds on published
-            // main. Only a standalone terminal judgement ends an entry.
-            if judged.standing.end().is_some() && !ready.is_empty() {
+            // An earlier descendant can already contain this head. Staging
+            // then stopped before the flow was known. Judge on published
+            // main for exclusions, never to append that merge to the prefix.
+            let check_conflict = lane.flow_destination && judged.prefix_conflict;
+            let mut waiting_on_main = false;
+            if check_conflict || (judged.standing.end().is_some() && !ready.is_empty()) {
                 let prefix = lane.train.replace(Train::default());
                 let standalone = self.look(lane, s, ask, None).await;
                 lane.train = prefix;
                 let (_, fresh, alone) = standalone?;
                 ensure!(alone.main == judged.main, "train base changed");
-                if alone.standing.end().is_some() {
+                if check_conflict {
+                    waiting_on_main = !alone.standing.needs(5) && !alone.standing.holds();
+                } else if alone.standing.end().is_some() {
                     view = fresh;
                     judged = alone;
                 } else {
@@ -808,10 +813,17 @@ impl Lander {
             }
             ensure!(!lane.unread, "train waits for the remaining merge events");
             let free = !judged.standing.needs(5);
-            let waiting = free && !judged.standing.holds();
+            let waiting = waiting_on_main || (free && !judged.standing.holds());
+            let flow = judged.standing.flow.as_ref().filter(|f| f.mark.is_some());
+            // A test waiver may have ended while this request was held.
+            // Its own gate can now run even if a join-only proof is absent.
+            let alone = flow.is_some()
+                && !judged.standing.can_join()
+                && ready.is_empty()
+                && (judged.standing.holds() || judged.standing.only_gate_open());
             if !waiting
-                && judged.standing.review_wait().is_none()
-                && (judged.standing.can_join() || free)
+                && (alone
+                    || (judged.standing.review_wait().is_none() && judged.standing.can_join()))
             {
                 reviews.release(&ask.request);
             }
@@ -854,11 +866,6 @@ impl Lander {
                 statuses.push((ask, *place, judged));
                 continue;
             }
-            let flow = judged.standing.flow.as_ref().filter(|f| f.mark.is_some());
-            let alone = flow.is_some()
-                && !judged.standing.can_join()
-                && ready.is_empty()
-                && (judged.standing.holds() || judged.standing.only_gate_open());
             let eligible = judged.stands && (judged.standing.join_gate() || alone);
             if let Some(parked) = &mut solo
                 && !parked

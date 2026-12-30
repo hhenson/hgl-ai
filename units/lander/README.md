@@ -43,17 +43,20 @@ refusal never fails a test.
 
 A member that needs no tests waits outside the group until its landing
 proofs hold. Independent changes can land while its review is pending.
-Changes that carry its commits, overlap its paths later in the queue, or
-depend on it through a saved gate wait with it. A missing test plan
-cannot waive the designer read of a contract when the row requires the
-pull-request proof.
+Changes that carry its commits wait with it even if queued first. Later
+changes with overlapping paths and changes that depend on it through a
+saved gate also wait. Once a hold and test waiver expire, a change can
+start its own gate while a review required only to join is still pending.
+
+A missing test plan cannot waive the designer read of a contract when
+the row requires the pull-request proof.
 If the group needs a shared gate, each prefix must have a usable plan
 for failure isolation. A gate-free prefix without a plan lands separately.
 For a gate-free push, each merge announces only units changed against
 its first parent that still have a manifest at that merge. Their platforms
 come from those manifests, including when renewal has only the mark.
-A change that would deploy more than one unit waits outside the group
-with the reason on line 1.
+A change that would deploy more than one unit or names invalid deployment
+platforms waits outside the group with the reason on line 1.
 
 Recovery checks the repository, tasks, shared rules revision and complete
 merge chain. Replay uses the accepted needs and exceptions, even after a

@@ -73,10 +73,15 @@ pub(super) async fn ungated(
         let path = format!("{merge}:units/{unit}/unit.toml");
         let text = ws.texts(&[path]).await?.pop().flatten();
         let platforms = crate::required::manifest(unit, text.as_deref())?;
-        units.push(super::GateUnit {
+        let target = super::GateUnit {
             unit: unit.clone(),
             platforms,
-        });
+        };
+        ensure!(
+            crate::schema::gate_unit(&json!(target)),
+            "invalid deployment unit or platforms for {unit} in #{pr}"
+        );
+        units.push(target);
     }
     check_deployment(pr, names, &units)?;
     Ok(units)

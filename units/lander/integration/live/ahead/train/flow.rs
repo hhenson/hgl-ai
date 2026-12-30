@@ -242,29 +242,33 @@ async fn removing_a_manifest_lands_without_announcing_the_removed_unit() -> Resu
     Ok(())
 }
 
+async fn waiting_for_first_review(files: &[&str], stacked: bool, reverse: bool) -> Result<Run> {
+    let rig = super::super::super::repository::change("", None, &[files[0]]).await?;
+    let set = set_up(rig, Work::Silent, 6).await?;
+    Fleet::rows(
+        set.0.dir.path(),
+        "[github.gate.demo.units.repository]\nverdicts=['linux-x86_64']\n",
+    )?;
+    let parent = stacked.then(|| set.0.rig.staged.head.clone());
+    let (run, mut asks) =
+        split_asks_with_parent(set, files, "evt.roles.receipt", 0, None, parent.as_deref()).await?;
+    if reverse {
+        asks.reverse();
+    }
+    for ask in asks {
+        trial::accepted(&run, ask).await?;
+    }
+    caught_up(&run).await?;
+    Ok(run)
+}
+
 #[tokio::test]
 async fn a_gate_free_review_wait_leaves_independent_members_ready() -> Result<()> {
     for stacked in [false, true] {
         // The second change either overlaps the first on a separate branch
         // or carries it in its history. Only the third can land.
         let files = ["src/a", if stacked { "src/b" } else { "src/a" }, "src/c"];
-        let rig = super::super::super::repository::change("", None, &[files[0]]).await?;
-        let set = set_up(rig, Work::Silent, 6).await?;
-        Fleet::rows(
-            set.0.dir.path(),
-            "[github.gate.demo.units.repository]\nverdicts=['linux-x86_64']\n",
-        )?;
-        let parent = stacked.then(|| set.0.rig.staged.head.clone());
-        let (run, _) = split_asks_with_parent(
-            set,
-            &files,
-            "evt.roles.receipt",
-            files.len(),
-            None,
-            parent.as_deref(),
-        )
-        .await?;
-        caught_up(&run).await?;
+        let run = waiting_for_first_review(&files, stacked, false).await?;
         live::enable(&run, 16, 4)?;
         flow_needs(&run, &["reviewed"]).await?;
         assert!(run.lander.exercise_train("demo").await?);
@@ -272,6 +276,65 @@ async fn a_gate_free_review_wait_leaves_independent_members_ready() -> Result<()
         assert!(stated(&run.hub, GATE).is_empty());
         run.running.stop().await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_earlier_descendant_waits_for_its_ancestors_review() -> Result<()> {
+    let run = waiting_for_first_review(&["src/a", "src/b"], true, true).await?;
+    live::enable(&run, 16, 4)?;
+    flow_needs(&run, &["reviewed"]).await?;
+    // The first look reaches the ancestor through a prefix conflict.
+    // The next look must respect the saved dependency in reverse order.
+    for _ in 0..2 {
+        assert!(!run.lander.exercise_train("demo").await?);
+        assert!(attempts(&run.fleet.rig.primary).is_empty());
+        let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
+        assert_eq!(
+            saved.value["review_wait"]["excluded"]["land-35"],
+            json!(["land-34"])
+        );
+    }
+    let mut facts = run.fleet.facts().await?;
+    facts.retain(|m| m.env.kind == "evt.roles.receipt");
+    run.fleet.publish(&facts).await?;
+    caught_up(&run).await?;
+    assert!(run.lander.exercise_train("demo").await?);
+    assert_eq!(landings(&run.hub), [34]);
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn expiry_releases_a_single_even_when_review_is_required_to_join() -> Result<()> {
+    let run = waiting_for_first_review(&["src/a"], false, false).await?;
+    waive_tests(&run, 34).await?;
+    let rules = run.fleet.hub("rules");
+    let key = "doc.rules.rules";
+    let mut doc = rules.doc_get(key).await?.unwrap();
+    let now = run.fleet.clock.now();
+    let until = utc_stamp(now + seconds(1));
+    doc.value["flow"][0]["steps"] = json!({
+        "join":{"needs":["reviewed"]}, "land":{"needs":["no-hold","tested"]}
+    });
+    doc.value["waivers"]["incident"]["until"] = json!(until);
+    doc.value["freezes"] = json!({"demo":{
+        "by":"owner","reason":"release","at":utc_stamp(now),"until":until
+    }});
+    rules.doc_update(key, doc.value, doc.revision).await?;
+    assert!(!run.lander.exercise_train("demo").await?);
+    let held = told(&run.hub, 34).pop().unwrap();
+    assert!(row(&held, 7).1.contains("repository frozen"));
+    let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
+    assert_eq!(
+        saved.value["review_wait"]["excluded"]["land-34"],
+        json!(["land-34"])
+    );
+    assert!(stated(&run.hub, GATE).is_empty());
+    run.fleet.clock.advance(seconds(1));
+    assert!(!run.lander.exercise_train("demo").await?);
+    assert!(!stated(&run.hub, GATE).is_empty());
+    run.running.stop().await?;
     Ok(())
 }
 
@@ -299,6 +362,21 @@ async fn a_contract_without_a_test_row_still_needs_the_designer_read() -> Result
 async fn multiple_deployments_hold_only_that_member_before_dispatch() -> Result<()> {
     let files = units::FILES;
     let rig = rig_with(&CHECKS, &[(files[0], "2\n"), (files[1], "2\n")]).await?;
+    held_deployment(rig, "multiple deployments").await
+}
+
+#[tokio::test]
+async fn invalid_manifest_platforms_hold_only_that_member_before_dispatch() -> Result<()> {
+    let rig = rig_with(
+        &CHECKS,
+        &[("units/demo/unit.toml", "name='demo'\nplatforms=['bogus']\n")],
+    )
+    .await?;
+    held_deployment(rig, "invalid deployment unit or platforms").await
+}
+
+async fn held_deployment(rig: Rig, why: &str) -> Result<()> {
+    let files = units::FILES;
     let run = asked_of(
         set_up(rig, Work::Silent, 6).await?,
         &[files[0], files[2]],
@@ -310,10 +388,7 @@ async fn multiple_deployments_hold_only_that_member_before_dispatch() -> Result<
     let admitted = run.lander.preview_train("demo").await?;
     assert_eq!(admitted.iter().map(|m| m.pr).collect::<Vec<_>>(), [35]);
     let status = told(&run.hub, 34).pop().unwrap();
-    assert!(
-        row(&status, 1).1.contains("multiple deployments"),
-        "{status:?}"
-    );
+    assert!(row(&status, 1).1.contains(why), "{status:?}");
     assert!(run.lander.exercise_train("demo").await?);
     assert_eq!(landings(&run.hub), [35]);
     run.running.stop().await?;
