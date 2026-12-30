@@ -30,16 +30,6 @@ read hgl-ai's `docs/install.md` and `docs/release-back-install.md`.
    installed SDK/source identity before using it in compiler builds,
    examples, and the release README.
 
-## Approval
-
-The v3 release service has its own policy (owner, 2026-12-24, hgl-ai#4341;
-`docs/user-guide.md`, Release approval). With every proof there, a repository with
-`approval` `none` (the default) needs no yes, and one with `owner` needs one yes for
-that version and commit. With a proof missing the release waits for the repair. Only
-`hgl-ai release override publish REPO COMMIT` asks the owner to let it out before that.
-The service does not tag or publish yet, and that command is still to come
-(hgl-ai#4357). Until then use the flows below, where the owner tags.
-
 ## Sync, tag, and publish
 
 The owner runs the direct flow as one command: `tooling/release-run.sh REPO=VERSION@SHA ...`
