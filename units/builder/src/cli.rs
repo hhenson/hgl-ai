@@ -13,7 +13,6 @@ use crate::{
     waits::Live,
 };
 use anyhow::{Context, Result, bail, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{Stream, StreamExt, stream};
 use hgl_ai_kit::{
     Answer, Draft, HeldDocs, Hub, HubError, Reply, Running, State, UtcClock,
@@ -257,6 +256,11 @@ pub(crate) async fn serve(
     mut stops: impl Stream<Item = ()> + Unpin + Send + 'static,
     left: Arc<AtomicBool>,
 ) -> Result<Done> {
+    #[cfg(test)]
+    let before_unlock = cfg
+        .script
+        .as_ref()
+        .and_then(|script| script.before_unlock.lock().unwrap().take());
     let key = format!("doc.builder.control.{}", cfg.host);
     // Its own, so that an old and a new builder on one host each read theirs.
     let contracts = Contracts::built().map_err(anyhow::Error::msg)?;
@@ -412,6 +416,11 @@ pub(crate) async fn serve(
         && local
         && worker.hand_over(h.as_ref(), ownership).await
     {
+        #[cfg(test)]
+        if let Some((reached, release)) = before_unlock {
+            let _ = reached.send(());
+            let _ = release.await;
+        }
         // Last of all: the next builder starts at once.
         drop(lock.take());
         tracing::info!("builder.lock is free: another builder takes work");
@@ -1147,7 +1156,12 @@ async fn override_host(h: &dyn Hub, body: &Value) -> Result<Option<String>> {
     );
     Ok(Some(host))
 }
-async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>) -> Result<Done> {
+pub(crate) async fn client(
+    h: &dyn Hub,
+    cmd: &str,
+    args: &[String],
+    request: Option<Value>,
+) -> Result<Done> {
     let mut asked = Asked::default();
     let (cmd, request) = if cmd == "recipe" {
         const USAGE: &str = "recipe activate UNIT [--repo REPO] [--host HOST]";
@@ -1403,6 +1417,24 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                 }
                 draft = draft.host(host);
             }
+            if let Some(key) = log {
+                use hgl_ai_kit::hub::log::{LogContent, request};
+                let log = request(h, draft).await?;
+                if let Some(id) = log.value["id"].as_str() {
+                    return Ok(Done::new(log.value.clone(), id));
+                }
+                if let LogContent::Bytes(bytes) = log.content {
+                    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+                    // The worker relay can allow the log even when the document is private.
+                    if let Ok(Some(row)) = h.doc_get(&key).await
+                        && row.value["purpose"] == "iterate"
+                    {
+                        text.insert_str(0, "TEST\n");
+                    }
+                    return Ok(Done::new(log.value, text));
+                }
+                return display(log.value);
+            }
             let reply = match h
                 .request(draft, h.clock().now() + chrono::Duration::minutes(5))
                 .await?
@@ -1427,20 +1459,6 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
             let v = reply.value.unwrap_or_default();
             if let Some(id) = v["id"].as_str() {
                 return Ok(Done::new(v.clone(), id));
-            }
-            if let Some(key) = log
-                && let Some(data) = v["data"].as_str()
-            {
-                let bytes = STANDARD.decode(data)?;
-                let mut text = String::from_utf8_lossy(&bytes).into_owned();
-                // A worker relay can allow its own log but deny document reads.
-                // Keep the authorized bytes available in that case.
-                if let Ok(Some(row)) = h.doc_get(&key).await
-                    && row.value["purpose"] == "iterate"
-                {
-                    text.insert_str(0, "TEST\n");
-                }
-                return Ok(Done::new(v, text));
             }
             display(v)
         }
@@ -1609,16 +1627,41 @@ mod tests {
             .doc_create(&format!("doc.builder.build.{BUILT}"), run.body)
             .await
             .unwrap();
-        let bytes = json!({"data":STANDARD.encode("line\n")});
+        let bytes = json!({"data":"bGluZQo="});
         let args = [BUILT.into()];
         let (result, _) = tokio::join!(client(&op, "log", &args, None), answer(bytes.clone()));
         let log = result.unwrap();
         assert_eq!(log.text, "TEST\nline\n");
         assert_eq!(log.value, bytes);
 
-        let args = ["20261218-160000-7a6b5d".into()];
-        let (result, _) = tokio::join!(client(&op, "log", &args, None), answer(bytes));
-        assert_eq!(result.unwrap().text, "line\n");
+        let op: Arc<dyn Hub> = Arc::new(op);
+        let relay = crate::service::Faulty::in_turn(&op, |_| false);
+        let (result, _) = tokio::join!(
+            client(relay.as_ref(), "log", &args, None),
+            answer(bytes.clone())
+        );
+        let log = result.unwrap();
+        assert_eq!(log.text, "line\n");
+        assert_eq!(log.value, bytes);
+
+        let normal = "20261218-160000-7a6b5d";
+        builder
+            .doc_create(
+                &format!("doc.builder.build.{normal}"),
+                json!({"purpose":"gate"}),
+            )
+            .await
+            .unwrap();
+        for id in [normal, "20261218-160000-7a6b5e"] {
+            let args = [id.into()];
+            let (result, _) = tokio::join!(
+                client(op.as_ref(), "log", &args, None),
+                answer(bytes.clone())
+            );
+            let log = result.unwrap();
+            assert_eq!(log.text, "line\n");
+            assert_eq!(log.value, bytes);
+        }
     }
 
     /// hgl-ai#5379, hgl-ai#5506
@@ -3094,7 +3137,7 @@ mod tests {
         assert!(serde_json::from_str::<Value>(&text).is_err(), "{text}");
         assert!(text.starts_with("waits on host-b (owner 42)\n"), "{text}");
         assert!(text.contains("WAIT"), "{text}");
-        assert!(text.contains("DURATION"), "{text}");
+        assert!(text.contains("VALUE"), "{text}");
         assert!(text.contains("fetch_main"), "{text}");
         assert!(text.contains("10m"), "{text}");
         assert!(text.contains("fault_known"), "{text}");

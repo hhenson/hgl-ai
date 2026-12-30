@@ -375,6 +375,7 @@ pub fn artifact(
     bytes: Option<&str>,
     local: bool,
     large: bool,
+    #[cfg(test)] before_read: Option<Box<dyn FnOnce() + Send>>,
 ) -> anyhow::Result<serde_json::Value> {
     use std::os::unix::fs::MetadataExt;
     anyhow::ensure!(
@@ -417,6 +418,10 @@ pub fn artifact(
         return Ok(serde_json::json!({
             "path":path,"size":meta.len(),"mode":mode,"dev":meta.dev(),"ino":meta.ino()
         }));
+    }
+    #[cfg(test)]
+    if let Some(before_read) = before_read {
+        before_read();
     }
     crate::pieces::reply(file, bytes, Some(mode), limit)
 }
@@ -476,7 +481,7 @@ mod tests {
             .join("@resource/lib");
         std::fs::create_dir_all(&path).unwrap();
         std::fs::write(path.join("plain.tar"), b"abc").unwrap();
-        let get = |s: &Summary| artifact(dir.path(), s, name, None, false, false);
+        let get = |s: &Summary| artifact(dir.path(), s, name, None, false, false, None);
         let mut row = ResourceRow {
             name: "lib".into(),
             mode: "plain".into(),
