@@ -85,7 +85,7 @@ impl Train {
         ws: &GitWorkspace,
         judged: &Judged,
         ask: &LandAsk,
-        previous: Option<&Tip>,
+        previous_root: bool,
     ) -> Result<Tip> {
         let mut tip = self
             .compatible_tip(judged, ask, async |main| {
@@ -97,8 +97,7 @@ impl Train {
             })
             .await?;
         let staged = &tip.staged;
-        let root = judged.targets[0].unit == plan::REPOSITORY
-            || previous.is_some_and(|p| p.root.is_some());
+        let root = judged.targets[0].unit == plan::REPOSITORY || previous_root;
         if root {
             let compared =
                 crate::evidence::carry::files(ws, &staged.main, &staged.merge, false).await?;

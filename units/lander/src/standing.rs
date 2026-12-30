@@ -367,7 +367,13 @@ impl Standing {
     }
 
     pub(crate) fn join_gate(&self) -> bool {
-        self.can_join() && self.row(5).status != Status::Holds
+        self.can_join() && (self.row(5).status != Status::Holds || !self.needs(5))
+    }
+
+    pub(crate) fn train_passed(&mut self) {
+        self.rows.remove(&5);
+        self.take(5, Ok(()));
+        self.says(5, "train gate passed");
     }
 
     /// Say why an item holds, if it does.
@@ -476,7 +482,19 @@ impl Standing {
                     end: None,
                     lacked: None,
                 },
-                n => self.row(n),
+                n => {
+                    let mut row = self.row(n);
+                    if n <= 7
+                        && let Some(why) = self.flow.as_ref().and_then(|f| f.exception(n))
+                    {
+                        row.record = line(&if row.status == Status::Holds {
+                            why
+                        } else {
+                            format!("{why}. {}", row.record)
+                        });
+                    }
+                    row
+                }
             })
             .collect();
         let named = |status| {

@@ -12,9 +12,51 @@ A forge without the receiver of #2962 gets no gate and no push. What can stall, 
 
 ## Recovering flow landings
 
-Deploy v5 readers on every holder before enabling a writer. This version
-still sends v1, v2 and v4. Keep readers installed during rollback while
-any saved attempt or reachable mark can name v5.
+Leave `[lander] write_v5` off until both slots run the recovery reader
+from #7039 with the history fix from #7050. The Forge receiver and install
+access window must also read v5 everywhere. Then roll the writer, enable
+`write_v5 = true` on every holder and only then activate a flow row with a
+`land` step. For a tested unit train enable Forge’s unit train admission
+for the destination too. To roll back, remove the land steps first, then
+disable writes. Keep the readers while a saved attempt or reachable mark
+can name v5.
+
+The destination switches when any land row can match its repository glob.
+Other repositories keep their old marks and status text. An individual
+landing uses a one-member train. Each member takes the first matching row
+whole. A missing land step keeps the seven default needs. An explicit
+empty list still requires the exact PR, task, visit, head, risk record
+and clean merge chain. Line 5 asks for the combined build and release
+pass only when testing is due. A test waiver needs a live waiver for
+every member, including members that omitted testing. An omission alone
+needs no waiver. The sign-off and review lines can be selected independently.
+
+The status lines show omissions and waivers with the recorded setter,
+reason and waiver deadline. The saved mark binds one rules revision for
+the push. A changed revision, moved head or expired waiver invalidates
+the decision. The next look judges again. After a refused push, Git
+settlement comes first. Line 9 reports the receiver’s reason, including
+the PR and need when supplied. Changed evidence triggers a new judgement.
+Other refusals wait for the retry. Repeated refusals of a pinned gate or
+the same gate-free decision call for operator attention. A receiver
+refusal never fails a test.
+
+A member that needs no tests waits outside the group until its landing
+proofs hold. Independent changes can land while its review is pending.
+Changes that carry its commits wait with it even if queued first. Later
+changes with overlapping paths and changes that depend on it through a
+saved gate also wait. Once a hold and test waiver expire, a change can
+start its own gate while a review required only to join is still pending.
+
+A missing test plan cannot waive the designer read of a contract when
+the row requires the pull-request proof.
+If the group needs a shared gate, each prefix must have a usable plan
+for failure isolation. A gate-free prefix without a plan lands separately.
+For a gate-free push, each merge announces only units changed against
+its first parent that still have a manifest at that merge. Their platforms
+come from those manifests, including when renewal has only the mark.
+A change that would deploy more than one unit or names invalid deployment
+platforms waits outside the group with the reason on line 1.
 
 Recovery checks the repository, tasks, shared rules revision and complete
 merge chain. Replay uses the accepted needs and exceptions, even after a
@@ -872,7 +914,12 @@ waits on line 1 while independent asks can proceed. Incomplete merge
 history still holds the whole train. The lander states a separate refusal
 for each confirmed conflict and forms the train from the remaining asks
 in the same look. A pinned gate still gets
-its decision before the waiting group. A skipped visit stays unknown until
+its decision before the waiting group. Where landing rules apply, queued
+heads are checked for dependencies before that decision. A missing risk
+record keeps descendants waiting until the ancestor's rules can be judged.
+When the record returns, testing can start while review is pending if the
+join rules allow it. An expired review wait still requires the review.
+Visits to unqueued pull requests can wait. A skipped visit stays unknown until
 a later look can ask about the open pull request.
 
 Within one workspace the lander keeps the fetched history and merge tree
@@ -1325,10 +1372,10 @@ document shows its removal by the owner of the pull request's repository.
   the owner's removal, which can be older than the sighting. Where the memory
   is not whole, any label may have been seen: only a removal by the owner with
   at least the id `seen.from` clears one, and none does without that id.
-- A pull request with a label of `hold_labels`, in whatever case, does not land:
+- When `no-hold` is due, a matching PR label in `hold_labels` blocks landing regardless of case.
   line 7 `fails` and names the label. The ask waits, asks for no gate, and goes on
   once the label is off. Both checks of an attempt read the labels from this
-  document, and its revision is the last read before the push. Each check also
+  document and confirm its revision before the push. V5 checks the rules revision last. Each check also
   reads `hold_labels` as it is then, and a list that changed after the second
   check stops the push (#3389). `owner_question_labels`
   does not change this. Unknown labels leave line 7 `missing`. As in v2, the labels
@@ -1427,7 +1474,8 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `full_name` | | `OWNER/{repo}`: the full name on the forge, which the risk evidence must match |
 | `forge`, `mirror` | | URL with `{repo}`, refused with a password or an HTTP user in it; `credential`: a 0600 file with the Authorization value |
 | `checks` | | absolute path of the installed `hgl-ai-checks`. Without it `kit` and `contracts` have no gate |
-| `hold_labels` | `["hold", "freeze"]` | labels that keep a pull request from landing, in every repository. An empty list is a bad value |
+| `write_v5` | false | enable [flow landing marks](#recovering-flow-landings) for destinations with a land step |
+| `hold_labels` | `["hold", "freeze"]` | labels that block a pull request when `no-hold` is required. Only with `write_v5` may the list be empty. An empty list cannot prove `no-hold` anywhere. Blank entries are invalid |
 | `gate.stop_on_failure` | true | end sibling builds and tests when a gate build or test fails. Set to false for all results |
 | `wide.at_once` | 1 | how many `kit/` and `contracts/` landings may have a gate or land [at once](#wide-landings). With 0 new ones wait |
 | `wide.hours` | `"00:00-24:00"` | UTC hours `HH:MM-HH:MM` (may wrap midnight) when new `kit/` and `contracts/` gates [may begin](#wide-landings) |

@@ -51,6 +51,8 @@ impl Lander {
             let unit = target.unit.clone();
             members.push(train.admit(ask, answered.visit.clone(), &mut judged)?);
             candidates.push(Candidate {
+                alone: false,
+                flow: None,
                 ask,
                 answered,
                 view,
