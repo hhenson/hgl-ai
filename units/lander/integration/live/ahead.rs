@@ -113,11 +113,22 @@ async fn asked_of(
 }
 
 async fn split_asks(
+    set: (Fleet, MemoryHub, Arc<tokio::sync::Notify>),
+    files: &[&str],
+    late: &str,
+    first: usize,
+    shared: Option<&str>,
+) -> Result<(Run, Vec<Draft>)> {
+    split_asks_with_parent(set, files, late, first, shared, None).await
+}
+
+async fn split_asks_with_parent(
     (fleet, hub, idle): (Fleet, MemoryHub, Arc<tokio::sync::Notify>),
     files: &[&str],
     late: &str,
     first: usize,
     shared: Option<&str>,
+    second_parent: Option<&str>,
 ) -> Result<(Run, Vec<Draft>)> {
     let s = &fleet.rig.staged;
     let ws = &fleet.rig.primary;
@@ -137,7 +148,11 @@ async fn split_asks(
     for (n, file) in (1..).zip(&files[1..]) {
         let pr = 34 + n;
         // Another text than each other has at the same path.
-        let mut head = with_text(ws, &s.main, file, &format!("{pr}\n")).await?;
+        let parent = match (n, second_parent) {
+            (1, Some(parent)) => parent,
+            _ => &s.main,
+        };
+        let mut head = with_text(ws, parent, file, &format!("{pr}\n")).await?;
         if let Some(path) = shared {
             head = with_text(ws, &head, path, "new\n").await?;
         }
@@ -259,15 +274,24 @@ async fn with_path(ws: &GitWorkspace, parent: &str, path: &[u8]) -> Result<Strin
     let blob = ws.run_checked(&["hash-object", "-w", "--stdin"], None, Some(b"3\n"));
     let blob = blob.await?;
     let row = [format!("100644 {}\t", blob.trim()).as_bytes(), path, b"\0"].concat();
+    with_index_row(ws, parent, &row, "moved").await
+}
+
+async fn with_index_row(
+    ws: &GitWorkspace,
+    parent: &str,
+    row: &[u8],
+    message: &str,
+) -> Result<String> {
     ws.run_checked(&["read-tree", parent], None, None).await?;
-    ws.run_checked(&["update-index", "-z", "--index-info"], None, Some(&row))
+    ws.run_checked(&["update-index", "-z", "--index-info"], None, Some(row))
         .await?;
     let tree = ws.run_checked(&["write-tree"], None, None).await?;
     let who = CommitIdentity {
         name: "test".into(),
         email: "test@example.invalid".into(),
     };
-    ws.commit_tree(tree.trim(), &[parent], "moved", &who, Time::UNIX_EPOCH)
+    ws.commit_tree(tree.trim(), &[parent], message, &who, Time::UNIX_EPOCH)
         .await
 }
 

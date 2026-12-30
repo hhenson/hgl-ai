@@ -3453,6 +3453,12 @@ impl Lander {
             }
         }
         if !j.standing.needs(5) && lane.train.is_some() {
+            // An optional gate may have failed after choosing platforms,
+            // for example when a unit recipe was missing. Keep that member
+            // out of shared tests in either position in the train.
+            if gate.is_err() {
+                j.targets.clear();
+            }
             if j.targets.is_empty() {
                 let originals =
                     complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;

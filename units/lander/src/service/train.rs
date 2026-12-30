@@ -685,14 +685,13 @@ impl Lander {
         let mut ordered: Vec<_> = asks.iter().collect();
         ordered.sort_by_key(|(ask, _)| places.get(&ask.request).copied().unwrap_or(usize::MAX));
         reviews.retain(|id| asks.iter().any(|(a, _)| a.request == id));
-        let mut path_failures = BTreeMap::new();
-        if !reviews.excluded.is_empty() {
+        let queued: Vec<_> = ordered.iter().map(|(ask, _)| ask).collect();
+        let expand = async |lane: &mut Lane, reviews: &mut crate::journal::ReviewWait| {
             let ws = &lane.remotes.as_ref().context("no Git remotes")?.ws;
-            let queued: Vec<_> = ordered.iter().map(|(ask, _)| ask).collect();
             let repo = &lane.repo;
             let renew = async || self.keep_lease(repo, r, s).await;
             let mut scan = review::Scan::new(&mut lane.review_ancestry, &queued);
-            path_failures = scan
+            let failures = scan
                 .paths(&mut lane.merges, &renew, async |merge: &Merges| {
                     use crate::evidence::carry;
                     let (_, mut paths) = carry::comparison(ws, &merge.main, &merge.head).await?;
@@ -716,9 +715,14 @@ impl Lander {
                     },
                 )
                 .await?;
-        } else {
+            Ok::<_, anyhow::Error>(failures)
+        };
+        let mut path_failures = if reviews.excluded.is_empty() {
             lane.review_ancestry.clear();
-        }
+            BTreeMap::new()
+        } else {
+            expand(lane, &mut reviews).await?
+        };
         let mut deferred = BTreeSet::new();
         let mut ready = Vec::new();
         let mut statuses = Vec::new();
@@ -803,14 +807,50 @@ impl Lander {
                 return Ok(());
             }
             ensure!(!lane.unread, "train waits for the remaining merge events");
-            if judged.standing.review_wait().is_none() && judged.standing.can_join() {
+            let free = !judged.standing.needs(5);
+            let waiting = free && !judged.standing.holds();
+            if !waiting
+                && judged.standing.review_wait().is_none()
+                && (judged.standing.can_join() || free)
+            {
                 reviews.release(&ask.request);
             }
+            // No gate starts a review timer here. Exclude a waiting root
+            // immediately, together with every ask that could carry it.
+            if waiting
+                && reviews
+                    .excluded
+                    .get(&ask.request)
+                    .is_none_or(|roots| !roots.contains(&ask.request))
+            {
+                reviews.exclude(BTreeSet::from([ask.request.clone()]));
+                path_failures = expand(lane, &mut reviews).await?;
+                // Admission order can differ from ancestry. Re-form before
+                // sending any work if the closure reaches an earlier member.
+                if ready
+                    .iter()
+                    .any(|m: &Admission| reviews.excluded.contains_key(&m.request))
+                {
+                    let mut slot = r.slot.lock().await;
+                    let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
+                    ensure!(
+                        journal.lease_token() == lease
+                            && journal.train() == order
+                            && journal.train_gate() == active.as_ref(),
+                        "train changed during exclusion"
+                    );
+                    journal.save_train(order, active, reviews).await?;
+                    lane.train.as_mut().expect("preview").again = true;
+                    return Ok(());
+                }
+            }
             if reviews.excluded.contains_key(&ask.request) {
-                judged.standing.replace(
-                    9,
-                    on(9, "waiting for review after the green train timed out"),
-                );
+                let why = if lane.flow_destination {
+                    "waiting for landing proofs on this change or a predecessor"
+                } else {
+                    "waiting for review after the green train timed out"
+                };
+                judged.standing.replace(9, on(9, why));
                 statuses.push((ask, *place, judged));
                 continue;
             }
@@ -819,11 +859,7 @@ impl Lander {
                 && !judged.standing.can_join()
                 && ready.is_empty()
                 && (judged.standing.holds() || judged.standing.only_gate_open());
-            // No gate will start the review timer for an untested group.
-            // Leave waiting members in the queue and try independent ones.
-            let eligible = judged.stands
-                && (judged.standing.join_gate() || alone)
-                && (judged.standing.needs(5) || judged.standing.holds());
+            let eligible = judged.stands && (judged.standing.join_gate() || alone);
             if let Some(parked) = &mut solo
                 && !parked
                     .can_pass(
@@ -1440,7 +1476,7 @@ impl Lander {
         let current = self.settings.current();
         ensure!(
             (current.train_repositories.contains(repo) || (batch.single() && current.write_v5))
-                && (!matches!(batch, Batch::Host(_)) || current.figures.batch > 0),
+                && batch.host_allows(current.figures.batch),
             "train dispatch paused"
         );
         let file = landing_file(&current)?;

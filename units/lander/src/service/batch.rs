@@ -5,7 +5,8 @@ use crate::review_policy::PolicyDoc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Batch {
     /// Individual mode uses the train protocol for a single v5 member.
-    Single,
+    SingleHost,
+    SingleRules,
     SinglePinned,
     Host(u32),
     Rules(u32),
@@ -68,17 +69,26 @@ impl Batch {
         match self {
             Self::Rules(0) => Self::SinglePinned,
             Self::Host(0) | Self::Unavailable => self,
-            _ => Self::Single,
+            Self::Host(_) => Self::SingleHost,
+            Self::Rules(_) => Self::SingleRules,
+            _ => self,
         }
     }
 
     pub(super) fn single(self) -> bool {
-        matches!(self, Self::Single | Self::SinglePinned)
+        matches!(
+            self,
+            Self::SingleHost | Self::SingleRules | Self::SinglePinned
+        )
+    }
+
+    pub(super) fn host_allows(self, current: u32) -> bool {
+        current > 0 || !matches!(self, Self::Host(_) | Self::SingleHost)
     }
 
     pub(super) fn limit(self) -> usize {
         match self {
-            Self::Single => 1,
+            Self::SingleHost | Self::SingleRules => 1,
             Self::Host(n) | Self::Rules(n) => n as usize,
             Self::SinglePinned | Self::Unavailable => 0,
         }
@@ -96,7 +106,7 @@ impl Batch {
 
     pub(super) fn held(self) -> &'static str {
         match self {
-            Self::Single => "waiting for an individual landing",
+            Self::SingleHost | Self::SingleRules => "waiting for an individual landing",
             Self::Host(_) => "no build yet: new repository gates are held (figures.batch is 0)",
             Self::SinglePinned | Self::Rules(_) => {
                 "no build yet: new repository gates are held (lander.batch is 0)"
@@ -107,7 +117,7 @@ impl Batch {
 
     fn label(self) -> String {
         match self {
-            Self::Single => "one member".into(),
+            Self::SingleHost | Self::SingleRules => "one member".into(),
             Self::SinglePinned => "lander.batch 0 (rules)".into(),
             Self::Host(n) => format!("figures.batch {n} (host)"),
             Self::Rules(n) => format!("lander.batch {n} (rules)"),
@@ -147,7 +157,10 @@ mod tests {
         assert!(held.single() && held.allows_train(true));
         assert!(!held.allows_train(false) && !held.fits(None, 0));
         assert!(!Batch::Host(0).individual().allows_train(true));
-        assert_eq!(Batch::Host(16).individual().limit(), 1);
+        let host = Batch::Host(16).individual();
+        assert_eq!(host.limit(), 1);
+        assert!(!host.host_allows(0));
+        assert!(held.host_allows(0) && Batch::Rules(1).individual().host_allows(0));
     }
 
     #[tokio::test(start_paused = true)]

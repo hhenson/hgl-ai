@@ -173,28 +173,60 @@ pub(super) async fn flow_needs(run: &Run, needs: &[&str]) -> Result<()> {
     Ok(())
 }
 
+pub(super) async fn waive_tests(run: &Run, pr: u64) -> Result<()> {
+    flow_needs(run, &["tested"]).await?;
+    let rules = run.fleet.hub("rules");
+    let key = "doc.rules.rules";
+    let mut doc = rules.doc_get(key).await?.unwrap();
+    let now = run.fleet.clock.now();
+    let head = run.fleet.on(&format!("refs/pull/{pr}/head")).await?;
+    doc.value["waivers"] = json!({"incident":{
+        "repo":"demo","issue":pr - 22,"head":head,"proof":"tested",
+        "until":utc_stamp(now + seconds(86400)),
+        "set":{"by":"operator","at":utc_stamp(now),"rev":1,"reason":"incident"}
+    }});
+    rules.doc_update(key, doc.value, doc.revision).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_missing_unit_recipe_splits_a_mixed_gate_in_either_order() -> Result<()> {
+    for first in [true, false] {
+        let mut files = ["units/rules/src/a", "units/demo/src/b"];
+        if !first {
+            files.reverse();
+        }
+        let manifest = (
+            "units/rules/unit.toml",
+            "name='rules'\nplatforms=['linux-x86_64']\n",
+        );
+        let rig = rig_with(&[manifest], &[(files[0], "2\n")]).await?;
+        let run = asked_of(set_up(rig, Work::Silent, 6).await?, &files, "").await?;
+        caught_up(&run).await?;
+        live::enable(&run, 16, 4)?;
+        waive_tests(&run, if first { 34 } else { 35 }).await?;
+        let plan = run.lander.preview_unit_plan("demo").await?;
+        if first {
+            assert!(plan.is_empty());
+            assert!(run.lander.exercise_train("demo").await?);
+            assert_eq!(landings(&run.hub), [34]);
+        } else {
+            assert_eq!(plan.len(), 1);
+            assert_eq!(plan[0].1.body["unit"], "demo");
+        }
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn removing_a_manifest_lands_without_announcing_the_removed_unit() -> Result<()> {
     let path = "units/demo/unit.toml";
     let mut rig = rig_with(&CHECKS, &[("units/demo/src/a", "2\n")]).await?;
     let ws = &rig.primary;
     let base = &rig.staged.main;
-    ws.run_checked(&["read-tree", base], None, None).await?;
-    let removal = format!("0 {}\t{path}\n", "0".repeat(40));
-    ws.run_checked(
-        &["update-index", "--index-info"],
-        None,
-        Some(removal.as_bytes()),
-    )
-    .await?;
-    let tree = ws.run_checked(&["write-tree"], None, None).await?;
-    let who = CommitIdentity {
-        name: "test".into(),
-        email: "test@example.invalid".into(),
-    };
-    let head = ws
-        .commit_tree(tree.trim(), &[base], "remove unit", &who, Time::UNIX_EPOCH)
-        .await?;
+    let removal = format!("0 {}\t{path}\0", "0".repeat(40));
+    let head = with_index_row(ws, base, removal.as_bytes(), "remove unit").await?;
     for name in [SOURCE, "refs/pull/34/head"] {
         ws.run_checked(&["update-ref", name, &head], None, None)
             .await?;
@@ -212,20 +244,140 @@ async fn removing_a_manifest_lands_without_announcing_the_removed_unit() -> Resu
 
 #[tokio::test]
 async fn a_gate_free_review_wait_leaves_independent_members_ready() -> Result<()> {
-    let files = ["src/a", "src/b"];
-    let rig = super::super::super::repository::change("", None, &[files[0]]).await?;
-    let set = set_up(rig, Work::Silent, 6).await?;
-    Fleet::rows(
-        set.0.dir.path(),
-        "[github.gate.demo.units.repository]\nverdicts=['linux-x86_64']\n",
-    )?;
-    let run = asked_of(set, &files, "evt.roles.receipt").await?;
+    for stacked in [false, true] {
+        // The second change either overlaps the first on a separate branch
+        // or carries it in its history. Only the third can land.
+        let files = ["src/a", if stacked { "src/b" } else { "src/a" }, "src/c"];
+        let rig = super::super::super::repository::change("", None, &[files[0]]).await?;
+        let set = set_up(rig, Work::Silent, 6).await?;
+        Fleet::rows(
+            set.0.dir.path(),
+            "[github.gate.demo.units.repository]\nverdicts=['linux-x86_64']\n",
+        )?;
+        let parent = stacked.then(|| set.0.rig.staged.head.clone());
+        let (run, _) = split_asks_with_parent(
+            set,
+            &files,
+            "evt.roles.receipt",
+            files.len(),
+            None,
+            parent.as_deref(),
+        )
+        .await?;
+        caught_up(&run).await?;
+        live::enable(&run, 16, 4)?;
+        flow_needs(&run, &["reviewed"]).await?;
+        assert!(run.lander.exercise_train("demo").await?);
+        assert_eq!(landings(&run.hub), [36]);
+        assert!(stated(&run.hub, GATE).is_empty());
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_contract_without_a_test_row_still_needs_the_designer_read() -> Result<()> {
+    let path = "contracts/a.json";
+    let rig = rig_with(&CHECKS, &[(path, "2\n")]).await?;
+    let run = asked_of(set_up(rig, Work::Silent, 6).await?, &[path], "").await?;
     caught_up(&run).await?;
-    live::enable(&run, 16, 4)?;
-    flow_needs(&run, &["reviewed"]).await?;
+    flow_needs(&run, &["pull-request"]).await?;
+    assert!(!run.lander.exercise_train("demo").await?);
+    let status = told(&run.hub, 34).pop().unwrap();
+    assert!(
+        row(&status, 1)
+            .1
+            .contains("designer's read of the contract"),
+        "{status:?}"
+    );
+    assert!(attempts(&run.fleet.rig.primary).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn multiple_deployments_hold_only_that_member_before_dispatch() -> Result<()> {
+    let files = units::FILES;
+    let rig = rig_with(&CHECKS, &[(files[0], "2\n"), (files[1], "2\n")]).await?;
+    let run = asked_of(
+        set_up(rig, Work::Silent, 6).await?,
+        &[files[0], files[2]],
+        "",
+    )
+    .await?;
+    caught_up(&run).await?;
+    flow_needs(&run, &[]).await?;
+    let admitted = run.lander.preview_train("demo").await?;
+    assert_eq!(admitted.iter().map(|m| m.pr).collect::<Vec<_>>(), [35]);
+    let status = told(&run.hub, 34).pop().unwrap();
+    assert!(
+        row(&status, 1).1.contains("multiple deployments"),
+        "{status:?}"
+    );
     assert!(run.lander.exercise_train("demo").await?);
     assert_eq!(landings(&run.hub), [35]);
-    assert!(stated(&run.hub, GATE).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mark_only_renewal_keeps_the_merged_platforms_without_test_verdicts() -> Result<()> {
+    let path = units::FILES[0];
+    let rig = rig_with(&CHECKS, &[(path, "2\n")]).await?;
+    let run = asked_of(set_up(rig, Work::Silent, 6).await?, &[path], "").await?;
+    caught_up(&run).await?;
+    flow_needs(&run, &[]).await?;
+    Fleet::rows(
+        run.fleet.dir.path(),
+        "[github.gate.demo.units.demo]\nverdicts=[]\n",
+    )?;
+    run.hub.cut(LANDED, 0);
+    assert!(run.lander.exercise_train("demo").await.is_err());
+    assert!(landings(&run.hub).is_empty());
+    let mut expected = Value::Null;
+    let (at, _) = edit(&run.fleet, |raw| {
+        expected = raw["attempt"]["unit"].clone();
+        raw["attempt"] = Value::Null;
+    })
+    .await?;
+    assert_eq!(
+        expected,
+        json!({"unit":"demo","platforms":["linux-x86_64"]})
+    );
+    let run = run.restarted().await?;
+    done(renewal(&run.fleet, at).await?);
+    let event = stated(&run.hub, LANDED).pop().unwrap();
+    assert_eq!(event.body["units"], json!([expected]));
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_host_pause_after_saving_stops_an_individual_flow_push() -> Result<()> {
+    use super::super::super::queue_renew::held_at;
+    let (run, _) = repository(&["src/a"], 1).await?;
+    flow_needs(&run, &[]).await?;
+    {
+        let mut round = std::pin::pin!(live::idle(&run));
+        let saved = held_at(
+            &run.hub,
+            round.as_mut(),
+            &format!("wrote:{KEY}"),
+            super::super::super::saved,
+        )
+        .await;
+        run.fleet.figures(&format!(
+            "batch=0\nretry_seconds={RETRY}\nlease_seconds={}",
+            3 * RETRY
+        ))?;
+        saved.open();
+        round.await;
+    }
+    assert!(attempts(&run.fleet.rig.primary).is_empty());
+    assert!(landings(&run.hub).is_empty());
+    figure(&run.fleet, 6)?;
+    run.until(|h| !landings(h).is_empty()).await?;
+    assert_eq!(landings(&run.hub), [34]);
     run.running.stop().await?;
     Ok(())
 }

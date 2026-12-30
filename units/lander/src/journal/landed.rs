@@ -59,6 +59,29 @@ pub(super) async fn deployable(
     Ok(names)
 }
 
+/// A mark with no gate binds the merge but no platform settings. Derive
+/// publication from the same immutable manifests on dispatch and renewal.
+pub(super) async fn ungated(
+    ws: &crate::git::GitWorkspace,
+    merge: &str,
+    pr: u64,
+    names: &BTreeSet<String>,
+) -> Result<Vec<super::GateUnit>> {
+    ensure!(names.len() <= 1, "multiple deployments in one member");
+    let mut units = Vec::new();
+    if let Some(unit) = names.first() {
+        let path = format!("{merge}:units/{unit}/unit.toml");
+        let text = ws.texts(&[path]).await?.pop().flatten();
+        let platforms = crate::required::manifest(unit, text.as_deref())?;
+        units.push(super::GateUnit {
+            unit: unit.clone(),
+            platforms,
+        });
+    }
+    check_deployment(pr, names, &units)?;
+    Ok(units)
+}
+
 /// Without a gate the mark has no platform rows. Keep the saved platforms,
 /// but require exactly the deployable units in the first-parent change.
 pub(super) fn check_deployment<'a>(

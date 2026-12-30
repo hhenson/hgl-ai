@@ -598,15 +598,18 @@ impl Gate<'_> {
         let rules = policy.as_ref().map_err(String::as_str);
         // On line 1: the coordinator asks for the read itself, and would take
         // another line for a missing review or sign-off.
-        let contract = self.unit == plan::CONTRACTS;
-        let needed = match contract {
-            true => Ok(true),
-            false => Box::pin(read_needed(remote, target, staged, &file, stage)).await,
+        let flow =
+            self.write_v5 && rules.is_ok_and(|doc| crate::flow::applies(&doc.flow, target.repo));
+        let needed = if self.unit == plan::CONTRACTS {
+            Ok(Some(ReadPath::Contract))
+        } else {
+            Box::pin(read_needed(remote, target, staged, &file, stage, flow)).await
         };
         let read = needed.and_then(|needed| {
-            if !needed {
+            let Some(path) = needed else {
                 return Ok(None);
-            }
+            };
+            let contract = matches!(path, ReadPath::Contract);
             // Read the designer from the current rules on every check.
             let designer = policy.as_ref().ok().and_then(PolicyDoc::designer);
             let listed = revocations(&file)?;
@@ -748,8 +751,8 @@ impl Gate<'_> {
         };
         st.proof(7, unfrozen);
         // A shared pass covers the whole tip, even for members omitting tested.
-        // With no shared work, leave the line open during formation and
-        // rederive deployment targets at dispatch without asking for a pass.
+        // Check deployment eligibility before admission and again at dispatch.
+        // An unsupported member must not poison the rest of the queue.
         let gate = match stage {
             Stage::Single if !st.needs(5) => Ok((Vec::new(), Vec::new(), Vec::new())),
             Stage::Single => {
@@ -757,7 +760,12 @@ impl Gate<'_> {
                     .await
             }
             Stage::Member { .. } => match train {
-                None if !st.needs(5) => Ok((Vec::new(), Vec::new(), Vec::new())),
+                work if !st.needs(5) && work.is_none_or(|w| w.passes.is_empty()) => {
+                    Box::pin(ungated_target(remote, staged))
+                        .await
+                        .map(|unit| (vec![unit], Vec::new(), Vec::new()))
+                        .map_err(|e| on(1, format!("cannot record deployment: {e:#}")))
+                }
                 None => Err(on(5, "waiting for the train gate")),
                 Some(work) if work.passes.is_empty() && st.needs(5) => {
                     Err(on(5, "tested is required again"))
@@ -1072,33 +1080,6 @@ impl Gate<'_> {
             staged,
             checks: self.checks,
         };
-        if work.passes.is_empty() {
-            let files =
-                crate::evidence::carry::files(&remote.ws, &staged.main, &staged.merge, false)
-                    .await?;
-            let changed = super::landed::deployable(&remote.ws, &staged.merge, &files).await?;
-            ensure!(changed.len() <= 1, "multiple deployments in one member");
-            let deployment = if let Some(unit) = changed.first() {
-                let path = format!("{}:units/{unit}/unit.toml", staged.merge);
-                let text = remote.ws.texts(&[path]).await?.pop().flatten();
-                let platforms = crate::required::manifest(unit, text.as_deref())?;
-                GateUnit {
-                    unit: unit.clone(),
-                    platforms,
-                }
-            } else {
-                GateUnit {
-                    unit: plan::REPOSITORY.into(),
-                    platforms: Vec::new(),
-                }
-            };
-            super::landed::check_deployment(
-                staged.pr,
-                &changed,
-                std::iter::once(&deployment).filter(|u| plan::is_unit(&u.unit)),
-            )?;
-            return Ok((vec![deployment], Vec::new(), Vec::new()));
-        }
         let targets = if plan::whole(plan::rows(file, target.repo)) {
             Box::pin(source.targets(self.unit)).await?
         } else {
@@ -1188,6 +1169,17 @@ impl Gate<'_> {
     }
 }
 
+async fn ungated_target(remote: &Remotes, staged: &Staged) -> Result<GateUnit> {
+    let ws = &remote.ws;
+    let files = crate::evidence::carry::files(ws, &staged.main, &staged.merge, false).await?;
+    let names = super::landed::deployable(ws, &staged.merge, &files).await?;
+    let mut units = super::landed::ungated(ws, &staged.merge, staged.pr, &names).await?;
+    Ok(units.pop().unwrap_or_else(|| GateUnit {
+        unit: plan::REPOSITORY.into(),
+        platforms: Vec::new(),
+    }))
+}
+
 /// The gate's platforms by the protected settings.
 pub(crate) fn platforms(file: &Value, repo: &str, unit: &str) -> Result<Vec<String>> {
     let row = &file["github"]["gate"][repo]["units"][unit];
@@ -1205,21 +1197,31 @@ pub(crate) fn platforms(file: &Value, repo: &str, unit: &str) -> Result<Vec<Stri
     Ok(platforms)
 }
 
-/// Whether the merge touches a path of the owner's `read_paths`, by the settings
-/// of this check.
+enum ReadPath {
+    Contract,
+    Listed,
+}
+
+/// Classify a designer read from the merge and the owner's current read paths.
 async fn read_needed(
     remote: &Remotes,
     target: Target<'_>,
     staged: &Staged,
     file: &Value,
     stage: Stage<'_>,
-) -> Result<bool> {
+    flow: bool,
+) -> Result<Option<ReadPath>> {
     let listed = crate::tier::read_paths(file, target.repo)?;
-    if listed.is_empty() {
-        return Ok(false);
+    if listed.is_empty() && !flow {
+        return Ok(None);
     }
     let paths = remote.landing_paths(target, &staged.merge, stage).await?;
-    Ok(crate::tier::touches(&paths, &listed))
+    // Test planning may have no row for contracts, or a repository
+    // fallback. The designer read follows the actual changed paths.
+    if flow && paths.iter().any(|path| path.starts_with("contracts/")) {
+        return Ok(Some(ReadPath::Contract));
+    }
+    Ok(crate::tier::touches(&paths, &listed).then_some(ReadPath::Listed))
 }
 
 /// Restatements have their own build/run IDs. Re-enveloping a previous
