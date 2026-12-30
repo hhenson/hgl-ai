@@ -1128,8 +1128,7 @@ async fn an_operator_can_repeat_a_cleared_review_after_the_lander_disagrees() {
     let unrelated = ask_again::step("unrelated-missing-order", |_| ());
     assert!(refusal(take(&unrelated).await).contains("no review request stands"));
 
-    give(&ctx, &re(&p, stands(43, MAIN, "fails"))).await;
-    legacy_rejection(&p).await;
+    let failed = legacy_rejection(&p, &ctx, "fails").await;
     assert!(decisions(&p, "escalate").iter().any(|m| {
         m.body["reason"]
             .as_str()
@@ -1138,7 +1137,7 @@ async fn an_operator_can_repeat_a_cleared_review_after_the_lander_disagrees() {
     let busy = ask_again::step("reviewer-still-busy", |_| ());
     assert!(refusal(take(&busy).await).contains(&first.env.id));
     over(&p, &first).await;
-    let mut unjudged = re(&p, stands(44, MAIN, "missing"));
+    let mut unjudged = re(&p, stands(failed.place.seq + 1, MAIN, "missing"));
     unjudged.body["lines"][0]["status"] = json!("missing");
     give(&ctx, &unjudged).await;
 
@@ -1738,26 +1737,35 @@ async fn a_staffed_task_waits_for_state_to_fold_the_removal_of_urgent() {
     keeps_contracts(&mut p, &unit);
 }
 
-// Before missing and failed receipts were distinguished both saved this marker.
-async fn legacy_rejection(p: &Player) {
+// Retain the actual receipt in EVT, but save both forms as Missing as the
+// older reader did when the lander gave no writer details.
+async fn legacy_rejection(p: &Player, ctx: &Ctx, receipt: &str) -> Message {
+    upgrade(p, 41);
+    let mut status = re(p, stands(0, MAIN, receipt));
+    status.env.id = format!("legacy-{receipt}");
+    inject(p, &mut status);
+    let seq = status.place.seq;
+    give(ctx, &status).await;
+    let request = status.body["request"].as_str().unwrap();
     revise(p, "coordinator", "doc.coordinator.pool", |d| {
         let land = &mut d["row"]["routing"]["land"];
-        assert_eq!(land["missing"], 43);
+        assert_eq!(land["missing"], seq);
+        assert_eq!(land["denied_at"], seq);
+        assert_eq!(land["confirmed_rejection"].is_null(), receipt == "missing");
         land.as_object_mut().unwrap().remove("confirmed_rejection");
-        land["review_rejection"] = json!({"seq":43,"origin":land["origins"]["missing"]});
+        land["review_rejection"] = json!({"seq":seq,"origin":land["origins"]["missing"]});
+        let heard = &mut d["row"]["refusals"]["heard"][request];
+        assert_eq!(heard["seq"], seq);
+        heard["what"]["Status"][0] = json!("Missing");
     })
     .await;
+    status
 }
 
 #[tokio::test]
 async fn a_plain_missing_receipt_cannot_authorize_an_operator_repeat() {
     let (p, _, ctx, _a) = queued(|_| ()).await;
-    let missing = re(&p, stands(43, MAIN, "missing"));
-    give(&ctx, &missing).await;
-    let land = standing(&ctx).await["routing"]["land"].clone();
-    assert_eq!(land["denied_at"], 43);
-    assert!(land["confirmed_rejection"].is_null());
-    legacy_rejection(&p).await;
+    let missing = legacy_rejection(&p, &ctx, "missing").await;
     give(&ctx, &missing).await;
     let step = super::ask_again::step("missing-only", |_| ());
     let why = crate::step::refusal(super::ask_again::take(&lands(), &ctx, &step).await);

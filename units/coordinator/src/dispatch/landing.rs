@@ -332,6 +332,9 @@ impl Land {
             && a.pr == self.pr
             && a.head.as_ref() == Some(&self.head)
             && a.at().same_place(&at)
+            // Older readers also stored a failed receipt without writer
+            // details as Missing. Only the original event can distinguish it.
+            && !matches!(a.what, What::Status(Review::Missing, _))
         {
             return Ok(rejects(a));
         }
