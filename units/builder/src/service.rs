@@ -789,7 +789,10 @@ impl Worker {
         };
         drop(creating);
         if existing.is_none() && r["reservation_parent"].is_string() {
-            self.reconcile_retry(h.as_ref(), id).await?;
+            // Creation committed. A transient outage must not turn the
+            // queued retry into a refusal before we dispatch it.
+            self.insist(h.as_ref(), id, || self.reconcile_retry(h.as_ref(), id))
+                .await?;
         }
         // Only now: the ID may have been kept meanwhile, for a build that found no record.
         if !ids::keeps(h.as_ref(), &r).await? {

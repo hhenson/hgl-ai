@@ -345,30 +345,34 @@ impl Worker {
     // renewal schedule is cached, so a restart cannot lose the lease.
     pub(super) async fn hold_transfer(&self, h: &dyn Hub, pack: &ArtifactPack) -> Result<()> {
         let mut renew = pack.renew_after.lock().await;
-        let now = h.clock().now();
-        if renew.is_some_and(|at| at > now) {
+        if renew.is_some_and(|at| at > h.clock().now()) {
             return Ok(());
         }
         let idle = chrono::Duration::from_std(self.lane.cfg.waits.get().transfer_idle)?;
-        let until = (now + idle).timestamp_millis();
         loop {
             let mut d = get(h, &pack.summary.id).await?;
             ensure!(d.value["removed"] != true, "no artifacts");
+            let now = h.clock().now();
+            let until = (now + idle).timestamp_millis();
             if d.value["transfer_until"]
                 .as_i64()
-                .is_some_and(|end| end >= until)
+                .is_none_or(|end| end < until)
             {
-                break;
+                d.value["transfer_until"] = until.into();
+                match h.doc_update(&d.name, d.value, d.revision).await {
+                    Ok(_) => {}
+                    Err(HubError::Conflict { .. }) => continue,
+                    Err(e) => return Err(e.into()),
+                }
+                // The write itself can outlast the lease. Keep the read
+                // guard and renew before handing the artifact to the tester.
+                if h.clock().now().timestamp_millis() >= until {
+                    continue;
+                }
             }
-            d.value["transfer_until"] = until.into();
-            match h.doc_update(&d.name, d.value, d.revision).await {
-                Ok(_) => break,
-                Err(HubError::Conflict { .. }) => continue,
-                Err(e) => return Err(e.into()),
-            }
+            *renew = Some(now + idle / 2);
+            return Ok(());
         }
-        *renew = Some(now + idle / 2);
-        Ok(())
     }
 
     pub(super) async fn protected(&self, h: &dyn Hub, id: &str) -> Result<bool> {

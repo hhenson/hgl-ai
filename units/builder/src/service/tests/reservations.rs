@@ -249,6 +249,41 @@ async fn missing_executable_after_restart_refuses_reuse() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn slow_transfer_write_renews_before_the_local_offer() {
+    let (memory, clock) = MemoryHub::scripted();
+    let (memory, h) = on(memory);
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(&root.path().canonicalize().unwrap()).await;
+    w.lane.cfg.waits.set(crate::waits::Waits {
+        transfer_idle: std::time::Duration::from_secs(1),
+        ..Default::default()
+    });
+    let mut d = prepared(&w, h.as_ref(), FIRST, FIRST).await;
+    w.store_result(h.as_ref(), &mut d).await.unwrap();
+    w.mark_gone(h.as_ref(), FIRST, false).await.unwrap();
+    clock.advance(chrono::Duration::seconds(59));
+    let write = memory.gate(&format!("put:{}", key(FIRST)));
+    let body = json!({"id":FIRST,"step":"artifacts/pack/tests.toml","bytes":"0-2"});
+    let offer = w.local_read(h.as_ref(), "req.builder.artifact", &body, true);
+    let delay = async {
+        write.reached().await;
+        // Both the original reservation and the proposed transfer lease expire.
+        clock.advance(chrono::Duration::seconds(2));
+        write.open();
+    };
+    let (reply, ()) = tokio::join!(offer, delay);
+    let value = reply.unwrap().value.unwrap();
+    w.sweep_packs(h.as_ref()).await.unwrap();
+    assert_eq!(
+        std::fs::read(value["path"].as_str().unwrap()).unwrap(),
+        b"demo"
+    );
+    clock.advance(chrono::Duration::seconds(1));
+    w.sweep_packs(h.as_ref()).await.unwrap();
+    assert!(!file(&w, FIRST).exists());
+}
+
+#[tokio::test(start_paused = true)]
 async fn named_run_survives_restart_between_pieces_and_before_local_open() {
     let (memory, clock) = MemoryHub::scripted();
     let (_, h) = on(memory);
@@ -328,6 +363,31 @@ async fn admission_outlasting_keep_refuses_only_a_new_id() {
     r["status"] = "pass".into();
     h.doc_create(&key(FIRST), r.clone()).await.unwrap();
     assert!(w.submit(h.clone(), r).await.unwrap().repeated);
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_submission_survives_the_first_read_after_creation() {
+    let (memory, clock) = MemoryHub::scripted();
+    let (_, h) = on(memory);
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path()).await;
+    let mut parent = kept_request(&w, h.as_ref());
+    parent["status"] = "not-run".into();
+    h.doc_create(&key(FIRST), parent.clone()).await.unwrap();
+    let mut child = w.initial(h.as_ref(), SECOND, parent["asked"].clone());
+    child["reservation_parent"] = FIRST.into();
+    let away = Faulty::at(&h, "get", &key(SECOND), Fault::Away, 1);
+    let submission = w.submit(away, child);
+    tokio::pin!(submission);
+    assert!(submission.as_mut().now_or_never().is_none());
+    let queued = get(h.as_ref(), SECOND).await.unwrap();
+    assert_eq!(queued.value["status"], "queued");
+    assert!(!w.active.lock().unwrap().contains_key(SECOND));
+    clock.advance(chrono::Duration::from_std(w.lane.cfg.waits.get().result_retry).unwrap());
+    let reply = submission.await.unwrap();
+    assert_eq!(reply.state, hgl_ai_kit::State::Accepted);
+    assert!(!reply.repeated);
+    assert!(w.active.lock().unwrap().contains_key(SECOND));
 }
 
 #[tokio::test(start_paused = true)]
