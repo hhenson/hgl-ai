@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "receiver-refusal.v2 (#6844). A refusal of a recognized landing-attempt.v6 or v7. An example is the JSON value after the distinct line prefix `hgl-refused-v2 ` in receiver error output or the Forge log. Git may prepend `remote: `. Dispatch by prefix. Match the attempt by nonce. As in v1, the second check may appear only in the log. Use for reporting only. Settle from Git.",
+  "description": "receiver-refusal.v2 (#6844). A refusal of a recognized landing-attempt.v5, v6 or v7. An example is the JSON value after the distinct line prefix `hgl-refused-v2 ` in receiver error output or the Forge log. Git may prepend `remote: `. Dispatch by prefix. Match the attempt by nonce. As in v1, the second check may appear only in the log. Use for reporting only. Settle from Git.",
   "type": "object",
   "properties": {
     "nonce": {"$ref": "receiver-refusal.v1.schema.json#/properties/nonce"},

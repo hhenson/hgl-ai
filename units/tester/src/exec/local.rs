@@ -92,7 +92,7 @@ pub struct Local {
 // Run packed entry points with literal arguments. Some packs first unpack a
 // declared tar file and change directory before running several suites.
 #[cfg(unix)]
-pub(super) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> {
+pub(crate) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> {
     let invalid = || std::io::Error::other("expected a packed test program");
     let words = shlex::split(script).ok_or_else(invalid)?;
     let directory = |s: &str| {

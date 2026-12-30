@@ -34,7 +34,7 @@ fn binding_keys(names: Vec<String>, host: &str) -> BTreeMap<String, Option<Revis
 #[error("late: request expired")]
 struct Late;
 
-async fn before_deadline<T>(
+pub(super) async fn before_deadline<T>(
     h: &dyn Hub,
     m: &Message,
     read: impl Future<Output = Result<T>>,
@@ -72,13 +72,6 @@ fn check_reader(m: &Message, run: &Value) -> Result<()> {
 
 impl Worker {
     pub(super) async fn request(&self, h: &dyn Hub, m: &Message) -> Result<Reply> {
-        if m.env.kind == "req.tester.programs" {
-            return self
-                .diagnose(h, m, |build, id, cancel, progress| {
-                    self.run_programs(h, m, build, id, cancel, progress)
-                })
-                .await;
-        }
         if m.env.kind == "req.tester.cancel" {
             return self.cancel_work(h, m).await;
         }

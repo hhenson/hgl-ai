@@ -414,6 +414,7 @@ impl<'a> Pieces<'a> {
                 true => ask().await?,
                 false => crate::service::retry_unreachable(h, id, ask).await?,
             };
+            let mut missing = false;
             let why = match answer {
                 Answer::Reply(m) => {
                     let (asked, reply) = Reply::of(&m.body).context("invalid artifact reply")?;
@@ -425,6 +426,12 @@ impl<'a> Pieces<'a> {
                         }
                         State::Refused => {
                             let reason = reply.with_reason().reason.unwrap_or_default();
+                            missing = matches!(
+                                reason.as_str(),
+                                "no such artifact"
+                                    | "no artifacts"
+                                    | "No such file or directory (os error 2)"
+                            );
                             let reason = crate::redact::single_line(&reason, 240);
                             format!("artifact unavailable: {reason}")
                         }
@@ -438,6 +445,11 @@ impl<'a> Pieces<'a> {
                 true => 1,
                 false => self.lane.figures().artifact_tries,
             };
+            if missing && tries >= most {
+                return Err(anyhow::Error::new(MissingPack).context(format!(
+                    "{why} (asked {tries} times, tester.artifact_tries)"
+                )));
+            }
             ensure!(
                 tries < most,
                 "{why} (asked {tries} times, tester.artifact_tries)"
@@ -507,15 +519,8 @@ impl Progress {
     }
 }
 
-async fn fetch(
-    mut pieces: Pieces<'_>,
-    dest: &Path,
-    inputs: &mut BTreeMap<PathBuf, [u8; 32]>,
-    cancel: &Cancel,
-    send: &tokio::sync::watch::Sender<Value>,
-) -> Result<u64> {
-    let build = pieces.build;
-    let items = build["steps"]
+fn inventory(build: &Value) -> Result<Vec<&str>> {
+    build["steps"]
         .as_array()
         .context("missing inventory")?
         .iter()
@@ -528,7 +533,18 @@ async fn fetch(
                 .is_some_and(|p| p.starts_with("artifacts/@resource/"))
         })
         .map(|item| item.as_str().context("invalid artifact"))
-        .collect::<Result<Vec<_>>>()?;
+        .collect()
+}
+
+async fn fetch(
+    mut pieces: Pieces<'_>,
+    dest: &Path,
+    inputs: &mut BTreeMap<PathBuf, [u8; 32]>,
+    cancel: &Cancel,
+    send: &tokio::sync::watch::Sender<Value>,
+) -> Result<u64> {
+    let build = pieces.build;
+    let items = inventory(build)?;
     let most = u64::from(pieces.lane.figures().build_artifacts_gib) << 30;
     fetch_paths(&mut pieces, dest, inputs, cancel, send, &items, most).await
 }
@@ -2229,6 +2245,17 @@ mod piece_tests {
         assert_eq!(cfg.local_builder(), None);
     }
 
+    async fn serve_piece(asks: &mut hgl_ai_kit::Deliveries, builder: &MemoryClient, bytes: &[u8]) {
+        let d = asks.next().await.unwrap().unwrap();
+        let m = d.message.clone().unwrap();
+        let value = json!({"size":bytes.len(),"mode":0o644,"data":STANDARD.encode(bytes)});
+        builder
+            .answer(&m, Reply::value(value).body(&m.env.id))
+            .await
+            .unwrap();
+        d.ack().await.unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn nightly_inspection_can_skip_an_oversized_daytime_test() {
         let (memory, _) = MemoryHub::scripted();
@@ -2242,17 +2269,11 @@ mod piece_tests {
             Lane::with_processors(serde_json::from_value(cfg).unwrap(), Method::Rlimit, 2).unwrap();
         let build = json!({"id":BUILD,"host":"test-a","repo":"demo"});
         let mut asks = builder.requests("builder").await.unwrap();
-        let serve = async {
-            let d = asks.next().await.unwrap().unwrap();
-            let m = d.message.clone().unwrap();
-            let text = "repo='demo'\n[[step]]\nname='day'\nrun='test'\njobs=3";
-            let value = json!({"size":text.len(),"mode":0o644,"data":STANDARD.encode(text)});
-            builder
-                .answer(&m, Reply::value(value).body(&m.env.id))
-                .await
-                .unwrap();
-            d.ack().await.unwrap();
-        };
+        let serve = serve_piece(
+            &mut asks,
+            &builder,
+            b"repo='demo'\n[[step]]\nname='day'\nrun='test'\njobs=3",
+        );
         let (read, ()) = tokio::join!(lane.recipe(&h, &build), serve);
         let recipe = read.unwrap();
         assert!(!driver::has_night_tests(
@@ -2315,6 +2336,40 @@ mod piece_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn release_during_transfer_does_not_populate_the_cache() {
+        let Scripted {
+            builder,
+            h,
+            lane,
+            mut build,
+            mut asks,
+            dir,
+            ..
+        } = Scripted::new().await;
+        build["compile_only"] = json!({"keep":{"until":"20261219T164000Z","stack":"stack-42"}});
+        let key = format!("{BUILDS}{}", field(&build, "id").unwrap());
+        let revision = builder.doc_create(&key, build.clone()).await.unwrap();
+        let mut ended = build.clone();
+        ended["reservation_ended"] = json!({"reason":"release"});
+        let (send, _) = tokio::sync::watch::channel(Value::Null);
+        let mut inputs = BTreeMap::new();
+        let cancel = Cancel::default();
+        let copy = lane.program_pack(
+            Pieces::of(&h, &lane, &build),
+            dir.path(),
+            &mut inputs,
+            &cancel,
+            &send,
+        );
+        tokio::pin!(copy);
+        assert!(futures::poll!(&mut copy).is_pending());
+        builder.doc_update(&key, ended, revision).await.unwrap();
+        let (result, ()) = tokio::join!(copy, serve_piece(&mut asks, &builder, b"pack"));
+        assert!(result.unwrap_err().is::<MissingPack>());
+        assert!(!dir.path().join(PATH).exists());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn kept_pack_is_transferred_once_and_each_workspace_is_private() {
         let Scripted {
             builder,
@@ -2327,19 +2382,23 @@ mod piece_tests {
         } = Scripted::new().await;
         build["compile_only"] = json!({"keep":{"until":"20261219T164000Z","stack":"stack-42"}});
         let serve = async {
-            let d = asks.next().await.unwrap().unwrap();
-            let m = d.message.clone().unwrap();
-            let value = json!({"size":4,"mode":0o644,"data":STANDARD.encode("pack")});
-            builder
-                .answer(&m, Reply::value(value).body(&m.env.id))
-                .await
-                .unwrap();
-            d.ack().await.unwrap();
+            serve_piece(&mut asks, &builder, b"pack").await;
             assert!(asks.next().await.is_none(), "second transfer");
         };
         let read = async {
             let (send, _) = tokio::sync::watch::channel(Value::Null);
             for name in ["first", "second"] {
+                if name == "second" {
+                    build["id"] = "20261219-100000-a00102".into();
+                    build["compile_only"]["keep"]["stack"] = "stack-43".into();
+                }
+                builder
+                    .doc_create(
+                        &format!("{BUILDS}{}", field(&build, "id").unwrap()),
+                        build.clone(),
+                    )
+                    .await
+                    .unwrap();
                 let dest = dir.path().join(name);
                 let mut inputs = BTreeMap::new();
                 lane.program_pack(

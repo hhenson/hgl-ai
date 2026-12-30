@@ -374,10 +374,24 @@ impl Unit for Tester {
         if let Err(e) = self.check(m) {
             return Reply::refused(self.jobs.told(m, &e));
         }
-        self.jobs
-            .request(ctx.hub.as_ref(), m)
-            .await
-            .unwrap_or_else(|e| Reply::refused(self.jobs.told(m, &e)))
+        let result = if m.env.kind == "req.tester.programs" {
+            let jobs = self.jobs.clone();
+            let hub = ctx.hub.clone();
+            let message = m.clone();
+            self.jobs
+                .track_programs(programs::key(m), move |cancel| async move {
+                    let h = hub.as_ref();
+                    let m = &message;
+                    jobs.diagnose(h, m, cancel, |build, id, cancel, progress| {
+                        jobs.run_programs(h, m, build, id, cancel, progress)
+                    })
+                    .await
+                })
+                .await
+        } else {
+            self.jobs.request(ctx.hub.as_ref(), m).await
+        };
+        result.unwrap_or_else(|e| Reply::refused(self.jobs.told(m, &e)))
     }
     async fn answer(
         &self,
@@ -385,11 +399,10 @@ impl Unit for Tester {
         m: &Message,
         mut reply: Reply,
     ) -> hgl_ai_kit::hub::Result<()> {
-        // The kit can redeliver an interrupted concurrent request after
-        // its deadline. Only a saved claim can then supply an answer.
+        // A refusal (including a late redelivery) must not settle a
+        // claimed request with an unfinished event pair.
         if m.env.kind == "req.tester.programs"
             && reply.state == hgl_ai_kit::State::Refused
-            && m.env.until.is_some_and(|t| t <= ctx.hub.clock().now())
             && self.check(m).is_ok()
         {
             let key = programs::key(m);
@@ -401,11 +414,13 @@ impl Unit for Tester {
                 .await
                 .expect("open request lock");
             if let Some(d) = ctx.hub.doc_get(&key).await? {
-                reply = self
-                    .jobs
-                    .replay_programs(ctx.hub.as_ref(), m, d)
-                    .await
-                    .unwrap_or_else(|e| Reply::refused(self.jobs.told(m, &e)));
+                reply = match self.jobs.replay_programs(ctx.hub.as_ref(), m, d).await {
+                    Ok(saved) => saved,
+                    Err(e) => match e.downcast::<HubError>() {
+                        Ok(hub) => return Err(hub),
+                        Err(e) => Reply::refused(self.jobs.told(m, &e)),
+                    },
+                };
             }
         }
         ctx.hub.answer(m, reply.body(&m.env.id)).await

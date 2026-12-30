@@ -44,35 +44,63 @@ fn answer(m: &Message, results: &Results, missing: &str) -> Reply {
     Reply::value(json!({"build":m.body["build"],"programs":programs}))
 }
 
-async fn event(h: &dyn Hub, m: &Message, id: &str, end: Option<&Reply>) -> Result<()> {
-    let mut body = json!({"run":id,"kind":"named","build":m.body["build"],
-        "by":"lander","tests":m.body["programs"],"event":"started"});
-    let phase = if let Some(reply) = end {
-        let rows = reply.value.as_ref().and_then(|v| v["programs"].as_array());
-        let count = |status: &str| {
-            rows.into_iter()
-                .flatten()
-                .filter(|r| r["status"] == status)
-                .count()
-        };
-        let passed = count("passed");
-        let total = m.body["programs"].as_array().unwrap().len();
-        let failed = count("failed");
-        body["event"] = "ended".into();
-        body["passed"] = (passed == total).into();
-        body["counts"] = json!({"passed":passed,"failed":failed,"skipped":total-passed-failed});
-        "e"
-    } else {
-        "s"
-    };
-    let mut draft = Draft::new("evt.tester.run", body).id(format!("run-{id}-{phase}"));
-    if let Some(about) = m.env.about.clone() {
-        draft = draft.about(about);
+impl Worker {
+    // A replacement can replay a saved claim. A stopped worker must not
+    // hold the root while waiting for a disconnected hub to return.
+    async fn journal_retry<T, F: Future<Output = Result<T>>>(
+        &self,
+        h: &dyn Hub,
+        id: &str,
+        op: impl Fn() -> F,
+    ) -> Result<T> {
+        let mut stop = self.stop.subscribe();
+        tokio::select! {
+            biased;
+            outcome = retry_unreachable(h,id,op) => outcome,
+            _ = stop.wait_for(|s| *s) => bail!("tester stopping"),
+        }
     }
-    h.publish(draft).await?;
-    Ok(())
+    async fn program_event(
+        &self,
+        h: &dyn Hub,
+        m: &Message,
+        id: &str,
+        end: Option<&Reply>,
+    ) -> Result<()> {
+        let mut body = json!({"run":id,"kind":"named","build":m.body["build"],
+        "by":"lander","tests":m.body["programs"],"event":"started"});
+        let phase = if let Some(reply) = end {
+            let rows = reply.value.as_ref().and_then(|v| v["programs"].as_array());
+            let count = |status: &str| {
+                rows.into_iter()
+                    .flatten()
+                    .filter(|r| r["status"] == status)
+                    .count()
+            };
+            let passed = count("passed");
+            let total = m.body["programs"].as_array().unwrap().len();
+            let failed = count("failed");
+            body["event"] = "ended".into();
+            body["passed"] = (passed == total).into();
+            body["counts"] = json!({"passed":passed,"failed":failed,"skipped":total-passed-failed});
+            "e"
+        } else {
+            "s"
+        };
+        let mut draft = Draft::new("evt.tester.run", body).id(format!("run-{id}-{phase}"));
+        if let Some(about) = m.env.about.clone() {
+            draft = draft.about(about);
+        }
+        self.journal_retry(h, id, || {
+            let draft = draft.clone();
+            async move {
+                h.publish(draft).await?;
+                Ok(())
+            }
+        })
+        .await
+    }
 }
-
 struct Running<'a>(&'a Worker, &'a str);
 impl Drop for Running<'_> {
     fn drop(&mut self) {
@@ -81,6 +109,86 @@ impl Drop for Running<'_> {
 }
 
 impl Worker {
+    // Each retry reads the current revision. A lost acknowledgement may
+    // already have installed exactly the checkpoint being saved.
+    async fn save_progress(&self, h: &dyn Hub, name: &str, key: &str, value: Value) -> Result<()> {
+        self.journal_retry(h, name, || async {
+            loop {
+                let mut d = h.doc_get(name).await?.context("missing programs journal")?;
+                if d.value[key] == value {
+                    return Ok(());
+                }
+                d.value[key] = value.clone();
+                match h.doc_update(name, d.value, d.revision).await {
+                    Ok(_) => return Ok(()),
+                    Err(HubError::Conflict { .. }) => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        })
+        .await
+    }
+
+    async fn start_finding(&self, h: &dyn Hub, m: &Message, id: &str, name: &str) -> Result<()> {
+        self.program_event(h, m, id, None).await?;
+        self.save_progress(h, name, "started", true.into()).await
+    }
+
+    async fn finish_finding(
+        &self,
+        h: &dyn Hub,
+        m: &Message,
+        id: &str,
+        name: &str,
+        reply: &Reply,
+    ) -> Result<()> {
+        self.save_progress(h, name, "reply", json!(reply)).await?;
+        self.program_event(h, m, id, Some(reply)).await?;
+        self.save_progress(h, name, "published", true.into()).await
+    }
+}
+struct Registration(Active, String, tokio::sync::watch::Sender<bool>);
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+        self.2.send_replace(true);
+    }
+}
+
+impl Worker {
+    // The kit may drop a concurrent reader during shutdown. The task owns
+    // its turn and registration until the blocking driver and cleanup end.
+    pub(super) async fn track_programs<F>(
+        &self,
+        key: String,
+        work: impl FnOnce(Cancel) -> F,
+    ) -> Result<Reply>
+    where
+        F: Future<Output = Result<Reply>> + Send + 'static,
+    {
+        let cancel = Cancel::default();
+        let guard = loop {
+            let mut done = {
+                let mut active = self.active.lock().unwrap();
+                ensure!(!*self.stop.borrow(), "tester stopping");
+                if let Some((_, done)) = active.get(&key) {
+                    done.clone()
+                } else {
+                    let (tx, rx) = tokio::sync::watch::channel(false);
+                    active.insert(key.clone(), (cancel.clone(), rx));
+                    break Registration(self.active.clone(), key, tx);
+                }
+            };
+            let _ = done.wait_for(|v| *v).await;
+        };
+        let task = work(cancel);
+        tokio::spawn(async move {
+            let _guard = guard;
+            task.await
+        })
+        .await?
+    }
+
     async fn kept(&self, h: &dyn Hub, m: &Message) -> Result<Option<Value>> {
         let id = field(&m.body, "build")?;
         crate::build::check_build_id(id)?;
@@ -115,6 +223,7 @@ impl Worker {
             }
         }
         ensure!(self.lane.here.runs(&b), "wrong tester platform");
+        self.lane.in_force(h, &b).await?;
         Ok(Some(b))
     }
 
@@ -122,6 +231,7 @@ impl Worker {
         &self,
         h: &dyn Hub,
         m: &Message,
+        cancel: Cancel,
         run: impl FnOnce(Value, String, Cancel, Progress) -> F,
     ) -> Result<Reply>
     where
@@ -147,84 +257,98 @@ impl Worker {
             names.len() <= self.lane.figures().program_names as usize,
             "too many program names"
         );
-        let Some(build) = self.kept(h, m).await? else {
-            return Ok(gone(m));
-        };
         let id = next_id(m, "programs");
-        ensure!(
-            h.doc_get(&super::key(&id)).await?.is_none(),
-            "run id already used"
-        );
-        let cancel = Cancel::default();
-        let _slot = tokio::select! {
-            _ = self.quieted() => bail!("tester stopping"),
-            slot = self.program_slots.acquire() => slot?,
+        let admission = async {
+            let Some(build) = self.kept(h, m).await? else {
+                return Ok(None);
+            };
+            ensure!(
+                h.doc_get(&super::key(&id)).await?.is_none(),
+                "run id already used"
+            );
+            let slot = self.program_slots.acquire().await?;
+            let mut place = self.enter_run(&id, field(&build, "repo")?, false);
+            place.ordinary_only();
+            place.acquire(&cancel).await?;
+            let Some(current) = self.kept(h, m).await? else {
+                return Ok(None);
+            };
+            ensure!(
+                current["repo"] == build["repo"],
+                "build changed while queued"
+            );
+            Ok(Some((current, slot, place)))
         };
-        let mut place = self.enter_run(&id, field(&build, "repo")?, false);
-        place.ordinary_only();
-        tokio::select! {
+        let admitted = tokio::select! {
+            biased;
             _ = self.quieted() => bail!("tester stopping"),
-            result = place.acquire(&cancel) => result?,
-        }
-        let Some(build) = self.kept(h, m).await? else {
+            _ = cancelled(&cancel) => bail!("tester stopping"),
+            result = request::before_deadline(h,m,admission) => result?,
+        };
+        let Some((build, _slot, _place)) = admitted else {
             return Ok(gone(m));
         };
-        let mut record = json!({"id":id,"host":self.lane.cfg.host,"v":m.env.v,"body":m.body});
-        let mut revision = match h.doc_create(&name, record.clone()).await {
-            Ok(revision) => revision,
-            Err(e @ HubError::Conflict { .. }) => {
+        let record = json!({"id":id,"host":self.lane.cfg.host,"v":m.env.v,"body":m.body});
+        match h.doc_create(&name, record).await {
+            Ok(_) => (),
+            Err(e @ (HubError::Conflict { .. } | HubError::Unreachable { .. })) => {
                 return self
-                    .replay_programs(h, m, h.doc_get(&name).await?.ok_or(e)?)
+                    .replay_programs(
+                        h,
+                        m,
+                        self.journal_retry(h, &id, || async { Ok(h.doc_get(&name).await?) })
+                            .await?
+                            .ok_or(e)?,
+                    )
                     .await;
             }
             Err(e) => return Err(e.into()),
         };
-        h.doc_create(
-            &format!("doc.tester.program-host.{id}"),
-            json!({"host":self.lane.cfg.host}),
-        )
+        let host_key = format!("doc.tester.program-host.{id}");
+        let host = json!({"host":self.lane.cfg.host});
+        self.journal_retry(h, &id, || async {
+            match h.doc_create(&host_key, host.clone()).await {
+                Ok(_) => Ok(()),
+                Err(HubError::Conflict { .. })
+                    if h.doc_get(&host_key).await?.is_some_and(|d| d.value == host) =>
+                {
+                    Ok(())
+                }
+                Err(e) => Err(e.into()),
+            }
+        })
         .await?;
         self.findings
             .lock()
             .unwrap()
             .insert(id.clone(), cancel.clone());
         let _running = Running(self, &id);
-        event(h, m, &id, None).await?;
+        self.start_finding(h, m, &id, &name).await?;
         let (send, mut updates) = tokio::sync::watch::channel(Results::new());
         let execute = run(build, id.clone(), cancel.clone(), send);
         let checkpoint = async {
             while updates.changed().await.is_ok() {
-                record["completed"] = json!(*updates.borrow_and_update());
-                match h.doc_update(&name, record.clone(), revision).await {
-                    Ok(next) => revision = next,
-                    Err(e) => tracing::warn!(%id,%e,"could not save program progress"),
+                let completed = json!(*updates.borrow_and_update());
+                if let Err(e) = self.save_progress(h, &name, "completed", completed).await {
+                    tracing::warn!(%id,%e,"could not save program progress");
                 }
             }
         };
         let (outcome, ()) = tokio::join!(execute, checkpoint);
         let reply = match outcome {
             Ok(results) => answer(m, &results, "missing from packed programs"),
-            Err(_) if cancel.is_cancelled() => answer(m, &BTreeMap::new(), "ended by operator"),
+            Err(_) if cancel.is_cancelled() => answer(m, &updates.borrow(), "ended by operator"),
             Err(e) if e.is::<lane::MissingPack>() => gone(m),
             Err(e) => {
                 tracing::warn!(%id, reason = %self.told(m,&e), "programs did not start");
-                answer(m, &BTreeMap::new(), "program could not start")
+                answer(m, &updates.borrow(), "program could not start")
             }
         };
-        record["reply"] = json!(reply);
-        let revision = h.doc_update(&name, record.clone(), revision).await?;
-        event(h, m, &id, Some(&reply)).await?;
-        record["published"] = true.into();
-        h.doc_update(&name, record, revision).await?;
+        self.finish_finding(h, m, &id, &name, &reply).await?;
         Ok(reply)
     }
 
-    pub(super) async fn replay_programs(
-        &self,
-        h: &dyn Hub,
-        m: &Message,
-        mut d: Doc,
-    ) -> Result<Reply> {
+    pub(super) async fn replay_programs(&self, h: &dyn Hub, m: &Message, d: Doc) -> Result<Reply> {
         ensure!(
             d.value["body"] == m.body && d.value["v"] == m.env.v,
             "request id already used"
@@ -241,16 +365,13 @@ impl Worker {
                 .map(serde_json::from_value)
                 .transpose()?
                 .unwrap_or_default();
-            let interrupted = answer(m, &completed, "tester restarted");
-            d.value["reply"] = json!(interrupted);
-            d.revision = h.doc_update(&d.name, d.value.clone(), d.revision).await?;
-            event(h, m, &id, None).await?;
-            interrupted
+            answer(m, &completed, "tester restarted")
         };
         if d.value["published"] != true {
-            event(h, m, &id, Some(&reply)).await?;
-            d.value["published"] = true.into();
-            h.doc_update(&d.name, d.value, d.revision).await?;
+            if d.value["started"] != true {
+                self.start_finding(h, m, &id, &d.name).await?;
+            }
+            self.finish_finding(h, m, &id, &d.name, &reply).await?;
         }
         Ok(reply)
     }
@@ -297,14 +418,13 @@ impl Worker {
                         .steps
                         .iter()
                         .filter(|s| s.status != StepStatus::Running)
-                        .map(|s| {
+                        .filter_map(|s| {
                             let name = job
                                 .opts
                                 .program_ids
                                 .as_ref()
-                                .and_then(|ids| ids.get(&s.name))
-                                .unwrap_or(&s.name);
-                            (name.clone(), s.status)
+                                .and_then(|ids| ids.get(&s.name))?;
+                            Some((name.clone(), s.status))
                         })
                         .collect()
                 };

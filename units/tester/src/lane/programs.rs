@@ -16,7 +16,80 @@ struct Pack {
 type Slot = Arc<OnceCell<Arc<Pack>>>;
 type Entries = BTreeMap<[u8; 32], (hgl_ai_kit::Time, Slot)>;
 #[derive(Default)]
-pub(super) struct Packs(Mutex<Entries>);
+pub(super) struct Packs(Arc<Mutex<Entries>>);
+
+impl Packs {
+    fn slot(
+        &self,
+        key: [u8; 32],
+        until: hgl_ai_kit::Time,
+        clock: Arc<dyn hgl_ai_kit::Clock>,
+    ) -> Slot {
+        let mut entries = self.0.lock().unwrap();
+        if let Some((end, slot)) = entries.get_mut(&key)
+            && *end > clock.now()
+        {
+            *end = (*end).max(until);
+            return slot.clone();
+        }
+        let slot = Slot::default();
+        entries.insert(key, (until, slot.clone()));
+        let weak = Arc::downgrade(&self.0);
+        let owner = Arc::downgrade(&slot);
+        tokio::spawn(async move {
+            let mut end = until;
+            loop {
+                clock.until(end).await;
+                let Some(cache) = weak.upgrade() else { return };
+                let expired = {
+                    let mut entries = cache.lock().unwrap();
+                    let Some((current, slot)) = entries.get(&key) else {
+                        return;
+                    };
+                    if !owner.ptr_eq(&Arc::downgrade(slot)) {
+                        return;
+                    }
+                    if *current > clock.now() {
+                        end = *current;
+                        continue;
+                    }
+                    entries.remove(&key)
+                };
+                let _ = tokio::task::spawn_blocking(move || drop(expired)).await;
+                return;
+            }
+        });
+        slot
+    }
+}
+
+// The builder may keep serving pieces after a release. The final piece
+// marks the boundary after which this request may use its private copy.
+async fn copied(h: &dyn Hub, b: &Value, until: hgl_ai_kit::Time) -> Result<()> {
+    let name = format!("{BUILDS}{}", field(b, "id")?);
+    let current = h.doc_get(&name).await?.context(MissingPack)?.value;
+    ensure!(
+        current.get("reservation_ended").is_none() && h.clock().now() < until,
+        MissingPack
+    );
+    ensure!(
+        [
+            "id",
+            "status",
+            "tree",
+            "host",
+            "steps",
+            "reused",
+            "compile_only",
+            "proof",
+            "replaced"
+        ]
+        .iter()
+        .all(|k| current[k] == b[k]),
+        "build changed during transfer"
+    );
+    Ok(())
+}
 
 impl Lane {
     pub(crate) fn program_dir(&self) -> Result<tempfile::TempDir> {
@@ -41,36 +114,36 @@ impl Lane {
         let until = b["compile_only"]["keep"]["until"]
             .as_str()
             .and_then(hgl_ai_kit::clock::parse_stamp);
-        let now = pieces.hub.clock().now();
-        let identity = json!([
-            b["id"],
-            b["tree"],
-            b["host"],
-            b["reused"],
-            b["steps"],
-            b["compile_only"]
-        ]);
-        let key: [u8; 32] = Sha256::digest(serde_json::to_vec(&identity)?).into();
+        let h = pieces.hub;
         let slot = if let Some(until) = until {
-            ensure!(now < until, MissingPack);
-            let mut packs = self.packs.0.lock().unwrap();
-            packs.retain(|_, (end, _)| *end > now);
-            packs
-                .entry(key)
-                .or_insert_with(|| (until, Slot::default()))
-                .1
-                .clone()
+            ensure!(h.clock().now() < until, MissingPack);
+            let mut files = inventory(b)?;
+            files.sort_unstable();
+            let maker = b["reused"]["from"].as_str().unwrap_or(field(b, "id")?);
+            let identity = json!([
+                maker,
+                artifact_host(b)?,
+                b["repo"],
+                b["unit"],
+                b["platform"],
+                b["arch"],
+                files
+            ]);
+            let key = Sha256::digest(serde_json::to_vec(&identity)?).into();
+            self.packs.slot(key, until, h.clock())
         } else {
-            // Legacy builds have no lease on a local copy.
             Slot::default()
         };
+        let mut initialized = false;
         let pack = slot
             .get_or_try_init(|| async {
                 let dir = self.program_dir()?;
                 let mut files = BTreeMap::new();
-                fetch(pieces, dir.path(), &mut files, cancel, send)
-                    .await
-                    .context(MissingPack)?;
+                fetch(pieces, dir.path(), &mut files, cancel, send).await?;
+                if let Some(end) = until {
+                    copied(h, b, end).await?;
+                }
+                initialized = true;
                 let pack = Pack { dir, files };
                 #[cfg(unix)]
                 let pack = {
@@ -81,6 +154,10 @@ impl Lane {
             })
             .await?
             .clone();
+        // Another request may have initialized the slot while we waited.
+        if !initialized && let Some(end) = until {
+            copied(h, b, end).await?;
+        }
         let dest = dest.to_owned();
         let cancel = cancel.clone();
         let mut left = u64::from(self.figures().build_artifacts_gib) << 30;
@@ -136,7 +213,9 @@ pub(super) fn select(
     let mut selected = BTreeSet::new();
     let platform = crate::build::Platform::current().context("unknown tester platform")?;
     #[cfg(unix)]
-    split_archives(recipe, platform)?;
+    let binaries = index_programs(recipe, platform)?;
+    #[cfg(windows)]
+    let binaries: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut runners = recipe.steps.iter().filter(|s| {
         s.applies(platform)
             && s.on_arch(Some(std::env::consts::ARCH))
@@ -146,50 +225,36 @@ pub(super) fn select(
     });
     let runner = runners.next().cloned().filter(|_| runners.next().is_none());
     for (i, name) in names.iter().enumerate() {
-        let mut step = name.clone();
-        if !recipe.steps.iter().any(|s| s.name == *name) {
-            // Program names are contract identifiers, not necessarily
-            // valid step/log names. Keep them out of filenames we create.
-            step = format!("program-{i}");
-            let mut suffix = 0;
-            while names.contains(&step) || recipe.steps.iter().any(|s| s.name == step) {
-                suffix += 1;
-                step = format!("program-{i}-{suffix}");
-            }
+        // Only an executable or a runner's explicit report identifies a
+        // program. A step name is just an edge in the dependency graph.
+        let step = if let Some(matches) = binaries.get(name) {
+            let [one] = matches.as_slice() else { continue };
+            one.clone()
+        } else {
             let path = format!("tests/{name}");
             let literal = name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"_:.-".contains(&b));
-            let mut suite = if literal && pack.join(&path).is_file() {
-                // Preserve a unique recipe entry's arguments and needs
-                // even when the request names the binary itself.
-                let mut matching = recipe.steps.iter().filter(|s| {
-                    s.cwd == "."
-                        && s.applies(platform)
-                        && s.on_arch(Some(std::env::consts::ARCH))
-                        && s.run_for(platform).is_some_and(|cmd| {
-                            !cmd.contains("&&")
-                                && cmd.trim_start_matches("./").split_whitespace().next()
-                                    == Some(path.as_str())
-                        })
-                });
-                match (matching.next(), matching.next()) {
-                    (Some(declared), None) => declared.clone(),
-                    (None, None) => serde_json::from_value(json!({"name":step,"run":path}))?,
-                    _ => continue,
-                }
+            let mut entry = if literal && pack.join(&path).is_file() {
+                serde_json::from_value(json!({"name":"entry","run":path}))?
             } else if let Some(suite) = runner.clone() {
-                // A failing runner may stop at its first failure.
                 suite
             } else {
                 continue;
             };
-            suite.name.clone_from(&step);
-            ids.insert(step.clone(), name.clone());
-            recipe.steps.push(suite);
-        }
+            let mut step = format!("program-{i}");
+            let mut suffix = 0;
+            while recipe.steps.iter().any(|s| s.name == step) {
+                suffix += 1;
+                step = format!("program-{i}-{suffix}");
+            }
+            entry.name.clone_from(&step);
+            recipe.steps.push(entry);
+            step
+        };
         let mut needed = BTreeSet::new();
         if include(recipe, &step, &mut needed) {
+            ids.insert(step, name.clone());
             selected.extend(needed);
         }
     }
@@ -217,32 +282,36 @@ env = { HGL_AI_RETRY_PROGRAMS = "1" }
     .unwrap();
     let mut ids = BTreeMap::new();
     let dir = tempfile::tempdir().unwrap();
-    let only = select(&mut recipe, dir.path(), &["crate:lists".into()], &mut ids).unwrap();
-    assert_eq!(only, ["program-0", "setup"]);
+    let only = select(
+        &mut recipe,
+        dir.path(),
+        &["crate:lists".into(), "suite".into()],
+        &mut ids,
+    )
+    .unwrap();
+    assert_eq!(only, ["program-0", "setup", "suite"]);
     assert_eq!(ids["program-0"], "crate:lists");
+    assert_eq!(ids["suite"], "suite");
+    assert!(!ids.contains_key("setup"));
 }
 
-// A packed step can bundle several executables behind one extraction.
-// Recognize the literal layout only. Keep the step's parser, limits and
-// environment on each program and perform the extraction once per pack.
 #[cfg(unix)]
-fn archive_command(script: &str) -> Option<(&str, &str, Vec<&str>)> {
-    let mut parts = script.split(" && ");
-    let tar = parts.next()?.strip_prefix("tar -xf artifacts/")?;
-    let cwd = parts.next()?.strip_prefix("cd ")?;
-    let safe = |path: &str| {
-        path.split('/').all(|part| {
-            !matches!(part, "" | "." | "..")
-                && part
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-        })
-    };
-    let names = parts
-        .map(|cmd| cmd.strip_prefix("tests/"))
-        .collect::<Option<Vec<_>>>()?;
-    (safe(tar) && safe(cwd) && !names.is_empty() && names.iter().all(|s| crate::recipe::name_ok(s)))
-        .then_some((tar, cwd, names))
+fn commands(
+    step: &crate::recipe::Step,
+    platform: crate::build::Platform,
+) -> Option<Vec<Vec<String>>> {
+    if !step.applies(platform) || !step.on_arch(Some(std::env::consts::ARCH)) {
+        return None;
+    }
+    crate::exec::local::packed_command(step.run_for(platform)?).ok()
+}
+
+#[cfg(unix)]
+fn archive(step: &crate::recipe::Step, args: &[String]) -> Option<PathBuf> {
+    if step.cwd != "." || args[0] != "tar" {
+        return None;
+    }
+    Some(PathBuf::from(&args[2]))
 }
 
 #[cfg(unix)]
@@ -256,88 +325,134 @@ fn expand(mut pack: Pack, cancel: &Cancel) -> Result<Pack> {
     let platform = crate::build::Platform::current().context("unknown tester platform")?;
     let mut done = BTreeSet::new();
     for step in &recipe.steps {
-        if step.cwd != "." || !step.applies(platform) || !step.on_arch(Some(std::env::consts::ARCH))
-        {
-            continue;
-        }
-        let Some((tar, _, _)) = step.run_for(platform).and_then(archive_command) else {
+        let Some(parts) = commands(step, platform) else {
             continue;
         };
-        if !done.insert(tar) {
-            continue;
-        }
-        let source = root.join("artifacts").join(tar);
-        ensure!(pack.files.contains_key(&source), MissingPack);
-        let tree = resource::archive::unpack(root, &source, cancel)?;
-        let mut dirs = vec![tree.path().to_owned()];
-        while let Some(dir) = dirs.pop() {
-            for entry in fs::read_dir(dir)? {
-                ensure!(!cancel.is_cancelled(), "ended");
-                let path = entry?.path();
-                if path.is_dir() {
-                    dirs.push(path);
-                    continue;
-                }
-                let rel = path.strip_prefix(tree.path())?;
-                ensure!(
-                    !rel.starts_with("artifacts") && rel != Path::new("tests.toml"),
-                    "archive overlaps pack"
-                );
-                let target = root.join("artifacts/pack").join(rel);
-                fs::create_dir_all(target.parent().unwrap())?;
-                ensure!(!target.try_exists()?, "duplicate test input");
-                fs::rename(path, &target)?;
-                let mut hash = Sha256::new();
-                std::io::copy(&mut fs::File::open(&target)?, &mut hash)?;
-                pack.files.insert(target, hash.finalize().into());
+        for args in parts.iter().take_while(|args| args[0] == "tar") {
+            let Some(tar) = archive(step, args) else {
+                continue;
+            };
+            let source = root.join(tar);
+            if !done.insert(source.clone()) {
+                continue;
             }
+            ensure!(
+                pack.files.contains_key(&source),
+                "archive missing from inventory"
+            );
+            let tree = resource::archive::unpack(root, &source, cancel)?;
+            let mut dirs = vec![tree.path().to_owned()];
+            while let Some(dir) = dirs.pop() {
+                for entry in fs::read_dir(dir)? {
+                    ensure!(!cancel.is_cancelled(), "ended");
+                    let path = entry?.path();
+                    if path.is_dir() {
+                        dirs.push(path);
+                        continue;
+                    }
+                    let rel = path.strip_prefix(tree.path())?;
+                    ensure!(
+                        !rel.starts_with("artifacts") && rel != Path::new("tests.toml"),
+                        "archive overlaps pack"
+                    );
+                    let target = root.join("artifacts/pack").join(rel);
+                    fs::create_dir_all(target.parent().unwrap())?;
+                    ensure!(!target.try_exists()?, "duplicate test input");
+                    fs::rename(path, &target)?;
+                    let mut hash = Sha256::new();
+                    std::io::copy(&mut fs::File::open(&target)?, &mut hash)?;
+                    pack.files.insert(target, hash.finalize().into());
+                }
+            }
+            pack.files.remove(&source);
+            fs::remove_file(source)?;
         }
-        pack.files.remove(&source);
-        fs::remove_file(source)?;
     }
     Ok(pack)
 }
 
 #[cfg(unix)]
-fn split_archives(recipe: &mut Recipe, platform: crate::build::Platform) -> Result<()> {
-    let mut expanded = BTreeMap::new();
-    let mut steps = Vec::new();
-    for mut step in std::mem::take(&mut recipe.steps) {
-        if !step.applies(platform) || !step.on_arch(Some(std::env::consts::ARCH)) {
-            steps.push(step);
+fn index_programs(
+    recipe: &mut Recipe,
+    platform: crate::build::Platform,
+) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut index = BTreeMap::<String, Vec<String>>::new();
+    let mut groups = BTreeMap::new();
+    let mut used: BTreeSet<_> = recipe.steps.iter().map(|s| s.name.clone()).collect();
+    let mut serial = 0;
+    for step in std::mem::take(&mut recipe.steps) {
+        let Some(parts) = commands(&step, platform) else {
+            recipe.steps.push(step);
             continue;
-        }
-        let script = step.run_for(platform).unwrap().to_owned();
-        if step.cwd == "."
-            && let Some((_, cwd, names)) = archive_command(&script)
-        {
-            expanded.insert(step.name.clone(), cwd.to_owned());
-            for name in names {
-                let mut program = step.clone();
-                program.name = name.into();
-                program.run = crate::recipe::Run::One(format!("cd {cwd} && tests/{name}"));
-                program.needs.retain(|n| n != "tool:tar");
-                steps.push(program);
+        };
+        let mut prefix = Vec::new();
+        let mut members = Vec::new();
+        let mut extracted = false;
+        for args in parts {
+            if args[0] == "tar"
+                && prefix.is_empty()
+                && members.is_empty()
+                && archive(&step, &args).is_some()
+            {
+                extracted = true;
+                continue;
             }
-        } else {
-            // A later program in the same extracted directory already
-            // has its inputs. No sibling test needs to run to unpack them.
-            step.needs.retain(|need| {
-                let dep = need.strip_prefix("step:").unwrap_or(need);
-                expanded
-                    .get(dep)
-                    .is_none_or(|cwd| !script.starts_with(&format!("cd {cwd} && tests/")))
-            });
-            steps.push(step);
+            let command = shlex::try_join(args.iter().map(String::as_str))?;
+            if matches!(args[0].as_str(), "cd" | "tar") {
+                prefix.push(command);
+                continue;
+            }
+            let mut program = step.clone();
+            if !members.is_empty() {
+                loop {
+                    let name = format!("packed-{serial}");
+                    serial += 1;
+                    if used.insert(name.clone()) {
+                        program.name = name;
+                        break;
+                    }
+                }
+            }
+            if extracted {
+                program.needs.retain(|n| n != "tool:tar")
+            }
+            program.run = crate::recipe::Run::One(
+                prefix
+                    .iter()
+                    .cloned()
+                    .chain([command])
+                    .collect::<Vec<_>>()
+                    .join(" && "),
+            );
+            let path = Path::new(&args[0]);
+            if path.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new("tests"))
+                && let Some(name) = path.file_name().and_then(|s| s.to_str())
+            {
+                index
+                    .entry(name.to_owned())
+                    .or_default()
+                    .push(program.name.clone());
+            }
+            members.push(program.name.clone());
+            recipe.steps.push(program);
+        }
+        if members.len() > 1 {
+            groups.insert(step.name, members);
         }
     }
-    let mut seen = BTreeSet::new();
-    ensure!(
-        steps.iter().all(|s| seen.insert(&s.name)),
-        "ambiguous packed program"
-    );
-    recipe.steps = steps;
-    Ok(())
+    // A dependency on a whole step still requires its declared work.
+    // Selecting a member directly has no such dependency on its siblings.
+    for step in &mut recipe.steps {
+        for need in step.needs() {
+            if let Need::Step(dep) = need
+                && let Some(members) = groups.get(&dep)
+            {
+                step.needs
+                    .extend(members.iter().skip(1).map(|name| format!("step:{name}")));
+            }
+        }
+    }
+    Ok(index)
 }
 
 #[cfg(unix)]
@@ -348,7 +463,7 @@ fn selecting_a_program_in_a_tar_does_not_run_its_siblings() {
 repo = "demo"
 [[step]]
 name = "unit"
-run = "tar -xf artifacts/build/tests.tar && cd unit && tests/lib && tests/unit"
+run = "tar -xf artifacts/build/tests.tar && cd unit && tests/lib --flag && tests/unit"
 [[step]]
 name = "contracts"
 needs = ["step:unit"]
@@ -357,12 +472,70 @@ run = "cd unit && tests/contracts"
     )
     .unwrap();
     let dir = tempfile::tempdir().unwrap();
+    for (name, expected) in [
+        ("lib", vec!["tests/lib", "--flag"]),
+        ("unit", vec!["tests/unit"]),
+    ] {
+        let mut selected = recipe.clone();
+        let only = select(
+            &mut selected,
+            dir.path(),
+            &[name.into()],
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(only.len(), 1);
+        let command = selected
+            .steps
+            .iter()
+            .find(|s| s.name == only[0])
+            .unwrap()
+            .run_for(crate::build::Platform::current().unwrap())
+            .unwrap();
+        let parts = crate::exec::local::packed_command(command).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1], expected);
+    }
+    let mut ids = BTreeMap::new();
+    let only = select(&mut recipe, dir.path(), &["contracts".into()], &mut ids).unwrap();
+    assert_eq!(only.len(), 3);
+    assert_eq!(
+        ids,
+        BTreeMap::from([("contracts".into(), "contracts".into())])
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_aliases_share_setup_and_step_names_are_not_programs() {
+    let mut recipe = Recipe::parse(
+        r#"
+repo = "demo"
+[[step]]
+name = "seed"
+run = "tests/seed"
+[[step]]
+name = "setup"
+needs = ["step:seed"]
+run = "tar -xf artifacts/build/tests.tar && cd unit && 'tests/init' --flag"
+[[step]]
+name = "check"
+needs = ["step:setup"]
+run = "cd unit && tests/check"
+"#,
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut ids = BTreeMap::new();
     let only = select(
         &mut recipe,
         dir.path(),
-        &["lib".into(), "contracts".into()],
-        &mut BTreeMap::new(),
+        &["setup".into(), "init".into(), "check".into()],
+        &mut ids,
     )
     .unwrap();
-    assert_eq!(only, ["contracts", "lib"]);
+    assert_eq!(only, ["check", "seed", "setup"]);
+    assert_eq!(ids["setup"], "init");
+    assert_eq!(ids["check"], "check");
+    assert_eq!(ids.len(), 2);
 }
