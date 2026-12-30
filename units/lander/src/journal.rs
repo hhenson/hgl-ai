@@ -613,7 +613,8 @@ impl Record {
         mark.message()?;
         let (a, s) = (&self.ask, &self.staged);
         ensure!(
-            self.train.is_none()
+            mark.v == 6
+                && self.train.is_none()
                 && self.over.is_none()
                 && mark.receiver == self.primary
                 && mark.nonce == self.nonce

@@ -262,6 +262,29 @@ fn a_scoped_restart_keeps_each_task_and_refuses_another_decision() -> Result<()>
 }
 
 #[test]
+fn a_scoped_repository_train_matches_only_a_gate_of_the_repository() -> Result<()> {
+    let mut kept = from_mark(include_str!(
+        "../../../../../contracts/lander/landing-attempt.v7.examples/ok/train.json"
+    ))?;
+    let mut gate = kept.train_gate.take().unwrap();
+    let train = &kept
+        .attempt
+        .as_ref()
+        .unwrap()
+        .train
+        .as_ref()
+        .unwrap()
+        .attempt;
+    assert!(!gate.matches_mark(train));
+    for member in &mut gate.members {
+        member.targets.clear();
+    }
+    gate.platforms = vec!["linux-x86_64".into()];
+    assert!(gate.matches_mark(train));
+    Ok(())
+}
+
+#[test]
 fn a_scoped_single_restarts_only_with_the_mark_of_its_own_landing() -> Result<()> {
     let mut kept = dispatch(true)?;
     kept.train_gate = None;

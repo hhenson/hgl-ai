@@ -141,9 +141,9 @@ impl TrainGate {
 
     pub(super) fn matches_targets(&self, train: &attempt::Train) -> bool {
         let Some(gate) = &train.land.gate else {
-            return matches!(train.v, 2 | 5) && train.needs_gate() && !self.unit_train();
+            return matches!(train.v, 2 | 5 | 7) && train.needs_gate() && !self.unit_train();
         };
-        matches!(train.v, 4 | 5)
+        matches!(train.v, 4 | 5 | 7)
             && self.unit_train()
             && self.targets().is_ok_and(|targets| {
                 targets
