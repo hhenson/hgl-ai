@@ -47,7 +47,12 @@ async fn compile_site(unit: &'static str, steps: &str, suite_producer: &'static 
     site
 }
 
-async fn kept_compile(site: &Site, id: &str, unit: &str, options: impl FnOnce(&mut Value)) -> Value {
+async fn kept_compile(
+    site: &Site,
+    id: &str,
+    unit: &str,
+    options: impl FnOnce(&mut Value),
+) -> Value {
     let until = utc_stamp(site.h.clock().now() + chrono::Duration::hours(1));
     let mut ask = gate(site, id, unit)["asked"].take();
     ask["request"]["env"]["v"] = 3.into();

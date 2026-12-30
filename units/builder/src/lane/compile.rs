@@ -67,8 +67,7 @@ pub(super) fn pin_packers(
     let mut archived: &[&str] = &[];
     let trigger = request::trigger(b);
     let mut packers = recipe.steps.iter_mut().filter(|step| {
-        step.run_for(platform) == Some("sh pack.sh")
-            && !skipped(step, whole, &trigger)
+        step.run_for(platform) == Some("sh pack.sh") && !skipped(step, whole, &trigger)
     });
     if let Some(step) = packers.next() {
         ensure!(packers.next().is_none(), "ambiguous pack scripts");
