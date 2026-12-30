@@ -1998,7 +1998,10 @@ mod relay_tests {
             &long,
         ] {
             let why = check(label).unwrap_err().to_string();
-            assert!(why.starts_with("a unit: label takes a unit's name"), "{why}");
+            assert!(
+                why.starts_with("a unit: label takes a unit's name"),
+                "{why}"
+            );
             assert!(why.ends_with(label), "{why}");
         }
     }
