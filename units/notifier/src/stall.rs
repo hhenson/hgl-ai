@@ -275,7 +275,7 @@ fn add_wait(at: Time, wait: chrono::Duration) -> Time {
 }
 
 impl Ledger {
-    fn observation(&self, msg: &Message) -> Observation {
+    fn observation(&self, msg: &Message, urgent: bool) -> Observation {
         let single = |key| Observation {
             key,
             superseded: None,
@@ -292,7 +292,8 @@ impl Ledger {
         if let Some((key, _)) = known().find(|(_, identity)| **identity == wait) {
             let mut candidates = known()
                 .filter(|(other_key, identity)| *other_key != key && wait.compatible(identity));
-            if let Some((identified_key, identity)) = candidates.next()
+            if urgent
+                && let Some((identified_key, identity)) = candidates.next()
                 && candidates.next().is_none()
                 && identity.refines(&wait)
             {
@@ -305,8 +306,11 @@ impl Ledger {
         }
         // A partial observation can identify one known wait. A more specific observation
         // can refine a partial wait only if that partial wait has no other possible owner.
+        // A non-urgent partial report can clear only its own identity. It may lack
+        // fields that still make a compatible, more specific reader report urgent.
         let mut matches = known().filter(|(_, identity)| wait.compatible(identity));
-        if let Some((key, identity)) = matches.next()
+        if urgent
+            && let Some((key, identity)) = matches.next()
             && matches.next().is_none()
             && !known().any(|(other_key, other)| {
                 other_key != key && identity.compatible(other) && !wait.compatible(other)
@@ -436,7 +440,7 @@ pub(crate) async fn decide(
     at: Time,
 ) -> hub::Result<(Decision, Observation)> {
     let (ledger, _) = load(hub).await?;
-    let observation = ledger.observation(msg);
+    let observation = ledger.observation(msg, urgent);
     if ledger.seen_events.contains(&msg.env.id) {
         return Ok((Decision::Duplicate, observation));
     }

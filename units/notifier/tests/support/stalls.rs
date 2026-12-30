@@ -184,6 +184,15 @@ async fn reader_stopped_examples_name_the_wait_and_group_replays() {
 
 #[tokio::test]
 async fn partial_reader_wait_rejoins_the_remaining_reader_after_a_quiet_cycle() {
+    reader_wait_after_quiet_cycle(false).await;
+}
+
+#[tokio::test]
+async fn non_urgent_partial_reader_wait_preserves_the_identified_readers_backoff() {
+    reader_wait_after_quiet_cycle(true).await;
+}
+
+async fn reader_wait_after_quiet_cycle(narrow_urgency: bool) {
     let example = |name| {
         let path = format!("watcher/evt.watcher.stall.v4.examples/ok/{name}.json");
         serde_json::from_str::<Value>(&CONTRACTS[&path]).unwrap()
@@ -230,20 +239,50 @@ async fn partial_reader_wait_rejoins_the_remaining_reader_after_a_quiet_cycle() 
         "unsent"
     );
 
+    let full_key = stall::key(&full["body"]);
+    let next_push = ledger.active[&full_key].next_push;
+    if narrow_urgency {
+        let rules = fleet.bus.connect("rules");
+        let prior = rules.doc_get(RULES).await.unwrap().unwrap();
+        let narrowed = json!({
+            "urgent": [{
+                "event": "evt.watcher.stall",
+                "when": { "reader": ["state~state"] }
+            }]
+        });
+        rules
+            .doc_update(RULES, narrowed, prior.revision)
+            .await
+            .unwrap();
+    }
+
     let mut event = partial;
     event["env"]["id"] = json!("partial-reconciled");
     fleet.inject_stall(&event);
     assert_eq!(handled(&mut up, "partial-reconciled").await, Handled::Done);
     let (ledger, _) = stall::load(&hub).await.unwrap();
     assert_eq!(ledger.active.len(), 1);
-    let remaining = &ledger.active[&stall::key(&full["body"])];
-    assert_eq!(remaining.event_id, "partial-reconciled");
+    let remaining = &ledger.active[&full_key];
+    let last_observation = if narrow_urgency {
+        "reader-a-repeat"
+    } else {
+        "partial-reconciled"
+    };
+    assert_eq!(remaining.event_id, last_observation);
     assert_eq!(remaining.last_item, "reader-a-repeat");
+    assert_eq!(remaining.next_push, next_push);
     assert!(fleet.item("partial-reconciled").await.is_none());
     assert_eq!(
         fleet.item("partial-repeat").await.unwrap()["state"],
         "dropped"
     );
+    if narrow_urgency {
+        let mut fresh = full;
+        fresh["env"]["id"] = json!("reader-a-fresh");
+        fleet.inject_stall(&fresh);
+        assert_eq!(handled(&mut up, "reader-a-fresh").await, Handled::Done);
+        assert!(fleet.item("reader-a-fresh").await.is_none());
+    }
     up.stop().await;
 }
 
