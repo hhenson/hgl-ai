@@ -24,6 +24,35 @@ a reservation early with `req.builder.release-pack.v1` addressed to the
 recorded host. Cleanup waits for the last reservation and active reads.
 `build show BUILD` displays the generation, deadline and byte count.
 
+For a full kept compile, name the ordinary gate's runnable extra checks
+in `quick_steps`, including the generated checks where applicable.
+The builder saves the ordinary build plan before filtering. A repository
+compile keeps comparison, path selection and trigger skips. It publishes
+no test plan. The lander sends `req.builder.gate.v1` to the owning host
+with the whole test plan and both revisions. The builder checks the
+published proof and the pack's contents, then commits one run in the
+build record. `build show BUILD` shows its scope and requester. Release
+and expiry end the reservation, but that run pins the producer's pack
+until its matching terminal record. Replaying the same scope returns
+the same run even after cleanup.
+
+When placement cannot tell whether a repository change touches a release
+path, it prefers a host that can run both plans. Otherwise it tries the
+pull request plan first. Checkout checks the SDKs for the actual plan
+before execution. If a different host is needed, the build keeps its ID
+and moves to an eligible peer. An explicit host pin prevents a move.
+A host that was away can reclaim the build once its old attempt has
+stopped. A host that already checked the plan and lacked an SDK is
+excluded from further transfers of that build.
+
+Admission checks the deadline once when it acquires the pack lock.
+Release, expiry and pruning wait for that decision, even if verification
+or the write runs past the deadline. Cleanup waits for a recorded end
+on every kept build sharing the pack and for every admitted run to end.
+After a restart, the end write either preserves a committed gate or
+changes the revision so a delayed gate write fails. A redelivery of a
+decided request retrieves its answer even after the request deadline.
+
 A unit is `units/<unit>` of its repository. The unit `repository` is the
 root: a repository without `units/` is that one unit, with `recipe.toml`,
 `tests.toml`, `tests/` and `scripts/` there. Its version is the last commit

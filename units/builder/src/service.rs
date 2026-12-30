@@ -26,6 +26,7 @@ mod absent;
 mod accepted;
 mod admin;
 pub(crate) mod alive;
+mod gate;
 mod reservations;
 pub use admin::Admin;
 mod beside;
@@ -538,7 +539,11 @@ impl Unit for Builder {
         if let Err(e) = self.check(m) {
             return Reply::refused(e.to_string());
         }
-        if m.env.kind == "req.builder.artifact" && m.env.reply.is_some() {
+        if matches!(
+            m.env.kind.as_str(),
+            "req.builder.artifact" | "req.builder.gate"
+        ) && m.env.reply.is_some()
+        {
             // Serve through answer(), where a hub fault can leave the delivery unsettled.
             return Reply::accepted();
         }
@@ -553,18 +558,28 @@ impl Unit for Builder {
         m: &Message,
         reply: Reply,
     ) -> hgl_ai_kit::hub::Result<bool> {
-        let reply =
-            if m.env.kind == "req.builder.artifact" && reply.state == hgl_ai_kit::State::Accepted {
-                match self.jobs.request(ctx.hub.clone(), m).await {
-                    Ok(reply) => reply,
-                    Err(error) if is_away(&error) => return Ok(false),
-                    Err(error) => Reply::refused(error.to_string()),
-                }
-            } else {
-                reply
-            };
+        let reply = if matches!(
+            m.env.kind.as_str(),
+            "req.builder.artifact" | "req.builder.gate"
+        ) && reply.state == hgl_ai_kit::State::Accepted
+        {
+            match self.jobs.request(ctx.hub.clone(), m).await {
+                Ok(reply) => reply,
+                Err(error) if is_away(&error) => return Ok(false),
+                Err(error) => Reply::refused(error.to_string()),
+            }
+        } else {
+            reply
+        };
         match self.jobs.replies.answer(&ctx.hub, m, reply).await {
-            Err(HubError::Unreachable { .. }) if m.env.kind == "req.builder.artifact" => Ok(false),
+            Err(HubError::Unreachable { .. })
+                if matches!(
+                    m.env.kind.as_str(),
+                    "req.builder.artifact" | "req.builder.gate"
+                ) =>
+            {
+                Ok(false)
+            }
             result => result.map(|()| true),
         }
     }
@@ -1410,6 +1425,24 @@ impl Worker {
         };
         let r = &mut d.value;
         let mut tree_key = job.tree_key.clone();
+        if let Some(whole) = &job.whole
+            && crate::lane::compile::kept_repository(asked_body(&r["asked"]))
+            && let Some(host) = self
+                .checked_compile_host(h.as_ref(), r, &job.recipe, &whole.steps)
+                .await?
+        {
+            r["checked_base"] = job.checked_base.clone().into();
+            r["recipe_rev"] = job.meta.recipe_rev.into();
+            self.phase(h.as_ref(), &mut d, "cleanup").await?;
+            ensure!(
+                self.free_owned(h.as_ref(), id).await?,
+                "checkout still in use"
+            );
+            drop(slot);
+            return self
+                .queue_compile_on(h.as_ref(), &mut d, &host, cancel)
+                .await;
+        }
         if r["unit"] == "release" {
             r["packed"] = job.packed.clone();
         }
@@ -1439,10 +1472,15 @@ impl Worker {
             r["ready_key"] = k.clone().into();
         }
         if let Some(whole) = &job.whole {
-            r["test_plan"] = whole.test_plan.clone();
+            if job.gate_plan.is_none() {
+                r["test_plan"] = whole.test_plan.clone();
+            }
             if let Some(base) = &whole.compared {
                 r["compared"] = base.clone().into();
             }
+        }
+        if let Some(plan) = &job.gate_plan {
+            r["gate_plan"] = plan.clone();
         }
         r["planned"] = json!(job.recipe.steps.iter().map(|s| &s.name).collect::<Vec<_>>());
         let name = job.identity.key();
@@ -2355,6 +2393,9 @@ async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<()> {
     }
     let mut body = r.clone();
     for k in [
+        "gate_plan",
+        "gate",
+        "pack_digest",
         "reservation_ended",
         "reservation_parent",
         "transfer_until",
@@ -3209,6 +3250,7 @@ impl Worker {
     async fn request(&self, h: Bus, m: &Message) -> Result<Reply> {
         self.check_identity(h.as_ref())?;
         match m.env.kind.as_str() {
+            "req.builder.gate" => self.gate(h.as_ref(), m).await,
             "req.builder.release-pack" => self.release_pack(h.as_ref(), m).await,
             "req.builder.cancel" => self.cancel_work(h.as_ref(), m).await,
             "req.builder.run" => {

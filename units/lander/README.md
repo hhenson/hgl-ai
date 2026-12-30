@@ -208,6 +208,27 @@ head landed, and `doc.lander.owed.<repo>.<id>` that it is still to be stated. Ea
 most `figures.dispatch_compact_batch` (default 32) of each, so the document of an earlier
 lander gets smaller step by step (#3776).
 
+When an older evidence head lacks `writer_decisions`, startup reads retained
+writer decisions through its cursor. The log gives the range, event count and
+elapsed seconds. If another writer advances the head, the next attempt reads
+only the new places and checks the decisions against the current pages and
+index. Retries verify staged pages against the retained decisions and
+rewrite missing or changed pages from memory. A definite conflict discards only newly
+written index nodes. An uncertain write keeps the nodes the head may name.
+
+`figures.decision_recovery_tries` bounds attempts to save the marker and
+also limits startup index checks when the writer keeps replacing the root.
+After either limit the standby can serve. Health reads the last committed
+snapshot during recovery and warns under `writer_decisions` until the marker
+and recovered facts are saved together. The EVT watch and each new landing
+view retry the upgrade.
+New landings wait for the marker.
+
+To upgrade an existing head while the service runs, use
+`hgl-ai-lander upgrade-decisions --host-file FILE` with the lander's credentials.
+It uses the same bounded recovery and exits with an error if still pending.
+Running it again on a marked head leaves the head unchanged.
+
 `doc.lander.evidence` and its pages keep every fact the judge can use, saved
 at its EVT place before the event is acknowledged. No fact is
 dropped. The head names up to `figures.evidence_head_pages` pages (default 16). The next one
@@ -1443,6 +1464,7 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `figures.policy_id_bytes` | 80 | bytes of an id quoted from review rows that are refused, 16 to 16384 |
 | `figures.policy_error_bytes` | 512 | bytes of the decoder's error for review rows it cannot read, 16 to 16384 |
 | `figures.page_bytes` | 131072 | size of an evidence page (live or rebuilt) and of a `queue-renew` plan page, up to the hub's limit for a document |
+| `figures.decision_recovery_tries` | 3 | attempts per writer decision upgrade, including the first, at least 1 |
 | `figures.evidence_head_pages` | 16 | pages named inline in `doc.lander.evidence` before they move into the index, at least 1 |
 | `figures.evidence_page_cache` | 32 | read evidence pages kept in memory |
 | `figures.evidence_index_rows` | 256 | rows or child references per `doc.lander.evidence.index.<id>` document, 2 to 2048 |

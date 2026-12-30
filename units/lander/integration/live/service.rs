@@ -3390,6 +3390,50 @@ async fn health(fleet: &Fleet) -> Result<String> {
 const REMADE: &str = "EVT was made again at";
 const EVIDENCE: &str = "doc.lander.evidence";
 
+#[tokio::test]
+async fn standby_serves_health_then_finishes_the_upgrade_and_lands() -> Result<()> {
+    use hgl_ai_lander::history::History;
+
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    fleet.figures("decision_recovery_tries=1")?;
+    let active = fleet.hub("lander");
+    History::open(active.clone(), &Default::default()).await?;
+    let doc = active.doc_get(EVIDENCE).await?.unwrap();
+    let mut legacy = doc.value;
+    legacy.as_object_mut().unwrap().remove("writer_decisions");
+    let revision = active
+        .doc_update(EVIDENCE, legacy.clone(), doc.revision)
+        .await?;
+    let gate = hub.gate(&format!("put:{EVIDENCE}"));
+    let writer = async {
+        gate.reached().await;
+        fleet.clock.advance(chrono::Duration::milliseconds(3));
+        active.doc_update(EVIDENCE, legacy, revision).await?;
+        gate.open();
+        Ok::<_, anyhow::Error>(())
+    };
+    let ((lander, running), ()) = tokio::try_join!(fleet.start(fleet.site()), writer)?;
+    assert!(
+        health(&fleet)
+            .await?
+            .contains("writer decision recovery deferred")
+    );
+    fleet.publish(&fleet.facts().await?).await?;
+    let reply = fleet.ask("coordinator", fleet.landing()).await?;
+    assert_eq!(reply.state, Said::Accepted);
+    until(&lander, &hub, landed).await;
+    let saved = active.doc_get(EVIDENCE).await?.unwrap();
+    assert_eq!(saved.value["writer_decisions"], true);
+    assert!(
+        !health(&fleet)
+            .await?
+            .contains("writer decision recovery deferred")
+    );
+    assert_eq!(stated(&hub, LANDED).len(), 1);
+    running.stop().await?;
+    Ok(())
+}
+
 /// The ask lacks one fact. The EVT made again gives it at the very next
 /// place, so by the places alone the evidence would be complete. This run
 /// takes nothing of it and ends, for the next one to begin anew (`loss.rs`).
