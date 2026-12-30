@@ -1476,10 +1476,7 @@ impl Handling<'_> {
         if self.prove(hub, task, &mut j).await? {
             rev = j.save(hub, Some(rev)).await?;
         }
-        if let Some(pin) = j.row.pin_block()
-            && !matches!(pin.proof(hub, &j.row).await?, pin::Proof::Pushed)
-        {
-            j.row.routing.pin = None;
+        if j.row.recheck_pin(hub, &tuning).await? {
             rev = j.save(hub, Some(rev)).await?;
         }
         self.settle(hub, &mut j, &mut rev).await?;

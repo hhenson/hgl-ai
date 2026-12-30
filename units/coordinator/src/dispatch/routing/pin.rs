@@ -19,6 +19,7 @@ pub(super) struct Block {
 pub(super) enum Proof {
     Running,
     Pushed,
+    Superseded,
     Missing,
 }
 
@@ -63,55 +64,107 @@ impl Block {
             return Ok(Proof::Missing);
         }
         let running = &doc["turn"];
-        if running["id"].is_string() {
-            return Ok(
-                if running["id"] == self.turn && running["binding"] == self.binding {
-                    Proof::Running
-                } else {
-                    Proof::Missing
-                },
-            );
+        if running["id"] == self.turn && running["binding"] == self.binding {
+            return Ok(Proof::Running);
         }
-        let Some(last) = doc["turns"].as_array().and_then(|all| all.last()) else {
+        // A later turn alone says nothing about the branch. Only a
+        // confirmed change of head supersedes the blocked push.
+        let Some(turns) = doc["turns"].as_array() else {
             return Ok(Proof::Missing);
         };
-        let b = &last["body"];
-        Ok(
-            if b["id"] == self.turn
-                && b["seat"] == doc["seat"]
-                && b["task"] == json!(row.task)
+        let Some(index) = turns.iter().rposition(|t| t["body"]["id"] == self.turn) else {
+            return Ok(Proof::Missing);
+        };
+        let b = &turns[index]["body"];
+        let matches = b["seat"] == doc["seat"]
+            && b["task"] == json!(row.task)
+            && b["binding"] == self.binding
+            && b["host"] == self.host
+            && b["role"] == "pin-updater"
+            && b["family"].is_null()
+            && b.get("account").is_none()
+            && b.get("model").is_none()
+            && b["phase"] == "ended"
+            && b["outcome"] == "blocked"
+            && b["can_write"] == true
+            && b["forge_has"] == true
+            && b["end_head"] == self.head;
+        if !matches {
+            return Ok(Proof::Missing);
+        }
+        if turns[index + 1..].iter().any(|t| {
+            let b = &t["body"];
+            b["seat"] == doc["seat"]
                 && b["binding"] == self.binding
-                && b["host"] == self.host
-                && b["role"] == "pin-updater"
-                && b["family"].is_null()
-                && b.get("account").is_none()
-                && b.get("model").is_none()
-                && b["phase"] == "ended"
-                && b["outcome"] == "blocked"
                 && b["can_write"] == true
                 && b["forge_has"] == true
-                && b["end_head"] == self.head
-            {
-                Proof::Pushed
-            } else {
-                Proof::Missing
-            },
-        )
+                && b["end_head"].as_str().is_some_and(crate::events::commit)
+                && b["end_head"] != self.head
+        }) {
+            return Ok(Proof::Superseded);
+        }
+        Ok(Proof::Pushed)
+    }
+
+    fn lost(&self, row: &Row, rules: &Rules, tuning: &Tuning) -> Report {
+        let halt = report::Halted {
+            at: self.at,
+            worker: row.task.worker("pin"),
+            head: Some(self.head.clone()),
+            rule: "worker-blocked",
+            what: format!(
+                "the bridge no longer confirms the pin push in turn {}",
+                self.turn
+            ),
+            said: Vec::new(),
+            message: Some(self.text.clone()),
+        };
+        let to = report::Decides::Control(control(rules, "controller"));
+        let mut report = Report::new(halt, to, tuning);
+        report.at_stop(row, self.binding);
+        report
     }
 }
 
 impl Row {
+    /// The original stop was consumed when the push was verified. If that
+    /// proof disappears while waiting, put the stop back for the controller.
+    pub(super) async fn recheck_pin(&mut self, hub: &dyn Hub, tuning: &Tuning) -> Result<bool> {
+        let Some(pin) = self.pending_pin() else {
+            return Ok(false);
+        };
+        match pin.proof(hub, self).await? {
+            Proof::Pushed => return Ok(false),
+            Proof::Superseded => (),
+            Proof::Running | Proof::Missing => {
+                let report = pin.lost(self, &rules(hub).await?, tuning);
+                self.reports.push(report);
+            }
+        }
+        self.routing.pin = None;
+        Ok(true)
+    }
+
     pub(in crate::dispatch) fn has_pin_correction(&self) -> bool {
-        self.pin_block().is_some()
-            && !self
-                .routing
-                .sendback
-                .as_ref()
-                .is_some_and(|o| o.sent && o.intent.action == "sendback" && self.visits(o))
+        self.pending_pin().is_some()
+    }
+
+    fn pending_pin(&self) -> Option<&Block> {
+        let pin = self.pin_block()?;
+        let sent = self.routing.sendback.as_ref().is_some_and(|o| {
+            o.sent
+                && o.intent.action == "sendback"
+                && o.intent.rule.as_deref() == Some(RULE)
+                && o.visit().is(&pin.at)
+        });
+        (!sent).then_some(pin)
     }
 
     pub(super) fn pin_block(&self) -> Option<&Block> {
         let pin = self.routing.pin.as_deref()?;
+        if self.work.ended || self.review.issue_state.closed() || self.review.awaits_record() {
+            return None;
+        }
         let ready = self
             .review
             .newest_ready()
@@ -120,6 +173,6 @@ impl Row {
             .review
             .visit()
             .is_some_and(|v| v.head != pin.head || !v.holds(pin.at));
-        (!self.work.ended && !ready && !moved).then_some(pin)
+        (!ready && !moved).then_some(pin)
     }
 }

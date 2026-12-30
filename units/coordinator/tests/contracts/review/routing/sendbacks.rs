@@ -1,4 +1,5 @@
 //! Failed work goes back to the seat that wrote it, once for each visit.
+use super::report::full::fill_pin_account;
 use super::*;
 
 const OPUS: &str = "claude-opus-5-5";
@@ -645,6 +646,55 @@ async fn pin_end(p: &Player, end: &Message) {
     .await;
 }
 
+fn parked_pin(p: &Player) {
+    assert!(all(p, "req.bridge.bind").is_empty());
+    let parked: Vec<_> = decisions(p, "park")
+        .into_iter()
+        .filter(|m| m.body["rule"] == "pin-ready-blocked")
+        .collect();
+    assert_eq!(parked.len(), 1);
+    assert_eq!(parked[0].body["for"], "room");
+}
+
+async fn offer_pin_room(p: &Player, ctx: &Ctx) {
+    revise(p, "rules", "doc.rules.rules", |r| {
+        r["accounts"]["claude-a"]["workers"] = json!(4);
+    })
+    .await;
+    let mut room = changed(0);
+    room.env.id = "room-for-pin".into();
+    inject(p, &mut room);
+    play(ctx, &room).await;
+}
+
+async fn later_pin_turn(p: &Player, ctx: &Ctx, push: bool) {
+    let mut later = pinned(0);
+    later.env.id = "later-pin".into();
+    later.env.time = hgl_ai_kit::clock::parse_stamp("20261219T090100Z").unwrap();
+    later.body["id"] = json!("20261219T090000Z-host-a-pin-demo-12-1-2");
+    later.body["started_at"] = json!("20261219T090000Z");
+    later.body["ended_at"] = json!("20261219T090100Z");
+    later.body["duration_ms"] = json!(60000);
+    if push {
+        later.body["start_head"] = json!(HEAD);
+        later.body["end_head"] = json!(NEXT);
+    } else {
+        later.body["can_write"] = json!(false);
+        for key in ["start_head", "end_head", "forge_has"] {
+            later.body.as_object_mut().unwrap().remove(key);
+        }
+    }
+    revise(p, "bridge.host-a", PIN, |doc| {
+        doc["turns"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":later.env.id,"body":later.body}));
+    })
+    .await;
+    inject(p, &mut later);
+    play(ctx, &later).await;
+}
+
 #[tokio::test]
 async fn a_pushed_pin_before_a_pr_waits_for_proof_and_room_then_starts_once() {
     for running in [true, false] {
@@ -668,42 +718,19 @@ async fn a_pushed_pin_before_a_pr_waits_for_proof_and_room_then_starts_once() {
             assert!(decisions(&p, "escalate").is_empty());
             assert!(all(&p, "req.bridge.bind").is_empty());
         } else {
-            // Two control seats and another task fill the account.
-            revise(&p, "rules", "doc.rules.rules", |r| {
-                r["accounts"]["claude-a"]["workers"] = json!(3);
-            })
-            .await;
-            p.connect("bridge.host-a")
-                .doc_create(
-                    "doc.bridge.seat.worker.review.demo.77",
-                    json!({"seat":{"kind":"worker","role":"review","repo":"demo","issue":77},
-                    "repo":"demo","issue":77,
-                    "bindings":[{"number":1,"model":NEON,"account":"claude-a","host":"host-a"}]}),
-                )
-                .await
-                .unwrap();
+            fill_pin_account(&p).await;
         }
         pin_end(&p, &end).await;
         play(&ctx, &end).await;
         play(&ctx, &blocked).await;
         play(&ctx, &blocked).await;
         if !running {
-            assert!(all(&p, "req.bridge.bind").is_empty());
-            let parked: Vec<_> = decisions(&p, "park")
-                .into_iter()
-                .filter(|m| m.body["rule"] == "pin-ready-blocked")
-                .collect();
-            assert_eq!(parked.len(), 1);
-            assert_eq!(parked[0].body["for"], "room");
-            revise(&p, "rules", "doc.rules.rules", |r| {
-                r["accounts"]["claude-a"]["workers"] = json!(4);
-            })
-            .await;
+            parked_pin(&p);
+            // The next turn ends without writing. The blocked push stands.
+            later_pin_turn(&p, &ctx, false).await;
+            parked_pin(&p);
         }
-        let mut room = changed(0);
-        room.env.id = "room-for-pin".into();
-        inject(&p, &mut room);
-        play(&ctx, &room).await;
+        offer_pin_room(&p, &ctx).await;
         assert_eq!(all(&p, "note.sendback").len(), 1);
         play(&ctx, &blocked).await;
         assert!(inputs(&ctx).await.is_empty());
@@ -731,6 +758,50 @@ async fn a_pushed_pin_before_a_pr_waits_for_proof_and_room_then_starts_once() {
             .unwrap()
             .unwrap();
         assert_eq!(pin.value["bindings"], json!([{"number":1,"host":"host-a"}]));
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn a_parked_pin_stops_on_closure_or_merge_and_reports_lost_proof() {
+    for change in ["closed", "merged", "pushed", "lost"] {
+        let (mut p, unit, ctx, _) = setup_candidate(19, true, false, None, None).await;
+        bind_pin(&p, 1).await;
+        fill_pin_account(&p).await;
+        upgrade(&p, 20);
+        let answering = p.answer_requests(&unit).await;
+        let mut end = pinned(0);
+        end.body["outcome"] = json!("blocked");
+        let mut blocked = refused_pin(&end);
+        inject(&p, &mut blocked);
+        inject(&p, &mut end);
+        pin_end(&p, &end).await;
+        play(&ctx, &end).await;
+        play(&ctx, &blocked).await;
+        parked_pin(&p);
+        match change {
+            "closed" | "merged" => {
+                let mut stop = if change == "closed" {
+                    closing::issue(0, "issue-closed")
+                } else {
+                    pr(0, "merged", HEAD, None)
+                };
+                stop.env.id = format!("pin-{change}");
+                inject(&p, &mut stop);
+                play(&ctx, &stop).await;
+            }
+            "pushed" => later_pin_turn(&p, &ctx, true).await,
+            _ => revise(&p, "bridge.host-a", PIN, |doc| doc["turns"] = json!([])).await,
+        }
+        offer_pin_room(&p, &ctx).await;
+        assert!(all(&p, "req.bridge.bind").is_empty(), "{change}");
+        assert!(all(&p, "note.sendback").is_empty(), "{change}");
+        let reports = decisions(&p, "escalate")
+            .into_iter()
+            .filter(|m| m.body["rule"] == "worker-blocked")
+            .count();
+        assert_eq!(reports, usize::from(change == "lost"), "{change}");
         assert!(answering.findings().is_empty());
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }

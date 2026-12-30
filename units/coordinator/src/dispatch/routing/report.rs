@@ -1022,9 +1022,11 @@ impl Handling<'_> {
                         at += 1;
                         continue;
                     }
-                    pin::Proof::Pushed => {
+                    proof @ (pin::Proof::Pushed | pin::Proof::Superseded) => {
                         let report = j.row.reports.remove(at);
-                        j.row.routing.pin = report.pin;
+                        if matches!(proof, pin::Proof::Pushed) {
+                            j.row.routing.pin = report.pin;
+                        }
                         *rev = j.save(hub, Some(*rev)).await?;
                         continue;
                     }
