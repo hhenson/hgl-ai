@@ -136,6 +136,10 @@ pub enum Refresh {
 
 enum ImplementBranch<'a> {
     Named(&'a str),
+    Exact {
+        branch: &'a str,
+        head: &'a str,
+    },
     #[cfg(all(test, feature = "integration"))]
     Fixture(Naming<'a>),
     PullRequest {
@@ -264,6 +268,12 @@ impl Trees {
                 return Err(TreeError::Exists(dir));
             }
             let mut file = read_task(&dir)?;
+            if let ImplementBranch::Exact { head, .. } = source {
+                self.check_exact_worker(&dir, &file, head)?;
+                self.checkout_is_clean(&dir.join("src"), head)?;
+                let clone = self.ensure_clone(&task.repo)?;
+                self.take_served_commit(&clone, &dir, &task.repo, head, "head")?;
+            }
             // A git killed in an earlier turn may have left its lock behind.
             clear_stale_index_lock(&dir.join("src"));
             if let Some((clone, branch, tracking, pushed)) = &pr {
@@ -387,12 +397,23 @@ impl Trees {
                 name.to_string(),
                 self.remote_heads(clone)?.iter().any(|b| b == name),
             ),
+            ImplementBranch::Exact { branch, .. } => (branch.to_string(), false),
             #[cfg(all(test, feature = "integration"))]
             ImplementBranch::Fixture(naming) => self.fixture_branch(clone, task, naming)?,
             ImplementBranch::PullRequest { branch, .. } => (branch.to_string(), true),
         };
         let src = dir.join("src");
-        let base_ref = self.resolve_base(clone, base)?;
+        let base_ref = if let ImplementBranch::Exact { head, .. } = source {
+            self.take_served_commit(clone, dir, &task.repo, head, "head")?;
+            if !self.commit_object(clone, head)? {
+                return Err(TreeError::BranchBlocked(
+                    "requested head is not a commit".into(),
+                ));
+            }
+            head.to_owned()
+        } else {
+            self.resolve_base(clone, base)?
+        };
         // TREE-START (hgl-ai#89): the tree starts at the task head fetched now, else at the
         // base. Local state names its ref only: `<branch>`, or `<branch>@<seat>` while a live
         // tree of this host has that (hgl-ai#55), so neither moves the other's HEAD.

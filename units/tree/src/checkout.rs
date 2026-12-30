@@ -22,7 +22,7 @@ fn clone_tree(_source: &Path, _target: &Path) -> std::io::Result<()> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
-use crate::place::{Place, User, build_id, invalid, parse, real_dir, turn_id};
+use crate::place::{Actor, Place, User, build_id, invalid, parse, real_dir, turn_id};
 use crate::submodule::Fill;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -173,7 +173,21 @@ impl Ask {
                     && self.at.is_some() != self.create.is_some()
                     && !matches!(self.create, Some(Create::Review { .. })) =>
             {
-                Self::validate_create(&request["create"])
+                let create = &request["create"];
+                if matches!(self.create, Some(Create::Implement { .. }))
+                    && create.get("head").is_some()
+                    && (self.recover.is_some()
+                        || !matches!(
+                            user,
+                            User::Turn { seat: Actor::Worker { role, .. }, .. }
+                                if matches!(role.as_str(), "impl" | "pin")
+                        ))
+                {
+                    return Err(invalid(
+                        "implement head requires a writer turn without recover",
+                    ));
+                }
+                Self::validate_create(create)
             }
             _ => Err(invalid("invalid make request")),
         }
@@ -437,14 +451,25 @@ impl Trees {
     /// clone's own copy proves nothing.
     fn take_served_base(&self, clone: &Path, dir: &Path, repo: &str, base: &str) -> Result<()> {
         mkdir(&dir.join("tmp"))?;
-        if !self.serves(&dir.join("src"), repo, base)? {
-            return Err(TreeError::BranchBlocked(
-                "requested base is not on the forge".into(),
-            ));
+        self.take_served_commit(clone, dir, repo, base, "base")
+    }
+
+    pub(super) fn take_served_commit(
+        &self,
+        clone: &Path,
+        dir: &Path,
+        repo: &str,
+        commit: &str,
+        kind: &str,
+    ) -> Result<()> {
+        if !self.serves(&dir.join("src"), repo, commit)? {
+            return Err(TreeError::BranchBlocked(format!(
+                "requested {kind} is not on the forge"
+            )));
         }
         let url = self.remote.clone_url_for(repo);
-        self.fetch_commits(clone, &url, &[base.to_owned()])
-            .map_err(|_| TreeError::BranchBlocked("could not fetch the requested base".into()))
+        self.fetch_commits(clone, &url, &[commit.to_owned()])
+            .map_err(|_| TreeError::BranchBlocked(format!("could not fetch the requested {kind}")))
     }
 
     /// With a task record, a merge must also join the commits it names, in
@@ -598,14 +623,28 @@ impl Trees {
                 )));
             }
         }
+        let head = create["head"]
+            .as_str()
+            .filter(|_| matches!(what, Create::Implement { .. }));
+        let source = match head {
+            Some(head) => ImplementBranch::Exact {
+                branch: &branch,
+                head,
+            },
+            None => ImplementBranch::Named(&branch),
+        };
         let made = self.create_for_checked(
             &Seat::default(),
             task,
             what,
             delivery.map(|d| (d.stream_created, d.seq)),
-            ImplementBranch::Named(&branch),
+            source,
         )?;
-        if made.reused
+        if let Some(head) = head {
+            let _guard = self.lock_clone(&task.repo)?;
+            self.check_exact_worker(&made.dir, &made.file, head)?;
+            p.keep_head(head)?;
+        } else if made.reused
             && matches!(what, Create::Implement { .. })
             && let Refresh::Blocked {
                 why,
@@ -628,6 +667,28 @@ impl Trees {
             });
         }
         Ok(made)
+    }
+
+    pub(super) fn check_exact_worker(&self, dir: &Path, file: &TaskFile, head: &str) -> Result<()> {
+        self.verify_checkout(dir, &file.repo)?;
+        let src = dir.join("src");
+        let branch = file
+            .local()
+            .ok_or_else(|| invalid("missing writable branch"))?;
+        check_branch(branch)?;
+        if self.head_ref(&src)?.as_deref() != Some(format!("refs/heads/{branch}").as_str()) {
+            return Err(TreeError::BranchBlocked(
+                "HEAD is not on the tree's own branch".into(),
+            ));
+        }
+        let current = self.head_and_state(&src)?;
+        if current != head {
+            return Err(TreeError::Refused(
+                "not-at-head",
+                format!("the working tree stands at {current}"),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn verify_checkout(&self, dir: &Path, repo: &str) -> Result<()> {
