@@ -269,10 +269,17 @@ impl Trees {
             }
             let mut file = read_task(&dir)?;
             if let ImplementBranch::Exact { head, .. } = source {
-                self.check_exact_worker(&dir, &file, head)?;
-                self.checkout_is_clean(&dir.join("src"), head)?;
                 let clone = self.ensure_clone(&task.repo)?;
-                self.take_served_commit(&clone, &dir, &task.repo, head, "head")?;
+                self.take_exact_head(&clone, &dir, &task.repo, head)?;
+                let (current, old) = self.exact_move_source(&clone, &dir, &file)?;
+                let local = file
+                    .local()
+                    .ok_or_else(|| place::invalid("missing writable branch"))?;
+                let local_ref = format!("refs/heads/{local}");
+                let src = dir.join("src");
+                if current != head || self.head_ref(&src)?.as_deref() != Some(local_ref.as_str()) {
+                    self.restore_tip(&src, &local_ref, old.as_deref(), &current, head)?;
+                }
             }
             // A git killed in an earlier turn may have left its lock behind.
             clear_stale_index_lock(&dir.join("src"));
@@ -293,8 +300,12 @@ impl Trees {
             None => self.ensure_clone(&task.repo)?,
         };
         if let Some(file) = &converting {
-            let (_, tips) = self.pushed_heads(&clone, &task.repo, "")?;
-            self.safe_to_move(&dir, file, &tips)?;
+            if matches!(source, ImplementBranch::Exact { .. }) {
+                self.exact_move_source(&clone, &dir, file)?;
+            } else {
+                let (_, tips) = self.pushed_heads(&clone, &task.repo, "")?;
+                self.safe_to_move(&dir, file, &tips)?;
+            }
         } else {
             if dir.join(REMOVING_FILE).is_file() {
                 // A removal that stopped part way (hgl-ai#89): the directory is no tree, and its
@@ -404,12 +415,7 @@ impl Trees {
         };
         let src = dir.join("src");
         let base_ref = if let ImplementBranch::Exact { head, .. } = source {
-            self.take_served_commit(clone, dir, &task.repo, head, "head")?;
-            if !self.commit_object(clone, head)? {
-                return Err(TreeError::BranchBlocked(
-                    "requested head is not a commit".into(),
-                ));
-            }
+            self.take_exact_head(clone, dir, &task.repo, head)?;
             head.to_owned()
         } else {
             self.resolve_base(clone, base)?
@@ -505,7 +511,10 @@ impl Trees {
                 .run(&src, ["branch", &format!("--set-upstream-to={tracking}")])?;
         }
         let local_branch = (own != branch).then_some(own);
-        let start = self.rev(&src, "HEAD")?;
+        let start = match source {
+            ImplementBranch::Exact { head, .. } => head.to_owned(),
+            _ => self.rev(&src, "HEAD")?,
+        };
         let main = self.rev(clone, &base_ref).ok();
         Ok(TaskFile {
             seat: seat.clone(),

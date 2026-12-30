@@ -61,16 +61,33 @@ fn exact_worker_ignores_a_newer_branch_tip_on_creation_and_reuse() {
 
     let ask = exact("topic", &f.head);
     let tree = at(&f, &f.ok(&["make"], ask.clone()), "topic", &f.head);
-    f.err(&["make"], exact("topic", &newer), "not-at-head");
+    let moved = f.ok(&["make"], exact("topic", &newer));
+    assert_eq!(moved["reused"], true);
+    assert_eq!(moved["file"]["start"], f.head);
+    at(&f, &moved, "topic", &newer);
     f.free(SECOND_KEY, turn("impl"));
+
+    let src = tree.join("src");
+    f.git.run(&src, ["checkout", "--detach", &f.base]).unwrap();
     let reused = f.ok(&["make"], ask.clone());
     assert_eq!(reused["reused"], true);
+    assert_eq!(reused["file"]["start"], f.head);
     at(&f, &reused, "topic", &f.head);
     f.free(SECOND_KEY, turn("impl"));
 
-    let local = commit(&f.git, &tree.join("src"), "mine", "mine", "mine");
-    f.err(&["make"], ask, "not-at-head");
+    let local = commit(&f.git, &src, "mine", "mine", "mine");
+    f.err(&["make"], ask.clone(), "not-clean");
     assert_eq!(f.head(&tree), local);
+    f.git.run(&src, ["checkout", "--detach", &newer]).unwrap();
+    f.err(&["make"], ask, "not-clean");
+    assert_eq!(f.head(&tree), newer);
+    assert_eq!(
+        f.git
+            .run(&src, ["rev-parse", "refs/heads/topic"])
+            .unwrap()
+            .trim(),
+        local
+    );
 }
 
 #[test]
@@ -131,4 +148,61 @@ fn exact_worker_cannot_take_an_owed_claim() {
     next["recover"] = json!({"turn":turn("impl")["turn"]});
     f.err(&["make"], next, "bad-request");
     assert_eq!(f.head(&tree), f.head);
+}
+
+#[test]
+fn exact_worker_keeps_hook_edits_without_claiming_the_checkout() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (convert, stage) in [(false, false), (false, true), (true, false)] {
+        let f = Fixture::new();
+        second_host(&f);
+        if convert {
+            f.ok(
+                &["make"],
+                json!({"task": task(), "user": turn("review"), "at": f.base}),
+            );
+            f.free(SECOND_KEY, turn("review"));
+        }
+
+        let hooks = f.root.join("hooks");
+        fs::create_dir(&hooks).unwrap();
+        fs::write(
+            f.root.join("gitconfig"),
+            format!("[core]\nhooksPath = \"{}\"\n", hooks.display()),
+        )
+        .unwrap();
+        let hook = hooks.join("post-checkout");
+        let edit = "printf '%s\n' edited > topic";
+        let stage = if stage { "git add -- topic" } else { "" };
+        fs::write(&hook, format!("#!/bin/sh\n{edit}\n{stage}\n")).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ask = exact("topic", &f.head);
+        f.err(&["make"], ask.clone(), "not-clean");
+        let tree = f.root.join("second/.tasks/demo-12/demo-12");
+        let src = tree.join("src");
+        assert_eq!(f.head(&tree), f.head);
+        assert_eq!(fs::read_to_string(src.join("topic")).unwrap(), "edited\n");
+        assert!(!tree.join("user.json").exists());
+
+        fs::remove_file(hook).unwrap();
+        f.git
+            .run(
+                &src,
+                [
+                    "restore",
+                    "--source=HEAD",
+                    "--staged",
+                    "--worktree",
+                    "--",
+                    "topic",
+                ],
+            )
+            .unwrap();
+        let made = f.ok(&["make"], ask);
+        assert_eq!(made["reused"], true);
+        assert_eq!(made["file"]["start"], f.head);
+        at(&f, &made, "topic", &f.head);
+    }
 }

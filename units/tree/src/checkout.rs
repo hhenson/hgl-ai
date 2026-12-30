@@ -57,6 +57,12 @@ struct Ask {
 }
 
 impl Ask {
+    fn implement_head<'a>(&self, create: &'a Value) -> Option<&'a str> {
+        create["head"]
+            .as_str()
+            .filter(|_| matches!(self.create, Some(Create::Implement { .. })))
+    }
+
     /// The one other user whose claim `user` replaces.
     fn owed(&self, user: &User) -> Option<User> {
         match (&self.recover, user) {
@@ -324,7 +330,17 @@ impl Trees {
                     made => {
                         let made = made?;
                         // Only a turn can repair what it finds.
-                        self.fill_place(p, if non_turn { Fill::Copy } else { Fill::Worker })?;
+                        if let Some(head) = ask.implement_head(&request["create"]) {
+                            let _guard = self.lock_clone(&p.repo)?;
+                            self.check_exact_worker(dir, &made.file, head)?;
+                            self.check_checkout_index(dir, head)?;
+                            self.fill_locked(p, Fill::Worker)?;
+                            self.check_exact_worker(dir, &made.file, head)?;
+                            self.checkout_is_clean(&dir.join("src"), head)?;
+                            p.keep_head(head)?;
+                        } else {
+                            self.fill_place(p, if non_turn { Fill::Copy } else { Fill::Worker })?;
+                        }
                         result["reused"] = made.reused.into();
                         if non_turn {
                             self.check_worker_input(p, &made.file)?;
@@ -470,6 +486,22 @@ impl Trees {
         let url = self.remote.clone_url_for(repo);
         self.fetch_commits(clone, &url, &[commit.to_owned()])
             .map_err(|_| TreeError::BranchBlocked(format!("could not fetch the requested {kind}")))
+    }
+
+    pub(super) fn take_exact_head(
+        &self,
+        clone: &Path,
+        dir: &Path,
+        repo: &str,
+        head: &str,
+    ) -> Result<()> {
+        self.take_served_commit(clone, dir, repo, head, "head")?;
+        if !self.commit_object(clone, head)? {
+            return Err(TreeError::BranchBlocked(
+                "requested head is not a commit".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// With a task record, a merge must also join the commits it names, in
@@ -623,9 +655,7 @@ impl Trees {
                 )));
             }
         }
-        let head = create["head"]
-            .as_str()
-            .filter(|_| matches!(what, Create::Implement { .. }));
+        let head = ask.implement_head(create);
         let source = match head {
             Some(head) => ImplementBranch::Exact {
                 branch: &branch,
@@ -640,11 +670,8 @@ impl Trees {
             delivery.map(|d| (d.stream_created, d.seq)),
             source,
         )?;
-        if let Some(head) = head {
-            let _guard = self.lock_clone(&task.repo)?;
-            self.check_exact_worker(&made.dir, &made.file, head)?;
-            p.keep_head(head)?;
-        } else if made.reused
+        if head.is_none()
+            && made.reused
             && matches!(what, Create::Implement { .. })
             && let Refresh::Blocked {
                 why,
@@ -669,7 +696,7 @@ impl Trees {
         Ok(made)
     }
 
-    pub(super) fn check_exact_worker(&self, dir: &Path, file: &TaskFile, head: &str) -> Result<()> {
+    fn check_exact_worker(&self, dir: &Path, file: &TaskFile, head: &str) -> Result<()> {
         self.verify_checkout(dir, &file.repo)?;
         let src = dir.join("src");
         let branch = file
@@ -683,10 +710,9 @@ impl Trees {
         }
         let current = self.head_and_state(&src)?;
         if current != head {
-            return Err(TreeError::Refused(
-                "not-at-head",
-                format!("the working tree stands at {current}"),
-            ));
+            return Err(TreeError::BranchBlocked(format!(
+                "the working tree stands at {current}"
+            )));
         }
         Ok(())
     }
@@ -737,6 +763,46 @@ impl Trees {
             return Err(unpushed());
         }
         Ok(head)
+    }
+
+    /// Validate both refs independently before moving a checkout to a verified resume head.
+    pub(super) fn exact_move_source(
+        &self,
+        clone: &Path,
+        dir: &Path,
+        file: &TaskFile,
+    ) -> Result<(String, Option<String>)> {
+        let head = self.clean_head(dir, &file.repo)?;
+        let (_, tips) = self.pushed_heads(clone, &file.repo, "")?;
+        let src = dir.join("src");
+        let kept = |id: &str| place::kept_head(dir, id);
+        if !kept(&head)
+            && !self.start_pushed(&src, file, &head, &tips)?
+            && !self.serves(&src, &file.repo, &head)?
+        {
+            return Err(unpushed());
+        }
+        let mut old = None;
+        if let Some(local) = file.local() {
+            check_branch(local)?;
+            if self
+                .live_tree_of(clone, &file.repo, local, Some(dir))?
+                .is_some()
+            {
+                return Err(TreeError::BranchBlocked(
+                    "another tree holds the local branch".into(),
+                ));
+            }
+            old = self.direct_branch_tip(&src, &format!("refs/heads/{local}"))?;
+            if let Some(tip) = old.as_deref()
+                && !kept(tip)
+                && !self.is_pushed(&src, tip, &tips)?
+                && !self.serves(&src, &file.repo, tip)?
+            {
+                return Err(unpushed());
+            }
+        }
+        Ok((head, old))
     }
 
     /// [`Trees::published`], where a head that this place proved before still counts: its
@@ -919,23 +985,13 @@ impl Trees {
         let file = result?;
         // A hook can move HEAD or change the index. Leave such work for
         // inspection before following any submodule pins.
-        if staged
-            && (file.start != *head
-                || !self.git.check(
-                    &dir.join("src"),
-                    [
-                        "--no-replace-objects",
-                        "diff-index",
-                        "--cached",
-                        "--quiet",
-                        head,
-                        "--",
-                    ],
-                )?)
-        {
-            return Err(TreeError::BranchBlocked(
-                "checkout moved from the staged head".into(),
-            ));
+        if staged {
+            if file.start != *head {
+                return Err(TreeError::BranchBlocked(
+                    "checkout moved from the staged head".into(),
+                ));
+            }
+            self.check_checkout_index(dir, head)?;
         }
         let gate_copy = p.suffix == Some("gate");
         self.fill_locked(p, if gate_copy { Fill::Gate } else { Fill::Copy })?;
@@ -945,6 +1001,25 @@ impl Trees {
             self.checkout_is_clean(&dir.join("src"), head)?;
         }
         Ok(file)
+    }
+
+    fn check_checkout_index(&self, dir: &Path, head: &str) -> Result<()> {
+        if !self.git.check(
+            &dir.join("src"),
+            [
+                "--no-replace-objects",
+                "diff-index",
+                "--cached",
+                "--quiet",
+                head,
+                "--",
+            ],
+        )? {
+            return Err(TreeError::BranchBlocked(
+                "checkout index differs from the requested head".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn main_tree(&self, p: &Place, at: Option<&str>, reused: bool) -> Result<()> {
