@@ -128,7 +128,7 @@ pub(crate) fn way_out(r: &Value) -> Option<String> {
             format!("{over} end {id} --reason TEXT")
         }
         "running" => format!("{over} end {id} --reason TEXT"),
-        _ if r["kind"] == "rehearsal" => return None,
+        _ if r["kind"] == "rehearsal" || r["kept_gate"].is_string() => return None,
         "not-run" if r["ready_rebuild"] == true => return None,
         "not-run" => format!("hgl-ai test again {id}"),
         _ if r["replaced"].is_object() => format!("hgl-ai test again {id}"),
@@ -138,6 +138,9 @@ pub(crate) fn way_out(r: &Value) -> Option<String> {
 }
 /// The same, as the end of a refusal.
 fn past(r: &Value) -> String {
+    if r["kept_gate"].is_string() {
+        return format!(": {}", kept::ONCE);
+    }
     let way = match judged(r) && r["kind"] == "release" && r["replaced"].is_null() {
         true => r["id"]
             .as_str()
@@ -302,8 +305,8 @@ impl Tester {
                 format!("req.tester.programs.v{}", m.env.v)
             }
             "evt.builder.built" => {
-                // Failing v2 never falls back to v1, which ignores `notify_parts`.
-                ensure!(matches!(m.env.v, 1 | 2), "unsupported version");
+                // Validate the declared version without falling back to an older reader.
+                ensure!(matches!(m.env.v, 1..=3), "unsupported version");
                 format!("evt.builder.built.v{}", m.env.v)
             }
             kind => format!("{kind}.v1"),
@@ -518,6 +521,7 @@ mod hosts;
 #[cfg(test)]
 mod hosts_tests;
 mod in_force;
+mod kept;
 mod line;
 mod nightly;
 mod programs;
@@ -930,13 +934,16 @@ impl Worker {
             .dispatch(id);
         }
 
-        if h.host().is_some() {
-            let worker = self.clone();
-            let bus = h.clone();
-            *self.rescue.lock().unwrap() = Some(tokio::spawn(async move {
-                worker.watch_claims(&bus).await;
-            }));
-        }
+        let watcher = self.clone();
+        let bus = h.clone();
+        *self.rescue.lock().unwrap() = Some(tokio::spawn(async move {
+            let peers = async {
+                if bus.host().is_some() {
+                    watcher.watch_claims(&bus).await;
+                }
+            };
+            tokio::join!(peers, watcher.watch_kept(&bus));
+        }));
         // A blocked queue write must not delay unrelated runs or startup.
         for (id, worker) in returns {
             drop(worker.follow_return(h.clone(), id, ReturnCheck::Restore));
@@ -960,12 +967,22 @@ impl Worker {
             return Ok(());
         }
         if pending(&r) {
+            let kept = kept::handed(h, &r).await?;
             let lane = self.lane.clone();
-            let result = tokio::task::spawn_blocking(move || lane.saved_result(&r))
-                .await??
-                .context("tester restarted");
+            let saved = tokio::task::spawn_blocking(move || lane.saved_result(&r)).await?;
+            let result = match saved {
+                Err(e) if kept => Err(e),
+                other => other?.context("tester restarted"),
+            };
             self.finish(h, id, &result).await
         } else {
+            if judged(&r)
+                && r["published"] != true
+                && r["sent_verdict"] != true
+                && kept::handed(h, &r).await?
+            {
+                self.recover_kept(h, &r).await?;
+            }
             self.complete(h, id).await
         }
     }
@@ -1376,6 +1393,15 @@ impl Worker {
             || !self.current(&d.value)
         {
             return Ok(());
+        }
+        // A peer's claim transfer fences its writes. Never execute a kept
+        // handoff again if any previous owner could have started it.
+        if d.value["claims"]
+            .as_array()
+            .is_some_and(|claims| claims.iter().any(|c| c["state"] == "running"))
+            && kept::handed(h.as_ref(), &d.value).await?
+        {
+            bail!("tester restarted");
         }
         // Retire the previous attempt before this one can become running.
         self.retire_return(id)?;
@@ -1811,9 +1837,12 @@ impl Worker {
         let replaced = match result {
             Ok(s) if matches!(s.status, BuildStatus::Pass | BuildStatus::Fail) => {
                 let from = json!(s.reused.as_ref().map(|reused| &reused.from));
-                let other = match self.placement(h, &r).await? {
-                    Some(_) => self.claim_ready(h, &r).await?,
-                    None => None,
+                let other = if r["kept_gate"].is_string() {
+                    self.kept_error(h, &r, s).await?
+                } else if self.placement(h, &r).await?.is_some() {
+                    self.claim_ready(h, &r).await?
+                } else {
+                    None
                 };
                 match other {
                     None => in_force::why(h, &r, &from).await?,
@@ -2190,6 +2219,9 @@ impl Worker {
         }
         let (d, done, gone) = retry_unreachable(h.as_ref(), id, || async {
             let d = self.named(h.as_ref(), id, way).await?;
+            if way == "fresh" {
+                kept::allow_repeat(h.as_ref(), &d.value).await?;
+            }
             // Its own tester can be back since, and the kit may have no record of it.
             if gone::committed(h.as_ref(), &d.value, &m.env.id, way).await? {
                 return Ok((d, true, false));
@@ -2268,7 +2300,11 @@ impl Worker {
     async fn handle(&self, h: &dyn Hub, m: &Message) -> Result<()> {
         let b = &m.body;
         match m.env.kind.as_str() {
-            "evt.builder.built" if b["status"] == "pass" && b["test"].is_object() => {
+            "evt.builder.built"
+                if b["compile_only"].is_null()
+                    && b["status"] == "pass"
+                    && b["test"].is_object() =>
+            {
                 // Even a peer on another platform must be able to record a
                 // placed Ready if the chosen tester never saw the event.
                 let claims = self.claims(h, b);
