@@ -333,6 +333,52 @@ async fn an_attempt_from_before_a_renewal_waits_for_the_operator() -> Result<()>
     Ok(())
 }
 
+/// The operator's word stands in for the accepted mark of a single, also where
+/// the new primary has that mark.
+#[tokio::test]
+async fn a_scoped_single_is_set_aside_with_and_without_its_mark() -> Result<()> {
+    use super::repository::{ONLY, change, set_up};
+    for inherited in [true, false] {
+        let rig = change("", None, &["src/b"]).await?;
+        let (fleet, hub) = set_up(rig, ONLY, Work::Pass).await?;
+        fleet.scoped()?;
+        left_open(&fleet, &hub, true).await?;
+        let open = attempt_of(&hub);
+        assert_eq!(open["state"], "Dispatched");
+        assert_eq!(open["scoped"]["v"], 6);
+        let main = fleet.on(MAIN).await?;
+        let renewed = renew(&fleet)?;
+        if !inherited {
+            let gone = ["update-ref", "-d", MARK];
+            fleet.rig.primary.run_checked(&gone, None, None).await?;
+        }
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        let command = format!("--attempt {}", open["nonce"].as_str().unwrap());
+        let act = async {
+            hub.until(|hub| first_line(hub).contains(&command)).await;
+            let words = [("outcome", "landed")];
+            let reply = aside(&fleet, "aside", &open, &words).await?;
+            assert_eq!(reply.state, Said::Done, "{reply:?}");
+            hub.until(finished).await;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            biased;
+            done = act => done?,
+            ended = lander.work() => panic!("{ended:?}"),
+        }
+        let last = attempt_of(&hub);
+        assert_eq!(last["primary"], renewed);
+        assert!(last.get("scoped").is_none());
+        assert_eq!(fleet.on(MAIN).await?, main);
+        let landed = stated(&hub, LANDED);
+        assert_eq!(landed.len(), 1);
+        assert_eq!(landed[0].env.about.as_ref().unwrap().issue, Some(12));
+        running.stop().await?;
+    }
+    Ok(())
+}
+
 /// The backup has not the mark of the last attempt, and nobody ran `renew`.
 #[tokio::test]
 async fn an_attempt_that_is_over_and_blocks_is_set_aside() -> Result<()> {

@@ -423,6 +423,27 @@ async fn a_tester_ends_a_run_of_one_that_is_gone_but_of_none_that_lives() {
     );
 }
 
+/// hgl-ai#5230: a sign that states five beats holds for five, not for three.
+#[tokio::test(start_paused = true)]
+async fn a_tester_that_states_more_beats_is_gone_only_after_them() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[("test-b", linux())]);
+    two.row(OLD, "test-z", &linux(), |r| r["status"] = "queued".into())
+        .await;
+    let sign = json!({"unit":"tester","host":"test-z","version":"1","id":"1","every_s":60,
+        "silent_after":5,"started_at":"20261218T000000Z","at":"20261218T000000Z"});
+    h.doc_create("doc.tester.alive.test-z", sign).await.unwrap();
+    let (m, way) = overriding(&two, "end", OLD);
+    two.p.clock.advance(chrono::Duration::seconds(300));
+    let WayOutcome::Refused(why) = tester.way(&ctx(&h), &m, &way).await else {
+        panic!("the run of a tester that lives was ended")
+    };
+    assert!(why.contains("signs of life"), "{why}");
+    two.p.clock.advance(chrono::Duration::seconds(1));
+    let done = tester.way(&ctx(&h), &m, &way).await;
+    assert!(matches!(done, WayOutcome::Done(_)), "{done:?}");
+}
+
 /// With one identity for the unit there is no list of testers, as after a move of it.
 #[tokio::test(start_paused = true)]
 async fn a_run_from_before_the_one_tester_moved_is_ended() {
@@ -1161,6 +1182,10 @@ async fn a_free_slot_beats_lower_load_and_lowest_load_beats_locality() {
         .await
         .unwrap();
     assert_eq!(choose().await.unwrap().as_deref(), Some("test-a"));
+    // The same age holds where the sign states more beats.
+    let more = json!({"at":expired,"every_s":60,"silent_after":4});
+    let old = peer.doc_update(name, more, old).await.unwrap();
+    assert_eq!(choose().await.unwrap().as_deref(), Some("test-b"));
     peer.doc_update(name, json!({"at":at,"every_s":60}), old)
         .await
         .unwrap();
@@ -1396,6 +1421,29 @@ async fn a_new_beat_resets_grace_and_only_a_configured_compatible_peer_can_take_
     other.jobs.rescue_one(c.as_ref(), &name).await.unwrap();
     unknown.jobs.rescue_one(d.as_ref(), &name).await.unwrap();
     assert_eq!(get(a.as_ref(), OLD).await.unwrap().revision, rev);
+    tester.jobs.rescue_one(a.as_ref(), &name).await.unwrap();
+    assert_eq!(get(a.as_ref(), OLD).await.unwrap().value["host"], "test-a");
+}
+
+/// hgl-ai#5230: grace starts after the beats that the sign states.
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_states_more_beats_is_taken_over_only_after_them_and_grace() {
+    let mut two = Two::new();
+    let (a, tester) = two.tester("test-a", linux(), &[("test-b", linux())]);
+    let name = key(OLD);
+    let mut r = interrupted(&two, &a);
+    r["status"] = "queued".into();
+    let rev = a.doc_create(&name, r).await.unwrap();
+    peer_sign(a.as_ref()).await;
+    let sign = "doc.tester.alive.test-b";
+    let mut beat = a.doc_get(sign).await.unwrap().unwrap();
+    beat.value["silent_after"] = 5.into();
+    a.doc_update(sign, beat.value, beat.revision).await.unwrap();
+    let advance = |s| two.p.clock.advance(chrono::Duration::seconds(s));
+    advance(599);
+    tester.jobs.rescue_one(a.as_ref(), &name).await.unwrap();
+    assert_eq!(get(a.as_ref(), OLD).await.unwrap().revision, rev);
+    advance(1);
     tester.jobs.rescue_one(a.as_ref(), &name).await.unwrap();
     assert_eq!(get(a.as_ref(), OLD).await.unwrap().value["host"], "test-a");
 }

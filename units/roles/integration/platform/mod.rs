@@ -211,6 +211,21 @@ fn a_refused_push_sends_no_build() {
     assert_eq!(r["outcome"], "failed", "{r}");
     assert_eq!(r["round_end"]["pushed"], false);
     assert!(find(&r, "req.builder.run").is_none());
+    assert!(r["failure"].get("ready_refused").is_none(), "{r}");
+}
+
+/// hgl-ai#6699: the choice was good when the command took it, and is not at the pushed head.
+#[test]
+fn a_choice_that_the_pushed_head_does_not_allow_is_stated_as_a_refused_ready() {
+    let f = agent(&format!(
+        "{}\nhgl-ai note send --kind ready --headline Sooner. --unit {UNIT} --platform linux --body done --json >ack\n{}",
+        unit(r#""linux-x86_64""#),
+        unit(r#""windows-x86_64""#)
+    ));
+    let r = f.turn(&assign());
+    assert_eq!(read(f.root.join("ack"))["deferred"], true);
+    f.pushed(&r);
+    refused_ready(&f, &r, "it has no linux platform, only: windows-x86_64");
 }
 
 impl Fixture {

@@ -82,6 +82,9 @@ pub struct Job {
     /// The layers that its session starts from.
     #[serde(skip)]
     pub base: std::cell::OnceCell<crate::base::Base>,
+    /// The rules' `roles`, as the turn read them for its base. Null where it could not.
+    #[serde(skip)]
+    pub figures: std::cell::OnceCell<Value>,
     /// The versions of the base layers that the session has. A new session reads them at
     /// these, and without one at `main`'s.
     #[serde(default)]

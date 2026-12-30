@@ -141,9 +141,9 @@ impl TrainGate {
 
     pub(super) fn matches_targets(&self, train: &attempt::Train) -> bool {
         let Some(gate) = &train.land.gate else {
-            return matches!(train.v, 2 | 5) && train.needs_gate() && !self.unit_train();
+            return matches!(train.v, 2 | 5 | 7) && train.needs_gate() && !self.unit_train();
         };
-        matches!(train.v, 4 | 5)
+        matches!(train.v, 4 | 5 | 7)
             && self.unit_train()
             && self.targets().is_ok_and(|targets| {
                 targets
@@ -171,6 +171,20 @@ pub(super) fn mark_rows(proofs: &[Proved]) -> Vec<attempt::GatePass> {
 }
 
 impl TrainWork {
+    /// The scoped mark that the receiver can prove this work for. A stack has
+    /// individual gates. Of a repository gate it takes two members or more, and
+    /// for work that was compiled ahead it needs the events, which only v5 cites.
+    pub(super) fn scope(&self) -> Option<attempt::Mode> {
+        if self.stack {
+            None
+        } else if self.gate.unit_train() {
+            Some(attempt::Mode::Units)
+        } else {
+            (self.gate.members.len() > 1 && !self.passes.iter().any(|p| p.kept))
+                .then_some(attempt::Mode::Repository)
+        }
+    }
+
     /// The whole gate for the record: a member's own decision holds only its share.
     pub(super) fn proofs(&self) -> Result<Vec<Proved>> {
         let targets = self.gate.targets()?;
@@ -234,13 +248,13 @@ impl SavedTrain {
             &stack
         } else if let Some(gate) = &train.land.gate {
             ensure!(
-                matches!(train.v, 4 | 5) && self.remaining,
+                matches!(train.v, 4 | 5 | 7) && self.remaining,
                 "invalid unit train version or suffix"
             );
             gate
         } else {
             ensure!(
-                matches!(train.v, 2 | 5)
+                matches!(train.v, 2 | 5 | 7)
                     && self.prefix.iter().all(|m| m.unit.is_none())
                     && record.unit.unit == plan::REPOSITORY
                     && record.proofs.len() == record.unit.platforms.len(),

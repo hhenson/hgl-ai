@@ -1489,8 +1489,9 @@ pub(crate) async fn client(
     }
 }
 /// The Windows builder that the request `cmd` with this `body` is for. It takes only what
-/// names it (hgl-ai#6400), and no other builder knows it, to pass a request on (hgl-ai#6397).
-/// A worker's relay takes no host, so what a turn asks stays shared. A record that cannot be read leaves the way to the builders.
+/// names it (hgl-ai#6400) or, of the reads, what another builder passes on (hgl-ai#6397).
+/// A worker's relay takes no host, so what a turn asks stays shared. A record that cannot be
+/// read leaves the way to the builders.
 async fn windows_host(h: &dyn Hub, cmd: &str, body: &Value) -> Option<String> {
     let named = |v: &Value| {
         let host = v["host"].as_str().filter(|_| v["platform"] == "windows");
@@ -1580,6 +1581,34 @@ mod tests {
         tokio::task::spawn_blocking(move || Build.run(&ctx))
             .await
             .unwrap()
+    }
+
+    /// The exit code, stdout and stderr of `cmd` for the command line `args`, in the
+    /// context that `setup` makes of the parsed one.
+    fn captured(
+        cmd: &dyn Command,
+        args: &[String],
+        setup: impl FnOnce(&mut Ctx),
+    ) -> (i32, String, String) {
+        use hgl_ai_kit::command;
+
+        let mut ctx = command::parse(args, &mut std::io::empty()).unwrap();
+        setup(&mut ctx);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = command::run_parsed(
+            cmd,
+            args,
+            Ok(ctx),
+            &mut std::io::empty(),
+            &mut out,
+            &mut err,
+        );
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
     }
 
     const BUILT: &str = "20261218-160000-7a6b5c";
@@ -3095,23 +3124,8 @@ mod tests {
         }
 
         let run = |done: &Done, args: &[&str]| {
-            let raw: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
-            let ctx = command::parse(&raw, &mut std::io::empty()).unwrap();
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            let code = command::run_parsed(
-                &Fixed(done.clone()),
-                &raw,
-                Ok(ctx),
-                &mut std::io::empty(),
-                &mut out,
-                &mut err,
-            );
-            (
-                code,
-                String::from_utf8(out).unwrap(),
-                String::from_utf8(err).unwrap(),
-            )
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            captured(&Fixed(done.clone()), &args, |_| ())
         };
 
         let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();

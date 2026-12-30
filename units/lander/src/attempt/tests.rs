@@ -57,6 +57,8 @@ fn a_refusal_belongs_to_its_attempt() {
 fn the_message_keeps_the_nanoseconds_and_a_fence_states_no_landing() -> Result<()> {
     let created = "2026-12-20T04:15:30.123456789Z";
     let land = Land {
+        repo: None,
+        issue: None,
         pr: 12,
         base: "a".repeat(40),
         head: "b".repeat(40),
@@ -150,6 +152,7 @@ fn earlier_marks_ignore_flow_extensions_and_keep_the_original_gate() -> Result<(
         let mut extended = old.clone();
         extended["land"]["rules_rev"] = "unrelated".into();
         extended["land"]["repo"] = "other".into();
+        extended["land"]["mode"] = 7.into();
         extended["land"]["hold_labels"] = serde_json::json!([]);
         extended["land"]["members"][0]["issue"] = 123.into();
         extended["land"]["members"][0]["judged"] = serde_json::json!({"needs":[]});
@@ -157,7 +160,166 @@ fn earlier_marks_ignore_flow_extensions_and_keep_the_original_gate() -> Result<(
         assert!(train.needs_gate());
         assert_eq!(serde_json::to_value(train)?, old);
     }
+    let mut single = example!("lander/landing-attempt.v1.examples/ok/rules");
+    single["land"]["repo"] = 5.into();
+    single["land"]["issue"] = "unrelated".into();
+    let land = Attempt::of_message(&format!("lander mark\n\n{single}\n"))?
+        .land
+        .unwrap();
+    assert_eq!((land.repo, land.issue), (None, None));
     Ok(())
+}
+
+#[test]
+fn scoped_marks_are_read_whole_with_the_task_of_each_member() -> Result<()> {
+    let read = |v: &Value| Mark::read(&format!("lander mark\n\n{v}\n"));
+    let good = example!("lander/landing-attempt.v6.examples/ok/rules");
+    let Mark::Single(single) = read(&good)? else {
+        panic!("expected a single landing");
+    };
+    assert_eq!(serde_json::to_value(&single)?, good);
+    assert_eq!(Attempt::of_message(&single.message()?)?, single);
+    let land = single.land.clone().unwrap();
+    assert!(land.is_of("Demo") && !land.is_of("other"));
+    let again = Attempt::scoped(&single.receiver, &single.nonce, land, "demo", 7);
+    assert_eq!(again, single);
+
+    for (good, tasks) in [
+        (
+            example!("lander/landing-attempt.v7.examples/ok/units"),
+            &[7, 13][..],
+        ),
+        (
+            example!("lander/landing-attempt.v7.examples/ok/train"),
+            &[7, 13],
+        ),
+        (
+            example!("lander/landing-attempt.v7.examples/ok/one-member"),
+            &[7],
+        ),
+    ] {
+        let Mark::Train(train) = read(&good)? else {
+            panic!("expected a train");
+        };
+        assert_eq!(serde_json::to_value(&train)?, good);
+        assert_eq!(Train::read(serde_json::to_value(&train)?)?, train);
+        assert!(train.message().is_ok() && train.needs_gate());
+        let named: Vec<_> = train
+            .land
+            .members
+            .iter()
+            .map(|m| m.issue.unwrap())
+            .collect();
+        assert_eq!(named, tasks);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_scoped_mark_without_its_scope_or_a_bound_is_refused() {
+    let refused = |v: &Value| Mark::read(&format!("lander mark\n\n{v}\n")).is_err();
+    let single = example!("lander/landing-attempt.v6.examples/ok/rules");
+    let units = example!("lander/landing-attempt.v7.examples/ok/units");
+    for bad in [
+        example!("lander/landing-attempt.v6.examples/reader-bad/no-turn-bound"),
+        example!("lander/landing-attempt.v7.examples/reader-bad/mixed-evt-creation"),
+        example!("lander/landing-attempt.v7.examples/reader-bad/repeated-pr"),
+        // The receiver refuses this mode, so no landing has it.
+        example!("lander/landing-attempt.v7.examples/ok/waive-gate"),
+    ] {
+        assert!(refused(&bad), "{bad}");
+    }
+    for good in [&single, &units] {
+        assert!(!refused(good));
+        let count = good["land"]["evidence"]["hub"].as_array().unwrap().len();
+        for i in 0..count {
+            let mut bad = good.clone();
+            let rows = bad["land"]["evidence"]["hub"].as_array_mut().unwrap();
+            let gone = rows.remove(i);
+            let subject = gone["subject"].as_str().unwrap();
+            // One work record of several can go: the saved proofs name them all.
+            let work = subject.contains("doc_builder") || subject.contains("doc_tester");
+            if !work {
+                assert!(refused(&bad), "{subject}");
+            }
+        }
+    }
+    // The evidence counts only on its own stream, and work only by its exact key.
+    for good in [&single, &units] {
+        for (subject, field, value) in [
+            ("evt.bridge.turn", "stream", "OTHER"),
+            ("evt.bridge.turn", "stream", "KV_doc_rules"),
+            ("$KV.doc_rules.rules", "stream", "EVT"),
+            ("$KV.doc_rules.rules", "stream", "KV_doc_lander"),
+            ("$KV.doc_owner.thread.", "stream", "KV_doc_forge"),
+            ("$KV.doc_forge.risk.", "stream", "KV_doc_owner"),
+            ("$KV.doc_builder.build.", "stream", "KV_doc_tester"),
+            ("$KV.doc_tester.run.", "stream", "KV_doc_builder"),
+            (
+                "$KV.doc_builder.build.",
+                "subject",
+                "$KV.doc_builder.build.>",
+            ),
+            (
+                "$KV.doc_builder.build.",
+                "subject",
+                "$KV.doc_builder.build.*",
+            ),
+            (
+                "$KV.doc_builder.build.",
+                "subject",
+                "$KV.doc_builder.build.other",
+            ),
+            ("$KV.doc_tester.run.", "subject", "$KV.doc_tester.run.>"),
+        ] {
+            let mut bad = good.clone();
+            let rows = bad["land"]["evidence"]["hub"].as_array_mut().unwrap();
+            let row = rows
+                .iter_mut()
+                .find(|b| b["subject"].as_str().unwrap().starts_with(subject))
+                .unwrap();
+            row[field] = value.into();
+            assert!(refused(&bad), "{subject} {value}");
+        }
+    }
+    // The architect's bar adds the objection without the designer's read.
+    for good in [&single, &units] {
+        let mut barred = good.clone();
+        let rows = barred["land"]["evidence"]["hub"].as_array_mut().unwrap();
+        let mut objection = rows[0].clone();
+        assert_eq!(objection["stream"], "EVT");
+        objection["subject"] = "evt.roles.blocked".into();
+        rows.push(objection);
+        assert!(!refused(&barred));
+        let rows = barred["land"]["evidence"]["hub"].as_array_mut().unwrap();
+        rows.last_mut().unwrap()["stream"] = "OTHER".into();
+        assert!(refused(&barred));
+    }
+    // A scope that the typed mark would drop.
+    for (field, value) in [("pr", 12), ("issue", 7)] {
+        let mut bad = units.clone();
+        bad["land"][field] = value.into();
+        assert!(refused(&bad), "{field}");
+    }
+    let mut member = units.clone();
+    member["land"]["members"][1]["repo"] = "Demo".into();
+    assert!(!refused(&member));
+    member["land"]["members"][1]["repo"] = "other".into();
+    assert!(refused(&member));
+    let mut mixed = single;
+    mixed["land"]["members"] = serde_json::json!([]);
+    assert!(refused(&mixed));
+    let mut one = example!("lander/landing-attempt.v7.examples/ok/one-member");
+    one["land"]["mode"] = "repository".into();
+    one["land"].as_object_mut().unwrap().remove("gate");
+    assert!(refused(&one));
+    // The designer's read rests on three subjects.
+    let mut half = units;
+    let mut read = half["land"]["evidence"]["hub"][0].clone();
+    read["subject"] = "evt.roles.done".into();
+    let rows = half["land"]["evidence"]["hub"].as_array_mut().unwrap();
+    rows.push(read);
+    assert!(refused(&half));
 }
 
 #[test]

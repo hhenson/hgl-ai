@@ -171,20 +171,20 @@ async fn a_worker_asks_the_forge_for_no_other_write() {
         elsewhere,
         "a worker may propose an issue only in the repository of its task: demo".into(),
     ));
-    for label in [
-        "ready",
-        "priority",
-        "risk:low",
-        "Unit:bridge",
-        "unit:",
-        "unit:a,ready",
+    let other = "a worker may give a new issue unit:* labels only";
+    let name = "a unit: label takes a unit's name (^[a-z][a-z0-9-]{0,31}$)";
+    for (label, why) in [
+        ("ready", other),
+        ("priority", other),
+        ("risk:low", other),
+        ("Unit:bridge", other),
+        ("unit:", name),
+        ("unit:a,ready", name),
+        ("unit:Big_Name", name),
     ] {
         let mut body = proposal(&p);
         body["labels"] = json!(["unit:bridge", label]);
-        refused.push((
-            body,
-            format!("a worker may give a new issue unit:* labels only, not {label}"),
-        ));
+        refused.push((body, format!("{why}, not {label}")));
     }
     let asked: Vec<_> = refused
         .iter()

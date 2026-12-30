@@ -95,13 +95,14 @@ a search of the threads, which changes nothing.
   of its host and the reason. Below them, a line for each repository: how many first tests
   failed (below). Then each service on each host: whether it runs, by its own
   sign of life (`doc.<unit>.alive`), else as it was last stated. One whose sign is older
-  than three times its `every_s` is silent. The units are those with an identity in the
-  contracts that the console was built with. That a service runs does not say that its work
+  than `silent_after` times its `every_s` (3 where it does not say) is silent.
+  The units are those with an identity in the contracts that the console was built with. That a service runs does not say that its work
   goes on. Then
   each machine: all figures of its last sample, and CPU, memory and disk use over the time
   that its document holds: of each named volume what is in use and how busy it was, else how
   busy the work root's was. A gap in a line is a time without a row. A machine whose last
-  sample is older than three times its `every_s` is silent: the page says since when, and
+  sample is older than `silent_after` times its `every_s` (3 where it does not say) is silent:
+  the page says since when, and
   shows none of its figures of then as those of now. Of the hub's machine the last state of
   the hub's store stays, with its time and marked as old: a hub that is full refuses the
   record that would say so. A machine that states no `hub_store` has none shown.
@@ -484,7 +485,8 @@ takes one out, each with one tap.
   for events (`wake`) and for all else, with what is known of the cost. The name is written as the
   kit writes a seat in a key: `aide_1` is `aide_5f1`. "At least" stands where a turn has no full
   figure or no price.
-- **What wakes it:** each row of `wakes` in words, with the times as notifier caps them (a day).
+- **What wakes it:** each row of `wakes` in words, with the times as notifier caps them:
+  at `most_minutes` of `doc.notifier.wakes`, 1440 where it does not say.
 - **How often each row counted,** by day in UTC, from `days` of `doc.notifier.wakes`: the row, its
   stage, and the wakes, events and notes (units/notifier/README.md, "What wakes the deputy"). It is
   what was counted, so a row that the rules no longer have is there too, and one at another stage is

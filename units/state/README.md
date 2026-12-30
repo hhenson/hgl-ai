@@ -48,7 +48,7 @@ Status lists set-aside message IDs and places without their bodies.
 JSON output masks secrets and otherwise keeps every value whole.
 `hgl-ai state health [--json]` (or `hgl-ai-state health [--json]`) runs offline
 diagnostic checks without connecting to the hub: `settings` verifies `[state.hub]`
-in the host file, `credential` verifies that its credential file exists and is
+and `usual_durations` in the host file, `credential` verifies that its credential file exists and is
 readable, and `schemas` verifies that the built-in contract schemas compile cleanly.
 With `--json` it emits `health.v1` JSON. `hgl-ai state health` refuses extra
 arguments and `--request` with a usage error.
@@ -158,7 +158,7 @@ waits for `push`: the bridge runs that round end alone, and no commit was tried.
 If that run is refused or fails, the task waits for `change` with its reason.
 
 `doc.state.usual.<repo>` says how long each step usually takes: the median of
-its last 50 durations, over all tasks and for each `unit:<unit>` label that the
+its last durations, over all tasks and for each `unit:<unit>` label that the
 issue has when the step ends. A new detail alone ends no step. A duration is
 between the times at which the hub took two events. The index keeps them, so a
 backlog or a replay gives the same figures. Past 512 KiB the rows of units whose
@@ -167,6 +167,14 @@ the first by step and unit name. A row left out is kept, and a new duration make
 it one of the newest. The rows over all tasks always stay. Read it with
 `hgl-ai status usual [REPO]` or `hgl-ai state get usual.REPO`. `override.state`
 does not take this key for `rebuild`: a full read folds it again.
+A row shows the last 50 durations, or as many as `usual_durations` says, from 1 to
+50, in `[state]` of the host file. A new number holds from the next start, which
+writes these documents again. The number alone causes no full read, since the fold
+keeps the last 50 whatever it is. The first start of a build that folds otherwise,
+such as the one that brought this setting, still does one ("Start", below). With a
+bad value the service does not start and the check `settings` of `state health`
+fails. Every other command works. More than 50 waits for the console, which refuses
+such a document (hgl-ai#7157).
 
 `doc.state.day.<YYYY-MM-DD>` has one line for each release, landing, deploy and
 changed rule of a day in UTC, by the time at which the hub took the event
@@ -395,7 +403,7 @@ has the only copy (for a thread or a timeline only its digest). A document can n
 a later event than state has. If the index has no such event, that is a fault: a
 `rebuild`, a full read or the next event of that document replaces it, and the log
 says so. A start from a saved picture writes only the documents that later events
-change: for a wrong one ask for its `rebuild`. With an empty index a withdrawn
+change, and each `usual` one that differs: for another ask for its `rebuild`. With an empty index a withdrawn
 document keeps the event that it named.
 
 The writer's document has a copy of the change while a rebuild is unfinished. If

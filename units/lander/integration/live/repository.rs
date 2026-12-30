@@ -3,7 +3,7 @@
 use super::*;
 use hgl_ai_lander::builds::Change;
 
-const ONLY: &str = "[github.gate.demo.units.repository]\nverdicts=['linux-x86_64']\n";
+pub(super) const ONLY: &str = "[github.gate.demo.units.repository]\nverdicts=['linux-x86_64']\n";
 const DEMO: &str = "[github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n";
 const PAUSED: &str = "no build yet: new repository gates are held (figures.batch is 0)";
 
@@ -121,6 +121,59 @@ async fn a_repository_without_units_lands_through_the_gate_of_its_root() -> Resu
     assert_eq!(ready.body["outcome"], "ready");
     assert_eq!(ready.body["units"][0]["unit"], "repository");
     running.stop().await?;
+    Ok(())
+}
+
+/// The whole mark is saved before its push, so an answer that is lost settles by it.
+#[tokio::test]
+async fn a_scoped_single_names_its_task_and_settles_from_the_saved_mark() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for lost in [false, true] {
+        let rig = change("", None, &["src/b"]).await?;
+        let clock = ScriptedClock::at_epoch();
+        let idle = Arc::new(tokio::sync::Notify::new());
+        let hub = memory(Watched(clock.clone(), seconds(RETRY), idle.clone()));
+        let of = hub.clone();
+        let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
+        let fleet = Fleet::of(connect, clock, Work::Pass, rig, ONLY).await?;
+        fleet.figures(&format!("retry_seconds={RETRY}"))?;
+        fleet.scoped()?;
+        if lost {
+            let hook = fleet.rig.primary.path().join("hooks/post-receive");
+            std::fs::write(
+                &hook,
+                "#!/bin/sh\ngrep -q refs/heads/main && kill -9 $PPID\n:\n",
+            )?;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
+        }
+        let (lander, running) = begin(&fleet).await?;
+        retried(&fleet, &lander, &hub, &idle, landed).await;
+        let sent = attempts(&fleet.rig.primary);
+        assert_eq!(sent.len(), 1);
+        let land = &sent[0]["land"];
+        assert_eq!(sent[0]["v"], 6);
+        assert_eq!(land["repo"], "demo");
+        assert_eq!((&land["pr"], &land["issue"]), (&json!(34), &json!(12)));
+        let kept = hub.writes().into_iter().rfind(|w| w.name == KEY).unwrap();
+        assert_eq!(kept.value["attempt"]["scoped"], sent[0]);
+        // The receiver takes only work on the head and base that the mark names.
+        let bounds = land["evidence"]["hub"].as_array().unwrap().iter();
+        let work: Vec<_> = bounds
+            .filter_map(|b| b["subject"].as_str()?.strip_prefix("$KV.doc_builder."))
+            .collect();
+        assert!(!work.is_empty());
+        for key in work {
+            let build = fleet
+                .hub("lander")
+                .doc_get(&format!("doc.builder.{key}"))
+                .await?;
+            let build = build.unwrap().value;
+            assert_eq!(build["head"], land["head"]);
+            assert_eq!(build["base_sha"], land["base"]);
+        }
+        assert_eq!(stated(&hub, LANDED).len(), 1);
+        running.stop().await?;
+    }
     Ok(())
 }
 

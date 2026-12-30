@@ -1,7 +1,7 @@
 //! A start from the saved picture, counted in reads of the index.
 use super::*;
 use hgl_ai_kit::{Answer, Draft, Hub, Running};
-use hgl_ai_state::start_with;
+use hgl_ai_state::{Shown, start_with};
 use std::collections::BTreeSet;
 
 const HEAD: &str = "picture.head";
@@ -339,6 +339,112 @@ async fn check_pending_withdrawal(mut unlinked: Value) {
             service.stop().await.unwrap();
         }
     }
+}
+
+/// `v` as the hub took it `seconds` after `first`. The service gets it from the
+/// caller alone.
+fn taken(bus: &MemoryHub, mut v: Value, first: hgl_ai_kit::Time, seconds: i64) -> Message {
+    let kind = v["env"]["kind"].as_str().unwrap().to_owned();
+    v["env"]["id"] = json!(format!("taken-{seconds}"));
+    let bytes = serde_json::to_vec(&v).unwrap();
+    let place = bus.inject(&kind, bytes.clone());
+    bus.remove(&place);
+    let at = first + chrono::Duration::seconds(seconds);
+    Message::decode(&bytes, place.with_accepted_at(at)).unwrap()
+}
+
+/// Waits for room and for the owner in turn. The one that event `n` ends took
+/// 10 * `n` seconds.
+fn wait_in_turn(bus: &MemoryHub, first: hgl_ai_kit::Time, n: i64) -> Message {
+    let cause = if n % 2 == 0 { "room" } else { "owner" };
+    taken(bus, park_for(cause), first, 5 * n * (n + 1))
+}
+
+fn shown(n: i64) -> Projector {
+    Projector::showing(Shown::new(n).unwrap())
+}
+
+#[tokio::test]
+async fn a_start_shows_another_number_of_durations_without_a_full_read() {
+    let (bus, c) = context();
+    let saving = Projector::saving_every(1);
+    let first = c.hub.clock().now();
+    let events: Vec<_> = (0..9).map(|n| wait_in_turn(&bus, first, n)).collect();
+    for m in &events {
+        assert_eq!(saving.handle(&c, m).await, Handled::Done);
+    }
+    let last = events.last().unwrap().place.seq;
+    assert_eq!(get(&c, HEAD).await["through"], last);
+
+    let counted = rejection::RejectOnce::new(c.hub.clone());
+    for (n, recent, usual) in [
+        (2, json!([50, 70]), 60),
+        (50, json!([10, 30, 50, 70]), 40),
+        (3, json!([30, 50, 70]), 50),
+    ] {
+        entries(&counted);
+        let service = start_with(counted.clone(), shown(n)).await.unwrap();
+        let doc = get(&c, "usual.demo").await;
+        let read = entries(&counted);
+        service.stop().await.unwrap();
+        assert!(read.iter().all(|&seq| seq > last), "{n}: {read:?}");
+        let room = usual_row(&doc, "room", None).unwrap();
+        assert_eq!(room["recent_s"], recent, "{n}");
+        assert_eq!(room["usual_s"], usual, "{n}");
+        assert_eq!(room["count"], recent.as_array().unwrap().len());
+
+        let (_, whole) = context();
+        let p = shown(n);
+        for m in &events {
+            assert_eq!(p.handle(&whole, m).await, Handled::Done);
+        }
+        assert_eq!(doc, get(&whole, "usual.demo").await, "{n}");
+    }
+}
+
+// The copy from before the link has documents of the number before.
+#[tokio::test]
+async fn a_late_link_after_a_start_with_another_number_shows_that_number() {
+    let (bus, c) = context();
+    let saving = Projector::saving_every(1);
+    let first = c.hub.clock().now();
+    let mut review = example("evt.forge.review.v1", "changes-with-text");
+    let mut link = example("evt.forge.pr.v1", "opened");
+    for event in [&mut review, &mut link] {
+        event["env"]["about"] = json!({"repo":"demo","pr":18,"head":"a".repeat(40)});
+    }
+    link["env"]["about"]["issue"] = json!(17);
+    let mut events: Vec<_> = (0..6).map(|n| wait_in_turn(&bus, first, n)).collect();
+    events.push(taken(&bus, review, first, 151));
+    let point = events.last().unwrap().place.seq;
+    events.extend((6..9).map(|n| wait_in_turn(&bus, first, n)));
+    for m in &events {
+        assert_eq!(saving.handle(&c, m).await, Handled::Done);
+    }
+
+    let counted = rejection::RejectOnce::new(c.hub.clone());
+    let p = shown(1);
+    let service = start_with(counted.clone(), p.clone()).await.unwrap();
+    service.stop().await.unwrap();
+    events.push(taken(&bus, link, first, 400));
+    let c = Ctx {
+        unit: "state".into(),
+        hub: counted.clone(),
+    };
+    let handled = p.handle(&c, events.last().unwrap()).await;
+    assert_eq!(handled, Handled::Done);
+    let read = entries(&counted);
+    assert!(read.iter().all(|&seq| seq >= point), "{read:?}");
+
+    let (_, whole) = context();
+    let all = shown(1);
+    for m in &events {
+        assert_eq!(all.handle(&whole, m).await, Handled::Done);
+    }
+    let doc = get(&c, "usual.demo").await;
+    assert_eq!(doc, get(&whole, "usual.demo").await);
+    let room = usual_row(&doc, "room", None).unwrap();
+    assert_eq!(room["recent_s"], json!([70]));
 }
 
 #[tokio::test]

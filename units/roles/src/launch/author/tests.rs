@@ -1,5 +1,6 @@
 use super::*;
-use crate::job::{Job, example};
+use crate::{base, job::example, soft_limit::Control};
+use serde_json::json;
 use std::{fs, os::unix::fs::symlink};
 
 struct Place {
@@ -36,10 +37,14 @@ impl Place {
     fn plan(&self, role: &str) -> Result<Command> {
         let mut job = Job::parse(&example("assign")).unwrap();
         job.role = role.into();
+        self.plan_of(&job)
+    }
+
+    fn plan_of(&self, job: &Job) -> Result<Command> {
         let root = self.task.parent().unwrap();
         super::super::cap(
             &self.env,
-            &job,
+            job,
             &self.task,
             (&self.task.join("src"), None),
             &root.join("session"),
@@ -95,6 +100,83 @@ fn the_author_keeps_both_caches_and_takes_the_current_host_counts() {
     }
     for cache in [&home, &target] {
         assert_eq!(fs::read_to_string(cache.join("kept")).unwrap(), "first");
+    }
+}
+
+fn counted(cmd: &Command) -> [Option<String>; 2] {
+    ["CARGO_BUILD_JOBS", "RUST_TEST_THREADS"].map(|key| {
+        let mut envs = cmd.as_std().get_envs();
+        let (_, value) = envs.find(|(k, _)| *k == key)?;
+        Some(value?.to_str().unwrap().to_owned())
+    })
+}
+
+fn both(jobs: &str, threads: &str) -> [Option<String>; 2] {
+    [Some(jobs.into()), Some(threads.into())]
+}
+
+/// The command of a new turn of `role` on `host`, which was given `rules` for its base.
+async fn planned(
+    p: &Place,
+    (role, host): (&str, &str),
+    rules: std::result::Result<Value, String>,
+) -> Command {
+    let mut job = Job::parse(&example("assign")).unwrap();
+    job.role = role.into();
+    job.binding.host = host.into();
+    let (_replies, rx) = tokio::sync::mpsc::channel(1);
+    let mut control = Control::new(&job, rx);
+    // The host file has no address of a forge, so no layer is fetched.
+    base::load(&p.env, &job, rules, &[], &mut control).await;
+    p.plan_of(&job).unwrap()
+}
+
+#[tokio::test]
+async fn the_rules_figures_for_the_host_replace_the_host_file_s_at_each_turn() {
+    let p = Place::new();
+    let host = p.task.parent().unwrap().join("host.toml");
+    fs::write(&host, "[roles]\ncargo_build_jobs=2\nrust_test_threads=7\n").unwrap();
+    let author = ("implementor", "linux192");
+    let mut rules = json!({"roles":{
+        "cargo_build_jobs":{"linux192":1,"mac192":8},
+        "rust_test_threads":{"linux192":3}}});
+    let first = planned(&p, author, Ok(rules.clone())).await;
+    assert_eq!(counted(&first), both("1", "3"));
+    for (at, expected) in [("mac192", both("8", "7")), ("linux193", both("2", "7"))] {
+        let other = planned(&p, ("implementor", at), Ok(rules.clone())).await;
+        assert_eq!(counted(&other), expected, "{at}");
+    }
+    let reviewer = planned(&p, ("reviewer", "linux192"), Ok(rules.clone())).await;
+    assert_eq!(counted(&reviewer), [None, None]);
+
+    rules["roles"] = json!({"cargo_build_jobs":{"linux192":4,"mac192":8},"rust_test_threads":{}});
+    let next = planned(&p, author, Ok(rules)).await;
+    assert_eq!(counted(&next), both("4", "7"));
+    assert_eq!(counted(&first), both("1", "3"));
+}
+
+#[tokio::test]
+async fn without_a_usable_figure_the_host_file_s_count_or_the_default_holds() {
+    let p = Place::new();
+    let host = p.task.parent().unwrap().join("host.toml");
+    let author = ("implementor", "linux192");
+    let figures = |jobs: Value, threads: Value| {
+        json!({"roles":{"cargo_build_jobs":{"linux192":jobs},
+            "rust_test_threads":{"linux192":threads}}})
+    };
+    let most = figures(json!(256), Value::Null);
+    let cmd = planned(&p, author, Ok(most)).await;
+    assert_eq!(counted(&cmd), both("256", "4"));
+    fs::write(&host, "[roles]\ncargo_build_jobs=2\nrust_test_threads=7\n").unwrap();
+    for rules in [
+        Err("denied".to_owned()),
+        Ok(Value::Null),
+        Ok(json!({})),
+        Ok(figures(json!(0), json!(257))),
+        Ok(figures(json!("1"), json!(1.5))),
+    ] {
+        let cmd = planned(&p, author, rules.clone()).await;
+        assert_eq!(counted(&cmd), both("2", "7"), "{rules:?}");
     }
 }
 

@@ -384,13 +384,14 @@ async fn an_event_must_restate_the_request_of_its_build() {
     builder.doc_delete(&name, at).await.unwrap();
     refused(&built, "unknown build").await;
     builder.doc_create(&name, good.value).await.unwrap();
-    // v1 has no parts. A failed v2 event is not read as v1.
+    // v1 has no parts. A failed v2 event is not read as v1. v3 takes this body too, so the
+    // version that the tester does not know is one that no contract has.
     let (_, bad) = p.contracts.examples(BUILT).unwrap();
     let mut wrong: Vec<_> = bad.into_iter().map(|e| e.value).collect();
     let mut old = built.clone();
     old["env"]["v"] = 1.into();
     let mut new = built.clone();
-    new["env"]["v"] = 3.into();
+    new["env"]["v"] = 99.into();
     wrong.extend([old, new]);
     for wrong in &wrong {
         let handled = tester.handle(&ctx, &message(wrong)).await;
@@ -955,19 +956,54 @@ async fn an_event_too_large_for_a_run_is_refused_and_the_next_one_runs() {
 /// hgl-ai#4213: the run ended as not run, and no note reached the worker.
 #[tokio::test]
 async fn a_worker_whose_step_names_a_missing_file_is_told_at_the_first_try() {
+    told_at_the_first_try(
+        "toolchain/test-live",
+        "test command could not start: toolchain/test-live of `run` is missing",
+    )
+    .await;
+}
+
+/// hgl-ai#7140: the run was asked for again three times, and went to the operator.
+#[tokio::test]
+async fn a_worker_whose_step_has_a_command_that_cannot_start_is_told_at_the_first_try() {
+    told_at_the_first_try(
+        "tar -xf artifacts/x/x.tar.gz one two && tests/check",
+        "test command cannot start: `tar -xf artifacts/x/x.tar.gz one two` is not accepted; \
+         accepted, joined by `&&`: `cd DIR`, `tar -xf artifacts/PATH`, \
+         a program with a slash in its name; the last is a program; paths are relative, no `..`",
+    )
+    .await;
+}
+
+/// hgl-ai#7140: the note keeps the paths of a test, so the reason has none of the command.
+#[tokio::test]
+async fn a_worker_is_told_the_number_of_a_part_with_an_absolute_path() {
+    told_at_the_first_try(
+        r#"tests/check && sh -c "case x in x)//srv/private;; esac""#,
+        "test command cannot start: part 2 of `run` is not accepted; \
+         accepted, joined by `&&`: `cd DIR`, `tar -xf artifacts/PATH`, \
+         a program with a slash in its name; the last is a program; paths are relative, no `..`",
+    )
+    .await;
+}
+
+/// A step with the command `run` fails for `why`, and its worker has the note.
+async fn told_at_the_first_try(run: &str, why: &str) {
     let e = Examples::new();
     let manifest = UnitToml::load(&e.manifest()).unwrap();
     let mut p = Player::new(&e.roots()).unwrap();
     p.limit_reads(&manifest);
     let dir = tempfile::tempdir().unwrap();
-    let recipe = b"repo='demo'
+    let recipe = format!(
+        "repo='demo'
 unit='builder'
 [[step]]
 name='live'
-run='toolchain/test-live'
+run='{run}'
 parser='cargo'
-";
-    let own = BTreeMap::from([("artifacts/pack/tests.toml".into(), recipe.to_vec())]);
+"
+    );
+    let own = BTreeMap::from([("artifacts/pack/tests.toml".into(), recipe.into_bytes())]);
     let (packed, server) = pack_with(&p, own).await;
     let seat = worker_seat("impl", "demo");
     let built = ready(
@@ -988,7 +1024,6 @@ parser='cargo'
     assert_eq!(json!(env.recipient().unwrap()), seat);
     assert_eq!(json!(env.about.as_ref().unwrap().ask), "ask-one");
     assert_eq!(body["status"], "fail");
-    let why = "test command could not start: toolchain/test-live of `run` is missing";
     assert_eq!(body["steps"][0]["reason"], why);
     let told = body["tests"]["failures"][0]["message"].as_str().unwrap();
     assert!(told.starts_with(why), "{told}");

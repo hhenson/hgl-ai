@@ -75,6 +75,12 @@ the message of what a wait ended names the value. All are durations but
 `git_busy_tries`, `diagnostic_bytes`, `turn_gib`, `cargo_build_jobs`, `rust_test_threads`,
 `clone_url`, `record_repos`, `record_bytes`, `skill_bytes`, `ask_words` and `merge_lost_lines`.
 
+For an implementor, `roles.cargo_build_jobs.HOST` and `roles.rust_test_threads.HOST` of
+`doc.rules` go before the host file's two settings. HOST is the binding's host. They come
+with the turn's one read of the rules at its start: a change holds from the next turn, and
+a turn that runs keeps what it has. Where the rules have no whole number from 1 to 256 for
+the host, or cannot be read, the host file's holds. `roles health` shows the host file's.
+
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
 | `run_grace` | `15s` | 11 s to 5 min | between TERM and KILL for a run that outlived its role (cap needs up to 10 s) |
@@ -96,8 +102,8 @@ the message of what a wait ended names the value. All are durations but
 | `git_busy_tries` | `200` | 1 to 10000 | how often a Git program that another process has open for writing is started |
 | `diagnostic_bytes` | `300` | 100 to 2048 | the bytes that a message has at most of what Git said of a failure |
 | `turn_gib` | `16` | 2 to 512 | the memory limit of one turn in GiB, with all that it starts; cap counts it whole against `total_gib` of all caps on the host |
-| `cargo_build_jobs` | `4` | 1 to 256 | `CARGO_BUILD_JOBS` for an implementor on this host |
-| `rust_test_threads` | `4` | 1 to 256 | `RUST_TEST_THREADS` for that implementor's tests |
+| `cargo_build_jobs` | `4` | 1 to 256 | `CARGO_BUILD_JOBS` for an implementor on this host, unless the rules have a usable figure |
+| `rust_test_threads` | `4` | 1 to 256 | `RUST_TEST_THREADS` for that implementor's tests, unless the rules have a usable figure |
 | `clone_url` | `[tree] clone_url` in the same host file | an address with `{repo}` | where the forge has a repository, to read the context layers and records from; it holds no credential |
 | `record_repos` | none | a list of names | the repositories that `hgl-ai record` reads beside the turn's own |
 | `record_bytes` | `24576` | 1024 to 1048576 | the bytes that `hgl-ai record` prints at most of a file |
@@ -380,6 +386,17 @@ there are multiple merge bases, a file may have been renamed without a
 match, or a Git comparison exceeds 8 MiB of output. A skipped comparison
 leaves independent files and merges eligible for checking. A pin turn that finds definite excess loss reports the pushed head to
 the controller so an implementor can inspect it and submit Ready.
+
+Where the work is pushed and the round end then refuses the Ready, or cannot ask
+for its build, the turn is `failed` with the ending `crashed`, and
+`failure.ready_refused` has the pushed `head` and the `reason` (#6699). The same
+holds for a turn that brings an order again and cannot ask for the kept Ready's
+build. The journal keeps that Ready until the bridge has accepted the turn, also
+where the role is killed, and drops it before the build is asked for. So no later
+turn sends a Ready that was stated as refused. If it cannot be dropped, nothing
+is asked for: the turn ends `prep-failed` and the Ready stays kept. A run that
+failed itself, a round end that is owed or refused, a pin updater's turn and one
+that takes in a release pass do not state it.
 
 The role reads `platforms` of `units/UNIT/unit.toml` as data and runs
 nothing of a recipe. `--platform` limits the list to one OS. Of what is

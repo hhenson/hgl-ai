@@ -187,10 +187,10 @@ impl Worker {
         let now = self.hub_now(h).await?;
         let mut since = d.created;
         if let Some(sign) = h.doc_get(&name).await? {
-            let Some(every) = sign.value["every_s"].as_u64().filter(|n| *n > 0) else {
+            if sign.value["every_s"].as_u64().is_none_or(|n| n == 0) {
                 return Ok(None);
-            };
-            let Some(end) = gone::holds_until(sign.created, every) else {
+            }
+            let Some(end) = gone::holds_until(sign.created, &sign.value) else {
                 return Ok(None);
             };
             since = since.max(end);

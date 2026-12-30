@@ -95,6 +95,8 @@ async fn by_a_lander(fleet: &Fleet, base: &str, head: &str) -> Result<String> {
 async fn attempted(fleet: &Fleet, base: &str, head: &str, by: By) -> Result<()> {
     let (ws, r) = (&fleet.rig.primary, &fleet.rig);
     let land = Land {
+        repo: None,
+        issue: None,
         pr: 34,
         base: base.into(),
         head: head.into(),

@@ -644,20 +644,68 @@ pub fn read_work(dir: &Path) -> Result<WorkRecord> {
 
 /// Write the record through a fresh temporary file and a rename.
 pub fn write_work(dir: &Path, rec: &WorkRecord) -> Result<()> {
+    let tmp = write_beside(dir, rec, &std::process::id().to_string())?;
+    let p = dir.join(WORK_FILE);
+    std::fs::rename(&tmp, &p).map_err(|e| TreeError::io(&p, e))
+}
+
+/// Write the record to the temporary file `name`, which a rename makes the record.
+fn write_beside(dir: &Path, rec: &WorkRecord, name: &str) -> Result<PathBuf> {
     let p = dir.join(WORK_FILE);
     // In the tree's scratch when it has one: a file left by a step stopped here is no
     // entry that keeps the tree from a clean removal (PROTO-25).
     let scratch = Some(dir.join("tmp"))
         .filter(|t| std::fs::symlink_metadata(t).is_ok_and(|m| m.is_dir()))
         .unwrap_or(dir.to_path_buf());
-    let tmp = scratch.join(format!(".{WORK_FILE}.{}.tmp", std::process::id()));
+    let tmp = scratch.join(format!(".{WORK_FILE}.{name}.tmp"));
     let text = serde_json::to_string_pretty(rec).map_err(|source| TreeError::Json {
         path: p.clone(),
         source,
     })?;
     let _ = std::fs::remove_file(&tmp);
     write_new(&tmp, text.as_bytes())?;
-    std::fs::rename(&tmp, &p).map_err(|e| TreeError::io(&p, e))
+    Ok(tmp)
+}
+
+/// The record without its [`Unsent`], written and not yet in force (hgl-ai#6699). Until
+/// [`Self::commit`] the Ready is kept, also where the role is killed. The commit needs no new
+/// file, so it can pass where a write fails.
+pub struct WithoutUnsent {
+    dir: PathBuf,
+    was: WorkRecord,
+    tmp: PathBuf,
+}
+
+impl WithoutUnsent {
+    /// Only for the turn that has the claim of the task: the file has one name, so what a
+    /// killed role left is replaced.
+    pub fn stage(dir: &Path) -> Result<Self> {
+        let _lock = WorkLock::take(dir, LOCK_WAIT)?;
+        let was = read_work(dir)?;
+        let mut next = was.clone();
+        next.unsent = None;
+        let tmp = write_beside(dir, &next, "unsent")?;
+        let dir = dir.to_path_buf();
+        Ok(Self { dir, was, tmp })
+    }
+
+    pub fn commit(self) -> Result<()> {
+        let _lock = WorkLock::take(&self.dir, LOCK_WAIT)?;
+        let mut now = read_work(&self.dir)?;
+        if now != self.was {
+            now.unsent = None;
+            return write_work(&self.dir, &now);
+        }
+        let p = self.dir.join(WORK_FILE);
+        std::fs::rename(&self.tmp, &p).map_err(|e| TreeError::io(&p, e))
+    }
+}
+
+impl Drop for WithoutUnsent {
+    fn drop(&mut self) {
+        // Not there after a commit.
+        let _ = std::fs::remove_file(&self.tmp);
+    }
 }
 
 fn write_new(p: &Path, bytes: &[u8]) -> Result<()> {

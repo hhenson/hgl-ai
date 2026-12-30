@@ -142,8 +142,8 @@ stdout is discarded. Diagnostics go to stderr.
 Each owner holds its file in `ROOT/live` through job cleanup, checkout
 release and the local result write. A successor can use another tree
 while that owner finishes. Killing the service stops its unfinished jobs.
-An admitted ID left without a final result or a live owner reads as
-`stopped`. Completed steps report `pass` or `fail` and their exit code.
+An admitted ID left without a complete final result or a live owner reads
+as `stopped`. Completed steps report `pass` or `fail` and their exit code.
 
 ### Fetch and publish on Windows
 
@@ -165,14 +165,21 @@ Declare artifacts relative to the step directory or under
 `$HGL_AI_SRC/` or `$HGL_AI_BUILD_DIR/`. The last component accepts
 `*` and `?`. Each pattern must match. Each step may keep 100 regular
 files totaling 256 MiB. Reparse points, multiply linked files and
-colliding output names are refused.
+colliding output names are refused. If one path of a step is refused, none
+of that step's artifacts is published. Those of earlier steps stay.
+
+The `env` of the recipe and of a step can refer to these three variables,
+`CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR`, as in
+`CACHE = "$HGL_AI_BUILD_DIR/cache"`. A value set there wins over the
+builder's.
 
 `wait` and `status` return the published result, including the requested
 head and whether it was verified. A single rename exposes
 `ROOT/results/ID/result.json`, `build.log` and `artifacts/STEP/` while
-the owner holds both locks. The combined log is redacted. Logs over
-16 MiB are withheld to avoid redacting partial input. Workspaces remain
-under `ROOT/jobs` after completion.
+the owner holds both locks. The combined log and each step's log are
+redacted, whatever their length. A line of 4 MiB or more is withheld, and a
+byte that is not UTF-8 reads as `?`. Workspaces remain under `ROOT/jobs`
+after completion.
 
 ### Windows artifact builds over the hub
 
@@ -188,15 +195,21 @@ A step named `pack` must
 publish `tests.toml`. That step preserves subdirectories such as `tests/`
 and `bin/`. The tester takes the pack from the successful build event.
 
-Every request must name this `host`, health and reads included. The service
+The service takes only requests addressed to this `host`, health included. It
 never takes shared requests, which stay for the other builders, also during
-standby and handover. With no other builder they get no answer.
+standby and handover. With no other builder they get no answer. The caller of a
+log or artifact request can leave the host out: another builder then passes it
+on to the host in the build's record while this service gives the kit's sign of
+life (`doc.builder.alive.<host>`), and else refuses it with the reason (#6397).
+That sign offers the service no shared builds.
 `build run --platform windows --host HOST` and the operator's `build log` and
 `build artifact` of a Windows build name it. They fail at once if that builder has given
 no sign of life, or if another builder's newer sign shows that its own no longer holds.
 
 The service answers health, step log and artifact requests. It resumes
 pending build records after restart and reuses completed publications.
+A build whose result is over 4 MiB ends as `not-run` with the reason that its
+inventory exceeds the hub limits. One without a result reads as interrupted.
 Start the replacement alongside the old service. Standby answers health
 and published reads. Ctrl+Break to the old service group drains its current
 build and leaves queued IDs for the replacement.

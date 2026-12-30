@@ -101,6 +101,12 @@ impl DirectoryLock {
         file.try_lock()?;
         Ok(Self(file))
     }
+
+    /// Beside others that only read. [`DirectoryLock::acquire`] is refused meanwhile.
+    pub fn shared(file: File) -> Result<Self> {
+        file.try_lock_shared()?;
+        Ok(Self(file))
+    }
 }
 impl std::ops::Deref for DirectoryLock {
     type Target = File;

@@ -300,8 +300,9 @@ async fn the_page_has_what_the_deputy_may_do_and_its_turns() {
     all["deputy"]["name"] = json!("aide_1");
     let acts = example("owner/doc.owner.acts.v1.examples/ok/two-acts.json");
     let seat = example("usage/doc.usage.seat.v1.examples/ok/deputy-days.json");
-    let counted =
+    let mut counted =
         example("notifier/doc.notifier.wakes.v1.examples/ok/with-the-notifiers-own-parts.json");
+    counted["most_minutes"] = json!(2880);
     let (cards, turns) = ("doc.owner.acts", "doc.usage.seat.control.aide_5f1");
     let counts = "doc.notifier.wakes";
     for (unit, name, doc) in [
@@ -323,7 +324,7 @@ async fn the_page_has_what_the_deputy_may_do_and_its_turns() {
         let rules = json!({ "powers": all["powers"], "wakes": all["wakes"], "deputy": deputy });
         let turned = json!({ "days": seat["days"] });
         // Not what still gathers.
-        let by_day = json!({ "days": counted["days"] });
+        let by_day = json!({ "days": counted["days"], "most_minutes": 2880 });
         assert_eq!(
             whole["docs"],
             json!({ RULES: rules, cards: acts, turns: turned, counts: by_day })

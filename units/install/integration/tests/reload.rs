@@ -302,10 +302,7 @@ async fn check_reload_cancellation(
             anyhow::bail!("dropping the serving future did not cancel the health request");
         }
     };
-    assert_eq!(
-        result.unwrap_err().to_string(),
-        "health request cancelled"
-    );
+    assert_eq!(result.unwrap_err().to_string(), "health request cancelled");
     Ok(failure)
 }
 

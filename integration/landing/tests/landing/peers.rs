@@ -59,6 +59,26 @@ pub fn turn(about: &About, main: &str) -> Draft {
     Draft::new("evt.bridge.turn", body).v(2).about(about)
 }
 
+/// A turn of the task's reviewer, which could write nothing.
+pub fn read(about: &About) -> Draft {
+    let number = about.issue.unwrap();
+    let body = json!({
+        "id": format!("20261219T091000Z-{HOST}-review-demo-{number}-1-1"), "host": HOST,
+        "seat": {"kind": "worker", "role": "review", "repo": about.repo, "issue": number},
+        "task": {"repo": about.repo, "issue": number},
+        "role": "reviewer", "phase": "ended", "outcome": "clean", "can_write": false,
+        "started_at": "20261219T091000Z", "ended_at": "20261219T091500Z",
+        "duration_ms": 300_000, "notes": [{"id": "review"}], "family": "gemini",
+        "summary": "Read the change again",
+    });
+    let about = About {
+        repo: about.repo.clone(),
+        issue: about.issue,
+        ..Default::default()
+    };
+    Draft::new("evt.bridge.turn", body).v(3).about(about)
+}
+
 /// A clean review of the change by another family.
 pub fn review(about: &About, main: &str) -> Draft {
     let seat =
@@ -121,7 +141,13 @@ pub async fn gate(builder: NatsHub, tester: NatsHub, forge: &Forge) {
         built["base_sha"] = m.body["base"].clone();
         built["host"] = json!(HOST);
         let [head, unit] = ["head", "unit"].map(|k| m.body[k].as_str().unwrap());
-        built["tree"] = json!(forge.tree(head).await);
+        let (tree, recipe) = forge.gated(head, unit).await;
+        built["tree"] = json!(tree);
+        // The builder adds the packing to what the recipe has.
+        built["steps"] = json!([
+            {"name": "compile", "status": "pass"},
+            {"name": "pack", "status": "pass"},
+        ]);
         let mut build = built.clone();
         build["asked"] = json!({"request": m.to_json()});
         builder.doc_create(&key, build).await.unwrap();
@@ -143,7 +169,7 @@ pub async fn gate(builder: NatsHub, tester: NatsHub, forge: &Forge) {
         for k in ["host", "builder"] {
             run[k] = json!(HOST);
         }
-        run["recipe_rev"] = json!(forge.recipe(head, unit).await);
+        run["recipe_rev"] = json!(recipe);
         let mut verdict = run.clone();
         verdict.as_object_mut().unwrap().remove("asked");
         verdict["word"] = run["status"].clone();

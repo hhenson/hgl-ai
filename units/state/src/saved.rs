@@ -159,9 +159,17 @@ async fn load(hub: &dyn Hub, head: &Head, reading: &Reading) -> Result<Option<Pi
         texts.insert(part, piece.to_owned());
     }
     // A damaged picture falls back to the index.
-    Ok(join(&head.sections, &texts)
+    let mut picture = join(&head.sections, &texts)
         .ok()
-        .filter(|p| p.through == head.through && p.entries == head.entries))
+        .filter(|p| p.through == head.through && p.entries == head.entries);
+    if let Some(picture) = &mut picture {
+        // The documents in it can be of another `usual_durations`.
+        picture.show_usual_again(reading.shown);
+        for point in &mut picture.points {
+            point.picture.show_usual_again(reading.shown);
+        }
+    }
+    Ok(picture)
 }
 
 /// Write `picture`, whose documents and index entries are all written.

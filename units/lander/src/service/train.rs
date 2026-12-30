@@ -1,5 +1,6 @@
 //! Form a train, send its gate and land it. A repository with units has one gate for the
-//! units of all members, and a decision of its own (`landing-attempt.v4`).
+//! units of all members, and a decision of its own (`landing-attempt.v4`,
+//! or v7 where scoped marks are written).
 use super::*;
 use crate::journal::{Admission, Cost, MemberCheck, TrainGate, TrainJobs, TrainWork};
 
@@ -2072,6 +2073,10 @@ impl Lander {
             ensure!(
                 s.write_v5 == self.settings.current().write_v5,
                 "v5 writer setting changed"
+            );
+            ensure!(
+                s.write_scoped == self.settings.current().write_scoped,
+                "scoped writer setting changed"
             );
             if stack {
                 let now = self.settings.current();
