@@ -10,25 +10,6 @@
       },
       "description": "The arguments after the command name: --request FILE --json."
     },
-    "request": {
-      "type": "object",
-      "properties": {
-        "repo": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
-          "description": "The task repository's configured name."
-        },
-        "head": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{40}$",
-          "description": "The full commit ID."
-        }
-      },
-      "required": [
-        "repo",
-        "head"
-      ]
-    },
     "exit": {
       "enum": [
         0,
@@ -49,6 +30,25 @@
       "properties": {
         "exit": {
           "const": 0
+        },
+        "request": {
+          "type": "object",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "The task repository's configured name."
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "The full commit ID."
+            }
+          },
+          "required": [
+            "repo",
+            "head"
+          ]
         },
         "result": {
           "type": "object",
@@ -79,13 +79,16 @@
         "exit": {
           "const": 1
         },
+        "request": {
+          "description": "The decoded request file, if available. It may contain an invalid request."
+        },
         "result": {
           "type": "object",
           "properties": {
             "code": {
               "type": "string",
-              "minLength": 1,
-              "description": "A short stable reason: `not-on-forge` (origin answered and cannot supply `head`, or `head` is not a commit), `not-clean` (origin could not be consulted: ask again), `bad-request` (the request is invalid). With any other code the head is not verified, and nothing is said of whether origin has it."
+              "description": "A short stable reason: `not-on-forge` (origin answered and cannot supply `head`, or `head` is not a commit), `not-clean` (origin could not be consulted: ask again), `bad-request` (the request is invalid). An unknown code conveys no verification or origin availability. Open list: `not-on-forge`, `not-clean`, `bad-request`; a reader takes any other as \"other\".",
+              "pattern": "^[a-z][a-z0-9-]*$"
             },
             "error": {
               "type": "string",
