@@ -13,7 +13,7 @@
         "subject": {"$ref": "receiver-refusal.v1.schema.json#/properties/hub/properties/subject"},
         "after": {"$ref": "receiver-refusal.v1.schema.json#/properties/hub/properties/after"},
         "found": {
-          "description": "Sequence in stream of the first message on subject above the bound `after` that causes refusal. Skip only unrelated turns passed under Scoped landing marks.",
+          "description": "Sequence in stream of the first message on subject above the bound `after` that causes refusal. Skip only events of other work that pass under Scoped landing marks: unrelated turns, and events of the forge, a role, the coordinator, the builder or the tester that the receiver can prove unrelated. An event of uncertain scope is not skipped.",
           "type": "integer",
           "minimum": 1
         }
