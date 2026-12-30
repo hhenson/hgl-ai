@@ -54,8 +54,11 @@ fn verify_head_fetches_a_commit_served_only_by_id_without_making_a_tree() {
     let request = verify(&f.head);
     let path = f.root.join("verify-head.json");
     fs::write(&path, request.to_string()).unwrap();
+    let foreign_objects = f.root.join("foreign-objects");
+    fs::create_dir(&foreign_objects).unwrap();
     let output = f
         .command(&["verify-head", "--request", path.to_str().unwrap()])
+        .env("GIT_OBJECT_DIRECTORY", &foreign_objects)
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -65,6 +68,7 @@ fn verify_head_fetches_a_commit_served_only_by_id_without_making_a_tree() {
     );
 
     let work = f.root.join("second");
+    assert!(fs::read_dir(&foreign_objects).unwrap().next().is_none());
     assert!(!work.join(".tasks").exists());
     assert!(!work.join(".main").exists());
     assert_eq!(f.ok(&["list", "--no-size"], Value::Null), json!([]));
