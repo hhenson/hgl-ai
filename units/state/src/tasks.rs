@@ -1547,13 +1547,17 @@ impl Work {
             if let Some(since) = &self.landing {
                 open.push(OpenWait::new("landing", "", since).value());
             }
-            open.extend(self.holds.iter().filter_map(|(seat, since)| {
-                (primary_hold.is_none_or(|(first, _)| first != seat))
-                    .then(|| OpenWait::new("hold", "", since).value())
-            }));
-            open.extend(self.open_waits().filter_map(|(key, wait)| {
-                (primary.is_none_or(|(first, _)| first != key)).then(|| wait.value())
-            }));
+            open.extend(
+                self.holds
+                    .iter()
+                    .filter(|&(seat, _)| primary_hold.is_none_or(|(first, _)| first != seat))
+                    .map(|(_, since)| OpenWait::new("hold", "", since).value()),
+            );
+            open.extend(
+                self.open_waits()
+                    .filter(|&(key, _)| primary.is_none_or(|(first, _)| first != key))
+                    .map(|(_, wait)| wait.value()),
+            );
         }
         if let Some(wait) = legacy {
             self.row["waits"] = wait;
