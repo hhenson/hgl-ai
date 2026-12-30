@@ -1402,15 +1402,23 @@ mod flow_tests {
         let head = "b".repeat(40);
         let expected =
             fixture!("lander/evt.lander.landed.v1.examples/ok/judged")["body"]["judged"].clone();
-        let set = |i: usize| {
-            json!({"by":expected["exceptions"][i]["by"],
-            "reason":expected["exceptions"][i]["reason"],"rev":39,"at":utc_stamp(clock.now())})
+        let exceptions = expected["exceptions"].as_array().unwrap();
+        let set = |proof: &str| {
+            let entry = exceptions.iter().find(|e| e["proof"] == proof).unwrap();
+            json!({"by":entry["by"],"reason":entry["reason"],"rev":39,"at":utc_stamp(clock.now())})
         };
-        let mut doc = json!({"flow":[{"id":"urgent","steps":{"join":{"needs":[]},"land":{"needs":expected["rule"]["needs"]}},"set":set(0)}],
+        let mut doc = json!({"flow":[{"id":"urgent","steps":{"join":{"needs":[]},"land":{"needs":expected["rule"]["needs"]}},"set":set("signed")}],
             "waivers":{"incident":{"repo":"hgl-ai","issue":5,"head":head,"proof":"reviewed",
-            "until":utc_stamp(clock.now()+crate::settings::seconds(60)),"set":set(1)}}});
+            "until":utc_stamp(clock.now()+crate::settings::seconds(60)),"set":set("reviewed")}}});
         let flow = read(&doc, &head, clock.now());
-        assert_eq!(flow.judged.as_ref(), Some(&expected));
+        let judged = flow.judged.as_ref().unwrap();
+        assert_eq!(judged["rule"], expected["rule"]);
+        // The contract requires one entry per proof in any order.
+        let actual = judged["exceptions"].as_array().unwrap();
+        assert_eq!(actual.len(), exceptions.len());
+        for entry in exceptions {
+            assert!(actual.contains(entry), "missing {entry} in {judged}");
+        }
         let s = pending(flow);
         assert!(s.join_gate() && s.only_gate_open());
         doc["waivers"]["incident"]["issue"] = json!(8);

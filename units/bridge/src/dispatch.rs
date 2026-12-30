@@ -1032,7 +1032,7 @@ impl SeatRt {
         next["turn"] = job.turn.clone();
         next["turn"]["answers"] = replies::ends(&doc.name, &scoped, msg, found.as_ref());
         if let Some(found) = &found {
-            replies::claim(&mut next["turn"], &msg.env.id, old, found);
+            replies::claim(&doc.name, &mut next, &msg.env.id, old, found)?;
         }
         if bus.stopping() {
             gather::requeue(&mut self.pending, d, more);
