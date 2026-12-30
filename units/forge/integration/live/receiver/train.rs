@@ -352,18 +352,29 @@ async fn scoped_repo<'a>(forge: &'a Forge, name: &str) -> Repo<'a> {
         .marked()
 }
 
-/// Stop after pre-receive, then put all 200 places inside the final check.
+/// Stop after pre-receive, then put 200 turns inside the final check, and after
+/// each a label on an issue. One case puts the hold label on a member instead,
+/// and one writes the rules again.
 #[tokio::test]
-async fn only_unrelated_turns_let_both_refs_advance() {
+async fn only_unrelated_events_let_both_refs_advance() {
     let forge = Forge::start().await;
     let hub = &forge.hub;
     let bridge = hub
         .connect("bridge.host-a", Arc::new(UtcClock))
         .await
         .unwrap();
-    for (index, case) in ["unrelated", "withdraw", "unreadable", "legacy"]
-        .into_iter()
-        .enumerate()
+    let labels = hub.connect("forge", Arc::new(UtcClock)).await.unwrap();
+    let rules = hub.connect("rules", Arc::new(UtcClock)).await.unwrap();
+    for (index, case) in [
+        "unrelated",
+        "withdraw",
+        "unreadable",
+        "legacy",
+        "held",
+        "ruled",
+    ]
+    .into_iter()
+    .enumerate()
     {
         let settings = format!(
             "[landing]\noverriders=['operator']\n[github.gate.{case}.units.repository]\nverdicts=['linux-x86_64']\n"
@@ -407,7 +418,7 @@ async fn only_unrelated_turns_let_both_refs_advance() {
         r.arm("before");
         let mut push = r.spawn("push", &mut r.landing(&next));
         r.reached("before", &mut push);
-        let mut withdrawal = None;
+        let mut blocking = None;
         for n in 0..200 {
             if n == 89 && case == "unreadable" {
                 hub.admin()
@@ -417,6 +428,14 @@ async fn only_unrelated_turns_let_both_refs_advance() {
                     .await
                     .unwrap();
                 continue;
+            }
+            if n == 89 && case == "ruled" {
+                let old = rules.doc_get(RULES).await.unwrap().unwrap();
+                let new = rules
+                    .doc_update(RULES, old.value, old.revision)
+                    .await
+                    .unwrap();
+                blocking = Some(new.0);
             }
             let withdraw = n == 89 && case == "withdraw";
             let issue = if withdraw { 13 } else { 100 + n };
@@ -433,7 +452,26 @@ async fn only_unrelated_turns_let_both_refs_advance() {
                 .await
                 .unwrap();
             if withdraw {
-                withdrawal = Some(sent.place.seq);
+                blocking = Some(sent.place.seq);
+            }
+            if case == "legacy" {
+                continue;
+            }
+            let held = n == 89 && case == "held";
+            let about = hgl_ai_kit::About {
+                repo: Some(case.into()),
+                ..Default::default()
+            };
+            let number = if held { 13 } else { 1000 + n };
+            let label = json!({"kind":"issue-labelled","number":number,
+                "created_at":"2026-12-30T10:00:00Z","updated_at":"2026-12-30T18:00:00Z",
+                "labels":[1],"names":[if held {"hold"} else {"tooling"}]});
+            let sent = labels
+                .publish(Draft::new("evt.forge.issue", label).about(about))
+                .await
+                .unwrap();
+            if held {
+                blocking = Some(sent.place.seq);
             }
         }
         r.open("before", &push);
@@ -458,12 +496,7 @@ async fn only_unrelated_turns_let_both_refs_advance() {
             let refusal: Refusal = serde_json::from_str(line.trim()).unwrap();
             assert_eq!(refusal.nonce.as_deref(), body["nonce"].as_str());
             if case != "legacy" {
-                assert_eq!(
-                    refusal.hub.map(|h| h.found),
-                    withdrawal,
-                    "{}",
-                    refusal.reason
-                );
+                assert_eq!(refusal.hub.map(|h| h.found), blocking, "{}", refusal.reason);
             } else {
                 assert_eq!(refusal.hub.unwrap().subject, "evt.bridge.turn");
             }

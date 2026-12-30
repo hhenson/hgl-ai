@@ -235,8 +235,10 @@ fn check_gate(gate: &[Pass], bounds: &[Bound]) -> Result<()> {
 }
 
 impl super::hub::Tasks {
+    /// Verify what the mark claims of its destination, and keep what the
+    /// members rest on for the last check of the hub.
     pub(super) fn destination(
-        &self,
+        &mut self,
         dir: &Path,
         cfg: &super::Config,
         main: &Update,
@@ -265,7 +267,9 @@ impl super::hub::Tasks {
             .to_owned(),
             Landing::Train(t) | Landing::Units(t, _) => t.tree.clone(),
         };
-        work::scoped::verify(cfg, self, owner, dir, land, &tree, repository.as_ref())
+        self.related =
+            work::scoped::verify(cfg, self, owner, dir, land, &tree, repository.as_ref())?;
+        Ok(())
     }
 }
 
