@@ -9,6 +9,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::OnceLock,
 };
 hgl_ai_kit::command_player_test!();
 #[path = "ask/mod.rs"]
@@ -748,9 +749,33 @@ fn assert_writer(r: &Value, j: &Value, start: &str) {
 
 impl Fixture {
     fn use_real_tree(&mut self) {
-        let build_dir = std::env::var_os("HGL_AI_BUILD_DIR")
-            .expect("run the Roles integration recipe to build Tree");
-        let binary = PathBuf::from(build_dir).join("tree/debug/tree");
+        static TREE: OnceLock<PathBuf> = OnceLock::new();
+        let binary = TREE.get_or_init(|| {
+            let build_dir = std::env::var_os("HGL_AI_BUILD_DIR")
+                .expect("run the Roles integration recipe to build Tree");
+            let target = PathBuf::from(build_dir).join("tree");
+            let output = Command::new(env!("CARGO"))
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .args([
+                    "build",
+                    "--locked",
+                    "--manifest-path",
+                    "../tree/Cargo.toml",
+                    "--bin",
+                    "tree",
+                    "--target-dir",
+                ])
+                .arg(&target)
+                .env_remove("CARGO_BUILD_BUILD_DIR")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "could not build Tree: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            target.join("debug/tree")
+        });
         assert!(
             binary.is_file(),
             "missing staged Tree at {}",

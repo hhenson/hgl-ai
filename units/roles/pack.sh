@@ -1,18 +1,7 @@
 #!/bin/sh
-set -eu
-# The shared integration recipe calls this hook without arguments, even with a build ID.
-if [ "$#" -eq 0 ]; then
-    cargo build --locked --manifest-path ../tree/Cargo.toml --bin tree \
-        --target-dir "${HGL_AI_BUILD_DIR:?}/tree"
-    # An earlier builder recipe also calls this script without arguments and needs
-    # the release pack. The current release recipe passes --release.
-    [ -n "${HGL_AI_BUILD_ID:-}" ] || exit 0
-else
-    [ "$#" -eq 1 ] && [ "$1" = --release ] || exit 2
-fi
-
 # Build the program and the tests that the builder packs: each one that Cargo's messages
 # name here.
+set -eu
 work=$(mktemp -d "${HGL_AI_BUILD_DIR:?}/pack.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 # The program is the release build. The tests have Cargo's test profile, as the gate's

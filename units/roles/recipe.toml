@@ -16,7 +16,7 @@ time = "30m"
 
 [[step]]
 name = "compile"
-run = "sh pack.sh --release"
+run = "sh pack.sh"
 parser = "cargo"
 needs = ["tool:cargo", "tool:jq", "step:clippy"]
 memcap_gb = 8
