@@ -425,6 +425,10 @@ pub trait Executor: Send + Sync {
     /// The last attempt of `step` is over. `keep` its changes for a step that
     /// builds on it.
     fn settle(&self, _step: &StepSpec, _keep: bool) {}
+    /// Why no host can start `script`, the `run` of a step, whatever the pack has.
+    fn check_command(&self, _script: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// Run one step, its stdout and stderr together in `log` (a local file).
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun;
     /// Copy the files matching `patterns` (relative to the step's `cwd`; `$VAR` from

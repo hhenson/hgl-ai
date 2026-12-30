@@ -4,10 +4,13 @@
 mod fetch;
 pub mod hub;
 use super::{BuilderRoot, Checkout, Directory, Lock};
-use crate::build::{BuildStatus, check_build_id};
+use crate::{
+    build::{BuildStatus, check_build_id},
+    settled::{self, Outcome},
+};
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::windows::{identity, job};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     ffi::OsStr,
@@ -87,8 +90,9 @@ pub fn serve(root: &Path, flag: &OsStr, path: &OsStr) -> Result<()> {
         let line = line?;
         let mut i = 0;
         while i < owners.len() {
-            if owners[i].try_wait()?.is_some() {
-                failed |= !owners.swap_remove(i).wait()?.success();
+            if let Some(status) = owners[i].try_wait()? {
+                failed |= !status.success();
+                owners.swap_remove(i);
             } else {
                 i += 1;
             }
@@ -238,12 +242,6 @@ fn cancel(file: &File) -> Result<()> {
     Ok(())
 }
 
-#[derive(Serialize, Deserialize)]
-struct Outcome {
-    status: BuildStatus,
-    code: Option<i32>,
-}
-
 enum Inspect {
     Status,
     Wait,
@@ -277,14 +275,7 @@ fn inspect(root: &BuilderRoot, id: &str, query: Inspect) -> Result<Value> {
     if let Some(head) = record.strip_prefix(b"fetch ") {
         return fetch::published(root, id, std::str::from_utf8(head)?, query);
     }
-    let result = match record.as_slice() {
-        [] => bail!("unknown build"),
-        b"\n" => Outcome {
-            status: BuildStatus::Stopped,
-            code: None,
-        },
-        bytes => serde_json::from_slice(bytes)?,
-    };
+    let result = settled::decode(&record)?;
     Ok(json!({"id":id, "status":result.status, "code":result.code}))
 }
 
@@ -330,10 +321,11 @@ pub fn own(
             .stdout(Stdio::null());
         let name = target.to_str().context("invalid step")?;
         let outcome = checkout.with_step(name, |held, bytes| {
-            execute(&mut worker, bytes, held, &stop, || admit(b"\n"))
+            execute(&mut worker, bytes, held, &stop, || admit(settled::ADMITTED))
         })?;
         drop(checkout);
-        serde_json::to_writer(&mut record, &outcome)?;
+        let bytes = serde_json::to_vec(&outcome)?;
+        record.write_all(&bytes)?;
         record.sync_data()?;
         Ok(())
     };

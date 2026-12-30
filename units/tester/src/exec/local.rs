@@ -89,12 +89,50 @@ pub struct Local {
     pub states: state::States,
 }
 
+/// What [`packed_command`] accepts. The README lists the same forms.
+#[cfg(unix)]
+const FORMS: &str = "accepted, joined by `&&`: `cd DIR`, `tar -xf artifacts/PATH`, \
+    a program with a slash in its name; the last is a program; paths are relative, no `..`";
+
+/// A part of `run` for a reason, which can go into the message of a failed test: without
+/// credentials and absolute paths. Each reader escapes the reason again, so nothing here
+/// needs that and the text does not grow. The forms have to fit behind it where it is cut.
+///
+/// Where an absolute path starts in a script, an option or a URL is not guessed. An argument
+/// with a slash has to be a plain relative path, or the part has no excerpt.
+#[cfg(unix)]
+fn excerpt(args: &[String]) -> Option<String> {
+    let name = |c: char| c.is_ascii_alphanumeric() || "._-/".contains(c);
+    let relative = |arg: &String| !arg.starts_with(['/', '-']) && arg.chars().all(name);
+    if !args.iter().all(|arg| !arg.contains('/') || relative(arg)) {
+        return None;
+    }
+    let plain = |c: char| match c {
+        '\'' | '"' => '`',
+        '\\' => '?',
+        c if c.is_whitespace() => ' ',
+        c if !crate::redact::is_plain(c.encode_utf8(&mut [0; 4])) => '?',
+        c => c,
+    };
+    let text = crate::redact::redact(&args.join(" "));
+    let text: String = text.chars().map(plain).collect();
+    Some(crate::redact::shared(&text, &[], 50))
+}
+
 // Run packed entry points with literal arguments. Some packs first unpack a
 // declared tar file and change directory before running several suites.
+// The driver asks this of each step that is due before the first one starts.
 #[cfg(unix)]
 pub(crate) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> {
-    let invalid = || std::io::Error::other("expected a packed test program");
-    let words = shlex::split(script).ok_or_else(invalid)?;
+    let invalid = |why: &str| std::io::Error::other(format!("{why}; {FORMS}"));
+    let mut lexer = shlex::Shlex::new(script);
+    let words: Vec<String> = lexer.by_ref().collect();
+    if lexer.had_error {
+        // The words before the open one are whole.
+        let part = 1 + words.iter().filter(|word| *word == "&&").count();
+        let why = format!("a quote or an escape in part {part} of `run` is not closed");
+        return Err(invalid(&why));
+    }
     let directory = |s: &str| {
         !s.is_empty()
             // `cd -` and `cd -P` are no names. A path is joined to where the step is.
@@ -110,7 +148,7 @@ pub(crate) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> 
     let relative = |s: &str| s.contains('/') && directory(s);
     let mut commands = Vec::new();
     let mut program = false;
-    for args in words.split(|s| s == "&&") {
+    for (index, args) in words.split(|s| s == "&&").enumerate() {
         program = match args {
             [cd, path] if cd == "cd" && directory(path) => false,
             [tar, flags, path]
@@ -122,12 +160,21 @@ pub(crate) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> 
                 false
             }
             [path, ..] if relative(path) => true,
-            _ => return Err(invalid()),
+            [] => return Err(invalid(&format!("part {} of `run` is empty", index + 1))),
+            _ => {
+                let part = match excerpt(args) {
+                    Some(text) => format!("`{text}`"),
+                    None => format!("part {} of `run`", index + 1),
+                };
+                return Err(invalid(&format!("{part} is not accepted")));
+            }
         };
         commands.push(args.to_vec());
     }
     if !program {
-        return Err(invalid());
+        let last = commands.last().and_then(|args| excerpt(args));
+        let last = last.map(|text| format!(" `{text}`")).unwrap_or_default();
+        return Err(invalid(&format!("the last part{last} is no program")));
     }
     Ok(commands)
 }
@@ -371,6 +418,11 @@ impl Executor for Local {
     }
     fn settle(&self, step: &StepSpec, keep: bool) {
         self.states.settle(&step.name, keep);
+    }
+
+    #[cfg(unix)]
+    fn check_command(&self, script: &str) -> Result<(), String> {
+        packed_command(script).map(drop).map_err(|e| e.to_string())
     }
 
     #[cfg(windows)]
@@ -869,6 +921,96 @@ fn only_packed_programs_are_test_commands() {
     assert!(
         packed_command("tar -xf artifacts/build/test.tar && cd units/demo && tests/check").is_ok()
     );
+}
+
+/// hgl-ai#7140: the author of a step could not see which part was wrong, nor what is right.
+#[cfg(unix)]
+#[test]
+fn a_refused_command_names_its_part_and_the_accepted_forms() {
+    let long = format!("cargo {}", "x".repeat(400));
+    let controls = format!("cargo '{}'", "\u{1b}".repeat(50));
+    let quotes = format!("cargo '{}'", "\"".repeat(50));
+    let long_cd = format!("cd {}", "x".repeat(400));
+    let members = "`tar -xf artifacts/x/x.tar.gz one two` is not accepted; ";
+    for (script, part) in [
+        (
+            "tar -xf artifacts/x/x.tar.gz one two && tests/check",
+            members,
+        ),
+        ("tar -xf artifacts/x/x.tar.gz one two", members),
+        (
+            "tar -xf build/x.tar && tests/check",
+            "`tar -xf build/x.tar` is not accepted; ",
+        ),
+        (
+            "tests/check && cd .. && tests/more",
+            "`cd ..` is not accepted; ",
+        ),
+        (
+            "tests/check && cd units",
+            "the last part `cd units` is no program; ",
+        ),
+        ("tests/check &&", "part 2 of `run` is empty; "),
+        ("", "part 1 of `run` is empty; "),
+        (
+            "tests/first && tests/second 'arg && more",
+            "a quote or an escape in part 2 of `run` is not closed; ",
+        ),
+        (
+            "tests/check one\\",
+            "a quote or an escape in part 1 of `run` is not closed; ",
+        ),
+        // Quotes do not keep `&&` in an argument.
+        ("tests/check '&&'", "part 2 of `run` is empty; "),
+        (long.as_str(), "`cargo xxx"),
+        (controls.as_str(), "`cargo ????"),
+        (quotes.as_str(), "`cargo ````"),
+        (long_cd.as_str(), "the last part `cd xxx"),
+        ("cd 'an example/x'", "the last part is no program; "),
+        (
+            "cargo test units/a ../b",
+            "`cargo test units/a ../b` is not accepted; ",
+        ),
+        // The message of a failed test keeps other paths, so a part that can have an absolute
+        // one is told by its number.
+        (
+            "/srv/example/../check --all",
+            "part 1 of `run` is not accepted; ",
+        ),
+        (
+            "tests/a && //srv/example/check",
+            "part 2 of `run` is not accepted; ",
+        ),
+        (
+            "'///srv/an example/check' --all",
+            "part 1 of `run` is not accepted; ",
+        ),
+        (
+            "cargo --root=//srv/example",
+            "part 1 of `run` is not accepted; ",
+        ),
+        ("cargo -I/srv/example", "part 1 of `run` is not accepted; "),
+        (
+            "cargo '\"/srv/example\"'",
+            "part 1 of `run` is not accepted; ",
+        ),
+        (
+            "tests/a && sh -c 'case x in x)//srv/example;; esac'",
+            "part 2 of `run` is not accepted; ",
+        ),
+    ] {
+        let why = packed_command(script).unwrap_err().to_string();
+        assert!(why.starts_with(part), "{script}: {why}");
+        assert!(why.ends_with(FORMS), "{script}: {why}");
+        assert!(!why.contains("srv"), "{script}: {why}");
+        // The launcher cuts it twice, and the hub's copy again behind the longer of the two
+        // starts. Nothing is lost or escaped on the way.
+        let launcher = crate::redact::single_line(&why, 240);
+        assert_eq!(crate::redact::single_line(&launcher, 240), why);
+        let reason = format!("test command could not start: {why}");
+        assert_eq!(crate::redact::shared(&reason, &[], 300), reason);
+        assert_eq!(crate::redact::shared_lines(&reason, &[]), reason);
+    }
 }
 
 #[cfg(unix)]

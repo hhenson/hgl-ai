@@ -115,6 +115,7 @@ fn from_mark(mark: &str) -> Result<Kept> {
         read: None,
         state: State::Landed,
         over: None,
+        scoped: None,
         primary: train.receiver.clone(),
         nonce: train.nonce.clone(),
         mark: "8".repeat(40),
@@ -225,6 +226,99 @@ fn flow_restart_keeps_tasks_and_exceptions_with_or_without_a_gate() -> Result<()
         raw["attempt"]["review"]["judged"]["exceptions"] =
             json!([{"proof":"signed","kind":"omitted"}]);
         assert!(Journal::restore("demo", &raw).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_scoped_restart_keeps_each_task_and_refuses_another_decision() -> Result<()> {
+    for mark in [
+        include_str!("../../../../../contracts/lander/landing-attempt.v7.examples/ok/units.json"),
+        include_str!(
+            "../../../../../contracts/lander/landing-attempt.v7.examples/ok/one-member.json"
+        ),
+    ] {
+        let raw = from_mark(mark)?.value()?;
+        let kept = Journal::restore("demo", &raw)?;
+        assert_eq!(kept.value()?, raw);
+        let record = kept.attempt.unwrap();
+        let members = &record.train.as_ref().unwrap().attempt.land.members;
+        for (event, member) in record.events()?.iter().zip(members) {
+            assert_eq!(event.about.as_ref().unwrap().issue, member.issue);
+            assert!(event.body.get("judged").is_none());
+        }
+        for (path, value) in [
+            ("/attempt/train/remaining", json!(false)),
+            ("/attempt/train/attempt/land/members/0/issue", json!(99)),
+            ("/attempt/train/attempt/land/mode", json!("repository")),
+            ("/attempt/train/attempt/land/repo", json!("other")),
+        ] {
+            let mut bad = raw.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(Journal::restore("demo", &bad).is_err(), "{path}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_scoped_repository_train_matches_only_a_gate_of_the_repository() -> Result<()> {
+    let mut kept = from_mark(include_str!(
+        "../../../../../contracts/lander/landing-attempt.v7.examples/ok/train.json"
+    ))?;
+    let mut gate = kept.train_gate.take().unwrap();
+    let train = &kept
+        .attempt
+        .as_ref()
+        .unwrap()
+        .train
+        .as_ref()
+        .unwrap()
+        .attempt;
+    assert!(!gate.matches_mark(train));
+    for member in &mut gate.members {
+        member.targets.clear();
+    }
+    gate.platforms = vec!["linux-x86_64".into()];
+    assert!(gate.matches_mark(train));
+    Ok(())
+}
+
+#[test]
+fn a_scoped_single_restarts_only_with_the_mark_of_its_own_landing() -> Result<()> {
+    let mut kept = dispatch(true)?;
+    kept.train_gate = None;
+    kept.train_place = false;
+    kept.train.clear();
+    let record = kept.attempt.as_mut().unwrap();
+    record.train = None;
+    let mut mark: Value = serde_json::from_str(include_str!(
+        "../../../../../contracts/lander/landing-attempt.v6.examples/ok/rules.json"
+    ))?;
+    mark["receiver"] = json!(record.primary);
+    mark["nonce"] = json!(record.nonce);
+    mark["land"]["pr"] = json!(record.staged.pr);
+    mark["land"]["base"] = json!(record.staged.main);
+    mark["land"]["head"] = json!(record.staged.head);
+    record.scoped = Some(Box::new(Attempt::of_message(&format!(
+        "lander mark\n\n{mark}\n"
+    ))?));
+    let raw = kept.value()?;
+    let restored = Journal::restore("demo", &raw)?;
+    assert_eq!(restored.value()?, raw);
+    let events = restored.attempt.unwrap().events()?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].about.as_ref().unwrap().issue, Some(7));
+    for (path, value) in [
+        ("/attempt/scoped/v", json!(1)),
+        ("/attempt/scoped/nonce", json!("another-attempt")),
+        ("/attempt/scoped/land/issue", json!(99)),
+        ("/attempt/scoped/land/repo", json!("other")),
+        ("/attempt/scoped/land/head", json!("7".repeat(40))),
+    ] {
+        let mut bad = raw.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        assert!(Journal::restore("demo", &bad).is_err(), "{path}");
     }
     Ok(())
 }
@@ -532,6 +626,23 @@ fn each_member_takes_its_own_share_of_one_proof_and_the_mark_takes_it_all() -> R
         proofs[4].records,
         BTreeMap::from([("doc.builder.build.5".into(), 5)])
     );
+
+    assert_eq!(work.scope(), Some(attempt::Mode::Units));
+    work.passes[0].kept = true;
+    assert_eq!(work.scope(), Some(attempt::Mode::Units));
+    let targets = std::mem::take(&mut work.gate.members[0].targets);
+    work.gate.platforms = both.to_vec();
+    assert_eq!(work.scope(), None);
+    work.passes[0].kept = false;
+    assert_eq!(work.scope(), Some(attempt::Mode::Repository));
+    work.stack = true;
+    assert_eq!(work.scope(), None);
+    work.stack = false;
+    let last = work.gate.members.pop().unwrap();
+    assert_eq!(work.scope(), None);
+    work.gate.members.push(last);
+    work.gate.platforms.clear();
+    work.gate.members[0].targets = targets;
 
     let mut other = second.clone();
     other.merge = "7".repeat(40);

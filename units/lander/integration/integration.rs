@@ -165,6 +165,8 @@ async fn push(
         created: Time::UNIX_EPOCH,
     };
     let land = Land {
+        repo: None,
+        issue: None,
         pr: staged.pr,
         base: staged.main.clone(),
         head: staged.head.clone(),
@@ -345,6 +347,7 @@ impl Peers {
             issues: &NO_ISSUES,
             risk_wait: chrono::Duration::seconds(30),
             write_v5: false,
+            write_scoped: false,
             hold_labels: &|| HOLD_LABELS.to_vec(),
             limits: Limits::default(),
             unit: "demo",

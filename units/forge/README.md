@@ -987,7 +987,7 @@ recorded setter, reason and deadline.
 
 Version 6 adds a repository and task to a rules single. Version 7 adds
 them to repository and unit trains. Each PR has its own task. Versions
-5, 6 and 7 can pass a later unrelated bridge turn. Other versions keep the strict
+5, 6 and 7 can pass a [later event of other work](#later-events). Other versions keep the strict
 subject check even with extra fields. The protected landing settings
 must be available locally. The destination, gate mode, settings digest,
 review dependencies and each member's source and merge must still agree.
@@ -1013,12 +1013,43 @@ same tree. Its gate still names the PR head and base.
 Check for later document changes and confirm stream identity before
 reporting a blocking place. Take one
 EVT tail and read each sequence after the earliest event bound through
-that tail. Apply each subject's own bound. Only a valid v2 or v3 bridge
-turn whose names agree and miss every member's task and PR can pass a
-later match. Recheck stream identity and coverage even for an empty
+that tail. Apply each subject's own bound. Only an event of other work
+can pass a later match. Recheck stream identity and coverage even for an empty
 interval. A later arrival follows this decision. Refusal leaves both
 refs unchanged. For a readable scoped nonce look for `hgl-refused-v2 `
 and the first blocking event. A gap or unreadable place has no hub row.
+
+#### Later events
+
+A later event of a bound subject refuses the push unless the receiver can
+prove that it is of other work (#7131). So traffic on other issues does not
+hold a landing.
+
+- A bridge turn passes if it is a valid v2 or v3 turn whose names agree and
+  miss every member's task and PR.
+- An event of the forge, a role, the coordinator, the builder or the tester
+  passes if its own unit sent it, in a version that the receiver has. It names
+  one repository throughout and at least one issue or PR there. None of them is
+  a member's PR or task, an issue that the Forge facts cover or one that a
+  member's bound risk record names, in any repository and under both names of
+  a moved issue. That includes an issue that only the record's memory of seen
+  labels names. The receiver and the adaptor share this list.
+- No field of the event that states a commit or a piece of work has a head, a
+  merge or the tree of the train, or a build or run that the attempt binds. The
+  text of a comment, a title or a label is no such field.
+- A build or a test run without an issue or a PR passes only if its body states
+  another repository than the train's, its own ID, a head or a build, and the
+  purpose `release`, `artifact` or `nightly`. The rule on commits and work above
+  applies to it too.
+- If a risk record does not know what a PR closes, only turns can pass. A seen
+  label that did not fit in it holds no other event: it only matters for the
+  labels of the issues and PRs that the record covers, and they still refuse.
+- Documents get no exception: rules and freezes, risk, owner questions, builds
+  and test runs. Nor do the locked PR, its labels, reviews and visit.
+
+Any other event without an issue or a PR still refuses, such as that of a
+release build of the train's own repository. Attempts of versions 1, 2 and 4
+refuse every later event.
 
 Deploy lander and log readers for both refusal prefixes (#6917) before
 this receiver emits v2. Deploy this receiver (#6845), the install access

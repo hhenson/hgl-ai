@@ -270,6 +270,14 @@ impl Fleet {
         Ok(())
     }
 
+    /// Have the lander write the marks that name each task.
+    pub fn scoped(&self) -> Result<()> {
+        let file = self.dir.path().join("host.toml");
+        let text = std::fs::read_to_string(&file)?;
+        let text = text.replacen("[lander]\n", "[lander]\nwrite_scoped=true\n", 1);
+        Ok(std::fs::write(&file, text)?)
+    }
+
     pub fn wide(&self, wide: &str) -> Result<()> {
         let file = self.dir.path().join("host.toml");
         let text = std::fs::read_to_string(&file)?;

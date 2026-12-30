@@ -1,7 +1,7 @@
 use crate::build::{StepStatus, Summary};
 use crate::lane::LogLocation;
 use crate::parse::xml;
-use crate::pieces::{byte_range, masked};
+use crate::pieces::{byte_range, masked, readable};
 use hgl_ai_kit::failure_log::{self, CheckoutPaths};
 use serde_json::Value;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
@@ -238,14 +238,7 @@ fn redacted_reader(
         let stop = (range.end.min(end) - offset) as usize;
         let continued = n as u64 == MAX_REDACTION_LINE && !line.ends_with(b"\n");
         // Preserve byte offsets when a compiler emits a non-UTF-8 diagnostic.
-        let mut at = 0;
-        while let Err(e) = std::str::from_utf8(&line[at..]) {
-            at += e.valid_up_to();
-            let count = e.error_len().unwrap_or(line.len() - at);
-            line[at..at + count].fill(b'?');
-            at += count;
-        }
-        let text = std::str::from_utf8(&line).unwrap();
+        let text = readable(&mut line);
         let decoded = xml::unescape(text);
         let upper = decoded.to_ascii_uppercase();
         let began = upper.rfind("-----BEGIN ");
@@ -268,7 +261,7 @@ fn redacted_reader(
                 if !output.ends_with(b"[redacted]") {
                     output.extend_from_slice(b"[redacted]");
                 }
-                if !private && line[stop - 1] == b'\n' {
+                if !private && text.as_bytes()[stop - 1] == b'\n' {
                     output.push(b'\n');
                 }
             } else if start == 0

@@ -13,6 +13,7 @@ use super::step::{Completion, StepContext};
 use super::{Driven, FailurePolicy, FailureSource};
 use crate::exec::{Cancel, HostError, StepSpec};
 
+use crate::parse::Parsed;
 use crate::recipe::{Need, Step};
 use crate::selection::StepPlan;
 use crate::summary::{Collect, overall};
@@ -270,6 +271,59 @@ impl<'a> Schedule<'a> {
         }
         self.slots[index].summary = Some(st);
         false
+    }
+
+    /// Fail each step that is due and whose command no host can start, and leave out the
+    /// others. The cause is in the change, so the run is a result and is not asked for again
+    /// (hgl-ai#7140).
+    fn refuse_commands(&mut self, ctx: &StepContext<'_>, external: &Cancel, child: &Cancel) {
+        // A finding answers for each of its programs: one that cannot start has no result, and
+        // the others still have theirs.
+        if ctx.opts.program_ids.is_some() || external.is_cancelled() {
+            return;
+        }
+        let mut due: Vec<bool> = Vec::with_capacity(self.slots.len());
+        for index in 0..self.slots.len() {
+            let slot = &self.slots[index];
+            // Prerequisites come first. A step behind one that is left out does not start.
+            let starts = !slot.plan.is_skipped()
+                && slot.missing.is_none()
+                && slot.deps.iter().all(|&dep| due[dep]);
+            due.push(starts);
+            if !starts {
+                continue;
+            }
+            let step = slot.step;
+            let script = step
+                .run_for(ctx.exec.platform())
+                .expect("planned steps run here");
+            let Err(why) = ctx.exec.check_command(script) else {
+                continue;
+            };
+            let why = format!("test command cannot start: {why}");
+            let mut st = StepSummary::new(&step.name, StepStatus::Fail);
+            st.index = u32::try_from(index + 1).ok();
+            st.selection = slot.plan.selection;
+            st.trigger_skip = slot.plan.trigger_skip;
+            st.reason = Some(why.clone());
+            let parsed = Parsed {
+                tests: vec![super::failed::of_step(&step.name, why, 0..0)],
+                ..Default::default()
+            };
+            self.findings[index].add(&step.name, parsed);
+            self.slots[index].summary = Some(st);
+            self.failed_step.get_or_insert_with(|| step.name.clone());
+        }
+        if self.failed_step.is_none() {
+            return;
+        }
+        Collect::fill_ordered(&self.findings, &mut self.summary);
+        self.stopped_by_failure = true;
+        for index in 0..self.slots.len() {
+            if self.slots[index].summary.is_none() {
+                self.prepare(index, ctx, external, child, Some(FailurePolicy::default()));
+            }
+        }
     }
 
     fn dispatch(&mut self, index: usize, permit: Option<Permit>) -> Dispatch {
@@ -614,6 +668,7 @@ pub(super) fn run(
         }
     }
     state.stated = state.ended();
+    state.refuse_commands(ctx, external, &child);
     // Serialize the launch decision with delivery of a stopping completion.
     // Neither preparation nor a potentially blocking progress callback holds this lock.
     let closing = &Mutex::new(Closing::default());
@@ -801,7 +856,6 @@ mod tests {
     use crate::driver::scripted::Script;
     use crate::driver::{Meta, Options, start};
     use crate::exec::{StepRun, Workspace};
-    use crate::parse::Parsed;
     use crate::recipe::Recipe;
 
     fn completion(name: &str, status: StepStatus) -> Completion {

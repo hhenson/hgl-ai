@@ -13,6 +13,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[cfg(any(windows, test))]
+pub(crate) mod stream;
+
 // Hub reads must be bounded even if a different root reuses the build ID.
 pub(crate) const MAX_STATUS: u64 = 4 << 20;
 
@@ -23,25 +26,37 @@ pub(crate) fn read_local_result(file: &mut std::fs::File) -> serde_json::Result<
     serde_json::from_reader(std::io::BufReader::new(file))
 }
 
+/// The result is there, but it is too large to read for the hub.
+#[cfg(any(windows, test))]
+#[derive(Debug, thiserror::Error)]
+#[error("result manifest exceeds the hub limit")]
+pub(crate) struct ManifestTooLarge;
+
 #[cfg(any(windows, test))]
 pub(crate) fn read_hub_result(file: &mut std::fs::File) -> anyhow::Result<serde_json::Value> {
     use anyhow::Context;
-    read_status(file)?.context("invalid result manifest")
+    let data = read_bounded(file)?.ok_or(ManifestTooLarge)?;
+    serde_json::from_slice(&data).context("invalid result manifest")
 }
 
 pub(crate) fn read_status<T: serde::de::DeserializeOwned>(
     file: &mut std::fs::File,
 ) -> std::io::Result<Option<T>> {
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > MAX_STATUS {
+    if !file.metadata()?.is_file() {
         return Ok(None);
     }
-    let mut data = Vec::with_capacity(meta.len() as usize);
+    Ok(read_bounded(file)?.and_then(|data| serde_json::from_slice(&data).ok()))
+}
+
+/// The whole file, or nothing if it is over [`MAX_STATUS`].
+fn read_bounded(file: &mut std::fs::File) -> std::io::Result<Option<Vec<u8>>> {
+    let len = file.metadata()?.len();
+    if len > MAX_STATUS {
+        return Ok(None);
+    }
+    let mut data = Vec::with_capacity(len as usize);
     file.take(MAX_STATUS + 1).read_to_end(&mut data)?;
-    if data.len() as u64 > MAX_STATUS {
-        return Ok(None);
-    }
-    Ok(serde_json::from_slice(&data).ok())
+    Ok((data.len() as u64 <= MAX_STATUS).then_some(data))
 }
 
 pub const MAX: u64 = 64 << 10;
@@ -112,14 +127,35 @@ pub(crate) fn reply(
     Ok(reply)
 }
 
+/// Put `?` for each byte that is not UTF-8, as a tool in another code page writes them.
+/// The offsets stay.
+pub(crate) fn readable(data: &mut [u8]) -> &str {
+    let mut at = 0;
+    while let Err(e) = std::str::from_utf8(&data[at..]) {
+        at += e.valid_up_to();
+        let count = e.error_len().unwrap_or(data.len() - at);
+        data[at..at + count].fill(b'?');
+        at += count;
+    }
+    std::str::from_utf8(data).expect("invalid bytes were replaced")
+}
+
 pub(crate) fn masked(source: &str) -> Masked<'_> {
-    let Cow::Owned(decoded) = xml::unescape(source) else {
+    masked_view(source, 0, source, 0)
+}
+
+/// Mask `source` by its own text and by that of `view` with its XML decoded. Both end in the
+/// same text, each after a prefix of the given length.
+fn masked_view<'a>(source: &'a str, before: usize, view: &str, view_before: usize) -> Masked<'a> {
+    let decoded = xml::unescape(view);
+    if matches!(decoded, Cow::Borrowed(_)) && view == source {
         return Masked::new(source, std::iter::empty());
-    };
-    let mut offset = xml::original_offsets(source);
+    }
+    let mut offset = xml::original_offsets(view);
+    let mut at = |n| before + offset(n).saturating_sub(view_before);
     Masked::new(
         source,
-        sensitive_ranges(&decoded).map(|m| offset(m.start)..offset(m.end)),
+        sensitive_ranges(&decoded).map(|m| at(m.start)..at(m.end)),
     )
 }
 
@@ -151,9 +187,15 @@ fn only_hub_reads_of_a_fetch_result_have_a_status_limit() {
     assert_eq!(read_hub_result(&mut file).unwrap(), serde_json::json!({}));
     file.write_all(b" ").unwrap();
     file.rewind().unwrap();
-    assert!(read_hub_result(&mut file).is_err());
+    let large = read_hub_result(&mut file).unwrap_err();
+    assert!(large.is::<ManifestTooLarge>());
     file.rewind().unwrap();
     assert_eq!(read_local_result(&mut file).unwrap(), serde_json::json!({}));
+    file.set_len(1).unwrap();
+    file.rewind().unwrap();
+    let invalid = read_hub_result(&mut file).unwrap_err();
+    assert!(!invalid.is::<ManifestTooLarge>());
+    assert_eq!(invalid.to_string(), "invalid result manifest");
 }
 
 #[cfg(test)]

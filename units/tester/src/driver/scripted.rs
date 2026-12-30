@@ -7,6 +7,7 @@ use crate::exec::{Cancel, Executor, HostError, StepRun, StepSpec, Workspace};
 use crate::recipe::Recipe;
 
 mod after_failure;
+mod commands;
 mod failed;
 mod repeats;
 mod scope;
@@ -40,6 +41,12 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
             STOP_IN_PROBE.take().expect("armed by the test").cancel();
         }
         matches!(tool, "sandboxed" | "stopped-while-probing").then(|| "denied here".into())
+    }
+    fn check_command(&self, script: &str) -> Result<(), String> {
+        match script {
+            "unstartable" => Err("`unstartable` is not accepted".into()),
+            _ => Ok(()),
+        }
     }
     fn run_step(&self, _: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
         (self.0)(step, log, cancel)

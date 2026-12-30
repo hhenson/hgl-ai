@@ -215,6 +215,7 @@ pub(crate) async fn verdict(
     let mut pass = DispatchPass {
         build: built.place.seq,
         verdict: tested.place.seq,
+        kept: true,
         ..Default::default()
     };
     for (kind, doc) in [(BUILD, build), (RUN, run)] {

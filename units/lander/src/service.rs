@@ -3226,6 +3226,7 @@ impl Lander {
     ) -> Gate<'a> {
         Gate {
             write_v5: s.write_v5,
+            write_scoped: s.write_scoped,
             asked,
             events: &view.events,
             passed: &view.passed,

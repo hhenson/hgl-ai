@@ -382,7 +382,7 @@ pub(super) fn serve(place: &Place, text: &str) -> Result<()> {
 
 fn held(place: &Place, text: &str) -> Result<()> {
     outlast_sigterm()?;
-    let ask: Request = serde_json::from_str(text)?;
+    let mut ask: Request = serde_json::from_str(text)?;
     let land = &ask.land;
     let cfg = &ask.cfg;
     let limit = wait(&cfg.answer_wait)?;
@@ -406,7 +406,7 @@ fn held(place: &Place, text: &str) -> Result<()> {
         ask.receiver == identity(place, &ask.dir, ask.repo)?,
         "the attempt names another receiver"
     );
-    if let Some(tasks) = &ask.tasks {
+    if let Some(tasks) = &mut ask.tasks {
         let main = ask
             .all
             .iter()
