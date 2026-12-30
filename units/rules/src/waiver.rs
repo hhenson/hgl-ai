@@ -126,6 +126,12 @@ async fn binding_at(
         ) && when <= at
             && latest.is_none_or(|(prev, _)| (when, place) > prev)
         {
+            if let Some(push) = doc.value["push"].as_u64()
+                && let Some(receipt) = h.doc_get(&receipt_key(token, pr, push)).await?
+                && receipt.value["issue"].as_u64() != Some(issue)
+            {
+                continue;
+            }
             latest = Some(((when, place), pr));
         }
     }
@@ -147,13 +153,7 @@ fn merge_push(visits: &mut Vec<Value>, incoming: &Value) {
         .iter_mut()
         .find(|visit| visit["push"] == incoming["push"])
     {
-        let attribution_place = visit["issue_place"].as_u64().or(visit["place"].as_u64());
-        if incoming["issue"].is_u64()
-            && (!visit["issue"].is_u64() || incoming["place"].as_u64() > attribution_place)
-        {
-            visit["issue"] = incoming["issue"].clone();
-            visit["issue_place"] = incoming["place"].clone();
-        }
+        merge_attribution(visit, incoming);
     } else {
         visits.push(incoming.clone());
     }
@@ -164,6 +164,77 @@ fn merge_push(visits: &mut Vec<Value>, incoming: &Value) {
         let seen = heads.entry(visit["issue"].as_u64()).or_default();
         seen.len() < 2 && seen.insert(visit["head"].as_str().unwrap_or_default().to_owned())
     });
+}
+
+fn merge_attribution(visit: &mut Value, incoming: &Value) {
+    let attribution_place = visit["issue_place"].as_u64().or(visit["place"].as_u64());
+    let incoming_place = incoming["issue_place"]
+        .as_u64()
+        .or(incoming["place"].as_u64());
+    if incoming["issue"].is_u64()
+        && (!visit["issue"].is_u64() || incoming_place > attribution_place)
+    {
+        visit["issue"] = incoming["issue"].clone();
+        visit["issue_place"] = json!(incoming_place);
+    }
+}
+
+fn receipt_key(token: &str, pr: u64, push: u64) -> String {
+    format!("doc.rules.waiver-push-receipt.{token}.{pr}.{push}")
+}
+
+async fn remember_binding(h: &dyn Hub, token: &str, pr: u64, visit: &Value) -> Result<()> {
+    let Some(head) = visit["head"].as_str() else {
+        return Ok(());
+    };
+    if let (Some(issue), Some(place)) = (visit["issue"].as_u64(), visit["place"].as_u64()) {
+        let prefix = binding_prefix(token, issue, head);
+        let key = format!("{prefix}{place}");
+        let value = json!({"pr":pr,"at":visit["at"],"place":place,"push":visit["push"]});
+        store::cas(h, &key, value, None).await?;
+    } else {
+        let seen = legacy_head_key(token, pr, head);
+        if h.doc_get(&seen).await?.is_none() {
+            store::cas(h, &seen, json!({"at":visit["at"]}), None).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Compaction may forget a visit, but must never forget its original
+/// observation or attribution when another delivery names that push.
+async fn remember_push(
+    h: &dyn Hub,
+    token: &str,
+    pr: u64,
+    push: u64,
+    incoming: &Value,
+    visits: &[Value],
+) -> Result<Option<Value>> {
+    let key = receipt_key(token, pr, push);
+    let previous = visits.iter().find(|visit| visit["push"] == push);
+    for _ in 0..ATTEMPTS {
+        let old = h.doc_get(&key).await?;
+        let original = old.as_ref().map(|doc| &doc.value).or(previous);
+        if original.is_none()
+            && visits
+                .iter()
+                .any(|visit| visit["push"].as_u64().is_some_and(|seen| seen > push))
+        {
+            // An older push from before receipts may already have been compacted.
+            return Ok(None);
+        }
+        let mut value = original.unwrap_or(incoming).clone();
+        merge_attribution(&mut value, incoming);
+        if old.as_ref().is_some_and(|doc| doc.value == value)
+            || store::cas(h, &key, value.clone(), old.as_ref())
+                .await?
+                .is_some()
+        {
+            return Ok(Some(value));
+        }
+    }
+    bail!("waiver push receipt kept changing")
 }
 
 /// Keep the two highest distinct push heads for each issue, including a
@@ -182,23 +253,12 @@ pub async fn record_head(h: &dyn Hub, event: &Message) -> Result<()> {
     let token = key_token(repo).map_err(anyhow::Error::msg)?;
     let at = utc_stamp(event.env.time);
     let issue = about.issue.filter(|issue| *issue > 0);
-    if let Some(issue) = issue {
-        let prefix = binding_prefix(&token, issue, head);
-        let place = event.place.seq;
-        let key = format!("{prefix}{place}");
-        let value = json!({"pr":pr,"at":at,"place":place});
-        store::cas(h, &key, value, None).await?;
-    } else {
-        let seen = legacy_head_key(&token, pr, head);
-        if h.doc_get(&seen).await?.is_none() {
-            store::cas(h, &seen, json!({"at":at}), None).await?;
-        }
-    }
-    let Some(push) = event.body["push"].as_u64().filter(|push| *push > 0) else {
-        return Ok(());
+    let push = event.body["push"].as_u64().filter(|push| *push > 0);
+    let incoming = json!({"push":push,"head":head,"at":at,"place":event.place.seq,"issue":issue});
+    let Some(push) = push else {
+        return remember_binding(h, &token, pr, &incoming).await;
     };
     let key = push_key(&token, pr);
-    let incoming = json!({"push":push,"head":head,"at":at,"place":event.place.seq,"issue":issue});
     for _ in 0..ATTEMPTS {
         let old = h.doc_get(&key).await?;
         // Read both older formats during upgrade.
@@ -217,7 +277,11 @@ pub async fn record_head(h: &dyn Hub, event: &Message) -> Result<()> {
                 }
             }
         }
-        merge_push(&mut visits, &incoming);
+        let Some(recorded) = remember_push(h, &token, pr, push, &incoming, &visits).await? else {
+            return Ok(());
+        };
+        remember_binding(h, &token, pr, &recorded).await?;
+        merge_push(&mut visits, &recorded);
         let value = json!({"visits":visits});
         if prior == Some(&value) || store::cas(h, &key, value, old.as_ref()).await?.is_some() {
             return Ok(());
@@ -263,14 +327,24 @@ async fn superseded(h: &dyn Hub, waiver: &Value) -> Result<bool> {
         return Ok(false);
     };
     let visits = push_visits(&doc.value);
-    let changed = visits.iter().any(|visit| {
-        visit["issue"].as_u64().is_none_or(|owner| owner == issue)
+    let mut changed = false;
+    for visit in visits {
+        let Some(push) = visit["push"].as_u64() else {
+            continue;
+        };
+        let receipt = h.doc_get(&receipt_key(&token, pr, push)).await?;
+        let visit = receipt.as_ref().map_or(visit, |doc| &doc.value);
+        if visit["issue"].as_u64() == Some(issue)
             && visit["head"].as_str().is_some_and(|other| other != head)
             && visit["at"]
                 .as_str()
                 .and_then(parse_stamp)
                 .is_some_and(|observed| observed >= at + Duration::seconds(1))
-    });
+        {
+            changed = true;
+            break;
+        }
+    }
     if !changed {
         return Ok(false);
     }

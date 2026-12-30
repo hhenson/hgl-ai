@@ -136,6 +136,7 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
         (true, false, "push"),
         (true, false, "open"),
         (true, false, "unrelated"),
+        (true, false, "supplement"),
     ] {
         let (hub, clock) = MemoryHub::scripted();
         let ctx = context(&hub);
@@ -149,9 +150,13 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
             .id(id)
             .about(hgl_ai_kit::hub::About {
                 repo: Some("demo".into()),
-                issue: if legacy == "replacement-open" && pr == 12 {
+                issue: if legacy == "replacement-open" && pr == 12
+                    || matches!(id, "untagged" | "replayed")
+                {
                     None
-                } else if legacy == "unrelated" && pr == 13 {
+                } else if legacy == "unrelated" && pr == 13
+                    || matches!(id, "supplement" | "other-1" | "other-2")
+                {
                     Some(692)
                 } else {
                     Some(691)
@@ -232,12 +237,46 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
             state.doc_create(task, projected).await.unwrap();
         }
         let newer = forge
-            .publish(push("newer", 2, 12, "c".repeat(40)))
+            .publish(push(
+                if legacy == "supplement" {
+                    "untagged"
+                } else {
+                    "newer"
+                },
+                2,
+                12,
+                "c".repeat(40),
+            ))
             .await
             .unwrap();
         let newer = forge.read_at(&newer.place).await.unwrap().unwrap();
         assert_eq!(Rules.handle(&ctx, &newer).await, Handled::Done);
-        if stale_link {
+        if legacy == "supplement" {
+            assert_eq!(current(&ctx).await["waivers"], stored()["waivers"]);
+            for (id, n, head) in [
+                ("supplement", 2, "c"),
+                ("other-1", 3, "d"),
+                ("other-2", 4, "e"),
+                ("replayed", 2, "c"),
+            ] {
+                clock.advance(Duration::seconds(1));
+                let sent = forge
+                    .publish(push(id, n, 12, head.repeat(40)))
+                    .await
+                    .unwrap();
+                let event = forge.read_at(&sent.place).await.unwrap().unwrap();
+                assert_eq!(Rules.handle(&ctx, &event).await, Handled::Done);
+                assert_eq!(current(&ctx).await["waivers"], stored()["waivers"]);
+            }
+            let receipt = ctx
+                .hub
+                .doc_get("doc.rules.waiver-push-receipt.demo.12.2")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(receipt.value["at"], "20261229T120001Z");
+            assert_eq!(receipt.value["issue"], 692);
+        } else if stale_link {
             // Both PRs carried the waived head. The old task link is
             // insufficient to attribute the subsequent push to this waiver.
             ok(&ctx, &set("next", "tasks_in_hand", json!(4))).await;
