@@ -883,7 +883,9 @@ took up, where that recovery can pay it. A command sends nothing before its
 preparation is saved and confirmed, and one that acts before is a crash too: it
 proves no binding, and the start and checkpoint that were saved are what the
 recovery goes by. A result of a model that the turn prepared not to run is a crash that
-proves no binding. A turn whose
+proves no binding. The end of a failed turn hands on the `ready_refused` that roles
+states, unchanged and whole, also where `error` is cut or a message of the turn could not
+be sent (hgl-ai#6700). A turn whose
 private fields are lost is recovered from its published start. A writer's end claims that the forge has an unmoved head only where a
 round end, a done or the carried head shows it; else it owes that head, also
 when a bind displaced it. An owing end states the head committed for it, and
