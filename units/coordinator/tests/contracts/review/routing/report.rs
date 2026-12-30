@@ -917,6 +917,9 @@ pub(super) mod quota;
 #[path = "failed.rs"]
 mod failed;
 
+#[path = "moved.rs"]
+mod moved;
+
 #[path = "landed.rs"]
 pub(super) mod landed;
 

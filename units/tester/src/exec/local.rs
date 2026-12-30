@@ -94,6 +94,29 @@ pub struct Local {
 const FORMS: &str = "accepted, joined by `&&`: `cd DIR`, `tar -xf artifacts/PATH`, \
     a program with a slash in its name; the last is a program; paths are relative, no `..`";
 
+/// `arg` with `[path]` for all from its first absolute path on, however many slashes that
+/// starts with. A slash goes on a relative path behind a name, a pattern or a variable, but
+/// not behind an option, as in `-I/srv/x`.
+#[cfg(unix)]
+fn without_path(arg: &str) -> String {
+    let arg = hgl_ai_kit::redact::credentials(arg);
+    let named = |c: char| c.is_alphanumeric() || "._-~".contains(c);
+    let starts = |at: usize| {
+        let before = &arg[..at];
+        let name = before.trim_end_matches(named);
+        match &before[name.len()..] {
+            "" => !name.ends_with(['/', '*', '?', '}', ']', ')']),
+            name => name.starts_with('-'),
+        }
+    };
+    let mut slashes = arg.match_indices('/').map(|(at, _)| at);
+    let path = slashes.find(|at| starts(*at));
+    match path {
+        Some(at) => format!("{}[path]", &arg[..at]),
+        None => arg,
+    }
+}
+
 /// A part of `run` for a reason, which can go into the message of a failed test: without
 /// credentials and absolute paths. Each reader escapes the reason again, so nothing here
 /// needs that and the text does not grow. The forms have to fit behind it where it is cut.
@@ -106,6 +129,8 @@ fn excerpt(args: &[String]) -> String {
         c if !crate::redact::is_plain(c.encode_utf8(&mut [0; 4])) => '?',
         c => c,
     };
+    // While an argument is whole, it shows where a path with spaces ends.
+    let args: Vec<_> = args.iter().map(|arg| without_path(arg)).collect();
     let text = crate::redact::redact(&args.join(" "));
     let text: String = text.chars().map(plain).collect();
     crate::redact::shared(&text, &[], 50)
@@ -956,12 +981,28 @@ fn a_refused_command_names_its_part_and_the_accepted_forms() {
         (long_cd.as_str(), "the last part `cd xxx"),
         // The message of a failed test keeps other paths, so the excerpt has none.
         (
+            "//srv/example/check --all",
+            "`[path] --all` is not accepted; ",
+        ),
+        (
+            "'///srv/an example/check' --all",
+            "`[path] --all` is not accepted; ",
+        ),
+        (
+            "cargo --root='//srv/an example/x' -I//srv/x @/srv/y",
+            "`cargo --root=[path] -I[path] @[path]` is not accepted; ",
+        ),
+        (
+            "sh -c 'cat \"//srv/an example/x\" y' units/a ../b",
+            "`sh -c cat `[path] units/a ../b` is not accepted; ",
+        ),
+        (
             "/srv/example/../check --all",
             "`[path] --all` is not accepted; ",
         ),
         (
             "cargo '\"/srv/example\"'",
-            "`cargo `[path]`` is not accepted; ",
+            "`cargo `[path]` is not accepted; ",
         ),
     ] {
         let why = packed_command(script).unwrap_err().to_string();
